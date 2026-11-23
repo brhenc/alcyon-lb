@@ -482,7 +482,9 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
         | TcpResAction::Reject
         | TcpResAction::SilentDrop
         | TcpResAction::SetVarFmt { .. }
-        | TcpResAction::UnsetVar { .. } => Vec::new(),
+        | TcpResAction::UnsetVar { .. }
+        | TcpResAction::SetLogLevel(_)
+        | TcpResAction::DoLog => Vec::new(),
     }
 }
 

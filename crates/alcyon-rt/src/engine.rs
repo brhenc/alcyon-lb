@@ -4153,9 +4153,11 @@ fn rule_step_log_flags(
     tcp_conn: &[alcyon_config::TcpReqConnRule],
     tcp_sess: &[alcyon_config::TcpReqSessionRule],
     tcp_cont: &[alcyon_config::TcpReqContentRule],
+    tcp_res: &[alcyon_config::TcpResContentRule],
 ) -> u8 {
     let res_do_log = http_res.iter().any(|r| matches!(r.action, alcyon_config::HttpResAction::DoLog))
-        || http_after_res.iter().any(|r| matches!(r.action, alcyon_config::HttpAfterResAction::DoLog));
+        || http_after_res.iter().any(|r| matches!(r.action, alcyon_config::HttpAfterResAction::DoLog))
+        || tcp_res.iter().any(|r| matches!(r.action, alcyon_config::TcpResAction::DoLog));
     let any_do_log = res_do_log
         || http_req.iter().any(|r| matches!(r.action, alcyon_config::HttpReqAction::DoLog))
         || tcp_conn.iter().any(|r| matches!(r.action, alcyon_config::TcpReqConnAction::DoLog))
@@ -5260,6 +5262,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         &listen.tcp_req_conn_rules,
         &listen.tcp_req_session_rules,
         &tcp_req_content_rules,
+        &listen.tcp_res_content_rules,
     );
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
@@ -5443,6 +5446,9 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         &fe.tcp_req_conn_rules,
         &fe.tcp_req_session_rules,
         &tcp_req_content_rules,
+        // A frontend section keeps no `tcp-response content` rules in Alcyon (they run on the
+        // backend), so the flags see none here.
+        &[],
     );
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
@@ -5590,6 +5596,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         &[],
         &[],
         &be.tcp_req_content_rules,
+        &be.tcp_res_content_rules,
     );
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
@@ -9170,6 +9177,10 @@ fn eval_tcp_req_content_rules(
                     emit_tcp_req_cont_do_log(&proxies[fe_idx], proxy, *emit, sess, &mut ctx);
                 }
             }
+            alcyon_config::TcpReqContentAction::SetLogLevel(level) => {
+                // The stream's log level from the next line on (`s->logs.level`).
+                sess.strm.log.log_level = *level;
+            }
             _ => {}
         }
     }
@@ -9220,14 +9231,23 @@ fn res_sample_may_change(expr: &Expr, rep: &[u8]) -> bool {
 /// rejects, or all have run; a condition on response data that may still grow and does
 /// not hold yet makes them wait, until the server closes, the buffer fills, or
 /// `tcp-response inspect-delay` runs out, when they decide on what is there.
-fn eval_tcp_res_content_rules(proxy: &Proxy, proxies: &crate::table::Table, registry: &Registry, sess: &mut TcpSession, now: Tick) -> ContentEvalResult {
+fn eval_tcp_res_content_rules(
+    proxy: &Proxy,
+    fe_idx: usize,
+    proxies: &crate::table::Table,
+    registry: &Registry,
+    sess: &mut TcpSession,
+    now: Tick,
+    step_emit: Option<&LogEmit<'_>>,
+) -> ContentEvalResult {
     let server_closed = matches!(sess.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
     let res_exp = sess.res_inspect.as_ref().map_or(Tick::ETERNITY, |r| r.exp);
     let expired = !res_exp.is_set() || res_exp.is_expired(now);
     let final_ = server_closed || sess.rep.is_full() || expired;
     let rep_bytes = sess.rep.readable();
     let stick = StickView::new(proxies, &sess.tracked_sc);
-    let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx {
+    // Named so a `do-log` line can name its step (`log_origin`) while `ctx` borrows it.
+    let mut phase = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
         client_addr: sess.client_addr,
@@ -9262,8 +9282,9 @@ fn eval_tcp_res_content_rules(proxy: &Proxy, proxies: &crate::table::Table, regi
         last_rule: last_rule_at(sess.strm.log.last_rule),
         uniq_id: Some(sess.strm.log.uniq_id),
         ..Default::default()
-    }, live: None };
+    };
     for (rule, rc) in proxy.tcp_res_content_rules.iter().zip(&proxy.rules.tcp_res_content) {
+        let ctx = SampleContext { phase: &phase, live: None };
         if let Some(cond) = &rc.cond {
             // `acl_exec_cond`: a sample that may change and does not match is a miss.
             let res = cond.eval_terms(&proxy.acls, |expr, negated| {
@@ -9305,6 +9326,29 @@ fn eval_tcp_res_content_rules(proxy: &Proxy, proxies: &crate::table::Table, regi
                 store_var(&mut sess.strm.vars, &rc.var(var_name), render_rule_fmt(rc, &ctx, registry));
             }
             alcyon_config::TcpResAction::UnsetVar { var_name } => unset_var(&mut sess.strm.vars, &rc.var(var_name)),
+            alcyon_config::TcpResAction::SetLogLevel(level) => {
+                // The stream's log level from the next line on (`s->logs.level`).
+                sess.strm.log.log_level = *level;
+            }
+            alcyon_config::TcpResAction::DoLog => {
+                // One line at the `tcp-res-cont` step (`do_log_action`), at the level the
+                // stream carries when the rule runs. A fresh context, so this arm may name
+                // the step on the phase the one above borrows.
+                if let Some(emit) = step_emit {
+                    phase.log_origin = Some(alcyon_config::ast::logging::LogProfileStepKind::TcpResCont.og_name());
+                    let sc = SampleContext { phase: &phase, live: None };
+                    let data = session_log_data(sess, &proxies[fe_idx], proxy, emit.pid);
+                    emit_step_log_with(
+                        &proxies[fe_idx],
+                        *emit,
+                        alcyon_config::ast::logging::LogProfileStepKind::TcpResCont,
+                        stream_log_level(sess.strm.log.log_level, &proxies[fe_idx], false),
+                        &data,
+                        &sc,
+                    );
+                    phase.log_origin = None;
+                }
+            }
         }
     }
     ContentEvalResult::Done
@@ -13181,7 +13225,15 @@ impl EngineDispatcher<'_> {
                 // Step 3.45: TCP mode, `tcp-response content` rules over the response so far.
                 if entry.sess.res_inspect_pending() && !entry.sess.is_done() {
                     let be_idx = entry.backend_idx;
-                    let res = eval_tcp_res_content_rules(&self.proxies[be_idx], &self.proxies, sample_registry(), &mut entry.sess, now);
+                    let res = eval_tcp_res_content_rules(
+                        &self.proxies[be_idx],
+                        entry.proxy_idx,
+                        &self.proxies,
+                        sample_registry(),
+                        &mut entry.sess,
+                        now,
+                        self.step_emit,
+                    );
                     if res != ContentEvalResult::Waiting {
                         entry.sess.res_inspect.reset(&crate::proxy::RES_INSPECT_POOL);
                     }
@@ -14616,6 +14668,19 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::TcpResAction::UnsetVar { var_name } => {
                         unset_var(&mut entry.sess.strm.vars, &rc.var(var_name));
+                    }
+                    alcyon_config::TcpResAction::SetLogLevel(level) => {
+                        // The stream's log level from the next line on (`s->logs.level`).
+                        entry.sess.strm.log.log_level = *level;
+                    }
+                    alcyon_config::TcpResAction::DoLog => {
+                        if let Some(points) = do_log.as_deref_mut() {
+                            points.push(DoLogPoint::here(
+                                alcyon_config::ast::logging::LogProfileStepKind::TcpResCont,
+                                false,
+                                entry.sess.strm.log.log_level,
+                            ));
+                        }
                     }
                 }
             }

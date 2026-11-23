@@ -3,9 +3,9 @@
 
 //! `tcp-response content`: which actions load. Measured against `HAProxy`
 //! 3.5-dev8-885761-29 with `haproxy -c`, 2026-10-03 (`tcp_parse_tcp_rep`, `src/tcp_rules.c`).
-//! Alcyon implements accept, reject, silent-drop, set-var, set-var-fmt and unset-var on the
-//! response; every other action `HAProxy` takes there is refused until it is implemented,
-//! and the ones `HAProxy` refuses are refused too.
+//! Alcyon implements accept, reject, silent-drop, set-var, set-var-fmt, unset-var,
+//! set-log-level and do-log on the response; every other action `HAProxy` takes there is
+//! refused until it is implemented, and the ones `HAProxy` refuses are refused too.
 
 use alcyon_config::parse_str;
 
@@ -25,11 +25,32 @@ fn the_implemented_response_actions_load() {
         "set-var(res.p) res.payload(0,0)",
         "set-var-fmt(res.p) \"%[res.len]\"",
         "unset-var(res.p)",
+        "set-log-level err",
+        "set-log-level silent",
+        "set-log-level alert if { res.len gt 0 }",
+        "do-log",
         "reject unless { res.payload(0,0),fix_is_valid }",
     ] {
         let cfg = backend_rule(action).unwrap_or_else(|e| panic!("{action}: {e}"));
         assert_eq!(cfg.backends[0].tcp_res_content_rules.len(), 1, "{action}");
     }
+}
+
+#[test]
+fn set_log_level_and_do_log_parse_to_their_variants() {
+    use alcyon_config::TcpResAction;
+    let cfg = backend_rule("set-log-level err").expect("set-log-level err");
+    assert!(matches!(
+        cfg.backends[0].tcp_res_content_rules[0].action,
+        TcpResAction::SetLogLevel(4)
+    ));
+    let cfg = backend_rule("set-log-level silent").expect("set-log-level silent");
+    assert!(matches!(
+        cfg.backends[0].tcp_res_content_rules[0].action,
+        TcpResAction::SetLogLevel(-1)
+    ));
+    let cfg = backend_rule("do-log").expect("do-log");
+    assert!(matches!(cfg.backends[0].tcp_res_content_rules[0].action, TcpResAction::DoLog));
 }
 
 #[test]
@@ -39,7 +60,7 @@ fn response_actions_haproxy_refuses_or_alcyon_does_not_run_are_refused() {
         assert!(backend_rule(action).is_err(), "HAProxy refuses tcp-response content {action}");
     }
     // HAProxy accepts these; Alcyon does not run them on the response yet.
-    for action in ["close", "sc-inc-gpc0(0)", "do-log"] {
+    for action in ["close", "sc-inc-gpc0(0)"] {
         let err = backend_rule(action).expect_err(action);
         assert!(err.message.contains("not implemented"), "{action}: {}", err.message);
     }

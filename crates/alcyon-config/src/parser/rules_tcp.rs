@@ -354,9 +354,9 @@ fn parse_tcp_res_content_at(
     let name = act.split('(').next().unwrap_or(act);
     if matches!(
         name,
-        "close" | "send-spoe-group" | "set-log-level" | "set-nice" | "sc-add-gpc" | "sc-inc-gpc"
+        "close" | "send-spoe-group" | "set-nice" | "sc-add-gpc" | "sc-inc-gpc"
             | "sc-inc-gpc0" | "sc-inc-gpc1" | "sc-set-gpt" | "sc-set-gpt0" | "set-vars-from-map"
-            | "do-log" | "set-fc-mark" | "set-fc-tos" | "set-mark" | "set-tos" | "set-bandwidth-limit"
+            | "set-fc-mark" | "set-fc-tos" | "set-mark" | "set-tos" | "set-bandwidth-limit"
     ) {
         return Err(ConfigError::new(at.line, at.col, format!("'tcp-response content {name}' is not implemented")));
     }
@@ -374,13 +374,15 @@ fn parse_tcp_res_content_at(
             TcpReqContentAction::SetVar { var_name, expr } => TcpResAction::SetVar { var_name, expr },
             TcpReqContentAction::SetVarFmt { var_name, fmt } => TcpResAction::SetVarFmt { var_name, fmt },
             TcpReqContentAction::UnsetVar { var_name } => TcpResAction::UnsetVar { var_name },
+            TcpReqContentAction::SetLogLevel(level) => TcpResAction::SetLogLevel(level),
+            TcpReqContentAction::DoLog => TcpResAction::DoLog,
             _ => {
                 return Err(ConfigError::new(
                     at.line,
                     at.col,
                     format!(
                         "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'set-var(*)', \
-                         'set-var-fmt(*)' or 'unset-var(*)' (got '{act}')"
+                         'set-var-fmt(*)', 'unset-var(*)', 'set-log-level' or 'do-log' (got '{act}')"
                     ),
                 ))
             }
@@ -550,6 +552,11 @@ fn parse_tcp_req_content_at(
                 // HAProxy 3.1+: send the stream's line for the `tcp-req-cont` step.
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
                 rules.push(TcpReqContentRule { action: TcpReqContentAction::DoLog, cond, line: 0 });
+            }
+            "set-log-level" => {
+                // One argument, `silent` or a level name, then the condition.
+                let (level, cond) = super::rules_http::parse_set_log_level_arg("tcp-request content", tokens, act_tok, true)?;
+                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetLogLevel(level), cond, line: 0 });
             }
             other => {
                 return Err(ConfigError::new(
