@@ -11,7 +11,8 @@
 //!   takes an id, so the first map after one `acl -f` line is `#2`;
 //! * `show map <id|file>` prints `0x<id> <key> <value>` per entry, `show acl` `0x<id> <key>`;
 //! * `add map <m> <k> <v>`, `set map <m> <k> <v>` (every entry of the key), `del map <m>
-//!   <k>` (every entry; no error when there is none), `clear map <m>`: an empty answer;
+//!   <k>` (every entry; `Key not found.` when there is none, as of 3.5-dev11),
+//!   `clear map <m>`: an empty answer;
 //! * `set map` on a missing key: `entry not found.`; `show|add|clear map` on an unknown map:
 //!   `Unknown map identifier. Please use #<id> or <file>.`; `clear map` alone: `Missing map
 //!   identifier.`; `add map #2 d`: `'add map' expects three parameters (map identifier, key
@@ -188,7 +189,11 @@ fn map_changes_reach_the_data_path_on_every_thread() {
     assert_eq!(all_threads(&alcyon, "/a", "x-m"), ["7"], "set map by file");
     assert_eq!(cli(&alcyon, "del map #2 /c"), "\n");
     assert_eq!(all_threads(&alcyon, "/c", "x-m"), ["none"], "after del map");
-    assert_eq!(cli(&alcyon, "del map #2 /c"), "\n", "deleting what is not there is not an error");
+    assert_eq!(
+        cli(&alcyon, "del map #2 /c"),
+        "Key not found.\n\n",
+        "deleting what is not there is an error (measured on HAProxy 3.5-dev11)"
+    );
     assert_eq!(cli(&alcyon, "clear map #2"), "\n");
     assert_eq!(all_threads(&alcyon, "/b", "x-m"), ["none"], "after clear map");
     assert_eq!(cli(&alcyon, "show map #2"), "\n");

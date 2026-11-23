@@ -1077,18 +1077,15 @@ impl CliApplet {
         }
     }
 
-    /// `show|add|set|del|clear` of `map` or `acl`, and `get map` (`get acl` has no
-    /// per-pattern match method stored, so it is not a patref command here).
+    /// `show|add|set|del|clear|prepare|commit` of `map` or `acl`, and `get map|acl`.
     fn is_patref_command(cmd: &str) -> bool {
         // The words `run_patref` sees: `show\ map` is one word there, not two.
         let w = cli_words(cmd);
         if w.len() < 2 {
             return false;
         }
-        if w[0] == "get" {
-            return w[1] == "map";
-        }
-        matches!(w[0].as_str(), "show" | "add" | "set" | "del" | "clear") && matches!(w[1].as_str(), "map" | "acl")
+        matches!(w[1].as_str(), "map" | "acl")
+            && matches!(w[0].as_str(), "show" | "add" | "set" | "del" | "clear" | "prepare" | "commit" | "get")
     }
 
     /// The payload start marker at the end of an `add map` line, as `HAProxy`'s master
@@ -1120,10 +1117,14 @@ impl CliApplet {
             return;
         }
         let kind = if words[1] == "map" { alcyon_sample::patref::RefKind::Map } else { alcyon_sample::patref::RefKind::Acl };
-        // `get map` answers in one `tune.bufsize` buffer; a piece that does not fit is
-        // dropped whole (T281). The other verbs build their answers in place.
+        // `get map|acl` answers in one `tune.bufsize` buffer; a piece that does not fit
+        // is dropped whole (T281). The other verbs build their answers in place.
         let out = if words[0] == "get" {
-            alcyon_sample::patref::get_map(words.get(2).copied(), words.get(3).copied(), crate::buf::get_bufsize())
+            if words[1] == "acl" {
+                alcyon_sample::patref::get_acl(words.get(2).copied(), words.get(3).copied(), crate::buf::get_bufsize())
+            } else {
+                alcyon_sample::patref::get_map(words.get(2).copied(), words.get(3).copied(), crate::buf::get_bufsize())
+            }
         } else {
             alcyon_sample::patref::command(words[0], kind, &words[2..], payload)
         };
