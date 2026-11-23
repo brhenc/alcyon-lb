@@ -8879,6 +8879,10 @@ enum ContentEvalResult {
     Done,
     Waiting,
     Reject,
+    /// A `tcp-response content close` rule fired: reset the server connection, drop the held
+    /// response, and close the client side cleanly. Not a deny: no `denied_resp`, and the log
+    /// termination state is left untouched.
+    Close,
     SilentDrop(u8),
 }
 
@@ -9297,6 +9301,13 @@ fn eval_tcp_res_content_rules(proxy: &Proxy, proxies: &crate::table::Table, regi
             alcyon_config::TcpResAction::SilentDrop => {
                 note_last_rule(sess, rule.line);
                 return ContentEvalResult::SilentDrop(0);
+            }
+            // Final, like `accept`: the analyzer is done and later rules do not run. The
+            // server-side close is performed by the caller (Step 3.45), which sees the
+            // `Close` result the same way it sees `Reject`.
+            alcyon_config::TcpResAction::Close => {
+                note_last_rule(sess, rule.line);
+                return ContentEvalResult::Close;
             }
             alcyon_config::TcpResAction::SetVar { var_name, expr: _ } => {
                 set_var_from(&mut sess.strm.vars, &rc.var(var_name), rc.expr.as_ref(), &ctx, registry);
@@ -13191,7 +13202,9 @@ impl EngineDispatcher<'_> {
                             entry.sess.srv_state = ScState::Closed;
                             entry.sess.flags.set(sess_flags::TCP_INSPECT_DONE);
                         }
-                        ContentEvalResult::Waiting => {}
+                        // `Close` is a response-side result; the request rules cannot produce it, so
+                        // it shares the do-nothing wait arm.
+                        ContentEvalResult::Waiting | ContentEvalResult::Close => {}
                     }
                 }
 
@@ -13216,6 +13229,20 @@ impl EngineDispatcher<'_> {
                             }
                             entry.sess.rep.clear();
                             self.proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+                            entry.sess.cli_state = ScState::Closed;
+                            entry.sess.srv_state = ScState::Closed;
+                        }
+                        // `close` (src/tcp_rules.c, `ACT_TCP_CLOSE`): the server connection is
+                        // reset (`NOLINGER`, a RST not a FIN), the response the rule saw is
+                        // dropped not forwarded, and the client is closed cleanly (a FIN).
+                        // Not a deny: no `denied_resp`, and the termination state the stream
+                        // set is left untouched (`%ts` stays `--`).
+                        ContentEvalResult::Close => {
+                            if let Some(srv_fd) = entry.sess.srv.as_ref() {
+                                raw::abort_with_rst(srv_fd.as_fd());
+                            }
+                            entry.sess.shutdown_both_client();
+                            entry.sess.rep.clear();
                             entry.sess.cli_state = ScState::Closed;
                             entry.sess.srv_state = ScState::Closed;
                         }
@@ -14617,7 +14644,11 @@ impl EngineDispatcher<'_> {
                         }
                         break;
                     }
-                    alcyon_config::TcpResAction::Reject | alcyon_config::TcpResAction::SilentDrop => {
+                    // `close` is terminal and drops the response like `reject` here (the mode
+                    // that reaches this loop is not the `mode tcp` one, whose close is the
+                    // RST-server / clean-client of Step 3.45); this path does not count a deny.
+                    alcyon_config::TcpResAction::Reject | alcyon_config::TcpResAction::SilentDrop
+                    | alcyon_config::TcpResAction::Close => {
                         if rule.line != 0 {
                             entry.sess.strm.log.last_rule = rule.line;
                         }
@@ -16605,7 +16636,8 @@ impl EngineDispatcher<'_> {
                     entry.sess.srv_state = ScState::Closed;
                     return None;
                 }
-                ContentEvalResult::Done | ContentEvalResult::Waiting => {}
+                // `Close` is a response-side result; the request rules cannot produce it.
+                ContentEvalResult::Done | ContentEvalResult::Waiting | ContentEvalResult::Close => {}
             }
         }
 
@@ -17202,7 +17234,8 @@ impl EngineDispatcher<'_> {
                     entry.sess.srv_state = ScState::Closed;
                     return;
                 }
-                ContentEvalResult::Done | ContentEvalResult::Waiting => {}
+                // `Close` is a response-side result; the request rules cannot produce it.
+                ContentEvalResult::Done | ContentEvalResult::Waiting | ContentEvalResult::Close => {}
             }
         }
 

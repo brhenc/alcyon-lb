@@ -354,10 +354,19 @@ fn parse_tcp_res_content_at(
     let name = act.split('(').next().unwrap_or(act);
     if matches!(
         name,
-        "close" | "send-spoe-group" | "set-log-level" | "set-nice" | "set-vars-from-map"
+        "send-spoe-group" | "set-log-level" | "set-nice" | "set-vars-from-map"
             | "do-log" | "set-fc-mark" | "set-fc-tos" | "set-mark" | "set-tos" | "set-bandwidth-limit"
     ) {
         return Err(ConfigError::new(at.line, at.col, format!("'tcp-response content {name}' is not implemented")));
+    }
+    // `close` is response-only: it is not one of the request actions that
+    // `parse_tcp_req_content` knows, so it is parsed here, before that call, with its
+    // condition. A stray word after it is refused by `parse_rule_condition` with HAProxy's
+    // own words (`'tcp-response content close' only accepts 'if' or 'unless', ...`).
+    if name == "close" {
+        let (_, cond) = parse_rule_condition(tokens, 3)?;
+        rules.push(TcpResContentRule { action: TcpResAction::Close, cond, line: 0 });
+        return Ok(());
     }
     let mut parsed = Vec::new();
     parse_tcp_req_content(&mut parsed, tokens, kw)?;
@@ -387,9 +396,10 @@ fn parse_tcp_res_content_at(
                     at.line,
                     at.col,
                     format!(
-                        "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'set-var(*)', \
-                         'set-var-fmt(*)', 'unset-var(*)', 'sc-inc-gpc0(*)', 'sc-inc-gpc1(*)', \
-                         'sc-set-gpt0(*)', 'sc-inc-gpc(*)', 'sc-add-gpc(*)' or 'sc-set-gpt(*)' (got '{act}')"
+                        "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'close', \
+                         'set-var(*)', 'set-var-fmt(*)', 'unset-var(*)', 'sc-inc-gpc0(*)', \
+                         'sc-inc-gpc1(*)', 'sc-set-gpt0(*)', 'sc-inc-gpc(*)', 'sc-add-gpc(*)' or \
+                         'sc-set-gpt(*)' (got '{act}')"
                     ),
                 ))
             }
