@@ -14671,7 +14671,12 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::TcpResAction::SetLogLevel(level) => {
                         // The stream's log level from the next line on (`s->logs.level`).
+                        // Sync `RES_LOG_LEVEL` too so a conditional `http-response set-log-level`
+                        // that does not match cannot reset this level at the end of the rules.
                         entry.sess.strm.log.log_level = *level;
+                        if res_uses_log_level {
+                            RES_LOG_LEVEL.set(*level);
+                        }
                     }
                     alcyon_config::TcpResAction::DoLog => {
                         if let Some(points) = do_log.as_deref_mut() {

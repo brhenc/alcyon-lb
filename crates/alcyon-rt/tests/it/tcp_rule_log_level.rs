@@ -328,7 +328,10 @@ fn tcp_rule_log_level_load_time() {
         assert_eq!(r.status.code(), Some(1), "row {i}: {rule:?}");
         let err = String::from_utf8_lossy(&r.stderr);
         let line = err.lines().find(|l| l.contains("parsing [")).unwrap_or("");
-        assert!(line.contains(msg), "row {i}: {rule:?}\n  got:      {line}\n  expected: {msg}");
+        assert!(
+            line.contains(msg),
+            "row {i}: {rule:?}\n  got:      {line}\n  expected: {msg}"
+        );
     }
 }
 
@@ -341,6 +344,10 @@ fn http_mode_response_rules_change_the_level() {
         (
             &["tcp-response content set-log-level err", "tcp-response content do-log"],
             &[(3, "be -- step=-"), (3, "be -- step=-")],
+        ),
+        (
+            &["tcp-response content set-log-level err", "http-response set-log-level debug if { status 500 }"],
+            &[(3, "be -- step=-")],
         ),
         (
             &["tcp-response content set-log-level silent", "tcp-response content do-log"],

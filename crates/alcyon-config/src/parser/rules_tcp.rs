@@ -555,7 +555,12 @@ fn parse_tcp_req_content_at(
             }
             "set-log-level" => {
                 // One argument, `silent` or a level name, then the condition.
-                let (level, cond) = super::rules_http::parse_set_log_level_arg("tcp-request content", tokens, act_tok, true)?;
+                let side = if tokens.first().is_some_and(|t| t.text == "tcp-response") {
+                    "tcp-response content"
+                } else {
+                    "tcp-request content"
+                };
+                let (level, cond) = super::rules_http::parse_set_log_level_arg(side, tokens, act_tok, true)?;
                 rules.push(TcpReqContentRule { action: TcpReqContentAction::SetLogLevel(level), cond, line: 0 });
             }
             other => {
