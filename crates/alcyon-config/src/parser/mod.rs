@@ -21,7 +21,7 @@ use crate::ast::{LogForwardSection, LogProfileSection, RingSection, ProxyKind, S
     MysqlCheckVersion, ProtoCheckConfig, ResolvedCheckConfig, ResolvedHttpCheck,
     HdrPattern, ResolvedHttpExpectRule, ResolvedHttpSend, ResolvedHttpStep, ResolvedTcpStep, SampleRef, SectionKind, Server, ServerSsl,
     SslVerify, StatsConfig, TlsVersion,
-    StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern,
+    StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern, TcpCheckExpectStatus,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule,
     TcpReqSessionAction, TcpReqSessionRule, TimeoutConfig, UseBackendRule, UseServerRule,
 };

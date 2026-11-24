@@ -100,6 +100,7 @@ mod check_columns_workers;
 mod check_stats_columns;
 mod check_status_word;
 mod check_verdicts;
+mod tcp_check_status;
 mod clear_counters_server;
 mod chunk_extensions;
 mod head_facts;

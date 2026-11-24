@@ -119,6 +119,23 @@ fn tcp_check_rules_haproxy_accepts() {
         "tcp-check expect min-recv -1 string a",
         "tcp-check expect min-recv 3 string a",
         "tcp-check expect string a comment c",
+        "tcp-check expect string a ok-status L4OK",
+        "tcp-check expect string a ok-status L6OK",
+        "tcp-check expect string a ok-status L7OK",
+        "tcp-check expect string a ok-status l4ok",
+        "tcp-check expect string a error-status L4CON",
+        "tcp-check expect string a error-status L6RSP",
+        "tcp-check expect string a error-status L7RSP",
+        "tcp-check expect string a error-status L7STS",
+        "tcp-check expect string a error-status l6rsp",
+        "tcp-check expect string a tout-status L4TOUT",
+        "tcp-check expect string a tout-status L6TOUT",
+        "tcp-check expect string a tout-status L7TOUT",
+        "tcp-check expect string a tout-status L6TOUT ok-status L4OK error-status L6RSP",
+        "tcp-check expect string a ok-status L6OK ok-status L4OK",
+        "tcp-check expect ok-status L4OK string a",
+        "tcp-check expect !string a ok-status L4OK",
+        "tcp-check expect min-recv 2 string a ok-status L6OK",
     ] {
         parse("tcp", "option tcp-check", rule).unwrap_or_else(|e| panic!("HAProxy accepts `{rule}`: {e}"));
     }
@@ -162,8 +179,66 @@ fn unimplemented_rules_are_refused() {
     ] {
         assert!(parse("http", "option httpchk", rule).is_err(), "`{rule}` is accepted");
     }
-    for rule in ["tcp-check expect string-lf a", "tcp-check expect string a error-status L7RSP", "tcp-check send-lf a"] {
+    for rule in ["tcp-check expect string-lf a", "tcp-check expect string a on-error x", "tcp-check send-lf a"] {
         assert!(parse("tcp", "option tcp-check", rule).is_err(), "`{rule}` is accepted");
+    }
+    // `L7OKC` puts the server in HAProxy's stopping (NOLB) state, which Alcyon has no notion
+    // of: refused, in `ok-status` and in `error-status`, in any letter case.
+    for rule in [
+        "tcp-check expect string a ok-status L7OKC",
+        "tcp-check expect string a error-status L7OKC",
+        "tcp-check expect string a ok-status l7okc",
+        "tcp-check expect string a error-status L7oKc",
+    ] {
+        let err = parse("tcp", "option tcp-check", rule).expect_err("`{rule}` is accepted");
+        assert!(
+            err.to_string().contains("is not implemented in Alcyon: the server has no stopping (NOLB) state"),
+            "`{rule}`: {err}"
+        );
+    }
+}
+
+/// The `ok-status` / `error-status` / `tout-status` value checks mirror HAProxy's parser:
+/// unknown values and a missing argument are refused with HAProxy's own text (minus the final
+/// `.` its printer adds), and a `!` before the keyword is refused.
+#[test]
+fn expect_status_values_are_checked_like_haproxy() {
+    for (rule, want) in [
+        (
+            "tcp-check expect string a ok-status",
+            "'ok-status' expects a string as argument",
+        ),
+        (
+            "tcp-check expect string a error-status",
+            "'error-status' expects a string as argument",
+        ),
+        (
+            "tcp-check expect string a tout-status",
+            "'tout-status' expects a string as argument",
+        ),
+        (
+            "tcp-check expect string a ok-status L5OK",
+            "'ok-status' only supports 'L4OK', 'L6OK', 'L7OK' or 'L7OKC' status (got 'L5OK').",
+        ),
+        (
+            "tcp-check expect string a error-status L7OK",
+            "'error-status' only supports 'L4CON', 'L6RSP', 'L7RSP' or 'L7STS' status (got 'L7OK').",
+        ),
+        (
+            "tcp-check expect string a tout-status L7RSP",
+            "'tout-status' only supports 'L4TOUT', 'L6TOUT' or 'L7TOUT' status (got 'L7RSP').",
+        ),
+        (
+            "tcp-check expect string a !ok-status L4OK",
+            "[!] not supported with 'ok-status'",
+        ),
+        (
+            "tcp-check expect string a ! ok-status L4OK",
+            "[!] not supported with 'ok-status'",
+        ),
+    ] {
+        let err = parse("tcp", "option tcp-check", rule).expect_err("`{rule}` is accepted");
+        assert!(err.to_string().contains(want), "`{rule}`: {err} (want `{want}`)");
     }
 }
 
