@@ -9504,6 +9504,48 @@ fn arm_res_inspect(proxy: &Proxy, sess: &mut TcpSession) {
     }
 }
 
+/// One `tcp-response content` pass: evaluate the armed rules and act on the verdict
+/// (disarm when they are decided, tear the stream down on `reject` or `silent-drop`).
+/// The first pass runs in the pass that detects the server connect (`back_establish` in
+/// src/stream.c starts the `AN_RES_INSPECT` analyser before any of the response has
+/// arrived); the following ones run when the server's data or close wakes the stream.
+fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick) {
+    let be_idx = entry.backend_idx;
+    let res = eval_tcp_res_content_rules(&proxies[be_idx], proxies, sample_registry(), &mut entry.sess, now);
+    if res != ContentEvalResult::Waiting {
+        entry.sess.res_inspect.reset(&crate::proxy::RES_INSPECT_POOL);
+    }
+    match res {
+        ContentEvalResult::Waiting => {}
+        // Released: forward what was held.
+        ContentEvalResult::Done => {
+            entry.sess.advance(now);
+        }
+        // `reject` (src/tcp_rules.c): the server connection is killed, the
+        // client's closed with nothing forwarded.
+        ContentEvalResult::Reject => {
+            if let Some(srv_fd) = entry.sess.srv.as_ref() {
+                raw::abort_with_rst(srv_fd.as_fd());
+            }
+            entry.sess.rep.clear();
+            proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+            entry.sess.cli_state = ScState::Closed;
+            entry.sess.srv_state = ScState::Closed;
+        }
+        ContentEvalResult::SilentDrop(ttl) => {
+            let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+            entry.sess.silent_drop_client(is_ipv6, ttl);
+            if let Some(srv_fd) = entry.sess.srv.as_ref() {
+                raw::abort_with_rst(srv_fd.as_fd());
+            }
+            entry.sess.rep.clear();
+            proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+            entry.sess.cli_state = ScState::Closed;
+            entry.sess.srv_state = ScState::Closed;
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 /// `tune.alcyon.h3-path` (T509, Alcyon-only until the relay is removed): `mux` serves HTTP/3
 /// request streams through the h3 mux and the bridge, `relay` through the HTTP/1 relay.
@@ -11265,6 +11307,11 @@ fn check_srv_connect(
 
                 if let Ok(None) = conn_err {
                     entry.sess.server_connected(now);
+                    // The first `tcp-response content` evaluation, on the empty response,
+                    // where `back_establish` starts the `AN_RES_INSPECT` analyser.
+                    if entry.sess.res_inspect_pending() {
+                        res_inspect_pass(entry, proxies, now);
+                    }
                     if has_observe {
                         observe_l4_ok(entry, proxies);
                     }
@@ -13197,42 +13244,11 @@ impl EngineDispatcher<'_> {
                     }
                 }
 
-                // Step 3.45: TCP mode, `tcp-response content` rules over the response so far.
+                // Step 3.45: TCP mode, `tcp-response content` rules over the response so
+                // far. The first pass ran in `check_srv_connect`, on the connect itself;
+                // these are the wake passes on the server's data or close.
                 if entry.sess.res_inspect_pending() && !entry.sess.is_done() {
-                    let be_idx = entry.backend_idx;
-                    let res = eval_tcp_res_content_rules(&self.proxies[be_idx], &self.proxies, sample_registry(), &mut entry.sess, now);
-                    if res != ContentEvalResult::Waiting {
-                        entry.sess.res_inspect.reset(&crate::proxy::RES_INSPECT_POOL);
-                    }
-                    match res {
-                        ContentEvalResult::Waiting => {}
-                        // Released: forward what was held.
-                        ContentEvalResult::Done => {
-                            entry.sess.advance(now);
-                        }
-                        // `reject` (src/tcp_rules.c): the server connection is killed, the
-                        // client's closed with nothing forwarded.
-                        ContentEvalResult::Reject => {
-                            if let Some(srv_fd) = entry.sess.srv.as_ref() {
-                                raw::abort_with_rst(srv_fd.as_fd());
-                            }
-                            entry.sess.rep.clear();
-                            self.proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
-                            entry.sess.cli_state = ScState::Closed;
-                            entry.sess.srv_state = ScState::Closed;
-                        }
-                        ContentEvalResult::SilentDrop(ttl) => {
-                            let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
-                            entry.sess.silent_drop_client(is_ipv6, ttl);
-                            if let Some(srv_fd) = entry.sess.srv.as_ref() {
-                                raw::abort_with_rst(srv_fd.as_fd());
-                            }
-                            entry.sess.rep.clear();
-                            self.proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
-                            entry.sess.cli_state = ScState::Closed;
-                            entry.sess.srv_state = ScState::Closed;
-                        }
-                    }
+                    res_inspect_pass(entry, &self.proxies, now);
                 }
                 if !rare_check_armed(entry) {
                     entry.sess.flags.clear(sess_flags::RARE_ARMED);
