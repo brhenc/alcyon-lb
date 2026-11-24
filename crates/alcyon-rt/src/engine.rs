@@ -1706,6 +1706,9 @@ pub struct ProxyStats {
     pub cli_err: AtomicU64,
     pub denied_conn: AtomicU64,
     pub denied_req: AtomicU64,
+    /// `tcp-request session reject`, which refuses the session before a stream exists: the
+    /// `dses` column, never `dreq` (`HAProxy`'s `tcp_exec_l5_rules`).
+    pub denied_sess: AtomicU64,
     pub denied_resp: AtomicU64,
 }
 
@@ -1741,6 +1744,7 @@ impl ProxyStats {
         self.cli_err.store(0, Ordering::Relaxed);
         self.denied_conn.store(0, Ordering::Relaxed);
         self.denied_req.store(0, Ordering::Relaxed);
+        self.denied_sess.store(0, Ordering::Relaxed);
         self.denied_resp.store(0, Ordering::Relaxed);
     }
 }
@@ -8465,13 +8469,18 @@ fn run_deferred_session_rules(proxy_idx: usize, proxies: &crate::table::Table, s
     sess.flags.clear(sess_flags::SESSION_RULES_PENDING);
     match eval_tcp_req_session_rules(&proxies[proxy_idx], proxies, sample_registry(), sess, step_emit) {
         SessionEvalOutcome::Accept => return,
-        SessionEvalOutcome::Reject => sess.abort_client(),
+        SessionEvalOutcome::Reject => {
+            sess.abort_client();
+            // A refused session, not a refused request: `denied_sess` (`HAProxy`'s
+            // `tcp_exec_l5_rules`).
+            proxies[proxy_idx].counters().denied_sess.fetch_add(1, Ordering::Relaxed);
+        }
         SessionEvalOutcome::SilentDrop(ttl) => {
             let is_ipv6 = sess.fc_src().or(sess.client_addr).is_some_and(|a| a.is_ipv6());
             sess.silent_drop_client(is_ipv6, ttl);
+            proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
         }
     }
-    proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
     sess.proxy_hdr_err = Some(crate::proxy::ProxyHdrError::SessionRefused);
     sess.cli_state = ScState::Closed;
     sess.srv_state = ScState::Closed;
@@ -9987,7 +9996,9 @@ fn init_client_session(
         SessionEvalOutcome::Accept => {}
         SessionEvalOutcome::Reject => {
             sess.abort_client();
-            proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+            // A refused session, not a refused request: `denied_sess` (the `dses` column),
+            // as `HAProxy`'s `tcp_exec_l5_rules` does.
+            proxies[proxy_idx].counters().denied_sess.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         SessionEvalOutcome::SilentDrop(ttl) => {
@@ -10037,6 +10048,7 @@ fn init_client_session(
         sess.srv_state = ScState::Closed;
     } else if mode == Mode::Tcp
         && !sess.handshake_pending()
+        && sess.cli_xprt.is_ready()
         && sess.flags.has(sess_flags::TCP_INSPECT_DONE)
         // A proxy that routes (`use_backend`, `default_backend`) connects once the backend
         // is resolved (`connect_tcp_backend`): its own server list is not the one to use.
@@ -13151,8 +13163,12 @@ impl EngineDispatcher<'_> {
                 // Step 3.3: `tcp-request session` rules that waited for the PROXY header.
                 run_deferred_session_rules(entry.proxy_idx, self.proxies, &mut entry.sess, self.step_emit);
 
-                // Step 3.4: Content inspection for TCP rules (or before HTTP request parsing)
-                if !entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE) && !entry.sess.is_done() {
+                // Step 3.4: Content inspection for TCP rules (or before HTTP request parsing).
+                // The rules see the request in cleartext, so on a TLS connection they run
+                // only once the handshake is done (`HAProxy` starts the request's analysers
+                // after it); until then this pass waits, as one that has no content to look
+                // at yet.
+                if !entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE) && !entry.sess.is_done() && entry.sess.cli_xprt.is_ready() {
                     let proxy_idx = entry.proxy_idx;
                     // The request's capture slots exist from the first rule that can fill one:
                     // `begin_http_stream` keeps what these rules wrote in the slots no header fills.
@@ -13179,7 +13195,12 @@ impl EngineDispatcher<'_> {
                             entry.sess.arm_request(now);
                         }
                         ContentEvalResult::Reject => {
-                            entry.sess.abort_client();
+                            // `HAProxy`'s `tcp_inspect_request` deny ends with `stream_abort`, and the
+                            // client side closes with a FIN, not a reset: the client sees an EOF. The
+                            // stream is reported intercepted, so the log line says `PR` whether or
+                            // not it was set already.
+                            entry.sess.reject_client();
+                            entry.sess.strm.log.term.get_or_insert(*b"PR");
                             self.proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                             entry.sess.cli_state = ScState::Closed;
                             entry.sess.srv_state = ScState::Closed;
@@ -13188,6 +13209,7 @@ impl EngineDispatcher<'_> {
                         ContentEvalResult::SilentDrop(ttl) => {
                             let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
                             entry.sess.silent_drop_client(is_ipv6, ttl);
+                            entry.sess.strm.log.term.get_or_insert(*b"PR");
                             self.proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                             entry.sess.cli_state = ScState::Closed;
                             entry.sess.srv_state = ScState::Closed;
@@ -13305,6 +13327,9 @@ impl EngineDispatcher<'_> {
             if entry.sess.mode == Mode::Tcp
                 && entry.sess.srv_state == ScState::Init
                 && !entry.sess.handshake_pending()
+                // The server connection follows the client's handshakes (`HAProxy` starts
+                // the request's analysers only after them); plaintext is ready at once.
+                && entry.sess.cli_xprt.is_ready()
                 && entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE)
                 && !entry.sess.is_done()
                 // A retry waiting out its turnaround connects in step 2 when it is over.
@@ -16593,8 +16618,12 @@ impl EngineDispatcher<'_> {
             }
             match res {
                 ContentEvalResult::Reject => {
-                    entry.sess.abort_client();
-                    proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                    // The deny is counted on the frontend, whatever proxy the rule is in
+                    // (`HAProxy`: `sess->fe_tgcounters->denied_req`), and the client sees an
+                    // EOF, as the frontend's rules do.
+                    entry.sess.reject_client();
+                    entry.sess.strm.log.term.get_or_insert(*b"PR");
+                    proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     entry.sess.cli_state = ScState::Closed;
                     entry.sess.srv_state = ScState::Closed;
                     return None;
@@ -16602,6 +16631,10 @@ impl EngineDispatcher<'_> {
                 ContentEvalResult::SilentDrop(ttl) => {
                     let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
                     entry.sess.silent_drop_client(is_ipv6, ttl);
+                    entry.sess.strm.log.term.get_or_insert(*b"PR");
+                    // Counted on the frontend and, the backend being assigned now, on the
+                    // backend too (`HAProxy`: `sess->be_tgcounters->denied_req`).
+                    proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     entry.sess.cli_state = ScState::Closed;
                     entry.sess.srv_state = ScState::Closed;
@@ -17190,8 +17223,12 @@ impl EngineDispatcher<'_> {
             entry.sess.inspect_exp = Tick::ETERNITY;
             match res {
                 ContentEvalResult::Reject => {
-                    entry.sess.abort_client();
-                    proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                    // The deny is counted on the frontend, whatever proxy the rule is in
+                    // (`HAProxy`: `sess->fe_tgcounters->denied_req`), and the client sees an
+                    // EOF, as the frontend's rules do.
+                    entry.sess.reject_client();
+                    entry.sess.strm.log.term.get_or_insert(*b"PR");
+                    proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     entry.sess.cli_state = ScState::Closed;
                     entry.sess.srv_state = ScState::Closed;
                     return;
@@ -17199,6 +17236,10 @@ impl EngineDispatcher<'_> {
                 ContentEvalResult::SilentDrop(ttl) => {
                     let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
                     entry.sess.silent_drop_client(is_ipv6, ttl);
+                    entry.sess.strm.log.term.get_or_insert(*b"PR");
+                    // Counted on the frontend and, the backend being assigned now, on the
+                    // backend too (`HAProxy`: `sess->be_tgcounters->denied_req`).
+                    proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     entry.sess.cli_state = ScState::Closed;
                     entry.sess.srv_state = ScState::Closed;

@@ -85,10 +85,12 @@ fn an_http_backend_counts_a_silent_drop() {
     assert_eq!(counted(body, GET, "be", dreq), 1);
 }
 
-/// A TCP backend's `tcp-request content reject` and `silent-drop` close the client. Which
-/// proxy's `dreq` counts them is not asserted: `HAProxy` counts the frontend's (`f1 dreq 1`,
-/// `b1 dreq 0` in `show stat`), Alcyon the backend's, which is a separate defect.
-fn closes_the_client(rule: &str) -> bool {
+/// The client's end after a TCP backend's `tcp-request content {rule}`, and the
+/// frontend's and the backend's `dreq` counters. `HAProxy` sends the client an EOF on
+/// `reject` (its deny ends in `stream_abort`) and a reset on `silent-drop`, and counts
+/// `reject` on the frontend only, `silent-drop` on both proxies (measured in `show stat`:
+/// `reject` `fe dreq 1` / `be dreq 0`, `silent-drop` `fe dreq 1` / `be dreq 1`).
+fn backend_rule_close(rule: &str) -> (&'static str, u64, u64) {
     let body = format!(
         "frontend fe\n    mode tcp\n    bind @FE@\n    default_backend be\n\
          backend be\n    mode tcp\n    tcp-request content {rule}\n    server s 127.0.0.1:9\n"
@@ -98,16 +100,27 @@ fn closes_the_client(rule: &str) -> bool {
     let _ = c.write_all(b"x");
     c.set_nonblocking(true).expect("nonblocking");
     let mut buf = [0u8; 16];
+    let mut end = "none";
     common::drive_until(&mut engine, |_| match c.read(&mut buf) {
-        Ok(0) => true,
-        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
-        Ok(_) => false,
-    })
+        Ok(0) => {
+            end = "eof";
+            true
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {
+            end = if e.kind() == std::io::ErrorKind::ConnectionReset { "reset" } else { "error" };
+            true
+        }
+        _ => false,
+    });
+    let (fe_p, be_p) = (idx(&engine, "fe"), idx(&engine, "be"));
+    let fe_dreq = engine.proxies[fe_p].counters().denied_req.load(Ordering::Relaxed);
+    let be_dreq = engine.proxies[be_p].counters().denied_req.load(Ordering::Relaxed);
+    (end, fe_dreq, be_dreq)
 }
 
 #[test]
 fn a_tcp_backend_reject_closes_the_client() {
-    assert!(closes_the_client("reject"));
+    assert_eq!(backend_rule_close("reject"), ("eof", 1, 0), "reject: an EOF to the client, counted on the frontend only");
 }
 
 /// `silent-drop` sends the client nothing: what shows it ran is the frontend's session
@@ -125,6 +138,9 @@ fn a_tcp_backend_silent_drop_ends_the_session() {
         s.cum_conn.load(Ordering::Relaxed) == 1 && s.act_conn.load(Ordering::Relaxed) == 0
     });
     assert!(ended, "the session is still open");
+    let be_p = idx(&engine, "be");
+    assert_eq!(engine.proxies[p].counters().denied_req.load(Ordering::Relaxed), 1, "silent-drop counts the frontend");
+    assert_eq!(engine.proxies[be_p].counters().denied_req.load(Ordering::Relaxed), 1, "silent-drop counts the backend too, once assigned");
 }
 
 /// A retry whose own connect is refused at once ends the request: `HAProxy` answers 503 at
