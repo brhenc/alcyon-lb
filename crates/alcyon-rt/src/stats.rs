@@ -1036,7 +1036,7 @@ pub(crate) fn write_server_row(
     r.set("smax", c.smax.load(std::sync::atomic::Ordering::Relaxed).max(scur));
     r.set("slim", slim);
     r.set("stot", n.stot);
-    r.set("dresp", 0);
+    r.set("dresp", c.denied_resp.load(std::sync::atomic::Ordering::Relaxed));
     r.set("eresp", n.eresp);
     r.set("lbtot", n.lbtot);
     r.set("connect", n.connect);
