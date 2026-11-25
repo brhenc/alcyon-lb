@@ -537,6 +537,10 @@ pub struct Server {
     pub send_proxy: bool,
     /// Whether to prepend PROXY v2 header when forwarding to this server.
     pub send_proxy_v2: bool,
+    /// Port offset of a `+N`/`-N` server address (`SRV_F_MAPPORTS` with an offset): the
+    /// proxy connects to the client's destination port plus this. `0` for a fixed port or
+    /// no port. Declared here, in the padding before `weight`, so `Server` stays 184 bytes.
+    pub port_ofst: i32,
     /// Server load balancing weight.
     pub weight: Option<u32>,
     /// Server connection limit.
@@ -584,6 +588,7 @@ impl Default for Server {
             rise: None,
             send_proxy: false,
             send_proxy_v2: false,
+            port_ofst: 0,
             weight: None,
             maxconn: None,
             pool: None,
@@ -697,6 +702,7 @@ impl Server {
             rise: None,
             send_proxy: false,
             send_proxy_v2: false,
+            port_ofst: 0,
             weight: None,
             maxconn: None,
             pool: None,

@@ -943,6 +943,24 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     r.emit(out, fmt);
 }
 
+/// The `addr` column of a `show stat` row for a server whose address carries a port offset
+/// (`server s 127.0.0.1:+N` / `:-N`): `HAProxy` prints `svc_port` there through `%d`, so
+/// the column is the address with the offset, signed and without a `+`. Written into the
+/// row's string like every other column: no allocation.
+struct OffsetAddr {
+    ip: std::net::IpAddr,
+    ofst: i32,
+}
+
+impl std::fmt::Display for OffsetAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.ip {
+            std::net::IpAddr::V4(v4) => write!(f, "{}:{}", v4, self.ofst),
+            std::net::IpAddr::V6(v6) => write!(f, "[{}]:{}", v6, self.ofst),
+        }
+    }
+}
+
 pub(crate) fn write_server_row(
     out: &mut String,
     fmt: StatFormat,
@@ -1090,7 +1108,11 @@ pub(crate) fn write_server_row(
     // The stats page gives the address only under `stats show-legends` (`STAT_F_SHLGNDS`);
     // the CLI and the exporter always do.
     if !rmaint && legends {
-        r.set("addr", srv_addr);
+        if srv_addr.port() == 0 && proxy.srv_set().port_ofst_at(s_idx) != 0 {
+            r.set("addr", OffsetAddr { ip: srv_addr.ip(), ofst: proxy.srv_set().port_ofst_at(s_idx) });
+        } else {
+            r.set("addr", srv_addr);
+        }
     }
     r.default_untracked('S', proxy.mode == alcyon_config::Mode::Http, "");
     r.emit(out, fmt);

@@ -836,7 +836,16 @@ impl CliApplet {
                     let (s_idx, s) = (srv.index(), srv.name());
                     let rmaint = srv.rmaint();
                     let addr = srv.addr().filter(|_| !rmaint).map_or_else(|| "-".to_string(), |a| a.ip().to_string());
-                    let port = srv.addr().map_or_else(|| "-".to_string(), |a| a.port().to_string());
+                    // A server written with a port offset (`:+N`/`:-N`) carries the offset
+                    // in its `svc_port`, which `HAProxy` prints as an unsigned 32-bit number:
+                    // `-1000` is `4294966296`.
+                    let port = srv.addr().map_or_else(|| "-".to_string(), |a| {
+                        if a.port() == 0 && p.srv_set().port_ofst_at(s_idx) != 0 {
+                            (p.srv_set().port_ofst_at(s_idx) as u32).to_string()
+                        } else {
+                            a.port().to_string()
+                        }
+                    });
                     let raw = srv.raw_status();
                     let status = raw.map(ServerStatus::from);
                     // srv_op_state: 2 running, 0 stopped (a draining server still runs).

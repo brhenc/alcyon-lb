@@ -30,8 +30,9 @@ pub(crate) fn parse_server(
         ));
     }
     // No port is port 0: the server connects to the stream's destination port
-    // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt).
-    let (addr, is_quic, fqdn) = parse_server_addr(&tokens[2], Some(0))?;
+    // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt). A `+`/`-` port is the same
+    // thing with an offset, which `parse_server_addr` returns fourth.
+    let (addr, is_quic, fqdn, port_ofst) = parse_server_addr(&tokens[2], Some(0))?;
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
@@ -381,6 +382,7 @@ pub(crate) fn parse_server(
         rise,
         send_proxy,
         send_proxy_v2,
+        port_ofst,
         weight,
         maxconn,
         pool: {
@@ -972,7 +974,7 @@ fn parse_pool_purge_delay(tokens: &[Token], i: usize, who: Option<&str>) -> Resu
 /// addresses are not DNS-resolved.
 fn parse_socks4_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<SocketAddr, ConfigError> {
     let tok = server_kw_arg(tokens, i, who, "expects <addr>:<port> as argument.")?;
-    let (addr, is_quic, name) = parse_server_addr(tok, None)?;
+    let (addr, is_quic, name) = address::parse_socks4_addr(tok)?;
     if is_quic || name.is_some() {
         let prefix = server_keywords::server_prefix(who);
         return Err(ConfigError::new(
