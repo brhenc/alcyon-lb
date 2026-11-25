@@ -1541,10 +1541,23 @@ pub(crate) fn parse_srvtimeout(kw: &Token) -> Result<(), ConfigError> {
     ))
 }
 
+/// Where a `timeout` keyword applies, for the capability warning (`proxy_parse_timeout`,
+/// `src/proxy.c`): `client-fin` needs the frontend capability, `server-fin` the backend one.
+/// A `defaults` or `listen` section has both, so neither is warned there.
+pub(crate) enum TimeoutCap<'a> {
+    /// Both capabilities (a `defaults` or `listen` section): no capability warning.
+    Both,
+    /// A frontend: no backend capability, so `server-fin` is kept but warned as ignored.
+    Frontend(&'a str),
+    /// A backend: no frontend capability, so `client-fin` is kept but warned as ignored.
+    Backend(&'a str),
+}
+
 pub(crate) fn parse_timeout_directive(
     timeouts: &mut TimeoutConfig,
     tokens: &[Token],
     kw: &Token,
+    cap: &TimeoutCap,
 ) -> Result<(), ConfigError> {
     // `proxy_parse_timeout` (src/proxy.c), measured on 3.5-dev8: the word first, then the
     // value. `handshake` is in HAProxy's list and refused by it all the same.
@@ -1559,8 +1572,12 @@ pub(crate) fn parse_timeout_directive(
         "queue" => &mut timeouts.queue,
         "tunnel" => &mut timeouts.tunnel,
         "tarpit" => &mut timeouts.tarpit,
+        // `mode tcp`: once a side has sent its FIN, this replaces that side's I/O timeout
+        // (`sc_set_hcto`, `src/stconn.c`).
+        "client-fin" => &mut timeouts.client_fin,
+        "server-fin" => &mut timeouts.server_fin,
         // HAProxy's, which Alcyon has no use for: refused rather than dropped (T240).
-        "client-fin" | "server-fin" | "client-hs" => &mut None,
+        "client-hs" => &mut None,
         _ => {
             return Err(ConfigError::new(
                 kw.line,
@@ -1592,8 +1609,21 @@ pub(crate) fn parse_timeout_directive(
             format!("'timeout {target}' : unexpected extra argument '{}' after value '{}'.", extra.text, value.text),
         ));
     }
-    if matches!(target, "client-fin" | "server-fin" | "client-hs") {
+    if target == "client-hs" {
         return Err(ConfigError::new(kw.line, kw.col, format!("'timeout {target}' is not implemented in Alcyon")));
+    }
+    // `proxy_parse_timeout`: a timeout that needs a capability the section lacks is kept but
+    // warned as ignored. `client-fin` needs the frontend capability, `server-fin` the backend
+    // one; a `defaults`/`listen` section has both, so neither is warned there.
+    if let TimeoutCap::Backend(name) = cap {
+        if target == "client-fin" {
+            warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &format!("'timeout client-fin' will be ignored because backend '{name}' has no frontend capability"));
+        }
+    }
+    if let TimeoutCap::Frontend(name) = cap {
+        if target == "server-fin" {
+            warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &format!("'timeout server-fin' will be ignored because frontend '{name}' has no backend capability"));
+        }
     }
     *slot = Some(dur);
     Ok(())
@@ -1924,6 +1954,26 @@ pub(crate) fn validate_config(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
 ) -> Result<(), ConfigError> {
+    // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
+    // Alcyon does not implement; a mode-http proxy that sets or inherits either is refused.
+    for (mode, timeouts) in frontends
+        .iter()
+        .map(|f| (f.mode, &f.timeouts))
+        .chain(backends.iter().map(|b| (b.mode, &b.timeouts)))
+        .chain(listens.iter().map(|l| (l.mode, &l.timeouts)))
+    {
+        if mode != Mode::Http {
+            continue;
+        }
+        if timeouts.client_fin.is_some() || timeouts.server_fin.is_some() {
+            let which = if timeouts.client_fin.is_some() { "client-fin" } else { "server-fin" };
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("'timeout {which}' is implemented for 'mode tcp' only in Alcyon"),
+            ));
+        }
+    }
     // `quic` is a mux for HTTP: `src/cfgparse-listen.c` refuses it on a TCP-mode frontend.
     let mut quic_alerts = Vec::new();
     for f in frontends.iter().filter(|f| f.mode != Mode::Http) {
