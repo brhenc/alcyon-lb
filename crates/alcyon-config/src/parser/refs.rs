@@ -8,8 +8,8 @@
 
 use super::ConfigError;
 use crate::ast::{
-    BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, ListenSection, ProxyKind, TcpReqConnAction, TcpReqConnRule,
-    TcpReqContentAction, TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, UseBackendRule,
+    BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, ListenSection, ProxyKind,
+    TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, UseBackendRule,
 };
 
 /// What the checks read of one proxy, whatever its kind.
@@ -30,6 +30,7 @@ fn tracks<'a>(
     session: &'a [TcpReqSessionRule],
     content: &'a [TcpReqContentRule],
     http: &'a [HttpReqRule],
+    http_res: &'a [HttpResRule],
 ) -> Vec<(u8, Option<&'a str>, Option<u32>)> {
     // The line tells a rule written here from a copy of one written in a `defaults`, which
     // the `defaults` is answerable for. A `tcp-request connection` or `session` rule keeps
@@ -67,6 +68,14 @@ fn tracks<'a>(
             _ => {}
         }
     }
+    for r in http_res {
+        match &r.action {
+            HttpResAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), Some(r.line))),
+            HttpResAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), Some(r.line))),
+            HttpResAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), Some(r.line))),
+            _ => {}
+        }
+    }
     out
 }
 
@@ -101,7 +110,7 @@ pub(crate) fn validate_references(
                         is_backend: true,
                         default_backend: p.default_backend.as_deref(),
                         use_backends: &p.use_backends,
-                        tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules),
+                        tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
                     }
                 }
@@ -113,7 +122,7 @@ pub(crate) fn validate_references(
                         is_backend: false,
                         default_backend: p.default_backend.as_deref(),
                         use_backends: &p.use_backends,
-                        tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules),
+                        tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
                     }
                 }
@@ -125,7 +134,7 @@ pub(crate) fn validate_references(
                         is_backend: true,
                         default_backend: None,
                         use_backends: &[],
-                        tracks: tracks(&[], &[], &p.tcp_req_content_rules, &p.http_req_rules),
+                        tracks: tracks(&[], &[], &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
                     }
                 }
@@ -146,7 +155,7 @@ pub(crate) fn validate_references(
         let Some(name) = d.name.as_deref() else { continue };
         // A `defaults` cannot inherit another one that defines rules (the parse refuses it),
         // so every rule seen here was written in this section.
-        for (n, table, line) in tracks(&d.tcp_req_conn_rules, &d.tcp_req_session_rules, &d.tcp_req_content_rules, &d.http_req_rules) {
+        for (n, table, line) in tracks(&d.tcp_req_conn_rules, &d.tcp_req_session_rules, &d.tcp_req_content_rules, &d.http_req_rules, &d.http_res_rules) {
             if let Some(l) = line {
                 inherited.push((l, n));
             }

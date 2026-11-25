@@ -14885,7 +14885,10 @@ impl EngineDispatcher<'_> {
                     }
                     outcome
                 };
-                let run = |vars: &mut VarStore, log: Option<&mut dyn FnMut()>| {
+                // The stream's slots, for the list's stick-counter actions; the list runs
+                // from the response, where the request side is past.
+                let sc = Some(ScCtx { proxies, tracked: &mut entry.sess.tracked_sc, stick: &stick, px_idx: px });
+                let run = |vars: &mut VarStore, log: Option<&mut dyn FnMut()>, sc: Option<ScCtx>| {
                     run_res_rules(
                         rules,
                         &proxies[px].acls,
@@ -14896,6 +14899,7 @@ impl EngineDispatcher<'_> {
                         registry,
                         vars,
                         Some(ResWait { start, check: &mut check }),
+                        sc,
                         log,
                     )
                 };
@@ -14905,9 +14909,9 @@ impl EngineDispatcher<'_> {
                     // stream held at this rule.
                     let log_level = entry.sess.strm.log.log_level;
                     let mut log = || points.push(DoLogPoint::here(alcyon_config::ast::logging::LogProfileStepKind::HttpRes, res_uses_log_level, log_level));
-                    run(&mut entry.sess.strm.vars, Some(&mut log))
+                    run(&mut entry.sess.strm.vars, Some(&mut log), sc)
                 } else {
-                    run(&mut entry.sess.strm.vars, None)
+                    run(&mut entry.sess.strm.vars, None, sc)
                 };
                 match flow {
                     Err(stop) => {
@@ -19311,6 +19315,20 @@ struct ResWait<'a> {
     check: &'a mut dyn FnMut(usize, u32, u32) -> BodyWait,
 }
 
+/// The stream's stick counters, for the `http-response` stick-counter actions (`sc-inc-gpc*`,
+/// `sc-set-gpt*`, `track-sc*`), which run from the response rule list instead of the request
+/// one: the tables, the slots the actions read and write, and the view the fetches of this
+/// pass read the slots through, kept current by [`StickView::track`]. `None` on the lists
+/// that have no stream here.
+struct ScCtx<'a> {
+    proxies: &'a crate::table::Table,
+    tracked: &'a mut [Option<(usize, StickKey)>; 3],
+    stick: &'a StickView<'a>,
+    /// The proxy the list belongs to: the table a `track-sc` without `table <name>` names
+    /// (`check_trk_action`: `px->table`; the load check refuses a list whose proxy has none).
+    px_idx: usize,
+}
+
 /// An entry of a response rule list: a [`ResOp`] on the response head, or -- `capture` only
 /// being in `http-response` -- a sample (a fetch expression) written to a capture slot.
 #[derive(Clone, Copy)]
@@ -19328,6 +19346,19 @@ enum ResRule<'a> {
     SetLogLevel(i8),
     /// `set-nice <n>`: the caller sets the session task's nice when the list is done.
     SetNice(i16),
+    /// `sc-inc-gpc0(<n>)` / `sc-inc-gpc1(<n>)`: increment counter `n` of the entry the slot tracks.
+    ScIncGpc0(u8),
+    ScIncGpc1(u8),
+    /// `sc-set-gpt0(<n>) <value|expr>`: set tag 0, to the parsed value or the expression's.
+    ScSetGpt0(u8, &'a str, Option<&'a Expr>),
+    /// `sc-inc-gpc(<i>,<n>)`: increment counter `i` of the `gpc(i)` array, in slot `n`'s entry.
+    ScIncGpc(usize, u8),
+    /// `sc-add-gpc(<i>,<n>) <value|expr>` and `sc-set-gpt(<i>,<n>) <value|expr>`.
+    ScAddGpc(usize, u8, &'a str, Option<&'a Expr>),
+    ScSetGpt(usize, u8, &'a str, Option<&'a Expr>),
+    /// `track-sc<n> <expr> [table <name>]`: bind slot `n` where it is free; the key expression,
+    /// compiled, and the table's name.
+    TrackSc(u8, Option<&'a Expr>, Option<&'a str>),
 }
 
 /// The `at_least` a [`ResWait`] check is called with for a `pause` rule: its `time_ms` is
@@ -19352,6 +19383,15 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
             alcyon_config::HttpResAction::DoLog => return ResRule::DoLog,
+            alcyon_config::HttpResAction::ScIncGpc0 { sc } => return ResRule::ScIncGpc0(*sc),
+            alcyon_config::HttpResAction::ScIncGpc1 { sc } => return ResRule::ScIncGpc1(*sc),
+            alcyon_config::HttpResAction::ScSetGpt0 { sc, expr } => return ResRule::ScSetGpt0(*sc, expr, rc.expr.as_ref()),
+            alcyon_config::HttpResAction::ScIncGpc { idx, sc } => return ResRule::ScIncGpc(*idx, *sc),
+            alcyon_config::HttpResAction::ScAddGpc { idx, sc, expr } => return ResRule::ScAddGpc(*idx, *sc, expr, rc.expr.as_ref()),
+            alcyon_config::HttpResAction::ScSetGpt { idx, sc, expr } => return ResRule::ScSetGpt(*idx, *sc, expr, rc.expr.as_ref()),
+            alcyon_config::HttpResAction::TrackSc0 { table, .. } => return ResRule::TrackSc(0, rc.expr.as_ref(), table.as_deref()),
+            alcyon_config::HttpResAction::TrackSc1 { table, .. } => return ResRule::TrackSc(1, rc.expr.as_ref(), table.as_deref()),
+            alcyon_config::HttpResAction::TrackSc2 { table, .. } => return ResRule::TrackSc(2, rc.expr.as_ref(), table.as_deref()),
         })
     }
 
@@ -20018,11 +20058,12 @@ fn run_res_rules<'a, 'c>(
     registry: &Registry,
     vars: &mut VarStore,
     wait: Option<ResWait<'_>>,
+    sc: Option<ScCtx<'_>>,
     do_log: Option<&mut dyn FnMut()>,
 ) -> Result<Option<usize>, ResStop> {
     // In place, not a copy of the context per rule (S7).
     let prev = ctx.acls.replace(acls);
-    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, vars, wait, do_log);
+    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, vars, wait, sc, do_log);
     ctx.acls = prev;
     flow
 }
@@ -20038,6 +20079,7 @@ fn run_res_rules_in<'a>(
     registry: &Registry,
     vars: &mut VarStore,
     mut wait: Option<ResWait<'_>>,
+    mut sc: Option<ScCtx<'_>>,
     mut do_log: Option<&mut dyn FnMut()>,
 ) -> Result<Option<usize>, ResStop> {
     let (status, status_msg) = head;
@@ -20083,6 +20125,69 @@ fn run_res_rules_in<'a>(
                 // The caller sets the task's nice once the list is done; nothing in the
                 // list reads it, so the order does not show.
                 PENDING_NICE.set(Some(n));
+                continue;
+            }
+            // The stick-counter actions, run on the response. Nothing tracked, no slot bound
+            // or table without the counter, the rule is a no-op (`action_inc_gpc`).
+            ResRule::ScIncGpc0(ctr) => {
+                if let Some(c) = sc.as_ref() {
+                    sc_gpc_rule(c.proxies, c.tracked, ctr, Gpc::Zero, GpcOp::Inc);
+                }
+                continue;
+            }
+            ResRule::ScIncGpc1(ctr) => {
+                if let Some(c) = sc.as_ref() {
+                    sc_gpc_rule(c.proxies, c.tracked, ctr, Gpc::One, GpcOp::Inc);
+                }
+                continue;
+            }
+            ResRule::ScSetGpt0(ctr, val, expr) => {
+                let Some(c) = sc.as_ref() else { continue };
+                sc_gpc_rule(c.proxies, c.tracked, ctr, Gpc::Zero, GpcOp::SetTag(resolve_gpt0_val(val, expr, registry, ctx)));
+                continue;
+            }
+            ResRule::ScIncGpc(idx, ctr) => {
+                if let Some(c) = sc.as_ref() {
+                    sc_gpc_rule(c.proxies, c.tracked, ctr, Gpc::Idx(idx), GpcOp::Inc);
+                }
+                continue;
+            }
+            ResRule::ScAddGpc(idx, ctr, val, expr) => {
+                let Some(c) = sc.as_ref() else { continue };
+                sc_gpc_rule(c.proxies, c.tracked, ctr, Gpc::Idx(idx), GpcOp::Add(u64::from(resolve_gpt0_val(val, expr, registry, ctx))));
+                continue;
+            }
+            ResRule::ScSetGpt(idx, ctr, val, expr) => {
+                let Some(c) = sc.as_ref() else { continue };
+                sc_gpc_rule(c.proxies, c.tracked, ctr, Gpc::Idx(idx), GpcOp::SetTag(resolve_gpt0_val(val, expr, registry, ctx)));
+                continue;
+            }
+            ResRule::TrackSc(slot, expr, table) => {
+                let slot = usize::from(slot);
+                let Some(c) = sc.as_mut() else { continue };
+                // `http_action_track_sc`: a slot that already tracks (bound by an
+                // `http-request` rule or an earlier one here) keeps its entry. Only a free
+                // slot is bound, and the request is counted there once -- with the error or
+                // failure the response carries, because the count the request side does when
+                // the response comes is already past.
+                if c.tracked[slot].is_none() {
+                    let t_idx = table.map_or(c.px_idx, |t| c.proxies.iter().position(|p| p.name == t).unwrap_or(c.px_idx));
+                    let t = c.proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
+                    if let (Some(k), Some(t)) = (resolve_stick_key(expr, registry, ctx, t), t) {
+                        track_http_slot(c.proxies, c.tracked, slot, t_idx, k.clone());
+                        c.stick.track(slot, t_idx, &k);
+                        let (is_err, is_fail) = response_class(*status);
+                        let _ = t.update_entry(&k, |data| {
+                            data.count_request();
+                            if is_err {
+                                data.count_err();
+                            }
+                            if is_fail {
+                                data.count_fail();
+                            }
+                        });
+                    }
+                }
                 continue;
             }
             ResRule::Capture(expr, id) => {
@@ -20170,7 +20275,7 @@ fn eval_after_res_rules<'c>(
         // `http-after-response capture` writes the frontend's slots, whichever proxy the rule is in.
         let fe_slots = &proxies[fe_idx].res_capture_slots;
         let caps = res_caps.as_deref_mut().filter(|_| !fe_slots.is_empty()).map(|c| (c, &fe_slots[..]));
-        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, vars, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()))?;
+        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, vars, None, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()))?;
     }
     Ok(())
 }

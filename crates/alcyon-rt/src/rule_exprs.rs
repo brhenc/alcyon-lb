@@ -418,8 +418,14 @@ fn res_set_var<'a>(name: &str, fmt: &'a str) -> Exprs<'a> {
 fn http_res(a: &HttpResAction) -> Exprs<'_> {
     match a {
         HttpResAction::SetHeader { name, fmt } => res_set_var(name, fmt),
+        HttpResAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
+        HttpResAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
+        HttpResAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
         HttpResAction::Capture { expr, .. } => vec![("capture".into(), expr, false)],
         HttpResAction::Pause { expr: Some(expr), .. } => vec![("pause".into(), expr, false)],
+        HttpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
+        HttpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
+        HttpResAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
         _ => Vec::new(),
     }
 }

@@ -4,7 +4,8 @@
 use crate::HeadersBinOp;
 use super::{
     args_end, parse_acl_condition_from_tokens, parse_error_body_args,
-    parse_gpc_array_action, parse_sc_counter_action, parse_u16, ConfigError, ErrorPageSource,
+    parse_gpc_array_action, parse_sc_counter_action, parse_sc_counter_action_oracle, parse_u16,
+    ConfigError, ErrorPageSource,
     AclCondition, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
     HttpResRule, LogLevel, RedirectCookie, RedirectKind, RedirectRule, RetriesValue, Token,
 };
@@ -302,11 +303,16 @@ fn sc_value_and_cond(tokens: &[Token], kw: &str, act_token: &Token) -> Result<(S
     one_arg_and_cond(tokens, kw, act_token)
 }
 
-/// `parse_gpc_array_action` with `http-request`'s wording: the rule is named and the text ends
+/// `parse_gpc_array_action` with the list's wording: the rule is named and the text ends
 /// with a full stop.
-fn http_gpc_action(act_str: &str, prefix: &str, act_token: &Token) -> Result<Option<(usize, u8)>, ConfigError> {
+fn http_gpc_action(
+    act_str: &str,
+    prefix: &str,
+    act_token: &Token,
+    list: &str,
+) -> Result<Option<(usize, u8)>, ConfigError> {
     parse_gpc_array_action(act_str, prefix, act_token).map_err(|mut e| {
-        e.message = format!("error detected while parsing 'http-request {act_str}' rule : {}.", e.message);
+        e.message = format!("error detected while parsing '{list} {act_str}' rule : {}.", e.message);
         e
     })
 }
@@ -608,15 +614,15 @@ fn parse_http_req_rule_at(
         // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
         rules.push(HttpReqRule { action: HttpReqAction::ScSetGpt0 { sc, expr }, cond, line: 0 });
-    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-inc-gpc", act_token)? {
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-inc-gpc", act_token, "http-request")? {
         let cond = expect_cond_at(tokens, 2, act_token)?;
         rules.push(HttpReqRule { action: HttpReqAction::ScIncGpc { idx, sc }, cond, line: 0 });
-    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-add-gpc", act_token)? {
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-add-gpc", act_token, "http-request")? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-request", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
         rules.push(HttpReqRule { action: HttpReqAction::ScAddGpc { idx, sc, expr }, cond, line: 0 });
-    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-set-gpt", act_token)? {
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-set-gpt", act_token, "http-request")? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-request", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
@@ -1538,6 +1544,83 @@ fn parse_http_res_rule_at(
     } else if act_str == "set-nice" {
         let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token)?;
         rules.push(HttpResRule { action: HttpResAction::SetNice(nice), cond, line: 0 });
+    } else if act_str.starts_with("track-sc") {
+        // `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`: `HAProxy` registers
+        // the action by prefix, so any number of digits is read; an out-of-range one is
+        // refused by its message (`cfg_parse_track_sc_num`).
+        let num = &act_str["track-sc".len()..];
+        let digits = num.bytes().take_while(u8::is_ascii_digit).count();
+        let sc: u8 = if digits < num.len() {
+            // `cfg_parse_track_sc_num`: a non-digit after the leading digits refuses the
+            // whole remainder, digits included.
+            return Err(ConfigError::new(
+                act_token.line,
+                act_token.col,
+                format!("Wrong track-sc number '{num}'."),
+            ));
+        } else if num.is_empty() {
+            0
+        } else {
+            // `read_uint64` saturates at u64 max, past which the number exceeds 2.
+            let n: u64 = num.parse().unwrap_or(u64::MAX);
+            if n > 2 {
+                return Err(ConfigError::new(
+                    act_token.line,
+                    act_token.col,
+                    format!("{n} track-sc number exceeding 2 (tune.stick-counters-1) value"),
+                ));
+            }
+            n as u8
+        };
+        if tokens.len() < 3 {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("error detected while parsing 'http-response {act_str}' rule : missing fetch method."),
+            ));
+        }
+        let (expr, table, cond_start) = super::rules_tcp::parse_track_sc_args(tokens, 2, &|t| {
+            ConfigError::new(
+                t.line,
+                t.col,
+                format!("'http-response {act_str}' expects either 'if' or 'unless' followed by a condition but found '{}'.", t.text),
+            )
+        })?;
+        let cond = if let Some(idx) = cond_start {
+            parse_acl_condition_from_tokens(&tokens[idx..])?
+        } else {
+            None
+        };
+        let action = match sc {
+            1 => HttpResAction::TrackSc1 { expr, table },
+            2 => HttpResAction::TrackSc2 { expr, table },
+            _ => HttpResAction::TrackSc0 { expr, table },
+        };
+        rules.push(HttpResRule { action, cond, line: 0 });
+    } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-inc-gpc0", act_token)? {
+        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
+        rules.push(HttpResRule { action: HttpResAction::ScIncGpc0 { sc }, cond, line: 0 });
+    } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-inc-gpc1", act_token)? {
+        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
+        rules.push(HttpResRule { action: HttpResAction::ScIncGpc1 { sc }, cond, line: 0 });
+    } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-set-gpt0", act_token)? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
+        // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpResRule { action: HttpResAction::ScSetGpt0 { sc, expr }, cond, line: 0 });
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-inc-gpc", act_token, "http-response")? {
+        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
+        rules.push(HttpResRule { action: HttpResAction::ScIncGpc { idx, sc }, cond, line: 0 });
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-add-gpc", act_token, "http-response")? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
+        // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpResRule { action: HttpResAction::ScAddGpc { idx, sc, expr }, cond, line: 0 });
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-set-gpt", act_token, "http-response")? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
+        // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpResRule { action: HttpResAction::ScSetGpt { idx, sc, expr }, cond, line: 0 });
     } else {
         return Err(ConfigError::new(
             act_token.line,

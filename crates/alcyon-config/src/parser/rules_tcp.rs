@@ -685,6 +685,27 @@ pub(crate) fn parse_sc_counter_action(
     prefix: &str,
     act_tok: &Token,
 ) -> Result<Option<u8>, ConfigError> {
+    parse_sc_counter_inner(act_str, prefix, act_tok, false)
+}
+
+/// The same action on the `http-response` list: `HAProxy` reports an out-of-range track ID
+/// with its own messages there (`invalid stick table track ID. The max allowed ID is 2
+/// (tune.stick-counters)` for `sc-inc-gpc0`/`sc-inc-gpc1`, and `invalid stick table track ID
+/// '<action>'. The max allowed ID is 2` for `sc-set-gpt0`).
+pub(crate) fn parse_sc_counter_action_oracle(
+    act_str: &str,
+    prefix: &str,
+    act_tok: &Token,
+) -> Result<Option<u8>, ConfigError> {
+    parse_sc_counter_inner(act_str, prefix, act_tok, true)
+}
+
+fn parse_sc_counter_inner(
+    act_str: &str,
+    prefix: &str,
+    act_tok: &Token,
+    oracle: bool,
+) -> Result<Option<u8>, ConfigError> {
     if act_str == prefix {
         return Ok(Some(0));
     }
@@ -712,11 +733,16 @@ pub(crate) fn parse_sc_counter_action(
             )
         })?;
         if val > 2 {
-            return Err(ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("stick counter index must be 0, 1, or 2 in <{act_str}>"),
-            ));
+            let msg = if oracle {
+                if prefix == "sc-set-gpt0" {
+                    format!("invalid stick table track ID '{act_str}'. The max allowed ID is 2")
+                } else {
+                    "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)".to_string()
+                }
+            } else {
+                format!("stick counter index must be 0, 1, or 2 in <{act_str}>")
+            };
+            return Err(ConfigError::new(act_tok.line, act_tok.col, msg));
         }
         return Ok(Some(val));
     }
