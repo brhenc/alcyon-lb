@@ -515,6 +515,21 @@ const NUMERIC: &[Alias] = &[
     Alias::SrvQueue,
 ];
 
+/// The aliases rendered as variable text (`LOG_VARTEXT`, and `LOG_STRARRAY` for the lists):
+/// on an encoded line they write their own quotes and CBOR chunks, which differ per
+/// encoding, so they go to the output directly instead of as the value a plain line
+/// writes: an empty `%ID` is `""` in JSON, not the null an empty plain render would
+/// become, and `%hr` is one indefinite-length CBOR text, not a definite-length one.
+const ENC_VARTEXT: &[Alias] = &[
+    Alias::UniqueId,
+    Alias::SslCipher,
+    Alias::SslVersion,
+    Alias::HdrReq,
+    Alias::HdrRes,
+    Alias::HdrReqList,
+    Alias::HdrResList,
+];
+
 /// The timer fetches that read the stream's logs (`smp_fetch_reX_timers`,
 /// `smp_fetch_txn_timers`, `smp_fetch_conn_timers`): a format carrying one needs the
 /// stream in its context.
@@ -1024,7 +1039,12 @@ impl LogFormat {
                     }
                 }
                 Value::Alias(a) => {
-                    if o.encoded() {
+                    let cast = named.as_ref().map_or(Cast::Same, |n| n.cast);
+                    // A variable-text alias writes its own quotes and CBOR chunks on an
+                    // encoded line, so it goes to the output directly: an empty `%ID` is
+                    // `""` in JSON, not the null an empty plain render would become, and
+                    // `%hr` is one indefinite-length CBOR text, not a definite-length one.
+                    if o.encoded() && !(cast == Cast::Same && ENC_VARTEXT.contains(&a)) {
                         // The value as the plain format writes it, then as the encoding carries it:
                         // a number for the aliases that are one, a string for the others.
                         let mut plain = Out(Vec::new());
@@ -1035,7 +1055,7 @@ impl LogFormat {
                         };
                         match value {
                             Sample::Bin(b) if b.is_empty() => {}
-                            v => sample_encoded(out, &v, o, named.as_ref().map_or(Cast::Same, |n| n.cast), false),
+                            v => sample_encoded(out, &v, o, cast, false),
                         }
                     } else {
                         // Each renderer applies `+E` to the value and `+Q` around it, in that
@@ -1330,6 +1350,119 @@ fn text<S: AsRef<[u8]> + ?Sized>(out: &mut Out, s: Option<&S>, o: Opts) {
     }
 }
 
+/// `lf_text_len`: the value of `%ID`, `%sslc` and `%sslv`. An empty or absent text is `""`
+/// quoted or JSON, `-` when mandatory, and nothing in CBOR, where an empty text writes no
+/// item at all (the node turns the value into the null).
+fn lf_text<S: AsRef<[u8]> + ?Sized>(out: &mut Out, s: Option<&S>, o: Opts) {
+    let s = s.map_or(&b""[..], AsRef::as_ref);
+    if s.is_empty() {
+        if o.json || o.quote {
+            out.push_str("\"\"");
+        } else if o.mandatory && !o.cbor {
+            out.push('-');
+        }
+        return;
+    }
+    text(out, Some(s), o);
+}
+
+/// `LOG_VARTEXT_START`: open a variable text — an indefinite-length CBOR text, or a quote
+/// when quoted or JSON.
+fn vartext_start(out: &mut Out, o: Opts) {
+    if o.cbor {
+        cbor_put(out, &[0x7F], o.bin);
+    } else if o.json || o.quote {
+        out.push('"');
+    }
+}
+
+/// `LOG_VARTEXT_END`: close a variable text.
+fn vartext_end(out: &mut Out, o: Opts) {
+    if o.cbor {
+        cbor_put(out, &[0xFF], o.bin);
+    } else if o.json || o.quote {
+        out.push('"');
+    }
+}
+
+/// `LOGCHAR`: one character of a variable text; in CBOR, a one-byte text chunk.
+fn lfchar(out: &mut Out, c: u8, o: Opts) {
+    if o.cbor {
+        cbor_head(out, 0x60, 1, o.bin);
+        cbor_put(out, &[c], o.bin);
+    } else {
+        out.0.push(c);
+    }
+}
+
+/// `LOG_STRARRAY_START`: open the list a `%hrl`-like value is.
+fn strarray_open(out: &mut Out, o: Opts) {
+    if o.json {
+        out.push('[');
+    } else if o.cbor {
+        cbor_put(out, &[0x9F], o.bin);
+    }
+}
+
+/// `LOG_STRARRAY_NEXT`: the separator between the list's elements.
+fn strarray_next(out: &mut Out, o: Opts) {
+    if o.cbor {
+        // an indefinite-length array has no separator
+    } else if o.json {
+        out.push_str(", ");
+    } else {
+        out.push(' ');
+    }
+}
+
+/// `LOG_STRARRAY_END`: close the list.
+fn strarray_close(out: &mut Out, o: Opts) {
+    if o.json {
+        out.push(']');
+    } else if o.cbor {
+        cbor_put(out, &[0xFF], o.bin);
+    }
+}
+
+/// `lf_encode_string` for a captured value, as `%hr` and `%hrl` write it inside a variable
+/// text: `#XX` for the bytes of `hdr_encode_map`. In JSON a backslash before `\` (the map
+/// takes `"` first); in CBOR a run of unescaped bytes is one text chunk and each escaped
+/// byte a three-byte `#XX` text chunk (`_lf_encode_bytes` with `in_text`); on a text line
+/// `+E` escapes it like any value.
+fn cap_value(out: &mut Out, s: &[u8], o: Opts) {
+    if o.cbor {
+        let mut i = 0;
+        while i < s.len() {
+            if !hdr_escaped(s[i]) {
+                let start = i;
+                while i < s.len() && !hdr_escaped(s[i]) {
+                    i += 1;
+                }
+                cbor_head(out, 0x60, (i - start) as u64, o.bin);
+                cbor_put(out, &s[start..i], o.bin);
+            } else {
+                let b = s[i];
+                i += 1;
+                cbor_head(out, 0x60, 3, o.bin);
+                let hex = b"0123456789ABCDEF";
+                cbor_put(out, &[b'#', hex[(b >> 4) as usize], hex[(b & 0xF) as usize]], o.bin);
+            }
+        }
+    } else if o.json {
+        for &c in s {
+            if hdr_escaped(c) {
+                let _ = write!(out, "#{c:02X}");
+            } else if c == b'\\' {
+                out.push_str("\\\\");
+            } else {
+                out.0.push(c);
+            }
+        }
+    } else {
+        encoded(out, s, hdr_escaped, Opts { quote: false, ..o });
+    }
+}
+
 /// `lf_ip`: the address as text, so `+Q` quotes it (and a missing one is `""` quoted or `-`);
 /// `+X` is raw hex, never quoted.
 fn ip(out: &mut Out, a: Option<SocketAddr>, o: Opts) {
@@ -1502,7 +1635,7 @@ fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static 
         // A value that is not there is `-` in a log line and nothing in a rule's format (T455).
         Alias::CookieClient | Alias::CookieServer => text(out, Some(if o.mandatory { "-" } else { "" }), o),
         Alias::Hostname => text(out, Some(d.hostname), o),
-        Alias::UniqueId => text(out, Some(d.unique_id.unwrap_or(if o.mandatory { "-" } else { "" })), o),
+        Alias::UniqueId => lf_text(out, d.unique_id, o),
         Alias::Status => int(out, d.status),
         Alias::DateGmt => date_zone(out, Civil::at(d.accept_date.0, 0)),
         Alias::DateLocal => date_zone(out, Civil::local(d.accept_date.0)),
@@ -1608,36 +1741,47 @@ fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static 
                 out.push(char::from(*c));
             }
         }
-        Alias::SslCipher => text(out, Some(d.ssl_cipher.unwrap_or(if o.mandatory { "-" } else { "" })), o),
-        Alias::SslVersion => text(out, Some(d.ssl_version.unwrap_or(if o.mandatory { "-" } else { "" })), o),
+        Alias::SslCipher => lf_text(out, d.ssl_cipher, o),
+        Alias::SslVersion => lf_text(out, d.ssl_version, o),
+        // `%hr`/`%hs` are one variable text: the braces and separators are `LOGCHAR`,
+        // each captured value `lf_encode_string`. The wrapper quotes the whole text when
+        // quoted or JSON, and is one indefinite-length CBOR text built a byte at a time.
         Alias::HdrReq | Alias::HdrRes => {
             let caps = if a == Alias::HdrReq { d.req_captures } else { d.res_captures };
             if let Some(caps) = caps.filter(|c| !c.is_empty()) {
-                out.push('{');
+                vartext_start(out, o);
+                lfchar(out, b'{', o);
                 for (n, c) in caps.iter().enumerate() {
                     if n > 0 {
-                        out.push('|');
+                        lfchar(out, b'|', o);
                     }
                     if let Some(c) = c {
-                        encoded(out, c, hdr_escaped, Opts { quote: false, ..o });
+                        cap_value(out, c, o);
                     }
                 }
-                out.push('}');
+                lfchar(out, b'}', o);
+                vartext_end(out, o);
             }
         }
+        // `%hrl`/`%hsl` are an array of variable texts: a list separator between them,
+        // each element a variable text, and a missing capture a `-` unless quoted.
         Alias::HdrReqList | Alias::HdrResList => {
             let caps = if a == Alias::HdrReqList { d.req_captures } else { d.res_captures };
             if let Some(caps) = caps.filter(|c| !c.is_empty()) {
+                strarray_open(out, o);
                 for (n, c) in caps.iter().enumerate() {
                     if n > 0 {
-                        out.push(' ');
+                        strarray_next(out, o);
                     }
+                    vartext_start(out, o);
                     match c {
-                        Some(c) => encoded(out, c, hdr_escaped, o),
-                        None if o.quote => out.push_str("\"\""),
-                        None => out.push('-'),
+                        Some(c) => cap_value(out, c, o),
+                        None if !o.quote => lfchar(out, b'-', o),
+                        None => {}
                     }
+                    vartext_end(out, o);
                 }
+                strarray_close(out, o);
             }
         }
         Alias::Req => encoded(out, d.request_line.unwrap_or("<BADREQ>").as_bytes(), url_escaped, o),
