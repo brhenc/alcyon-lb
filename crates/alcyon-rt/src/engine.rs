@@ -4143,14 +4143,26 @@ fn stream_log_level_override(log_level: i8) -> Option<LogLevel> {
 #[inline(never)]
 fn stream_log_line(entry: &SessionEntry, proxies: &crate::table::Table, pid: u32) -> Option<(Vec<u8>, u32, bool, LogLevel)> {
     let fe = &proxies[entry.proxy_idx];
+    // `asap_done` means this stream's line already went out early -- with its response
+    // head or its connect, a `log-format` no alias of which waits for the transfer's end,
+    // or under `option logasap`. `HAProxy`'s `strm_log` writes a line only while the
+    // stream's `logwait` is set, and the early line zeroed it: the close's line would be
+    // its duplicate.
+    if fe.log_target_idx.is_empty() || entry.sess.strm.log.asap_done {
+        return None;
+    }
+    stream_log_line_unchecked(entry, proxies, pid)
+}
+
+#[cold]
+#[inline(never)]
+fn stream_log_line_unchecked(entry: &SessionEntry, proxies: &crate::table::Table, pid: u32) -> Option<(Vec<u8>, u32, bool, LogLevel)> {
+    let fe = &proxies[entry.proxy_idx];
     // A request the mux refused (400, 408, 501: `<BADREQ>`) never became a stream, and
     // `HAProxy` logs it with `error-log-format` when there is one (`_sess_log`, not
     // embryonic), whatever the `log-format`.
     let refused = entry.sess.mode == Mode::Http && entry.sess.strm.log.request.is_none();
     let fmt = fe.error_log_format().filter(|_| refused).or(fe.log_format.as_deref())?;
-    if fe.log_target_idx.is_empty() || entry.sess.strm.log.asap_done {
-        return None;
-    }
     // `abort_keep_alive` clears the stream's log (`logwait`, `level`): the client retries,
     // and the retry is the request that gets logged (T229).
     if entry.sess.strm.txn.as_ref().is_some_and(|t| t.keepalive_lost) {
@@ -4278,6 +4290,28 @@ fn set_stream_log(entry: &mut SessionEntry, proxies: &crate::table::Table, pid: 
     let fe = &proxies[entry.proxy_idx];
     if fe.step_log_flags & STEP_LOG_STREAM_LINE != 0 {
         set_stream_log_line(entry, proxies, fe, pid);
+    }
+    leave_backend(entry, proxies);
+}
+
+/// The transaction's early line: a `log-format` no alias of which waits for the transfer's
+/// end (`LW_BYTES`), or `option logasap`, sends it with the response head (`mode http`;
+/// `http_process_res_common`) instead of the close. `asap_done` is set before the render,
+/// so the line's `%OG` is `txn_response` and its `t_close` the data's (the head's time),
+/// and the close's line, whose `logwait` the early one zeroed, is not built. A line the
+/// stream then refuses (`option dontlog-normal` on a normal stream, `set-log-level
+/// silent`) leaves `asap_done` clear: `logwait` is still set, and the close may log it.
+#[cold]
+#[inline(never)]
+fn set_stream_log_early(entry: &mut SessionEntry, proxies: &crate::table::Table, pid: u32) {
+    account_stream(entry, proxies);
+    let fe = &proxies[entry.proxy_idx];
+    if fe.step_log_flags & STEP_LOG_STREAM_LINE != 0 {
+        entry.sess.strm.log.asap_done = true;
+        match stream_log_line_unchecked(entry, proxies, pid) {
+            Some((line, sd, err, level)) => (entry.log_line, entry.log_sd, entry.log_err, entry.log_level) = (Some(line), sd, err, level),
+            None => entry.sess.strm.log.asap_done = false,
+        }
     }
     leave_backend(entry, proxies);
 }
@@ -4574,8 +4608,11 @@ fn log_if_newly_connected(
     }
 }
 
-/// Emits `Connect` when a server connection just completed and `log-steps connect` or
-/// TCP `option logasap` requires it (`sess_established` in `src/stream.c`).
+/// Emits `Connect` when a server connection just completed and `log-steps connect`, a
+/// `log-format` no alias of which waits for the transfer's end (`LW_BYTES`), or TCP
+/// `option logasap` requires it (`sess_establish` in `src/stream.c`: the early line goes
+/// through `strm_log`, so `option dontlog-normal` holds it for a stream that is still
+/// normal at connect — no retry spent, no termination caused).
 #[cold]
 #[inline(never)]
 fn maybe_log_connect(
@@ -4588,13 +4625,17 @@ fn maybe_log_connect(
         return;
     }
     let step_connect = fe.log_steps.is_some_and(|m| m & alcyon_config::LOG_STEP_CONNECT != 0);
-    let tcp_asap = entry.sess.mode == Mode::Tcp
+    let term = term_state(entry);
+    let early_err = (term[0] != b'-' && term[0] != b'L')
+        || (term[0] == b'-' && entry.sess.max_retries > entry.sess.conn_retries);
+    let tcp_early = entry.sess.mode == Mode::Tcp
         && fe.log_steps.is_none()
-        && fe.log_opts & alcyon_config::LOG_OPT_ASAP != 0
-        && !entry.sess.strm.log.asap_done;
-    if step_connect || tcp_asap {
+        && fe.step_log_flags & STEP_LOG_CONNECT != 0
+        && !entry.sess.strm.log.asap_done
+        && (early_err || fe.log_opts & alcyon_config::LOG_OPT_DONTLOG_NORMAL == 0);
+    if step_connect || tcp_early {
         emit_step_log_entry(entry, proxies, emit, alcyon_config::ast::logging::LogProfileStepKind::Connect);
-        if tcp_asap {
+        if tcp_early {
             entry.sess.strm.log.asap_done = true;
         }
     }
@@ -4938,7 +4979,24 @@ fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarg
                 if m & alcyon_config::LOG_STEP_CONNECT != 0 { flags |= STEP_LOG_CONNECT; }
                 if m & alcyon_config::LOG_STEP_RESPONSE != 0 { flags |= STEP_LOG_RESPONSE; }
                 if m & alcyon_config::LOG_STEP_CLOSE == 0 { flags |= STEP_LOG_CLOSE_SKIP; }
-            } else if proxy.mode == Mode::Tcp && proxy.log_opts & alcyon_config::LOG_OPT_ASAP != 0 {
+            } else if proxy.log_format.as_deref().is_some_and(|f| !f.is_empty())
+                && (proxy.log_opts & alcyon_config::LOG_OPT_ASAP != 0
+                    || !proxy.log_format.as_deref().is_some_and(|f| f.waits_for_bytes())
+                        && !proxy.log_format_sd().is_some_and(|f| f.waits_for_bytes())
+                        && !proxy.error_log_format().is_some_and(|f| f.waits_for_bytes())
+                        && !proxy.unique_id_format.as_deref().is_some_and(|f| f.waits_for_bytes()))
+            {
+                // `HAProxy`'s `s->logs.logwait` is the frontend's `to_log` at the session's
+                // start (`src/stream.c`), and `LW_BYTES` is in it when any of the frontend's
+                // four formats (`log-format`, `-sd`, `error-log-format`, `unique-id-format`)
+                // carries an alias or fetch whose value waits for the transfer's end, until
+                // `option logasap` clears it. Without it the transaction line is written
+                // early -- at the response head (`http_process_res_common`, `mode http`) or
+                // at the connect (`sess_establish`, `mode tcp`) -- and the close writes
+                // nothing, because `strm_log` zeroed `logwait` with the line. Read here once
+                // per frontend: the `STEP_LOG_CONNECT` bit is that test at the two places
+                // the line goes out (the connect below, the response head in `set_rsp`), and
+                // it stands in for `logasap`'s connect too.
                 flags |= STEP_LOG_CONNECT;
             }
             if proxy.log_format.is_some() || proxy.error_log_format().is_some() {
@@ -14395,14 +14453,17 @@ impl EngineDispatcher<'_> {
             sess.dechunk_rep(head_left);
             // The body that came with the head: its chunk lines as HAProxy writes them.
             sess.rewrite_rep_chunk_framing();
-            // `option logasap`: the line goes out with the response head (`http_process_res_common`),
-            // with what has come from the server so far, and the end of the stream logs nothing.
-            if proxies[fe_idx].log_opts & alcyon_config::LOG_OPT_ASAP != 0
+            // The early transaction line goes out with the response head (`http_process_res_common`'s
+            // `end:` label, reached only when the `http-response` rules let the response through:
+            // a `deny` or a `return` answered here never logs `txn_response`): a `log-format`
+            // no alias of which waits for the transfer's end (`LW_BYTES`), or `option logasap`.
+            // `set_stream_log_early` sets `asap_done` before the render, so the line's `%OG`
+            // is `txn_response`, and the close's line is not built.
+            if proxies[fe_idx].step_log_flags & STEP_LOG_CONNECT != 0
                 && proxies[fe_idx].log_steps.is_none()
                 && !entry.sess.strm.log.asap_done
             {
-                set_stream_log(entry, proxies, std::process::id());
-                entry.sess.strm.log.asap_done = true;
+                set_stream_log_early(entry, proxies, std::process::id());
             }
         };
 
