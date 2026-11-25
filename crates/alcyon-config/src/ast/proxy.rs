@@ -593,6 +593,9 @@ pub struct ListenSection {
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
     pub res_header_captures: Vec<HeaderCapture>,
+    /// `capture cookie <name> len <n>`: the cookie the frontend captures (`%CC`/`%CS`); a
+    /// second line replaces the first.
+    pub cookie_capture: Option<CookieCapture>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -839,6 +842,7 @@ impl Default for ListenSection {
             unique_id_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
+            cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
             abortonclose: None,
@@ -964,6 +968,9 @@ pub struct FrontendSection {
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
     pub res_header_captures: Vec<HeaderCapture>,
+    /// `capture cookie <name> len <n>`: the cookie the frontend captures (`%CC`/`%CS`); a
+    /// second line replaces the first.
+    pub cookie_capture: Option<CookieCapture>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -1049,6 +1056,7 @@ impl Default for FrontendSection {
             unique_id_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
+            cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
             http_mode: HttpMode::KeepAlive,

@@ -78,13 +78,6 @@ fn what_haproxy_refuses_is_refused() {
     // `option httpslog` is the HTTP log with the TLS fields (T165), and takes no argument.
     assert_eq!(fe("  option httpslog\n").expect("loads").frontends[0].log_format, Some(LogFormatSpec::Https));
     assert_eq!(fe("  option httpslog extra\n").expect("loads").frontends[0].log_format, Some(LogFormatSpec::Https));
-    // Not implemented in Alcyon: refused rather than accepted and dropped.
-    for (body, why) in [
-        ("  capture cookie c len 5\n", "capture cookie"),
-    ] {
-        let err = fe(body).expect_err(body);
-        assert!(err.message.contains(why) && err.message.contains("not implemented"), "{body}: {}", err.message);
-    }
 }
 
 /// `proxy-v2-options`, measured with `haproxy -c` 2026-10-03: `unique-id` and the other

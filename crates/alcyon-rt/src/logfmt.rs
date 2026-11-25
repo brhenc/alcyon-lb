@@ -85,9 +85,16 @@ pub struct LogData<'a> {
     pub hostname: &'a str,
     /// The request line as received; `None` prints `<BADREQ>`.
     pub request_line: Option<&'a str>,
-    /// Header captures, one per configured slot; `None` when the frontend has none.
+    /// Header captures, one per configured header or rule slot (the `capture cookie` slot is
+    /// excluded); `None` when the frontend has no header or rule capture.
     pub req_captures: Option<&'a [Option<Vec<u8>>]>,
     pub res_captures: Option<&'a [Option<Vec<u8>>]>,
+    /// The captured client cookie (`%CC`), cut to the `capture cookie` length; `None` when
+    /// nothing was captured (a `capture cookie` with no matching cookie logs `-`, or `""`
+    /// under `+Q`).
+    pub req_cookie: Option<&'a [u8]>,
+    /// The captured server cookie (`%CS`).
+    pub res_cookie: Option<&'a [u8]>,
     pub unique_id: Option<&'a str>,
 }
 
@@ -176,6 +183,8 @@ impl Default for LogData<'_> {
             request_line: None,
             req_captures: None,
             res_captures: None,
+            req_cookie: None,
+            res_cookie: None,
             unique_id: None,
         }
     }
@@ -1498,9 +1507,18 @@ fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static 
         Alias::Orig => text(out, Some(origin.unwrap_or("")), o),
         Alias::Bytes => int(out, i64::try_from(d.bytes_out).unwrap_or(i64::MAX)),
         Alias::BytesUp => int(out, i64::try_from(d.bytes_in).unwrap_or(i64::MAX)),
-        // Alcyon has no `capture cookie`, so there is never a cookie to show.
-        // A value that is not there is `-` in a log line and nothing in a rule's format (T455).
-        Alias::CookieClient | Alias::CookieServer => text(out, Some(if o.mandatory { "-" } else { "" }), o),
+        // `capture cookie`: the cookie the frontend's scan kept, cut to its length.
+        // `lf_text_len`: a plain (unquoted, not JSON or CBOR) empty or absent text is `-` in
+        // a log line and nothing in a rule's format; quoted or JSON empty is `""` (row: `%{+Q}CC`
+        // with nothing captured is `""`, not `"-"`).
+        Alias::CookieClient | Alias::CookieServer => {
+            let v = if a == Alias::CookieClient { d.req_cookie } else { d.res_cookie };
+            if !o.quote && !o.json && !o.cbor && v.map_or(true, |c| c.is_empty()) && o.mandatory {
+                out.push('-');
+            } else {
+                text(out, v, o);
+            }
+        }
         Alias::Hostname => text(out, Some(d.hostname), o),
         Alias::UniqueId => text(out, Some(d.unique_id.unwrap_or(if o.mandatory { "-" } else { "" })), o),
         Alias::Status => int(out, d.status),

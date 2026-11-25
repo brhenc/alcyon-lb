@@ -2,7 +2,8 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 use super::*;
-use crate::ast::LogSample;
+use crate::ast::global::WarnStyle;
+use crate::ast::{CookieCapture, LogSample};
 
 /// Parses a `log` directive into `logs`, returning true for the `log global` form.
 ///
@@ -332,21 +333,72 @@ pub(crate) fn parse_log_option(tokens: &[Token], kw: &Token) -> Option<Result<Lo
     Some(Ok(if name == "httplog" { LogFormatSpec::Http { clf } } else { LogFormatSpec::Tcp { clf } }))
 }
 
-/// `capture request header <name> len <n>` / `capture response header <name> len <n>`.
-/// `rule_slots` is how many request slots `http-request capture` rules of the section
-/// have taken so far.
+/// `tune.http.cookielen`: the capture length of a `capture cookie` is cut at one less,
+/// unless the tune sets it; 64 is the default.
+const COOKIE_LEN_TUNE: usize = 64;
+
+/// `HAProxy`'s `atol`: an optional sign, then the digits, stopping at the first other byte
+/// (0 without any). `i64` so a value past `INT_MAX` is detected, not wrapped.
+fn atol(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let (mut i, neg) = match b.first().copied() {
+        Some(b'-') => (1, true),
+        Some(b'+') => (1, false),
+        _ => (0, false),
+    };
+    let mut val = 0i64;
+    let mut any = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        any = true;
+        val = val.saturating_mul(10).saturating_add(i64::from(b[i] - b'0'));
+        i += 1;
+    }
+    if !any {
+        0
+    } else if neg {
+        val.saturating_neg()
+    } else {
+        val
+    }
+}
+
+/// `capture request header <name> len <n>` / `capture response header <name> len <n>` /
+/// `capture cookie <name> len <n>`. `rule_slots` is how many request slots
+/// `http-request capture` rules of the section have taken so far. `cookie` and `px_word`
+/// carry the `capture cookie` of the section (the word is `frontend`, `backend` or `proxy`
+/// for the truncation warning).
 pub(crate) fn parse_capture(
     req: &mut Vec<HeaderCapture>,
     res: &mut Vec<HeaderCapture>,
+    cookie: &mut Option<CookieCapture>,
     rule_slots: usize,
     tokens: &[Token],
     kw: &Token,
+    px_word: &'static str,
 ) -> Result<(), ConfigError> {
     let word = |i: usize| tokens.get(i).map_or("", |t| t.text.as_str());
+    if word(1) == "cookie" {
+        // `capture cookie <name> len <len>`: the word before the length is not checked, and
+        // the length is read with `atol`. A second line replaces the first.
+        let raw = word(4);
+        if raw.is_empty() {
+            return Err(ConfigError::new(kw.line, kw.col, "'capture' expects 'cookie' <cookie_name> 'len' <len>.".to_string()));
+        }
+        let len = atol(raw);
+        if len < 0 || len > i32::MAX as i64 {
+            return Err(ConfigError::new(kw.line, kw.col, format!("'capture cookie': invalid length '{raw}'.")));
+        }
+        let mut len = len as usize;
+        if len >= COOKIE_LEN_TUNE {
+            warn::push(kw.line, WarnStyle::Bare, &format!("truncating capture length to {} bytes for {px_word} '{{px}}'.", COOKIE_LEN_TUNE - 1));
+            len = COOKIE_LEN_TUNE - 1;
+        }
+        *cookie = Some(CookieCapture { name: word(2).to_string(), len });
+        return Ok(());
+    }
     let (list, what) = match (word(1), word(2)) {
         ("request", "header") => (req, "capture request"),
         ("response", "header") => (res, "capture response"),
-        ("cookie", _) => return Err(ConfigError::new(kw.line, kw.col, "'capture cookie' is not implemented".to_string())),
         _ => {
             return Err(ConfigError::new(
                 kw.line,

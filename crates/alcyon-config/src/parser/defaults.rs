@@ -210,6 +210,12 @@ pub(crate) fn parse_defaults_directive(
         },
         "description" => Err(ConfigError::new(kw.line, kw.col, "'description' not allowed in 'defaults' section.")),
         "monitor" => Err(ConfigError::new(kw.line, kw.col, "'monitor' not allowed in 'defaults' section.")),
+        // `HAProxy` (`proxy_parse_capture`): a `capture` in `defaults` is refused, naming the
+        // direction (`cookie`, `request` or `response`) it was given.
+        "capture" => {
+            let what = tokens.get(1).map_or("", |t| t.text.as_str());
+            Err(ConfigError::new(kw.line, kw.col, format!("'{} {}' not allowed in 'defaults' section.", kw.text, what)))
+        }
         _ => Err(ConfigError::new(
             kw.line,
             kw.col,

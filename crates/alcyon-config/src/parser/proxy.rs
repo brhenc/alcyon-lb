@@ -105,6 +105,7 @@ pub(crate) fn parse_listen_header(
         unique_id_header: defaults.and_then(|d| d.unique_id_header.clone()),
         req_header_captures: Vec::new(),
         res_header_captures: Vec::new(),
+        cookie_capture: None,
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         abortonclose: defaults.and_then(|d| d.abortonclose),
@@ -217,6 +218,7 @@ pub(crate) fn parse_frontend_header(
         unique_id_header: defaults.and_then(|d| d.unique_id_header.clone()),
         req_header_captures: Vec::new(),
         res_header_captures: Vec::new(),
+        cookie_capture: None,
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
@@ -537,7 +539,7 @@ pub(crate) fn parse_listen_directive(
         },
         "capture" => {
             let rule_slots = rule_capture_slots(&proxy.http_req_rules);
-            parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, rule_slots, tokens, kw)
+            parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, &mut proxy.cookie_capture, rule_slots, tokens, kw, "proxy")
         }
         other => Err(ConfigError::new(
             kw.line,
@@ -676,7 +678,7 @@ pub(crate) fn parse_frontend_directive(
         },
         "capture" => {
             let rule_slots = rule_capture_slots(&fe.http_req_rules);
-            parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, rule_slots, tokens, kw)
+            parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, &mut fe.cookie_capture, rule_slots, tokens, kw, "frontend")
         }
         "retry-on" => Err(ConfigError::new(kw.line, kw.col, "'retry-on' only available in backend or listen section")),
         other => Err(ConfigError::new(
@@ -829,8 +831,14 @@ pub(crate) fn parse_backend_directive(
             }
             None => Err(ConfigError::new(kw.line, kw.col, "unique-id-header expects an argument.".to_string())),
         },
-        // `HAProxy`: "'capture' ignored because backend has no frontend capability".
-        "capture" => parse_capture(&mut Vec::new(), &mut Vec::new(), 0, tokens, kw),
+        // `HAProxy`: "'capture' ignored because backend has no frontend capability"; the line
+        // is still checked (a `capture cookie` whose length is too long warns of the
+        // truncation), then dropped.
+        "capture" => {
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'{}' ignored because backend '{}' has no frontend capability.", kw.text, be.name));
+            let mut cookie = None;
+            parse_capture(&mut Vec::new(), &mut Vec::new(), &mut cookie, 0, tokens, kw, "backend")
+        }
         // `HAProxy`: "'monitor' ignored because backend has no frontend capability" (a warning);
         // the line is checked, then dropped.
         "monitor" | "monitor-uri" => {

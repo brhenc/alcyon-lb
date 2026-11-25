@@ -83,6 +83,7 @@ mod builtin_error_wire;
 mod tls_tx_idle;
 mod bufsize_h2_alpn;
 mod canonical_haproxy_35_e2e;
+mod capture_cookie;
 mod capture_converters;
 mod capture_shared_slots;
 mod haproxy_env_vars;
