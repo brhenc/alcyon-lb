@@ -17,15 +17,24 @@ pub(crate) fn parse_tcp_req_connection(
     }
     let act_tok = &tokens[2];
     match act_tok.text.as_str() {
-        "track-sc0" | "track-sc1" | "track-sc2" => {
+        _ if act_tok.text.starts_with("track-sc") => {
+            // `track-sc<n>`: any `n`, read as in `cfg_parse_track_sc_num`; the error puts the
+            // rule in front, as `src/tcp_rules.c` does.
+            let num = parse_track_sc_num(&act_tok.text["track-sc".len()..]).map_err(|m| {
+                ConfigError::new(
+                    act_tok.line,
+                    act_tok.col,
+                    format!("'tcp-request connection {}' : {m}", act_tok.text),
+                )
+            })?;
             let (expr, table, cond_start) = parse_track_sc_args(tokens, 3, &|t| tcp_trailing_word(tokens, t))?;
             let cond = match cond_start {
                 Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
                 None => None,
             };
-            let action = match act_tok.text.as_str() {
-                "track-sc1" => TcpReqConnAction::TrackSc1 { expr, table },
-                "track-sc2" => TcpReqConnAction::TrackSc2 { expr, table },
+            let action = match num {
+                1 => TcpReqConnAction::TrackSc1 { expr, table },
+                2 => TcpReqConnAction::TrackSc2 { expr, table },
                 _ => TcpReqConnAction::TrackSc0 { expr, table },
             };
             rules.push(TcpReqConnRule { action, cond });
@@ -178,15 +187,24 @@ pub(crate) fn parse_tcp_req_session(
         rules.push(TcpReqSessionRule { action: TcpReqSessionAction::ScSetGpt { idx, sc, expr }, cond });
     } else {
         match act_str.as_str() {
-            "track-sc0" | "track-sc1" | "track-sc2" => {
+            _ if act_str.starts_with("track-sc") => {
+                // `track-sc<n>`: any `n`, read as in `cfg_parse_track_sc_num`; the error puts
+                // the rule in front, as `src/tcp_rules.c` does.
+                let num = parse_track_sc_num(&act_str["track-sc".len()..]).map_err(|m| {
+                    ConfigError::new(
+                        act_tok.line,
+                        act_tok.col,
+                        format!("'tcp-request session {act_str}' : {m}"),
+                    )
+                })?;
                 let (expr, table, cond_start) = parse_track_sc_args(tokens, 3, &|t| tcp_trailing_word(tokens, t))?;
                 let cond = match cond_start {
                     Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
                     None => None,
                 };
-                let action = match act_str.as_str() {
-                    "track-sc1" => TcpReqSessionAction::TrackSc1 { expr, table },
-                    "track-sc2" => TcpReqSessionAction::TrackSc2 { expr, table },
+                let action = match num {
+                    1 => TcpReqSessionAction::TrackSc1 { expr, table },
+                    2 => TcpReqSessionAction::TrackSc2 { expr, table },
                     _ => TcpReqSessionAction::TrackSc0 { expr, table },
                 };
                 rules.push(TcpReqSessionRule { action, cond });
@@ -466,15 +484,24 @@ fn parse_tcp_req_content_at(
         ));
     } else {
         match act_str.as_str() {
-            "track-sc0" | "track-sc1" | "track-sc2" => {
+            _ if act_str.starts_with("track-sc") => {
+                // `track-sc<n>`: any `n`, read as in `cfg_parse_track_sc_num`; the error puts
+                // the rule in front, as `src/tcp_rules.c` does.
+                let num = parse_track_sc_num(&act_str["track-sc".len()..]).map_err(|m| {
+                    ConfigError::new(
+                        act_tok.line,
+                        act_tok.col,
+                        format!("'tcp-request content {act_str}' : {m}"),
+                    )
+                })?;
                 let (expr, table, cond_start) = parse_track_sc_args(tokens, 3, &|t| tcp_trailing_word(tokens, t))?;
                 let cond = match cond_start {
                     Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
                     None => None,
                 };
-                let action = match act_str.as_str() {
-                    "track-sc1" => TcpReqContentAction::TrackSc1 { expr, table },
-                    "track-sc2" => TcpReqContentAction::TrackSc2 { expr, table },
+                let action = match num {
+                    1 => TcpReqContentAction::TrackSc1 { expr, table },
+                    2 => TcpReqContentAction::TrackSc2 { expr, table },
                     _ => TcpReqContentAction::TrackSc0 { expr, table },
                 };
                 rules.push(TcpReqContentRule { action, cond, line: 0 });
@@ -680,47 +707,99 @@ pub(crate) fn parse_backend_tcp_request(
     }
 }
 
+/// The legacy counter actions: `sc-inc-gpc0[<n>]`, `sc-inc-gpc1(<n>)` and
+/// `sc-set-gpt0(<n>)`, read exactly as `parse_inc_gpc` and `parse_set_gpt` do
+/// (`src/stick_table.c`, 3.5-dev11). `act_str` is matched as a prefix, as in the
+/// `KWF_MATCH_PREFIX` table, so `sc-inc-gpc0x` is this action with a bad number, not
+/// an
+/// unknown action. Without a number the counter is 0, the "default stick table id", for all
+/// three actions. With one, the number is read `strtol`-style: an optional sign, decimal
+/// digits saturating at `i64::MAX` on overflow, and with no digits at all the value is 0 and
+/// the scan stops at the first byte; only the byte right after the number is checked, and it
+/// must be `)`, so `(1)x` is valid but `(1` is not. The counter must be below
+/// `tune.stick-counters` (always 3 here: there is no `tune.stick-counters`).
+/// `parse_set_gpt` words its errors differently: the word is quoted, the `Expects` names
+/// `sc-set-gpt0` itself, and the limit has no `(tune.stick-counters)`.
+/// `Ok(None)` if `act_str` does not start with `prefix`.
 pub(crate) fn parse_sc_counter_action(
     act_str: &str,
     prefix: &str,
     act_tok: &Token,
 ) -> Result<Option<u8>, ConfigError> {
-    if act_str == prefix {
+    let Some(rest) = act_str.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    let err = |m: String| ConfigError::new(act_tok.line, act_tok.col, m);
+    let quoted = prefix == "sc-set-gpt0";
+    let expects = if quoted {
+        format!("invalid stick table track ID '{act_str}'. Expects sc-set-gpt0(<Track ID>)")
+    } else {
+        format!("invalid stick table track ID. Expects {act_str}(<Track ID>)")
+    };
+    if rest.is_empty() {
         return Ok(Some(0));
     }
-    if let Some(rest) = act_str.strip_prefix(prefix) {
-        if !rest.starts_with('(') {
-            return Err(ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("invalid stick table track ID. Expects {prefix}(<Track ID>)"),
-            ));
-        }
-        if !rest.ends_with(')') {
-            return Err(ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("missing closing parenthesis in <{act_str}>"),
-            ));
-        }
-        let inner = &rest[1..rest.len() - 1];
-        let val = inner.parse::<u8>().map_err(|_| {
-            ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("invalid stick counter index in <{act_str}>"),
-            )
-        })?;
-        if val > 2 {
-            return Err(ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("stick counter index must be 0, 1, or 2 in <{act_str}>"),
-            ));
-        }
-        return Ok(Some(val));
+    let Some(inner) = rest.strip_prefix('(') else {
+        return Err(err(expects));
+    };
+    let b = inner.as_bytes();
+    let mut i = 0;
+    let mut neg = false;
+    if matches!(b.first(), Some(b'-' | b'+')) {
+        neg = b[0] == b'-';
+        i = 1;
     }
-    Ok(None)
+    let digits_start = i;
+    let mut mag: i64 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        mag = mag.saturating_mul(10).saturating_add(i64::from(b[i] - b'0'));
+        i += 1;
+    }
+    // With no digits at all `strtol` converts 0 and leaves `error` at the start of the
+    // scan (the sign included), so `(-)` is refused while `()` is counter 0.
+    let stop = if i == digits_start { 0 } else { i };
+    if b.get(stop) != Some(&b')') {
+        return Err(err(expects));
+    }
+    let val = if neg { -mag } else { mag };
+    match val {
+        // The counter, as `parse_inc_gpc`/`parse_set_gpt` store it (`rule->arg.gpc.sc`).
+        0 => Ok(Some(0)),
+        1 => Ok(Some(1)),
+        2 => Ok(Some(2)),
+        _ => Err(err(if quoted {
+            format!("invalid stick table track ID '{act_str}'. The max allowed ID is 2")
+        } else {
+            "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)".to_string()
+        })),
+    }
+}
+
+/// The number of a `track-sc<n>` action, read exactly as `cfg_parse_track_sc_num` does
+/// (`src/cfgparse.c`, 3.5-dev11): `read_uint64` eats decimal digits only, so the empty
+/// suffix is 0 and `-1` is "Wrong"; on overflow it saturates at `u64::MAX`, and the caller
+/// stores the result in an `unsigned int`, so the number is truncated to 32 bits. The
+/// messages print the parsed number, not the string. `suffix` is everything after
+/// `track-sc` in the word.
+pub(crate) fn parse_track_sc_num(suffix: &str) -> Result<u32, String> {
+    let b = suffix.as_bytes();
+    let mut i = 0;
+    let mut num: u64 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        num = num.saturating_mul(10).saturating_add(u64::from(b[i] - b'0'));
+        i += 1;
+    }
+    if i != b.len() {
+        return Err(format!("Wrong track-sc number '{suffix}'"));
+    }
+    // `cfg_parse_track_sc_num` stores the `read_uint64` result in an `unsigned int`: the
+    // number is truncated to 32 bits (the oracle parses `track-sc4294967296` as 0).
+    #[allow(clippy::cast_possible_truncation)]
+    let num = num as u32;
+    if num >= 3 {
+        return Err(format!("{num} track-sc number exceeding 2 (tune.stick-counters-1) value"));
+    }
+    Ok(num)
 }
 
 pub(crate) fn parse_track_sc_args(

@@ -571,7 +571,12 @@ fn parse_http_req_rule_at(
     let act_str = act_token.text.as_str();
     refuse_bare_var_action("http-request", act_token)?;
 
-    if act_str == "track-sc0" || act_str == "track-sc1" || act_str == "track-sc2" {
+    if let Some(suffix) = act_str.strip_prefix("track-sc") {
+        // `track-sc<n>`: any `n`, read as in `cfg_parse_track_sc_num`; `parse_http_track_sc`
+        // (`src/http_act.c`) returns the message as it is, inside the usual wrapper.
+        let num = super::rules_tcp::parse_track_sc_num(suffix).map_err(|m| {
+            ConfigError::new(act_token.line, act_token.col, m)
+        })?;
         if tokens.len() < 3 {
             return Err(ConfigError::new(
                 kw.line,
@@ -591,9 +596,9 @@ fn parse_http_req_rule_at(
         } else {
             None
         };
-        let action = match act_str {
-            "track-sc1" => HttpReqAction::TrackSc1 { expr, table },
-            "track-sc2" => HttpReqAction::TrackSc2 { expr, table },
+        let action = match num {
+            1 => HttpReqAction::TrackSc1 { expr, table },
+            2 => HttpReqAction::TrackSc2 { expr, table },
             _ => HttpReqAction::TrackSc0 { expr, table },
         };
         rules.push(HttpReqRule { action, cond, line: 0 });
