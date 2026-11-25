@@ -40,12 +40,11 @@ fn parse_return_action(
 
     // `errorfiles <name>` (if present) must pick a single status code out of a whole
     // section, so `status` is resolved first, in a pre-scan, exactly like HAProxy's own
-    // two-pass argument parsing for this action.
+    // two-pass argument parsing for this action; the last `status` wins, as at runtime.
     let mut status = 200u16;
     for i in 2..limit {
         if tokens[i].text == "status" && i + 1 < limit {
             status = parse_u16(&tokens[i + 1], "status")?;
-            break;
         }
     }
 
@@ -668,7 +667,7 @@ fn parse_http_req_rule_at(
         // configured error page, not synthesize an empty body the way a bare `return`
         // does; with `status` it does synthesize one.
         if !status_keyword && error_page.is_none() && content_type.is_none() && lf_string.is_none() {
-            super::error_pages::check_default_errorfiles(deny_status.unwrap_or(default_status), act_token)?;
+            super::error_pages::check_default_errorfiles(deny_status.unwrap_or(default_status), act_token, "default-errorfiles")?;
             error_page = Some(ErrorPageSource::DefaultErrorfiles);
         }
 
@@ -1457,61 +1456,60 @@ fn parse_http_res_rule_at(
         });
     } else if act_str == "deny" {
         // `parse_http_deny` (`src/http_act.c`): with nothing, or only `deny_status <code>`,
-        // the reply is the proxy's page for the status (502 by default here) and the
-        // status must have a built-in one; otherwise the words are an `http_reply`, here
-        // only `status <code>`, and the reply is empty.
+        // the reply is the proxy's page for the status (502 by default here; the argument
+        // `default-errorfiles` is implied). Otherwise the words are an `http_reply`,
+        // parsed exactly like the one of `return` -- the last `status` wins, and a
+        // `deny_status` given first and followed by more arguments is read as `status`.
         let cond_idx = args_end(tokens, 2);
         let limit = cond_idx.unwrap_or(tokens.len());
-        let fmt = if limit == 2 {
-            String::new()
-        } else if tokens[2].text == "deny_status" && limit == 4 {
-            let status = parse_u16(&tokens[3], "deny_status")?;
-            super::error_pages::check_default_errorfiles(status, act_token)?;
-            status.to_string()
-        } else {
-            let mut status = 502;
-            let mut i = 2;
-            while i < limit {
-                if (tokens[i].text == "status" || (i == 2 && tokens[i].text == "deny_status")) && i + 1 < limit {
-                    status = parse_u16(&tokens[i + 1], "status")?;
-                    if !(200..=599).contains(&status) {
-                        return Err(ConfigError::new(
-                            tokens[i + 1].line,
-                            tokens[i + 1].col,
-                            format!("Unexpected status code '{status}'"),
-                        ));
-                    }
-                    i += 2;
-                } else {
-                    // HAProxy also takes a body here (`content-type`, `string`, `hdr`,
-                    // `errorfile`, ...). Alcyon would drop it, so it is refused until it is
-                    // implemented (AGENTS.md rule 5); an unknown word is refused by HAProxy
-                    // too.
-                    let word = tokens[i].text.as_str();
-                    let known = matches!(
-                        word,
-                        "status" | "deny_status" | "content-type" | "string" | "lf-string" | "file" | "lf-file" | "hdr" | "errorfile"
-                            | "errorfiles" | "default-errorfiles"
-                    );
-                    let msg = if known {
-                        format!("'http-response deny' takes only 'status <code>' in Alcyon; '{word}' is not supported")
-                    } else {
-                        format!("'http-response deny' expects either 'if' or 'unless' followed by a condition but found '{word}'.")
-                    };
-                    return Err(ConfigError::new(tokens[i].line, tokens[i].col, msg));
-                }
+
+        let mut deny_status = None;
+        let mut status_keyword = false;
+        for i in 2..limit {
+            let word = tokens[i].text.as_str();
+            if word == "deny_status" && i != 2 {
+                return Err(ConfigError::new(
+                    tokens[i].line,
+                    tokens[i].col,
+                    "'http-response deny' expects either 'if' or 'unless' followed by a condition but found 'deny_status'.".to_string(),
+                ));
             }
-            format!("{status}:empty")
-        };
+            if (word == "status" || word == "deny_status") && i + 1 < limit {
+                let code = parse_u16(&tokens[i + 1], "deny_status")?;
+                if !(200..=599).contains(&code) {
+                    return Err(ConfigError::new(
+                        tokens[i + 1].line,
+                        tokens[i + 1].col,
+                        format!("Unexpected status code '{code}'"),
+                    ));
+                }
+                deny_status = Some(code);
+                status_keyword = word == "status";
+            }
+        }
+
+        let (content_type, lf_string, mut error_page) =
+            parse_error_body_args(tokens, 2, limit, deny_status.unwrap_or(502), Some(("http-response", act_token)))?;
+
+        // A bare `deny` (or one with only a `deny_status`) must still consult the proxy's
+        // configured error page, not synthesize an empty body the way a `status` without a
+        // body does.
+        if !status_keyword && error_page.is_none() && content_type.is_none() && lf_string.is_none() {
+            super::error_pages::check_default_errorfiles(deny_status.unwrap_or(502), act_token, "default-errorfiles")?;
+            error_page = Some(ErrorPageSource::DefaultErrorfiles);
+        }
+
         let cond = if let Some(idx) = cond_idx {
             parse_acl_condition_from_tokens(&tokens[idx..])?
         } else {
             None
         };
         rules.push(HttpResRule {
-            action: HttpResAction::SetHeader {
-                name: "\0deny".to_string(),
-                fmt,
+            action: HttpResAction::Deny {
+                status: deny_status.unwrap_or(502),
+                content_type,
+                lf_string,
+                error_page,
             },
             cond,
             line: 0,

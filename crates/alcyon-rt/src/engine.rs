@@ -11067,6 +11067,40 @@ fn count_connect_on<'a, R: crate::statcnt::Rows<'a>>(rows: R, px: &'a Proxy, srv
     rows.row(px, crate::statcnt::BE).into_iter().chain(srv_idx.and_then(|i| rows.row(px, crate::statcnt::SRV + i))).for_each(pick);
 }
 
+// `dresp` for a fired `http-response deny` (measured: the frontend, the backend and the
+// server each count `1` per denied response; a `listen` counts once, its two roles sharing
+// the row). The frontend row sums `ProxyStats.denied_resp`; the backend row reads the
+// same counter of its own proxy, so when the two are one proxy (a `listen`) a single
+// increment serves both rows.
+fn count_denied_resp(proxies: &crate::table::Table, entry: &SessionEntry) {
+    let be_idx = if entry.backend_idx < proxies.len() { entry.backend_idx } else { entry.proxy_idx };
+    if let Some(px) = proxies.get(entry.proxy_idx) {
+        px.counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+    }
+    if be_idx != entry.proxy_idx {
+        if let Some(px) = proxies.get(be_idx) {
+            px.counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // The server's row lives in its backend's `HotRow`, like `eresp`.
+    // `srv_backend_idx` is always a live proxy (set at stream start and at rebind); the
+    // check only guards the impossible.
+    if let Some(px) = proxies.get(entry.srv_backend_idx) {
+        match crate::statcnt::own_rows(px) {
+            Some(rows) => count_denied_resp_on(rows, px, entry.target_server_idx),
+            None => count_denied_resp_on(crate::statcnt::SharedRows, px, entry.target_server_idx),
+        }
+    }
+}
+
+#[inline(never)]
+fn count_denied_resp_on<'a, R: crate::statcnt::Rows<'a>>(rows: R, px: &'a Proxy, srv_idx: Option<usize>) {
+    use crate::statcnt::Write as _;
+    if let Some(c) = srv_idx.and_then(|i| rows.row(px, crate::statcnt::SRV + i)) {
+        rows.w().add(&c.dresp, 1);
+    }
+}
+
 /// `srv_inc_sess_ctr` for a connect attempt that failed: the server's `stot` and session
 /// rate count it, as they count the attempt that ends the stream ([`account_stream`]).
 fn count_failed_attempt(proxies: &crate::table::Table, be_idx: usize, srv_idx: usize) {
@@ -14997,11 +15031,12 @@ impl EngineDispatcher<'_> {
         if res_uses_log_level {
             entry.sess.strm.log.log_level = RES_LOG_LEVEL.get();
         }
-        // A `return` is made while the context is there to render it: its reply reads the
-        // response as truncated (`http_reply_message`), its status and headers fetching as
-        // nothing.
+        // A `return` or a `deny` is made while the context is there to render it: its reply
+        // reads the response as truncated (`http_reply_message`), its status and headers
+        // fetching as nothing.
         let return_raw = match &failed {
-            Some(ResStop::Return { status, content_type, reply, page, error_page }) => {
+            Some(ResStop::Return { status, content_type, reply, page, error_page })
+            | Some(ResStop::Deny { status, content_type, reply, page, error_page }) => {
                 CURRENT_RES_STATUS.set(0);
                 let res_ctx = alcyon_sample::PhaseCtx { res_version: None, res_htx: None, ..ctx.clone() };
                 let be_idx = if entry.backend_idx < proxies.len() { entry.backend_idx } else { entry.proxy_idx };
@@ -15082,6 +15117,27 @@ impl EngineDispatcher<'_> {
                     if let Some(t) = entry.sess.strm.txn.as_mut() {
                         t.keeps_srv = srv_complete;
                     }
+                }
+                ResStop::Deny { status, .. } => {
+                    let be_idx = if entry.backend_idx < proxies.len() { entry.backend_idx } else { entry.proxy_idx };
+                    let (mut raw, custom) = return_raw;
+                    if custom {
+                        fit_or_500(&entry.sess, proxies, entry.proxy_idx, be_idx, &mut raw);
+                    }
+                    // The server's answer is what the log records (`%ts` stays `PH`, `%B` the
+                    // received size): only the reply bytes go out to the client.
+                    send_proxy_reply(&mut entry.sess, proxies, entry.proxy_idx, be_idx, &raw, None);
+                    // The log's status is the rule's even when the reply is an `errorfile`
+                    // carrying its own status line (measured: row 12, `502` against a `418`
+                    // page). `write_reply_with` left the sent head's status in `txn`; restore
+                    // the rule's.
+                    if let Some(t) = entry.sess.strm.txn.as_mut() {
+                        t.status = status;
+                        t.keeps_srv = srv_complete;
+                    }
+                    // Every fired `http-response deny` counts in `dresp` of the frontend, the
+                    // backend and the server (measured: `1 1 1`).
+                    count_denied_resp(proxies, entry);
                 }
                 // The response is read and counted (its status is the log's) but never sent:
                 // `PR`, `dreq` on the frontend and the backend (measured).
@@ -19280,6 +19336,11 @@ enum ResStop {
     /// `http-response return`: the reply is built from the rule's arguments once the
     /// server's response is gone (`http_action_return`), as `http-request return` builds it.
     Return { status: u16, content_type: Option<String>, reply: Option<std::sync::Arc<crate::rule_compiled::Reply>>, page: Option<std::sync::Arc<crate::rule_compiled::Reply>>, error_page: Option<alcyon_config::ErrorPageSource> },
+    /// `http-response deny`: the reply is built as `Return`'s, but the termination state
+    /// stays `PH` (a `return` makes the proxy's own answer, `LH`) and the log's status is
+    /// the rule's, even when the sent `errorfile` carries a different status line. Every
+    /// fired deny counts in `dresp` on the frontend, the backend and the server.
+    Deny { status: u16, content_type: Option<String>, reply: Option<std::sync::Arc<crate::rule_compiled::Reply>>, page: Option<std::sync::Arc<crate::rule_compiled::Reply>>, error_page: Option<alcyon_config::ErrorPageSource> },
     /// `http-response silent-drop`: nothing goes to the client, which is not told.
     SilentDrop,
 }
@@ -19299,6 +19360,8 @@ enum ResOp<'a> {
     Redirect(u16, Option<&'a alcyon_config::RedirectCookie>, &'a crate::rule_compiled::Rule),
     /// `http-response return`: status, content type, formatted body, error page.
     Return(u16, Option<&'a str>, Option<&'a alcyon_config::ErrorPageSource>, &'a crate::rule_compiled::Rule),
+    /// `http-response deny`: status, content type, formatted body, error page.
+    Deny(u16, Option<&'a str>, Option<&'a alcyon_config::ErrorPageSource>, &'a crate::rule_compiled::Rule),
     /// The `http-after-response` pattern-file actions (`set-map`, `del-map`, `del-acl`), and
     /// what the rule compiled of them.
     MapAction(&'a crate::rule_compiled::Rule),
@@ -19345,6 +19408,9 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::Redirect { code, cookie, .. } => Self::Redirect(*code, cookie.as_ref(), rc),
             alcyon_config::HttpResAction::Return { status, content_type, error_page, .. } => {
                 Self::Return(*status, content_type.as_deref(), error_page.as_ref(), rc)
+            }
+            alcyon_config::HttpResAction::Deny { status, content_type, error_page, .. } => {
+                Self::Deny(*status, content_type.as_deref(), error_page.as_ref(), rc)
             }
             alcyon_config::HttpResAction::Capture { id, .. } => return ResRule::Capture(rc.expr.as_ref(), *id),
             alcyon_config::HttpResAction::WaitForBody { time_ms, at_least } => return ResRule::Wait(*time_ms, *at_least),
@@ -19805,6 +19871,17 @@ fn res_action(
                 error_page: error_page.cloned(),
             });
         }
+        ResOp::Deny(status, content_type, error_page, rc) => {
+            // The reply is the rule's, built exactly as `return`'s; what differs is what
+            // happens to the stream after it goes out (the `Deny` arm below).
+            return Err(ResStop::Deny {
+                status,
+                content_type: content_type.map(str::to_string),
+                reply: rc.reply.clone(),
+                page: rc.page.clone(),
+                error_page: error_page.cloned(),
+            });
+        }
         ResOp::Redirect(code, cookie, rc) => {
             // `http_apply_redirect_rule` (src/http_ana.c) for a `location` redirect: the
             // answer to the client is the redirect, and the server's response is dropped.
@@ -19877,14 +19954,6 @@ fn res_action(
     }
     if act_name == "\0silent-drop" {
         return Err(ResStop::SilentDrop);
-    }
-    if act_name == "\0deny" {
-        // `http-response deny` with no status is a 502 in HAProxy (the
-        // server's response is what was refused); 403 is the request side's.
-        return Err(match act_fmt.strip_suffix(":empty") {
-            Some(st) => ResStop::Empty(st.parse().unwrap_or(502)),
-            None => ResStop::Page(act_fmt.parse().unwrap_or(502)),
-        });
     }
     if act_name == "\0set-status" {
         // `http-after-response set-status` is stored as `<code>` or `<code>\0<reason>`.
@@ -20125,7 +20194,7 @@ fn run_res_rules_in<'a>(
             }
         };
         // `allow`, `deny` and `redirect` end the rules: they are the last rule (`LAST_RULE`).
-        if line != 0 && matches!(op, ResOp::Redirect(..) | ResOp::Return(..) | ResOp::Set("\0allow" | "\0deny" | "\0silent-drop", ..)) {
+        if line != 0 && matches!(op, ResOp::Redirect(..) | ResOp::Return(..) | ResOp::Deny(..) | ResOp::Set("\0allow" | "\0silent-drop", ..)) {
             LAST_RULE.set(Some(line));
         }
         match res_action(op, status, status_msg, ctx, rh, registry, vars) {

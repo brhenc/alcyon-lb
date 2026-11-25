@@ -98,6 +98,9 @@ pub struct HotRow {
     /// Response failures (`eresp`). Connection failures (`econ`) are in
     /// `ProxyStats::failed_conn` (backend) and `Proxy::server_retr` (server).
     pub eresp: AtomicU64,
+    /// Responses a `http-response deny` refused (`dresp`). The frontend's and the backend's
+    /// rows count in `ProxyStats::denied_resp`; this is the server's.
+    pub dresp: AtomicU64,
     /// Requests the frontend could not parse (`ereq`).
     pub ereq: AtomicU64,
     /// Internal errors (`eint`): streams a panic ended (T447).
@@ -149,6 +152,7 @@ impl HotRow {
             &self.cli_abrt,
             &self.srv_abrt,
             &self.eresp,
+            &self.dresp,
             &self.ereq,
             &self.eint,
         ]) {
@@ -665,6 +669,7 @@ pub struct Snapshot {
     pub cli_abrt: u64,
     pub srv_abrt: u64,
     pub eresp: u64,
+    pub dresp: u64,
     pub ereq: u64,
     pub eint: u64,
     /// The latest of the rows'.
@@ -701,6 +706,7 @@ impl Snapshot {
             (&mut self.cli_abrt, &r.cli_abrt),
             (&mut self.srv_abrt, &r.srv_abrt),
             (&mut self.eresp, &r.eresp),
+            (&mut self.dresp, &r.dresp),
             (&mut self.ereq, &r.ereq),
             (&mut self.eint, &r.eint),
         ] {
