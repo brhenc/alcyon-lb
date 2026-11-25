@@ -152,8 +152,8 @@ pub struct ServerArrays {
     /// `tfo` per server, in `servers` order.
     server_tfo: Vec<bool>,
     server_send_proxy_v2: Vec<bool>,
-    /// `proxy-v2-options unique-id`, per server.
-    server_pp_unique_id: Vec<bool>,
+    /// `proxy-v2-options` (`PPV2_*` bits), per server.
+    server_pp_v2_options: Vec<u8>,
     server_backups: Vec<bool>,
     /// Each server's load-only "pointed to" flags, one byte per slot ([`NAME_REFD`],
     /// [`NON_PURGEABLE`]): a sample fetch's argument (`srv_is_up(be/s)` and the other `srv_*`),
@@ -271,7 +271,7 @@ impl Default for ServerArrays {
             server_send_proxy: Vec::new(),
             server_tfo: Vec::new(),
             server_send_proxy_v2: Vec::new(),
-            server_pp_unique_id: Vec::new(),
+            server_pp_v2_options: Vec::new(),
             server_backups: Vec::new(),
             server_name_flags: Box::default(),
             server_maxconn: std::iter::empty().collect(),
@@ -332,7 +332,7 @@ impl ServerArrays {
             server_send_proxy: servers.iter().map(|s| s.send_proxy).collect(),
             server_tfo: servers.iter().map(|s| s.tfo).collect(),
             server_send_proxy_v2: servers.iter().map(|s| s.send_proxy_v2).collect(),
-            server_pp_unique_id: servers.iter().map(|s| s.proxy_v2_unique_id).collect(),
+            server_pp_v2_options: servers.iter().map(|s| s.proxy_v2_options).collect(),
             server_backups: servers.iter().map(|s| s.backup).collect(),
             server_name_flags: Box::default(),
             server_maxconn: servers.iter().map(|s| s.maxconn).collect(),
@@ -984,10 +984,10 @@ impl<'a> ServerSet<'a> {
         self.0.ids.srv.server_check_via_socks4.get(i).copied().unwrap_or(false)
     }
 
-    /// Whether slot `i`'s PROXY v2 header carries the unique id.
+    /// Slot `i`'s `proxy-v2-options` (`alcyon_config::ast::server::PPV2_*` bits).
     #[must_use]
-    pub fn pp_unique_id_at(&self, i: usize) -> bool {
-        self.0.srv.server_pp_unique_id.get(i).copied().unwrap_or(false)
+    pub fn pp_v2_options_at(&self, i: usize) -> u8 {
+        self.0.srv.server_pp_v2_options.get(i).copied().unwrap_or(0)
     }
 
     /// Slot `i`'s `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` TLVs, in send order, `None` when

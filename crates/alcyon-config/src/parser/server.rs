@@ -75,7 +75,7 @@ pub(crate) fn parse_server(
     let mut backup = default_server.is_some_and(|d| d.backup);
     let mut tfo = default_server.is_some_and(|d| d.tfo);
     let mut cookie = default_server.and_then(|d| d.cookie.clone());
-    let mut proxy_v2_unique_id = default_server.is_some_and(|d| d.proxy_v2_unique_id);
+    let mut proxy_v2_options = default_server.map_or(0, |d| d.proxy_v2_options);
     let mut ssl = default_server.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = default_server.is_some_and(|d| d.disabled);
     let mut track = default_server.and_then(|d| d.track.clone());
@@ -218,7 +218,7 @@ pub(crate) fn parse_server(
             }
             "proxy-v2-options" => {
                 i += 1;
-                proxy_v2_unique_id |= parse_proxy_v2_options(tokens.get(i), kw)?;
+                proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw)?;
             }
             "id" => {
                 // `srv_parse_id`: `atol`, then 1 to `u32::MAX`; a name is 0.
@@ -372,7 +372,7 @@ pub(crate) fn parse_server(
         // Boxed, and absent when no TLS keyword touched it, so a plaintext server is 8
         // bytes (`Server` embeds no TLS state): the memory-bound tests stay where they were.
         ssl: (ssl != ServerSsl::default()).then(|| Box::new(ssl)),
-        proxy_v2_unique_id,
+        proxy_v2_options,
         id: tokens[1].text.clone(),
         addr,
         check,
@@ -1110,7 +1110,7 @@ pub(crate) fn parse_default_server(
             }
             "proxy-v2-options" => {
                 i += 1;
-                cfg.proxy_v2_unique_id |= parse_proxy_v2_options(tokens.get(i), kw)?;
+                cfg.proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw)?;
             }
             "tfo" => cfg.tfo = true,
             "no-tfo" => cfg.tfo = false,
@@ -1517,16 +1517,20 @@ pub(crate) fn parse_http_reuse(
 }
 
 
-/// `proxy-v2-options <option>[,<option>]*` (`srv_parse_proxy_v2_options`): whether it asks
-/// for `unique-id`. `HAProxy`'s other options (the SSL ones, `authority`, `crc32c`) put TLVs
-/// in the header that Alcyon does not build, so they are refused rather than left out of it.
-fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<bool, ConfigError> {
+/// `proxy-v2-options <option>[,<option>]*` (`srv_parse_proxy_v2_options`): the options it
+/// asks for, as `PPV2_*` bits. The options are read left to right, and the first one that is
+/// not known is the one named in the error; the SSL ones are refused with Alcyon's own
+/// message, the rest with `HAProxy`'s `proxy v2 option not implemented`.
+fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<u8, ConfigError> {
+    use crate::ast::server::{PPV2_AUTHORITY, PPV2_CRC32C, PPV2_UNIQUE_ID};
     let text = arg.map_or("", |t| t.text.as_str());
-    let mut unique_id = false;
+    let mut opts: u8 = 0;
     for opt in text.split(',') {
         match opt {
-            "unique-id" => unique_id = true,
-            "ssl" | "cert-cn" | "cert-key" | "cert-sig" | "ssl-cipher" | "authority" | "crc32c" => {
+            "unique-id" => opts |= PPV2_UNIQUE_ID,
+            "authority" => opts |= PPV2_AUTHORITY,
+            "crc32c" => opts |= PPV2_CRC32C,
+            "ssl" | "cert-cn" | "cert-key" | "cert-sig" | "ssl-cipher" => {
                 return Err(ConfigError::new(
                     kw.line,
                     kw.col,
@@ -1538,7 +1542,7 @@ fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<bool, Confi
             }
         }
     }
-    Ok(unique_id)
+    Ok(opts)
 }
 
 /// `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` on the line of `server` (`None` for

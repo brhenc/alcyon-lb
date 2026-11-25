@@ -45,6 +45,13 @@ pub struct AgentCheckConfig {
     pub inter: Option<Duration>,
 }
 
+/// The `proxy-v2-options` bits (HAProxy's `srv->pp_opts`, the subset that is not `SRV_PP_V2_SSL`):
+/// which TLVs the PROXY v2 header sent to the server carries. A bit set, one byte per server,
+/// because a configuration may hold 60,000 servers (`struct_sizes.rs`).
+pub const PPV2_UNIQUE_ID: u8 = 1 << 0;
+pub const PPV2_AUTHORITY: u8 = 1 << 1;
+pub const PPV2_CRC32C: u8 = 1 << 2;
+
 /// Default server options applied to all servers in a backend.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DefaultServerConfig {
@@ -79,8 +86,9 @@ pub struct DefaultServerConfig {
     pub proto_h2: bool,
     /// The TLS keywords (`ssl`, `verify`, `sni`, `check-ssl`, ...).
     pub ssl: ServerSsl,
-    /// `proxy-v2-options unique-id`.
-    pub proxy_v2_unique_id: bool,
+    /// `proxy-v2-options`: the options of the PROXY v2 header this line sends
+    /// (`PPV2_UNIQUE_ID`, `PPV2_AUTHORITY`, `PPV2_CRC32C`).
+    pub proxy_v2_options: u8,
     /// `set-proxy-v2-tlv-fmt(<id>) [<fmt>]`, in line order.
     pub ppv2_tlvs: Vec<ProxyV2Tlv>,
     pub weight: Option<u32>,
@@ -558,9 +566,9 @@ pub struct Server {
     /// The TLS keywords (`ssl`, `verify`, `sni`, `check-ssl`, ...), boxed and absent for
     /// a plaintext server so 60,000 of them stay cheap (`request_allocations`).
     pub ssl: Option<Box<ServerSsl>>,
-    /// `proxy-v2-options unique-id`: the stream's unique ID goes in the PROXY v2 header
-    /// (TLV `PP2_TYPE_UNIQUE_ID`).
-    pub proxy_v2_unique_id: bool,
+    /// `proxy-v2-options`: the options of the PROXY v2 header this line sends
+    /// (`PPV2_UNIQUE_ID`, `PPV2_AUTHORITY`, `PPV2_CRC32C`).
+    pub proxy_v2_options: u8,
     /// The value of the persistence cookie that selects this server (`cookie <value>`).
     pub cookie: Option<Box<str>>,
     /// `disabled`: the server starts in maintenance and takes no traffic until the CLI's
@@ -593,7 +601,7 @@ impl Default for Server {
             check_proto: None,
             proto_h2: false,
             ssl: None,
-            proxy_v2_unique_id: false,
+            proxy_v2_options: 0,
             cookie: None,
             disabled: false,
             track: None,
@@ -706,7 +714,7 @@ impl Server {
             check_proto: None,
             proto_h2: false,
             ssl: None,
-            proxy_v2_unique_id: false,
+            proxy_v2_options: 0,
             cookie: None,
             disabled: false,
             track: None,
