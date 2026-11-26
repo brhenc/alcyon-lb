@@ -490,6 +490,9 @@ pub(crate) fn parse_http_check_directive(
             let mut min_recv: i64 = -1;
             let mut comment = None;
             let mut pattern = None;
+            // A second `status-code` replaces the first (`HAProxy` releases the previous
+            // expression), so the last one written is the one evaluated.
+            let mut status_code = None;
             let mut i = 2;
             let one_pattern = |pattern: &Option<HttpCheckExpectPattern>| {
                 if pattern.is_some() {
@@ -571,8 +574,15 @@ pub(crate) fn parse_http_check_directive(
                         // `i` is already past the pattern.
                         continue;
                     }
-                    "on-success" | "on-error" | "ok-status" | "error-status" | "tout-status" | "status-code"
-                    | "custom" => {
+                    "status-code" if !in_pattern => {
+                        let v = arg(1, "an expression")?;
+                        status_code = Some(v.text.clone());
+                        i += 1;
+                    }
+                    "status-code" => {
+                        return Err(check_err(kw, "[!] not supported with 'status-code'."));
+                    }
+                    "on-success" | "on-error" | "ok-status" | "error-status" | "tout-status" | "custom" => {
                         return Err(check_err(
                             kw,
                             format!(
@@ -595,7 +605,7 @@ pub(crate) fn parse_http_check_directive(
                 return Err(check_err(kw, "http-check expect requires pattern"));
             };
             http_check_add_check(rules, httpchk, httpchk_own, HttpCheckRuleKind::Expect, kw)?;
-            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment });
+            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment, status_code });
             Ok(())
         }
         "connect" => {
@@ -997,12 +1007,13 @@ pub(crate) fn build_resolved_http_check(
                     body_lf: *req_body_lf,
                 }));
             }
-            HttpCheckAction::Expect { pattern, negate, min_recv, comment } => {
+            HttpCheckAction::Expect { pattern, negate, min_recv, comment, status_code } => {
                 steps.push(ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
                     pattern: pattern.clone(),
                     negate: *negate,
                     min_recv: *min_recv,
                     comment: comment.clone().or_else(|| pending_comment.cloned()),
+                    status_code: status_code.clone(),
                     step: index + 1,
                 }));
             }
@@ -1047,6 +1058,7 @@ pub(crate) fn build_resolved_http_check(
             negate: false,
             min_recv: -1,
             comment: None,
+            status_code: None,
             // After the request: the implicit send of `option httpchk` is rule 0 when
             // the section has no `http-check` line.
             step: rule_index.max(1) + 1,

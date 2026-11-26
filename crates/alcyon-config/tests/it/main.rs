@@ -25,6 +25,7 @@ mod be_unpublished;
 mod bind_keywords;
 mod check_rules_parse;
 mod cond_enabled;
+mod http_check_expect_status_code;
 mod cond_expected_message;
 mod connection_limits;
 mod cookie_config;

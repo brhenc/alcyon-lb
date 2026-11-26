@@ -49,6 +49,10 @@ pub enum HttpCheckAction {
         /// `min-recv`; -1 when not given.
         min_recv: i64,
         comment: Option<String>,
+        /// `status-code <expr>`: evaluated against the response once the rule is, and the
+        /// result, cast to an integer, overrides the reported status code, as `HAProxy`'s
+        /// `tcpcheck_expect_on{success,error}_message` do.
+        status_code: Option<String>,
     },
     Comment(String),
     SendState,
@@ -220,6 +224,9 @@ pub struct ResolvedHttpExpectRule {
     pub negate: bool,
     pub min_recv: i64,
     pub comment: Option<String>,
+    /// `status-code <expr>`: evaluated against the response once the rule is, and the
+    /// result, cast to an integer, overrides the reported status code.
+    pub status_code: Option<String>,
     /// The step `HAProxy` names in this rule's failure messages: its index among the
     /// section's `http-check` lines plus one; 2 for the expect added when there is none.
     pub step: usize,

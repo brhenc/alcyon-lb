@@ -258,7 +258,10 @@ pub struct ServerCheckState {
     pub next_check: Tick,
     pub last_status_desc: &'static str,
     pub last_status_code: &'static str,
-    pub http_code: Option<u16>,
+    /// `check->code` is a `short` (src/check-t.h): signed, and an `http-check expect
+    /// status-code` expression's value is truncated into it the way the C assignment
+    /// wraps (`int(70000)` reports `4464`, `int(-5)` reports `-5`).
+    pub http_code: Option<i16>,
     /// Boxed, not a `String`: one is held per checked server (T304).
     pub last_status_info: Option<Box<str>>,
     /// The backend's resolved check, shared by its servers (T304).
@@ -510,7 +513,7 @@ impl ServerCheckState {
         code: &'static str,
         desc: &'static str,
         duration_ms: u32,
-        http_code: Option<u16>,
+        http_code: Option<i16>,
         info: Option<String>,
     ) -> Option<CheckEvent> {
         self.total_checks += 1;
@@ -556,7 +559,7 @@ impl ServerCheckState {
         code: &'static str,
         desc: &'static str,
         duration_ms: u32,
-        http_code: Option<u16>,
+        http_code: Option<i16>,
         info: Option<String>,
     ) -> Option<CheckEvent> {
         self.total_checks += 1;
@@ -923,6 +926,42 @@ fn run_var_step(
         }
     } else if let ResolvedHttpStep::UnsetVar { var_name } = step {
         vars.remove(var_name);
+    }
+}
+
+/// The `status-code <expr>` of an `http-check expect` rule, evaluated against the
+/// response. `HAProxy`'s `tcpcheck_expect_on{success,error}_message` fetch it with
+/// `sample_fetch_as_type(..., SMP_T_STR)` and then cast the (now always text) sample to a
+/// `sint`: a `bin` sample is read from its bytes (`bin(41)` is `"A"`, which is `0`), a
+/// non-numeric text is `0` (`read_int64`). `None` when the expression gives no sample or
+/// its result cannot be cast to a string (nothing to read); the value wraps into `i16`
+/// like the C assignment into the `short check->code` (`int(70000)` reports `4464`,
+/// `int(-5)` reports `-5`).
+fn status_code_expr(
+    expr: &str,
+    check: &ServerCheckState,
+    px: &Proxy,
+    proxies: &crate::table::Table,
+    vars: &alcyon_sample::VarStore,
+    resp: &HttpResp,
+) -> Option<i16> {
+    let reg = crate::engine::sample_registry();
+    let smp = with_check_ctx(check, px, proxies, vars, Some(resp), |_, ctx| {
+        alcyon_sample::Expr::cached(expr).ok().and_then(|e| e.eval_sample(reg, ctx))
+    });
+    smp
+        .and_then(|s| alcyon_sample::cast(s, alcyon_sample::SampleType::Str))
+        .and_then(|s| alcyon_sample::cast(s, alcyon_sample::SampleType::Sint))
+        .and_then(|s| sint_of(s))
+        .map(|v| v as i16)
+}
+
+/// The integer of a sample `HAProxy` just cast to `SMP_T_SINT`, whose only outcome is a
+/// `sint` (or nothing at all).
+fn sint_of(smp: alcyon_sample::Sample) -> Option<i64> {
+    match smp {
+        alcyon_sample::Sample::Sint(v) => Some(v),
+        _ => None,
     }
 }
 
@@ -1412,8 +1451,21 @@ fn decode_chunked(raw: &[u8]) -> (Vec<u8>, bool) {
 enum HttpVerdict {
     /// More data is needed.
     Wait,
-    Pass { status: u16 },
-    Fail { code: &'static str, desc: &'static str, status: Option<u16>, info: Option<String> },
+    Pass { status: i16 },
+    Fail { code: &'static str, desc: &'static str, status: Option<i16>, info: Option<String> },
+}
+
+impl HttpVerdict {
+    /// Replaces the status of a failure with `code` when it is `Some`; a `Wait` is
+    /// untouched.
+    fn override_fail_status(self, code: Option<i16>) -> Self {
+        match self {
+            HttpVerdict::Fail { code: c, desc, status, info } => {
+                HttpVerdict::Fail { code: c, desc, status: code.or(status), info }
+            }
+            other => other,
+        }
+    }
 }
 
 fn fail_with(status: (&'static str, &'static str), resp: &HttpResp, info: String, comment: Option<&str>) -> HttpVerdict {
@@ -1422,7 +1474,7 @@ fn fail_with(status: (&'static str, &'static str), resp: &HttpResp, info: String
         None => info,
     };
     // The status is logged with a wrong status, not with an invalid response.
-    let status_code = (status.0 == "L7STS").then_some(resp.status);
+    let status_code = (status.0 == "L7STS").then_some(resp.status as i16);
     HttpVerdict::Fail { code: status.0, desc: status.1, status: status_code, info: Some(info) }
 }
 
@@ -1532,14 +1584,14 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
                 return HttpVerdict::Wait;
             }
             if m != rule.negate {
-                return HttpVerdict::Pass { status: resp.status };
+                return HttpVerdict::Pass { status: resp.status as i16 };
             }
             let info = if rule.negate { "HTTP check matched unwanted content" } else { "HTTP content check did not match" };
             return fail_with(rsp, resp, info.to_string(), comment);
         }
     };
     if matched != rule.negate {
-        HttpVerdict::Pass { status: resp.status }
+        HttpVerdict::Pass { status: resp.status as i16 }
     } else {
         fail_with(("L7STS", "Layer7 wrong status"), resp, resp.reason.clone(), comment)
     }
@@ -1568,7 +1620,16 @@ fn http_verdict_slice(
         }
     };
     if let Some(ResolvedHttpStep::Expect(rule)) = steps.first().filter(|_| resp.parse_error) {
-        return (unparsed_reply_failure(rule, &resp), 0, None);
+        // `HAProxy` reaches this through the rule's `error:` label, which evaluates the
+        // rule's `status-code` before reporting.
+        let verdict = unparsed_reply_failure(rule, &resp);
+        let px = &proxies[check.proxy()];
+        let verdict = verdict.override_fail_status(
+            rule.status_code
+                .as_deref()
+                .and_then(|expr| status_code_expr(expr, check, px, proxies, &check.run.vars, &resp)),
+        );
+        return (verdict, 0, None);
     }
 
     let group_len = steps.iter().take_while(|s| matches!(s, ResolvedHttpStep::Expect(_) | ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. })).count();
@@ -1595,13 +1656,51 @@ fn http_verdict_slice(
             };
             match http_expect(e, &resp, last_read, &render) {
                 HttpVerdict::Pass { .. } => {}
-                other => return (other, 0, None),
+                // A `Wait` needs more data and is reported without a status; `HAProxy`
+                // evaluates the failing rule's `status-code` only when the rule finally
+                // fails (its `error:` label).
+                other if matches!(other, HttpVerdict::Wait) => return (other, 0, None),
+                other => {
+                    let other = other.override_fail_status(
+                        e.status_code
+                            .as_deref()
+                            .and_then(|expr| status_code_expr(expr, check, px, proxies, vars_ref, &resp)),
+                    );
+                    return (other, 0, None);
+                }
             }
         } else if let Some(ref mut vars) = local_vars {
             run_var_step(check, proxies, step, vars, Some(&resp));
         }
     }
-    (HttpVerdict::Pass { status: resp.status }, group_len, local_vars)
+    // `HAProxy` reports a passed check through `tcpcheck_expect_onsuccess_message` on
+    // `check->current_step`: the last step that advanced the check. `set-var` and
+    // `unset-var` do not advance it, so the `status-code` that applies is the one of the
+    // group's last `expect` when the group ends the check; the reported status is then the
+    // expression's value, not the response's.
+    let status = (group_len == steps.len())
+        .then(|| {
+            last_expect_status_code(group)
+                .and_then(|expr| {
+                    status_code_expr(expr, check, px, proxies, local_vars.as_ref().unwrap_or(&check.run.vars), &resp)
+                })
+                .unwrap_or(resp.status as i16)
+        })
+        .unwrap_or(resp.status as i16);
+    (HttpVerdict::Pass { status }, group_len, local_vars)
+}
+
+/// The `status-code` expression of a group's last `expect` rule, if it has one: the rule
+/// `HAProxy`'s `tcpcheck_main` passes to `tcpcheck_expect_onsuccess_message`, since
+/// `set-var` / `unset-var` steps do not move `check->current_step`.
+fn last_expect_status_code(group: &[ResolvedHttpStep]) -> Option<&str> {
+    let mut last: Option<&ResolvedHttpExpectRule> = None;
+    for step in group {
+        if let ResolvedHttpStep::Expect(rule) = step {
+            last = Some(rule);
+        }
+    }
+    last.and_then(|rule| rule.status_code.as_deref())
 }
 
 /// The bare `strerror(errno)` text, without the `" (os error N)"` that Rust's
@@ -2043,7 +2142,7 @@ fn fail_http_step(
     duration: u32,
     code: &'static str,
     desc: &'static str,
-    status: Option<u16>,
+    status: Option<i16>,
     info: Option<String>,
 ) -> CheckStep {
     cleanup_check_socket(check, fdtab, poller);
@@ -2672,10 +2771,11 @@ fn finish_reply(
     v: check_reply::Verdict,
 ) -> CheckStep {
     cleanup_check_socket(check, fdtab, poller);
+    let code = v.code.map(|c| c as i16);
     let event = if v.ok {
-        check.on_success_full(v.status, v.desc, duration, v.code, v.info)
+        check.on_success_full(v.status, v.desc, duration, code, v.info)
     } else {
-        check.on_failure_full(v.status, v.desc, duration, v.code, v.info)
+        check.on_failure_full(v.status, v.desc, duration, code, v.info)
     };
     let next = check.schedule_next(now);
     check.next_check = next;
@@ -3024,7 +3124,7 @@ fn progress_smtp_check(
             }
             check_reply::SmtpGreeting::Failed(code, info) => {
                 cleanup_check_socket(check, fdtab, poller);
-                let event = check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code), info);
+                let event = check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code as i16), info);
                 let next = check.schedule_next(now);
                 check.next_check = next;
                 return Ok(CheckStep { next: Some(next), event });
@@ -3114,7 +3214,7 @@ fn progress_smtp_check(
             }
             check_reply::SmtpEhlo::Failed(code, info) => {
                 cleanup_check_socket(check, fdtab, poller);
-                let event = check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code), info);
+                let event = check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code as i16), info);
                 let next = check.schedule_next(now);
                 check.next_check = next;
                 return Ok(CheckStep {
@@ -3192,8 +3292,8 @@ fn progress_smtp_check(
 
         cleanup_check_socket(check, fdtab, poller);
         let event = match answer {
-            Ok((code, info)) => check.on_success_full("L7OK", "Layer7 check passed", duration, Some(code), info),
-            Err((code, info)) => check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code), info),
+            Ok((code, info)) => check.on_success_full("L7OK", "Layer7 check passed", duration, Some(code as i16), info),
+            Err((code, info)) => check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code as i16), info),
         };
         let next = check.schedule_next(now);
         check.next_check = next;
@@ -3366,7 +3466,7 @@ fn end_proto_check(
         ProtoReply::Passed(info) => check.on_success_full("L7OK", "Layer7 check passed", duration, Some(0), info),
         ProtoReply::Invalid(info) => check.on_failure_full("L7RSP", "Layer7 invalid response", duration, None, info),
         ProtoReply::WrongStatus(code, info) => {
-            check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code), info)
+            check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code as i16), info)
         }
     };
     let next = check.schedule_next(now);
@@ -4345,6 +4445,7 @@ mod tests {
                     negate: false,
                     min_recv: -1,
                     comment: None,
+                    status_code: None,
                     step: 1,
                 }),
             ],
@@ -4518,6 +4619,86 @@ mod tests {
             cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
         }
     }
+
+    fn expect_rule(pattern: &str, status_code: Option<&str>) -> ResolvedHttpStep {
+        use alcyon_config::ast::HttpCheckExpectPattern;
+        ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
+            pattern: HttpCheckExpectPattern::String(pattern.to_string()),
+            negate: false,
+            min_recv: -1,
+            comment: None,
+            status_code: status_code.map(str::to_string),
+            step: 1,
+        })
+    }
+
+    fn set_var(var: &str) -> ResolvedHttpStep {
+        ResolvedHttpStep::SetVar {
+            var_name: var.to_string(),
+            expr: "str(x)".to_string(),
+        }
+    }
+
+    /// `tcpcheck_main` hands `tcpcheck_expect_onsuccess_message` `check->current_step`,
+    /// which `set-var` / `unset-var` steps never advance: the `status-code` of the group's
+    /// last `expect` wins even when a `set-var` follows it.
+    #[test]
+    fn the_last_expects_status_code_is_the_onsuccess_one() {
+        let group = vec![
+            expect_rule("200", Some("int(77)")),
+            set_var("check.v"),
+            expect_rule("ok", None),
+        ];
+        assert_eq!(last_expect_status_code(&group), None, "the last expect has no status-code");
+
+        let group = vec![expect_rule("200", Some("int(77)")), set_var("check.v")];
+        assert_eq!(last_expect_status_code(&group), Some("int(77)"), "set-var does not move current_step");
+
+        assert_eq!(last_expect_status_code(&[expect_rule("200", None)]), None);
+    }
+
+    /// HAProxy casts the fetched sample to text first (`sample_fetch_as_type` with
+    /// `SMP_T_STR`) and only then to a `sint`; the `sint` outcome is the only thing
+    /// `sint_of` accepts.
+    #[test]
+    fn a_casted_status_sample_is_read_as_sint_only() {
+        use alcyon_sample::{Sample, SampleType, cast};
+        assert_eq!(sint_of(Sample::Sint(-5)), Some(-5));
+        assert_eq!(sint_of(Sample::Str("0".to_string())), None);
+
+        // The two hops: BIN "A" -> STR "A" -> SINT 0 (`read_int64` of a non-number).
+        let bin = cast(Sample::Bin([0x41u8].to_vec()), SampleType::Str).unwrap();
+        let as_sint = cast(bin, SampleType::Sint).unwrap();
+        assert_eq!(sint_of(as_sint), Some(0));
+    }
+
+    /// The `status-code` replaces a failure's own `code:` when it is set, keeps it when
+    /// the expression yields nothing, and never touches a `Wait` verdict.
+    #[test]
+    fn the_status_code_override_only_applies_to_failures() {
+        fn fail() -> HttpVerdict {
+            HttpVerdict::Fail {
+                code: "L7STS",
+                desc: "Layer7 wrong status",
+                status: Some(503),
+                info: Some("HTTP/1.1 503 Err".to_string()),
+            }
+        }
+        fn fail_status(v: &HttpVerdict) -> Option<i16> {
+            match v {
+                HttpVerdict::Fail { status, .. } => *status,
+                _ => None,
+            }
+        }
+        let v = fail().override_fail_status(Some(88));
+        assert_eq!(fail_status(&v), Some(88), "the expression's value wins");
+
+        let v = fail().override_fail_status(None);
+        assert_eq!(fail_status(&v), Some(503), "an expression with no value keeps the status");
+
+        let v = HttpVerdict::Wait.override_fail_status(Some(88));
+        assert_eq!(fail_status(&v), None, "Wait is untouched and carries no status");
+    }
 }
 
 /// What the stats pages read of a server's check: its own state on the worker that runs the
@@ -4533,7 +4714,7 @@ pub struct CheckView<'a> {
     pub in_progress: bool,
     pub last_status_code: &'static str,
     pub last_status_desc: &'static str,
-    pub http_code: Option<u16>,
+    pub http_code: Option<i16>,
     pub last_status_info: Option<std::borrow::Cow<'a, str>>,
     pub check_duration_ms: u32,
     pub failed_checks: u64,
