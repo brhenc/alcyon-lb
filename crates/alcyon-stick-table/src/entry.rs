@@ -46,7 +46,72 @@ impl From<&str> for StickKey {
     }
 }
 
+/// Stack-friendly encoded key buffer so request-path lookups avoid heap allocation.
+#[derive(Debug, Clone)]
+pub enum KeyBytes {
+    Inline { buf: [u8; 64], len: u8 },
+    Heap(Vec<u8>),
+}
+
+impl KeyBytes {
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 impl StickKey {
+    #[inline]
+    fn from_tag_and_bytes(tag: u8, bytes: &[u8]) -> KeyBytes {
+        let total = 1 + bytes.len();
+        if total <= 64 {
+            let mut buf = [0u8; 64];
+            buf[0] = tag;
+            buf[1..total].copy_from_slice(bytes);
+            #[allow(clippy::cast_possible_truncation)]
+            KeyBytes::Inline {
+                buf,
+                len: total as u8,
+            }
+        } else {
+            let mut v = Vec::with_capacity(total);
+            v.push(tag);
+            v.extend_from_slice(bytes);
+            KeyBytes::Heap(v)
+        }
+    }
+
+    /// Encodes `self` cut to `cut_len` (for `String`/`Binary`) without heap allocation for
+    /// fixed-size keys or short strings/binaries (<= 63 bytes).
+    #[must_use]
+    pub fn encode_cut(&self, cut_len: usize) -> KeyBytes {
+        match self {
+            StickKey::Ip(IpAddr::V4(v4)) => Self::from_tag_and_bytes(0x01, &v4.octets()),
+            StickKey::Ip(IpAddr::V6(v6)) => Self::from_tag_and_bytes(0x02, &v6.octets()),
+            StickKey::Integer(v) => Self::from_tag_and_bytes(0x03, &v.to_be_bytes()),
+            StickKey::String(s) => {
+                let bytes = if s.len() > cut_len {
+                    let mut end = cut_len;
+                    while !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    &s.as_bytes()[..end]
+                } else {
+                    s.as_bytes()
+                };
+                Self::from_tag_and_bytes(0x04, bytes)
+            }
+            StickKey::Binary(b) => {
+                let kept = &b[..b.len().min(cut_len)];
+                let end = kept.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+                Self::from_tag_and_bytes(0x05, &kept[..end])
+            }
+        }
+    }
+
     /// The key [`encode_bytes`](Self::encode_bytes) made `bytes` from; `None` if they are not
     /// the encoding of one.
     #[must_use]

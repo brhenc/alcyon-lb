@@ -242,28 +242,67 @@ fn to_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
+#[inline]
+fn clone_sc_slot(s: &Option<(usize, StickKey)>) -> Option<(usize, StickKey)> {
+    match s {
+        None => None,
+        Some((i, StickKey::Ip(ip))) => Some((*i, StickKey::Ip(*ip))),
+        Some((i, StickKey::Integer(v))) => Some((*i, StickKey::Integer(*v))),
+        Some((i, k)) => Some((*i, k.clone())),
+    }
+}
+
 /// The stick-table entries one stream tracks, for the `sc_*` and `src_*` fetches
-/// ([`StickState`]). It is a copy of the stream's slots taken when a sample context is built
-/// (the rules that track an entry keep it up to date with [`StickView::track`]), so the
-/// context does not borrow the stream's own slots, which those rules assign.
+/// ([`StickState`]). Read-only phases borrow the session's slots without copying (`borrowed`);
+/// rule phases that may assign `track-sc*` keep a local copy (`new`) updated via
+/// [`StickView::track`].
 #[derive(Debug)]
 pub struct StickView<'a> {
     proxies: &'a crate::table::Table,
-    tracked: std::cell::RefCell<[Option<(usize, StickKey)>; 3]>,
+    borrowed: Option<&'a [Option<(usize, StickKey)>; 3]>,
+    owned: std::cell::RefCell<[Option<(usize, StickKey)>; 3]>,
 }
 
 impl<'a> StickView<'a> {
     #[must_use]
+    pub fn borrowed(proxies: &'a crate::table::Table, tracked: &'a [Option<(usize, StickKey)>; 3]) -> Self {
+        Self {
+            proxies,
+            borrowed: Some(tracked),
+            owned: std::cell::RefCell::new([None, None, None]),
+        }
+    }
+
+    #[must_use]
     pub fn new(proxies: &'a crate::table::Table, tracked: &[Option<(usize, StickKey)>; 3]) -> Self {
-        // Nothing tracked (the usual case): no key to clone.
-        let tracked = if tracked.iter().all(Option::is_none) { [None, None, None] } else { tracked.clone() };
-        Self { proxies, tracked: std::cell::RefCell::new(tracked) }
+        let copy = if tracked[0].is_none() && tracked[1].is_none() && tracked[2].is_none() {
+            [None, None, None]
+        } else {
+            [clone_sc_slot(&tracked[0]), clone_sc_slot(&tracked[1]), clone_sc_slot(&tracked[2])]
+        };
+        Self {
+            proxies,
+            borrowed: None,
+            owned: std::cell::RefCell::new(copy),
+        }
     }
 
     /// Slot `slot` now tracks `key` in the table of proxy `t_idx`.
     pub fn track(&self, slot: usize, t_idx: usize, key: &StickKey) {
-        if let Some(s) = self.tracked.borrow_mut().get_mut(slot) {
+        if let Some(s) = self.owned.borrow_mut().get_mut(slot) {
+            if s.as_ref().is_some_and(|(i, ok)| *i == t_idx && ok == key) {
+                return;
+            }
             *s = Some((t_idx, key.clone()));
+        }
+    }
+
+    fn with_slot<R>(&self, slot: usize, f: impl FnOnce(Option<&(usize, StickKey)>) -> R) -> R {
+        if let Some(b) = self.borrowed {
+            f(b.get(slot).and_then(Option::as_ref))
+        } else {
+            let g = self.owned.borrow();
+            f(g.get(slot).and_then(Option::as_ref))
         }
     }
 }
@@ -320,32 +359,34 @@ fn entry_value(table: &StickTable, key: &StickKey, data: StickData) -> Option<i6
 impl StickState for StickView<'_> {
     /// `smp_fetch_sc_stkctr`.
     fn tracked(&self, slot: usize, table: Option<&str>, data: StickData) -> Option<i64> {
-        let slots = self.tracked.borrow();
-        let (t_idx, key) = slots.get(slot)?.as_ref()?;
-        let px = self.proxies.get(*t_idx)?;
-        let tracked = px.stick_table.as_ref()?;
-        let Some(name) = table else { return entry_value(tracked, key, data) };
-        // An alternate table: the same key, looked up there, unless its key type differs.
-        let alt_px = self.proxies.iter().find(|p| p.name == name)?;
-        let alt = alt_px.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        entry_value(alt, key, data)
+        self.with_slot(slot, |entry| {
+            let (t_idx, key) = entry?;
+            let px = self.proxies.get(*t_idx)?;
+            let tracked = px.stick_table.as_ref()?;
+            let Some(name) = table else { return entry_value(tracked, key, data) };
+            // An alternate table: the same key, looked up there, unless its key type differs.
+            let alt_px = self.proxies.iter().find(|p| p.name == name)?;
+            let alt = alt_px.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            entry_value(alt, key, data)
+        })
     }
 
     /// `smp_fetch_sc_key` and `smp_fetch_sc_tracked`.
     fn tracked_key(&self, slot: usize, table: Option<&str>) -> Option<Sample> {
-        let slots = self.tracked.borrow();
-        let (t_idx, key) = slots.get(slot)?.as_ref()?;
-        let tracked = self.proxies.get(*t_idx)?.stick_table.as_ref()?;
-        let Some(name) = table else { return Some(key_sample(key)) };
-        // An alternate table of the same key type: tracked there whether or not the entry exists.
-        let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        Some(key_sample(key))
+        self.with_slot(slot, |entry| {
+            let (t_idx, key) = entry?;
+            let tracked = self.proxies.get(*t_idx)?.stick_table.as_ref()?;
+            let Some(name) = table else { return Some(key_sample(key)) };
+            // An alternate table of the same key type: tracked there whether or not the entry exists.
+            let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            Some(key_sample(key))
+        })
     }
 
     /// `smp_fetch_src_stkctr`, which looks the entry up and never creates it.
@@ -372,15 +413,16 @@ impl StickState for StickView<'_> {
     /// `smp_fetch_sc_inc_gpc0` and its siblings: the tracked entry, or the one of the same
     /// key in an alternate table, which is looked up and not created.
     fn write_tracked(&self, slot: usize, table: Option<&str>, op: StickOp) -> Option<i64> {
-        let slots = self.tracked.borrow();
-        let (t_idx, key) = slots.get(slot)?.as_ref()?;
-        let tracked = self.proxies.get(*t_idx)?.stick_table.as_ref()?;
-        let Some(name) = table else { return apply_op(tracked, key, true, op) };
-        let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        apply_op(alt, key, false, op)
+        self.with_slot(slot, |entry| {
+            let (t_idx, key) = entry?;
+            let tracked = self.proxies.get(*t_idx)?.stick_table.as_ref()?;
+            let Some(name) = table else { return apply_op(tracked, key, true, op) };
+            let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            apply_op(alt, key, false, op)
+        })
     }
 }
 

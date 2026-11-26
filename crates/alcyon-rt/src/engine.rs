@@ -32,7 +32,7 @@ use alcyon_proto::endpoint::ScState;
 use alcyon_sample::{Expr, Registry, Sample, SampleContext};
 use alcyon_sched::task::{state, Kind, TaskRef, WorkKind};
 use alcyon_sched::{Class, Dispatch, Outcome, Scheduler, Tick};
-use alcyon_stick_table::{Gpc, GpcOp, KeyType, StickKey, StickTable, StickTableConfig};
+use alcyon_stick_table::{EntryHandle, Gpc, GpcOp, KeyType, StickKey, StickTable, StickTableConfig};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -1343,7 +1343,7 @@ fn attach_server_to(
         return;
     };
     let (fe, be) = (&proxies[fe_idx], &proxies[be_idx]);
-    let stick = StickView::new(proxies, &sess.tracked_sc);
+    let stick = StickView::borrowed(proxies, &sess.tracked_sc);
     let ip = s_idx.and_then(|i| be.srv_set().addr_get(i)).map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip());
     let fc = crate::proxy::ConnView::from_conn(sess);
     let mut xprt = tls.with_sni(sample_registry(), &stream_sample_ctx(sess, fe, be, &ProxiesView(proxies), &stick, fc.as_ref()).as_ctx(), |sni| {
@@ -1447,7 +1447,7 @@ fn with_server_sni<R>(
     let Some(tls) = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i))) else {
         return f(None);
     };
-    let stick = StickView::new(proxies, &sess.tracked_sc);
+    let stick = StickView::borrowed(proxies, &sess.tracked_sc);
     let fc = crate::proxy::ConnView::from_conn(sess);
     tls.with_sni(sample_registry(), &stream_sample_ctx(sess, &proxies[fe_idx], &proxies[be_idx], &ProxiesView(proxies), &stick, fc.as_ref()).as_ctx(), f)
 }
@@ -3394,7 +3394,7 @@ fn begin_http_stream(entry: &mut SessionEntry, proxies: &crate::table::Table, fe
         let id = {
             let data = stream_log_data(entry, std::slice::from_ref(fe), 0, pid);
             let view = ProxiesView(proxies);
-            let stick = StickView::new(proxies, &entry.sess.tracked_sc);
+            let stick = StickView::borrowed(proxies, &entry.sess.tracked_sc);
             let ctx = stream_sample_ctx(&entry.sess, fe, fe, &view, &stick, None);
             fmt.render(&data, sample_registry(), &ctx.as_ctx())
         };
@@ -4184,7 +4184,7 @@ fn stream_log_line(entry: &SessionEntry, proxies: &crate::table::Table, pid: u32
     if entry.target_server_idx.is_some() && !entry.actconn_reclaimed {
         data.srvconn = data.srvconn.saturating_sub(1);
     }
-    let (view, stick) = (ProxiesView(proxies), StickView::new(proxies, &entry.sess.tracked_sc));
+    let (view, stick) = (ProxiesView(proxies), StickView::borrowed(proxies, &entry.sess.tracked_sc));
     // The thread-locals hold whatever response this thread handled last, a sibling stream's
     // included (T467): this stream's own status and Tr are the ones the fetches give.
     CURRENT_SRV_STATUS.set(entry.sess.strm.log.srv_status);
@@ -4377,7 +4377,7 @@ fn emit_http_req_do_log(
 fn emit_after_res_do_log(sess: &TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, level: i8, emit: LogEmit<'_>) {
     let kind = alcyon_config::ast::logging::LogProfileStepKind::HttpAfterRes;
     let (fe, be) = (&proxies[fe_idx], &proxies[be_idx]);
-    let (view, stick) = (ProxiesView(proxies), StickView::new(proxies, &sess.tracked_sc));
+    let (view, stick) = (ProxiesView(proxies), StickView::borrowed(proxies, &sess.tracked_sc));
     let phase = alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(kind.og_name()), ..stream_sample_ctx(sess, fe, be, &view, &stick, None) };
     let sc = SampleContext { phase: &phase, live: None };
     let data = session_log_data(sess, fe, be, emit.pid);
@@ -4455,7 +4455,7 @@ fn send_entry_log_profiled(
     if let Some(e) = entry.filter(|_| needs_override) {
         let be = proxies.get(e.backend_idx).unwrap_or(proxy);
         let data = stream_log_data(e, proxies, proxy_idx, emit.pid);
-        let (view, stick) = (ProxiesView(proxies), StickView::new(proxies, &e.sess.tracked_sc));
+        let (view, stick) = (ProxiesView(proxies), StickView::borrowed(proxies, &e.sess.tracked_sc));
         let phase = alcyon_sample::PhaseCtx {
             at_log: true,
             log_origin: Some(origin.og_name()),
@@ -4497,7 +4497,7 @@ fn emit_step_log_entry_level(
     }
     let be = proxies.get(entry.backend_idx).unwrap_or(fe);
     let data = stream_log_data(entry, proxies, entry.proxy_idx, emit.pid);
-    let (view, stick) = (ProxiesView(proxies), StickView::new(proxies, &entry.sess.tracked_sc));
+    let (view, stick) = (ProxiesView(proxies), StickView::borrowed(proxies, &entry.sess.tracked_sc));
     let phase = alcyon_sample::PhaseCtx {
         at_log: true,
         log_origin: Some(origin.og_name()),
@@ -4818,7 +4818,7 @@ fn proxy_header_error_line(entry: &SessionEntry, proxies: &crate::table::Table, 
         t_idle: 0,
         ..session_log_data(s, fe, fe, pid)
     };
-    let (view, stick) = (ProxiesView(proxies), StickView::new(proxies, &s.tracked_sc));
+    let (view, stick) = (ProxiesView(proxies), StickView::borrowed(proxies, &s.tracked_sc));
     // No stream, so no backend either: `be_name` and `txn.id32` have no value in `HAProxy`'s line.
     let fc = crate::proxy::ConnView::from_conn(s);
     let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx { at_log: true, conn_err: Some(failure.conn_err()), be_name: None, be_id: None, t_close: data.t_close, uniq_id: None, ..stream_sample_ctx(s, fe, fe, &view, &stick, fc.as_ref()) }, live: None };
@@ -9378,7 +9378,7 @@ fn eval_tcp_res_content_rules(proxy: &Proxy, proxies: &crate::table::Table, regi
     let expired = !res_exp.is_set() || res_exp.is_expired(now);
     let final_ = server_closed || sess.rep.is_full() || expired;
     let rep_bytes = sess.rep.readable();
-    let stick = StickView::new(proxies, &sess.tracked_sc);
+    let stick = StickView::borrowed(proxies, &sess.tracked_sc);
     let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
@@ -9995,7 +9995,7 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
             };
             if tlvs.tlvs.iter().any(|(_, fmt)| fmt.is_some()) {
                 let view = ProxiesView(proxies);
-                let stick = StickView::new(proxies, &sess.tracked_sc);
+                let stick = StickView::borrowed(proxies, &sess.tracked_sc);
                 let fc = crate::proxy::ConnView::from_conn(sess);
                 let phase = stream_sample_ctx(sess, fe, proxy, &view, &stick, fc.as_ref());
                 let ctx = phase.as_ctx();
@@ -10012,7 +10012,7 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
             if sess.strm.log.unique_id.is_none() {
                 if let Some(fmt) = fe.unique_id_format.as_ref() {
                     let fc = crate::proxy::ConnView::from_conn(sess);
-                    let id = fmt.render(&session_log_data(sess, fe, proxy, std::process::id()), sample_registry(), &stream_sample_ctx(sess, fe, proxy, &ProxiesView(proxies), &StickView::new(proxies, &sess.tracked_sc), fc.as_ref()).as_ctx());
+                    let id = fmt.render(&session_log_data(sess, fe, proxy, std::process::id()), sample_registry(), &stream_sample_ctx(sess, fe, proxy, &ProxiesView(proxies), &StickView::borrowed(proxies, &sess.tracked_sc), fc.as_ref()).as_ctx());
                     sess.strm.log.unique_id = Some(id);
                 }
             }
@@ -11706,7 +11706,7 @@ impl EngineDispatcher<'_> {
         }
 
         let view = ProxiesView(proxies);
-        let stick = StickView::new(proxies, &entry.sess.tracked_sc);
+        let stick = StickView::borrowed(proxies, &entry.sess.tracked_sc);
         // The request's context is assembled only for a frontend that has a `use_backend` rule
         // or a `force-be-switch` condition to evaluate: a `default_backend` alone reads none.
         let built;
@@ -11776,7 +11776,7 @@ impl EngineDispatcher<'_> {
             return None;
         }
         let view = ProxiesView(proxies);
-        let stick = StickView::new(proxies, &sess.tracked_sc);
+        let stick = StickView::borrowed(proxies, &sess.tracked_sc);
         let ctx = Self::request_ctx(sess, be, &view, &stick);
         let registry = sample_registry();
         for rc in &be.rules.use_server {
@@ -11805,7 +11805,7 @@ impl EngineDispatcher<'_> {
             return None;
         }
         let view = ProxiesView(proxies);
-        let stick = StickView::new(proxies, &sess.tracked_sc);
+        let stick = StickView::borrowed(proxies, &sess.tracked_sc);
         let ctx = Self::request_ctx(sess, be, &view, &stick);
         let registry = sample_registry();
         let mut found = None;
@@ -14642,7 +14642,7 @@ impl EngineDispatcher<'_> {
 
         // The keys of the request, and the response's own, wait for the server's id.
         let mut stick_stores = std::mem::take(&mut entry.sess.strm.stick_stores);
-        let stick = StickView::new(proxies, &entry.sess.tracked_sc);
+        let stick = StickView::borrowed(proxies, &entry.sess.tracked_sc);
         let mut ctx = alcyon_sample::PhaseCtx {
             proxies: Some(&ProxiesView(proxies)),
             stick: Some(&stick),
@@ -15754,7 +15754,7 @@ impl EngineDispatcher<'_> {
                 let failed = !mon.fail.is_empty() && {
                     let proxy = &proxies[proxy_idx];
                     let view = ProxiesView(proxies);
-                    let stick = StickView::new(proxies, &entry.sess.tracked_sc);
+                    let stick = StickView::borrowed(proxies, &entry.sess.tracked_sc);
                     let ctx = Self::request_ctx(&entry.sess, proxy, &view, &stick);
                     let registry = sample_registry();
                     mon.fail.iter().any(|c| crate::proxy::eval_acl_condition(c, &proxy.acls, registry, &ctx.as_ctx()))
@@ -15809,6 +15809,7 @@ impl EngineDispatcher<'_> {
             }
         }
         let counted = std::cell::Cell::new([false; 3]);
+        let local_handles = std::cell::Cell::new([None::<EntryHandle>; 3]);
 
         let stick = StickView::new(proxies, &entry.sess.tracked_sc);
         let act_conn = proxies[proxy_idx].counters().act_conn.load(Ordering::Relaxed);
@@ -15837,8 +15838,22 @@ impl EngineDispatcher<'_> {
                 htx: None,
                 fe_name,
                 be_name,
-                fe_id: fe_name.and_then(|n| proxies.iter().find(|p| p.has_frontend && p.name == n)).map(|p| p.ids.iid),
-                be_id: be_name.and_then(|n| proxies.iter().find(|p| p.has_backend && p.name == n)).map(|p| p.ids.iid),
+                fe_id: fe_name.and_then(|n| {
+                    let fe = &proxies[proxy_idx];
+                    if fe.has_frontend && fe.name == n {
+                        Some(fe.ids.iid)
+                    } else {
+                        proxies.iter().find(|p| p.has_frontend && p.name == n).map(|p| p.ids.iid)
+                    }
+                }),
+                be_id: be_name.and_then(|n| {
+                    let be = &proxies[pages_idx];
+                    if be.has_backend && be.name == n {
+                        Some(be.ids.iid)
+                    } else {
+                        proxies.iter().find(|p| p.has_backend && p.name == n).map(|p| p.ids.iid)
+                    }
+                }),
                 accept_date: Some(sess.strm.log.date()),
                 request_date: Some(request_date(&sess.strm.log)),
                 // The request's time to its first byte after the connection's handshakes
@@ -16451,20 +16466,20 @@ impl EngineDispatcher<'_> {
                             return Err(500);
                         }
                     }
-                    alcyon_config::HttpReqAction::ScIncGpc0 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Zero, GpcOp::Inc),
-                    alcyon_config::HttpReqAction::ScIncGpc1 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::One, GpcOp::Inc),
+                    alcyon_config::HttpReqAction::ScIncGpc0 { sc } => sc_gpc_rule_h(proxies, &sess.tracked_sc, &local_handles, *sc, Gpc::Zero, GpcOp::Inc),
+                    alcyon_config::HttpReqAction::ScIncGpc1 { sc } => sc_gpc_rule_h(proxies, &sess.tracked_sc, &local_handles, *sc, Gpc::One, GpcOp::Inc),
                     alcyon_config::HttpReqAction::ScSetGpt0 { sc, expr } => {
                         let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess));
-                        sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Zero, GpcOp::SetTag(val));
+                        sc_gpc_rule_h(proxies, &sess.tracked_sc, &local_handles, *sc, Gpc::Zero, GpcOp::SetTag(val));
                     }
-                    alcyon_config::HttpReqAction::ScIncGpc { idx, sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Inc),
+                    alcyon_config::HttpReqAction::ScIncGpc { idx, sc } => sc_gpc_rule_h(proxies, &sess.tracked_sc, &local_handles, *sc, Gpc::Idx(*idx), GpcOp::Inc),
                     alcyon_config::HttpReqAction::ScAddGpc { idx, sc, expr } => {
                         let n = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess));
-                        sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Add(u64::from(n)));
+                        sc_gpc_rule_h(proxies, &sess.tracked_sc, &local_handles, *sc, Gpc::Idx(*idx), GpcOp::Add(u64::from(n)));
                     }
                     alcyon_config::HttpReqAction::ScSetGpt { idx, sc, expr } => {
                         let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess));
-                        sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
+                        sc_gpc_rule_h(proxies, &sess.tracked_sc, &local_handles, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
                     }
                     alcyon_config::HttpReqAction::Pause { time_ms, expr: _ } => {
                         // `http_action_pause`: the wait starts once (the stream's `body_wait`
@@ -16555,16 +16570,22 @@ impl EngineDispatcher<'_> {
                         let t_idx = table.as_ref().map_or(pages_idx, |tname| proxies.iter().position(|p| p.name == *tname).unwrap_or(pages_idx));
                         let tbl = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
                         if let (Some(k), Some(table)) = (resolve_stick_key(rc.expr.as_ref(), registry, &make_ctx!(sess), tbl), tbl) {
-                            let before = sess.tracked_sc[slot].clone();
-                            track_http_slot(proxies, &mut sess.tracked_sc, slot, t_idx, k.clone());
-                            // The request is counted in the entry the slot ends on, once.
+                            let changed = sess.tracked_sc[slot]
+                                .as_ref()
+                                .is_none_or(|(old_idx, old_key)| *old_idx != t_idx || *old_key != k);
                             let mut c = counted.get();
-                            if before != sess.tracked_sc[slot] || (deferred[slot] && !c[slot]) {
+                            if changed {
+                                let mut h = local_handles.get();
+                                track_http_slot_h(proxies, &mut sess.tracked_sc, &mut h[slot], slot, t_idx, k.clone());
                                 stick.track(slot, t_idx, &k);
-                                let _ = table.update_entry(&k, |data| {
-                                    data.count_request();
-                                    data.add_bytes(due.0, due.1);
-                                });
+                                let _ = table.record_request_h(&k, due.0, due.1, &mut h[slot]);
+                                local_handles.set(h);
+                                c[slot] = true;
+                                counted.set(c);
+                            } else if deferred[slot] && !c[slot] {
+                                let mut h = local_handles.get();
+                                let _ = table.record_request_h(&k, due.0, due.1, &mut h[slot]);
+                                local_handles.set(h);
                                 c[slot] = true;
                                 counted.set(c);
                             }
@@ -16596,10 +16617,9 @@ impl EngineDispatcher<'_> {
             for (slot, tracked) in sess.tracked_sc.iter().enumerate() {
                 let Some((t_idx, key)) = tracked.as_ref().filter(|_| deferred[slot] && !c[slot]) else { continue };
                 let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
-                let _ = table.update_entry(key, |data| {
-                    data.count_request();
-                    data.add_bytes(due.0, due.1);
-                });
+                let mut h = local_handles.get();
+                let _ = table.record_request_h(key, due.0, due.1, &mut h[slot]);
+                local_handles.set(h);
             }
         };
         // The rules edit the HTX alone: the head is written out of it once, at the server send
@@ -16892,7 +16912,7 @@ impl EngineDispatcher<'_> {
         // `option forwarded` (`http_handle_7239_header`): the backend's, as one more element
         // at the end of the last `Forwarded` header.
         if let Some(fwd) = proxies[be_idx].stats_config.forwarded.clone() {
-            let stick = StickView::new(proxies, &entry.sess.tracked_sc);
+            let stick = StickView::borrowed(proxies, &entry.sess.tracked_sc);
             let element = forwarded_element(&fwd, &entry.sess, &stream_sample_ctx(&entry.sess, &proxies[proxy_idx], &proxies[be_idx], &ProxiesView(proxies), &stick, None).as_ctx());
             if !append_forwarded_element(&mut entry.sess, &element) {
                 return Self::request_no_room(entry, proxies);
@@ -20188,17 +20208,23 @@ fn untrack_slots(proxies: &crate::table::Table, tracked: &[Option<(usize, StickK
     }
 }
 
-fn track_http_slot(proxies: &crate::table::Table, tracked: &mut [Option<(usize, StickKey)>; 3], slot: usize, t_idx: usize, key: StickKey) {
-    if tracked[slot].as_ref().is_some_and(|(old_idx, old_key)| *old_idx == t_idx && *old_key == key) {
-        return;
-    }
+fn track_http_slot_h(
+    proxies: &crate::table::Table,
+    tracked: &mut [Option<(usize, StickKey)>; 3],
+    handle: &mut Option<EntryHandle>,
+    slot: usize,
+    t_idx: usize,
+    key: StickKey,
+) {
     if let Some((old_idx, old_key)) = tracked[slot].take() {
+        let h = handle.take();
         proxies.get(old_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|t| {
-            let _ = t.update_entry(&old_key, |data| data.untrack());
+            let _ = t.untrack_entry_h(&old_key, h);
         });
     }
+    *handle = None;
     proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|t| {
-        let _ = t.update_entry(&key, |data| data.track(false));
+        let _ = t.track_entry_h(&key, false, handle);
     });
     tracked[slot] = Some((t_idx, key));
 }
@@ -20216,6 +20242,28 @@ fn sc_gpc_rule(
     tracked.get(usize::from(sc)).into_iter().flatten().for_each(|(t_idx, key)| {
         proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
             let _ = table.gpc_op(key, true, which, op);
+        });
+    });
+}
+
+fn sc_gpc_rule_h(
+    proxies: &crate::table::Table,
+    tracked: &[Option<(usize, StickKey)>; 3],
+    handles: &std::cell::Cell<[Option<EntryHandle>; 3]>,
+    sc: u8,
+    which: Gpc,
+    op: GpcOp,
+) {
+    let idx = usize::from(sc);
+    tracked.get(idx).into_iter().flatten().for_each(|(t_idx, key)| {
+        proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
+            let mut hs = handles.get();
+            if let Some(slot_h) = hs.get_mut(idx) {
+                let _ = table.gpc_op_h(key, true, which, op, slot_h);
+                handles.set(hs);
+            } else {
+                let _ = table.gpc_op(key, true, which, op);
+            }
         });
     });
 }
@@ -20558,7 +20606,7 @@ fn after_res_on_reply<'r>(
     let result = {
         // The reply is the proxy's own, and the rules read the same state they read on a server's.
         let view = ProxiesView(proxies);
-        let stick = StickView::new(proxies, &sess.tracked_sc);
+        let stick = StickView::borrowed(proxies, &sess.tracked_sc);
         let mut ctx = alcyon_sample::PhaseCtx {
             proxies: Some(&view),
             stick: Some(&stick),

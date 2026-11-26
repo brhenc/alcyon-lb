@@ -141,9 +141,18 @@ impl Default for StickTableConfig {
     }
 }
 
+/// Opaque generational handle to an entry slot, avoiding repeat tree lookups across
+/// sequential rules on the same stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryHandle {
+    pub slot: u32,
+    pub gen: u32,
+}
+
 #[derive(Debug, Clone)]
 struct StickSlot {
     node_idx: u32,
+    gen: u32,
     data: StickEntryData,
     prev_lru: Option<u32>,
     next_lru: Option<u32>,
@@ -152,7 +161,7 @@ struct StickSlot {
 #[derive(Debug)]
 struct StickTableInner {
     slots: Vec<Option<StickSlot>>,
-    free_slots: Vec<u32>,
+    free_slots: Vec<(u32, u32)>,
     tree: EbMbTree,
     head_lru: Option<u32>,
     tail_lru: Option<u32>,
@@ -232,7 +241,7 @@ impl StickTableInner {
         self.unlink_lru(slot_idx);
         if let Some(slot) = self.slots[slot_idx as usize].take() {
             self.tree.delete(slot.node_idx);
-            self.free_slots.push(slot_idx);
+            self.free_slots.push((slot_idx, slot.gen));
             self.len -= 1;
         }
     }
@@ -274,41 +283,12 @@ impl StickTable {
         self
     }
 
-    /// `key` as the table keeps it: a long `string` or `binary` key is cut to `len` bytes
-    /// (a string at the last character that fits).
-    fn cut<'a>(&self, key: &'a StickKey) -> std::borrow::Cow<'a, StickKey> {
-        let n = self.key_len;
-        match key {
-            StickKey::String(s) if s.len() > n => {
-                let mut end = n;
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                std::borrow::Cow::Owned(StickKey::String(s[..end].to_string()))
-            }
-            // A binary key is its bytes padded with zeros (`HAProxy` keeps `len` bytes, zero-filled),
-            // so trailing zeros are not part of it: `a` and `a\0` are one key. The tree, which
-            // reads a key as ending in zeros too, could not find such keys again otherwise.
-            StickKey::Binary(b) => {
-                let kept = &b[..b.len().min(n)];
-                let end = kept.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
-                if end == b.len() {
-                    std::borrow::Cow::Borrowed(key)
-                } else {
-                    std::borrow::Cow::Owned(StickKey::Binary(b[..end].to_vec()))
-                }
-            }
-            _ => std::borrow::Cow::Borrowed(key),
-        }
-    }
-
-    /// Accesses or creates an entry for the given key and applies a mutation closure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StickTableError::LockPoisoned`] if lock acquisition fails, or
-    /// [`StickTableError::CapacityExceeded`] if max size is exceeded and no entries can be evicted.
-    pub fn update_entry<F>(&self, key: &StickKey, mut f: F) -> Result<(), StickTableError>
+    fn update_by_handle_or_key<F>(
+        &self,
+        key: &StickKey,
+        handle: &mut Option<EntryHandle>,
+        mut f: F,
+    ) -> Result<(), StickTableError>
     where
         F: FnMut(&mut StickEntryData),
     {
@@ -317,14 +297,28 @@ impl StickTable {
             .write()
             .map_err(|e| StickTableError::LockPoisoned(e.to_string()))?;
 
-        let enc_key = self.cut(key).encode_bytes();
+        if let Some(h) = *handle {
+            if let Some(Some(ref mut slot)) = inner.slots.get_mut(h.slot as usize) {
+                if slot.gen == h.gen {
+                    slot.data.last_updated = Instant::now();
+                    f(&mut slot.data);
+                    inner.touch_lru(h.slot);
+                    return Ok(());
+                }
+            }
+        }
 
-        if let Some(node_idx) = inner.tree.lookup_node(&enc_key) {
+        let enc = key.encode_cut(self.key_len);
+        let enc_key = enc.as_slice();
+
+        if let Some(node_idx) = inner.tree.lookup_node(enc_key) {
             let slot_idx = inner.tree.data_of(node_idx);
             if let Some(ref mut slot) = inner.slots[slot_idx as usize] {
                 slot.data.last_updated = Instant::now();
                 f(&mut slot.data);
+                let gen = slot.gen;
                 inner.touch_lru(slot_idx);
+                *handle = Some(EntryHandle { slot: slot_idx, gen });
                 return Ok(());
             }
         }
@@ -347,29 +341,100 @@ impl StickTable {
             return Err(StickTableError::CapacityExceeded(self.config.max_size));
         }
 
-        let slot_idx = if let Some(idx) = inner.free_slots.pop() {
-            idx
+        let (slot_idx, gen) = if let Some((idx, prev_gen)) = inner.free_slots.pop() {
+            let ng = prev_gen.wrapping_add(1);
+            (idx, if ng == 0 { 1 } else { ng })
         } else {
             let idx = u32::try_from(inner.slots.len())
                 .map_err(|_| StickTableError::CapacityExceeded(self.config.max_size))?;
             inner.slots.push(None);
-            idx
+            (idx, 1)
         };
 
         let mut data = self.create_default_entry();
         data.last_updated = Instant::now();
         f(&mut data);
 
-        let node_idx = inner.tree.insert(&enc_key, slot_idx);
+        let node_idx = inner.tree.insert(enc_key, slot_idx);
         inner.slots[slot_idx as usize] = Some(StickSlot {
             node_idx,
+            gen,
             data,
             prev_lru: None,
             next_lru: None,
         });
         inner.push_tail_lru(slot_idx);
         inner.len += 1;
+        *handle = Some(EntryHandle { slot: slot_idx, gen });
         Ok(())
+    }
+
+    /// Accesses or creates an entry for the given key and applies a mutation closure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError::LockPoisoned`] if lock acquisition fails, or
+    /// [`StickTableError::CapacityExceeded`] if max size is exceeded and no entries can be evicted.
+    pub fn update_entry<F>(&self, key: &StickKey, f: F) -> Result<(), StickTableError>
+    where
+        F: FnMut(&mut StickEntryData),
+    {
+        let mut handle = None;
+        self.update_by_handle_or_key(key, &mut handle, f)
+    }
+
+    /// Touches `key` (or its cached `handle`), inserting if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
+    pub fn touch_h(&self, key: &StickKey, handle: &mut Option<EntryHandle>) -> Result<(), StickTableError> {
+        self.update_by_handle_or_key(key, handle, |_| {})
+    }
+
+    /// Records a stream starting to track `key`, updating `handle` for subsequent O(1) ops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
+    pub fn track_entry_h(
+        &self,
+        key: &StickKey,
+        session: bool,
+        handle: &mut Option<EntryHandle>,
+    ) -> Result<(), StickTableError> {
+        self.update_by_handle_or_key(key, handle, |d| d.track(session))
+    }
+
+    /// Records a stream stopping tracking of `key`, using `handle` when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
+    pub fn untrack_entry_h(
+        &self,
+        key: &StickKey,
+        mut handle: Option<EntryHandle>,
+    ) -> Result<(), StickTableError> {
+        self.update_by_handle_or_key(key, &mut handle, StickEntryData::untrack)
+    }
+
+    /// Credits one HTTP request and `(bytes_in, bytes_out)` to `key` (or `handle`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
+    pub fn record_request_h(
+        &self,
+        key: &StickKey,
+        bytes_in: u64,
+        bytes_out: u64,
+        handle: &mut Option<EntryHandle>,
+    ) -> Result<(), StickTableError> {
+        self.update_by_handle_or_key(key, handle, |d| {
+            d.count_request();
+            d.add_bytes(bytes_in, bytes_out);
+        })
     }
 
     /// Reads an entry for a given key, returning None if not found or expired.
@@ -383,8 +448,8 @@ impl StickTable {
             .read()
             .map_err(|e| StickTableError::LockPoisoned(e.to_string()))?;
 
-        let enc_key = self.cut(key).encode_bytes();
-        if let Some(node_idx) = inner.tree.lookup_node(&enc_key) {
+        let enc = key.encode_cut(self.key_len);
+        if let Some(node_idx) = inner.tree.lookup_node(enc.as_slice()) {
             let slot_idx = inner.tree.data_of(node_idx);
             if let Some(ref slot) = inner.slots[slot_idx as usize] {
                 if !self.config.is_expired(Instant::now(), slot.data.last_updated) {
@@ -462,8 +527,8 @@ impl StickTable {
             .write()
             .map_err(|e| StickTableError::LockPoisoned(e.to_string()))?;
 
-        let enc_key = self.cut(key).encode_bytes();
-        if let Some(node_idx) = inner.tree.lookup_node(&enc_key) {
+        let enc = key.encode_cut(self.key_len);
+        if let Some(node_idx) = inner.tree.lookup_node(enc.as_slice()) {
             let slot_idx = inner.tree.data_of(node_idx);
             inner.evict_slot(slot_idx);
             Ok(true)
@@ -476,8 +541,8 @@ impl StickTable {
     /// removed, `Some(false)` when it is in use, `None` when there is no such entry.
     pub fn remove_unused(&self, key: &StickKey) -> Option<bool> {
         let mut inner = self.inner.write().ok()?;
-        let enc_key = self.cut(key).encode_bytes();
-        let node_idx = inner.tree.lookup_node(&enc_key)?;
+        let enc = key.encode_cut(self.key_len);
+        let node_idx = inner.tree.lookup_node(enc.as_slice())?;
         let slot_idx = inner.tree.data_of(node_idx);
         if inner.slots[slot_idx as usize].as_ref().is_some_and(|s| s.data.trackers > 0) {
             return Some(false);
@@ -553,6 +618,19 @@ impl StickTable {
     /// `create` (`stktable_get_entry`; a lookup otherwise). `None` where the table does not
     /// store that counter, `Some(0)` where the entry is not there and is not created.
     pub fn gpc_op(&self, key: &StickKey, create: bool, which: Gpc, op: GpcOp) -> Option<i64> {
+        let mut handle = None;
+        self.gpc_op_h(key, create, which, op, &mut handle)
+    }
+
+    /// [`Self::gpc_op`] using and updating a cached [`EntryHandle`] when `create` is true.
+    pub fn gpc_op_h(
+        &self,
+        key: &StickKey,
+        create: bool,
+        which: Gpc,
+        op: GpcOp,
+        handle: &mut Option<EntryHandle>,
+    ) -> Option<i64> {
         let x = &self.config.extra;
         let f = self.config.flags;
         // `gpc0`, `gpc1` and `gpt0` of a table that stores the array form are its elements 0 and 1.
@@ -577,7 +655,7 @@ impl StickTable {
             return Some(0);
         }
         let mut out = 0u64;
-        self.update_entry(key, |e| {
+        self.update_by_handle_or_key(key, handle, |e| {
             let (cnt, rate) = match which {
                 Gpc::Zero => (&mut e.gpc0, e.gpc0_rate.as_mut()),
                 Gpc::One => (&mut e.gpc1, e.gpc1_rate.as_mut()),
@@ -1001,6 +1079,35 @@ mod tests {
 
     /// The conversions measured on `HAProxy` 3.5-dev8-885761-29 (see `tests/stick_key_types.rs`
     /// in `alcyon-rt` for the traffic they were measured with).
+    #[test]
+    fn handle_hits_and_recovers_after_eviction() {
+        let table = StickTable::new(StickTableConfig {
+            key_type: KeyType::Integer,
+            max_size: 2,
+            ..Default::default()
+        });
+        let k1 = StickKey::Integer(1);
+        let k2 = StickKey::Integer(2);
+        let k3 = StickKey::Integer(3);
+        let mut h1 = None;
+        table.track_entry_h(&k1, false, &mut h1).unwrap();
+        assert!(h1.is_some());
+        table.record_request_h(&k1, 10, 20, &mut h1).unwrap();
+        assert_eq!(table.gpc_op_h(&k1, true, Gpc::Zero, GpcOp::Inc, &mut h1), Some(1));
+        table.touch_h(&k1, &mut h1).unwrap();
+        table.untrack_entry_h(&k1, h1).unwrap();
+
+        // Evict k1 by inserting k2 and k3.
+        table.update_entry(&k2, |_| {}).unwrap();
+        table.update_entry(&k3, |_| {}).unwrap();
+        assert!(table.get_entry(&k1).unwrap().is_none());
+
+        // Stale h1 falls back to key lookup, re-inserts k1, and refreshes h1.
+        let prev = h1.unwrap();
+        assert_eq!(table.gpc_op_h(&k1, true, Gpc::Zero, GpcOp::Inc, &mut h1), Some(1));
+        assert_ne!(h1.unwrap().gen, prev.gen);
+    }
+
     #[test]
     fn coerce_key_converts_to_the_type_of_the_table() {
         use std::net::{Ipv4Addr, Ipv6Addr};
