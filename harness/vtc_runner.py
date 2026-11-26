@@ -3411,6 +3411,7 @@ class VtcExecutor:
         self.syslogs: Dict[str, SyslogRunner] = {}
         self.clients: Dict[str, MockClientRunner] = {}
         self.proxies: Dict[str, subprocess.Popen] = {}
+        self.proxy_logs: Dict[str, Tuple[str, str]] = {}
         self.processes: Dict[str, ProcessRunner] = {}
         self.temp_cfgs: List[str] = []
         self.groups: List[int] = []  # process groups of shell blocks, killed at the end of the test
@@ -3472,11 +3473,26 @@ class VtcExecutor:
             # Whatever the command left running dies with the test, not before.
             self.groups.extend(_LIVE_GROUPS - before)
 
+    def _read_proxy_stderr(self, pid_name: str) -> str:
+        _, stderr_path = self.proxy_logs.get(pid_name, ("", ""))
+        if stderr_path and os.path.isfile(stderr_path):
+            with open(stderr_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        return ""
+
     def cleanup(self) -> None:
         for p in self.proxies.values():
             kill_group(p.pid)
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=0.05)
+                except Exception:
+                    if p.returncode is None:
+                        p.returncode = -signal.SIGKILL
         for pr in self.processes.values():
             pr.stop()
+            if pr.proc is not None and pr.proc.poll() is None and pr.proc.returncode is None:
+                pr.proc.returncode = -signal.SIGKILL
         for pgid in self.groups:
             kill_group(pgid)
 
@@ -3676,13 +3692,15 @@ class VtcExecutor:
             err_msg = traceback.format_exc()
             for pid_name, p in self.proxies.items():
                 try:
-                    if p.poll() is not None:
-                        out, err = p.communicate()
-                        err_msg += f"\nProxy {pid_name} stderr:\n" + err.decode("utf-8", errors="replace")
-                    else:
+                    if p.poll() is None:
                         p.terminate()
-                        out, err = p.communicate(timeout=0.2)
-                        err_msg += f"\nProxy {pid_name} stderr:\n" + err.decode("utf-8", errors="replace")
+                        try:
+                            p.wait(timeout=0.2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    err = self._read_proxy_stderr(pid_name)
+                    if err:
+                        err_msg += f"\nProxy {pid_name} stderr:\n" + err
                 except Exception:
                     pass
             return TestResult(
@@ -3938,11 +3956,18 @@ class VtcExecutor:
                             # The CLI is the config's `stats socket` (see the prelude above),
                             # in the foreground, as vtest runs it.
                             mw = [a for a in master_args if a in ("-W", "-Ws")]
-                            proc = popen_tracked(
-                                [binary, *master_args, "-f", cfg_path, "-d"],
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                            )
+                            # Redirect stdout/stderr to files rather than PIPE: `haproxy -d`
+                            # emits >64KB on large multi-client VTCs (http_hardening_h2,
+                            # http_hardening_trailers) and deadlocks on an unread pipe buffer.
+                            stdout_path = os.path.join(self.tmpdir, haproxy_id, "stdout.log")
+                            stderr_path = os.path.join(self.tmpdir, haproxy_id, "stderr.log")
+                            self.proxy_logs[haproxy_id] = (stdout_path, stderr_path)
+                            with open(stdout_path, "wb") as out_f, open(stderr_path, "wb") as err_f:
+                                proc = popen_tracked(
+                                    [binary, *master_args, "-f", cfg_path, "-d"],
+                                    stdout=out_f,
+                                    stderr=err_f,
+                                )
                             self.proxies[haproxy_id] = proc
                             # `${h1_pid}` appears in every syslog assertion in the
                             # health-check reg-tests, which anchor on the `tag[pid]:`
@@ -3954,13 +3979,13 @@ class VtcExecutor:
 
                             await asyncio.sleep(0.06)
                             if proc.poll() is not None and proc.returncode == expect_exit:
-                                proc.communicate()
+                                proc.wait()
                                 _note_assertion()
                             elif proc.poll() is not None:
-                                out, err = proc.communicate()
+                                proc.wait()
                                 raise RuntimeError(
                                     f"Proxy {haproxy_id} exited prematurely with code {proc.returncode}:\n"
-                                    + err.decode("utf-8", errors="replace")
+                                    + self._read_proxy_stderr(haproxy_id)
                                 )
                 else:
                     if "-stop" in opts:

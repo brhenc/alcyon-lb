@@ -144,7 +144,8 @@ class ConfBad(unittest.TestCase):
     def test_the_second_block_is_the_config(self):
         res, fp = self.run_vtc('varnishtest "x"\nhaproxy h1 -conf-BAD {} {\n  BAD line\n}\n')
         self.assertEqual(res.status, "PASS", res.error_message)
-        self.assertIn("BAD line", open(fp.log + ".cfg").read())
+        with open(fp.log + ".cfg") as f:
+            self.assertIn("BAD line", f.read())
 
     def test_a_good_config_is_still_reported_as_unexpectedly_good(self):
         res, _ = self.run_vtc('varnishtest "x"\nhaproxy h1 -conf-BAD {} {\n  fine\n}\n')
@@ -173,8 +174,10 @@ class MasterCliVersusStatsSocket(unittest.TestCase):
         self.addCleanup(fp.tmp.cleanup)
         ex = executor('varnishtest "x"\nhaproxy h1 -conf {\n  defaults\n} -start\n', fp.path)
         asyncio.run(ex.execute())
-        self.assertNotIn("-S", open(fp.log + ".args").read().split())
-        cfg = open(fp.log + ".cfg").read().splitlines()
+        with open(fp.log + ".args") as f:
+            self.assertNotIn("-S", f.read().split())
+        with open(fp.log + ".cfg") as f:
+            cfg = f.read().splitlines()
         self.assertEqual(cfg[0], "global")
         self.assertRegex(cfg[1], r"^\s*stats socket \S+/h1\.sock level admin$")
 
@@ -183,8 +186,10 @@ class MasterCliVersusStatsSocket(unittest.TestCase):
         self.addCleanup(fp.tmp.cleanup)
         ex = executor('varnishtest "x"\nhaproxy h1 -conf {\n  defaults\n} -start\n', fp.path)
         asyncio.run(ex.execute())
-        self.assertNotIn("-S", open(fp.log + ".args").read().split())
-        cfg = open(fp.log + ".cfg").read().splitlines()
+        with open(fp.log + ".args") as f:
+            self.assertNotIn("-S", f.read().split())
+        with open(fp.log + ".cfg") as f:
+            cfg = f.read().splitlines()
         self.assertEqual(cfg[0], "global")
         self.assertRegex(cfg[1], r"^\s*stats socket \S+/h1\.sock level admin$")
 
@@ -1156,6 +1161,51 @@ class HaproxyWaitStopsProxy(unittest.TestCase):
             # Should not hang or time out; note assertions_evaluated is 0 because no client/expect ran,
             # so status is SKIP rather than FAIL timeout.
             self.assertNotEqual(res.status, "FAIL", res.error_message)
+
+
+class ProxyVerboseOutputDoesNotDeadlockPipe(unittest.TestCase):
+    """T654: `haproxy -d` debug output > 64KB must not fill an unread stdout/stderr pipe
+    and deadlock the proxy (seen in http_hardening_h2.vtc and http_hardening_trailers.vtc)."""
+
+    def test_proxy_writing_over_128kb_stdout_serves_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proxy = os.path.join(tmp, "chatty_proxy")
+            with open(proxy, "w") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import re, socket, sys\n"
+                    "cfg_path = sys.argv[sys.argv.index('-f') + 1]\n"
+                    "cfg = open(cfg_path).read()\n"
+                    "host, port = re.search(r'bind (127\\.0\\.0\\.1):(\\d+)', cfg).groups()\n"
+                    "s = socket.socket()\n"
+                    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                    "s.bind((host, int(port)))\n"
+                    "s.listen(4)\n"
+                    "sys.stdout.write('D' * 131072)\n"
+                    "sys.stdout.flush()\n"
+                    "c, _ = s.accept()\n"
+                    "c.recv(4096)\n"
+                    "c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok')\n"
+                    "c.close()\n"
+                )
+            os.chmod(proxy, 0o755)
+            vtc = (
+                'varnishtest "chatty"\n'
+                'haproxy h1 -conf {\n'
+                '  frontend fe1\n'
+                '    bind "fd@${fe1}"\n'
+                '} -start\n'
+                'client c1 -connect ${h1_fe1_sock} {\n'
+                '  txreq\n'
+                '  rxresp\n'
+                '  expect resp.status == 200\n'
+                '  expect resp.body == "ok"\n'
+                '} -run\n'
+            )
+            ex = executor(vtc, proxy)
+            ex.timeout = 2.0
+            res = asyncio.run(ex.execute())
+            self.assertEqual(res.status, "PASS", res.error_message)
 
 
 if __name__ == "__main__":
