@@ -109,6 +109,17 @@ pub enum TcpCheckAction {
         comment: Option<String>,
     },
     Send(Vec<u8>),
+    /// `send-lf <fmt>`: `fmt` is a log-format string rendered at check time.
+    SendLf {
+        fmt: String,
+        comment: Option<String>,
+    },
+    /// `send-binary-lf <fmt>`: `fmt` is a log-format string rendered at check time, and the
+    /// rendering is parsed as hex pairs before it is sent.
+    SendBinaryLf {
+        fmt: String,
+        comment: Option<String>,
+    },
     Expect {
         pattern: TcpCheckExpectPattern,
         negate: bool,
@@ -240,6 +251,14 @@ pub enum ResolvedTcpStep {
         comment: Option<String>,
     },
     Send(Vec<u8>),
+    /// `send-lf` / `send-binary-lf`: `fmt` is a log-format string rendered at check time
+    /// (`sample_refs` validated it at load). With `binary`, the rendering is parsed as hex
+    /// pairs before it is sent, and an invalid rendering fails the check with `L7RSP`.
+    SendLf {
+        fmt: String,
+        binary: bool,
+        comment: Option<String>,
+    },
     Expect {
         pattern: ResolvedTcpExpectPattern,
         negate: bool,

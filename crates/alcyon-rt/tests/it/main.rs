@@ -95,6 +95,7 @@ mod server_socks4;
 mod server_state_log;
 mod check_reply_buffer_bound;
 mod check_rules;
+mod tcp_check_send_lf;
 mod check_port;
 mod check_columns_workers;
 mod check_stats_columns;

@@ -119,6 +119,11 @@ fn tcp_check_rules_haproxy_accepts() {
         "tcp-check expect min-recv -1 string a",
         "tcp-check expect min-recv 3 string a",
         "tcp-check expect string a comment c",
+        "tcp-check send-lf a",
+        "tcp-check send-lf \"%[srv_id]\" comment c",
+        "tcp-check send-lf \"PING:%[srv_id]\"",
+        "tcp-check send-binary-lf 5049",
+        "tcp-check send-binary-lf \"5049%[str(4e47)]\" comment c",
     ] {
         parse("tcp", "option tcp-check", rule).unwrap_or_else(|e| panic!("HAProxy accepts `{rule}`: {e}"));
     }
@@ -162,8 +167,27 @@ fn unimplemented_rules_are_refused() {
     ] {
         assert!(parse("http", "option httpchk", rule).is_err(), "`{rule}` is accepted");
     }
-    for rule in ["tcp-check expect string-lf a", "tcp-check expect string a error-status L7RSP", "tcp-check send-lf a"] {
+    for rule in ["tcp-check expect string-lf a", "tcp-check expect string a error-status L7RSP"] {
         assert!(parse("tcp", "option tcp-check", rule).is_err(), "`{rule}` is accepted");
+    }
+}
+
+/// The parser errors `HAProxy` (3.5-dev11, measured 2026-11-23) reports for
+/// `tcp-check send-lf` / `send-binary-lf`, word for word. (The log-format itself is
+/// checked when the proxy loads: `alcyon-rt`'s `check_rules::tcp_check_send_lf_
+/// invalid_format_is_refused_when_the_proxy_loads`.)
+#[test]
+fn tcp_check_send_lf_refusals_match_haproxy() {
+    let rows = [
+        ("tcp-check send-lf", "'tcp-check send-lf' : 'string' expects a send-lf as argument."),
+        ("tcp-check send-binary-lf", "'tcp-check send-binary-lf' : 'string' expects a send-binary-lf as argument."),
+        ("tcp-check send-lf a bogus", "'tcp-check send-lf' : expects 'comment' but got 'bogus' as argument.."),
+        ("tcp-check send-lf a comment", "'tcp-check send-lf' : 'comment' expects a string as argument.."),
+    ];
+    for (rule, msg) in rows {
+        let e = parse("tcp", "option tcp-check", rule)
+            .unwrap_err();
+        assert!(e.message.contains(msg), "`{rule}`: expected `{msg}` in: {}", e.message);
     }
 }
 
