@@ -441,13 +441,128 @@ fn http_check_expect_rules_follow_haproxy() {
     }
 }
 
+/// `on-success` and `on-error` give the `info` a passing or failing `expect` reports in the
+/// health-check log (`HAProxy` 3.5-dev11, measured 2026-11-23): the log-format renders at
+/// check time and replaces the default message (the reason phrase, the missing-body and
+/// mismatch messages); an empty rendering reports no `info` at all; the comment rides along
+/// on failure only; on success the last rule's `on-success` wins.
+#[test]
+fn http_check_expect_on_success_on_error_messages() {
+    let ok200 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let maint503 = "HTTP/1.1 503 MaintMsg\r\nContent-Length: 3\r\n\r\nbad";
+    const NOBODY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let closed = fake(|mut s| {
+        let _ = read_request(&mut s);
+    });
+    let ok = "succeeded, reason: Layer7 check passed";
+    let rows: Vec<(&str, Option<&'static str>, SocketAddr, Vec<&str>, Vec<&str>)> = vec![
+        ("  http-check expect status 200 on-success \"up:%[status]:%[srv_id]\"", Some(ok200), closed, vec![ok, "info: \"up:200:1\""], vec![]),
+        ("  http-check expect status 200 on-success \"%[env(NO_VAR)]\"", Some(ok200), closed, vec![ok], vec!["info:"]),
+        (
+            "  http-check expect status 200 on-success \"up:%[status]\" comment \"c1\"",
+            Some(ok200),
+            closed,
+            vec!["info: \"up:200\""],
+            vec!["comment"],
+        ),
+        (
+            "  http-check expect status 200 on-success \"first\"\n  http-check expect string ok on-success \"second\"",
+            Some(ok200),
+            closed,
+            vec![ok, "info: \"second\""],
+            vec![],
+        ),
+        ("  http-check expect status 200 on-success \"first\"\n  http-check expect string ok", Some(ok200), closed, vec![ok], vec!["info:"]),
+        (
+            "  http-check expect status 200 on-error \"sts=%[status],srv=%[srv_id]\"",
+            Some(maint503),
+            closed,
+            vec!["failed, reason: Layer7 wrong status", "code: 503", "info: \"sts=503,srv=1\""],
+            vec![],
+        ),
+        (
+            "  http-check expect status 200 on-error \"sts=%[status]\" comment \"badsts\"",
+            Some(maint503),
+            closed,
+            vec!["info: \"sts=503 comment: badsts\""],
+            vec![],
+        ),
+        (
+            "  http-check expect status 200 on-error \"%[env(NO_VAR)]\"",
+            Some(maint503),
+            closed,
+            vec!["failed, reason: Layer7 wrong status", "code: 503"],
+            vec!["info:"],
+        ),
+        (
+            "  http-check expect string want on-error \"nobody:%[srv_id]\"",
+            Some(NOBODY),
+            closed,
+            vec!["reason: Layer7 invalid response", "info: \"nobody:1\""],
+            vec![],
+        ),
+        (
+            "  http-check expect string want on-error \"missbody:%[status]\"",
+            Some(ok200),
+            closed,
+            vec!["reason: Layer7 invalid response", "info: \"missbody:200\""],
+            vec![],
+        ),
+        (
+            "  http-check expect hdr name -m str x-missing on-error \"nohdr:%[srv_id]\"",
+            Some(ok200),
+            closed,
+            vec!["reason: Layer7 wrong status", "code: 200", "info: \"nohdr:1\""],
+            vec![],
+        ),
+        (
+            "  http-check expect status 200 on-error \"eof:%[srv_id]\"",
+            None,
+            closed,
+            vec!["reason: Socket error"],
+            vec!["info:"],
+        ),
+        // A reply with a status line but invalid framing: Alcyon evaluates the rule on it
+        // (the oracle times out instead, a pre-existing difference) and the rule's `on-error`
+        // takes the place of the generic message, as in `HAProxy`'s `error:` label.
+        (
+            "  http-check expect status 200 on-error \"te:%[srv_id]\"",
+            Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nZZ"),
+            closed,
+            vec!["reason: Layer7 invalid response", "info: \"te:1\""],
+            vec![],
+        ),
+        // A `set-var` after the last `expect`: the success `info` still comes from the last
+        // `expect` rule's `on-success` (measured: `info: "ok:7"`).
+        (
+            "  http-check expect status 200 on-success \"ok:%[srv_id]\"\n  http-check set-var(check.z) str(w)",
+            Some(ok200),
+            closed,
+            vec![ok, "info: \"ok:1\""],
+            vec![],
+        ),
+    ];
+    for (rules, reply, dead, present, absent) in rows {
+        let srv = match reply {
+            Some(r) => http_server(Box::leak(r.to_string().into_boxed_str())).0,
+            None => dead,
+        };
+        let line = check_line("", "http", &http_body(srv, &format!("  option httpchk\n{rules}")));
+        for p in &present {
+            assert!(line.contains(p), "rules:\n{rules}\nexpected `{p}` in:\n{line}");
+        }
+        for a in &absent {
+            assert!(!line.contains(a), "rules:\n{rules}\nexpected no `{a}` in:\n{line}");
+        }
+    }
+}
+
 /// What the parser refuses rather than drop: each exit status and message is `alcyon -c`'s.
 #[test]
 fn unimplemented_check_rules_are_refused_at_load() {
     let refused = [
         "http-check disable-on-404",
         "http-check connect ssl",
-        "http-check expect status 200 on-error \"x\"",
         "http-check send meth GET hdr-lf a b",
         "http-check set-var(txn.x) str(a)",
         "tcp-check connect ssl",
@@ -455,6 +570,8 @@ fn unimplemented_check_rules_are_refused_at_load() {
         "tcp-check expect string a on-success b",
         "http-check expect rstring \"(\"",
         "http-check send meth GET\n  http-check send meth GET",
+        // The `on-error` log-format goes through sample-expression validation like the rest.
+        "http-check expect status 200 on-error \"%[no_such_fetch]\"",
     ];
     for rule in refused {
         let dir = tempfile::TempDir::new().expect("tmp");

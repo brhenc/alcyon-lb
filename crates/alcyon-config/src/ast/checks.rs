@@ -49,6 +49,12 @@ pub enum HttpCheckAction {
         /// `min-recv`; -1 when not given.
         min_recv: i64,
         comment: Option<String>,
+        /// `on-success <fmt>`: a log-format rendered when the check passes (the last
+        /// `expect` rule's, as `HAProxy` evaluates them); empty when not given.
+        on_success: Option<String>,
+        /// `on-error <fmt>`: a log-format rendered when this rule fails, in place of the
+        /// default message; empty when not given.
+        on_error: Option<String>,
     },
     Comment(String),
     SendState,
@@ -220,6 +226,12 @@ pub struct ResolvedHttpExpectRule {
     pub negate: bool,
     pub min_recv: i64,
     pub comment: Option<String>,
+    /// `on-success <fmt>`: a log-format rendered when the check passes (the last `expect`
+    /// rule's, as `HAProxy` evaluates them); empty when not given.
+    pub on_success: Option<String>,
+    /// `on-error <fmt>`: a log-format rendered when this rule fails, in place of the
+    /// default message; empty when not given.
+    pub on_error: Option<String>,
     /// The step `HAProxy` names in this rule's failure messages: its index among the
     /// section's `http-check` lines plus one; 2 for the expect added when there is none.
     pub step: usize,

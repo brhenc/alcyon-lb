@@ -1368,7 +1368,7 @@ fn reply_content_length(headers: &[(String, String)]) -> Result<Option<u64>, ()>
 
 /// What the first `expect` says of a reply `HAProxy` could not parse into a message: the
 /// generic message of its kind and step (`tcpcheck_expect_onerror_message`).
-fn unparsed_reply_failure(rule: &ResolvedHttpExpectRule, resp: &HttpResp) -> HttpVerdict {
+fn unparsed_reply_failure(rule: &ResolvedHttpExpectRule, resp: &HttpResp, render: &dyn Fn(&str) -> String) -> HttpVerdict {
     let kind = match &rule.pattern {
         HttpCheckExpectPattern::Status(_) => "(status codes)".to_string(),
         HttpCheckExpectPattern::String(t) => format!(" '{t}'"),
@@ -1377,9 +1377,9 @@ fn unparsed_reply_failure(rule: &ResolvedHttpExpectRule, resp: &HttpResp) -> Htt
         HttpCheckExpectPattern::Hdr { .. } => " (header pattern)".to_string(),
     };
     // `HAProxy` reaches this through its `error:` label, which always words it as a miss,
-    // negated rule or not.
-    let info = format!("TCPCHK did not match content{kind} at step {}", rule.step);
-    fail_with(("L7RSP", "Layer7 invalid response"), resp, info, rule.comment.as_deref())
+    // negated rule or not; its `on-error` log-format, like the other rule failures', takes
+    // its place when it gives one.
+    fail_expect(("L7RSP", "Layer7 invalid response"), resp, &format!("TCPCHK did not match content{kind} at step {}", rule.step), rule, render)
 }
 
 /// The data of the chunks in `raw` and whether the last one is there.
@@ -1424,6 +1424,35 @@ fn fail_with(status: (&'static str, &'static str), resp: &HttpResp, info: String
     // The status is logged with a wrong status, not with an invalid response.
     let status_code = (status.0 == "L7STS").then_some(resp.status);
     HttpVerdict::Fail { code: status.0, desc: status.1, status: status_code, info: Some(info) }
+}
+
+/// `fail_with` for an `expect` rule failure, with the rule's `on-error` log-format in
+/// place of the default `info` when it gives one (`tcpcheck_expect_onerror_message`): the
+/// format is evaluated at check time; the comment rides along in either case; an empty
+/// rendering leaves no message but the comment, if any.
+fn fail_expect(
+    status: (&'static str, &'static str),
+    resp: &HttpResp,
+    default: &str,
+    rule: &ResolvedHttpExpectRule,
+    render: &dyn Fn(&str) -> String,
+) -> HttpVerdict {
+    match rule.on_error.as_deref() {
+        Some(fmt) => {
+            let rendered = render(fmt);
+            let info = match rule.comment.as_deref() {
+                Some(c) if rendered.is_empty() => format!(" comment: {c}"),
+                Some(c) => format!("{rendered} comment: {c}"),
+                None => rendered,
+            };
+            // An empty message leaves no `info` at all, as in `HAProxy`, whose log and
+            // `last_chk` carry the description only when it is non-empty.
+            let info = if info.is_empty() { None } else { Some(info) };
+            let status_code = (status.0 == "L7STS").then_some(resp.status);
+            HttpVerdict::Fail { code: status.0, desc: status.1, status: status_code, info }
+        }
+        None => fail_with(status, resp, default.to_string(), rule.comment.as_deref()),
+    }
 }
 
 /// Compiles a regular expression written in the configuration (checked when it was read).
@@ -1504,7 +1533,7 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
                 if !last_read {
                     return HttpVerdict::Wait;
                 }
-                return fail_with(rsp, resp, "HTTP content check could not find a response body".to_string(), comment);
+                return fail_expect(rsp, resp, "HTTP content check could not find a response body", rule, render);
             }
             let needle = match &rule.pattern {
                 HttpCheckExpectPattern::String(t) => Some(t.clone()),
@@ -1535,13 +1564,13 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
                 return HttpVerdict::Pass { status: resp.status };
             }
             let info = if rule.negate { "HTTP check matched unwanted content" } else { "HTTP content check did not match" };
-            return fail_with(rsp, resp, info.to_string(), comment);
+            return fail_expect(rsp, resp, info, rule, render);
         }
     };
     if matched != rule.negate {
         HttpVerdict::Pass { status: resp.status }
     } else {
-        fail_with(("L7STS", "Layer7 wrong status"), resp, resp.reason.clone(), comment)
+        fail_expect(("L7STS", "Layer7 wrong status"), resp, &resp.reason, rule, render)
     }
 }
 
@@ -1568,7 +1597,14 @@ fn http_verdict_slice(
         }
     };
     if let Some(ResolvedHttpStep::Expect(rule)) = steps.first().filter(|_| resp.parse_error) {
-        return (unparsed_reply_failure(rule, &resp), 0, None);
+        let px = &proxies[check.proxy()];
+        let reg = crate::engine::sample_registry();
+        let render = |fmt: &str| {
+            LogFormat::compile(fmt, reg)
+                .map(|f| with_check_ctx(check, px, proxies, &check.run.vars, Some(&resp), |data, ctx| f.render_value(data, reg, ctx)))
+                .unwrap_or_default()
+        };
+        return (unparsed_reply_failure(rule, &resp, &render), 0, None);
     }
 
     let group_len = steps.iter().take_while(|s| matches!(s, ResolvedHttpStep::Expect(_) | ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. })).count();
@@ -1602,6 +1638,30 @@ fn http_verdict_slice(
         }
     }
     (HttpVerdict::Pass { status: resp.status }, group_len, local_vars)
+}
+
+/// The `info` a passing check reports (`tcpcheck_expect_onsuccess_message`): the
+/// `on-success` log-format of the last `expect` rule, evaluated with the response the check
+/// ended on. `HAProxy` clears the description then, so an empty rendering reports no
+/// `info`; a check with no `expect` rule, or one whose rule has no `on-success`, reports
+/// none.
+fn on_success_info(check: &ServerCheckState, chk: &ResolvedHttpCheck, proxies: &crate::table::Table) -> Option<String> {
+    let rule = chk.steps.iter().rev().find_map(|s| match s {
+        ResolvedHttpStep::Expect(e) => Some(e),
+        _ => None,
+    })?;
+    let fmt = rule.on_success.as_deref()?;
+    let resp = parse_http_response(&check.run.recv_buf).ok()?;
+    let px = &proxies[check.proxy()];
+    let reg = crate::engine::sample_registry();
+    let rendered = LogFormat::compile(fmt, reg)
+        .map(|f| with_check_ctx(check, px, proxies, &check.run.vars, resp.as_ref(), |data, ctx| f.render_value(data, reg, ctx)))
+        .unwrap_or_default();
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(rendered)
+    }
 }
 
 /// The bare `strerror(errno)` text, without the `" (os error N)"` that Rust's
@@ -2247,8 +2307,11 @@ fn progress_http_check(
     }
 
     let status = check.http_code;
+    // The success `info` reads the response the check ended on, before `cleanup_check_socket`
+    // releases the run state back to the pool.
+    let info = on_success_info(check, chk, proxies);
     cleanup_check_socket(check, fdtab, poller);
-    let event = check.on_success_full("L7OK", "Layer7 check passed", duration, status, None);
+    let event = check.on_success_full("L7OK", "Layer7 check passed", duration, status, info);
     let next = check.schedule_next(now);
     check.next_check = next;
     Ok(CheckStep { next: Some(next), event })
@@ -4345,6 +4408,8 @@ mod tests {
                     negate: false,
                     min_recv: -1,
                     comment: None,
+                    on_success: None,
+                    on_error: None,
                     step: 1,
                 }),
             ],

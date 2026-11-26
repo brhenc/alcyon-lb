@@ -489,6 +489,8 @@ pub(crate) fn parse_http_check_directive(
             let mut negate = false;
             let mut min_recv: i64 = -1;
             let mut comment = None;
+            let mut on_success = None;
+            let mut on_error = None;
             let mut pattern = None;
             let mut i = 2;
             let one_pattern = |pattern: &Option<HttpCheckExpectPattern>| {
@@ -571,8 +573,25 @@ pub(crate) fn parse_http_check_directive(
                         // `i` is already past the pattern.
                         continue;
                     }
-                    "on-success" | "on-error" | "ok-status" | "error-status" | "tout-status" | "status-code"
-                    | "custom" => {
+                    "on-success" | "on-error" => {
+                        // `HAProxy` (`parse_tcpcheck_expect`): a log-format string, evaluated
+                        // at check time (`SMP_VAL_BE_CHK_RUL`), that overrides the `info` the
+                        // check reports -- `on-success` when the rule passes it, `on-error`
+                        // when it fails (in place of the reason phrase or the content
+                        // messages). The sample expressions in it are load-checked from the
+                        // line's tokens, like the other check log-formats.
+                        if in_pattern {
+                            return Err(check_err(kw, format!("[!] not supported with '{key}'")));
+                        }
+                        let v = arg(1, "a string")?;
+                        if key == "on-success" {
+                            on_success = Some(v.text.clone());
+                        } else {
+                            on_error = Some(v.text.clone());
+                        }
+                        i += 1;
+                    }
+                    "ok-status" | "error-status" | "tout-status" | "status-code" | "custom" => {
                         return Err(check_err(
                             kw,
                             format!(
@@ -595,7 +614,7 @@ pub(crate) fn parse_http_check_directive(
                 return Err(check_err(kw, "http-check expect requires pattern"));
             };
             http_check_add_check(rules, httpchk, httpchk_own, HttpCheckRuleKind::Expect, kw)?;
-            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment });
+            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment, on_success, on_error });
             Ok(())
         }
         "connect" => {
@@ -997,12 +1016,21 @@ pub(crate) fn build_resolved_http_check(
                     body_lf: *req_body_lf,
                 }));
             }
-            HttpCheckAction::Expect { pattern, negate, min_recv, comment } => {
+            HttpCheckAction::Expect {
+                pattern,
+                negate,
+                min_recv,
+                comment,
+                on_success,
+                on_error,
+            } => {
                 steps.push(ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
                     pattern: pattern.clone(),
                     negate: *negate,
                     min_recv: *min_recv,
                     comment: comment.clone().or_else(|| pending_comment.cloned()),
+                    on_success: on_success.clone(),
+                    on_error: on_error.clone(),
                     step: index + 1,
                 }));
             }
@@ -1047,6 +1075,8 @@ pub(crate) fn build_resolved_http_check(
             negate: false,
             min_recv: -1,
             comment: None,
+            on_success: None,
+            on_error: None,
             // After the request: the implicit send of `option httpchk` is rule 0 when
             // the section has no `http-check` line.
             step: rule_index.max(1) + 1,
