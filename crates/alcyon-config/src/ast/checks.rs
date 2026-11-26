@@ -114,6 +114,12 @@ pub enum TcpCheckAction {
         negate: bool,
         min_recv: Option<i64>,
         comment: Option<String>,
+        /// `on-success <fmt>`: the log-format string reported as the check's `info` when
+        /// the check succeeds on this rule.
+        on_success: Option<String>,
+        /// `on-error <fmt>`: the log-format string reported as the check's `info` when the
+        /// check fails on this rule (a timeout keeps its own info).
+        on_error: Option<String>,
     },
     Comment(String),
 }
@@ -247,6 +253,12 @@ pub enum ResolvedTcpStep {
         /// end of the response.
         min_recv: i64,
         comment: Option<String>,
+        /// `on-success <fmt>`: the log-format string reported as the check's `info` when
+        /// the check succeeds on this rule.
+        on_success: Option<String>,
+        /// `on-error <fmt>`: the log-format string reported as the check's `info` when the
+        /// check fails on this rule (a timeout keeps its own info).
+        on_error: Option<String>,
     },
     Comment(String),
 }

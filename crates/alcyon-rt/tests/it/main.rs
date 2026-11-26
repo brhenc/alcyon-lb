@@ -98,6 +98,7 @@ mod check_rules;
 mod check_port;
 mod check_columns_workers;
 mod check_stats_columns;
+mod tcp_check_expect_messages;
 mod check_status_word;
 mod check_verdicts;
 mod clear_counters_server;

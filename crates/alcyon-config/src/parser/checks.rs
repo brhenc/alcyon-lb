@@ -794,15 +794,23 @@ pub(crate) fn parse_tcp_check_directive(
             let mut min_recv = None;
             let mut comment = None;
             let mut pattern = None;
+            let mut on_success = None;
+            let mut on_error = None;
+            // A `!` of its own: the keyword it precedes is negated too (`[!] not
+            // supported with ...` for the ones that refuse it, as `HAProxy` does).
+            let mut after_bang = false;
 
             let mut i = 2;
             while i < tokens.len() {
                 let token_text = &tokens[i].text;
                 if token_text == "!" {
                     negate = true;
+                    after_bang = true;
                     i += 1;
                     continue;
                 }
+                let mut bang = after_bang;
+                after_bang = false;
                 if token_text == "min-recv" {
                     i += 1;
                     if i < tokens.len() {
@@ -824,12 +832,37 @@ pub(crate) fn parse_tcp_check_directive(
                 if ptext.starts_with('!') {
                     negate = true;
                     ptext = &ptext[1..];
+                    bang = true;
                 }
 
                 if matches!(ptext, "string" | "binary" | "rstring") && pattern.is_some() {
                     return Err(check_err(kw, "only one pattern expected"));
                 }
                 match ptext {
+                    "on-success" | "on-error" => {
+                        if bang {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("'tcp-check expect' : [!] not supported with '{ptext}'."),
+                            ));
+                        }
+                        i += 1;
+                        let Some(t) = tokens.get(i) else {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("'tcp-check expect' : '{ptext}' expects a string as argument."),
+                            ));
+                        };
+                        if ptext == "on-success" {
+                            on_success = Some(t.text.clone());
+                        } else {
+                            on_error = Some(t.text.clone());
+                        }
+                        i += 1;
+                        continue;
+                    }
                     "string" => {
                         i += 1;
                         if i < tokens.len() {
@@ -852,8 +885,8 @@ pub(crate) fn parse_tcp_check_directive(
                             pattern = Some(TcpCheckExpectPattern::RString(tokens[i].text.clone()));
                         }
                     }
-                    "error-status" | "on-error" | "on-success" | "ok-status" | "status-code" | "tout-status"
-                    | "string-lf" | "binary-lf" | "rstring-lf" => {
+                    "error-status" | "ok-status" | "status-code" | "tout-status" | "string-lf" | "binary-lf"
+                    | "rstring-lf" => {
                         return Err(ConfigError::new(
                             kw.line,
                             kw.col,
@@ -887,6 +920,8 @@ pub(crate) fn parse_tcp_check_directive(
                 negate,
                 min_recv,
                 comment,
+                on_success,
+                on_error,
             });
             Ok(())
         }
@@ -1096,12 +1131,16 @@ pub(crate) fn build_resolved_tcp_steps(
                 negate,
                 min_recv,
                 comment,
+                on_success,
+                on_error,
             } => {
                 steps.push(ResolvedTcpStep::Expect {
                     pattern: pattern.into(),
                     negate: *negate,
                     min_recv: min_recv.unwrap_or(-1),
                     comment: comment.clone(),
+                    on_success: on_success.clone(),
+                    on_error: on_error.clone(),
                 });
             }
             TcpCheckAction::Comment(c) => {
