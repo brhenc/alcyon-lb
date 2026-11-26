@@ -216,7 +216,13 @@ fn cold(p: &crate::engine::Proxy, k: usize) -> Option<&TxnCounters> {
     match k {
         FE => Some(&c.fe),
         BE => Some(&c.be),
-        i => c.srv.get(i - SRV),
+        i => {
+            let s = i - SRV;
+            if let Some(tc) = c.srv.get(s) {
+                return Some(tc);
+            }
+            p.srv_set().added_counters(s)
+        }
     }
 }
 
@@ -724,15 +730,13 @@ pub fn snapshot(p: &crate::engine::Proxy, k: usize) -> Snapshot {
     let http = p.mode == alcyon_config::Mode::Http;
     let mut s = Snapshot::default();
     let mut avg = ([0u64; 4], 0u64);
-    if let Some(c) = p.ids.tc.get() {
-        let shared = match k {
-            FE => Some(&c.fe.hot),
-            BE => Some(&c.be.hot),
-            i => c.srv.get(i - SRV).map(|s| &s.hot),
-        };
-        if let Some(r) = shared {
-            s.add(r, true, true, http, &mut avg);
-        }
+    let shared = match k {
+        FE => p.ids.tc.get().map(|c| &c.fe.hot),
+        BE => p.ids.tc.get().map(|c| &c.be.hot),
+        i => p.srv_counters_if_init(i - SRV).map(|s| &s.hot),
+    };
+    if let Some(r) = shared {
+        s.add(r, true, true, http, &mut avg);
     }
     if let Some(t) = p.ids.rows.as_deref() {
         t.each(p.id as usize, k, |r, totals, maxima| s.add(r, totals, maxima, http, &mut avg));

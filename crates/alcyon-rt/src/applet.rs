@@ -927,7 +927,7 @@ impl CliApplet {
                     }
                     let lastchg = p.ids.server_lastchg(
                         s_idx,
-                        p.ids.tc.get().and_then(|c| c.srv.get(s_idx)).map_or(0, |c| c.last_chg.load(std::sync::atomic::Ordering::Relaxed)),
+                        p.srv_counters_if_init(s_idx).map_or(0, |c| c.last_chg.load(std::sync::atomic::Ordering::Relaxed)),
                     );
                     let use_ssl = u8::from(srv.has_tls());
 

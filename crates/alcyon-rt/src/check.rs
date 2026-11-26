@@ -1051,7 +1051,7 @@ pub fn health_adjust(
     if !px.has_observe {
         return;
     }
-    let Some(slot) = px.ids.srv.observe_slot(s) else { return };
+    let Some(slot) = px.srv_set().observe_slot(s) else { return };
     let kind = status.classify(slot.observe);
     if kind == 0 {
         return;
