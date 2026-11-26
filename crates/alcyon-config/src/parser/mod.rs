@@ -1894,6 +1894,11 @@ fn validate_tracking(listens: &[ListenSection], backends: &[BackendSection]) -> 
             if server.check {
                 return Err(err("unable to enable checks and tracking at the same time!".to_string()));
             }
+            // `_srv_parse_finalize` (src/server.c): `init-state` (even inherited from
+            // `default-server`) and `track` are refused together, before the target is sought.
+            if server.init_state != crate::InitState::None {
+                return Err(err("unable to set init-state and tracking at the same time!".to_string()));
+            }
             let (tpx, tsv) = tracked_target(px, spec);
             if !all.iter().any(|(n, _)| *n == tpx) {
                 return Err(err(format!("unable to find required proxy '{tpx}' for tracking.")));

@@ -413,10 +413,17 @@ fn pool_cfgs(servers: &[alcyon_config::Server], mode_http: bool) -> Vec<SrvPoolC
 
 #[allow(clippy::too_many_lines)] // a field-by-field mirror of the section
 /// The state a server starts in: `disabled` is maintenance, which the CLI's `enable
-/// server` ends.
+/// server` ends; `init-state down` and `fully-down` take no traffic until a check raises
+/// them (`srv_set_init_state` leaves them `SRV_ST_STOPPED`); the rest take it.
 fn initial_status(s: &alcyon_config::Server, unresolved: bool) -> u8 {
     // A server whose name did not resolve (`init-addr none`) has no address to send to.
-    if s.disabled || unresolved { ServerStatus::Maint as u8 } else { ServerStatus::Up as u8 }
+    if s.disabled || unresolved {
+        ServerStatus::Maint as u8
+    } else if matches!(s.init_state, alcyon_config::InitState::Down | alcyon_config::InitState::FullyDown) {
+        ServerStatus::Down as u8
+    } else {
+        ServerStatus::Up as u8
+    }
 }
 
 /// The ids of the servers for [`Proxy::server_puids`]: empty when none asked for one.
@@ -584,6 +591,7 @@ fn server_check_configs(servers: &[alcyon_config::ast::Server], check_timeout: O
             cfg.check_port = s.check_port;
             cfg.check_addr = s.check_addr();
             cfg.h2 = s.check_proto.map_or(s.proto_h2, |p| p == "h2");
+            cfg.init_state = s.init_state;
             cfg.fastinter_ms = s.fastinter_ms();
             cfg.downinter_ms = s.downinter_ms();
             if let Some(fall) = s.fall {

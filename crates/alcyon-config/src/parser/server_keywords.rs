@@ -81,7 +81,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("hash-key", Arg::Word, ROUTE),
     not_for_default!("id", Arg::Word, Ignore("handled with the other server keywords in parse_server")),
     kw!("idle-ping", Arg::Delay, Ignore("idle connection pings")),
-    kw!("init-state", Arg::Word, Refuse("Alcyon does not implement it; the server would take traffic in a state it should not")),
     kw!("log-bufsize", Arg::Word, Ignore("log servers only")),
     kw!("log-proto", Arg::Word, Ignore("log servers only")),
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),

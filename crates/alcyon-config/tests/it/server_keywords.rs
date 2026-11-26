@@ -64,7 +64,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("id 7", Accepts),
     ("idle-ping 5s", Accepts),
     ("init-addr none", Accepts),
-    ("init-state up", Refuses),
+    ("init-state up", Accepts),
     ("log-bufsize 1024", Accepts),
     ("log-proto legacy", Accepts),
     ("maxconn 10", Accepts),

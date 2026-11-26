@@ -301,6 +301,7 @@ fn first_check_result_is_reported_even_when_the_health_counter_does_not_move() {
         rise: 1,
         fall: 1,
         timeout: Duration::from_millis(2000),
+        init_state: alcyon_config::InitState::None,
         ..Default::default()
     };
     let addr: SocketAddr = "127.0.0.1:1".parse().expect("addr");
