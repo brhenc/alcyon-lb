@@ -18,6 +18,7 @@ import glob
 import ipaddress
 import json
 import os
+import pty
 import threading
 import re
 import shlex
@@ -104,6 +105,7 @@ class HttpRequest:
     proto: str = "HTTP/1.1"
     headers: List[Tuple[str, str]] = dataclasses.field(default_factory=list)
     body: bytes = b""
+    body_received: bool = True
 
     def get_header(self, name: str) -> Optional[str]:
         target = name.lower()
@@ -125,6 +127,7 @@ class HttpResponse:
     headers: List[Tuple[str, str]] = dataclasses.field(default_factory=list)
     body: bytes = b""
     last_chunklen: int = 0
+    body_received: bool = True
 
     def get_header(self, name: str) -> Optional[str]:
         target = name.lower()
@@ -195,6 +198,41 @@ async def _read_content_length_body(reader: asyncio.StreamReader, body_bytes: by
     return bytes(body_bytes)
 
 
+async def _read_chunked_body(reader: asyncio.StreamReader, body_bytes: bytearray) -> bytes:
+    """Read a chunked transfer-encoded body from `reader`, starting with `body_bytes` read-ahead."""
+    reader._buffer[:0] = body_bytes  # type: ignore[attr-defined]
+    out = bytearray()
+    while True:
+        line = await reader.readline()
+        if not line:
+            break
+        chunk_size_str = line.decode("latin1").split(";")[0].strip()
+        if not chunk_size_str:
+            continue
+        chunk_size = int(chunk_size_str, 16)
+        if chunk_size == 0:
+            await reader.readline()
+            break
+        chunk_data = await reader.readexactly(chunk_size)
+        out.extend(chunk_data)
+        await reader.readline()
+    return bytes(out)
+
+
+async def _expect_close(reader: asyncio.StreamReader) -> None:
+    """Wait for peer close (EOF or reset), passing over HTTP whitespace (vct_islws)."""
+    _note_assertion()
+    while True:
+        try:
+            extra = await reader.read(1)
+        except ConnectionResetError:
+            extra = b""
+        if not extra:
+            break
+        if extra not in (b" ", b"\t", b"\r", b"\n"):
+            raise AssertionError(f"expect_close: read {extra!r} instead of a close")
+
+
 async def parse_http_request(reader: asyncio.StreamReader, headers_only: bool = False) -> Optional[HttpRequest]:
     """Parse HTTP request from stream. `headers_only` (rxreqhdrs) leaves the body in the stream."""
     header_data = await read_until_bytes(reader, b"\r\n\r\n")
@@ -240,28 +278,14 @@ async def parse_http_request(reader: asyncio.StreamReader, headers_only: bool = 
     body_bytes = bytearray(parts[1]) if len(parts) > 1 else bytearray()
     if headers_only:
         reader._buffer[:0] = body_bytes  # type: ignore[attr-defined]
+        req.body_received = False
         return req
     cl_hdr = req.get_header("Content-Length")
     te_hdr = req.get_header("Transfer-Encoding")
 
     if te_hdr and "chunked" in te_hdr.lower():
-        # What the header read took past the blank line is the start of the chunk stream.
-        reader._buffer[:0] = body_bytes  # type: ignore[attr-defined]
-        body_bytes = bytearray()
-        while True:
-            line = await reader.readline()
-            if not line:
-                break
-            chunk_size_str = line.decode("latin1").split(";")[0].strip()
-            if not chunk_size_str:
-                continue
-            chunk_size = int(chunk_size_str, 16)
-            if chunk_size == 0:
-                await reader.readline()
-                break
-            chunk_data = await reader.readexactly(chunk_size)
-            body_bytes.extend(chunk_data)
-            await reader.readline()
+        req.body = await _read_chunked_body(reader, body_bytes)
+        return req
     elif cl_hdr is not None:
         req.body = await _read_content_length_body(reader, body_bytes, cl_hdr)
         return req
@@ -310,6 +334,7 @@ async def parse_http_response(reader: asyncio.StreamReader, req_method: str = "G
     body_bytes = bytearray(parts[1]) if len(parts) > 1 else bytearray()
     if headers_only:
         reader._buffer[:0] = body_bytes  # type: ignore[attr-defined]
+        resp.body_received = False
         return resp
     if req_method.upper() == "HEAD" or status in (204, 304) or (100 <= status < 200):
         # Preserve any trailing bytes (e.g. a subsequent 101 or 200 response in the same read).
@@ -322,23 +347,8 @@ async def parse_http_response(reader: asyncio.StreamReader, req_method: str = "G
     te_hdr = resp.get_header("Transfer-Encoding")
 
     if te_hdr and "chunked" in te_hdr.lower():
-        # What the header read took past the blank line is the start of the chunk stream.
-        reader._buffer[:0] = body_bytes  # type: ignore[attr-defined]
-        body_bytes = bytearray()
-        while True:
-            line = await reader.readline()
-            if not line:
-                break
-            chunk_size_str = line.decode("latin1").split(";")[0].strip()
-            if not chunk_size_str:
-                continue
-            chunk_size = int(chunk_size_str, 16)
-            if chunk_size == 0:
-                await reader.readline()
-                break
-            chunk_data = await reader.readexactly(chunk_size)
-            body_bytes.extend(chunk_data)
-            await reader.readline()
+        resp.body = await _read_chunked_body(reader, body_bytes)
+        return resp
     elif cl_hdr is not None:
         resp.body = await _read_content_length_body(reader, body_bytes, cl_hdr)
         return resp
@@ -364,6 +374,7 @@ class ActionItem:
     args: List[str]
     raw_line: str = ""
     line_no: int = 0
+    block_content: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -677,7 +688,7 @@ def vtc_split(line: str) -> List[str]:
 
 
 def parse_inner_actions(block_content: str) -> List[ActionItem]:
-    """Parse sequential commands inside server/client { ... } block."""
+    """Parse sequential commands inside server/client/stream { ... } block."""
     actions: List[ActionItem] = []
     lines = block_content.splitlines()
 
@@ -698,10 +709,51 @@ def parse_inner_actions(block_content: str) -> List[ActionItem]:
             else:
                 normalized.append((idx, l))
 
-    for line_no, raw in normalized:
+    i = 0
+    while i < len(normalized):
+        line_no, raw = normalized[i]
         trimmed = raw.strip()
         if not trimmed or trimmed.startswith("#"):
+            i += 1
             continue
+
+        if re.match(r"^stream\s+\S+\s*\{", trimmed):
+            j = i
+            acc: List[str] = []
+            fb_all = -1
+            lb_all = -1
+            while j < len(normalized):
+                acc.append(normalized[j][1])
+                text = "\n".join(acc)
+                fb_all, lb_all = find_block_braces(text)
+                if lb_all != -1:
+                    break
+                j += 1
+            if fb_all != -1 and lb_all != -1:
+                text = "\n".join(acc)
+                before = text[:fb_all].strip()
+                inside = text[fb_all + 1:lb_all]
+                after = text[lb_all + 1:].strip()
+                try:
+                    before_tokens = vtc_split(before)
+                except ValueError:
+                    before_tokens = before.split()
+                try:
+                    after_tokens = vtc_split(after) if after else []
+                except ValueError:
+                    after_tokens = after.split() if after else []
+                if before_tokens:
+                    actions.append(
+                        ActionItem(
+                            cmd=before_tokens[0],
+                            args=before_tokens[1:] + after_tokens,
+                            raw_line=text,
+                            line_no=line_no,
+                            block_content=inside,
+                        )
+                    )
+                i = j + 1
+                continue
 
         try:
             tokens = vtc_split(trimmed)
@@ -709,11 +761,13 @@ def parse_inner_actions(block_content: str) -> List[ActionItem]:
             tokens = trimmed.split()
 
         if not tokens:
+            i += 1
             continue
 
         cmd = tokens[0]
         args = tokens[1:]
         actions.append(ActionItem(cmd=cmd, args=args, raw_line=trimmed, line_no=line_no))
+        i += 1
 
     return actions
 
@@ -890,8 +944,14 @@ def evaluate_expectation(*args, **kwargs) -> "ExpectationResult":
     return _evaluate_expectation(*args, **kwargs)
 
 
-def _expect_field(expr: str, resp: Optional["HttpResponse"], req: Optional["HttpRequest"]):
-    """(known, value) for an expectation target such as `resp.status` or `req.http.x`."""
+def _expect_field(
+    expr: str,
+    resp: Optional["HttpResponse"],
+    req: Optional["HttpRequest"],
+    h2_stream: Optional["H2Stream"] = None,
+    h2_conn: Optional["H2Connection"] = None,
+):
+    """(known, value) for an expectation target such as `resp.status`, `req.http.x`, or H2 fields."""
     if expr == "resp.status":
         return True, str(resp.status) if resp else None
     if expr == "resp.reason":
@@ -901,9 +961,9 @@ def _expect_field(expr: str, resp: Optional["HttpResponse"], req: Optional["Http
     if expr.startswith("resp.http."):
         return True, resp.get_header(expr[len("resp.http."):]) if resp else None
     if expr == "resp.body":
-        return True, resp.body.decode("latin1", errors="replace") if resp else None
+        return True, (resp.body.decode("latin1", errors="replace") if resp and resp.body_received else None)
     if expr == "resp.bodylen":
-        return True, str(len(resp.body)) if resp else "0"
+        return True, (str(len(resp.body)) if resp and resp.body_received else None)
     if expr == "resp.chunklen":
         return True, str(resp.last_chunklen) if resp else "0"
     if expr == "req.method":
@@ -915,9 +975,55 @@ def _expect_field(expr: str, resp: Optional["HttpResponse"], req: Optional["Http
     if expr.startswith("req.http."):
         return True, req.get_header(expr[len("req.http."):]) if req else None
     if expr == "req.body":
-        return True, req.body.decode("latin1", errors="replace") if req else None
+        return True, (req.body.decode("latin1", errors="replace") if req and req.body_received else None)
     if expr == "req.bodylen":
-        return True, str(len(req.body)) if req else "0"
+        return True, (str(len(req.body)) if req and req.body_received else None)
+
+    # HTTP/2 expectation fields
+    if expr == "settings.ack":
+        ack = h2_stream.last_settings_ack if (h2_stream and h2_stream.last_settings_ack is not None) else (
+            h2_conn.last_settings_ack if h2_conn else None
+        )
+        return True, ("true" if ack else "false") if ack is not None else None
+    if expr == "rst.err":
+        err = h2_stream.last_rst_err if h2_stream else None
+        return True, H2_ERRORS.get(err, str(err)) if err is not None else None
+    if expr.startswith("goaway."):
+        ga = (h2_stream.last_goaway if (h2_stream and h2_stream.last_goaway is not None) else (
+            h2_conn.last_goaway if h2_conn else None
+        ))
+        if expr == "goaway.laststream":
+            return True, str(ga[0]) if ga is not None else None
+        if expr == "goaway.err":
+            return True, H2_ERRORS.get(ga[1], str(ga[1])) if ga is not None else None
+        if expr == "goaway.debug":
+            return True, ga[2] if ga is not None else None
+    if expr == "winup.size":
+        sz = h2_stream.last_winup_size if h2_stream else None
+        return True, str(sz) if sz is not None else None
+    if expr == "stream.state":
+        return True, h2_stream.state if h2_stream else None
+    if expr == "stream.window":
+        return True, str(h2_stream.window) if h2_stream else None
+    if expr == "stream.peer_window":
+        return True, str(h2_stream.peer_window) if h2_stream else None
+    if expr == "stream.dependency":
+        return True, str(h2_stream.dependency) if h2_stream else None
+    if expr == "stream.weight":
+        return True, str(h2_stream.weight) if h2_stream else None
+    if expr.startswith("frame."):
+        lf = (h2_stream.last_frame if (h2_stream and h2_stream.last_frame is not None) else (
+            h2_conn.last_frame if h2_conn else None
+        ))
+        if expr == "frame.type":
+            return True, lf.type_name if lf else None
+        if expr == "frame.len":
+            return True, str(len(lf.payload)) if lf else None
+        if expr == "frame.flags":
+            return True, str(lf.flags) if lf else None
+        if expr == "frame.stream":
+            return True, str(lf.stream_id) if lf else None
+
     return False, None
 
 
@@ -927,6 +1033,8 @@ def _evaluate_expectation(
     expected_val: str,
     resp: Optional[HttpResponse] = None,
     req: Optional[HttpRequest] = None,
+    h2_stream: Optional["H2Stream"] = None,
+    h2_conn: Optional["H2Connection"] = None,
 ) -> ExpectationResult:
     """Evaluate an 'expect <expr> <op> <expected>' statement."""
     exp_clean = expected_val
@@ -937,7 +1045,7 @@ def _evaluate_expectation(
     exp_clean = decode_hex_escapes(exp_clean)
 
     is_undef_check = exp_clean == "<undef>"
-    known, actual_val = _expect_field(expr, resp, req)
+    known, actual_val = _expect_field(expr, resp, req, h2_stream=h2_stream, h2_conn=h2_conn)
     if not known:
         return ExpectationResult(
             passed=False,
@@ -949,7 +1057,7 @@ def _evaluate_expectation(
         )
     # vtest resolves the right-hand side the same way (`cmd_var_resolve`):
     # `expect resp.http.a == resp.http.b` compares two headers.
-    rhs_known, rhs_val = _expect_field(exp_clean, resp, req)
+    rhs_known, rhs_val = _expect_field(exp_clean, resp, req, h2_stream=h2_stream, h2_conn=h2_conn)
     if rhs_known and rhs_val is not None:
         exp_clean = rhs_val
 
@@ -973,6 +1081,13 @@ def _evaluate_expectation(
     else:
         if actual_val is None:
             passed = False
+        elif op in ("==", "!=") and expr in ("rst.err", "goaway.err"):
+            actual_code = parse_h2_error_code(actual_val)
+            try:
+                exp_code = parse_h2_error_code(exp_clean)
+                passed = (actual_code == exp_code) if op == "==" else (actual_code != exp_code)
+            except ValueError:
+                passed = (actual_val == exp_clean) if op == "==" else (actual_val != exp_clean)
         elif op == "==":
             if actual_val.isdigit() and exp_clean.isdigit():
                 passed = int(actual_val) == int(exp_clean)
@@ -1335,6 +1450,1195 @@ class SyslogRunner:
             self._thread.join(timeout=1.0)
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python HTTP/2 Frame Engine & HPACK Codec (RFC 7540 / RFC 7541)
+# ---------------------------------------------------------------------------
+
+H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+H2_FRAME_DATA = 0x0
+H2_FRAME_HEADERS = 0x1
+H2_FRAME_PRIORITY = 0x2
+H2_FRAME_RST_STREAM = 0x3
+H2_FRAME_SETTINGS = 0x4
+H2_FRAME_PUSH_PROMISE = 0x5
+H2_FRAME_PING = 0x6
+H2_FRAME_GOAWAY = 0x7
+H2_FRAME_WINDOW_UPDATE = 0x8
+H2_FRAME_CONTINUATION = 0x9
+
+H2_FLAG_END_STREAM = 0x1
+H2_FLAG_ACK = 0x1
+H2_FLAG_END_HEADERS = 0x4
+H2_FLAG_PADDED = 0x8
+H2_FLAG_PRIORITY = 0x20
+
+H2_FRAME_TYPES: Dict[int, str] = {
+    0x0: "DATA",
+    0x1: "HEADERS",
+    0x2: "PRIORITY",
+    0x3: "RST_STREAM",
+    0x4: "SETTINGS",
+    0x5: "PUSH_PROMISE",
+    0x6: "PING",
+    0x7: "GOAWAY",
+    0x8: "WINDOW_UPDATE",
+    0x9: "CONTINUATION",
+}
+
+H2_ERRORS: Dict[int, str] = {
+    0: "NO_ERROR",
+    1: "PROTOCOL_ERROR",
+    2: "INTERNAL_ERROR",
+    3: "FLOW_CONTROL_ERROR",
+    4: "SETTINGS_TIMEOUT",
+    5: "STREAM_CLOSED",
+    6: "FRAME_SIZE_ERROR",
+    7: "REFUSED_STREAM",
+    8: "CANCEL",
+    9: "COMPRESSION_ERROR",
+    10: "CONNECT_ERROR",
+    11: "ENHANCE_YOUR_CALM",
+    12: "INADEQUATE_SECURITY",
+    13: "HTTP_1_1_REQUIRED",
+}
+H2_ERROR_CODES: Dict[str, int] = {name: code for code, name in H2_ERRORS.items()}
+
+
+def parse_h2_error_code(val: str) -> int:
+    """Parse a numeric or symbolic HTTP/2 error code."""
+    upper = val.strip().upper()
+    if upper in H2_ERROR_CODES:
+        return H2_ERROR_CODES[upper]
+    return int(val, 0)
+
+
+# RFC 7541 Appendix A Static Table (1-indexed; index 0 is unused).
+HPACK_STATIC_TABLE: List[Tuple[bytes, bytes]] = [
+    (b"", b""),
+    (b":authority", b""),
+    (b":method", b"GET"),
+    (b":method", b"POST"),
+    (b":path", b"/"),
+    (b":path", b"/index.html"),
+    (b":scheme", b"http"),
+    (b":scheme", b"https"),
+    (b":status", b"200"),
+    (b":status", b"204"),
+    (b":status", b"206"),
+    (b":status", b"304"),
+    (b":status", b"400"),
+    (b":status", b"404"),
+    (b":status", b"500"),
+    (b"accept-charset", b""),
+    (b"accept-encoding", b"gzip, deflate"),
+    (b"accept-language", b""),
+    (b"accept-ranges", b""),
+    (b"accept", b""),
+    (b"access-control-allow-origin", b""),
+    (b"age", b""),
+    (b"allow", b""),
+    (b"authorization", b""),
+    (b"cache-control", b""),
+    (b"content-disposition", b""),
+    (b"content-encoding", b""),
+    (b"content-language", b""),
+    (b"content-length", b""),
+    (b"content-location", b""),
+    (b"content-range", b""),
+    (b"content-type", b""),
+    (b"cookie", b""),
+    (b"date", b""),
+    (b"etag", b""),
+    (b"expect", b""),
+    (b"expires", b""),
+    (b"from", b""),
+    (b"host", b""),
+    (b"if-match", b""),
+    (b"if-modified-since", b""),
+    (b"if-none-match", b""),
+    (b"if-range", b""),
+    (b"if-unmodified-since", b""),
+    (b"last-modified", b""),
+    (b"link", b""),
+    (b"location", b""),
+    (b"max-forwards", b""),
+    (b"proxy-authenticate", b""),
+    (b"proxy-authorization", b""),
+    (b"range", b""),
+    (b"referer", b""),
+    (b"refresh", b""),
+    (b"retry-after", b""),
+    (b"server", b""),
+    (b"set-cookie", b""),
+    (b"strict-transport-security", b""),
+    (b"transfer-encoding", b""),
+    (b"user-agent", b""),
+    (b"vary", b""),
+    (b"via", b""),
+    (b"www-authenticate", b""),
+]
+
+# RFC 7541 Appendix B Huffman Codes (256 byte symbols + EOS=256).
+HPACK_HUFFMAN_CODES: List[Tuple[int, int]] = [
+    (0x00001ff8, 13), (0x007fffd8, 23), (0x0fffffe2, 28), (0x0fffffe3, 28),
+    (0x0fffffe4, 28), (0x0fffffe5, 28), (0x0fffffe6, 28), (0x0fffffe7, 28),
+    (0x0fffffe8, 28), (0x00ffffea, 24), (0x3ffffffc, 30), (0x0fffffe9, 28),
+    (0x0fffffea, 28), (0x3ffffffd, 30), (0x0fffffeb, 28), (0x0fffffec, 28),
+    (0x0fffffed, 28), (0x0fffffee, 28), (0x0fffffef, 28), (0x0ffffff0, 28),
+    (0x0ffffff1, 28), (0x0ffffff2, 28), (0x3ffffffe, 30), (0x0ffffff3, 28),
+    (0x0ffffff4, 28), (0x0ffffff5, 28), (0x0ffffff6, 28), (0x0ffffff7, 28),
+    (0x0ffffff8, 28), (0x0ffffff9, 28), (0x0ffffffa, 28), (0x0ffffffb, 28),
+    (0x00000014, 6),  (0x000003f8, 10), (0x000003f9, 10), (0x00000ffa, 12),
+    (0x00001ff9, 13), (0x00000015, 6),  (0x000000f8, 8),  (0x000007fa, 11),
+    (0x000003fa, 10), (0x000003fb, 10), (0x000000f9, 8),  (0x000007fb, 11),
+    (0x000000fa, 8),  (0x00000016, 6),  (0x00000017, 6),  (0x00000018, 6),
+    (0x00000000, 5),  (0x00000001, 5),  (0x00000002, 5),  (0x00000019, 6),
+    (0x0000001a, 6),  (0x0000001b, 6),  (0x0000001c, 6),  (0x0000001d, 6),
+    (0x0000001e, 6),  (0x0000001f, 6),  (0x0000005c, 7),  (0x000000fb, 8),
+    (0x00007ffc, 15), (0x00000020, 6),  (0x00000ffb, 12), (0x000003fc, 10),
+    (0x00001ffa, 13), (0x00000021, 6),  (0x0000005d, 7),  (0x0000005e, 7),
+    (0x0000005f, 7),  (0x00000060, 7),  (0x00000061, 7),  (0x00000062, 7),
+    (0x00000063, 7),  (0x00000064, 7),  (0x00000065, 7),  (0x00000066, 7),
+    (0x00000067, 7),  (0x00000068, 7),  (0x00000069, 7),  (0x0000006a, 7),
+    (0x0000006b, 7),  (0x0000006c, 7),  (0x0000006d, 7),  (0x0000006e, 7),
+    (0x0000006f, 7),  (0x00000070, 7),  (0x00000071, 7),  (0x00000072, 7),
+    (0x000000fc, 8),  (0x00000073, 7),  (0x000000fd, 8),  (0x00001ffb, 13),
+    (0x0007fff0, 19), (0x00001ffc, 13), (0x00003ffc, 14), (0x00000022, 6),
+    (0x00007ffd, 15), (0x00000003, 5),  (0x00000023, 6),  (0x00000004, 5),
+    (0x00000024, 6),  (0x00000005, 5),  (0x00000025, 6),  (0x00000026, 6),
+    (0x00000027, 6),  (0x00000006, 5),  (0x00000074, 7),  (0x00000075, 7),
+    (0x00000028, 6),  (0x00000029, 6),  (0x0000002a, 6),  (0x00000007, 5),
+    (0x0000002b, 6),  (0x00000076, 7),  (0x0000002c, 6),  (0x00000008, 5),
+    (0x00000009, 5),  (0x0000002d, 6),  (0x00000077, 7),  (0x00000078, 7),
+    (0x00000079, 7),  (0x0000007a, 7),  (0x0000007b, 7),  (0x00007ffe, 15),
+    (0x000007fc, 11), (0x00003ffd, 14), (0x00001ffd, 13), (0x0ffffffc, 28),
+    (0x000fffe6, 20), (0x003fffd2, 22), (0x000fffe7, 20), (0x000fffe8, 20),
+    (0x003fffd3, 22), (0x003fffd4, 22), (0x003fffd5, 22), (0x007fffd9, 23),
+    (0x003fffd6, 22), (0x007fffda, 23), (0x007fffdb, 23), (0x007fffdc, 23),
+    (0x007fffdd, 23), (0x007fffde, 23), (0x00ffffeb, 24), (0x007fffdf, 23),
+    (0x00ffffec, 24), (0x00ffffed, 24), (0x003fffd7, 22), (0x007fffe0, 23),
+    (0x00ffffee, 24), (0x007fffe1, 23), (0x007fffe2, 23), (0x007fffe3, 23),
+    (0x007fffe4, 23), (0x001fffdc, 21), (0x003fffd8, 22), (0x007fffe5, 23),
+    (0x003fffd9, 22), (0x007fffe6, 23), (0x007fffe7, 23), (0x00ffffef, 24),
+    (0x003fffda, 22), (0x001fffdd, 21), (0x000fffe9, 20), (0x003fffdb, 22),
+    (0x003fffdc, 22), (0x007fffe8, 23), (0x007fffe9, 23), (0x001fffde, 21),
+    (0x007fffea, 23), (0x003fffdd, 22), (0x003fffde, 22), (0x00fffff0, 24),
+    (0x001fffdf, 21), (0x003fffdf, 22), (0x007fffeb, 23), (0x007fffec, 23),
+    (0x001fffe0, 21), (0x001fffe1, 21), (0x003fffe0, 22), (0x001fffe2, 21),
+    (0x007fffed, 23), (0x003fffe1, 22), (0x007fffee, 23), (0x007fffef, 23),
+    (0x000fffea, 20), (0x003fffe2, 22), (0x003fffe3, 22), (0x003fffe4, 22),
+    (0x007ffff0, 23), (0x003fffe5, 22), (0x003fffe6, 22), (0x007ffff1, 23),
+    (0x03ffffe0, 26), (0x03ffffe1, 26), (0x000fffeb, 20), (0x0007fff1, 19),
+    (0x003fffe7, 22), (0x007ffff2, 23), (0x003fffe8, 22), (0x01ffffec, 25),
+    (0x03ffffe2, 26), (0x03ffffe3, 26), (0x03ffffe4, 26), (0x07ffffde, 27),
+    (0x07ffffdf, 27), (0x03ffffe5, 26), (0x00fffff1, 24), (0x01ffffed, 25),
+    (0x0007fff2, 19), (0x001fffe3, 21), (0x03ffffe6, 26), (0x07ffffe0, 27),
+    (0x07ffffe1, 27), (0x03ffffe7, 26), (0x07ffffe2, 27), (0x00fffff2, 24),
+    (0x001fffe4, 21), (0x001fffe5, 21), (0x03ffffe8, 26), (0x03ffffe9, 26),
+    (0x0ffffffd, 28), (0x07ffffe3, 27), (0x07ffffe4, 27), (0x07ffffe5, 27),
+    (0x000fffec, 20), (0x00fffff3, 24), (0x000fffed, 20), (0x001fffe6, 21),
+    (0x003fffe9, 22), (0x001fffe7, 21), (0x001fffe8, 21), (0x007ffff3, 23),
+    (0x003fffea, 22), (0x003fffeb, 22), (0x01ffffee, 25), (0x01ffffef, 25),
+    (0x00fffff4, 24), (0x00fffff5, 24), (0x03ffffea, 26), (0x007ffff4, 23),
+    (0x03ffffeb, 26), (0x07ffffe6, 27), (0x03ffffec, 26), (0x03ffffed, 26),
+    (0x07ffffe7, 27), (0x07ffffe8, 27), (0x07ffffe9, 27), (0x07ffffea, 27),
+    (0x07ffffeb, 27), (0x0ffffffe, 28), (0x07ffffec, 27), (0x07ffffed, 27),
+    (0x07ffffee, 27), (0x07ffffef, 27), (0x07fffff0, 27), (0x03ffffee, 26),
+    (0x3fffffff, 30),
+]
+
+
+def _build_huffman_trie() -> List[List[int]]:
+    """Build flat Huffman decode trie: each node is [left_idx, right_idx, sym (-1 if internal)]."""
+    trie: List[List[int]] = [[-1, -1, -1]]
+    for sym, (code, nbits) in enumerate(HPACK_HUFFMAN_CODES):
+        node = 0
+        for shift in range(nbits - 1, -1, -1):
+            bit = (code >> shift) & 1
+            nxt = trie[node][bit]
+            if nxt == -1:
+                nxt = len(trie)
+                trie.append([-1, -1, -1])
+                trie[node][bit] = nxt
+            node = nxt
+        trie[node][2] = sym
+    return trie
+
+
+_HPACK_HUFFMAN_TRIE = _build_huffman_trie()
+
+
+def hpack_huffman_encode(data: bytes) -> bytes:
+    """Encode raw octets using the RFC 7541 Appendix B static Huffman code."""
+    out = bytearray()
+    acc = 0
+    bits = 0
+    for b in data:
+        code, nbits = HPACK_HUFFMAN_CODES[b]
+        acc = (acc << nbits) | code
+        bits += nbits
+        while bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+            acc &= (1 << bits) - 1
+    if bits > 0:
+        pad = (1 << (8 - bits)) - 1
+        out.append(((acc << (8 - bits)) | pad) & 0xFF)
+    return bytes(out)
+
+
+def hpack_huffman_decode(data: bytes) -> bytes:
+    """Decode RFC 7541 Appendix B Huffman-encoded octets."""
+    trie = _HPACK_HUFFMAN_TRIE
+    out = bytearray()
+    node = 0
+    bits_since_sym = 0
+    for byte in data:
+        for shift in range(7, -1, -1):
+            bit = (byte >> shift) & 1
+            node = trie[node][bit]
+            if node == -1:
+                raise ValueError("HPACK Huffman decode error: invalid prefix")
+            bits_since_sym += 1
+            sym = trie[node][2]
+            if sym != -1:
+                if sym == 256:
+                    raise ValueError("HPACK Huffman decode error: EOS symbol")
+                out.append(sym)
+                node = 0
+                bits_since_sym = 0
+    if node != 0:
+        # Remaining bits must be <= 7 and a prefix of EOS (all 1s).
+        if bits_since_sym > 7:
+            raise ValueError("HPACK Huffman decode error: trailing bits > 7")
+        check = 0
+        for _ in range(bits_since_sym):
+            check = trie[check][1]
+            if check == -1:
+                raise ValueError("HPACK Huffman decode error: invalid EOS padding")
+        if check != node:
+            raise ValueError("HPACK Huffman decode error: non-EOS padding")
+    return bytes(out)
+
+
+def encode_hpack_int(value: int, prefix_bits: int, first_mask: int = 0) -> bytes:
+    """Encode an integer per RFC 7541 §5.1."""
+    max_prefix = (1 << prefix_bits) - 1
+    if value < max_prefix:
+        return bytes([first_mask | value])
+    out = bytearray([first_mask | max_prefix])
+    value -= max_prefix
+    while value >= 128:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def decode_hpack_int(buf: bytes, offset: int, prefix_bits: int) -> Tuple[int, int]:
+    """Decode an integer per RFC 7541 §5.1, returning (value, new_offset)."""
+    if offset >= len(buf):
+        raise ValueError("HPACK integer truncated")
+    max_prefix = (1 << prefix_bits) - 1
+    val = buf[offset] & max_prefix
+    offset += 1
+    if val < max_prefix:
+        return val, offset
+    m = 0
+    while True:
+        if offset >= len(buf):
+            raise ValueError("HPACK integer continuation truncated")
+        b = buf[offset]
+        offset += 1
+        val += (b & 0x7F) << m
+        m += 7
+        if not (b & 0x80):
+            break
+    return val, offset
+
+
+def encode_hpack_str(data: bytes, huffman: bool = False) -> bytes:
+    """Encode an HPACK string literal per RFC 7541 §5.2."""
+    raw = hpack_huffman_encode(data) if huffman else data
+    return encode_hpack_int(len(raw), 7, 0x80 if huffman else 0x00) + raw
+
+
+def decode_hpack_str(buf: bytes, offset: int) -> Tuple[bytes, int]:
+    """Decode an HPACK string literal per RFC 7541 §5.2."""
+    if offset >= len(buf):
+        raise ValueError("HPACK string truncated")
+    huf = bool(buf[offset] & 0x80)
+    length, offset = decode_hpack_int(buf, offset, 7)
+    if offset + length > len(buf):
+        raise ValueError("HPACK string payload truncated")
+    raw = buf[offset:offset + length]
+    offset += length
+    return (hpack_huffman_decode(raw) if huf else raw), offset
+
+
+class HpackContext:
+    """HPACK dynamic table + encoder/decoder per RFC 7541."""
+
+    def __init__(self, max_size: int = 4096):
+        self.max_size = max_size
+        self.size = 0
+        self.entries: List[Tuple[bytes, bytes]] = []
+
+    def set_max_size(self, new_max: int) -> None:
+        self.max_size = new_max
+        while self.size > self.max_size and self.entries:
+            n, v = self.entries.pop()
+            self.size -= len(n) + len(v) + 32
+
+    def add(self, name: bytes, value: bytes) -> None:
+        entry_size = len(name) + len(value) + 32
+        while self.size + entry_size > self.max_size and self.entries:
+            n, v = self.entries.pop()
+            self.size -= len(n) + len(v) + 32
+        if entry_size <= self.max_size:
+            self.entries.insert(0, (name, value))
+            self.size += entry_size
+
+    def get(self, idx: int) -> Tuple[bytes, bytes]:
+        if 1 <= idx < len(HPACK_STATIC_TABLE):
+            return HPACK_STATIC_TABLE[idx]
+        dyn_idx = idx - len(HPACK_STATIC_TABLE)
+        if 0 <= dyn_idx < len(self.entries):
+            return self.entries[dyn_idx]
+        raise ValueError(f"HPACK invalid table index {idx}")
+
+    def encode_idx(self, idx: int) -> bytes:
+        return encode_hpack_int(idx, 7, 0x80)
+
+    def encode_lit_idx(self, mode: str, idx: int, huf_val: bool, value: bytes) -> bytes:
+        prefix, mask = {"inc": (6, 0x40), "not": (4, 0x00), "never": (4, 0x10)}[mode]
+        out = encode_hpack_int(idx, prefix, mask) + encode_hpack_str(value, huffman=huf_val)
+        if mode == "inc":
+            name, _ = self.get(idx)
+            self.add(name, value)
+        return out
+
+    def encode_lit(self, mode: str, huf_name: bool, name: bytes, huf_val: bool, value: bytes) -> bytes:
+        mask = {"inc": 0x40, "not": 0x00, "never": 0x10}[mode]
+        out = bytes([mask]) + encode_hpack_str(name, huffman=huf_name) + encode_hpack_str(value, huffman=huf_val)
+        if mode == "inc":
+            self.add(name, value)
+        return out
+
+    def decode_headers(self, block: bytes) -> List[Tuple[str, str]]:
+        headers: List[Tuple[str, str]] = []
+        off = 0
+        while off < len(block):
+            b = block[off]
+            if b & 0x80:
+                idx, off = decode_hpack_int(block, off, 7)
+                name, val = self.get(idx)
+                headers.append((name.decode("latin1"), val.decode("latin1")))
+            elif (b & 0xC0) == 0x40:
+                idx, off = decode_hpack_int(block, off, 6)
+                name = self.get(idx)[0] if idx != 0 else None
+                if name is None:
+                    name, off = decode_hpack_str(block, off)
+                val, off = decode_hpack_str(block, off)
+                self.add(name, val)
+                headers.append((name.decode("latin1"), val.decode("latin1")))
+            elif (b & 0xE0) == 0x20:
+                new_max, off = decode_hpack_int(block, off, 5)
+                self.set_max_size(new_max)
+            else:
+                idx, off = decode_hpack_int(block, off, 4)
+                name = self.get(idx)[0] if idx != 0 else None
+                if name is None:
+                    name, off = decode_hpack_str(block, off)
+                val, off = decode_hpack_str(block, off)
+                headers.append((name.decode("latin1"), val.decode("latin1")))
+        return headers
+
+
+@dataclasses.dataclass
+class H2Frame:
+    length: int
+    ftype: int
+    flags: int
+    stream_id: int
+    payload: bytes
+
+    @property
+    def type_name(self) -> str:
+        return H2_FRAME_TYPES.get(self.ftype, str(self.ftype))
+
+
+@dataclasses.dataclass
+class H2Stream:
+    stream_id: int
+    state: str = "idle"
+    window: int = 65535
+    peer_window: int = 65535
+    dependency: int = 0
+    weight: int = 16
+    rx_queue: asyncio.Queue = dataclasses.field(default_factory=asyncio.Queue)
+    cur_req: Optional[HttpRequest] = None
+    cur_resp: Optional[HttpResponse] = None
+    last_frame: Optional[H2Frame] = None
+    last_settings_ack: Optional[bool] = None
+    last_rst_err: Optional[int] = None
+    last_winup_size: Optional[int] = None
+    last_goaway: Optional[Tuple[int, int, str]] = None
+    task: Optional[asyncio.Task] = None
+
+
+class H2Connection:
+    """Manages an HTTP/2 connection, frame demultiplexing, HPACK, and stream state."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                 is_client: bool, host: str = "127.0.0.1", verbose: bool = False, label: str = ""):
+        self.reader = reader
+        self.writer = writer
+        self.is_client = is_client
+        self.host = host
+        self.verbose = verbose
+        self.label = label
+        self.hpack_enc = HpackContext()
+        self.hpack_dec = HpackContext()
+        self.streams: Dict[int, H2Stream] = {}
+        self.peer_max_frame_size = 16384
+        self.peer_initial_window_size = 65535
+        self.local_initial_window_size = 65535
+        self.peer_window = 65535
+        self.local_window = 65535
+        self.last_frame: Optional[H2Frame] = None
+        self.last_settings_ack: Optional[bool] = None
+        self.last_goaway: Optional[Tuple[int, int, str]] = None
+        self.eof = False
+        self.reader_task: Optional[asyncio.Task] = None
+        self.write_lock = asyncio.Lock()
+
+    def get_stream(self, stream_id: int) -> H2Stream:
+        if stream_id not in self.streams:
+            st = H2Stream(
+                stream_id=stream_id,
+                window=self.local_initial_window_size,
+                peer_window=self.peer_initial_window_size,
+            )
+            if self.eof:
+                st.rx_queue.put_nowait(None)
+            self.streams[stream_id] = st
+        return self.streams[stream_id]
+
+    def start(self) -> None:
+        if self.reader_task is None:
+            self.reader_task = asyncio.create_task(self._read_loop())
+
+    def stop(self) -> None:
+        if self.reader_task and not self.reader_task.done():
+            self.reader_task.cancel()
+
+    async def _read_loop(self) -> None:
+        try:
+            while True:
+                hdr = await self.reader.readexactly(9)
+                length = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+                ftype = hdr[3]
+                flags = hdr[4]
+                stream_id = struct.unpack("!I", hdr[5:9])[0] & 0x7FFFFFFF
+                payload = await self.reader.readexactly(length) if length else b""
+                frame = H2Frame(length=length, ftype=ftype, flags=flags, stream_id=stream_id, payload=payload)
+                if self.verbose:
+                    print(f"       {Color.DIM}[{self.label}] h2 rx {frame.type_name} stream={stream_id} flags={flags:#x} len={length}{Color.RESET}")
+                await self.get_stream(stream_id).rx_queue.put(frame)
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        except asyncio.CancelledError:
+            return
+        finally:
+            self.eof = True
+            for st in self.streams.values():
+                await st.rx_queue.put(None)
+
+    async def send_frame(self, ftype: int, flags: int, stream_id: int, payload: bytes) -> None:
+        hdr = bytes([(len(payload) >> 16) & 0xFF, (len(payload) >> 8) & 0xFF, len(payload) & 0xFF, ftype, flags]) + struct.pack("!I", stream_id & 0x7FFFFFFF)
+        async with self.write_lock:
+            if self.verbose:
+                print(f"       {Color.DIM}[{self.label}] h2 tx {H2_FRAME_TYPES.get(ftype, ftype)} stream={stream_id} flags={flags:#x} len={len(payload)}{Color.RESET}")
+            self.writer.write(hdr + payload)
+            await self.writer.drain()
+
+    def _apply_settings(self, payload: bytes) -> None:
+        for off in range(0, len(payload) - 5, 6):
+            sid, val = struct.unpack("!HI", payload[off:off + 6])
+            if sid == 1:
+                self.hpack_enc.set_max_size(val)
+            elif sid == 4:
+                delta = val - self.peer_initial_window_size
+                self.peer_initial_window_size = val
+                for st in self.streams.values():
+                    if st.stream_id != 0:
+                        st.peer_window += delta
+            elif sid == 5 and val >= 16384:
+                self.peer_max_frame_size = val
+
+    def _handle_passive_frame(self, stream: H2Stream, frame: H2Frame) -> None:
+        """Process window/settings bookkeeping for frames skipped while waiting for another type."""
+        if frame.ftype == H2_FRAME_WINDOW_UPDATE and len(frame.payload) >= 4:
+            inc = struct.unpack("!I", frame.payload[:4])[0] & 0x7FFFFFFF
+            if frame.stream_id == 0:
+                self.peer_window += inc
+            else:
+                stream.peer_window += inc
+            stream.last_winup_size = inc
+        elif frame.ftype == H2_FRAME_SETTINGS and not (frame.flags & H2_FLAG_ACK):
+            self._apply_settings(frame.payload)
+
+    async def recv_frame(self, stream: H2Stream, wanted: Set[int], allow_eof: bool = False) -> Optional[H2Frame]:
+        """Read next matching frame for `stream`, skipping passive flow-control/settings frames."""
+        while True:
+            frame = await stream.rx_queue.get()
+            if frame is None:
+                if allow_eof:
+                    return None
+                raise ConnectionResetError(f"{self.label} H2 stream {stream.stream_id} got EOF")
+            if frame.ftype in wanted:
+                stream.last_frame = frame
+                self.last_frame = frame
+                return frame
+            # Skipped non-matching frame: apply side effects if passive, else raise if unexpected RST.
+            if frame.ftype == H2_FRAME_RST_STREAM:
+                err_code = struct.unpack("!I", frame.payload[:4])[0] if len(frame.payload) >= 4 else 0
+                stream.last_rst_err = err_code
+                stream.last_frame = frame
+                self.last_frame = frame
+                stream.state = "closed"
+                if allow_eof:
+                    return frame
+                raise ConnectionResetError(
+                    f"{self.label} H2 stream {stream.stream_id} received RST_STREAM ({H2_ERRORS.get(err_code, err_code)})"
+                )
+            self._handle_passive_frame(stream, frame)
+
+
+def _update_h2_stream_state(stream: H2Stream, direction: str, ftype: int, flags: int) -> None:
+    """Advance RFC 7540 §5.1 stream state for tx/rx HEADERS, DATA, or RST_STREAM."""
+    if stream.stream_id == 0:
+        return
+    if ftype == H2_FRAME_RST_STREAM:
+        stream.state = "closed"
+        return
+    if ftype == H2_FRAME_HEADERS:
+        if stream.state == "idle":
+            stream.state = "open"
+        if flags & H2_FLAG_END_STREAM:
+            if direction == "tx":
+                stream.state = "closed" if stream.state == "half-closed (remote)" else "half-closed (local)"
+            else:
+                stream.state = "closed" if stream.state == "half-closed (local)" else "half-closed (remote)"
+    elif ftype == H2_FRAME_DATA and (flags & H2_FLAG_END_STREAM):
+        if direction == "tx":
+            stream.state = "closed" if stream.state == "half-closed (remote)" else "half-closed (local)"
+        else:
+            stream.state = "closed" if stream.state == "half-closed (local)" else "half-closed (remote)"
+
+
+def _extract_h2_headers_payload(frame: H2Frame, stream: H2Stream) -> bytes:
+    """Strip optional PADDED/PRIORITY prefixes from a HEADERS frame payload."""
+    payload = frame.payload
+    off = 0
+    pad_len = 0
+    if frame.flags & H2_FLAG_PADDED:
+        pad_len = payload[0]
+        off += 1
+    if frame.flags & H2_FLAG_PRIORITY:
+        dep_raw, weight_raw = struct.unpack("!IB", payload[off:off + 5])
+        stream.dependency = dep_raw & 0x7FFFFFFF
+        stream.weight = weight_raw + 1
+        off += 5
+    end = len(payload) - pad_len if pad_len else len(payload)
+    return payload[off:end]
+
+
+async def _recv_h2_header_block(conn: H2Connection, stream: H2Stream, first_frame: H2Frame) -> List[Tuple[str, str]]:
+    """Reassemble HEADERS + any CONTINUATION frames and decode via HPACK."""
+    block = bytearray(_extract_h2_headers_payload(first_frame, stream))
+    cur = first_frame
+    while not (cur.flags & H2_FLAG_END_HEADERS):
+        cont = await conn.recv_frame(stream, {H2_FRAME_CONTINUATION})
+        assert cont is not None
+        block.extend(cont.payload)
+        cur = cont
+    return conn.hpack_dec.decode_headers(bytes(block))
+
+
+def _apply_h2_decoded_headers(stream: H2Stream, is_client: bool, headers: List[Tuple[str, str]],
+                              end_stream: bool) -> None:
+    """Populate `stream.cur_resp` / `stream.cur_req` from decoded H2 headers or trailers."""
+    hdr_map = {k.lower(): v for k, v in headers}
+    if is_client:
+        if stream.cur_resp is None or ":status" in hdr_map:
+            status = int(hdr_map.get(":status", "200"))
+            stream.cur_resp = HttpResponse(
+                status=status,
+                reason=STANDARD_REASONS.get(status, ""),
+                proto="HTTP/2.0",
+                headers=headers,
+                body=b"",
+                body_received=end_stream,
+            )
+        else:
+            # Trailers: update headers without wiping response status/body.
+            stream.cur_resp.headers = headers
+    else:
+        if stream.cur_req is None or ":method" in hdr_map:
+            stream.cur_req = HttpRequest(
+                method=hdr_map.get(":method", "GET"),
+                url=hdr_map.get(":path", "/"),
+                proto="HTTP/2.0",
+                headers=headers,
+                body=b"",
+                body_received=end_stream,
+            )
+        else:
+            stream.cur_req.headers = headers
+
+
+def _extract_h2_data_payload(frame: H2Frame) -> bytes:
+    payload = frame.payload
+    if frame.flags & H2_FLAG_PADDED:
+        pad_len = payload[0]
+        return payload[1:len(payload) - pad_len if pad_len else len(payload)]
+    return payload
+
+
+def _encode_h2_header_args(
+    conn: H2Connection,
+    args: List[str],
+    is_req: bool,
+) -> Tuple[bytes, bytes, bool, bool, bool]:
+    """Parse VTest H2 txreq/txresp arguments and return (hpack_block, body_bytes, nostrend, nohdrend)."""
+    method = "GET"
+    url = "/"
+    scheme = "http"
+    status = "200"
+    explicit_pairs: List[Tuple[str, str]] = []
+    explicit_hpack = bytearray()
+    body_bytes = b""
+    has_body = False
+    noadd = False
+    nostrend = False
+    nohdrend = False
+
+    idx = 0
+    while idx < len(args):
+        opt = args[idx]
+        if opt in ("-req", "-method") and idx + 1 < len(args):
+            idx += 1
+            method = args[idx]
+        elif opt == "-url" and idx + 1 < len(args):
+            idx += 1
+            url = args[idx]
+        elif opt == "-scheme" and idx + 1 < len(args):
+            idx += 1
+            scheme = args[idx]
+        elif opt == "-status" and idx + 1 < len(args):
+            idx += 1
+            status = args[idx]
+        elif opt == "-hdr" and idx + 2 < len(args):
+            hk = decode_hex_escapes(args[idx + 1])
+            hv = decode_hex_escapes(args[idx + 2])
+            explicit_pairs.append((hk, hv))
+            explicit_hpack.extend(conn.hpack_enc.encode_lit("not", False, hk.encode("latin1"), False, hv.encode("latin1")))
+            idx += 2
+        elif opt == "-litHdr" and idx + 5 < len(args):
+            mode = args[idx + 1]
+            huf_n = args[idx + 2] == "huf"
+            hk = decode_hex_escapes(args[idx + 3])
+            huf_v = args[idx + 4] == "huf"
+            hv = decode_hex_escapes(args[idx + 5])
+            explicit_pairs.append((hk, hv))
+            explicit_hpack.extend(conn.hpack_enc.encode_lit(mode, huf_n, hk.encode("latin1"), huf_v, hv.encode("latin1")))
+            idx += 5
+        elif opt == "-idxHdr" and idx + 1 < len(args):
+            idx += 1
+            h_idx = int(args[idx])
+            n_b, v_b = conn.hpack_enc.get(h_idx)
+            explicit_pairs.append((n_b.decode("latin1"), v_b.decode("latin1")))
+            explicit_hpack.extend(conn.hpack_enc.encode_idx(h_idx))
+        elif opt == "-litIdxHdr" and idx + 4 < len(args):
+            mode = args[idx + 1]
+            h_idx = int(args[idx + 2])
+            huf_v = args[idx + 3] == "huf"
+            hv = decode_hex_escapes(args[idx + 4])
+            n_b, _ = conn.hpack_enc.get(h_idx)
+            explicit_pairs.append((n_b.decode("latin1"), hv))
+            explicit_hpack.extend(conn.hpack_enc.encode_lit_idx(mode, h_idx, huf_v, hv.encode("latin1")))
+            idx += 4
+        elif opt == "-body" and idx + 1 < len(args):
+            idx += 1
+            body_bytes = decode_hex_escapes(args[idx]).encode("latin1")
+            has_body = True
+        elif opt == "-bodylen" and idx + 1 < len(args):
+            idx += 1
+            body_bytes = b"x" * int(args[idx])
+            has_body = True
+        elif opt == "-noadd":
+            noadd = True
+        elif opt == "-nostrend":
+            nostrend = True
+        elif opt == "-nohdrend":
+            nohdrend = True
+        elif opt in ("-nolen", "-nohost"):
+            pass
+        idx += 1
+
+    prefix_hpack = bytearray()
+    if not noadd:
+        present = {k.lower() for k, _ in explicit_pairs}
+        if is_req:
+            for pname, pval in ((":method", method), (":path", url), (":scheme", scheme)):
+                if pname not in present:
+                    prefix_hpack.extend(conn.hpack_enc.encode_lit("not", False, pname.encode("latin1"), False, pval.encode("latin1")))
+        else:
+            if ":status" not in present:
+                prefix_hpack.extend(conn.hpack_enc.encode_lit("not", False, b":status", False, str(status).encode("latin1")))
+
+    return bytes(prefix_hpack + explicit_hpack), body_bytes, (nostrend or has_body), nohdrend, has_body
+
+
+async def _send_h2_data(conn: H2Connection, stream: H2Stream, data: bytes, end_stream: bool, pad: bytes = b"") -> None:
+    """Send DATA frame(s) bounded by peer_max_frame_size and update stream state/windows."""
+    max_chunk = max(1, conn.peer_max_frame_size)
+    if not data:
+        flags = H2_FLAG_END_STREAM if end_stream else 0
+        payload = data
+        if pad:
+            flags |= H2_FLAG_PADDED
+            payload = bytes([len(pad)]) + payload + pad
+        await conn.send_frame(H2_FRAME_DATA, flags, stream.stream_id, payload)
+        _update_h2_stream_state(stream, "tx", H2_FRAME_DATA, flags)
+        return
+
+    offset = 0
+    while offset < len(data):
+        chunk = data[offset:offset + max_chunk]
+        offset += len(chunk)
+        is_last = offset >= len(data)
+        flags = H2_FLAG_END_STREAM if (end_stream and is_last) else 0
+        payload = chunk
+        if pad and is_last:
+            flags |= H2_FLAG_PADDED
+            payload = bytes([len(pad)]) + payload + pad
+        await conn.send_frame(H2_FRAME_DATA, flags, stream.stream_id, payload)
+        stream.peer_window -= len(chunk)
+        conn.peer_window -= len(chunk)
+        _update_h2_stream_state(stream, "tx", H2_FRAME_DATA, flags)
+
+
+async def _run_h2_stream_actions(
+    conn: H2Connection,
+    stream: H2Stream,
+    actions: List[ActionItem],
+    is_client: bool,
+    macro_engine: MacroEngine,
+    barriers: Dict[str, asyncio.Barrier],
+    runner_label: str,
+    verbose: bool = False,
+) -> None:
+    """Execute VTest actions inside an HTTP/2 `stream N { ... }` block."""
+    for action in actions:
+        cmd = action.cmd
+        args = [macro_engine.expand(a) for a in action.args]
+
+        if cmd == "txsettings":
+            ack = False
+            pairs: List[Tuple[int, int]] = []
+            idx = 0
+            while idx < len(args):
+                opt = args[idx]
+                if opt == "-ack":
+                    ack = True
+                elif opt == "-hdrtbl" and idx + 1 < len(args):
+                    idx += 1
+                    val = int(args[idx])
+                    pairs.append((1, val))
+                    conn.hpack_dec.set_max_size(val)
+                elif opt == "-push" and idx + 1 < len(args):
+                    idx += 1
+                    raw = args[idx].lower()
+                    val = 1 if raw in ("1", "true", "yes") else 0
+                    pairs.append((2, val))
+                elif opt == "-maxstreams" and idx + 1 < len(args):
+                    idx += 1
+                    pairs.append((3, int(args[idx])))
+                elif opt in ("-winsize", "-winsz") and idx + 1 < len(args):
+                    idx += 1
+                    val = int(args[idx])
+                    pairs.append((4, val))
+                    conn.local_initial_window_size = val
+                elif opt == "-framesize" and idx + 1 < len(args):
+                    idx += 1
+                    pairs.append((5, int(args[idx])))
+                elif opt == "-hdrsize" and idx + 1 < len(args):
+                    idx += 1
+                    pairs.append((6, int(args[idx])))
+                idx += 1
+            payload = b"".join(struct.pack("!HI", sid, val) for sid, val in pairs)
+            flags = H2_FLAG_ACK if ack else 0
+            await conn.send_frame(H2_FRAME_SETTINGS, flags, stream.stream_id, payload)
+
+        elif cmd == "rxsettings":
+            frame = await conn.recv_frame(stream, {H2_FRAME_SETTINGS})
+            assert frame is not None
+            ack = bool(frame.flags & H2_FLAG_ACK)
+            stream.last_settings_ack = ack
+            conn.last_settings_ack = ack
+            if not ack:
+                conn._apply_settings(frame.payload)
+
+        elif cmd == "txwinup":
+            inc = 0
+            idx = 0
+            while idx < len(args):
+                if args[idx] == "-size" and idx + 1 < len(args):
+                    idx += 1
+                    inc = int(args[idx])
+                idx += 1
+            payload = struct.pack("!I", inc & 0x7FFFFFFF)
+            await conn.send_frame(H2_FRAME_WINDOW_UPDATE, 0, stream.stream_id, payload)
+            if stream.stream_id == 0:
+                conn.local_window += inc
+            else:
+                stream.window += inc
+
+        elif cmd == "rxwinup":
+            frame = await conn.recv_frame(stream, {H2_FRAME_WINDOW_UPDATE})
+            assert frame is not None
+            inc = struct.unpack("!I", frame.payload[:4])[0] & 0x7FFFFFFF if len(frame.payload) >= 4 else 0
+            if stream.stream_id == 0:
+                conn.peer_window += inc
+            else:
+                stream.peer_window += inc
+            stream.last_winup_size = inc
+
+        elif cmd == "txrst":
+            err_code = 0
+            idx = 0
+            while idx < len(args):
+                if args[idx] == "-err" and idx + 1 < len(args):
+                    idx += 1
+                    err_code = parse_h2_error_code(args[idx])
+                idx += 1
+            await conn.send_frame(H2_FRAME_RST_STREAM, 0, stream.stream_id, struct.pack("!I", err_code))
+            _update_h2_stream_state(stream, "tx", H2_FRAME_RST_STREAM, 0)
+
+        elif cmd == "rxrst":
+            frame = await conn.recv_frame(stream, {H2_FRAME_RST_STREAM})
+            assert frame is not None
+            err_code = struct.unpack("!I", frame.payload[:4])[0] if len(frame.payload) >= 4 else 0
+            stream.last_rst_err = err_code
+            _update_h2_stream_state(stream, "rx", H2_FRAME_RST_STREAM, 0)
+
+        elif cmd == "txgoaway":
+            last_sid = 0
+            err_code = 0
+            debug = b""
+            idx = 0
+            while idx < len(args):
+                if args[idx] == "-laststream" and idx + 1 < len(args):
+                    idx += 1
+                    last_sid = int(args[idx])
+                elif args[idx] == "-err" and idx + 1 < len(args):
+                    idx += 1
+                    err_code = parse_h2_error_code(args[idx])
+                elif args[idx] == "-debug" and idx + 1 < len(args):
+                    idx += 1
+                    debug = decode_hex_escapes(args[idx]).encode("latin1")
+                idx += 1
+            payload = struct.pack("!II", last_sid & 0x7FFFFFFF, err_code) + debug
+            await conn.send_frame(H2_FRAME_GOAWAY, 0, stream.stream_id, payload)
+
+        elif cmd == "rxgoaway":
+            frame = await conn.recv_frame(stream, {H2_FRAME_GOAWAY})
+            assert frame is not None
+            last_sid, err_code = struct.unpack("!II", frame.payload[:8])
+            last_sid &= 0x7FFFFFFF
+            debug = frame.payload[8:].decode("latin1", errors="replace")
+            stream.last_goaway = (last_sid, err_code, debug)
+            conn.last_goaway = (last_sid, err_code, debug)
+
+        elif cmd in ("txreq", "txresp"):
+            hpack_block, body_bytes, hdr_nostrend, nohdrend, has_body = _encode_h2_header_args(
+                conn, args, is_req=(cmd == "txreq")
+            )
+            flags = 0 if nohdrend else H2_FLAG_END_HEADERS
+            if not hdr_nostrend:
+                flags |= H2_FLAG_END_STREAM
+            await conn.send_frame(H2_FRAME_HEADERS, flags, stream.stream_id, hpack_block)
+            _update_h2_stream_state(stream, "tx", H2_FRAME_HEADERS, flags)
+            if has_body:
+                await _send_h2_data(conn, stream, body_bytes, end_stream=True)
+
+        elif cmd in ("rxhdrs", "rxreq", "rxresp"):
+            frame = await conn.recv_frame(stream, {H2_FRAME_HEADERS})
+            assert frame is not None
+            end_stream = bool(frame.flags & H2_FLAG_END_STREAM)
+            headers = await _recv_h2_header_block(conn, stream, frame)
+            _apply_h2_decoded_headers(stream, is_client, headers, end_stream)
+            _update_h2_stream_state(stream, "rx", H2_FRAME_HEADERS, frame.flags)
+
+            if cmd in ("rxreq", "rxresp") and not end_stream:
+                while True:
+                    df = await conn.recv_frame(stream, {H2_FRAME_DATA, H2_FRAME_HEADERS, H2_FRAME_RST_STREAM}, allow_eof=True)
+                    if df is None or df.ftype == H2_FRAME_RST_STREAM:
+                        break
+                    if df.ftype == H2_FRAME_DATA:
+                        chunk = _extract_h2_data_payload(df)
+                        if is_client and stream.cur_resp is not None:
+                            stream.cur_resp.body += chunk
+                            stream.cur_resp.body_received = True
+                        elif not is_client and stream.cur_req is not None:
+                            stream.cur_req.body += chunk
+                            stream.cur_req.body_received = True
+                        stream.window -= len(chunk)
+                        conn.local_window -= len(chunk)
+                        _update_h2_stream_state(stream, "rx", H2_FRAME_DATA, df.flags)
+                    elif df.ftype == H2_FRAME_HEADERS:
+                        tlrs = await _recv_h2_header_block(conn, stream, df)
+                        _apply_h2_decoded_headers(stream, is_client, tlrs, bool(df.flags & H2_FLAG_END_STREAM))
+                        _update_h2_stream_state(stream, "rx", H2_FRAME_HEADERS, df.flags)
+                    if df.flags & H2_FLAG_END_STREAM:
+                        break
+                if is_client and stream.cur_resp is not None:
+                    stream.cur_resp.body_received = True
+                elif not is_client and stream.cur_req is not None:
+                    stream.cur_req.body_received = True
+
+        elif cmd == "txdata":
+            data_bytes = b""
+            nostrend = False
+            pad = b""
+            idx = 0
+            while idx < len(args):
+                opt = args[idx]
+                if opt == "-data" and idx + 1 < len(args):
+                    idx += 1
+                    data_bytes = decode_hex_escapes(args[idx]).encode("latin1")
+                elif opt == "-datalen" and idx + 1 < len(args):
+                    idx += 1
+                    data_bytes = b"x" * int(args[idx])
+                elif opt == "-nostrend":
+                    nostrend = True
+                elif opt == "-pad" and idx + 1 < len(args):
+                    idx += 1
+                    pad = decode_hex_escapes(args[idx]).encode("latin1")
+                elif opt == "-padlen" and idx + 1 < len(args):
+                    idx += 1
+                    pad = b"\x00" * int(args[idx])
+                idx += 1
+            await _send_h2_data(conn, stream, data_bytes, end_stream=not nostrend, pad=pad)
+
+        elif cmd == "rxdata":
+            read_all = "-all" in args
+            while True:
+                df = await conn.recv_frame(stream, {H2_FRAME_DATA, H2_FRAME_HEADERS, H2_FRAME_RST_STREAM}, allow_eof=read_all)
+                if df is None:
+                    break
+                if df.ftype == H2_FRAME_RST_STREAM:
+                    break
+                if df.ftype == H2_FRAME_DATA:
+                    chunk = _extract_h2_data_payload(df)
+                    if is_client and stream.cur_resp is not None:
+                        stream.cur_resp.body += chunk
+                        stream.cur_resp.body_received = True
+                    elif not is_client and stream.cur_req is not None:
+                        stream.cur_req.body += chunk
+                        stream.cur_req.body_received = True
+                    stream.window -= len(chunk)
+                    conn.local_window -= len(chunk)
+                    _update_h2_stream_state(stream, "rx", H2_FRAME_DATA, df.flags)
+                elif df.ftype == H2_FRAME_HEADERS:
+                    tlrs = await _recv_h2_header_block(conn, stream, df)
+                    _apply_h2_decoded_headers(stream, is_client, tlrs, bool(df.flags & H2_FLAG_END_STREAM))
+                    _update_h2_stream_state(stream, "rx", H2_FRAME_HEADERS, df.flags)
+                if not read_all or (df.flags & H2_FLAG_END_STREAM):
+                    break
+
+        elif cmd == "expect":
+            if len(args) >= 3:
+                expr = args[0]
+                op = args[1]
+                val = " ".join(args[2:])
+                res = evaluate_expectation(
+                    expr, op, val,
+                    resp=stream.cur_resp,
+                    req=stream.cur_req,
+                    h2_stream=stream,
+                    h2_conn=conn,
+                )
+                if not res.passed:
+                    raise AssertionError(
+                        f"{runner_label} stream {stream.stream_id} assertion failed on line {action.line_no}:\n"
+                        + format_expectation_diff(res)
+                    )
+                if verbose:
+                    print(f"       {Color.DIM}[{runner_label} s{stream.stream_id}] expect {expr} {op} {val} -> OK{Color.RESET}")
+
+        elif cmd == "barrier":
+            if len(args) >= 2 and args[1] == "sync":
+                b_id = args[0]
+                if b_id in barriers:
+                    await barriers[b_id].wait()
+
+        elif cmd == "delay":
+            t_sec = float(args[0]) if args else 0.1
+            await asyncio.sleep(t_sec)
+
+        elif cmd == "sendhex":
+            hex_str = " ".join(args).strip()
+            if len(hex_str) >= 2 and hex_str[0] == hex_str[-1] and hex_str[0] in "\"'":
+                hex_str = hex_str[1:-1]
+            raw = vtest_hex(hex_str)
+            async with conn.write_lock:
+                conn.writer.write(raw)
+                await conn.writer.drain()
+
+        elif cmd == "send":
+            data_str = " ".join(args)
+            if data_str.startswith('"') and data_str.endswith('"'):
+                data_str = data_str[1:-1]
+            raw = decode_escapes(data_str).encode("latin1")
+            async with conn.write_lock:
+                conn.writer.write(raw)
+                await conn.writer.drain()
+
+
+class ProcessRunner:
+    """Manages an external `process NAME "cmd"` background process with output capture."""
+
+    def __init__(self, proc_id: str, cmd_str: str, macro_engine: MacroEngine, env: Dict[str, str], verbose: bool = False):
+        self.proc_id = proc_id
+        self.cmd_str = cmd_str
+        self.macro_engine = macro_engine
+        self.env = env
+        self.verbose = verbose
+        self.proc: Optional[subprocess.Popen] = None
+        self._master_fd: Optional[int] = None
+        self._output = bytearray()
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self.proc is not None:
+            return
+        cmd_expanded = self.macro_engine.expand(self.cmd_str)
+        master_fd, slave_fd = pty.openpty()
+        self._master_fd = master_fd
+        try:
+            self.proc = popen_tracked(
+                ["/bin/sh", "-c", cmd_expanded],
+                stdin=subprocess.DEVNULL,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=self.env,
+            )
+        finally:
+            os.close(slave_fd)
+
+        def reader_loop() -> None:
+            while True:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                with self._lock:
+                    self._output.extend(chunk)
+
+        self._thread = threading.Thread(target=reader_loop, daemon=True)
+        self._thread.start()
+
+    async def expect_text(self, row: int, col: int, text: str, timeout: float = 5.0) -> None:
+        _note_assertion()
+        deadline = time.monotonic() + timeout
+        want = self.macro_engine.expand(text)
+        while time.monotonic() < deadline:
+            with self._lock:
+                buf = self._output.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            if row == 0 and col == 0:
+                if want in buf:
+                    return
+            else:
+                lines = buf.splitlines()
+                idx = max(0, row - 1) if row > 0 else 0
+                if idx < len(lines) and lines[idx][max(0, col - 1):].startswith(want):
+                    return
+            if self.proc is not None and self.proc.poll() is not None:
+                # Re-check once after exit
+                with self._lock:
+                    buf = self._output.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                if row == 0 and col == 0 and want in buf:
+                    return
+                raise AssertionError(f"process {self.proc_id} exited ({self.proc.returncode}) before emitting {want!r}; output={buf!r}")
+            await asyncio.sleep(0.02)
+        with self._lock:
+            buf = self._output.decode("utf-8", errors="replace")
+        raise AssertionError(f"process {self.proc_id} -expect-text {want!r} timed out after {timeout}s; output={buf!r}")
+
+    async def wait(self, expect_exit: Optional[int] = None, timeout: float = 5.0) -> None:
+        if self.proc is None:
+            return
+        deadline = time.monotonic() + timeout
+        while self.proc.poll() is None:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"process {self.proc_id} -wait timed out after {timeout}s")
+            await asyncio.sleep(0.02)
+        rc = self.proc.returncode
+        if expect_exit is not None:
+            _note_assertion()
+            if rc != expect_exit:
+                raise AssertionError(f"process {self.proc_id} exited with {rc}, expected {expect_exit}")
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            kill_group(self.proc.pid)
+        if self._master_fd is not None:
+            try:
+                os.close(self._master_fd)
+            except OSError:
+                pass
+            self._master_fd = None
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+
+
+async def _exec_stream_directive(
+    h2_conn: Optional[H2Connection],
+    action: ActionItem,
+    args: List[str],
+    is_client: bool,
+    macro_engine: MacroEngine,
+    barriers: Dict[str, asyncio.Barrier],
+    runner_label: str,
+    verbose: bool,
+) -> None:
+    """Execute `stream N { ... } [-run|-start|-wait]` against an active H2Connection."""
+    if h2_conn is None:
+        raise RuntimeError(f"{runner_label} used 'stream' before txpri/rxpri")
+    stream_id = int(args[0])
+    stream = h2_conn.get_stream(stream_id)
+    if action.block_content is not None:
+        inner_actions = parse_inner_actions(action.block_content)
+        coro = _run_h2_stream_actions(
+            h2_conn, stream, inner_actions, is_client, macro_engine, barriers, runner_label, verbose=verbose
+        )
+        if "-start" in args[1:]:
+            stream.task = asyncio.create_task(coro)
+            await asyncio.sleep(0)
+        else:
+            await coro
+    elif "-wait" in args[1:] and stream.task is not None:
+        await stream.task
+
+
 class MockServerRunner:
     """Manages an asynchronous mock HTTP/TCP server defined by VTC script."""
 
@@ -1381,155 +2685,189 @@ class MockServerRunner:
             for _ in range(self.server_def.repeat):
                 reader, writer = await self.conn_queue.get()
                 cur_req: Optional[HttpRequest] = None
+                h2_conn: Optional[H2Connection] = None
 
-                for action in self.server_def.actions:
-                    cmd = action.cmd
-                    args = [self.macro_engine.expand(a) for a in action.args]
+                try:
+                    for action in self.server_def.actions:
+                        cmd = action.cmd
+                        args = [self.macro_engine.expand(a) for a in action.args]
 
-                    if cmd in ("rxreq", "rxreqhdrs"):
-                        cur_req = await parse_http_request(reader, headers_only=(cmd == "rxreqhdrs"))
-                        if cur_req is None:
-                            raise ConnectionResetError(f"Server {self.server_id} expected HTTP request but got EOF")
-                        self.req_history.append(cur_req)
-                        if self.verbose:
-                            print(f"       {Color.DIM}[{self.server_id}] rxreq {cur_req.method} {cur_req.url}{Color.RESET}")
+                        if cmd == "rxpri":
+                            preface = await reader.readexactly(len(H2_PREFACE))
+                            if preface != H2_PREFACE:
+                                raise AssertionError(f"Server {self.server_id} expected H2 preface, got {preface!r}")
+                            h2_conn = H2Connection(reader, writer, is_client=False, verbose=self.verbose, label=self.server_id)
+                            h2_conn.start()
 
-                    elif cmd == "expect":
-                        if len(args) >= 3:
-                            expr = args[0]
-                            op = args[1]
-                            val = " ".join(args[2:])
-                            res = evaluate_expectation(expr, op, val, req=cur_req)
-                            if not res.passed:
-                                raise AssertionError(
-                                    f"Server {self.server_id} assertion failed on line {action.line_no}:\n"
-                                    + format_expectation_diff(res)
-                                )
+                        elif cmd == "stream":
+                            await _exec_stream_directive(
+                                h2_conn, action, args, False, self.macro_engine, self.barriers,
+                                f"Server {self.server_id}", self.verbose,
+                            )
+
+                        elif cmd in ("rxreq", "rxreqhdrs"):
+                            cur_req = await parse_http_request(reader, headers_only=(cmd == "rxreqhdrs"))
+                            if cur_req is None:
+                                raise ConnectionResetError(f"Server {self.server_id} expected HTTP request but got EOF")
+                            self.req_history.append(cur_req)
                             if self.verbose:
-                                print(f"       {Color.DIM}[{self.server_id}] expect {expr} {op} {val} -> OK{Color.RESET}")
+                                print(f"       {Color.DIM}[{self.server_id}] rxreq {cur_req.method} {cur_req.url}{Color.RESET}")
 
-                    elif cmd == "txresp":
-                        status = 200
-                        headers: List[Tuple[str, str]] = []
-                        body = ""
-                        nolen = False
+                        elif cmd == "rxreqbody":
+                            if cur_req is not None:
+                                te_hdr = cur_req.get_header("Transfer-Encoding")
+                                cl_hdr = cur_req.get_header("Content-Length")
+                                if te_hdr and "chunked" in te_hdr.lower():
+                                    cur_req.body = await _read_chunked_body(reader, bytearray())
+                                elif cl_hdr is not None:
+                                    cur_req.body = await _read_content_length_body(reader, bytearray(), cl_hdr)
+                                else:
+                                    cur_req.body = await reader.read(65536)
+                                cur_req.body_received = True
 
-                        idx = 0
-                        while idx < len(args):
-                            opt = args[idx]
-                            if opt == "-status" and idx + 1 < len(args):
+                        elif cmd == "expect":
+                            if len(args) >= 3:
+                                expr = args[0]
+                                op = args[1]
+                                val = " ".join(args[2:])
+                                res = evaluate_expectation(expr, op, val, req=cur_req)
+                                if not res.passed:
+                                    raise AssertionError(
+                                        f"Server {self.server_id} assertion failed on line {action.line_no}:\n"
+                                        + format_expectation_diff(res)
+                                    )
+                                if self.verbose:
+                                    print(f"       {Color.DIM}[{self.server_id}] expect {expr} {op} {val} -> OK{Color.RESET}")
+
+                        elif cmd == "txresp":
+                            status = 200
+                            headers: List[Tuple[str, str]] = []
+                            body = ""
+                            nolen = False
+
+                            idx = 0
+                            while idx < len(args):
+                                opt = args[idx]
+                                if opt == "-status" and idx + 1 < len(args):
+                                    idx += 1
+                                    try:
+                                        status = int(args[idx])
+                                    except ValueError:
+                                        status = 200
+                                elif opt == "-hdr" and idx + 1 < len(args):
+                                    idx += 1
+                                    hdr_line = decode_hex_escapes(args[idx])
+                                    if ":" in hdr_line:
+                                        hk, hv = hdr_line.split(":", 1)
+                                        headers.append((hk.strip(), hv.lstrip(" \t")))
+                                elif opt == "-body" and idx + 1 < len(args):
+                                    idx += 1
+                                    body = decode_hex_escapes(args[idx])
+                                elif opt == "-bodylen" and idx + 1 < len(args):
+                                    idx += 1
+                                    try:
+                                        body = "x" * int(args[idx])
+                                    except ValueError:
+                                        pass
+                                elif opt == "-nolen":
+                                    nolen = True
                                 idx += 1
-                                try:
-                                    status = int(args[idx])
-                                except ValueError:
-                                    status = 200
-                            elif opt == "-hdr" and idx + 1 < len(args):
-                                idx += 1
-                                hdr_line = decode_hex_escapes(args[idx])
-                                if ":" in hdr_line:
-                                    hk, hv = hdr_line.split(":", 1)
-                                    headers.append((hk.strip(), hv.lstrip(" \t")))
-                            elif opt == "-body" and idx + 1 < len(args):
-                                idx += 1
-                                body = decode_hex_escapes(args[idx])
-                            elif opt == "-bodylen" and idx + 1 < len(args):
-                                idx += 1
-                                try:
-                                    body = "x" * int(args[idx])
-                                except ValueError:
-                                    pass
-                            elif opt == "-nolen":
-                                nolen = True
-                            idx += 1
 
-                        reason = STANDARD_REASONS.get(status, "OK")
-                        resp_lines = [f"HTTP/1.1 {status} {reason}"]
-                        has_cl = False
-                        for hk, hv in headers:
-                            if hk.lower() == "content-length":
-                                has_cl = True
-                            resp_lines.append(f"{hk}: {hv}")
+                            reason = STANDARD_REASONS.get(status, "OK")
+                            resp_lines = [f"HTTP/1.1 {status} {reason}"]
+                            has_cl = False
+                            for hk, hv in headers:
+                                if hk.lower() == "content-length":
+                                    has_cl = True
+                                resp_lines.append(f"{hk}: {hv}")
 
-                        body_bytes = body.encode("latin1")
-                        if not has_cl and not nolen:
-                            resp_lines.append(f"Content-Length: {len(body_bytes)}")
+                            body_bytes = body.encode("latin1")
+                            if not has_cl and not nolen:
+                                resp_lines.append(f"Content-Length: {len(body_bytes)}")
 
-                        if self.verbose:
-                            print(f"       {Color.DIM}[{self.server_id}] txresp status={status}{Color.RESET}")
+                            if self.verbose:
+                                print(f"       {Color.DIM}[{self.server_id}] txresp status={status}{Color.RESET}")
 
-                        resp_str = "\r\n".join(resp_lines) + "\r\n\r\n"
-                        writer.write(resp_str.encode("latin1") + body_bytes)
-                        await writer.drain()
+                            resp_str = "\r\n".join(resp_lines) + "\r\n\r\n"
+                            writer.write(resp_str.encode("latin1") + body_bytes)
+                            await writer.drain()
 
-                    elif cmd == "send":
-                        data_str = " ".join(args)
-                        if data_str.startswith('"') and data_str.endswith('"'):
-                            data_str = data_str[1:-1]
-                        payload = decode_escapes(data_str).encode("latin1")
-                        if self.verbose:
-                            print(f"       {Color.DIM}[{self.server_id}] send {payload!r}{Color.RESET}")
-                        writer.write(payload)
-                        await writer.drain()
+                        elif cmd == "send":
+                            data_str = " ".join(args)
+                            if data_str.startswith('"') and data_str.endswith('"'):
+                                data_str = data_str[1:-1]
+                            payload = decode_escapes(data_str).encode("latin1")
+                            if self.verbose:
+                                print(f"       {Color.DIM}[{self.server_id}] send {payload!r}{Color.RESET}")
+                            writer.write(payload)
+                            await writer.drain()
 
-                    elif cmd == "send_n":
-                        n = int(args[0])
-                        data_str = " ".join(args[1:])
-                        if data_str.startswith('"') and data_str.endswith('"'):
-                            data_str = data_str[1:-1]
-                        payload = decode_escapes(data_str).encode("latin1") * n
-                        writer.write(payload)
-                        await writer.drain()
+                        elif cmd == "send_n":
+                            n = int(args[0])
+                            data_str = " ".join(args[1:])
+                            if data_str.startswith('"') and data_str.endswith('"'):
+                                data_str = data_str[1:-1]
+                            payload = decode_escapes(data_str).encode("latin1") * n
+                            writer.write(payload)
+                            await writer.drain()
 
-                    elif cmd in ("chunkedlen", "chunked"):
-                        # One chunk of a chunked body: `chunkedlen N` is N filler bytes,
-                        # `chunked "text"` the text; size 0 is the last chunk. Without
-                        # these the server announced a chunked body and never sent it.
-                        if cmd == "chunkedlen":
-                            data = (b"0123456789abcdef" * (int(args[0]) // 16 + 1))[: int(args[0])]
-                        else:
-                            text = " ".join(args)
-                            if len(text) >= 2 and text[0] == text[-1] == '"':
-                                text = text[1:-1]
-                            data = decode_escapes(text).encode("latin1")
-                        writer.write(b"%x\r\n" % len(data) + data + b"\r\n")
-                        await writer.drain()
+                        elif cmd in ("chunkedlen", "chunked"):
+                            if cmd == "chunkedlen":
+                                data = (b"0123456789abcdef" * (int(args[0]) // 16 + 1))[: int(args[0])]
+                            else:
+                                text = " ".join(args)
+                                if len(text) >= 2 and text[0] == text[-1] == '"':
+                                    text = text[1:-1]
+                                data = decode_escapes(text).encode("latin1")
+                            writer.write(b"%x\r\n" % len(data) + data + b"\r\n")
+                            await writer.drain()
 
-                    elif cmd == "sendhex":
-                        # `sendhex "300C020101 61 070A01 00 04000400"` is quoted in the
-                        # .vtc, and the quotes have to come off before fromhex sees them --
-                        # otherwise this raises, the connection dies, and the proxy reports
-                        # a protocol error for a response the harness never sent.
-                        hex_str = " ".join(args).strip()
-                        if len(hex_str) >= 2 and hex_str[0] == hex_str[-1] and hex_str[0] in "\"'":
-                            hex_str = hex_str[1:-1]
-                        writer.write(vtest_hex(hex_str))
-                        await writer.drain()
+                        elif cmd == "sendhex":
+                            hex_str = " ".join(args).strip()
+                            if len(hex_str) >= 2 and hex_str[0] == hex_str[-1] and hex_str[0] in "\"'":
+                                hex_str = hex_str[1:-1]
+                            writer.write(vtest_hex(hex_str))
+                            await writer.drain()
 
-                    elif cmd == "recv":
-                        n_bytes = int(args[0]) if args else 4096
-                        got = await reader.read(n_bytes)
-                        if self.verbose:
-                            print(f"       {Color.DIM}[{self.server_id}] recv {len(got)}/{n_bytes} {got!r}{Color.RESET}")
+                        elif cmd == "recv":
+                            n_bytes = int(args[0]) if args else 4096
+                            got = await reader.read(n_bytes)
+                            if self.verbose:
+                                print(f"       {Color.DIM}[{self.server_id}] recv {len(got)}/{n_bytes} {got!r}{Color.RESET}")
 
-                    elif cmd == "barrier":
-                        if len(args) >= 2 and args[1] == "sync":
-                            b_id = args[0]
-                            if b_id in self.barriers:
-                                await self.barriers[b_id].wait()
+                        elif cmd == "expect_close":
+                            await _expect_close(reader)
 
-                    elif cmd == "delay":
-                        t_sec = float(args[0]) if args else 0.1
-                        await asyncio.sleep(t_sec)
+                        elif cmd == "barrier":
+                            if len(args) >= 2 and args[1] == "sync":
+                                b_id = args[0]
+                                if b_id in self.barriers:
+                                    await self.barriers[b_id].wait()
 
-                    elif cmd == "close":
-                        try:
-                            writer.close()
-                            await writer.wait_closed()
-                        except Exception:
-                            pass
+                        elif cmd == "delay":
+                            t_sec = float(args[0]) if args else 0.1
+                            await asyncio.sleep(t_sec)
 
-                    elif cmd == "accept":
-                        reader, writer = await self.conn_queue.get()
+                        elif cmd == "shutdown":
+                            await writer.drain()
+                            if writer.can_write_eof():
+                                writer.write_eof()
+
+                        elif cmd == "close":
+                            try:
+                                writer.close()
+                                await writer.wait_closed()
+                            except Exception:
+                                pass
+
+                        elif cmd == "accept":
+                            if h2_conn is not None:
+                                h2_conn.stop()
+                                h2_conn = None
+                            reader, writer = await self.conn_queue.get()
+                finally:
+                    if h2_conn is not None:
+                        h2_conn.stop()
 
                 try:
                     writer.close()
@@ -1652,6 +2990,7 @@ class MockClientRunner:
 
                 cur_resp: Optional[HttpResponse] = None
                 last_req_method = "GET"
+                h2_conn: Optional[H2Connection] = None
 
                 # vtest sends consecutive send/sendhex lines back to back; a gap
                 # between writes splits e.g. a PROXY header, which HAProxy refuses.
@@ -1659,203 +2998,218 @@ class MockClientRunner:
                 # command (and at the end of the script).
                 pending = bytearray()
 
-                for action in self.client_def.actions:
-                    cmd = action.cmd
-                    args = [self.macro_engine.expand(a) for a in action.args]
+                try:
+                    for action in self.client_def.actions:
+                        cmd = action.cmd
+                        args = [self.macro_engine.expand(a) for a in action.args]
 
-                    if pending and cmd not in ("send", "send_n", "sendhex"):
+                        if pending and cmd not in ("send", "send_n", "sendhex"):
+                            writer.write(bytes(pending))
+                            pending.clear()
+                            await writer.drain()
+
+                        if cmd == "txpri":
+                            writer.write(H2_PREFACE)
+                            await writer.drain()
+                            h2_conn = H2Connection(
+                                reader, writer, is_client=True,
+                                host="127.0.0.1" if is_unix else host,
+                                verbose=self.verbose, label=self.client_id,
+                            )
+                            h2_conn.start()
+
+                        elif cmd == "stream":
+                            await _exec_stream_directive(
+                                h2_conn, action, args, True, self.macro_engine, self.barriers,
+                                f"Client {self.client_id}", self.verbose,
+                            )
+
+                        elif cmd == "txreq":
+                            method = "GET"
+                            url = "/"
+                            proto = "HTTP/1.1"
+                            headers: List[Tuple[str, str]] = []
+                            body = ""
+                            nolen = False
+                            nohost = False
+
+                            idx = 0
+                            while idx < len(args):
+                                opt = args[idx]
+                                if opt in ("-req", "-method") and idx + 1 < len(args):
+                                    idx += 1
+                                    method = args[idx]
+                                elif opt == "-url" and idx + 1 < len(args):
+                                    idx += 1
+                                    url = args[idx]
+                                elif opt == "-proto" and idx + 1 < len(args):
+                                    idx += 1
+                                    proto = args[idx]
+                                elif opt in ("-hdr", "-litHdr") and idx + 1 < len(args):
+                                    idx += 1
+                                    hdr_line = decode_hex_escapes(args[idx])
+                                    if ":" in hdr_line:
+                                        hk, hv = hdr_line.split(":", 1)
+                                        headers.append((hk.strip(), hv.lstrip(" \t")))
+                                elif opt == "-body" and idx + 1 < len(args):
+                                    idx += 1
+                                    body = decode_hex_escapes(args[idx])
+                                elif opt == "-bodylen" and idx + 1 < len(args):
+                                    idx += 1
+                                    try:
+                                        body = "x" * int(args[idx])
+                                    except ValueError:
+                                        pass
+                                elif opt == "-nolen":
+                                    nolen = True
+                                elif opt == "-nohost":
+                                    nohost = True
+                                idx += 1
+
+                            last_req_method = method
+                            req_lines = [f"{method} {url} {proto}"]
+                            has_host = False
+                            has_cl = False
+
+                            for hk, hv in headers:
+                                if hk.lower() == "host":
+                                    has_host = True
+                                if hk.lower() in ("content-length", "transfer-encoding"):
+                                    has_cl = True  # a message that frames itself gets no second length
+                                req_lines.append(f"{hk}: {hv}")
+
+                            if not has_host and not nohost:
+                                req_lines.append(f"Host: {host}")
+
+                            body_bytes = body.encode("latin1")
+                            if not has_cl and not nolen and (body_bytes or method in ("POST", "PUT")):
+                                req_lines.append(f"Content-Length: {len(body_bytes)}")
+
+                            if self.verbose:
+                                print(f"       {Color.DIM}[{self.client_id}] txreq {method} {url}{Color.RESET}")
+
+                            req_str = "\r\n".join(req_lines) + "\r\n\r\n"
+                            pending += req_str.encode("latin1") + body_bytes
+
+                        elif cmd in ("rxresp", "rxresphdrs"):
+                            cur_resp = await parse_http_response(
+                                reader,
+                                req_method=last_req_method,
+                                headers_only=(cmd == "rxresphdrs" or "-no_obj" in args),
+                            )
+                            if cur_resp is None:
+                                raise ConnectionResetError(f"Client {self.client_id} expected HTTP response but got EOF")
+                            if self.verbose:
+                                print(f"       {Color.DIM}[{self.client_id}] rxresp status={cur_resp.status}{Color.RESET}")
+
+                        elif cmd == "rxchunk":
+                            if cur_resp is None:
+                                cur_resp = HttpResponse()
+                            line = await reader.readline()
+                            if not line:
+                                raise ConnectionResetError(f"Client {self.client_id} expected chunk size but got EOF")
+                            chunk_size = int(line.decode("latin1").split(";")[0].strip(), 16)
+                            cur_resp.last_chunklen = chunk_size
+                            cur_resp.body_received = True
+                            if chunk_size == 0:
+                                while True:
+                                    tline = await reader.readline()
+                                    if not tline or tline in (b"\r\n", b"\n"):
+                                        break
+                            else:
+                                chunk_data = await reader.readexactly(chunk_size)
+                                cur_resp.body += chunk_data
+                                await reader.readline()
+
+                        elif cmd == "expect":
+                            if len(args) >= 3:
+                                expr = args[0]
+                                op = args[1]
+                                val = " ".join(args[2:])
+                                res = evaluate_expectation(expr, op, val, resp=cur_resp)
+                                if not res.passed:
+                                    raise AssertionError(
+                                        f"Client {self.client_id} assertion failed on line {action.line_no}:\n"
+                                        + format_expectation_diff(res)
+                                    )
+                                if self.verbose:
+                                    print(f"       {Color.DIM}[{self.client_id}] expect {expr} {op} {val} -> OK{Color.RESET}")
+
+                        elif cmd in ("chunkedlen", "chunked"):
+                            # One chunk of a chunked request body (the server side has the same two).
+                            if cmd == "chunkedlen":
+                                data = (b"0123456789abcdef" * (int(args[0]) // 16 + 1))[: int(args[0])]
+                            else:
+                                text = " ".join(args)
+                                if len(text) >= 2 and text[0] == text[-1] == '"':
+                                    text = text[1:-1]
+                                data = decode_escapes(text).encode("latin1")
+                            writer.write(b"%x\r\n" % len(data) + data + b"\r\n")
+                            await writer.drain()
+
+                        elif cmd == "send":
+                            data_str = " ".join(args)
+                            if data_str.startswith('"') and data_str.endswith('"'):
+                                data_str = data_str[1:-1]
+                            pending += decode_escapes(data_str).encode("latin1")
+
+                        elif cmd == "send_n":
+                            n = int(args[0])
+                            data_str = " ".join(args[1:])
+                            if data_str.startswith('"') and data_str.endswith('"'):
+                                data_str = data_str[1:-1]
+                            pending += decode_escapes(data_str).encode("latin1") * n
+
+                        elif cmd == "sendhex":
+                            # `sendhex "300C020101 61 070A01 00 04000400"` is quoted in the
+                            # .vtc, and the quotes have to come off before fromhex sees them --
+                            # otherwise this raises, the connection dies, and the proxy reports
+                            # a protocol error for a response the harness never sent.
+                            hex_str = " ".join(args).strip()
+                            if len(hex_str) >= 2 and hex_str[0] == hex_str[-1] and hex_str[0] in "\"'":
+                                hex_str = hex_str[1:-1]
+                            pending += vtest_hex(hex_str)
+
+                        elif cmd == "recv":
+                            # vtest reads exactly <n> bytes, failing on an early EOF.
+                            n_bytes = int(args[0]) if args else 4096
+                            try:
+                                await reader.readexactly(n_bytes)
+                            except asyncio.IncompleteReadError as e:
+                                raise AssertionError(f"recv {n_bytes}: connection closed after {len(e.partial)} byte(s)")
+
+                        elif cmd == "expect_close":
+                            await _expect_close(reader)
+
+                        elif cmd == "barrier":
+                            if len(args) >= 2 and args[1] == "sync":
+                                b_id = args[0]
+                                if b_id in self.barriers:
+                                    await self.barriers[b_id].wait()
+
+                        elif cmd == "delay":
+                            t_sec = float(args[0]) if args else 0.1
+                            await asyncio.sleep(t_sec)
+
+                        elif cmd == "shutdown":
+                            await writer.drain()
+                            if writer.can_write_eof():
+                                writer.write_eof()
+
+                        elif cmd == "close":
+                            try:
+                                writer.close()
+                                await writer.wait_closed()
+                            except Exception:
+                                pass
+
+                    if pending:
                         writer.write(bytes(pending))
                         pending.clear()
                         await writer.drain()
-
-                    if cmd == "txreq":
-                        method = "GET"
-                        url = "/"
-                        proto = "HTTP/1.1"
-                        headers: List[Tuple[str, str]] = []
-                        body = ""
-                        nolen = False
-                        nohost = False
-
-                        idx = 0
-                        while idx < len(args):
-                            opt = args[idx]
-                            if opt in ("-req", "-method") and idx + 1 < len(args):
-                                idx += 1
-                                method = args[idx]
-                            elif opt == "-url" and idx + 1 < len(args):
-                                idx += 1
-                                url = args[idx]
-                            elif opt == "-proto" and idx + 1 < len(args):
-                                idx += 1
-                                proto = args[idx]
-                            elif opt in ("-hdr", "-litHdr") and idx + 1 < len(args):
-                                idx += 1
-                                hdr_line = decode_hex_escapes(args[idx])
-                                if ":" in hdr_line:
-                                    hk, hv = hdr_line.split(":", 1)
-                                    headers.append((hk.strip(), hv.lstrip(" \t")))
-                            elif opt == "-body" and idx + 1 < len(args):
-                                idx += 1
-                                body = decode_hex_escapes(args[idx])
-                            elif opt == "-bodylen" and idx + 1 < len(args):
-                                idx += 1
-                                try:
-                                    body = "x" * int(args[idx])
-                                except ValueError:
-                                    pass
-                            elif opt == "-nolen":
-                                nolen = True
-                            elif opt == "-nohost":
-                                nohost = True
-                            idx += 1
-
-                        last_req_method = method
-                        req_lines = [f"{method} {url} {proto}"]
-                        has_host = False
-                        has_cl = False
-
-                        for hk, hv in headers:
-                            if hk.lower() == "host":
-                                has_host = True
-                            if hk.lower() in ("content-length", "transfer-encoding"):
-                                has_cl = True  # a message that frames itself gets no second length
-                            req_lines.append(f"{hk}: {hv}")
-
-                        if not has_host and not nohost:
-                            req_lines.append(f"Host: {host}")
-
-                        body_bytes = body.encode("latin1")
-                        if not has_cl and not nolen and (body_bytes or method in ("POST", "PUT")):
-                            req_lines.append(f"Content-Length: {len(body_bytes)}")
-
-                        if self.verbose:
-                            print(f"       {Color.DIM}[{self.client_id}] txreq {method} {url}{Color.RESET}")
-
-                        req_str = "\r\n".join(req_lines) + "\r\n\r\n"
-                        pending += req_str.encode("latin1") + body_bytes
-
-                    elif cmd in ("rxresp", "rxresphdrs"):
-                        cur_resp = await parse_http_response(
-                            reader,
-                            req_method=last_req_method,
-                            headers_only=(cmd == "rxresphdrs" or "-no_obj" in args),
-                        )
-                        if cur_resp is None:
-                            raise ConnectionResetError(f"Client {self.client_id} expected HTTP response but got EOF")
-                        if self.verbose:
-                            print(f"       {Color.DIM}[{self.client_id}] rxresp status={cur_resp.status}{Color.RESET}")
-
-                    elif cmd == "rxchunk":
-                        if cur_resp is None:
-                            cur_resp = HttpResponse()
-                        line = await reader.readline()
-                        if not line:
-                            raise ConnectionResetError(f"Client {self.client_id} expected chunk size but got EOF")
-                        chunk_size = int(line.decode("latin1").split(";")[0].strip(), 16)
-                        cur_resp.last_chunklen = chunk_size
-                        if chunk_size == 0:
-                            while True:
-                                tline = await reader.readline()
-                                if not tline or tline in (b"\r\n", b"\n"):
-                                    break
-                        else:
-                            chunk_data = await reader.readexactly(chunk_size)
-                            cur_resp.body += chunk_data
-                            await reader.readline()
-
-                    elif cmd == "expect":
-                        if len(args) >= 3:
-                            expr = args[0]
-                            op = args[1]
-                            val = " ".join(args[2:])
-                            res = evaluate_expectation(expr, op, val, resp=cur_resp)
-                            if not res.passed:
-                                raise AssertionError(
-                                    f"Client {self.client_id} assertion failed on line {action.line_no}:\n"
-                                    + format_expectation_diff(res)
-                                )
-                            if self.verbose:
-                                print(f"       {Color.DIM}[{self.client_id}] expect {expr} {op} {val} -> OK{Color.RESET}")
-
-                    elif cmd in ("chunkedlen", "chunked"):
-                        # One chunk of a chunked request body (the server side has the same two).
-                        if cmd == "chunkedlen":
-                            data = (b"0123456789abcdef" * (int(args[0]) // 16 + 1))[: int(args[0])]
-                        else:
-                            text = " ".join(args)
-                            if len(text) >= 2 and text[0] == text[-1] == '"':
-                                text = text[1:-1]
-                            data = decode_escapes(text).encode("latin1")
-                        writer.write(b"%x\r\n" % len(data) + data + b"\r\n")
-                        await writer.drain()
-
-                    elif cmd == "send":
-                        data_str = " ".join(args)
-                        if data_str.startswith('"') and data_str.endswith('"'):
-                            data_str = data_str[1:-1]
-                        pending += decode_escapes(data_str).encode("latin1")
-
-                    elif cmd == "send_n":
-                        n = int(args[0])
-                        data_str = " ".join(args[1:])
-                        if data_str.startswith('"') and data_str.endswith('"'):
-                            data_str = data_str[1:-1]
-                        pending += decode_escapes(data_str).encode("latin1") * n
-
-                    elif cmd == "sendhex":
-                        # `sendhex "300C020101 61 070A01 00 04000400"` is quoted in the
-                        # .vtc, and the quotes have to come off before fromhex sees them --
-                        # otherwise this raises, the connection dies, and the proxy reports
-                        # a protocol error for a response the harness never sent.
-                        hex_str = " ".join(args).strip()
-                        if len(hex_str) >= 2 and hex_str[0] == hex_str[-1] and hex_str[0] in "\"'":
-                            hex_str = hex_str[1:-1]
-                        pending += vtest_hex(hex_str)
-
-                    elif cmd == "recv":
-                        # vtest reads exactly <n> bytes, failing on an early EOF.
-                        n_bytes = int(args[0]) if args else 4096
-                        try:
-                            await reader.readexactly(n_bytes)
-                        except asyncio.IncompleteReadError as e:
-                            raise AssertionError(f"recv {n_bytes}: connection closed after {len(e.partial)} byte(s)")
-
-                    elif cmd == "expect_close":
-                        # vtest: the peer closes (EOF or reset); white space before it is
-                        # passed over (`vct_islws`), any other byte fails.
-                        _note_assertion()
-                        while True:
-                            try:
-                                extra = await reader.read(1)
-                            except ConnectionResetError:
-                                extra = b""
-                            if not extra:
-                                break
-                            if extra not in (b" ", b"\t", b"\r", b"\n"):
-                                raise AssertionError(f"expect_close: read {extra!r} instead of a close")
-
-                    elif cmd == "barrier":
-                        if len(args) >= 2 and args[1] == "sync":
-                            b_id = args[0]
-                            if b_id in self.barriers:
-                                await self.barriers[b_id].wait()
-
-                    elif cmd == "delay":
-                        t_sec = float(args[0]) if args else 0.1
-                        await asyncio.sleep(t_sec)
-
-                    elif cmd == "close":
-                        try:
-                            writer.close()
-                            await writer.wait_closed()
-                        except Exception:
-                            pass
-
-                if pending:
-                    writer.write(bytes(pending))
-                    pending.clear()
-                    await writer.drain()
+                finally:
+                    if h2_conn is not None:
+                        h2_conn.stop()
 
                 try:
                     writer.close()
@@ -2057,6 +3411,7 @@ class VtcExecutor:
         self.syslogs: Dict[str, SyslogRunner] = {}
         self.clients: Dict[str, MockClientRunner] = {}
         self.proxies: Dict[str, subprocess.Popen] = {}
+        self.processes: Dict[str, ProcessRunner] = {}
         self.temp_cfgs: List[str] = []
         self.groups: List[int] = []  # process groups of shell blocks, killed at the end of the test
 
@@ -2120,6 +3475,8 @@ class VtcExecutor:
     def cleanup(self) -> None:
         for p in self.proxies.values():
             kill_group(p.pid)
+        for pr in self.processes.values():
+            pr.stop()
         for pgid in self.groups:
             kill_group(pgid)
 
@@ -2617,10 +3974,46 @@ class VtcExecutor:
                                 raise
                     elif "-wait" in opts:
                         p = self.proxies.get(haproxy_id)
-                        # Poll, do not block: a blocking wait() stops the event loop, so the
-                        # test timeout could never fire on a proxy that does not exit.
+                        # vtest's `haproxy <id> -wait` stops the proxy (SIGTERM/SIGINT)
+                        # if still running, then waits for it to exit. Poll asynchronously
+                        # so the test timeout still fires if a process ignores the signal.
+                        if p and p.poll() is None:
+                            p.terminate()
                         while p and p.poll() is None:
                             await asyncio.sleep(0.02)
+
+            elif cmd == "process":
+                proc_id = args[0]
+                opts = args[1:]
+                if proc_id not in self.processes and opts and not opts[0].startswith("-"):
+                    cmd_str = opts[0]
+                    opts = opts[1:]
+                    runner = ProcessRunner(proc_id, cmd_str, self.macro_engine, env=self.shell_env(), verbose=self.verbose)
+                    self.processes[proc_id] = runner
+                else:
+                    runner = self.processes.get(proc_id)
+                    if not runner:
+                        raise KeyError(f"Unknown process {proc_id}")
+                idx = 0
+                while idx < len(opts):
+                    opt = opts[idx]
+                    if opt == "-start":
+                        runner.start()
+                    elif opt == "-expect-text" and idx + 3 < len(opts):
+                        row = int(opts[idx + 1])
+                        col = int(opts[idx + 2])
+                        text = opts[idx + 3]
+                        idx += 3
+                        await runner.expect_text(row, col, text, timeout=self.timeout)
+                    elif opt == "-wait":
+                        exp_exit = None
+                        if idx + 2 < len(opts) and opts[idx + 1] == "-expect-exit":
+                            exp_exit = int(opts[idx + 2])
+                            idx += 2
+                        await runner.wait(expect_exit=exp_exit, timeout=self.timeout)
+                    elif opt in ("-stop", "-kill", "-terminate"):
+                        runner.stop()
+                    idx += 1
 
             elif cmd == "client":
                 client_id = args[0]
