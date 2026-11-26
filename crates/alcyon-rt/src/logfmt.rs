@@ -1028,20 +1028,33 @@ impl LogFormat {
                         // The value as the plain format writes it, then as the encoding carries it:
                         // a number for the aliases that are one, a string for the others.
                         let mut plain = Out(Vec::new());
-                        alias(&mut plain, a, Opts { mandatory: false, ..Opts::default() }, d, ctx.phase.log_origin);
+                        alias(&mut plain, a, Opts { mandatory: false, ..Opts::default() }, d, ctx.phase.log_origin, false);
                         let value = match std::str::from_utf8(&plain.0).ok().and_then(|s| s.parse::<i64>().ok()) {
                             Some(v) if NUMERIC.contains(&a) => Sample::Sint(v),
                             _ => Sample::Bin(plain.0),
                         };
                         match value {
-                            Sample::Bin(b) if b.is_empty() => {}
+                            Sample::Bin(b) if b.is_empty() => {
+                                // An absent value is an empty JSON string, never the null of a
+                                // value that wrote nothing: `ID`, `CC`, `CS`, `sslc` and
+                                // `sslv` render through `lf_text(NULL)` (`_lf_quotetext_len`).
+                                // The capture aliases write nothing at all where there is no
+                                // capture. In CBOR the absent value takes the null primitive
+                                // below either way.
+                                if o.json
+                                    && matches!(a, Alias::UniqueId | Alias::CookieClient | Alias::CookieServer | Alias::SslCipher | Alias::SslVersion)
+                                {
+                                    out.push_str("\"\"");
+                                }
+                            }
                             v => sample_encoded(out, &v, o, named.as_ref().map_or(Cast::Same, |n| n.cast), false),
                         }
                     } else {
                         // Each renderer applies `+E` to the value and `+Q` around it, in that
                         // order (`_lf_quotetext_len` quotes the escaped value, never the
-                        // quotes it adds itself).
-                        alias(out, a, o, d, ctx.phase.log_origin);
+                        // quotes it adds itself). An absent value takes the `+M` dash in a
+                        // log line and a rule's non-HTTP format, like a missing sample.
+                        alias(out, a, o, d, ctx.phase.log_origin, log || self.dash_m);
                     }
                 }
             }
@@ -1483,7 +1496,7 @@ pub fn recycle_line(line: Vec<u8>) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static str>) {
+fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static str>, log: bool) {
     let int = |out: &mut Out, v: i64| {
         let _ = write!(out, "{v}");
     };
@@ -1499,10 +1512,15 @@ fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static 
         Alias::Bytes => int(out, i64::try_from(d.bytes_out).unwrap_or(i64::MAX)),
         Alias::BytesUp => int(out, i64::try_from(d.bytes_in).unwrap_or(i64::MAX)),
         // Alcyon has no `capture cookie`, so there is never a cookie to show.
-        // A value that is not there is `-` in a log line and nothing in a rule's format (T455).
-        Alias::CookieClient | Alias::CookieServer => text(out, Some(if o.mandatory { "-" } else { "" }), o),
+        // A value that is not there is `-` unquoted in a log line, `""` quoted or JSON
+        // (`lf_text_len` takes the quotetext branch before the MANDATORY dash), and
+        // nothing in a rule's format (T455).
+        Alias::CookieClient | Alias::CookieServer => missing(out, o, log),
         Alias::Hostname => text(out, Some(d.hostname), o),
-        Alias::UniqueId => text(out, Some(d.unique_id.unwrap_or(if o.mandatory { "-" } else { "" })), o),
+        Alias::UniqueId => match d.unique_id {
+            Some(v) => text(out, Some(v), o),
+            None => missing(out, o, log),
+        },
         Alias::Status => int(out, d.status),
         Alias::DateGmt => date_zone(out, Civil::at(d.accept_date.0, 0)),
         Alias::DateLocal => date_zone(out, Civil::local(d.accept_date.0)),
@@ -1608,8 +1626,14 @@ fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static 
                 out.push(char::from(*c));
             }
         }
-        Alias::SslCipher => text(out, Some(d.ssl_cipher.unwrap_or(if o.mandatory { "-" } else { "" })), o),
-        Alias::SslVersion => text(out, Some(d.ssl_version.unwrap_or(if o.mandatory { "-" } else { "" })), o),
+        Alias::SslCipher => match d.ssl_cipher {
+            Some(v) => text(out, Some(v), o),
+            None => missing(out, o, log),
+        },
+        Alias::SslVersion => match d.ssl_version {
+            Some(v) => text(out, Some(v), o),
+            None => missing(out, o, log),
+        },
         Alias::HdrReq | Alias::HdrRes => {
             let caps = if a == Alias::HdrReq { d.req_captures } else { d.res_captures };
             if let Some(caps) = caps.filter(|c| !c.is_empty()) {
