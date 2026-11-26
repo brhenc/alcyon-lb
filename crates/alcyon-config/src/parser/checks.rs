@@ -826,7 +826,7 @@ pub(crate) fn parse_tcp_check_directive(
                     ptext = &ptext[1..];
                 }
 
-                if matches!(ptext, "string" | "binary" | "rstring") && pattern.is_some() {
+                if matches!(ptext, "string" | "binary" | "rstring" | "string-lf" | "binary-lf") && pattern.is_some() {
                     return Err(check_err(kw, "only one pattern expected"));
                 }
                 match ptext {
@@ -834,6 +834,20 @@ pub(crate) fn parse_tcp_check_directive(
                         i += 1;
                         if i < tokens.len() {
                             pattern = Some(TcpCheckExpectPattern::String(tokens[i].text.clone()));
+                        }
+                    }
+                    // `string-lf` / `binary-lf`: the argument is a log-format, compiled at
+                    // check time from the check's session (`parse_tcpcheck_expect`).
+                    "string-lf" => {
+                        i += 1;
+                        if i < tokens.len() {
+                            pattern = Some(TcpCheckExpectPattern::StringLf(tokens[i].text.clone()));
+                        }
+                    }
+                    "binary-lf" => {
+                        i += 1;
+                        if i < tokens.len() {
+                            pattern = Some(TcpCheckExpectPattern::BinaryLf(tokens[i].text.clone()));
                         }
                     }
                     "binary" => {
@@ -853,7 +867,7 @@ pub(crate) fn parse_tcp_check_directive(
                         }
                     }
                     "error-status" | "on-error" | "on-success" | "ok-status" | "status-code" | "tout-status"
-                    | "string-lf" | "binary-lf" | "rstring-lf" => {
+                    | "rstring-lf" => {
                         return Err(ConfigError::new(
                             kw.line,
                             kw.col,

@@ -51,6 +51,7 @@ pub use ast::{
     ObserveMode, OnErrorMode, SampleRef, SectionKind, Server, ServerSsl, SslVerify, BindClientAuth, BindVerify, X509ErrMask, x509_v_err_code, X509_V_ERR_MAX, StatsConfig, StatusCodeSet, TlsCryptoProvider, TlsRange, TlsVersion,
     StickRule, StickRuleType, StickTableConfigAst, TcpReqConnAction, TcpReqConnRule,
     TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule, TcpReqSessionAction, TcpReqSessionRule,
+    TcpCheckAction, TcpCheckExpectPattern, ResolvedTcpExpectPattern, ResolvedTcpStep,
     TimeoutConfig, UseBackendRule, UseServerRule, Userlist, UserlistUser,
 };
 pub use error::ConfigError;
