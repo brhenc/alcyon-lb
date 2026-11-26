@@ -90,6 +90,12 @@ pub struct DefaultServerConfig {
     pub cookie: Option<String>,
     /// `disabled` / `enabled`: servers declared after start in maintenance.
     pub disabled: bool,
+    /// `on-marked-down shutdown-sessions`: the server's streams end the moment it is marked
+    /// down, instead of running out.
+    pub on_marked_down_shutdown: bool,
+    /// `on-marked-up shutdown-backup-sessions`: the backend's backup servers' streams end the
+    /// moment this server (a non-backup with weight > 0) is marked up.
+    pub on_marked_up_shutdown_backup: bool,
     /// `track [<proxy>/]<server>`, as written.
     pub track: Option<Box<str>>,
     /// `socks4 <proxy>`: the servers' connections go to the SOCKS4 proxy, which is asked
@@ -566,6 +572,12 @@ pub struct Server {
     /// `disabled`: the server starts in maintenance and takes no traffic until the CLI's
     /// `enable server` brings it back.
     pub disabled: bool,
+    /// `on-marked-down shutdown-sessions`: the server's streams end the moment it is marked
+    /// down, instead of running out.
+    pub on_marked_down_shutdown: bool,
+    /// `on-marked-up shutdown-backup-sessions`: the backend's backup servers' streams end the
+    /// moment this server (a non-backup with weight > 0) is marked up.
+    pub on_marked_up_shutdown_backup: bool,
     /// `track [<proxy>/]<server>`, as written.
     pub track: Option<Box<str>>,
     // `socks4` and `check-via-socks4` are in `ServerExtras` (sparse): a tunnel is rare,
@@ -596,6 +608,8 @@ impl Default for Server {
             proxy_v2_unique_id: false,
             cookie: None,
             disabled: false,
+            on_marked_down_shutdown: false,
+            on_marked_up_shutdown_backup: false,
             track: None,
         }
     }
@@ -709,6 +723,8 @@ impl Server {
             proxy_v2_unique_id: false,
             cookie: None,
             disabled: false,
+            on_marked_down_shutdown: false,
+            on_marked_up_shutdown_backup: false,
             track: None,
         }
     }

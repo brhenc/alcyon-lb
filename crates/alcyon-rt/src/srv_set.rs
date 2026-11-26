@@ -79,6 +79,11 @@ struct ServerCells {
     /// [`ServerArrays`]) because `ServerArrays` sits inline in `Proxy`, whose size is
     /// bounded in `struct_sizes.rs`.
     md5sig: Option<Box<[Option<Arc<str>>]>>,
+    /// Each server's `on-marked-*` bits, in `base` order: bit 0 is `on-marked-down
+    /// shutdown-sessions`, bit 1 `on-marked-up shutdown-backup-sessions`. Built once at load
+    /// and read when the server's state changes; absent when no server of the backend has
+    /// either, as `md5sig` is.
+    marked: Option<Box<[u8]>>,
     queue_max: std::sync::OnceLock<Box<ServerQueueState>>,
 }
 
@@ -318,10 +323,30 @@ impl ServerArrays {
                 queue: (0..n).map(|_| AtomicU32::new(0)).collect(),
             })
         });
+        // Each server's `on-marked-*` bits; `None` when no server of the backend keeps them.
+        let marked = servers
+            .iter()
+            .any(|s| s.on_marked_down_shutdown || s.on_marked_up_shutdown_backup)
+            .then(|| {
+                servers
+                    .iter()
+                    .map(|s| {
+                        let mut m = 0u8;
+                        if s.on_marked_down_shutdown {
+                            m |= 1;
+                        }
+                        if s.on_marked_up_shutdown_backup {
+                            m |= 2;
+                        }
+                        m
+                    })
+                    .collect()
+            });
         Self {
             cells: Arc::new(ServerCells {
                 base,
                 md5sig,
+                marked,
                 queue_max: queue_max.map(std::sync::OnceLock::from).unwrap_or_default(),
             }),
             servers: servers.iter().map(|s| s.addr).collect(),
@@ -888,6 +913,14 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn backup_at(&self, i: usize) -> bool {
         self.0.srv.server_backups.get(i).copied().unwrap_or(false)
+    }
+
+    /// Slot `i`'s `on-marked-*` bits: 0 when it has neither keyword (or the backend keeps no
+    /// array of them).
+    #[inline]
+    #[must_use]
+    pub fn marked_at(&self, i: usize) -> u8 {
+        self.0.srv.cells.marked.as_deref().and_then(|m| m.get(i)).copied().unwrap_or(0)
     }
 
     /// The name in slot `i`, whether or not a server is in it (the log line and the messages
