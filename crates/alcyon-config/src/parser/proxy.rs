@@ -913,7 +913,13 @@ fn client_auth_mut<'a>(bind: &'a mut BindConfig, bind_arg: &str) -> &'a mut crat
 /// A keyword Alcyon handles is read here; every other one goes to
 /// `bind_keywords::unimplemented_bind_keyword`, which refuses it (or an unknown one, as
 /// `HAProxy` does): a keyword that is accepted must reach the data path.
-pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<BindConfig, ConfigError> {
+///
+/// The address may be a comma **list** with `<port>-<end>` ranges (`str2listener`): the
+/// result is one `BindConfig` per listener — per element of the list, per port of a range in
+/// increasing order — in the order they must be numbered, all carrying the line's keywords.
+/// Each listener then behaves exactly as if the line had been written as several `bind`
+/// lines with one address each.
+pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<Vec<BindConfig>, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
             kw.line,
@@ -921,14 +927,18 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
             "<bind> expects <addr:port> as argument.",
         ));
     }
-    let parsed = parse_bind_addr(&tokens[1])?;
+    let elements = parse_bind_addr(&tokens[1])?;
+    // The listeners this line makes: `bind_parse_id` refuses `id` on more than one
+    // (`conf->listeners.n != conf->listeners.p`).
+    let listeners = elements.iter().map(bind_listener_count).sum::<usize>();
+    let first = &elements[0];
     let mut bind = BindConfig {
         sock: None,
         client_auth: None,
         line: kw.line,
-        addr: parsed.addr,
-        unix: parsed.unix.map(Box::new),
-        quic: parsed.quic,
+        addr: first.addr,
+        unix: first.unix.as_ref().map(|p| Box::new(p.clone())),
+        quic: first.quic,
         ssl: false,
         crt: Vec::new(),
         alpn: Vec::new(),
@@ -1036,6 +1046,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                     return Err(ConfigError::new(a.line, a.col, format!("{prefix} : 'id' : custom id has to be > 0")));
                 }
                 bind.id = u32::try_from(value).ok();
+                if listeners > 1 {
+                    return Err(ConfigError::new(a.line, a.col, format!("{prefix} : 'id' can only be used with a single socket")));
+                }
                 i += 1;
             }
             "accept-proxy" => bind.accept_proxy = true,
@@ -1158,7 +1171,31 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
     }
     bind.min_ver = versions.min;
     bind.max_ver = versions.max;
-    Ok(bind)
+    // `str2listener`'s one listener per address and per port, in the order of the list: one
+    // `BindConfig` per element, a range's ports in increasing order. They are pushed onto the
+    // proxy's `binds` by the caller, so `listener_ids` (`alcyon_config::ast`) numbers them one
+    // after the other and the next `bind` line goes on from the last of these.
+    let mut binds = Vec::new();
+    for el in &elements {
+        let mut b = bind.clone();
+        b.addr = el.addr;
+        b.quic = el.quic;
+        b.unix = el.unix.as_ref().map(|p| Box::new(p.clone()));
+        match el.port_end {
+            None => binds.push(b),
+            Some(end) => {
+                let start = el.addr.port();
+                binds.push(b);
+                let first = binds.len() - 1;
+                for port in (start + 1)..=end {
+                    let mut one = binds[first].clone();
+                    one.addr.set_port(port);
+                    binds.push(one);
+                }
+            }
+        }
+    }
+    Ok(binds)
 }
 
 /// `bind_parse_id`: a listener id may be given once in a proxy.
@@ -1183,22 +1220,23 @@ pub(crate) fn parse_listen_bind(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let bind = parse_bind(tokens, kw, "listen")?;
-    let mut bind = bind;
-    // As a frontend's (`parse_frontend_bind`): `src/cfgparse.c` treats both alike.
-    if bind.quic && !bind.ssl {
-        return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+    let binds = parse_bind(tokens, kw, "listen")?;
+    for mut bind in binds {
+        // As a frontend's (`parse_frontend_bind`): `src/cfgparse.c` treats both alike.
+        if bind.quic && !bind.ssl {
+            return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        }
+        if bind.quic && bind.alpn.is_empty() {
+            bind.alpn.push("h3".to_string());
+        }
+        if !bind.is_unix() && proxy.binds.iter().all(BindConfig::is_unix) {
+            proxy.addr = bind.addr;
+        }
+        check_bind_id(&proxy.binds, &bind, kw, "listen")?;
+        proxy.accept_proxy |= bind.accept_proxy;
+        proxy.accept_proxy_v2 |= bind.accept_proxy_v2;
+        proxy.binds.push(bind);
     }
-    if bind.quic && bind.alpn.is_empty() {
-        bind.alpn.push("h3".to_string());
-    }
-    if !bind.is_unix() && proxy.binds.iter().all(BindConfig::is_unix) {
-        proxy.addr = bind.addr;
-    }
-    check_bind_id(&proxy.binds, &bind, kw, "listen")?;
-    proxy.accept_proxy |= bind.accept_proxy;
-    proxy.accept_proxy_v2 |= bind.accept_proxy_v2;
-    proxy.binds.push(bind);
     Ok(())
 }
 
@@ -1207,21 +1245,23 @@ pub(crate) fn parse_frontend_bind(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let mut bind = parse_bind(tokens, kw, "frontend")?;
-    if !bind.is_unix() && fe.bind.is_none() {
-        fe.bind = Some(bind.addr);
-    }
-    fe.accept_proxy |= bind.accept_proxy;
-    fe.accept_proxy_v2 |= bind.accept_proxy_v2;
+    let binds = parse_bind(tokens, kw, "frontend")?;
+    for mut bind in binds {
+        if !bind.is_unix() && fe.bind.is_none() {
+            fe.bind = Some(bind.addr);
+        }
+        fe.accept_proxy |= bind.accept_proxy;
+        fe.accept_proxy_v2 |= bind.accept_proxy_v2;
 
-    if bind.quic && !bind.ssl {
-        return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        if bind.quic && !bind.ssl {
+            return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        }
+        if bind.quic && bind.alpn.is_empty() {
+            bind.alpn.push("h3".to_string());
+        }
+        check_bind_id(&fe.binds, &bind, kw, "frontend")?;
+        fe.binds.push(bind);
     }
-    if bind.quic && bind.alpn.is_empty() {
-        bind.alpn.push("h3".to_string());
-    }
-    check_bind_id(&fe.binds, &bind, kw, "frontend")?;
-    fe.binds.push(bind);
     Ok(())
 }
 
