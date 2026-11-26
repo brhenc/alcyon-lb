@@ -114,6 +114,10 @@ pub enum TcpCheckAction {
         negate: bool,
         min_recv: Option<i64>,
         comment: Option<String>,
+        /// `status-code <expr>`: the raw expression, evaluated at the check completion
+        /// (the expect rule that decides pass or failure) and stored as the check's code.
+        /// The line names the `tcp-check expect` directive, for the load-time refusal.
+        status_code: Option<(String, usize)>,
     },
     Comment(String),
 }
@@ -247,6 +251,9 @@ pub enum ResolvedTcpStep {
         /// end of the response.
         min_recv: i64,
         comment: Option<String>,
+        /// `status-code <expr>`: the raw expression, evaluated at the check completion
+        /// (the expect rule that decides pass or failure) and stored as the check's code.
+        status_code: Option<String>,
     },
     Comment(String),
 }

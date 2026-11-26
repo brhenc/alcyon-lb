@@ -794,16 +794,45 @@ pub(crate) fn parse_tcp_check_directive(
             let mut min_recv = None;
             let mut comment = None;
             let mut pattern = None;
+            let mut status_code = None;
 
             let mut i = 2;
             while i < tokens.len() {
-                let token_text = &tokens[i].text;
-                if token_text == "!" {
-                    negate = true;
+                // HAProxy (`parse_tcpcheck_expect`) resets `in_pattern` at the start of each
+                // iteration and sets it when leading `!` characters are stripped; a bare `!`
+                // token then rescans the following token *in the same iteration*
+                // (`cur_arg++; goto rescan;`), so a `status-code` after any `!` is refused.
+                let mut ptext = "";
+                let mut in_pattern = false;
+                'rescan: loop {
+                    let mut t = tokens[i].text.as_str();
+                    while t.starts_with('!') {
+                        negate = true;
+                        in_pattern = true;
+                        t = &t[1..];
+                    }
+                    if !t.is_empty() {
+                        ptext = t;
+                        break 'rescan;
+                    }
                     i += 1;
-                    continue;
+                    if i >= tokens.len() {
+                        break 'rescan;
+                    }
                 }
-                if token_text == "min-recv" {
+                if ptext.is_empty() {
+                    // A trailing bare `!`: HAProxy rescans the (now empty) argument
+                    // terminator with `in_pattern` still set and reports it in the
+                    // unknown-keyword error, whose text already ends in a period; the
+                    // `'tcp-check expect' : %s.` wrapper adds the last one (hence `..`).
+                    return Err(check_err(
+                        kw,
+                        "'tcp-check expect' : 'only supports min-recv, '[!]binary', '[!]string', \
+                         '[!]rstring', '[!]string-lf''[!]rbinary', '[!]binary-lf' or comment \
+                         but got '' as argument..",
+                    ));
+                }
+                if ptext == "min-recv" {
                     i += 1;
                     if i < tokens.len() {
                         min_recv = Some(parse_min_recv(&tokens[i].text, kw)?);
@@ -811,19 +840,13 @@ pub(crate) fn parse_tcp_check_directive(
                     i += 1;
                     continue;
                 }
-                if token_text == "comment" {
+                if ptext == "comment" {
                     i += 1;
                     if i < tokens.len() {
                         comment = Some(tokens[i].text.clone());
                     }
                     i += 1;
                     continue;
-                }
-
-                let mut ptext = token_text.as_str();
-                if ptext.starts_with('!') {
-                    negate = true;
-                    ptext = &ptext[1..];
                 }
 
                 if matches!(ptext, "string" | "binary" | "rstring") && pattern.is_some() {
@@ -852,7 +875,19 @@ pub(crate) fn parse_tcp_check_directive(
                             pattern = Some(TcpCheckExpectPattern::RString(tokens[i].text.clone()));
                         }
                     }
-                    "error-status" | "on-error" | "on-success" | "ok-status" | "status-code" | "tout-status"
+                    "status-code" => {
+                        // The directive error is framed by the parser as `'tcp-check expect' : %s.`,
+                        // so the message as logged carries the frame and the trailing period.
+                        if in_pattern {
+                            return Err(check_err(kw, "'tcp-check expect' : [!] not supported with 'status-code'."));
+                        }
+                        i += 1;
+                        let Some(arg) = tokens.get(i) else {
+                            return Err(check_err(kw, "'tcp-check expect' : 'status-code' expects an expression as argument."));
+                        };
+                        status_code = Some((arg.text.clone(), kw.line));
+                    }
+                    "error-status" | "on-error" | "on-success" | "ok-status" | "tout-status"
                     | "string-lf" | "binary-lf" | "rstring-lf" => {
                         return Err(ConfigError::new(
                             kw.line,
@@ -887,6 +922,7 @@ pub(crate) fn parse_tcp_check_directive(
                 negate,
                 min_recv,
                 comment,
+                status_code,
             });
             Ok(())
         }
@@ -1096,12 +1132,14 @@ pub(crate) fn build_resolved_tcp_steps(
                 negate,
                 min_recv,
                 comment,
+                status_code,
             } => {
                 steps.push(ResolvedTcpStep::Expect {
                     pattern: pattern.into(),
                     negate: *negate,
                     min_recv: min_recv.unwrap_or(-1),
                     comment: comment.clone(),
+                    status_code: status_code.as_ref().map(|(e, _)| e.clone()),
                 });
             }
             TcpCheckAction::Comment(c) => {
