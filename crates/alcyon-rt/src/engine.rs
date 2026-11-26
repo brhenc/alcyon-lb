@@ -7628,6 +7628,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
         // Slots this pass freed go to the queue now, not on the next poll's timeout.
         self.wake_queued();
+        if crate::buf_wait::pending() {
+            self.wake_buffer_waiters();
+        }
         self.resume_cli_after_close();
         Ok(tasks_run)
     }
@@ -21825,10 +21828,10 @@ fn buf_wait_enter(entry: &mut SessionEntry, session_idx: u32) -> bool {
     }
     if crate::buf_wait::enter(entry.task, session_idx, class, front) {
         entry.buf_wait.enqueued(class);
-        // A buffer given back on this thread after the refusal, before the stream was queued
-        // (the stream's own empty request buffer, released as it waits for a TLS read: S6b)
-        // was offered to nobody: it is the waiter's now.
-        if crate::buf::cached_standard() > 0 {
+        // A buffer given back on this thread after the refusal, or moved onto the pool's shelf by
+        // another thread before this stream was queued (`shelved` saw no waiter yet, or
+        // `BuffersShelved` ran while the queue was empty), is the waiter's now.
+        if crate::buf::cached_standard() > 0 || crate::buf::shelved_standard() > 0 {
             crate::buf_wait::reoffer();
         }
         false
@@ -21883,6 +21886,36 @@ mod unpublished_tests {
             buf_wait: Default::default(),
             parked: false,
         }
+    }
+
+    #[test]
+    fn waiter_queued_while_buffer_already_shelved_is_offered() {
+        crate::buf::set_buffers_limit(1000);
+        alcyon_alloc::drain_local_pools();
+        // Another thread moves a buffer onto the shelf before this thread's stream queues.
+        let moved = std::thread::spawn(|| {
+            drop(crate::buf::Buf::standard());
+            crate::buf::shelve_standard()
+        })
+        .join()
+        .expect("helper thread");
+        assert!(moved >= 1 && crate::buf::shelved_standard() >= 1, "expected buffer on shelf");
+        assert_eq!(crate::buf::cached_standard(), 0, "local cache must be empty");
+
+        let mut e = entry(0);
+        e.task = TaskRef(1);
+        crate::buf_wait::want(crate::buf_wait::Class::MuxRx);
+        assert!(!buf_wait_enter(&mut e, 0));
+        assert!(e.buf_wait.queued());
+        let pending = crate::buf_wait::pending();
+        while crate::buf_wait::next_offered().is_some() {}
+        crate::buf_wait::leave(0);
+        while crate::buf::shelved_standard() > 0 {
+            let _ = crate::buf::Buf::standard();
+        }
+        alcyon_alloc::drain_local_pools();
+        crate::buf::set_buffers_limit(0);
+        assert!(pending, "a buffer already on the shelf when buf_wait_enter queues must offer a wakeup");
     }
 
     /// `force-be-switch` overrides an unpublished target (`be_is_eligible` and

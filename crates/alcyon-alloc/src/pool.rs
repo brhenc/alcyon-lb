@@ -908,7 +908,7 @@ impl<T: Poolable> Pool<T> {
                     }
                     stock.push(o);
                 }
-                self.shared.shelf_count.fetch_add(k, Ordering::Relaxed);
+                self.shared.shelf_count.fetch_add(k, Ordering::SeqCst);
                 self.shared.shelf_bytes.fetch_add(bytes, Ordering::Relaxed);
                 let _ = HOT.try_with(|h| h.bytes.set(h.bytes.get() - hot));
                 k
@@ -931,7 +931,7 @@ impl<T: Poolable> Pool<T> {
     /// Objects on the shelf, any thread's to take.
     #[must_use]
     pub fn shelf_len(&self) -> usize {
-        self.shared.shelf_count.load(Ordering::Relaxed)
+        self.shared.shelf_count.load(Ordering::SeqCst)
     }
 
     /// Refused takes since the start.
@@ -1134,7 +1134,7 @@ impl<T: Poolable> Pool<T> {
                 bytes += o.footprint();
                 stock.push(o);
             }
-            self.shared.shelf_count.fetch_add(k + 1, Ordering::Relaxed);
+            self.shared.shelf_count.fetch_add(k + 1, Ordering::SeqCst);
             self.shared.shelf_bytes.fetch_add(bytes, Ordering::Relaxed);
             if boxed {
                 l.boxes -= 1;
@@ -1148,7 +1148,7 @@ impl<T: Poolable> Pool<T> {
     /// A miss on a [`Self::prealloc`]ed pool: an object from the shelf, and up to a cluster
     /// more into this thread's cache (T475).
     fn unshelve(&'static self, boxed: bool) -> Option<T> {
-        if self.shared.shelf_count.load(Ordering::Relaxed) == 0 {
+        if self.shared.shelf_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         self.cache
@@ -1163,7 +1163,7 @@ impl<T: Poolable> Pool<T> {
                     bytes += o.footprint();
                     l.items.push(o);
                 }
-                self.shared.shelf_count.fetch_sub(more + 1, Ordering::Relaxed);
+                self.shared.shelf_count.fetch_sub(more + 1, Ordering::Release);
                 self.shared.shelf_bytes.fetch_sub(bytes, Ordering::Relaxed);
                 if boxed {
                     l.boxes += 1;
