@@ -530,6 +530,25 @@ pub fn map_file_typed(path: &str, keys: MapKeys, vals: MapVals, user: Option<Str
     Some(r)
 }
 
+/// Resolves `path` to its registered map [`PatRef`], loading it from disk when readable or
+/// creating an empty one for `virt@` / `opt@` (when not already registered by `scan_config`).
+/// Returns `None` without registering when a plain file does not exist on disk, so load-time
+/// argument checks fail without leaving an entry in `show map`.
+#[must_use]
+pub fn resolve_map(path: &str, keys: MapKeys, vals: MapVals) -> Option<Arc<PatRef>> {
+    let (name, on_disk) = pat_file_name(path);
+    if let Some(r) = lock(&REFS).iter().find(|r| r.kind == RefKind::Map && r.file == name).cloned() {
+        return Some(r);
+    }
+    if !path.starts_with("virt@") && !path.starts_with("opt@") {
+        let p = on_disk.as_deref()?;
+        if !std::path::Path::new(p).is_file() {
+            return None;
+        }
+    }
+    map_file_typed(path, keys, vals, None)
+}
+
 /// Every registered reference of `kind`, in id order.
 #[must_use]
 pub fn list(kind: RefKind) -> Vec<Arc<PatRef>> {

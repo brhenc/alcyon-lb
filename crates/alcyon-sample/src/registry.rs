@@ -1255,12 +1255,19 @@ pub type ViewConvFn = for<'a> fn(Smp<'a>, &[String]) -> Option<Smp<'a>>;
 
 thread_local! {
     static LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MAP_REF_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
 fn note_lookup() {
     #[cfg(debug_assertions)]
     LOOKUPS.with(|n| n.set(n.get() + 1));
+}
+
+#[inline]
+fn note_map_ref_lookup() {
+    #[cfg(debug_assertions)]
+    MAP_REF_LOOKUPS.with(|n| n.set(n.get() + 1));
 }
 
 /// How many by-name lookups (`fetches.get`, `converters.get`, ...) this thread has made
@@ -1271,13 +1278,47 @@ pub fn name_lookups_on_this_thread() -> u64 {
     LOOKUPS.with(std::cell::Cell::get)
 }
 
-/// A converter resolved to its function.
-#[derive(Clone, Copy)]
+/// How many by-path `MAP_REFS` lookups (`map_ref`) this thread has made (debug builds only;
+/// always 0 in release): a compiled map converter holds its `Arc<PatRef>` directly and takes
+/// none on the request path (T662).
+#[must_use]
+pub fn map_ref_lookups_on_this_thread() -> u64 {
+    MAP_REF_LOOKUPS.with(std::cell::Cell::get)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapOutKind {
+    ValStr,
+    Int,
+    Ip,
+    Key,
+}
+
+#[derive(Clone)]
+enum MapDefault {
+    None,
+    Str(Box<str>),
+    Int(i64),
+    Ip(IpAddr),
+}
+
+#[derive(Clone)]
+struct CompiledMap {
+    pat: Option<Arc<crate::patref::PatRef>>,
+    match_type: MapMatchType,
+    out: MapOutKind,
+    default: MapDefault,
+}
+
+/// A converter resolved to its function (and pre-resolved load-time state when applicable).
+#[derive(Clone)]
 enum ConvRef {
     Plain(ConvFn),
     WithCtx(CtxConvFn),
     /// On bytes (R2).
     View(ViewConvFn),
+    /// Map converter with pre-resolved `PatRef` and default value (T662).
+    Map(CompiledMap),
 }
 
 /// The fetch and converters of an expression resolved once to function pointers, so the
@@ -7330,7 +7371,7 @@ impl Registry {
         for (c_name, c_args) in converters {
             let c_name = c_name.as_ref();
             let (in_type, func) = self.conv_ref(c_name)?;
-            smp = run_conv(ctx, smp, in_type, func, c_args)?;
+            smp = run_conv(ctx, smp, in_type, &func, c_args)?;
         }
         Some(smp)
     }
@@ -7505,7 +7546,7 @@ impl Registry {
 
 /// One converter step: the implicit cast of the input to the converter's input type, then the
 /// converter. A converter with no form on bytes takes and gives the text form.
-fn run_conv<'a>(ctx: &SampleContext, mut smp: Smp<'a>, in_type: TypeSpec, func: ConvRef, c_args: &[String]) -> Option<Smp<'a>> {
+fn run_conv<'a>(ctx: &SampleContext, mut smp: Smp<'a>, in_type: TypeSpec, func: &ConvRef, c_args: &[String]) -> Option<Smp<'a>> {
     if !in_type.matches(smp.sample_type()) {
         if let TypeSpec::Exact(target_ty) = in_type {
             smp = crate::cast::cast_smp(smp, target_ty)?;
@@ -7522,6 +7563,7 @@ fn run_conv<'a>(ctx: &SampleContext, mut smp: Smp<'a>, in_type: TypeSpec, func: 
         ConvRef::View(f) => f(smp, c_args),
         ConvRef::Plain(f) => f(smp.into_sample(), c_args).map(Smp::from_sample),
         ConvRef::WithCtx(f) => f(ctx, smp.into_sample(), c_args).map(Smp::from_sample),
+        ConvRef::Map(m) => eval_compiled_map(m, smp),
     }
 }
 
@@ -7547,15 +7589,20 @@ impl Registry {
             return None;
         }
         let mut convs = Vec::with_capacity(converters.len());
-        for (name, _) in converters {
-            convs.push(self.conv_ref(name.as_ref())?);
+        for (name, args) in converters {
+            let cname = name.as_ref();
+            let (in_type, mut cref) = self.conv_ref(cname)?;
+            if let Some(m) = compile_map_conv(cname, args) {
+                cref = ConvRef::Map(m);
+            }
+            convs.push((in_type, cref));
         }
         Some(Compiled { single, multi, view, visit_view, convs, var: None })
     }
 
     fn apply_c<'a, S>(c: &Compiled, ctx: &SampleContext, mut smp: Smp<'a>, converters: &[(S, Vec<String>)]) -> Option<Smp<'a>> {
         for ((in_type, func), (_, args)) in c.convs.iter().zip(converters) {
-            smp = run_conv(ctx, smp, *in_type, *func, args)?;
+            smp = run_conv(ctx, smp, *in_type, func, args)?;
         }
         Some(smp)
     }
@@ -7839,6 +7886,12 @@ pub enum MapMatchType {
 
 /// The pattern references of the map files the converters have read, by path: a lookup
 /// takes this read lock, then the reference's.
+///
+/// Compiled expressions ([`Compiled`] via `Expr::parse`) resolve their `Arc<PatRef>` at
+/// config load via `patref::resolve_map` and never touch `MAP_REFS` on the request path.
+/// `MAP_REFS` remains only for the public `match_map` helper (used by unit tests and the
+/// uncompiled by-name `Registry::eval` fallback); CLI/runtime updates (`patref::command`,
+/// `set-map`/`del-map`) use `patref::REFS` directly.
 static MAP_REFS: RwLock<Option<HashMap<String, Arc<crate::patref::PatRef>>>> = RwLock::new(None);
 
 /// Whether a panic unwound through a change of the map references by path (T447).
@@ -7846,9 +7899,10 @@ pub(crate) fn map_refs_poisoned() -> bool {
     MAP_REFS.is_poisoned()
 }
 
-/// The reference of map file `path`, read from disk on first use (when the configuration
-/// scan did not register it).
+/// The reference of map file `path`, read from disk on first use (for `match_map` / uncompiled
+/// fallback; compiled expressions resolve `Arc<PatRef>` at load and never call this).
 fn map_ref(path: &str) -> Option<Arc<crate::patref::PatRef>> {
+    note_map_ref_lookup();
     if let Ok(guard) = MAP_REFS.read() {
         if let Some(r) = guard.as_ref().and_then(|m| m.get(path)) {
             return Some(Arc::clone(r));
@@ -7861,11 +7915,7 @@ fn map_ref(path: &str) -> Option<Arc<crate::patref::PatRef>> {
     Some(pat)
 }
 
-/// The entry of map file `path` that `input` matches with `match_type`, as `(value, key)`.
-#[must_use]
-pub fn match_map(path: &str, input: &str, match_type: MapMatchType) -> Option<(String, String)> {
-    let pat = map_ref(path)?;
-    let t = pat.table();
+fn match_table(t: &crate::pattable::PatTable, input: &str, match_type: MapMatchType) -> Option<(String, String)> {
     match match_type {
         MapMatchType::Str => t.match_str(input),
         MapMatchType::Int => t.match_int(input),
@@ -7878,6 +7928,98 @@ pub fn match_map(path: &str, input: &str, match_type: MapMatchType) -> Option<(S
         MapMatchType::Regm => t.match_regm(input),
         MapMatchType::Ip => t.match_ip(input),
     }
+}
+
+/// The entry of map file `path` that `input` matches with `match_type`, as `(value, key)`.
+#[must_use]
+pub fn match_map(path: &str, input: &str, match_type: MapMatchType) -> Option<(String, String)> {
+    let pat = map_ref(path)?;
+    let t = pat.table();
+    match_table(&t, input, match_type)
+}
+
+fn map_match_and_out(name: &str) -> Option<(MapMatchType, MapOutKind)> {
+    if name == "map" {
+        return Some((MapMatchType::Str, MapOutKind::ValStr));
+    }
+    if name == "map_regm" {
+        return Some((MapMatchType::Regm, MapOutKind::ValStr));
+    }
+    let rest = name.strip_prefix("map_")?;
+    let (inp, out) = rest.split_once('_').map_or((rest, ""), |(i, o)| (i, o));
+    let mt = match inp {
+        "str" => MapMatchType::Str,
+        "beg" => MapMatchType::Beg,
+        "sub" => MapMatchType::Sub,
+        "dir" => MapMatchType::Dir,
+        "dom" => MapMatchType::Dom,
+        "end" => MapMatchType::End,
+        "reg" => MapMatchType::Reg,
+        "int" => MapMatchType::Int,
+        "ip" => MapMatchType::Ip,
+        _ => return None,
+    };
+    let ok = match out {
+        "" | "str" => MapOutKind::ValStr,
+        "int" => MapOutKind::Int,
+        "ip" => MapOutKind::Ip,
+        "key" => MapOutKind::Key,
+        _ => return None,
+    };
+    Some((mt, ok))
+}
+
+fn compile_map_conv(name: &str, args: &[String]) -> Option<CompiledMap> {
+    let (keys, vals) = crate::patref::converter_map(name)?;
+    let (match_type, out) = map_match_and_out(name)?;
+    let raw_path = args.first()?;
+    let path = raw_path.trim_matches(['"', '\'']);
+    let pat = (!path.is_empty()).then(|| crate::patref::resolve_map(path, keys, vals)).flatten();
+    let default_arg = args.get(1).map(|s| s.trim_matches('"'));
+    let default = match out {
+        MapOutKind::ValStr | MapOutKind::Key => default_arg.map_or(MapDefault::None, |s| MapDefault::Str(s.into())),
+        MapOutKind::Int => default_arg.and_then(|s| s.parse::<i64>().ok()).map_or(MapDefault::None, MapDefault::Int),
+        MapOutKind::Ip => default_arg.and_then(parse_ip_addr).map_or(MapDefault::None, MapDefault::Ip),
+    };
+    Some(CompiledMap { pat, match_type, out, default })
+}
+
+fn map_default_smp(default: &MapDefault) -> Option<Smp<'static>> {
+    match default {
+        MapDefault::None => None,
+        MapDefault::Str(s) => Some(Smp::from_sample(Sample::Str(s.to_string()))),
+        MapDefault::Int(n) => Some(Smp::Sint(*n)),
+        MapDefault::Ip(IpAddr::V4(v4)) => Some(Smp::Ipv4(*v4)),
+        MapDefault::Ip(IpAddr::V6(v6)) => Some(Smp::Ipv6(*v6)),
+    }
+}
+
+fn eval_compiled_map(m: &CompiledMap, smp: Smp<'_>) -> Option<Smp<'static>> {
+    let hit = m.pat.as_deref().and_then(|pat| {
+        let in_str = sample_to_string(&smp.into_sample());
+        let t = pat.table();
+        match_table(&t, &in_str, m.match_type)
+    });
+    if let Some((v, k)) = hit {
+        match m.out {
+            MapOutKind::ValStr => return Some(Smp::from_sample(Sample::Str(v))),
+            MapOutKind::Key => return Some(Smp::from_sample(Sample::Str(k))),
+            MapOutKind::Int => {
+                if let Ok(n) = v.parse::<i64>() {
+                    return Some(Smp::Sint(n));
+                }
+            }
+            MapOutKind::Ip => {
+                if let Some(ip) = parse_ip_addr(&v) {
+                    return Some(match ip {
+                        IpAddr::V4(v4) => Smp::Ipv4(v4),
+                        IpAddr::V6(v6) => Smp::Ipv6(v6),
+                    });
+                }
+            }
+        }
+    }
+    map_default_smp(&m.default)
 }
 
 // --- JSON & Regex Helpers ---
@@ -8736,7 +8878,7 @@ fn split_uri(uri: &str) -> (&str, &str, &str) {
     (prefix, path, query)
 }
 
-fn parse_ip_str(s: &str) -> Option<Sample> {
+fn parse_ip_addr(s: &str) -> Option<IpAddr> {
     let clean = s.trim().trim_start_matches('[').trim_end_matches(']');
     let ip_str = if let Some((h, _)) = clean.split_once(':') {
         if clean.contains("::") || clean.chars().filter(|&c| c == ':').count() > 1 {
@@ -8748,12 +8890,19 @@ fn parse_ip_str(s: &str) -> Option<Sample> {
         clean
     };
     if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
-        Some(Sample::Ipv4(v4))
+        Some(IpAddr::V4(v4))
     } else if let Ok(v6) = ip_str.parse::<Ipv6Addr>() {
-        Some(Sample::Ipv6(v6))
+        Some(IpAddr::V6(v6))
     } else {
         None
     }
+}
+
+fn parse_ip_str(s: &str) -> Option<Sample> {
+    parse_ip_addr(s).map(|ip| match ip {
+        IpAddr::V4(v4) => Sample::Ipv4(v4),
+        IpAddr::V6(v6) => Sample::Ipv6(v6),
+    })
 }
 
 // --- Date & Time Calculation Internals ---

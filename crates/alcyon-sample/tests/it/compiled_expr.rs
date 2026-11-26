@@ -130,3 +130,43 @@ fn an_acl_without_a_method_reads_a_boolean_or_an_integer() {
         assert_eq!(e.eval(&reg, &ctx), want, "{text}");
     }
 }
+
+/// T662 Step 2: a compiled map expression resolves its `Arc<PatRef>` and default value at parse
+/// time and never touches `MAP_REFS` (`map_ref`) during evaluation, while CLI `set map` / `del map`
+/// updates through `patref::REFS` are visible immediately.
+#[test]
+fn a_compiled_map_converter_takes_no_map_refs_lookup_per_request() {
+    use alcyon_sample::patref::{self, RefKind};
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let ip_path = dir.join(format!("alcyon-t662-compiled-{pid}-ip.map"));
+    let str_path = dir.join(format!("alcyon-t662-compiled-{pid}-str.map"));
+    std::fs::write(&ip_path, "127.0.0.0/8 local\n10.0.0.0/8 ten\n").unwrap();
+    std::fs::write(&str_path, "/api/x hit\n").unwrap();
+    let ip_s = ip_path.display().to_string();
+    let str_s = str_path.display().to_string();
+
+    let reg = Registry::new();
+    let e_ip = Expr::parse(&format!("src,map_ip({ip_s},miss)")).unwrap();
+    let e_ip_int = Expr::parse(&format!("src,map_ip_int({ip_s},42)")).unwrap();
+    let e_str = Expr::parse(&format!("path,map_str({str_s},fallback)")).unwrap();
+    let e_key = Expr::parse(&format!("path,map_beg_key({str_s},kdef)")).unwrap();
+
+    crate::bytes_samples::with_request_line(b"GET /api/x/y HTTP/1.1\r\nHost: localhost\r\n\r\n", |ctx| {
+        let mut p = ctx.phase.clone();
+        p.client_addr = Some("127.0.0.1:1234".parse().unwrap());
+        let ctx = p.as_ctx();
+
+        let before = alcyon_sample::map_ref_lookups_on_this_thread();
+        assert_eq!(e_ip.eval_sample(&reg, &ctx), Some(Sample::Str("local".into())));
+        assert_eq!(e_ip_int.eval_sample(&reg, &ctx), Some(Sample::Sint(42)));
+        assert_eq!(e_str.eval_sample(&reg, &ctx), Some(Sample::Str("fallback".into())));
+        assert_eq!(e_key.eval_sample(&reg, &ctx), Some(Sample::Str("/api/x".into())));
+
+        // CLI update via patref::REFS is seen immediately through the resolved Arc<PatRef>.
+        assert_eq!(patref::command("set", RefKind::Map, &[&ip_s, "127.0.0.0/8", "99"], None), "");
+        assert_eq!(e_ip_int.eval_sample(&reg, &ctx), Some(Sample::Sint(99)));
+        let after = alcyon_sample::map_ref_lookups_on_this_thread();
+        assert_eq!(after - before, 0, "compiled map lookup touched MAP_REFS");
+    });
+}
