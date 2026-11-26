@@ -1416,6 +1416,18 @@ enum HttpVerdict {
     Fail { code: &'static str, desc: &'static str, status: Option<u16>, info: Option<String> },
 }
 
+/// The description of a check status code (`check_statuses`); `""` for a code it does
+/// not know.
+fn status_desc(code: &str) -> &'static str {
+    CHECK_STATUSES.iter().find_map(|&(c, d)| (c == code).then_some(d)).unwrap_or("")
+}
+
+/// The status a rule's failure is reported with: the `error-status` written in the rule,
+/// and its description, or the default `code` and description.
+fn err_status_of(rule: &ResolvedHttpExpectRule, code: &'static str, desc: &'static str) -> (&'static str, &'static str) {
+    rule.err_status.map_or((code, desc), |s| (s, status_desc(s)))
+}
+
 fn fail_with(status: (&'static str, &'static str), resp: &HttpResp, info: String, comment: Option<&str>) -> HttpVerdict {
     let info = match comment {
         Some(c) => format!("{info} comment: {c}"),
@@ -1504,7 +1516,7 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
                 if !last_read {
                     return HttpVerdict::Wait;
                 }
-                return fail_with(rsp, resp, "HTTP content check could not find a response body".to_string(), comment);
+                return fail_with(err_status_of(rule, rsp.0, rsp.1), resp, "HTTP content check could not find a response body".to_string(), comment);
             }
             let needle = match &rule.pattern {
                 HttpCheckExpectPattern::String(t) => Some(t.clone()),
@@ -1535,13 +1547,13 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
                 return HttpVerdict::Pass { status: resp.status };
             }
             let info = if rule.negate { "HTTP check matched unwanted content" } else { "HTTP content check did not match" };
-            return fail_with(rsp, resp, info.to_string(), comment);
+            return fail_with(err_status_of(rule, rsp.0, rsp.1), resp, info.to_string(), comment);
         }
     };
     if matched != rule.negate {
         HttpVerdict::Pass { status: resp.status }
     } else {
-        fail_with(("L7STS", "Layer7 wrong status"), resp, resp.reason.clone(), comment)
+        fail_with(err_status_of(rule, "L7STS", "Layer7 wrong status"), resp, resp.reason.clone(), comment)
     }
 }
 
@@ -1682,8 +1694,10 @@ pub fn step_check(
                 | CheckSubState::HttpRunning { phase: HttpStepPhase::Connecting, .. }
                 | CheckSubState::ProtoConnecting { .. }
                 | CheckSubState::Idle => ("L4TOUT", "Layer4 timeout", None),
-                CheckSubState::HttpRunning { .. }
-                | CheckSubState::RedisRunning { .. }
+                CheckSubState::HttpRunning { step_idx, .. } => {
+                    http_timeout_status(http_steps_of(check), *step_idx)
+                }
+                CheckSubState::RedisRunning { .. }
                 | CheckSubState::SmtpRunning { .. }
                 | CheckSubState::LdapRunning { .. }
                 | CheckSubState::MysqlRunning { .. }
@@ -2248,10 +2262,34 @@ fn progress_http_check(
 
     let status = check.http_code;
     cleanup_check_socket(check, fdtab, poller);
-    let event = check.on_success_full("L7OK", "Layer7 check passed", duration, status, None);
+    // The check passes through the rule the `ok-status` is written on; only the default
+    // layer 7 (and `L7OK` itself) carries the response code.
+    let (code, desc, http_code) = match chk.ok_status {
+        Some("L4OK") => ("L4OK", "Layer4 check passed", None),
+        Some("L6OK") => ("L6OK", "Layer6 check passed", None),
+        _ => ("L7OK", "Layer7 check passed", status),
+    };
+    let event = check.on_success_full(code, desc, duration, http_code, None);
     let next = check.schedule_next(now);
     check.next_check = next;
     Ok(CheckStep { next: Some(next), event })
+}
+
+/// The status of a timeout while the HTTP check was waiting on rule `idx`: that rule's
+/// `tout-status`, otherwise layer 7 (`chk_report_conn_err`).
+fn http_timeout_status(steps: &[ResolvedHttpStep], idx: usize) -> (&'static str, &'static str, Option<String>) {
+    match steps.get(idx) {
+        Some(ResolvedHttpStep::Expect(r)) => match r.tout_status {
+            Some(s) => (s, status_desc(s), None),
+            None => ("L7TOUT", "Layer7 timeout", None),
+        },
+        _ => ("L7TOUT", "Layer7 timeout", None),
+    }
+}
+
+/// The steps of a check that is running an HTTP one.
+fn http_steps_of(check: &ServerCheckState) -> &[ResolvedHttpStep] {
+    if let Some(ResolvedCheckConfig::Http(chk)) = check.resolved_config.as_deref() { &chk.steps } else { &[] }
 }
 
 /// The status of a timeout while rule `idx` of a script was running: while it was
@@ -4297,6 +4335,7 @@ mod tests {
                 body: None,
                 body_lf: false,
             })],
+            ok_status: None,
         }))));
         let mut fdtab = FdTab::with_capacity(16);
         let mut poller = Poller::new(4).unwrap();
@@ -4346,8 +4385,12 @@ mod tests {
                     min_recv: -1,
                     comment: None,
                     step: 1,
+                    ok_status: None,
+                    err_status: None,
+                    tout_status: None,
                 }),
             ],
+            ok_status: None,
         };
         let proxies = crate::table::Table::new(Vec::new());
         let mut payload = Vec::new();
@@ -4616,5 +4659,23 @@ mod hana_tests {
         assert!(s.on_health_adjust(alcyon_config::OnErrorMode::FastInter, HanaStatus::L4Err, 1).is_none());
         assert_eq!(s.on_health_adjust(alcyon_config::OnErrorMode::FailCheck, HanaStatus::L4Err, 1), Some(CheckEvent::WentDown));
         assert_eq!(s.on_health_adjust(alcyon_config::OnErrorMode::FailCheck, HanaStatus::L4Err, 1), Some(CheckEvent::Failed));
+    }
+
+    /// A timeout while a step that is not an expect was running (the request still
+    /// going out) is reported at layer 7: only an expect step carries a `tout-status`.
+    #[test]
+    fn a_timeout_while_a_step_that_is_not_an_expect_is_layer_seven() {
+        let send = ResolvedHttpSend {
+            method: "GET".into(),
+            uri: "/".into(),
+            uri_lf: false,
+            version: "HTTP/1.0".into(),
+            host: None,
+            headers: Vec::new(),
+            body: None,
+            body_lf: false,
+        };
+        let steps = vec![ResolvedHttpStep::Send(send)];
+        assert_eq!(http_timeout_status(&steps, 0), ("L7TOUT", "Layer7 timeout", None));
     }
 }
