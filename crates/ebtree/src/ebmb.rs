@@ -694,5 +694,11 @@ mod tests {
         assert_eq!(tree.lookup(b"abc"), Some(1));
         assert_eq!(tree.lookup(b"abcd"), Some(2));
         assert_eq!(tree.lookup(b"abce"), Some(3));
+
+        let mut dup = EbMbTree::new();
+        dup.insert(b"dup", 10);
+        dup.insert(b"dup", 20);
+        assert!(dup.lookup(b"dup").is_some());
+        assert_eq!(dup.lookup(b"other"), None);
     }
 }

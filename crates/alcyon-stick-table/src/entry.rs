@@ -71,6 +71,7 @@ impl StickKey {
             let mut buf = [0u8; 64];
             buf[0] = tag;
             buf[1..total].copy_from_slice(bytes);
+            // `total <= 64` fits in `u8`.
             #[allow(clippy::cast_possible_truncation)]
             KeyBytes::Inline {
                 buf,

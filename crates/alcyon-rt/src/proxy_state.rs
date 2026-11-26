@@ -290,9 +290,6 @@ impl<'a> StickView<'a> {
     /// Slot `slot` now tracks `key` in the table of proxy `t_idx`.
     pub fn track(&self, slot: usize, t_idx: usize, key: &StickKey) {
         if let Some(s) = self.owned.borrow_mut().get_mut(slot) {
-            if s.as_ref().is_some_and(|(i, ok)| *i == t_idx && ok == key) {
-                return;
-            }
             *s = Some((t_idx, key.clone()));
         }
     }
@@ -442,13 +439,7 @@ fn apply_op(table: &StickTable, key: &StickKey, create: bool, op: StickOp) -> Op
             if !table.config().flags.conn_cnt {
                 return None;
             }
-            let mut count = 0;
-            table
-                .update_entry(key, |e| {
-                    e.conn_cnt += 1;
-                    count = e.conn_cnt;
-                })
-                .ok()?;
+            let count = table.updt_conn_cnt(key).ok()?;
             Some(to_i64(count))
         }
     }

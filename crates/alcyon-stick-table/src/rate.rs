@@ -18,12 +18,25 @@ impl SlidingRate {
     /// Creates a sliding rate calculator for the given period in milliseconds.
     #[must_use]
     pub fn new(period_millis: u64) -> Self {
+        Self::new_at(period_millis, Instant::now())
+    }
+
+    /// Creates a sliding rate calculator initialized at `now`.
+    #[must_use]
+    pub fn new_at(period_millis: u64, now: Instant) -> Self {
         Self {
             period_millis: period_millis.max(1),
             current_count: 0,
             previous_count: 0,
-            window_start: Instant::now(),
+            window_start: now,
         }
+    }
+
+    /// Resets counts and window start in place without reallocating.
+    pub fn reset_at(&mut self, now: Instant) {
+        self.current_count = 0;
+        self.previous_count = 0;
+        self.window_start = now;
     }
 
     /// Creates a sliding rate calculator with explicit initial counts (for testing and simulation).

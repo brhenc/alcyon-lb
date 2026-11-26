@@ -8107,7 +8107,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     if let Some(key) = resolve_stick_key(rc.expr.as_ref(), sample_registry(), &sample_ctx, self.proxies[proxy_idx].stick_table.as_ref()) {
                         if let Some(ref tbl) = self.proxies[proxy_idx].stick_table {
                             if tracked_sc[slot].is_none() {
-                                let _ = tbl.update_entry(&key, |data| data.track(true));
+                                let _ = tbl.track_entry(&key, true);
                                 tracked_sc[slot] = Some((proxy_idx, key));
                             }
                         }
@@ -8136,9 +8136,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
                     for (t_idx, ref key) in tracked_sc.iter().flatten() {
                         if let Some(ref tbl) = self.proxies[*t_idx].stick_table {
-                            let _ = tbl.update_entry(key, |data| {
-                                data.untrack();
-                            });
+                            let _ = tbl.untrack_entry(key);
                         }
                     }
                     drop(cli_fd);
@@ -8153,9 +8151,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
                     for (t_idx, ref key) in tracked_sc.iter().flatten() {
                         if let Some(ref tbl) = self.proxies[*t_idx].stick_table {
-                            let _ = tbl.update_entry(key, |data| {
-                                data.untrack();
-                            });
+                            let _ = tbl.untrack_entry(key);
                         }
                     }
                     drop(cli_fd);
@@ -8766,7 +8762,7 @@ fn eval_tcp_req_conn_rules(
                 let t_idx = table.as_ref().map_or(own, |tname| proxies.iter().position(|p| p.name == *tname).unwrap_or(own));
                 if let Some(slots) = tracked.as_deref_mut().filter(|s| s[slot].is_none()) {
                     if let (Some(key), Some(tbl)) = (resolve_stick_key(rc.expr.as_ref(), registry, &ctx.as_ctx(), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
-                        let _ = tbl.update_entry(&key, |data| data.track(true));
+                        let _ = tbl.track_entry(&key, true);
                         stick.track(slot, t_idx, &key);
                         slots[slot] = Some((t_idx, key));
                     }
@@ -8890,7 +8886,7 @@ fn eval_tcp_req_session_rules(
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
                         if sess.tracked_sc[0].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(true));
+                            let _ = tbl.track_entry(&key, true);
                             stick.track(0, t_idx, &key);
                             sess.tracked_sc[0] = Some((t_idx, key));
                         }
@@ -8907,7 +8903,7 @@ fn eval_tcp_req_session_rules(
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
                         if sess.tracked_sc[1].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(true));
+                            let _ = tbl.track_entry(&key, true);
                             stick.track(1, t_idx, &key);
                             sess.tracked_sc[1] = Some((t_idx, key));
                         }
@@ -8924,7 +8920,7 @@ fn eval_tcp_req_session_rules(
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
                         if sess.tracked_sc[2].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(true));
+                            let _ = tbl.track_entry(&key, true);
                             stick.track(2, t_idx, &key);
                             sess.tracked_sc[2] = Some((t_idx, key));
                         }
@@ -9155,7 +9151,7 @@ fn eval_tcp_req_content_rules(
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
                         if sess.tracked_sc[0].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(false));
+                            let _ = tbl.track_entry(&key, false);
                             stick.track(0, t_idx, &key);
                             sess.tracked_sc[0] = Some((t_idx, key));
                         }
@@ -9172,7 +9168,7 @@ fn eval_tcp_req_content_rules(
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
                         if sess.tracked_sc[1].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(false));
+                            let _ = tbl.track_entry(&key, false);
                             stick.track(1, t_idx, &key);
                             sess.tracked_sc[1] = Some((t_idx, key));
                         }
@@ -9189,7 +9185,7 @@ fn eval_tcp_req_content_rules(
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
                         if sess.tracked_sc[2].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(false));
+                            let _ = tbl.track_entry(&key, false);
                             stick.track(2, t_idx, &key);
                             sess.tracked_sc[2] = Some((t_idx, key));
                         }
@@ -11851,7 +11847,7 @@ impl EngineDispatcher<'_> {
                         }
                     }
                     // `stktable_touch_local`: the entry lives on.
-                    let _ = tbl.update_entry(&key, |_| {});
+                    let _ = tbl.touch(&key);
                 }
             }
             if is_store && stores.len() + sess.strm.stick_stores.len() < 8 {
@@ -15792,24 +15788,23 @@ impl EngineDispatcher<'_> {
         } else {
             [false; 3]
         };
+        let local_handles = std::cell::Cell::new([None::<EntryHandle>; 3]);
         if resume.is_none() {
             // One update per slot: the request, and the bytes of the ones that are over.
             let (din, dout) = stick_bytes_due(&entry.sess, false);
             due = (din, dout);
             entry.sess.stick_acct_in += din;
             entry.sess.stick_out_pending = 0;
+            let mut hs = local_handles.get();
             for (slot, tracked) in entry.sess.tracked_sc.iter().enumerate() {
                 let Some((t_idx, key)) = tracked.as_ref().filter(|_| !deferred[slot]) else { continue };
                 if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
-                    let _ = table.update_entry(key, |data| {
-                        data.count_request();
-                        data.add_bytes(din, dout);
-                    });
+                    let _ = table.record_request_h(key, din, dout, &mut hs[slot]);
                 }
             }
+            local_handles.set(hs);
         }
         let counted = std::cell::Cell::new([false; 3]);
-        let local_handles = std::cell::Cell::new([None::<EntryHandle>; 3]);
 
         let stick = StickView::new(proxies, &entry.sess.tracked_sc);
         let act_conn = proxies[proxy_idx].counters().act_conn.load(Ordering::Relaxed);
@@ -15838,22 +15833,8 @@ impl EngineDispatcher<'_> {
                 htx: None,
                 fe_name,
                 be_name,
-                fe_id: fe_name.and_then(|n| {
-                    let fe = &proxies[proxy_idx];
-                    if fe.has_frontend && fe.name == n {
-                        Some(fe.ids.iid)
-                    } else {
-                        proxies.iter().find(|p| p.has_frontend && p.name == n).map(|p| p.ids.iid)
-                    }
-                }),
-                be_id: be_name.and_then(|n| {
-                    let be = &proxies[pages_idx];
-                    if be.has_backend && be.name == n {
-                        Some(be.ids.iid)
-                    } else {
-                        proxies.iter().find(|p| p.has_backend && p.name == n).map(|p| p.ids.iid)
-                    }
-                }),
+                fe_id: fe_name.filter(|&n| proxies[proxy_idx].has_frontend && proxies[proxy_idx].name == n).map(|_| proxies[proxy_idx].ids.iid),
+                be_id: be_name.filter(|&n| proxies[pages_idx].has_backend && proxies[pages_idx].name == n).map(|_| proxies[pages_idx].ids.iid),
                 accept_date: Some(sess.strm.log.date()),
                 request_date: Some(request_date(&sess.strm.log)),
                 // The request's time to its first byte after the connection's handshakes
@@ -20204,7 +20185,7 @@ fn eval_after_res_rules<'c>(
 fn untrack_slots(proxies: &crate::table::Table, tracked: &[Option<(usize, StickKey)>; 3]) {
     for (t_idx, key) in tracked.iter().flatten() {
         let Some(t) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
-        let _ = t.update_entry(key, |data| data.untrack());
+        let _ = t.untrack_entry(key);
     }
 }
 
@@ -20258,12 +20239,8 @@ fn sc_gpc_rule_h(
     tracked.get(idx).into_iter().flatten().for_each(|(t_idx, key)| {
         proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
             let mut hs = handles.get();
-            if let Some(slot_h) = hs.get_mut(idx) {
-                let _ = table.gpc_op_h(key, true, which, op, slot_h);
-                handles.set(hs);
-            } else {
-                let _ = table.gpc_op(key, true, which, op);
-            }
+            let _ = table.gpc_op_h(key, true, which, op, &mut hs[idx]);
+            handles.set(hs);
         });
     });
 }
