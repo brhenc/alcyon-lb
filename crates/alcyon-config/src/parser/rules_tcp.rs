@@ -18,6 +18,7 @@ pub(crate) fn parse_tcp_req_connection(
     let act_tok = &tokens[2];
     match act_tok.text.as_str() {
         "track-sc0" | "track-sc1" | "track-sc2" => {
+            track_sc_number_ok(track_sc_num(act_tok.text.as_str()), act_tok)?;
             let (expr, table, cond_start) = parse_track_sc_args(tokens, 3, &|t| tcp_trailing_word(tokens, t))?;
             let cond = match cond_start {
                 Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
@@ -179,6 +180,7 @@ pub(crate) fn parse_tcp_req_session(
     } else {
         match act_str.as_str() {
             "track-sc0" | "track-sc1" | "track-sc2" => {
+                track_sc_number_ok(track_sc_num(act_str), act_tok)?;
                 let (expr, table, cond_start) = parse_track_sc_args(tokens, 3, &|t| tcp_trailing_word(tokens, t))?;
                 let cond = match cond_start {
                     Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
@@ -467,6 +469,7 @@ fn parse_tcp_req_content_at(
     } else {
         match act_str.as_str() {
             "track-sc0" | "track-sc1" | "track-sc2" => {
+                track_sc_number_ok(track_sc_num(act_str), act_tok)?;
                 let (expr, table, cond_start) = parse_track_sc_args(tokens, 3, &|t| tcp_trailing_word(tokens, t))?;
                 let cond = match cond_start {
                     Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
@@ -680,47 +683,86 @@ pub(crate) fn parse_backend_tcp_request(
     }
 }
 
+/// `sc-inc-gpc0(<sc>)`, `sc-inc-gpc1(<sc>)`, `sc-set-gpt0(<sc>)` -- the legacy
+/// one-argument forms (`parse_inc_gpc` / `parse_set_gpt`, `src/stick_table.c`).
+///
+/// As in `HAProxy`, the `tune.stick-counters` ceiling applies before anything else is
+/// parsed: with it at 0 the action is refused outright, even when the argument is
+/// malformed. The counter is what `strtol` reads after the `(`, which must end at the
+/// `)`; the limit is `sc < 0 || sc >= nb`, reported without the `(tune.stick-counters)`
+/// suffix by the `sc-inc-gpc*` forms and with the token quoted by `sc-set-gpt0`.
+///
+/// Returns `None` when `act_str` is not one of these actions (the caller then tries the
+/// next one) and `Some(sc)` otherwise, which guarantees `0..stk`.
 pub(crate) fn parse_sc_counter_action(
     act_str: &str,
     prefix: &str,
     act_tok: &Token,
 ) -> Result<Option<u8>, ConfigError> {
-    if act_str == prefix {
+    let Some(rest) = act_str.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    let stk = STICK_COUNTERS.with(std::cell::Cell::get);
+    if stk == 0 {
+        return Err(ConfigError::new(
+            act_tok.line,
+            act_tok.col,
+            format!("Cannot use '{act_str}', stick-counters are disabled via tune.stick-counters"),
+        ));
+    }
+    if rest.is_empty() {
+        // Bare `sc-inc-gpc0` / `sc-inc-gpc1` / `sc-set-gpt0`: the counter is 0.
         return Ok(Some(0));
     }
-    if let Some(rest) = act_str.strip_prefix(prefix) {
-        if !rest.starts_with('(') {
-            return Err(ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("invalid stick table track ID. Expects {prefix}(<Track ID>)"),
-            ));
-        }
-        if !rest.ends_with(')') {
-            return Err(ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("missing closing parenthesis in <{act_str}>"),
-            ));
-        }
-        let inner = &rest[1..rest.len() - 1];
-        let val = inner.parse::<u8>().map_err(|_| {
-            ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("invalid stick counter index in <{act_str}>"),
-            )
-        })?;
-        if val > 2 {
-            return Err(ConfigError::new(
-                act_tok.line,
-                act_tok.col,
-                format!("stick counter index must be 0, 1, or 2 in <{act_str}>"),
-            ));
-        }
-        return Ok(Some(val));
+    let Some(inner) = rest.strip_prefix('(').and_then(|i| i.strip_suffix(')')) else {
+        return Err(ConfigError::new(
+            act_tok.line,
+            act_tok.col,
+            format!("invalid stick table track ID. Expects {act_str}(<Track ID>)"),
+        ));
+    };
+    let Some(sc) = strtol_word(inner) else {
+        return Err(ConfigError::new(
+            act_tok.line,
+            act_tok.col,
+            format!("invalid stick table track ID. Expects {act_str}(<Track ID>)"),
+        ));
+    };
+    if sc < 0 || (sc as u32) >= stk as u32 {
+        let msg = if prefix == "sc-set-gpt0" {
+            format!("invalid stick table track ID '{act_str}'. The max allowed ID is {}", stk - 1)
+        } else {
+            format!("invalid stick table track ID. The max allowed ID is {} (tune.stick-counters)", stk - 1)
+        };
+        return Err(ConfigError::new(act_tok.line, act_tok.col, msg));
     }
-    Ok(None)
+    Ok(Some(sc as u8))
+}
+
+/// The number in a `track-sc<num>` action token, for `check_track_sc_number`.
+fn track_sc_num(act: &str) -> u8 {
+    match act {
+        "track-sc1" => 1,
+        "track-sc2" => 2,
+        _ => 0,
+    }
+}
+
+/// `track-sc<num>` against the `tune.stick-counters` ceiling
+/// (`cfg_parse_track_sc_num` in `src/stick_table.c`): `num < 0 || num >= nb` is an error,
+/// with the "not usable" wording when the ceiling is 0 and the "exceeding" wording
+/// (against `nb - 1`) otherwise.
+pub(crate) fn track_sc_number_ok(num: u8, act_tok: &Token) -> Result<(), ConfigError> {
+    let stk = STICK_COUNTERS.with(std::cell::Cell::get);
+    if num < stk {
+        return Ok(());
+    }
+    let msg = if stk == 0 {
+        format!("{num} track-sc number not usable, stick-counters are disabled by tune.stick-counters")
+    } else {
+        format!("{num} track-sc number exceeding {} (tune.stick-counters-1) value", stk - 1)
+    };
+    Err(ConfigError::new(act_tok.line, act_tok.col, msg))
 }
 
 pub(crate) fn parse_track_sc_args(
@@ -770,6 +812,14 @@ pub(crate) fn parse_gpc_array_action(
     let err = |m: String| ConfigError::new(act_tok.line, act_tok.col, m);
     let add = prefix == "sc-add-gpc";
     let what = if prefix == "sc-set-gpt" { "GPT" } else { "GPC" };
+    // `sc-inc-gpc` and `sc-set-gpt` refuse everything when stick counters are disabled;
+    // `sc-add-gpc` has no such early check, it reports the ceiling as `max allowed ID -1`.
+    let stk = STICK_COUNTERS.with(std::cell::Cell::get);
+    if stk == 0 && !add {
+        return Err(err(format!(
+            "Cannot use '{act_str}', stick-counters are disabled via tune.stick-counters"
+        )));
+    }
     let expects = format!("Expects {prefix}(<{what} ID>,<Track ID>)");
     let Some(args) = rest.strip_prefix('(') else {
         return Err(err(if add {
@@ -797,9 +847,11 @@ pub(crate) fn parse_gpc_array_action(
     };
     debug_assert!(tail.is_empty());
     match after[..sc_digits].parse::<i64>() {
-        Ok(sc) if (0..3).contains(&sc) => Ok(Some((idx, u8::try_from(sc).unwrap_or(0)))),
+        // `sc < 0 || sc >= nb`: the ceiling is `tune.stick-counters` (3 by default).
+        Ok(sc) if (0..stk as i64).contains(&sc) => Ok(Some((idx, sc as u8))),
         _ => Err(err(format!(
-            "invalid stick table track ID '{act_str}'. The max allowed ID is 2{}",
+            "invalid stick table track ID '{act_str}'. The max allowed ID is {}{}",
+            stk as i64 - 1,
             if prefix == "sc-set-gpt" { "" } else { " (tune.stick-counters)" }
         ))),
     }

@@ -324,6 +324,38 @@ pub(crate) fn parse_global_directive(
                 _ => Err(ConfigError::new(kw.line, kw.col, "'tune.resolvers.cache-size' expects a positive integer argument.")),
             }
         }
+        "tune.stick-counters" => {
+            // `stk_parse_stick_counters` (`src/stick_table.c`): `strtol` into an `int`, then
+            // `0..=100` (the message says `between 1 and 100`, and 0 is what disables the
+            // `track-sc*` and `sc-*` actions). Alcyon then applies its own ceiling: three
+            // slots per session, so 4 and up are refused on their own.
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            let Some(n) = super::strtol_word(word) else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("tune.stick-counters: '{word}' is an invalid number"),
+                ));
+            };
+            if n < 0 || n > 100 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("tune.stick-counters: the number of stick-counters must be between 1 and 100 (was {n})"),
+                ));
+            }
+            let n = u8::try_from(n).expect("0..=100");
+            if n > 3 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'tune.stick-counters' > 3 is not implemented in Alcyon (got {n})"),
+                ));
+            }
+            global.stick_counters = Some(n);
+            super::STICK_COUNTERS.with(|c| c.set(n));
+            Ok(())
+        }
         "tune.maxaccept" => {
             // `cfgparse-global.c`: `atol`, so `abc` is 0 (the default); only a value over
             // INT_MAX is refused (`max < -1` is commented out there); a second one is a

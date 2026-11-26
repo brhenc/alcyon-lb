@@ -470,13 +470,13 @@ frontend fe
         ("tcp-request content lua.handler", "lua actions require Lua support"),
         ("tcp-request content use-service s1", "use-service"),
         ("tcp-request session attach-srv s1", "attach-srv"),
-        ("tcp-request content sc-inc-gpc0(99)", "stick counter index must be 0, 1, or 2"),
-        ("tcp-request content sc-inc-gpc0(abc)", "invalid stick counter index"),
-        ("tcp-request content sc-inc-gpc0(0", "missing closing parenthesis"),
+        ("tcp-request content sc-inc-gpc0(99)", "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)"),
+        ("tcp-request content sc-inc-gpc0(abc)", "invalid stick table track ID. Expects sc-inc-gpc0(abc)(<Track ID>)"),
+        ("tcp-request content sc-inc-gpc0(0", "invalid stick table track ID. Expects sc-inc-gpc0(0(<Track ID>)"),
         ("tcp-request content sc-inc-gpc0foo", "invalid stick table track ID"),
-        ("tcp-request session sc-inc-gpc0(99)", "stick counter index must be 0, 1, or 2"),
+        ("tcp-request session sc-inc-gpc0(99)", "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)"),
         ("tcp-request session sc-inc-gpc0foo", "invalid stick table track ID"),
-        ("http-request sc-inc-gpc0(99)", "stick counter index must be 0, 1, or 2"),
+        ("http-request sc-inc-gpc0(99)", "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)"),
         ("http-request sc-inc-gpc0foo", "invalid stick table track ID"),
     ];
 

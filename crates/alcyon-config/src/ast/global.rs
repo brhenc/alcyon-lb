@@ -232,6 +232,11 @@ pub struct GlobalSection {
     /// `tune.resolvers.cache-size` (Alcyon-only, T489): the `do-resolve` answers each worker
     /// keeps (default 1024).
     pub resolvers_cache_size: Option<usize>,
+    /// `tune.stick-counters`: how many stick counters `track-sc*` and the `sc-inc-gpc*` /
+    /// `sc-add-gpc*` / `sc-set-gpt*` actions may use (0 disables them). Default 3,
+    /// `MAX_SESS_STKCTR`, the number of slots Alcyon implements (`Session::stick_counters`);
+    /// `None` is that default. `HAProxy` allows up to 100; Alcyon refuses 4 and up.
+    pub stick_counters: Option<u8>,
     /// `http-err-codes`: the statuses that count as an error (`http_err_cnt`), if set.
     pub http_err_codes: Option<StatusCodeSet>,
     /// `http-fail-codes`: the statuses that count as a failure (`http_fail_cnt`), if set.

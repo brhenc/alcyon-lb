@@ -572,6 +572,14 @@ fn parse_http_req_rule_at(
     refuse_bare_var_action("http-request", act_token)?;
 
     if act_str == "track-sc0" || act_str == "track-sc1" || act_str == "track-sc2" {
+        super::rules_tcp::track_sc_number_ok(
+            match act_str {
+                "track-sc1" => 1,
+                "track-sc2" => 2,
+                _ => 0,
+            },
+            act_token,
+        )?;
         if tokens.len() < 3 {
             return Err(ConfigError::new(
                 kw.line,
