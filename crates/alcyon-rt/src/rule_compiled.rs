@@ -589,6 +589,15 @@ pub fn http_after_res(rules: &[alcyon_config::HttpAfterResRule], acls: &Acls) ->
             HttpAfterResAction::DoLog | HttpAfterResAction::SetLogLevel(_) => {
                 Rule::new(r.cond.as_ref(), acls, None, None)
             }
+            // The stick-counter actions: the `sc-*` action itself is read from the AST at
+            // run time; the three that carry a value compile that value as a sample, as the
+            // `http-request` forms do.
+            HttpAfterResAction::ScSetGpt0 { expr, .. }
+            | HttpAfterResAction::ScAddGpc { expr, .. }
+            | HttpAfterResAction::ScSetGpt { expr, .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            HttpAfterResAction::ScIncGpc0 { .. }
+            | HttpAfterResAction::ScIncGpc1 { .. }
+            | HttpAfterResAction::ScIncGpc { .. } => Rule::new(r.cond.as_ref(), acls, None, None),
         })
         .collect()
 }

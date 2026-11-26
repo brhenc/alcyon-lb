@@ -459,6 +459,17 @@ pub enum HttpAfterResAction {
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`]. `HAProxy` lists it
     /// for `http-after-response` (not `set-nice`).
     SetLogLevel(i8),
+    /// `sc-inc-gpc0[(<sc>)]`, `sc-inc-gpc1[(<sc>)]` and `sc-set-gpt0[(<sc>)] <value>`: the
+    /// legacy single-counter forms, run after the response is out (forwarded or generated
+    /// locally), as their `http-request` twins.
+    ScIncGpc0 { sc: u8 },
+    ScIncGpc1 { sc: u8 },
+    ScSetGpt0 { sc: u8, expr: String },
+    /// `sc-inc-gpc(<idx>,<sc>)`, `sc-add-gpc(<idx>,<sc>) <value>` and `sc-set-gpt(<idx>,<sc>)
+    /// <value>`: the array form of the general purpose storage, as [`HttpReqAction::ScIncGpc`].
+    ScIncGpc { idx: usize, sc: u8 },
+    ScAddGpc { idx: usize, sc: u8, expr: String },
+    ScSetGpt { idx: usize, sc: u8, expr: String },
 }
 
 /// Rule pairing an HTTP-after-response action with an optional condition.

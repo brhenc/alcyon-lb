@@ -14885,6 +14885,9 @@ impl EngineDispatcher<'_> {
                     }
                     outcome
                 };
+                // The slots the connection tracks, for the `sc-*` rules: the field's own borrow,
+                // not the whole session, so the `vars` borrow below stays free.
+                let tracked_sc = &entry.sess.tracked_sc;
                 let run = |vars: &mut VarStore, log: Option<&mut dyn FnMut()>| {
                     run_res_rules(
                         rules,
@@ -14894,6 +14897,8 @@ impl EngineDispatcher<'_> {
                         &rh,
                         caps,
                         registry,
+                        proxies,
+                        tracked_sc,
                         vars,
                         Some(ResWait { start, check: &mut check }),
                         log,
@@ -14980,9 +14985,9 @@ impl EngineDispatcher<'_> {
                     // As for `http-response`.
                     let log_level = entry.sess.strm.log.log_level;
                     let mut log = || points.push(DoLogPoint::here(alcyon_config::ast::logging::LogProfileStepKind::HttpAfterRes, res_uses_log_level, log_level));
-                    eval_after_res_rules(proxies, fe_idx, be_idx, (&mut status, &mut status_msg), &mut ctx, &rh, Some(&mut res_caps), registry, &mut entry.sess.strm.vars, Some(&mut log))
+                    eval_after_res_rules(proxies, fe_idx, be_idx, &entry.sess.tracked_sc, (&mut status, &mut status_msg), &mut ctx, &rh, Some(&mut res_caps), registry, &mut entry.sess.strm.vars, Some(&mut log))
                 } else {
-                    eval_after_res_rules(proxies, fe_idx, be_idx, (&mut status, &mut status_msg), &mut ctx, &rh, Some(&mut res_caps), registry, &mut entry.sess.strm.vars, None)
+                    eval_after_res_rules(proxies, fe_idx, be_idx, &entry.sess.tracked_sc, (&mut status, &mut status_msg), &mut ctx, &rh, Some(&mut res_caps), registry, &mut entry.sess.strm.vars, None)
                 };
                 if !res_caps.is_empty() || !entry.sess.strm.log.res_captures.is_empty() {
                     note_res_caps_clone();
@@ -19328,6 +19333,15 @@ enum ResRule<'a> {
     SetLogLevel(i8),
     /// `set-nice <n>`: the caller sets the session task's nice when the list is done.
     SetNice(i16),
+    /// `http-after-response sc-inc-gpc0[<sc>]`, `sc-inc-gpc1[<sc>]` and `sc-inc-gpc(<idx>,<sc>)`:
+    /// the counter bumped once the response is out (forwarded, or made locally by the proxy).
+    ScInc { sc: u8, which: Gpc },
+    /// `http-after-response sc-add-gpc(<idx>,<sc>) <value>`: the counter and the value's
+    /// sample, evaluated as the rule fires.
+    ScAdd { sc: u8, which: Gpc, expr: Option<&'a Expr>, raw: &'a str },
+    /// `http-after-response sc-set-gpt0[<sc>] <value>` and `sc-set-gpt(<idx>,<sc>) <value>`:
+    /// the tag, the counter, and the value's sample, evaluated as the rule fires.
+    ScSetGpt { sc: u8, which: Gpc, expr: Option<&'a Expr>, raw: &'a str },
 }
 
 /// The `at_least` a [`ResWait`] check is called with for a `pause` rule: its `time_ms` is
@@ -19368,6 +19382,24 @@ impl<'a> ResOp<'a> {
             | alcyon_config::HttpAfterResAction::DelAcl { .. } => Self::MapAction(rc),
             alcyon_config::HttpAfterResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpAfterResAction::DoLog => return ResRule::DoLog,
+            alcyon_config::HttpAfterResAction::ScIncGpc0 { sc } => {
+                return ResRule::ScInc { sc: *sc, which: Gpc::Zero }
+            }
+            alcyon_config::HttpAfterResAction::ScIncGpc1 { sc } => {
+                return ResRule::ScInc { sc: *sc, which: Gpc::One }
+            }
+            alcyon_config::HttpAfterResAction::ScIncGpc { idx, sc } => {
+                return ResRule::ScInc { sc: *sc, which: Gpc::Idx(*idx) }
+            }
+            alcyon_config::HttpAfterResAction::ScAddGpc { idx, sc, expr } => {
+                return ResRule::ScAdd { sc: *sc, which: Gpc::Idx(*idx), expr: rc.expr.as_ref(), raw: expr }
+            }
+            alcyon_config::HttpAfterResAction::ScSetGpt0 { sc, expr } => {
+                return ResRule::ScSetGpt { sc: *sc, which: Gpc::Zero, expr: rc.expr.as_ref(), raw: expr }
+            }
+            alcyon_config::HttpAfterResAction::ScSetGpt { idx, sc, expr } => {
+                return ResRule::ScSetGpt { sc: *sc, which: Gpc::Idx(*idx), expr: rc.expr.as_ref(), raw: expr }
+            }
         })
     }
 }
@@ -20016,13 +20048,15 @@ fn run_res_rules<'a, 'c>(
     rh: &RepHead<'_>,
     caps: ResCaps<'_>,
     registry: &Registry,
+    proxies: &'c crate::table::Table,
+    tracked: &[Option<(usize, StickKey)>; 3],
     vars: &mut VarStore,
     wait: Option<ResWait<'_>>,
     do_log: Option<&mut dyn FnMut()>,
 ) -> Result<Option<usize>, ResStop> {
     // In place, not a copy of the context per rule (S7).
     let prev = ctx.acls.replace(acls);
-    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, vars, wait, do_log);
+    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, proxies, tracked, vars, wait, do_log);
     ctx.acls = prev;
     flow
 }
@@ -20036,6 +20070,8 @@ fn run_res_rules_in<'a>(
     rh: &RepHead<'_>,
     mut caps: ResCaps<'_>,
     registry: &Registry,
+    proxies: &crate::table::Table,
+    tracked: &[Option<(usize, StickKey)>; 3],
     vars: &mut VarStore,
     mut wait: Option<ResWait<'_>>,
     mut do_log: Option<&mut dyn FnMut()>,
@@ -20083,6 +20119,21 @@ fn run_res_rules_in<'a>(
                 // The caller sets the task's nice once the list is done; nothing in the
                 // list reads it, so the order does not show.
                 PENDING_NICE.set(Some(n));
+                continue;
+            }
+            ResRule::ScInc { sc, which } => {
+                // As the `http-request` forms: nothing if the slot tracks nothing.
+                sc_gpc_rule(proxies, tracked, sc, which, GpcOp::Inc);
+                continue;
+            }
+            ResRule::ScAdd { sc, which, expr, raw } => {
+                let n = resolve_gpt0_val(raw, expr, registry, ctx);
+                sc_gpc_rule(proxies, tracked, sc, which, GpcOp::Add(u64::from(n)));
+                continue;
+            }
+            ResRule::ScSetGpt { sc, which, expr, raw } => {
+                let val = resolve_gpt0_val(raw, expr, registry, ctx);
+                sc_gpc_rule(proxies, tracked, sc, which, GpcOp::SetTag(val));
                 continue;
             }
             ResRule::Capture(expr, id) => {
@@ -20151,6 +20202,7 @@ fn eval_after_res_rules<'c>(
     proxies: &'c crate::table::Table,
     fe_idx: usize,
     be_idx: usize,
+    tracked: &[Option<(usize, StickKey)>; 3],
     head: (&mut u16, &mut crate::reuse::Word),
     ctx: &mut alcyon_sample::PhaseCtx<'c>,
     rh: &RepHead<'_>,
@@ -20170,7 +20222,7 @@ fn eval_after_res_rules<'c>(
         // `http-after-response capture` writes the frontend's slots, whichever proxy the rule is in.
         let fe_slots = &proxies[fe_idx].res_capture_slots;
         let caps = res_caps.as_deref_mut().filter(|_| !fe_slots.is_empty()).map(|c| (c, &fe_slots[..]));
-        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, vars, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()))?;
+        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, proxies, tracked, vars, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()))?;
     }
     Ok(())
 }
@@ -20621,10 +20673,14 @@ fn after_res_on_reply<'r>(
                 emit_after_res_do_log(s, proxies, fe_idx, be_idx, level, *emit);
             }
         };
+        // The slots the connection tracks, for the `sc-*` rules: a borrow of the field, so the
+        // `vars` and `res_caps` moves above stay free.
+        let tracked_sc = &sess.tracked_sc;
         let result = eval_after_res_rules(
             proxies,
             fe_idx,
             be_idx,
+            tracked_sc,
             (&mut status, &mut reason),
             &mut ctx,
             &rh,

@@ -281,6 +281,7 @@ mod http_close;
 mod http_encode_map;
 mod http_keep_alive_timeout;
 mod http_proxy;
+mod http_after_response_sc;
 mod http_replace_uri_family;
 mod http_request_after_switch;
 mod http_request_redirect;
