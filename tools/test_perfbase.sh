@@ -62,5 +62,34 @@ kill "$(cat "$W/hb.pid")"; sleep 0.3
 r=$(slot --wait -- bash -c 'echo $ALCYON_MEASURE_SLOT')
 [ "$r" = B ] && ok "--wait gets B once it is released" || bad "--wait '$r'"
 
+# kernel n/a (perf_event_paranoid > 1): perfbase.sh prints n/a instead of crashing, and
+# perfbase_measure.sh's parser accepts both `min total of` and `min of ... kernel n/a`.
+ALCYON_PERFBASE_MEASURE_CMD='printf "{\"sha\":\"%s\",\"rounds\":5,\"rows\":[{\"scenario\":\"ab1-keepalive\",\"user\":35000,\"kernel\":null,\"total\":null}]}" "$2" > "$3"' \
+  "$PB" "${SHAS[1]}" > "$W/na.log" 2>&1
+if [ $? -eq 0 ] && grep -q "ins/req (min of 5)" "$W/na.log" && grep -q "ab1-keepalive" "$W/na.log" && grep -q "n/a" "$W/na.log"; then
+  ok "kernel n/a prints table cleanly"
+else
+  bad "kernel n/a failed"; cat "$W/na.log"
+fi
+
+# Verify perfbase_measure.sh's embedded summary parser directly on both summary formats.
+mkdir -p "$W/pm/scenarios"
+cat > "$W/pm/insreq.sh" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  ab1-keepalive) echo "$1 summary (min of 5): user 35000, kernel n/a, total n/a ins/req" ;;
+  ab1-rules)     echo "$1 summary (min total of 5): user 50000, kernel 60000, total 110000 ins/req" ;;
+  h2s1)          echo "$1 summary (min of 5): user 48000, kernel n/a, total n/a ins/req" ;;
+esac
+STUB
+chmod +x "$W/pm/insreq.sh"
+sed "s|^HERE=.*|HERE=$W/pm|" "$(pwd)/tools/measure/perfbase_measure.sh" > "$W/pm/pm.sh"
+if bash "$W/pm/pm.sh" /bin/true "${SHAS[2]:0:12}" "$W/pm/out.json" >/dev/null 2>&1 \
+   && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert [(r["user"],r["kernel"],r["total"]) for r in d["rows"]]==[(35000,None,None),(50000,60000,110000),(48000,None,None)]' "$W/pm/out.json"; then
+  ok "perfbase_measure.sh parses both min of (kernel n/a) and min total of"
+else
+  bad "perfbase_measure.sh parse failed"
+fi
+
 echo "test_perfbase: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

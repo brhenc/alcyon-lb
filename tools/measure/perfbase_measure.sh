@@ -16,16 +16,19 @@ run() { # label scenario client n
 run ab1-keepalive keepalive.body ab1 "$N"
 run ab1-rules rules.body ab1 "$N"
 run h2s1 tls.body h2s1 "${ALCYON_PERFBASE_N_H2:-10000}"
-python3 - "$W" "$SHA" "$N" "$R" > "$OUT" <<'PY'
+python3 - "$W" "$SHA" "$N" "$R" "$OUT" <<'PY'
 import json, re, sys, datetime
-w, sha, n, r = sys.argv[1:]
+w, sha, n, r, out = sys.argv[1:]
 rows = []
 for lab in ("ab1-keepalive", "ab1-rules", "h2s1"):
     t = open(f"{w}/{lab}.out").read()
-    m = re.search(r"summary \(min total of \d+\): user (\d+), kernel (\d+), total (\d+)", t)
+    m = re.search(r"summary \((?:min total|min) of \d+\): user (\d+), kernel (\d+|n/a), total (\d+|n/a)", t)
     if not m:
         sys.exit(f"{lab}: no summary line")
-    rows.append({"scenario": lab, "user": int(m[1]), "kernel": int(m[2]), "total": int(m[3])})
-print(json.dumps({"sha": sha, "requests": int(n), "rounds": int(r), "rows": rows,
-                  "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, indent=1))
+    k = None if m[2] == "n/a" else int(m[2])
+    tot = None if m[3] == "n/a" else int(m[3])
+    rows.append({"scenario": lab, "user": int(m[1]), "kernel": k, "total": tot})
+with open(out, "w") as f:
+    f.write(json.dumps({"sha": sha, "requests": int(n), "rounds": int(r), "rows": rows,
+                        "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, indent=1) + "\n")
 PY
