@@ -162,6 +162,7 @@ impl Format {
                     Part::Sample(e) => {
                         if let Some(smp) = e.eval_smp(registry, ctx) {
                             crate::engine::push_smp(out, &smp, &push);
+                            alcyon_sample::spare::give_smp(smp);
                         }
                     }
                 }

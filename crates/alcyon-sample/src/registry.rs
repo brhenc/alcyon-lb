@@ -7553,10 +7553,7 @@ fn run_conv<'a>(ctx: &SampleContext, mut smp: Smp<'a>, in_type: TypeSpec, func: 
         } else {
             // Only `Exact` and `Addr` can refuse a type (`TypeSpec::matches`).
             debug_assert_eq!(in_type, TypeSpec::Addr);
-            smp = match crate::cast::cast_smp(smp.clone(), SampleType::Ipv4) {
-                Some(v4) => v4,
-                None => crate::cast::cast_smp(smp, SampleType::Ipv6)?,
-            };
+            smp = crate::cast::cast_addr_smp(smp)?;
         }
     }
     match func {
@@ -7569,11 +7566,7 @@ fn run_conv<'a>(ctx: &SampleContext, mut smp: Smp<'a>, in_type: TypeSpec, func: 
 
 /// Gives back a text sample's bytes for reuse when they were a [`crate::spare`] string.
 fn give_smp(smp: Smp<'_>) {
-    if let Smp::Str(Cow::Owned(v)) = smp {
-        if let Ok(s) = String::from_utf8(v) {
-            crate::spare::give(s);
-        }
-    }
+    crate::spare::give_smp(smp);
 }
 
 impl Registry {
@@ -7581,6 +7574,18 @@ impl Registry {
     /// a converter is unknown (the by-name path then gives its usual empty answer).
     #[must_use]
     pub(crate) fn compile<S: AsRef<str>>(&self, fetch_name: &str, converters: &[(S, Vec<String>)]) -> Option<Compiled> {
+        self.compile_with(fetch_name, converters, true)
+    }
+
+    /// As [`Self::compile`], resolving map `PatRef`s only when `resolve_maps` is true
+    /// (validation skips registering maps in `patref::REFS` before `patref::scan_config`).
+    #[must_use]
+    pub(crate) fn compile_with<S: AsRef<str>>(
+        &self,
+        fetch_name: &str,
+        converters: &[(S, Vec<String>)],
+        resolve_maps: bool,
+    ) -> Option<Compiled> {
         let single = self.get_fetch(fetch_name).map(|d| d.func);
         let multi = self.multi_fetches.get(fetch_name).copied();
         let view = self.views.get(fetch_name).copied();
@@ -7592,8 +7597,10 @@ impl Registry {
         for (name, args) in converters {
             let cname = name.as_ref();
             let (in_type, mut cref) = self.conv_ref(cname)?;
-            if let Some(m) = compile_map_conv(cname, args) {
-                cref = ConvRef::Map(m);
+            if resolve_maps {
+                if let Some(m) = compile_map_conv(cname, args) {
+                    cref = ConvRef::Map(m);
+                }
             }
             convs.push((in_type, cref));
         }
@@ -7987,30 +7994,87 @@ fn compile_map_conv(name: &str, args: &[String]) -> Option<CompiledMap> {
 fn map_default_smp(default: &MapDefault) -> Option<Smp<'static>> {
     match default {
         MapDefault::None => None,
-        MapDefault::Str(s) => Some(Smp::from_sample(Sample::Str(s.to_string()))),
+        MapDefault::Str(s) if s.is_empty() => Some(Smp::str(b"")),
+        MapDefault::Str(s) => {
+            let mut out = crate::spare::string();
+            out.push_str(s);
+            Some(Smp::Str(Cow::Owned(out.into_bytes())))
+        }
         MapDefault::Int(n) => Some(Smp::Sint(*n)),
         MapDefault::Ip(IpAddr::V4(v4)) => Some(Smp::Ipv4(*v4)),
         MapDefault::Ip(IpAddr::V6(v6)) => Some(Smp::Ipv6(*v6)),
     }
 }
 
+fn bytes_as_str(b: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(b) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(alcyon_regex::bytetext::bytes_to_text(b)),
+    }
+}
+
 fn eval_compiled_map(m: &CompiledMap, smp: Smp<'_>) -> Option<Smp<'static>> {
-    let hit = m.pat.as_deref().and_then(|pat| {
-        let in_str = sample_to_string(&smp.into_sample());
-        let t = pat.table();
-        match_table(&t, &in_str, m.match_type)
-    });
-    if let Some((v, k)) = hit {
+    let Some(pat) = m.pat.as_deref() else {
+        give_smp(smp);
+        return map_default_smp(&m.default);
+    };
+    let t = pat.table();
+    if m.match_type == MapMatchType::Regm {
+        if let Smp::Str(ref b) = smp {
+            let input = bytes_as_str(b);
+            let mut out = crate::spare::string();
+            if t.lookup_regm_into(&input, &mut out).is_some() {
+                drop(t);
+                give_smp(smp);
+                return Some(Smp::Str(Cow::Owned(out.into_bytes())));
+            }
+            crate::spare::give(out);
+        }
+        drop(t);
+        give_smp(smp);
+        return map_default_smp(&m.default);
+    }
+
+    let entry = match (m.match_type, &smp) {
+        (MapMatchType::Ip, Smp::Ipv4(a)) => t.lookup_ip_addr(IpAddr::V4(*a)),
+        (MapMatchType::Ip, Smp::Ipv6(a)) => t.lookup_ip_addr(IpAddr::V6(*a)),
+        (MapMatchType::Int, Smp::Sint(n)) => t.lookup_int_val(*n),
+        (MapMatchType::Dir, Smp::Str(b)) => t.lookup_dir(b),
+        (MapMatchType::Dom, Smp::Str(b)) => t.lookup_dom(b),
+        (MapMatchType::Str, Smp::Str(b)) => t.lookup_str(&bytes_as_str(b)),
+        (MapMatchType::Beg, Smp::Str(b)) => t.lookup_beg(&bytes_as_str(b)),
+        (MapMatchType::End, Smp::Str(b)) => t.lookup_end(&bytes_as_str(b)),
+        (MapMatchType::Sub, Smp::Str(b)) => t.lookup_sub(&bytes_as_str(b)),
+        (MapMatchType::Reg, Smp::Str(b)) => t.lookup_reg(&bytes_as_str(b)),
+        _ => None,
+    };
+
+    if let Some(e) = entry {
         match m.out {
-            MapOutKind::ValStr => return Some(Smp::from_sample(Sample::Str(v))),
-            MapOutKind::Key => return Some(Smp::from_sample(Sample::Str(k))),
+            MapOutKind::ValStr | MapOutKind::Key => {
+                let s = if m.out == MapOutKind::Key { &*e.key } else { &*e.val };
+                let res = if s.is_empty() {
+                    Smp::str(b"")
+                } else {
+                    let mut out = crate::spare::string();
+                    out.push_str(s);
+                    Smp::Str(Cow::Owned(out.into_bytes()))
+                };
+                drop(t);
+                give_smp(smp);
+                return Some(res);
+            }
             MapOutKind::Int => {
-                if let Ok(n) = v.parse::<i64>() {
+                if let Ok(n) = e.val.parse::<i64>() {
+                    drop(t);
+                    give_smp(smp);
                     return Some(Smp::Sint(n));
                 }
             }
             MapOutKind::Ip => {
-                if let Some(ip) = parse_ip_addr(&v) {
+                if let Some(ip) = parse_ip_addr(&e.val) {
+                    drop(t);
+                    give_smp(smp);
                     return Some(match ip {
                         IpAddr::V4(v4) => Smp::Ipv4(v4),
                         IpAddr::V6(v6) => Smp::Ipv6(v6),
@@ -8019,6 +8083,8 @@ fn eval_compiled_map(m: &CompiledMap, smp: Smp<'_>) -> Option<Smp<'static>> {
             }
         }
     }
+    drop(t);
+    give_smp(smp);
     map_default_smp(&m.default)
 }
 
@@ -11355,4 +11421,26 @@ fn next_seed() -> u32 {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         (z ^ (z >> 31)) as u32
     })
+}
+
+#[cfg(test)]
+mod map_cov_tests {
+    use super::{eval_compiled_map, map_match_and_out, parse_ip_str, CompiledMap, MapDefault, MapMatchType, MapOutKind};
+    use crate::sample::{Sample, Smp};
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn compiled_map_helper_edge_branches() {
+        assert!(map_match_and_out("map_unknown").is_none());
+        assert!(map_match_and_out("map_str_unknown").is_none());
+        assert_eq!(parse_ip_str("::1"), Some(Sample::Ipv6(Ipv6Addr::LOCALHOST)));
+        let pat = crate::patref::map_file("virt@t662_cov", crate::patref::MapKeys::Str, None);
+        let cm = CompiledMap {
+            pat,
+            match_type: MapMatchType::Str,
+            out: MapOutKind::ValStr,
+            default: MapDefault::None,
+        };
+        assert_eq!(eval_compiled_map(&cm, Smp::Sint(1)), None);
+    }
 }

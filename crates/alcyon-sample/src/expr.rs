@@ -118,8 +118,21 @@ impl Expr {
     ///
     /// # Errors
     /// Returns an error if the expression syntax or matcher compilation fails.
-    #[allow(clippy::too_many_lines)]
     pub fn parse(input: &str) -> Result<Self, String> {
+        Self::parse_with(input, true)
+    }
+
+    /// Parses an expression for configuration validation without registering map files into
+    /// [`crate::patref`] before `patref::scan_config` numbers them in configuration order.
+    ///
+    /// # Errors
+    /// As [`Self::parse`].
+    pub fn parse_syntax(input: &str) -> Result<Self, String> {
+        Self::parse_with(input, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_with(input: &str, resolve_maps: bool) -> Result<Self, String> {
         PARSES.with(|n| n.set(n.get() + 1));
         let mut input = input.trim();
         if input.starts_with('{') && input.ends_with('}') {
@@ -310,7 +323,7 @@ impl Expr {
             }
         };
 
-        let mut compiled = crate::sample_registry().compile(&fetch_name, &converters);
+        let mut compiled = crate::sample_registry().compile_with(&fetch_name, &converters, resolve_maps);
         if fetch_name == "var" {
             if let (Some(c), Some(name)) = (compiled.as_mut(), fetch_args.first()) {
                 c.resolve_var(name);

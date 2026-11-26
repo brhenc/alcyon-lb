@@ -129,6 +129,17 @@ pub fn give_sample(smp: Sample) {
     }
 }
 
+/// Gives back a [`crate::sample::Smp`] text sample's owned buffer when it is valid UTF-8
+/// (a spare string's buffer), so steady-state converters and format renders reuse it with
+/// zero heap allocations.
+pub fn give_smp(smp: crate::sample::Smp<'_>) {
+    if let crate::sample::Smp::Str(std::borrow::Cow::Owned(v)) = smp {
+        if let Ok(s) = String::from_utf8(v) {
+            give(s);
+        }
+    }
+}
+
 /// An empty header list, a spare one when there is one.
 #[must_use]
 #[inline]

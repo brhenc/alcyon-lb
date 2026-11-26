@@ -1746,3 +1746,43 @@ fn cookie_persistence_allocates_nothing_per_request() {
         assert_eq!(*n, baseline, "row {name} allocated {n} times on a keep-alive request, {baseline} without a cookie line");
     }
 }
+
+/// T662: map lookups (`map_ip`, `map_str`, with and without a hit) allocate nothing on a
+/// steady-state keep-alive request.
+#[test]
+fn map_lookup_allocates_nothing_per_request() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let write_map = |name: &str, body: &str| {
+        let p = dir.join(format!("alcyon-t662-{pid}-{name}"));
+        std::fs::write(&p, body).expect("write map");
+        p.display().to_string()
+    };
+    let ip_hit = write_map("ip_hit.map", "127.0.0.0/8 local\n10.0.0.0/8 ten\n");
+    let ip_miss = write_map("ip_miss.map", "10.0.0.0/8 ten\n");
+    let str_hit = write_map("str_hit.map", "/api/test api\n/other other\n");
+    let str_miss = write_map("str_miss.map", "/other other\n");
+
+    let run = |rules: &str| keepalive_run(rules, PLAIN_RSP, 100, b"HTTP/1.1 200", b"\r\n\r\nok");
+    let (none, none_realloc, _) = run("");
+    let rows = [
+        ("map_ip", format!("  http-request set-header X %[src,map_ip({ip_hit})]\n  http-request deny status 403 unless {{ req.hdr(X) -m str local }}\n")),
+        ("map_str", format!("  http-request set-header X %[path,map_str({str_hit})]\n  http-request deny status 403 unless {{ req.hdr(X) -m str api }}\n")),
+        ("map_ip_default", format!("  http-request set-header X %[src,map_ip({ip_miss},fallback)]\n  http-request deny status 403 unless {{ req.hdr(X) -m str fallback }}\n")),
+        ("map_str_default", format!("  http-request set-header X %[path,map_str({str_miss},fallback)]\n  http-request deny status 403 unless {{ req.hdr(X) -m str fallback }}\n")),
+    ];
+    let mut got = Vec::new();
+    for (name, rules) in &rows {
+        let (allocs, reallocs, _) = run(rules);
+        got.push((*name, allocs, reallocs));
+    }
+    println!("[MEASUREMENT T662] 100 keep-alive requests: baseline ({none}, {none_realloc}), {got:?}");
+    for (name, allocs, reallocs) in got {
+        assert_eq!(
+            (allocs, reallocs),
+            (none, none_realloc),
+            "{name} allocated ({allocs}, {reallocs}) over 100 requests, baseline ({none}, {none_realloc})"
+        );
+    }
+}
