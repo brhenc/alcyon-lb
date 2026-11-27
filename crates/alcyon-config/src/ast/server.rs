@@ -58,6 +58,7 @@ pub struct DefaultServerConfig {
     pub rise: Option<u32>,
     pub send_proxy: bool,
     pub send_proxy_v2: bool,
+    pub check_send_proxy: bool,
     pub maxconn: Option<u32>,
     /// `maxqueue`: the server's own queue cap; 0 (the default) is unlimited.
     pub maxqueue: Option<u32>,
@@ -630,6 +631,8 @@ pub struct ServerPool {
     pub error_limit: u32,
     /// `on-error <mode>`: action when `error-limit` is reached (default `fail-check`).
     pub on_error: OnErrorMode,
+    /// `check-send-proxy`: prepend PROXY v1 header on health-check connections.
+    pub check_send_proxy: bool,
 }
 
 impl Default for ServerPool {
@@ -645,6 +648,7 @@ impl Default for ServerPool {
             observe: ObserveMode::None,
             error_limit: 10,
             on_error: OnErrorMode::FailCheck,
+            check_send_proxy: false,
         }
     }
 }
@@ -684,6 +688,12 @@ impl Server {
     #[must_use]
     pub fn on_error(&self) -> OnErrorMode {
         self.pool.as_ref().map_or(OnErrorMode::FailCheck, |p| p.on_error)
+    }
+
+    /// `check-send-proxy`, `false` when unset.
+    #[must_use]
+    pub fn check_send_proxy(&self) -> bool {
+        self.pool.as_ref().is_some_and(|p| p.check_send_proxy)
     }
 
     #[must_use]

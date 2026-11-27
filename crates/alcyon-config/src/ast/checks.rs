@@ -347,3 +347,57 @@ pub fn get_resolved_check_config(
     None
 }
 
+/// Section-level check ruleset kept on runtime proxies so dynamically added servers (`add server`)
+/// resolve the backend's `option httpchk`, `http-check`, `tcp-check`, or protocol check identically
+/// to static servers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyCheckTemplate {
+    pub httpchk: Option<HttpChkConfig>,
+    pub proto_check: Option<ProtoCheckConfig>,
+    pub http_checks: Vec<HttpCheckAction>,
+    pub tcp_checks: Vec<TcpCheckAction>,
+    pub tcp_check: bool,
+}
+
+impl ProxyCheckTemplate {
+    /// Returns `Some` when the section defines any non-default check ruleset.
+    #[must_use]
+    pub fn from_parts(
+        httpchk: Option<&HttpChkConfig>,
+        proto_check: Option<&ProtoCheckConfig>,
+        http_checks: &[HttpCheckAction],
+        tcp_checks: &[TcpCheckAction],
+        tcp_check: bool,
+    ) -> Option<Self> {
+        if httpchk.is_none()
+            && proto_check.is_none()
+            && http_checks.is_empty()
+            && tcp_checks.is_empty()
+            && !tcp_check
+        {
+            return None;
+        }
+        Some(Self {
+            httpchk: httpchk.cloned(),
+            proto_check: proto_check.cloned(),
+            http_checks: http_checks.to_vec(),
+            tcp_checks: tcp_checks.to_vec(),
+            tcp_check,
+        })
+    }
+
+    /// True if an enabled `http-check connect` or `tcp-check connect` rule already supplies a port.
+    #[must_use]
+    pub fn has_connect_port(&self) -> bool {
+        (self.httpchk.is_some()
+            && self
+                .http_checks
+                .iter()
+                .any(|a| matches!(a, HttpCheckAction::Connect { port: Some(_), .. })))
+            || self
+                .tcp_checks
+                .iter()
+                .any(|a| matches!(a, TcpCheckAction::Connect { port: Some(_), .. }))
+    }
+}
+

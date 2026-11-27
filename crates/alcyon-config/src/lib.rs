@@ -55,6 +55,7 @@ pub use ast::{
 };
 pub use error::ConfigError;
 pub use parser::parse_str;
+pub use parser::checks::resolve_check_for_server;
 pub use parser::server::{parse_dynamic_server, DYNAMIC_SERVER_HELP_KEYWORDS};
 pub use parser::set_resolve_dontfail;
 pub use parser::resolvers::{parse_resolv_conf, RESOLV_CONF};

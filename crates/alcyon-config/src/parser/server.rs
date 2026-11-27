@@ -55,6 +55,7 @@ pub(crate) fn parse_server(
     let mut rise = default_server.and_then(|d| d.rise);
     let mut send_proxy = default_server.is_some_and(|d| d.send_proxy);
     let mut send_proxy_v2 = default_server.is_some_and(|d| d.send_proxy_v2);
+    let mut check_send_proxy = default_server.is_some_and(|d| d.check_send_proxy);
     // `srv_settings_cpy` copies `default-server`'s TLVs first; the server's own
     // `set-proxy-v2-tlv-fmt` entries are appended, so the inherited ones are sent first.
     let mut ppv2_tlvs = default_server.map(|d| d.ppv2_tlvs.clone()).unwrap_or_default();
@@ -135,6 +136,8 @@ pub(crate) fn parse_server(
             "no-send-proxy" => send_proxy = false,
             "send-proxy-v2" => send_proxy_v2 = true,
             "no-send-proxy-v2" => send_proxy_v2 = false,
+            "check-send-proxy" => check_send_proxy = true,
+            "no-check-send-proxy" => check_send_proxy = false,
             "socks4" => {
                 socks4 = Some(parse_socks4_addr(tokens, i, who)?);
                 i += 1;
@@ -301,7 +304,7 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             // What these turn on, Alcyon never does: they leave the server as Alcyon runs it.
-            "stick" | "no-check-send-proxy" | "no-check-reuse-pool"
+            "stick" | "no-check-reuse-pool"
             | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
             _ => i = unimplemented_server_keyword(tokens, i, who)?,
         }
@@ -395,6 +398,7 @@ pub(crate) fn parse_server(
                 observe,
                 error_limit,
                 on_error,
+                check_send_proxy,
             };
             (pool != crate::ast::server::ServerPool::default()).then(|| Box::new(pool))
         },
@@ -1027,6 +1031,8 @@ pub(crate) fn parse_default_server(
             "no-send-proxy" => cfg.send_proxy = false,
             "send-proxy-v2" => cfg.send_proxy_v2 = true,
             "no-send-proxy-v2" => cfg.send_proxy_v2 = false,
+            "check-send-proxy" => cfg.check_send_proxy = true,
+            "no-check-send-proxy" => cfg.check_send_proxy = false,
             // `default-server` inherits `socks4`/`check-via-socks4` to its servers
             // (`srv_settings_cpy` copies both from the default server).
             "socks4" => {
@@ -1143,7 +1149,7 @@ pub(crate) fn parse_default_server(
                 cfg.resolvers = Some(server_kw_arg(tokens, i, None, "expects <resolvers_id> as argument.")?.text.as_str().into());
                 i += 1;
             }
-            "stick" | "no-check-send-proxy" | "no-check-reuse-pool"
+            "stick" | "no-check-reuse-pool"
             | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
             _ => i = unimplemented_server_keyword(tokens, i, None)?,
         }
@@ -1643,19 +1649,38 @@ fn parse_check_count(token: &Token, keyword: &str) -> Result<u32, ConfigError> {
 
 /// Dynamic server keywords accepted by Alcyon (`add server help`).
 pub const DYNAMIC_SERVER_HELP_KEYWORDS: &[&str] = &[
+    "addr",
+    "agent-addr",
+    "agent-check",
+    "agent-inter",
+    "agent-port",
+    "agent-send",
     "alpn",
     "backup",
     "ca-file",
+    "check",
+    "check-alpn",
+    "check-proto",
+    "check-send-proxy",
+    "check-sni",
+    "check-ssl",
+    "check-via-socks4",
     "cookie",
     "crl-file",
     "crt",
     "disabled",
+    "downinter",
+    "error-limit",
+    "fall",
+    "fastinter",
     "force-tlsv12",
     "force-tlsv13",
     "id",
+    "inter",
     "maxconn",
     "maxqueue",
     "no-backup",
+    "no-check-sni-auto",
     "no-send-proxy",
     "no-send-proxy-v2",
     "no-sni-auto",
@@ -1666,11 +1691,15 @@ pub const DYNAMIC_SERVER_HELP_KEYWORDS: &[&str] = &[
     "no-tlsv11",
     "no-tlsv12",
     "no-tlsv13",
+    "observe",
+    "on-error",
     "pool-low-conn",
     "pool-max-conn",
     "pool-purge-delay",
+    "port",
     "proto",
     "proxy-v2-options",
+    "rise",
     "send-proxy",
     "send-proxy-v2",
     "set-proxy-v2-tlv-fmt",
@@ -1679,6 +1708,7 @@ pub const DYNAMIC_SERVER_HELP_KEYWORDS: &[&str] = &[
     "ssl-max-ver",
     "ssl-min-ver",
     "tfo",
+    "track",
     "verify",
     "verifyhost",
     "weight",
@@ -1773,6 +1803,22 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     let mut pool_max_conn = -1i32;
     let mut pool_low_conn = 0u32;
     let mut pool_purge_delay = 5000u32;
+    let mut fastinter = None;
+    let mut downinter = None;
+    let mut check_addr = None;
+    let mut observe = ObserveMode::None;
+    let mut error_limit = 10u32;
+    let mut on_error = OnErrorMode::FailCheck;
+    let mut check_send_proxy = false;
+    let mut check_via_socks4 = false;
+    let mut check = false;
+    let mut inter = None;
+    let mut fall = None;
+    let mut rise = None;
+    let mut check_port = None;
+    let mut check_proto = None;
+    let mut track: Option<Box<str>> = None;
+    let mut agent = AgentCheckConfig::default();
     let mut proto_h2 = false;
     let mut weight = None;
     let mut backup = false;
@@ -1791,43 +1837,13 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         if word == "from" {
             return Err("'from' is not yet supported for dynamic server (T641).".to_string());
         }
-        // S5d keywords (check, agent-check, track and their parameters): refused in S5b.
-        if matches!(
-            word,
-            "track"
-                | "check"
-                | "addr"
-                | "port"
-                | "rise"
-                | "fall"
-                | "inter"
-                | "fastinter"
-                | "downinter"
-                | "check-proto"
-                | "check-ssl"
-                | "check-alpn"
-                | "check-sni"
-                | "no-check-sni-auto"
-                | "check-via-socks4"
-                | "check-send-proxy"
-                | "check-pool-conn-name"
-                | "check-reuse-pool"
-                | "agent-check"
-                | "agent-addr"
-                | "agent-inter"
-                | "agent-port"
-                | "agent-send"
-                | "observe"
-                | "error-limit"
-                | "on-error"
-                | "healthcheck"
-        ) {
-            return Err(format!("'{word}' is not yet supported for dynamic server"));
-        }
         // HAProxy dynamic_ok keywords that Alcyon refuses (either unimplemented or cannot safely drop).
         if matches!(
             word,
-            "allow-0rtt"
+            "check-pool-conn-name"
+                | "check-reuse-pool"
+                | "healthcheck"
+                | "allow-0rtt"
                 | "ciphers"
                 | "ciphersuites"
                 | "client-sigalgs"
@@ -1903,8 +1919,64 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
             i = last + 1;
             continue;
         }
+        if let Some(last) = parse_agent_keyword(&mut agent, &tokens, i, None).map_err(|e| e.message)? {
+            i = last + 1;
+            continue;
+        }
 
         match word {
+            "check" => check = true,
+            "inter" => {
+                inter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument.") .map_err(|e| e.message)?, "inter", None).map_err(|e| e.message)?);
+                i += 1;
+            }
+            "fastinter" => {
+                fastinter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument.").map_err(|e| e.message)?, "fastinter", None).map_err(|e| e.message)?);
+                i += 1;
+            }
+            "downinter" => {
+                downinter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument.").map_err(|e| e.message)?, "downinter", None).map_err(|e| e.message)?);
+                i += 1;
+            }
+            "fall" => {
+                fall = Some(parse_check_count(server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?, "fall").map_err(|e| e.message)?);
+                i += 1;
+            }
+            "rise" => {
+                rise = Some(parse_check_count(server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?, "rise").map_err(|e| e.message)?);
+                i += 1;
+            }
+            "port" => {
+                check_port = Some(parse_u16(server_kw_arg(&tokens, i, None, "expects a port number as argument.").map_err(|e| e.message)?, "port").map_err(|e| e.message)?);
+                i += 1;
+            }
+            "addr" => {
+                check_addr = Some(parse_check_addr(server_kw_arg(&tokens, i, None, "expects <ipv4|ipv6> as argument.").map_err(|e| e.message)?, None).map_err(|e| e.message)?);
+                i += 1;
+            }
+            "observe" => {
+                observe = parse_observe(server_kw_arg(&tokens, i, None, "expects <mode> as argument.").map_err(|e| e.message)?, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "error-limit" => {
+                error_limit = parse_error_limit(server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "on-error" => {
+                on_error = parse_on_error(server_kw_arg(&tokens, i, None, "expects one of 'fastinter', 'fail-check', 'sudden-death' or 'mark-down' as argument.").map_err(|e| e.message)?, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "check-proto" => {
+                check_proto = Some(parse_server_proto(&tokens, i, None).map_err(|e| e.message)?);
+                i += 1;
+            }
+            "check-send-proxy" => check_send_proxy = true,
+            "check-via-socks4" => check_via_socks4 = true,
+            "track" => {
+                let arg = server_kw_arg(&tokens, i, None, "expects [<proxy>/]<server> as argument..").map_err(|e| e.message)?;
+                track = Some(arg.text.as_str().into());
+                i += 1;
+            }
             "send-proxy" => send_proxy = true,
             "no-send-proxy" => send_proxy = false,
             "send-proxy-v2" => send_proxy_v2 = true,
@@ -1989,14 +2061,27 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         i += 1;
     }
 
+    if check && track.is_some() {
+        return Err("unable to enable checks and tracking at the same time!".to_string());
+    }
+    if agent.enabled && agent.port.or(check_port).is_none() {
+        return Err(format!("server {srv_name} does not have agent port. Agent check has been disabled."));
+    }
+
     let mut extras = ServerExtras::default();
-    if let Some(prefix) = validate_server_ssl(&ssl, None, &kw_tok, None).map_err(|e| e.message)? {
+    if let Some(prefix) = validate_server_ssl(&ssl, check_port, &kw_tok, None).map_err(|e| e.message)? {
         extras.no_ca.push(crate::ast::NoCa {
             line: 1,
             col: 1,
             prefix,
             explicit: ssl.verify == Some(SslVerify::Required),
         });
+    }
+    if agent != AgentCheckConfig::default() {
+        extras.agent_checks.push((0, agent));
+    }
+    if check_via_socks4 {
+        extras.check_via_socks4.push(0);
     }
     if let Some(mq) = maxqueue {
         if mq > 0 {
@@ -2028,20 +2113,27 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         max_conn: pool_max_conn,
         low_conn: pool_low_conn,
         purge_delay: pool_purge_delay,
+        fastinter_ms: fastinter.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
+        downinter_ms: downinter.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
+        check_addr,
+        observe,
+        error_limit,
+        on_error,
+        check_send_proxy,
         ..crate::ast::server::ServerPool::default()
     };
     let server = Server {
-        check_port: None,
-        check_proto: None,
+        check_port,
+        check_proto,
         proto_h2,
         ssl: (ssl != ServerSsl::default()).then(|| Box::new(ssl)),
         proxy_v2_unique_id,
         id: srv_name.to_string(),
         addr,
-        check: false,
-        inter: None,
-        fall: None,
-        rise: None,
+        check,
+        inter,
+        fall,
+        rise,
         send_proxy,
         send_proxy_v2,
         weight,
@@ -2051,7 +2143,7 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         tfo,
         cookie: cookie.map(String::into_boxed_str),
         disabled,
-        track: None,
+        track,
     };
     Ok((server, extras))
 }
@@ -2079,13 +2171,78 @@ mod dynamic_server_tests {
         assert!(ssl_srv.ssl.is_some());
 
         for bad in [
-            vec!["s3", "127.0.0.1:8080", "check"],
-            vec!["s3", "127.0.0.1:8080", "track", "be/s1"],
-            vec!["s3", "127.0.0.1:8080", "agent-check"],
+            vec!["s3", "127.0.0.1:8080", "healthcheck", "hc1"],
+            vec!["s3", "127.0.0.1:8080", "check-reuse-pool"],
+            vec!["s3", "127.0.0.1:8080", "check-pool-conn-name", "p1"],
         ] {
             let err = parse_dynamic_server("be", &bad).unwrap_err();
-            assert!(err.contains("is not yet supported for dynamic server"), "expected S5d deferral, got: {err}");
+            assert!(err.contains("is not supported for dynamic server"), "expected refusal, got: {err}");
         }
+
+        let err_chk_trk = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "check", "track", "be/s1"]).unwrap_err();
+        assert_eq!(err_chk_trk, "unable to enable checks and tracking at the same time!");
+
+        let err_ag_noport = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "agent-check"]).unwrap_err();
+        assert!(err_ag_noport.contains("does not have agent port"), "got: {err_ag_noport}");
+
+        let (chk_srv, chk_ex) = parse_dynamic_server(
+            "be",
+            &[
+                "s_chk",
+                "127.0.0.1:8080",
+                "check",
+                "inter", "200ms",
+                "fastinter", "100ms",
+                "downinter", "300ms",
+                "rise", "2",
+                "fall", "3",
+                "port", "9090",
+                "addr", "127.0.0.2",
+                "observe", "layer7",
+                "error-limit", "5",
+                "on-error", "mark-down",
+                "check-ssl",
+                "verify", "none",
+                "check-sni", "chk.local",
+                "no-check-sni-auto",
+                "check-alpn", "http/1.1",
+                "check-proto", "h1",
+                "check-send-proxy",
+                "check-via-socks4",
+                "agent-check",
+                "agent-inter", "500ms",
+                "agent-port", "9091",
+                "agent-addr", "127.0.0.3",
+                "agent-send", "ping",
+            ],
+        )
+        .expect("s5d check + agent keywords");
+        assert!(chk_srv.check);
+        assert_eq!(chk_srv.inter, Some(std::time::Duration::from_millis(200)));
+        assert_eq!(chk_srv.fastinter_ms(), 100);
+        assert_eq!(chk_srv.downinter_ms(), 300);
+        assert_eq!(chk_srv.rise, Some(2));
+        assert_eq!(chk_srv.fall, Some(3));
+        assert_eq!(chk_srv.check_port, Some(9090));
+        assert_eq!(chk_srv.check_addr(), Some("127.0.0.2".parse().unwrap()));
+        assert_eq!(chk_srv.observe(), crate::ObserveMode::Layer7);
+        assert_eq!(chk_srv.error_limit(), 5);
+        assert_eq!(chk_srv.on_error(), crate::OnErrorMode::MarkDown);
+        assert_eq!(chk_srv.check_proto, Some("h1"));
+        assert!(chk_srv.check_send_proxy());
+        assert_eq!(chk_ex.check_via_socks4, vec![0]);
+        assert_eq!(chk_ex.agent_checks.len(), 1);
+        assert!(chk_ex.agent_checks[0].1.enabled);
+        assert_eq!(chk_ex.agent_checks[0].1.port, Some(9091));
+        assert_eq!(chk_ex.agent_checks[0].1.send.as_deref(), Some("ping"));
+        let ssl_cfg = chk_srv.ssl.as_deref().expect("ssl");
+        assert_eq!(ssl_cfg.check_ssl, Some(true));
+        assert_eq!(ssl_cfg.check_sni.as_deref(), Some("chk.local"));
+        assert!(ssl_cfg.no_check_sni_auto);
+        assert_eq!(ssl_cfg.check_alpn, vec!["http/1.1".to_string()]);
+
+        let (trk_srv, _) = parse_dynamic_server("be", &["s_trk", "127.0.0.1:8080", "track", "be/s1"]).expect("track");
+        assert_eq!(trk_srv.track.as_deref(), Some("be/s1"));
 
         let err_from = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "from", "tmpl"]).unwrap_err();
         assert!(err_from.contains("'from'"), "unexpected error: {err_from}");

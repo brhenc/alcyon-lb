@@ -16,6 +16,14 @@ use crate::check::ServerStatus;
 use crate::srvlog::{Cause, Kind};
 use crate::engine::Proxy;
 
+static NEXT_TRACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Returns a strictly increasing creation sequence number for tracker ordering (newest first).
+#[must_use]
+pub fn next_track_seq() -> u64 {
+    NEXT_TRACK_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What a tracking server follows.
 #[derive(Debug)]
 pub struct Track {
@@ -25,6 +33,114 @@ pub struct Track {
     pub label: String,
     /// The state the operator forced on this server: `Up` for none, `Maint` or `Drain`.
     pub own: AtomicU8,
+    /// Monotonic sequence assigned when attached/created so notifications run newest-first.
+    pub seq: u64,
+}
+
+/// Key/retirement interface shared by [`ServerCheckState`] and [`AgentCheckState`] for [`CheckIndex`].
+pub trait CheckKey {
+    fn key(&self) -> (usize, usize);
+    fn is_retired(&self) -> bool;
+}
+
+impl CheckKey for crate::check::ServerCheckState {
+    fn key(&self) -> (usize, usize) {
+        (self.proxy(), self.server())
+    }
+    fn is_retired(&self) -> bool {
+        self.last_status_code == "RETIRED"
+    }
+}
+
+impl CheckKey for crate::agent_check::AgentCheckState {
+    fn key(&self) -> (usize, usize) {
+        (self.proxy(), self.server())
+    }
+    fn is_retired(&self) -> bool {
+        self.last_status_code == "RETIRED"
+    }
+}
+
+/// Zero-overhead index for startup-sorted checks/agent-checks plus O(1) dynamic lookup & slot reuse.
+#[derive(Debug, Default)]
+pub struct CheckIndex {
+    sorted_len: usize,
+    by_key: std::collections::HashMap<(u32, u32), u32>,
+    free: Vec<usize>,
+}
+
+impl CheckIndex {
+    #[must_use]
+    pub fn from_sorted(sorted_len: usize) -> Self {
+        Self {
+            sorted_len,
+            by_key: std::collections::HashMap::new(),
+            free: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn get<T: CheckKey>(&self, p: usize, s: usize, entries: &[T]) -> Option<usize> {
+        if !self.by_key.is_empty() {
+            if let (Ok(p32), Ok(s32)) = (u32::try_from(p), u32::try_from(s)) {
+                if let Some(&i) = self.by_key.get(&(p32, s32)) {
+                    let idx = i as usize;
+                    if entries.get(idx).is_some_and(|e| !e.is_retired()) {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        if self.sorted_len > 0 {
+            let prefix = &entries[..self.sorted_len.min(entries.len())];
+            let i = prefix.partition_point(|e| e.key() < (p, s));
+            if let Some(e) = prefix.get(i) {
+                if e.key() == (p, s) && !e.is_retired() {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn alloc_slot<T: CheckKey>(&mut self, entries: &mut Vec<T>, item: T) -> usize {
+        let key = item.key();
+        let idx = if let Some(free) = self.free.pop() {
+            if free < self.sorted_len {
+                // Rare: reusing a deleted static slot invalidates prefix sort order; promote once.
+                let limit = std::mem::take(&mut self.sorted_len).min(entries.len());
+                for (i, e) in entries[..limit].iter().enumerate() {
+                    if i != free && !e.is_retired() {
+                        let (ep, es) = e.key();
+                        if let (Ok(p32), Ok(s32), Ok(i32)) = (u32::try_from(ep), u32::try_from(es), u32::try_from(i)) {
+                            self.by_key.insert((p32, s32), i32);
+                        }
+                    }
+                }
+            }
+            entries[free] = item;
+            free
+        } else {
+            entries.push(item);
+            entries.len() - 1
+        };
+        if let (Ok(p32), Ok(s32), Ok(i32)) = (u32::try_from(key.0), u32::try_from(key.1), u32::try_from(idx)) {
+            self.by_key.insert((p32, s32), i32);
+        }
+        idx
+    }
+
+    pub fn remove<T: CheckKey>(&mut self, p: usize, s: usize, entries: &[T]) -> Option<usize> {
+        let idx = self.get(p, s, entries)?;
+        if let (Ok(p32), Ok(s32)) = (u32::try_from(p), u32::try_from(s)) {
+            self.by_key.remove(&(p32, s32));
+        }
+        Some(idx)
+    }
+
+    pub fn push_free(&mut self, idx: usize) {
+        self.free.push(idx);
+    }
 }
 
 /// The state of a tracker whose own forced state is `own` and whose target is `target`.
@@ -53,8 +169,9 @@ fn load(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usize) -
 
 /// Recomputes every server that tracks `(p, s)`, and those that track them. A chain cannot
 /// loop: the load refuses it.
-fn propagate(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usize) {
+fn propagate(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usize, log_kind: Option<Kind>) {
     let state = load(proxies, p, s);
+    let mut targets: Vec<(usize, usize, u64)> = Vec::new();
     for (q, px) in proxies.iter().enumerate() {
         let Some(tracks) = px.srv_set().tracks() else { continue };
         for (t, tr) in tracks.iter().enumerate() {
@@ -64,14 +181,60 @@ fn propagate(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usi
             }
             // The tracker was deleted at runtime (`del server`): its slot is empty and its
             // state no longer exists, so it is out of the chain.
-            let Some(tkr) = px.srv_set().at(t) else { continue };
-            let own = ServerStatus::from(tr.own.load(Ordering::Relaxed));
-            tkr.store_status_unless_retiring(combine(own, state) as u8);
-            px.fwrr.changed();
-            px.chash.changed();
-            propagate(proxies, q, t);
+            if px.srv_set().at(t).is_some() {
+                targets.push((q, t, tr.seq));
+            }
         }
     }
+    if targets.is_empty() {
+        return;
+    }
+    targets.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+    for (q, t, _) in targets {
+        let px = &proxies[q];
+        let Some(tr) = px.srv_set().track(t) else { continue };
+        let Some(tkr) = px.srv_set().at(t) else { continue };
+        let before = tkr.raw_status().unwrap_or(0);
+        let own = ServerStatus::from(tr.own.load(Ordering::Relaxed));
+        tkr.store_status_unless_retiring(combine(own, state) as u8);
+        px.fwrr.changed();
+        px.chash.changed();
+        let after = tkr.raw_status().unwrap_or(0);
+        if let Some(kind) = log_kind {
+            record_state_change(proxies, q, t, before, after, kind, Cause::Track(&tr.label));
+        }
+        propagate(proxies, q, t, log_kind);
+    }
+}
+
+fn record_state_change(
+    proxies: &(impl crate::table::ProxyList + ?Sized),
+    p: usize,
+    s: usize,
+    before: u8,
+    after: u8,
+    kind: Kind,
+    cause: Cause<'_>,
+) {
+    if before == after {
+        return;
+    }
+    let px = &proxies[p];
+    let down_of = |v: u8| ServerStatus::from(v) == ServerStatus::Down;
+    let (was_down, down) = (down_of(before), down_of(after));
+    if let Some(c) = px.srv_counters(s) {
+        c.state_changed(was_down, down);
+    }
+    let pc = px.txn_counters();
+    // The backend is down when no server of it is up; its own `lastchg`, `downtime` and
+    // `chkdown` move when that flips (measured: `disable server` on the only server
+    // turns the backend `DOWN`, `chkdown` 1).
+    let be_down = !px.srv_set().any_up();
+    let was_be_down = pc.be.down_since.load(Ordering::Relaxed) != 0;
+    if be_down != was_be_down {
+        pc.be.state_changed(was_be_down, be_down);
+    }
+    crate::srvlog::note(proxies, p, s, before, after, kind, cause, be_down && !was_be_down);
 }
 
 /// Sets the state of server `s` of proxy `p`: a check's verdict, or what an operator asked.
@@ -88,30 +251,6 @@ pub fn set_status(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s
 pub fn set_raw(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usize, raw: u8, kind: Kind, cause: Cause<'_>) {
     let status_of = || proxies.get(p).and_then(|px| px.srv_set().at(s)).and_then(|v| v.raw_status()).unwrap_or(0);
     let before = status_of();
-    set_status_inner(proxies, p, s, raw);
-    // `lastchg`, `downtime` and `chkdown` of `show stat` follow the server's state.
-    let after = status_of();
-    if before != after {
-        let px = &proxies[p];
-        let down_of = |v: u8| ServerStatus::from(v) == ServerStatus::Down;
-        let (was_down, down) = (down_of(before), down_of(after));
-        if let Some(c) = px.srv_counters(s) {
-            c.state_changed(was_down, down);
-        }
-        let pc = px.txn_counters();
-        // The backend is down when no server of it is up; its own `lastchg`, `downtime` and
-        // `chkdown` move when that flips (measured: `disable server` on the only server
-        // turns the backend `DOWN`, `chkdown` 1).
-        let be_down = !px.srv_set().any_up();
-        let was_be_down = pc.be.down_since.load(Ordering::Relaxed) != 0;
-        if be_down != was_be_down {
-            pc.be.state_changed(was_be_down, be_down);
-        }
-        crate::srvlog::note(proxies, p, s, before, after, kind, cause, be_down && !was_be_down);
-    }
-}
-
-fn set_status_inner(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usize, raw: u8) {
     if let Some(tr) = track_of(proxies, p, s) {
         let st = ServerStatus::from(raw);
         tr.own.store(st as u8, Ordering::Relaxed);
@@ -125,7 +264,10 @@ fn set_status_inner(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize,
         proxies[p].fwrr.changed();
         proxies[p].chash.changed();
     }
-    propagate(proxies, p, s);
+    // `lastchg`, `downtime` and `chkdown` of `show stat` follow the server's state.
+    let after = status_of();
+    record_state_change(proxies, p, s, before, after, kind, cause);
+    propagate(proxies, p, s, Some(kind));
 }
 
 /// Resolves every `track` of the configuration into the proxies, and gives each tracker the
@@ -162,7 +304,7 @@ pub fn attach(proxies: &mut [Proxy], config: &alcyon_config::Config) {
                     let target = find(tpx, tsv)?;
                     // A server with no address (`init-addr none`) is in maintenance of its own.
                     let own = if server.disabled || proxies[p].server_rmaint(s) { ServerStatus::Maint } else { ServerStatus::Up };
-                    Some(Track { target, label: format!("{tpx}/{tsv}"), own: AtomicU8::new(own as u8) })
+                    Some(Track { target, label: format!("{tpx}/{tsv}"), own: AtomicU8::new(own as u8), seq: next_track_seq() })
                 })
                 .collect(),
         );
@@ -186,7 +328,7 @@ pub fn attach(proxies: &mut [Proxy], config: &alcyon_config::Config) {
         .filter(|&(p, s)| track_of(proxies, p, s).is_none())
         .collect();
     for (p, s) in roots {
-        propagate(proxies, p, s);
+        propagate(proxies, p, s, None);
     }
 }
 
@@ -241,7 +383,7 @@ pub fn set_admin(proxies: &(impl crate::table::ProxyList + ?Sized), checks: &mut
     let Some(px) = proxies.get(p) else { return };
     let mut ops = lock_ops(px);
     adopt(&mut ops, p, checks);
-    if let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s) {
+    if let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED") {
         c.set_admin_status(to);
         publish_view(px, c);
         set_raw(proxies, p, s, c.published(), Kind::Admin, cause);
@@ -327,9 +469,16 @@ pub fn check_view<'a>(px: &Proxy, checks: &'a [crate::check::ServerCheckState], 
     px.srv_set().checked(s).then_some(())?;
     if !checks.is_empty() {
         let i = checks.partition_point(|c| (c.proxy(), c.server()) < (p, s));
-        return checks
+        if let Some(v) = checks
             .get(i)
             .filter(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED")
+            .map(crate::check::ServerCheckState::view)
+        {
+            return Some(v);
+        }
+        return checks
+            .iter()
+            .find(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED")
             .map(crate::check::ServerCheckState::view);
     }
     let views = px.txn_counters().check_views.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -389,7 +538,7 @@ fn adopt(ops: &mut Vec<(u32, CheckOp)>, p: usize, checks: &mut [crate::check::Se
     }
     let before = ops.len();
     ops.retain(|&(s, op)| {
-        let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s as usize) else {
+        let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s as usize && c.last_status_code != "RETIRED") else {
             return true;
         };
         match op {
@@ -429,7 +578,7 @@ pub fn adopt_pending(proxies: &(impl crate::table::ProxyList + ?Sized), checks: 
             let had = !ops.is_empty();
             adopt(&mut ops, p, checks);
             if had {
-                for c in checks.iter().filter(|c| c.proxy() == p) {
+                for c in checks.iter().filter(|c| c.proxy() == p && c.last_status_code != "RETIRED") {
                     publish_view(px, c);
                     if c.enabled && px.srv_set().at(c.server()).is_some() {
                         set_raw(proxies, p, c.server(), c.published(), Kind::Op, Cause::Check(c));
@@ -450,7 +599,7 @@ pub fn set_check_enabled(proxies: &(impl crate::table::ProxyList + ?Sized), chec
     let Some(px) = proxies.get(p) else { return false };
     let mut ops = lock_ops(px);
     adopt(&mut ops, p, checks);
-    if let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s) {
+    if let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED") {
         c.enabled = enabled;
         if enabled {
             c.next_check = now;
@@ -491,7 +640,7 @@ pub fn apply_health(proxies: &(impl crate::table::ProxyList + ?Sized), checks: &
     let Some(px) = proxies.get(p) else { return };
     let mut ops = lock_ops(px);
     adopt(&mut ops, p, checks);
-    if let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s) {
+    if let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED") {
         c.set_health(up);
         publish_view(px, c);
         set_raw(proxies, p, s, c.published(), Kind::Op, cause);
@@ -653,6 +802,46 @@ mod tests {
         assert!(c1.enabled);
         assert_eq!(c1.next_check, alcyon_sched::Tick(7));
         drop(lines(&proxies));
+    }
+
+    #[test]
+    fn check_index_static_prefix_dynamic_and_retired_static_reuse() {
+        let c = "defaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1 check\n    server s2 127.0.0.1:2 check\n    server s3 127.0.0.1:3 check\n";
+        let config = alcyon_config::parse_str(c).expect("config");
+        let proxies = crate::engine::Engine::build_shared_state(&config).expect("proxies");
+        let p = proxies.iter().position(|x| x.name == "b").expect("b");
+        let mk = |s: usize| {
+            let cfg = proxies[p].srv_set().at(s).and_then(|v| v.check_config().cloned()).expect("check");
+            ServerCheckState::new(p, s, proxies[p].srv_set().at(s).and_then(|v| v.addr()).expect("addr"), cfg, alcyon_sched::Tick(1))
+        };
+        let mut checks = vec![mk(0), mk(1)];
+        let mut idx = CheckIndex::from_sorted(2);
+        assert_eq!(idx.get(p, 0, &checks), Some(0));
+        assert_eq!(idx.get(p, 1, &checks), Some(1));
+        assert_eq!(idx.get(p, 2, &checks), None);
+
+        // Appending dynamic slots out of `(proxy, server)` order exercises both `CheckIndex`
+        // lookup and the non-prefix fallback in `check_view`.
+        let i2 = idx.alloc_slot(&mut checks, mk(2));
+        assert_eq!(i2, 2);
+        let i_extra = idx.alloc_slot(&mut checks, mk(1));
+        assert_eq!(i_extra, 3);
+        checks[1].last_status_code = "RETIRED";
+        assert_eq!(idx.get(p, 2, &checks), Some(2));
+        assert!(check_view(&proxies[p], &checks, p, 1).is_some());
+        assert!(check_view(&proxies[p], &checks, p, 2).is_some());
+        checks[1].last_status_code = "INI";
+
+        // Retiring static slot 0 and reusing it promotes the sorted prefix cleanly.
+        let r0 = idx.remove(p, 0, &checks);
+        assert_eq!(r0, Some(0));
+        checks[0].last_status_code = "RETIRED";
+        assert_eq!(idx.get(p, 0, &checks), None);
+        idx.push_free(0);
+        let reused = idx.alloc_slot(&mut checks, mk(0));
+        assert_eq!(reused, 0);
+        assert_eq!(idx.get(p, 0, &checks), Some(0));
+        assert_eq!(idx.get(p, 1, &checks), Some(1));
     }
 }
 

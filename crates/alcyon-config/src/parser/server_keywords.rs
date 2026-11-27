@@ -107,7 +107,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("agent-send", Arg::Word, CHECK),
     kw!("check-pool-conn-name", Arg::Word, Ignore("health checks reusing idle connections")),
     kw!("check-reuse-pool", Arg::None, Ignore("health checks reusing idle connections")),
-    kw!("check-send-proxy", Arg::None, CHECK),
     // `fastinter` and `downinter` are read in `server.rs` (T207) and paced in `check.rs`.
     // `socks4` and `check-via-socks4` are read in `server.rs` (T281) and driven in
     // `socks4.rs`, `engine.rs` and `check.rs`.

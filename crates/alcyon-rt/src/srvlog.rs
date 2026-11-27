@@ -33,6 +33,8 @@ pub enum Cause<'a> {
     /// The resolver: a name that does not resolve, or resolves again. It writes its own
     /// lines (`crate::resolvers`, `srv_adm_st_chg_cause`), so [`describe`] says nothing.
     Dns,
+    /// Inherited from a tracked server (`via <proxy>/<server>`).
+    Track(&'a str),
 }
 
 /// What `_srv_update_status_op` or `_srv_update_status_adm` looks at.
@@ -161,39 +163,48 @@ pub fn describe(px: &Proxy, s: usize, before: u8, after: u8, kind: Kind, cause: 
                 Cause::StateFile => out.push_str(", changed from server-state after a reload"),
                 Cause::Web | Cause::WebDisable | Cause::WebStop => out.push_str(", changed from Web interface"),
                 Cause::Dns => {}
+                Cause::Track(via) => {
+                    let _ = write!(out, " via {via}");
+                }
             }
             more(px, s, down, &mut out);
             Some((if down && !was_stopping { LogLevel::Alert } else { LogLevel::Notice }, out))
         }
         Kind::Admin => {
-            let adm_cause = match cause {
-                Cause::WebDisable => " ('disable' on stats page)",
-                Cause::WebStop => " ('stop' on stats page)",
-                _ => "",
+            let (cause_p, cause_s) = match cause {
+                Cause::WebDisable => (" ('disable' on stats page)", ""),
+                Cause::WebStop => (" ('stop' on stats page)", ""),
+                Cause::Track(via) => (" via ", via),
+                _ => ("", ""),
             };
             let drain = if a == Adm::Drain { "DRAIN" } else { "READY" };
             match (b, a) {
                 (x, Adm::Maint) if x != Adm::Maint => {
                     if down_of(before) {
-                        let _ = write!(out, " was DOWN and now enters maintenance{adm_cause}");
+                        let _ = write!(out, " was DOWN and now enters maintenance{cause_p}{cause_s}");
                         Some((LogLevel::Notice, out))
                     } else {
-                        let _ = write!(out, " is going DOWN for maintenance{adm_cause}");
+                        let _ = write!(out, " is going DOWN for maintenance{cause_p}{cause_s}");
                         more(px, s, true, &mut out);
                         Some((if was_stopping { LogLevel::Notice } else { LogLevel::Alert }, out))
                     }
                 }
                 (Adm::Maint, x) if x != Adm::Maint => {
-                    let _ = write!(out, " is {}/{drain} (leaving forced maintenance)", leaving(down_of(after)));
+                    let forced = if matches!(cause, Cause::Track(_)) { "" } else { "forced " };
+                    let _ = write!(out, " is {}/{drain} (leaving {forced}maintenance)", leaving(down_of(after)));
                     Some((LogLevel::Notice, out))
                 }
                 (Adm::Ready, Adm::Drain) => {
-                    let _ = write!(out, " enters drain state{adm_cause}");
+                    let _ = write!(out, " enters drain state{cause_p}{cause_s}");
                     more(px, s, false, &mut out);
                     Some((LogLevel::Notice, out))
                 }
                 (Adm::Drain, Adm::Ready) => {
-                    let _ = write!(out, " is {} (leaving forced drain)", leaving(down_of(after)));
+                    if let Cause::Track(via) = cause {
+                        let _ = write!(out, " is {} (leaving drain) via {via}", leaving(down_of(after)));
+                    } else {
+                        let _ = write!(out, " is {} (leaving forced drain)", leaving(down_of(after)));
+                    }
                     Some((LogLevel::Notice, out))
                 }
                 _ => None,

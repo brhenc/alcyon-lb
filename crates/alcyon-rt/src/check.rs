@@ -428,7 +428,20 @@ impl ServerCheckState {
         config: impl Into<Arc<ServerCheckConfig>>,
         now: Tick,
     ) -> Self {
-        let resolved_config = get_resolved_check_config(proxy_idx, server_idx, addr);
+        let resolved = get_resolved_check_config(proxy_idx, server_idx, addr);
+        Self::new_with_resolved(proxy_idx, server_idx, addr, config, now, resolved)
+    }
+
+    /// Creates a health check state using an explicit resolved check config (used by dynamic `add server`).
+    #[must_use]
+    pub fn new_with_resolved(
+        proxy_idx: usize,
+        server_idx: usize,
+        addr: SocketAddr,
+        config: impl Into<Arc<ServerCheckConfig>>,
+        now: Tick,
+        resolved_config: Option<Arc<ResolvedCheckConfig>>,
+    ) -> Self {
         let http_send = HttpSendFormats::shared_for(resolved_config.as_ref());
         ServerCheckState {
             proxy_idx: crate::engine::usize_to_u32(proxy_idx),
@@ -2394,6 +2407,18 @@ fn progress_tcp_steps_start(
     progress_tcp_check(check, fdtab, poller, now, 0, proxies)
 }
 
+/// Sends a PROXY protocol v1 header over a newly connected check socket (`check-send-proxy`).
+fn send_proxy_v1_header(sock: &OwnedFd, target_addr: SocketAddr) {
+    let line = format!(
+        "PROXY {} {} {} 0 {}\r\n",
+        if target_addr.is_ipv6() { "TCP6" } else { "TCP4" },
+        target_addr.ip(),
+        target_addr.ip(),
+        target_addr.port(),
+    );
+    let _ = ServerXprt::Plain.send(sock.as_fd(), line.as_bytes());
+}
+
 /// Progresses execution through TCP steps.
 #[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
 fn progress_tcp_check(
@@ -2424,7 +2449,7 @@ fn progress_tcp_check(
 
     while step_idx < steps.len() {
         match &steps[step_idx] {
-            ResolvedTcpStep::Connect { port, implicit, .. } => {
+            ResolvedTcpStep::Connect { port, send_proxy, implicit, .. } => {
                 let allow_socks4 = *implicit;
                 let target_addr =
                     SocketAddr::new(check.config.check_addr.unwrap_or(check.addr.ip()), port.unwrap_or(check.addr.port()));
@@ -2450,6 +2475,9 @@ fn progress_tcp_check(
                     fdtab.clear_ready(raw_fd, true, true);
                     let connect_res = raw::check_connect_error(sock.as_fd());
                     if let Ok(None) = connect_res {
+                        if std::mem::take(&mut check.run.pending_send_proxy) {
+                            send_proxy_v1_header(sock, target_addr);
+                        }
                         if let Some(step) = check_handshake_step(check, fdtab, poller, raw_fd, now, duration) {
                             if step.event.is_none() {
                                 check.run.sub_state = CheckSubState::TcpRunning { step_idx, send_offset, recv_buf };
@@ -2487,6 +2515,7 @@ fn progress_tcp_check(
                         let raw_fd = sock.as_raw_fd();
                         check.run.check_fd = Some(raw_fd);
                         check.run.tcp_connect_step = Some(step_idx);
+                        check.run.pending_send_proxy = *send_proxy;
                         fdtab.insert(
                             raw_fd,
                             FdState::Conn {
@@ -2503,7 +2532,7 @@ fn progress_tcp_check(
                         );
                         check.sock = Some(sock);
 
-                        if immediate {
+                        if immediate && !check.run.pending_send_proxy {
                             step_idx += 1;
                             continue;
                         }

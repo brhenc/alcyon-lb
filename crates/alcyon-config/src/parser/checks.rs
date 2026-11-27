@@ -913,7 +913,7 @@ pub(crate) fn build_resolved_http_check(
     let mut steps = Vec::new();
     let mut send_state = false;
     let mut pending_comment: Option<&String> = None;
-    let server_send_proxy = server.send_proxy || server.send_proxy_v2;
+    let server_send_proxy = server.check_send_proxy();
 
     // HAProxy adds an implicit initial connect if the ruleset does not start with one
     // (ignoring comments, send-state, and variable rules).
@@ -1070,7 +1070,7 @@ pub(crate) fn build_resolved_tcp_steps(
     if !has_connect {
         steps.push(ResolvedTcpStep::Connect {
             port: server.check_port,
-            send_proxy: server.send_proxy || server.send_proxy_v2,
+            send_proxy: server.check_send_proxy(),
             implicit: true,
             rule_port: None,
             comment: None,
@@ -1082,7 +1082,7 @@ pub(crate) fn build_resolved_tcp_steps(
             TcpCheckAction::Connect { port, send_proxy, comment } => {
                 steps.push(ResolvedTcpStep::Connect {
                     port: port.or(server.check_port),
-                    send_proxy: *send_proxy || server.send_proxy || server.send_proxy_v2,
+                    send_proxy: *send_proxy || server.check_send_proxy(),
                     implicit: false,
                     rule_port: *port,
                     comment: comment.clone(),
@@ -1144,6 +1144,66 @@ pub(crate) fn register_checks_from_config(config: &Config) {
     }
 }
 
+/// Resolves the health-check ruleset for a single server given the section's check template.
+#[must_use]
+pub fn resolve_check_for_server(
+    tmpl: Option<&crate::ast::ProxyCheckTemplate>,
+    server: &Server,
+) -> ResolvedCheckConfig {
+    match tmpl {
+        Some(t) => resolve_section_check_parts(
+            t.httpchk.as_ref(),
+            t.proto_check.as_ref(),
+            &t.http_checks,
+            &t.tcp_checks,
+            t.tcp_check,
+            server,
+        ),
+        None => resolve_section_check_parts(None, None, &[], &[], false, server),
+    }
+}
+
+fn resolve_section_check_parts(
+    httpchk: Option<&HttpChkConfig>,
+    proto_check: Option<&ProtoCheckConfig>,
+    http_checks: &[HttpCheckAction],
+    tcp_checks: &[TcpCheckAction],
+    tcp_check: bool,
+    server: &Server,
+) -> ResolvedCheckConfig {
+    if let Some(proto) = proto_check {
+        match proto {
+            ProtoCheckConfig::Redis => ResolvedCheckConfig::Redis,
+            ProtoCheckConfig::Smtp { cmd } => ResolvedCheckConfig::Smtp(cmd.clone()),
+            ProtoCheckConfig::Ldap => ResolvedCheckConfig::Ldap,
+            ProtoCheckConfig::Mysql { user, version } => ResolvedCheckConfig::Mysql {
+                user: user.clone(),
+                version: *version,
+            },
+            ProtoCheckConfig::Pgsql { user } => ResolvedCheckConfig::Pgsql {
+                user: user.clone(),
+            },
+            ProtoCheckConfig::SslHello => ResolvedCheckConfig::SslHello,
+        }
+    } else if tcp_check || !tcp_checks.is_empty() {
+        let steps = build_resolved_tcp_steps(tcp_checks, server);
+        ResolvedCheckConfig::TcpSteps(steps)
+    } else if httpchk.is_some() {
+        let chk = build_resolved_http_check(httpchk, http_checks, server);
+        ResolvedCheckConfig::Http(Box::new(chk))
+    } else if server.check_send_proxy() {
+        ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            port: server.check_port,
+            send_proxy: true,
+            implicit: true,
+            rule_port: None,
+            comment: None,
+        }])
+    } else {
+        ResolvedCheckConfig::TcpConnect
+    }
+}
+
 pub(crate) fn register_section_checks(
     proxy_idx: usize,
     httpchk: Option<&HttpChkConfig>,
@@ -1160,29 +1220,14 @@ pub(crate) fn register_section_checks(
         if !server.check {
             continue;
         }
-        let resolved = if let Some(proto) = proto_check {
-            match proto {
-                ProtoCheckConfig::Redis => ResolvedCheckConfig::Redis,
-                ProtoCheckConfig::Smtp { cmd } => ResolvedCheckConfig::Smtp(cmd.clone()),
-                ProtoCheckConfig::Ldap => ResolvedCheckConfig::Ldap,
-                ProtoCheckConfig::Mysql { user, version } => ResolvedCheckConfig::Mysql {
-                    user: user.clone(),
-                    version: *version,
-                },
-                ProtoCheckConfig::Pgsql { user } => ResolvedCheckConfig::Pgsql {
-                    user: user.clone(),
-                },
-                ProtoCheckConfig::SslHello => ResolvedCheckConfig::SslHello,
-            }
-        } else if tcp_check || !tcp_checks.is_empty() {
-            let steps = build_resolved_tcp_steps(tcp_checks, server);
-            ResolvedCheckConfig::TcpSteps(steps)
-        } else if httpchk.is_some() {
-            let chk = build_resolved_http_check(httpchk, http_checks, server);
-            ResolvedCheckConfig::Http(Box::new(chk))
-        } else {
-            ResolvedCheckConfig::TcpConnect
-        };
+        let resolved = resolve_section_check_parts(
+            httpchk,
+            proto_check,
+            http_checks,
+            tcp_checks,
+            tcp_check,
+            server,
+        );
 
         let resolved = match shared.take() {
             Some(prev) if *prev == resolved => prev,

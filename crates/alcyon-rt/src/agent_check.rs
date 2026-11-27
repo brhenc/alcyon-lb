@@ -143,6 +143,29 @@ impl AgentCheckState {
         )
     }
 
+    /// Formats the agent-check log line as `HAProxy` does under `option log-health-checks`.
+    #[must_use]
+    pub fn log_line(&self, backend: &str, server: &str) -> String {
+        let verb = if matches!(self.last_status_code, "L7OKD" | "CHECKED") {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        let (h, st) = if self.health > 0 { (1, "UP") } else { (0, "DOWN") };
+        let mut out = format!(
+            "Agent check for server {backend}/{server} {verb}, reason: {}, code: 0",
+            self.last_status_desc
+        );
+        if let Some(info) = self.last_status_info.as_deref() {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!(", info: \"{info}\""));
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(", check duration: {}ms, status: {h}/1 {st}.", self.duration_ms),
+        );
+        out
+    }
+
     fn finish_sock(
         &mut self,
         sock: OwnedFd,
@@ -220,6 +243,12 @@ pub fn step_agent_check(
     proxies: &crate::table::Table,
     checks: &mut [ServerCheckState],
 ) -> Tick {
+    if !agent.enabled {
+        retire_agent_check(agent, fdtab, poller);
+        let next = now.add(agent.inter_ms());
+        agent.next_check = next;
+        return next;
+    }
     match std::mem::replace(&mut agent.sub_state, AgentSubState::Idle) {
         AgentSubState::Idle => start_agent_check(agent, fdtab, poller, now),
         AgentSubState::Connecting { sock, start_tick } if now.0 >= agent.exp.0 => {
@@ -480,7 +509,7 @@ fn apply_agent_reply(
         if health_status.0 == "L7OKD" {
             let regular_down = checks
                 .iter()
-                .find(|c| c.proxy() == p && c.server() == s)
+                .find(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED")
                 .is_some_and(|c| c.enabled && c.health < c.config.rise);
             if !regular_down {
                 crate::track::apply_health(proxies, checks, p, s, true, crate::srvlog::Cause::Cli);

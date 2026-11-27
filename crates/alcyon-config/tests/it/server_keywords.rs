@@ -123,7 +123,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("check-proto h1", Accepts),
     ("check-proto h2", Accepts),
     ("check-reuse-pool", Accepts),
-    ("check-send-proxy", Refuses),
+    ("check-send-proxy", Accepts),
     ("check-via-socks4", Accepts),
     ("no-agent-check", Accepts),
     ("no-check", Accepts),

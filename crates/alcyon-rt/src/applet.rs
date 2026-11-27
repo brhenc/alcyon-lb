@@ -40,9 +40,22 @@ const CLI_MAX_PAYLOAD: usize = 131_070;
 const CMDLINE_TOO_BIG: &[u8] = b"The command line is too big for the buffer size. Please change 'tune.bufsize' in the configuration to use a bigger command.\n";
 
 /// Runtime context passed to CLI applet command handlers.
+/// Queued check/agent scheduler lifecycle changes requested during CLI execution on worker 0.
+pub enum PendingCheckOp {
+    SpawnCheck(usize),
+    SpawnAgent(usize),
+    RetireCheck(usize),
+    RetireAgent(usize),
+}
+
 pub struct AppletContext<'a> {
     pub proxies: &'a mut crate::engine::Proxies,
-    pub checks: &'a mut [ServerCheckState],
+    pub checks: &'a mut Vec<ServerCheckState>,
+    pub agent_checks: &'a mut Vec<crate::agent_check::AgentCheckState>,
+    pub check_index: &'a mut crate::track::CheckIndex,
+    pub agent_index: &'a mut crate::track::CheckIndex,
+    pub timer_updates: Option<&'a mut Vec<(TaskRef, Tick)>>,
+    pub pending_check_ops: Option<&'a mut Vec<PendingCheckOp>>,
     pub sessions: Option<&'a mut SessionArena>,
     pub wake_queue: Option<&'a mut Vec<TaskRef>>,
     pub start_time: Instant,
@@ -176,11 +189,15 @@ enum Pending {
         prev: u8,
         guard: RetireGuard,
     },
-    /// T637 S5b, `add server`: waiting for every worker to swap to the table carrying the
-    /// added/re-used server slot before answering `"New server registered."`.
+    /// T637 S5b/S5d, `add server`: waiting for every worker to swap to the table carrying the
+    /// added/re-used server slot before answering `"New server registered."` and spawning any
+    /// check / agent-check tasks on worker 0.
     AddServer {
         published: Arc<Gather<u64>>,
         guard: RetireGuard,
+        be: usize,
+        srv: usize,
+        resolved_check: Option<Arc<alcyon_config::ast::ResolvedCheckConfig>>,
     },
     /// T637 S6a, `del backend`: every worker's count of the backend's streams and queued
     /// requests, asked after the backend went retiring; then, with none held, every worker's
@@ -911,7 +928,11 @@ impl CliApplet {
                     let mut check_health = p.server_init_health(s_idx);
                     let mut check_state = 0;
                     
-                    if let Some(check) = ctx.checks.iter().find(|c| c.proxy() == p_idx && c.server() == s_idx && c.last_status_code != "RETIRED") {
+                    let active_check = ctx
+                        .check_index
+                        .get(p_idx, s_idx, ctx.checks)
+                        .and_then(|i| ctx.checks.get(i));
+                    if let Some(check) = active_check {
                         check_health = check.health;
                         check_port = check.config.check_port.unwrap_or(0);
                         check_addr = check.config.check_addr;
@@ -925,8 +946,9 @@ impl CliApplet {
 
                         check_status = crate::check::check_status_number(check.last_status_code);
                         check_result = crate::check::check_result_of(check.last_status_code);
-                        // CHK_ST_PAUSED while the server is in maintenance.
-                        if check.status == ServerStatus::Maint {
+                        // CHK_ST_PAUSED while the server is in maintenance (only when checks are enabled;
+                        // dynamically added checks start disabled with `srv_check_state 2`).
+                        if check.enabled && check.status == ServerStatus::Maint {
                             check_state |= 8;
                         }
                     } else if p.server_cmaint(s_idx) {
@@ -1008,6 +1030,14 @@ impl CliApplet {
             self.handle_shutdown_session(cmd["shutdown session".len()..].trim(), ctx);
         } else if cmd == "clear counters" || cmd.starts_with("clear counters ") {
             self.handle_clear_counters(cmd["clear counters".len()..].trim(), ctx);
+        } else if let Some(target) = cmd.strip_prefix("enable agent ") {
+            self.handle_set_agent_enabled(target.trim(), true, ctx);
+        } else if cmd == "enable agent" {
+            self.finish_msg("Require 'backend/server'.");
+        } else if let Some(target) = cmd.strip_prefix("disable agent ") {
+            self.handle_set_agent_enabled(target.trim(), false, ctx);
+        } else if cmd == "disable agent" {
+            self.finish_msg("Require 'backend/server'.");
         } else if let Some(target) = cmd.strip_prefix("enable health ") {
             self.handle_enable_health(target.trim(), ctx);
         } else if let Some(target) = cmd.strip_prefix("disable health ") {
@@ -1363,6 +1393,54 @@ impl CliApplet {
             px.srv_set().lowest_free_puid()
         };
         let who = format!("'server {be_name}/{sv_name}'");
+        if server.check {
+            let has_port = server.addr.port() != 0
+                || server.check_port.is_some()
+                || px
+                    .ids
+                    .check_rules
+                    .as_deref()
+                    .is_some_and(alcyon_config::ast::ProxyCheckTemplate::has_connect_port);
+            if !has_port {
+                self.finish_msg(&format!(
+                    "config: backend '{be_name}': server '{sv_name}' has neither service port nor check port nor tcp_check rule 'connect' with port information."
+                ));
+                return;
+            }
+        }
+        let track_obj = if let Some(spec) = server.track.as_deref() {
+            let (tpx_name, tsv_name) = alcyon_config::parser::tracked_target(be_name, spec);
+            let Some((tpx_idx, tpx)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == tpx_name) else {
+                self.finish_msg(&format!("unable to find required proxy '{tpx_name}' for tracking."));
+                return;
+            };
+            let Some(tsv) = tpx.srv_set().find(tsv_name) else {
+                self.finish_msg(&format!("unable to find required server '{tsv_name}' for tracking."));
+                return;
+            };
+            if tsv.is_dynamic() {
+                self.finish_msg(&format!("unable to use {tpx_name}/{tsv_name} for tracking as it is a dynamic server."));
+                return;
+            }
+            let ts_idx = tsv.index();
+            let has_check_or_track = tpx.srv_set().checked(ts_idx)
+                || tpx.server_agent_config(ts_idx).is_some_and(|a| a.enabled)
+                || tpx.srv_set().track(ts_idx).is_some();
+            if !has_check_or_track {
+                self.finish_msg(&format!(
+                    "unable to use {tpx_name}/{tsv_name} for tracking as it does not have any check nor agent enabled."
+                ));
+                return;
+            }
+            Some(crate::track::Track {
+                target: (tpx_idx, ts_idx),
+                label: format!("{tpx_name}/{tsv_name}"),
+                own: std::sync::atomic::AtomicU8::new(crate::check::ServerStatus::Maint as u8),
+                seq: crate::track::next_track_seq(),
+            })
+        } else {
+            None
+        };
         let tls = match crate::srv_tls::ServerTls::from_server(&server, px.mode == alcyon_config::Mode::Http, &who) {
             Ok(t) => t.map(Arc::new),
             Err(e) => {
@@ -1370,11 +1448,25 @@ impl CliApplet {
                 return;
             }
         };
+        let check_tls = if server.check {
+            match crate::srv_tls::CheckTls::from_server(&server, &who) {
+                Ok(t) => t.map(Arc::new),
+                Err(e) => {
+                    self.finish_msg(&e.to_string());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let resolved_check = server
+            .check
+            .then(|| Arc::new(alcyon_config::resolve_check_for_server(px.ids.check_rules.as_deref(), &server)));
         let mut next_px = px.clone();
         let mode_http = next_px.mode == alcyon_config::Mode::Http;
         let slot = next_px
             .srv_set_mut()
-            .insert_dynamic(&server, &extras, mode_http, puid, tls);
+            .insert_dynamic_with(&server, &extras, mode_http, puid, tls, check_tls, track_obj);
         if let Some(c) = next_px.srv_counters(slot) {
             c.last_chg.store(crate::statcnt::now_ms(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -1382,7 +1474,7 @@ impl CliApplet {
         // (and its updated ServerSet::len()) on every worker; answered after gather.
         let next = Arc::new(ctx.proxies.table().replace(be, next_px));
         let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
-        self.pending = Some(Pending::AddServer { published, guard });
+        self.pending = Some(Pending::AddServer { published, guard, be, srv: slot, resolved_check });
     }
 
     /// `vars_parse_cli_get_var` (src/vars.c): the CLI has no stream, so only the `proc`
@@ -2201,10 +2293,32 @@ impl CliApplet {
                 };
                 let held: u64 = held.iter().sum();
                 if held == 0 {
-                    for c in ctx.checks.iter_mut() {
-                        if c.proxy() == be && c.server() == srv {
+                    if let Some(ci) = ctx.check_index.remove(be, srv, ctx.checks) {
+                        if let Some(c) = ctx.checks.get_mut(ci) {
                             c.enabled = false;
                             c.last_status_code = "RETIRED";
+                        }
+                        if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                            ops.push(PendingCheckOp::RetireCheck(ci));
+                        }
+                    } else {
+                        for (ci, c) in ctx.checks.iter_mut().enumerate() {
+                            if c.proxy() == be && c.server() == srv {
+                                c.enabled = false;
+                                c.last_status_code = "RETIRED";
+                                if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                                    ops.push(PendingCheckOp::RetireCheck(ci));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ai) = ctx.agent_index.remove(be, srv, ctx.agent_checks) {
+                        if let Some(a) = ctx.agent_checks.get_mut(ai) {
+                            a.enabled = false;
+                            a.last_status_code = "RETIRED";
+                        }
+                        if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                            ops.push(PendingCheckOp::RetireAgent(ai));
                         }
                     }
                     let mut next_px = ctx.proxies[be].clone();
@@ -2224,10 +2338,43 @@ impl CliApplet {
                 self.finish_msg("Server still has connections attached to it, cannot remove it.");
                 true
             }
-            Pending::AddServer { published, mut guard } => {
+            Pending::AddServer { published, mut guard, be, srv, resolved_check } => {
                 if published.take().is_none() {
-                    self.pending = Some(Pending::AddServer { published, guard });
+                    self.pending = Some(Pending::AddServer { published, guard, be, srv, resolved_check });
                     return false;
+                }
+                if ctx.worker_id == 0 {
+                    if let Some(px) = ctx.proxies.get(be) {
+                        if let Some(check_cfg) = px.srv_set().check_config(srv).cloned() {
+                            let idx = crate::engine::spawn_dynamic_check(
+                                px,
+                                be,
+                                srv,
+                                check_cfg,
+                                resolved_check,
+                                ctx.checks,
+                                ctx.check_index,
+                                ctx.now,
+                            );
+                            if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                                ops.push(PendingCheckOp::SpawnCheck(idx));
+                            }
+                        }
+                        if let Some(agent_cfg) = px.server_agent_config(srv).filter(|a| a.enabled).cloned() {
+                            let idx = crate::engine::spawn_dynamic_agent(
+                                px,
+                                be,
+                                srv,
+                                agent_cfg,
+                                ctx.agent_checks,
+                                ctx.agent_index,
+                                ctx.now,
+                            );
+                            if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                                ops.push(PendingCheckOp::SpawnAgent(idx));
+                            }
+                        }
+                    }
                 }
                 guard.disarm();
                 self.finish_msg("New server registered.");
@@ -2334,58 +2481,96 @@ impl CliApplet {
         }
     }
 
-    fn handle_enable_health(&mut self, target: &str, ctx: &mut AppletContext) {
-        let (px_name, sv_name) = match target.split_once('/') {
-            Some(pair) => pair,
-            None => ("", target),
+    fn handle_set_agent_enabled(&mut self, target: &str, enabled: bool, ctx: &mut AppletContext) {
+        let Some((px_name, sv_name)) = target.split_once('/').filter(|(p, s)| !p.is_empty() && !s.is_empty()) else {
+            self.finish_msg("Require 'backend/server'.");
+            return;
         };
-        let found_px = px_name.is_empty() || ctx.proxies.iter().any(|p| p.name == px_name);
-        if !found_px {
-            self.out_buf.extend_from_slice(b"No such backend.\n\n");
-        } else if px_name.is_empty()
-            || !crate::engine::set_health_check_enabled(
-                ctx.checks,
-                ctx.proxies,
-                px_name,
-                sv_name,
-                true,
-                ctx.now,
-            )
-        {
-            self.out_buf.extend_from_slice(b"No such server.\n\n");
+        let Some((p_idx, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == px_name) else {
+            self.finish_msg("No such backend.");
+            return;
+        };
+        let Some(sv) = px.srv_set().find(sv_name) else {
+            self.finish_msg("No such server.");
+            return;
+        };
+        let s_idx = sv.index();
+        if !px.server_agent_config(s_idx).is_some_and(|a| a.enabled) {
+            if enabled {
+                self.finish_msg("Agent was not configured on this server, cannot enable.");
+            } else {
+                self.finish_msg("");
+            }
+            return;
         }
-        if self.interactive {
-            self.out_buf.extend_from_slice(b"\n> ");
-        } else {
-            self.is_done = true;
+        if let Some(idx) = ctx.agent_index.get(p_idx, s_idx, ctx.agent_checks) {
+            if let Some(agent) = ctx.agent_checks.get_mut(idx) {
+                agent.enabled = enabled;
+                if enabled {
+                    agent.next_check = ctx.now;
+                    if let Some(tu) = ctx.timer_updates.as_deref_mut() {
+                        tu.push((agent.task, ctx.now));
+                    }
+                }
+                crate::track::publish_agent_view(px, agent);
+            }
         }
+        self.finish_msg("");
+    }
+
+    fn handle_enable_health(&mut self, target: &str, ctx: &mut AppletContext) {
+        self.handle_set_health_enabled(target, true, ctx);
     }
 
     fn handle_disable_health(&mut self, target: &str, ctx: &mut AppletContext) {
+        self.handle_set_health_enabled(target, false, ctx);
+    }
+
+    fn handle_set_health_enabled(&mut self, target: &str, enabled: bool, ctx: &mut AppletContext) {
         let (px_name, sv_name) = match target.split_once('/') {
             Some(pair) => pair,
             None => ("", target),
         };
         let found_px = px_name.is_empty() || ctx.proxies.iter().any(|p| p.name == px_name);
         if !found_px {
-            self.out_buf.extend_from_slice(b"No such backend.\n\n");
-        } else if px_name.is_empty()
+            self.finish_msg("No such backend.");
+            return;
+        }
+        if px_name.is_empty()
             || !crate::engine::set_health_check_enabled(
                 ctx.checks,
                 ctx.proxies,
                 px_name,
                 sv_name,
-                false,
+                enabled,
                 ctx.now,
             )
         {
-            self.out_buf.extend_from_slice(b"No such server.\n\n");
+            self.finish_msg("No such server.");
+            return;
         }
-        if self.interactive {
-            self.out_buf.extend_from_slice(b"\n> ");
-        } else {
-            self.is_done = true;
+        if enabled {
+            if let Some((p_idx, s_idx)) = ctx
+                .proxies
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.name == px_name)
+                .and_then(|(pi, p)| p.srv_set().find(sv_name).map(|sv| (pi, sv.index())))
+            {
+                if let Some(check) = ctx
+                    .check_index
+                    .get(p_idx, s_idx, ctx.checks)
+                    .and_then(|ci| ctx.checks.get(ci))
+                {
+                    if check.task != TaskRef::NONE {
+                        if let Some(tu) = ctx.timer_updates.as_deref_mut() {
+                            tu.push((check.task, ctx.now));
+                        }
+                    }
+                }
+            }
         }
+        self.finish_msg("");
     }
 
     fn handle_set_maxconn(&mut self, rest: &str, ctx: &mut AppletContext) {
@@ -3114,7 +3299,12 @@ mod rv_d_tests {
     fn test_ctx<'a>(proxies: &'a mut crate::engine::Proxies, mailboxes: &'a Arc<Mailboxes>) -> AppletContext<'a> {
         AppletContext {
             proxies,
-            checks: &mut [],
+            checks: Box::leak(Box::new(Vec::new())),
+            agent_checks: Box::leak(Box::new(Vec::new())),
+            check_index: Box::leak(Box::new(crate::track::CheckIndex::default())),
+            agent_index: Box::leak(Box::new(crate::track::CheckIndex::default())),
+            timer_updates: None,
+            pending_check_ops: None,
             sessions: None,
             wake_queue: None,
             start_time: Instant::now(),
@@ -3149,9 +3339,18 @@ mod rv_d_tests {
         let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
         let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
         let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut checks = Vec::new();
+        let mut agent_checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let mut agent_index = crate::track::CheckIndex::default();
         let mut ctx = AppletContext {
             proxies: &mut proxies,
-            checks: &mut [],
+            checks: &mut checks,
+            agent_checks: &mut agent_checks,
+            check_index: &mut check_index,
+            agent_index: &mut agent_index,
+            timer_updates: None,
+            pending_check_ops: None,
             sessions: None,
             wake_queue: None,
             start_time: Instant::now(),
@@ -3196,9 +3395,18 @@ mod rv_d_tests {
             prev: crate::check::ServerStatus::Maint as u8,
             guard,
         };
+        let mut checks = Vec::new();
+        let mut agent_checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let mut agent_index = crate::track::CheckIndex::default();
         let mut ctx = AppletContext {
             proxies: &mut proxies,
-            checks: &mut [],
+            checks: &mut checks,
+            agent_checks: &mut agent_checks,
+            check_index: &mut check_index,
+            agent_index: &mut agent_index,
+            timer_updates: None,
+            pending_check_ops: None,
             sessions: None,
             wake_queue: None,
             start_time: Instant::now(),
