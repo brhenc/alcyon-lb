@@ -1075,6 +1075,14 @@ impl<'a> ServerSet<'a> {
         self.live().find(|s| s.name() == name)
     }
 
+    /// The slot of the server called `name`, `None` when no live server has that name. A linear
+    /// scan, as `HAProxy`'s `server_find_by_name` (`src/server.c`); it runs once per request
+    /// for a dynamic `use-server` rule whose condition matched.
+    #[must_use]
+    pub fn find_by_name(&self, name: &str) -> Option<usize> {
+        self.live().find(|s| s.name() == name).map(|s| s.index())
+    }
+
     /// The server whose `puid` is `id`.
     #[must_use]
     pub fn by_puid(&self, id: u32) -> Option<Srv<'a>> {

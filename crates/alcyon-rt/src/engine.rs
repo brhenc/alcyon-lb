@@ -11783,7 +11783,27 @@ impl EngineDispatcher<'_> {
             if !rc.cond.as_ref().is_some_and(|cond| cond.eval(&ctx.as_ctx(), &be.acls, registry)) {
                 continue;
             }
-            let Some(i) = rc.server else { continue };
+            // A rule with a log-format name builds it per request into the thread's buffer and
+            // looks the result up by name, as `process_server_rules` does (rule 8). A name that
+            // renders to the empty string, or to a server that does not exist, breaks out of the
+            // rules: the backend's load balancer runs and the remaining rules are not tried.
+            let i = match &rc.fmt {
+                Some(fmt) => {
+                    let i = crate::reuse::with_string(|name| {
+                        fmt.render_into(name, &ctx.as_ctx(), registry, None);
+                        if name.is_empty() {
+                            return None;
+                        }
+                        be.srv_set().find_by_name(name)
+                    });
+                    match i {
+                        Some(i) => i,
+                        // The rendered name was empty or named no server: break out of the rules.
+                        None => return None,
+                    }
+                }
+                None => rc.server.expect("a static use-server rule resolves its server at load"),
+            };
             let st = be.srv_set().status_cell(i).map_or(ServerStatus::Down, |s| ServerStatus::from(s.load(Ordering::Relaxed)));
             if !matches!(st, ServerStatus::Down | ServerStatus::Maint) {
                 return Some(i);
