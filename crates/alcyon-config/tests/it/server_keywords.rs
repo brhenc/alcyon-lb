@@ -123,7 +123,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("check-proto h1", Accepts),
     ("check-proto h2", Accepts),
     ("check-reuse-pool", Accepts),
-    ("check-send-proxy", Refuses),
+    ("check-send-proxy", Accepts),
     ("check-via-socks4", Accepts),
     ("no-agent-check", Accepts),
     ("no-check", Accepts),
@@ -329,8 +329,8 @@ fn proto_values() {
 #[test]
 fn default_server_settings_are_inherited_and_no_keywords_clear_them() {
     let cfg = parse_str(&format!(
-        "{DEFAULTS}backend b\n  default-server check send-proxy send-proxy-v2 weight 7 backup\n  \
-         server s1 127.0.0.1:8080\n  server s2 127.0.0.1:8081 no-check no-send-proxy no-send-proxy-v2 no-backup\n"
+        "{DEFAULTS}backend b\n  default-server check send-proxy send-proxy-v2 check-send-proxy weight 7 backup\n  \
+         server s1 127.0.0.1:8080\n  server s2 127.0.0.1:8081 no-check no-send-proxy no-send-proxy-v2 no-check-send-proxy no-backup\n"
     ))
     .expect("HAProxy loads this");
     let (s1, s2) = (&cfg.backends[0].servers[0], &cfg.backends[0].servers[1]);
@@ -341,6 +341,8 @@ fn default_server_settings_are_inherited_and_no_keywords_clear_them() {
     assert!(!s2.send_proxy_v2, "no-send-proxy-v2");
     assert!(!s2.backup, "no-backup");
     assert_eq!(s2.weight, Some(7));
+    assert!(s1.check_send_proxy, "check-send-proxy is inherited");
+    assert!(!s2.check_send_proxy, "no-check-send-proxy clears the inherited setting");
 }
 
 #[test]

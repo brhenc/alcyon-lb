@@ -156,7 +156,9 @@ pub enum ProtoCheckConfig {
 /// Fully resolved health check configuration for a backend server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedCheckConfig {
-    TcpConnect,
+    /// A plain connect: `send_proxy` is the server's `check-send-proxy`, which makes the
+    /// check send a PROXY protocol v1 header right after connecting.
+    TcpConnect { send_proxy: bool },
     Http(Box<ResolvedHttpCheck>),
     TcpSteps(Vec<ResolvedTcpStep>),
     Redis,
