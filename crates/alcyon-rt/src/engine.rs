@@ -1498,6 +1498,12 @@ impl RateCtr {
         Self { head: AtomicU64::new(0), prev: AtomicU32::new(0) }
     }
 
+    /// Resets the rate counter (slot re-use).
+    pub fn reset(&self) {
+        self.head.store(0, Ordering::Relaxed);
+        self.prev.store(0, Ordering::Relaxed);
+    }
+
     /// Milliseconds since the first call; never 0, which marks a counter nothing was counted in.
     fn now() -> u32 {
         // Wraps after 49 days, as `HAProxy`'s ticks do; every comparison is a wrapping difference.
@@ -5957,6 +5963,14 @@ fn init_global_vars(global: Option<&alcyon_config::GlobalSection>) {
     }
 }
 
+static SSL_SERVER_VERIFY_NONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the loaded configuration set `global ssl-server-verify none`.
+#[must_use]
+pub fn ssl_server_verify_none() -> bool {
+    SSL_SERVER_VERIFY_NONE.load(Ordering::Relaxed)
+}
+
 impl Engine {
     /// Constructs an `Engine` configured from the given parsed config.
     ///
@@ -5968,6 +5982,10 @@ impl Engine {
     pub fn build_shared_state(config: &Config) -> io::Result<Proxies> {
     // T460: before any TLS configuration (server lines here, binds in `new_worker`) is built.
     crate::crypto_provider::apply(config)?;
+    SSL_SERVER_VERIFY_NONE.store(
+        config.global.as_ref().and_then(|g| g.ssl_server_verify) == Some(alcyon_config::SslVerify::None),
+        Ordering::Relaxed,
+    );
     // Expressions and ACL files compiled for a previous configuration are not reused.
     alcyon_sample::expr::new_generation();
     // The clock of `lastchg` and `lastsess` (`show stat`) starts with the proxies.
@@ -6576,10 +6594,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // T637 S2: the table every later event of this worker reads; the reply tells the
                 // publisher that no event of this worker reads an older one.
                 crate::mailbox::Msg::Table(t, g) => {
-                    g.reply(wid, t.epoch());
+                    let epoch = t.epoch();
                     self.has_observe = t.iter().any(|p| p.has_observe);
                     self.any_set_nice = any_proxy_set_nice(&t);
                     self.proxies = Proxies::from_table(t);
+                    g.reply(wid, epoch);
                 }
                 crate::mailbox::Msg::Shutdown(f, g) => {
                     let mut wake = Vec::new();
@@ -17463,7 +17482,11 @@ impl EngineDispatcher<'_> {
             let check = &mut self.checks[check_idx];
             let now = self.now;
             // T658: `del server` emptied the slot; free the task (`srv_drop` does in HAProxy).
-            if self.proxies.get(check.proxy()).is_some_and(|px| px.srv_set().at(check.server()).is_none()) {
+            if check.last_status_code == "RETIRED"
+                || self.proxies.get(check.proxy()).is_some_and(|px| {
+                    px.srv_set().at(check.server()).is_none() || !px.srv_set().checked(check.server())
+                })
+            {
                 check::retire_check(check, self.fdtab, self.poller);
                 return Outcome::Done;
             }
@@ -17514,7 +17537,10 @@ impl EngineDispatcher<'_> {
     fn step_agent_check(&mut self, idx: usize) -> Outcome {
         let Some(agent) = self.agent_checks.get_mut(idx) else { return Outcome::Done };
         // T658: `del server` emptied the slot; free the task.
-        if self.proxies.get(agent.proxy()).is_some_and(|px| px.srv_set().at(agent.server()).is_none()) {
+        if self.proxies.get(agent.proxy()).is_some_and(|px| {
+            px.srv_set().at(agent.server()).is_none()
+                || px.server_agent_config(agent.server()).is_none_or(|a| !a.enabled)
+        }) {
             crate::agent_check::retire_agent_check(agent, self.fdtab, self.poller);
             return Outcome::Done;
         }

@@ -170,6 +170,11 @@ impl ServerWeights {
         Self::store_current(a, w);
         true
     }
+
+    /// Resets both initial and current weight of server `idx` (slot re-use).
+    pub fn reset(&self, idx: usize, w: u32) -> bool {
+        self.0.set(idx, Self::pack(w))
+    }
 }
 
 impl FromIterator<u32> for ServerWeights {

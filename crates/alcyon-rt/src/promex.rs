@@ -340,12 +340,12 @@ fn produce(cur: &mut Cursor, c: &Ctx<'_>, q: &Query<'_>, info: &crate::stats::In
                             }
                         }
                         Kind::Server => {
-                            if (cur.s as usize) < px.srv_set().len() {
-                                let s = cur.s as usize;
+                            if (cur.s as usize) < px.srv_set().listing_len() {
+                                let pos = cur.s as usize;
                                 cur.s += 1;
-                                // T652: a deleted slot (its name is `""`) is no server: skipped,
+                                // T652: a deleted slot is no server: skipped,
                                 // as `StatCursor` does, not listed and not the end of the scrape.
-                                if px.srv_set().at(s).is_some() {
+                                if let Some(s) = px.srv_set().listing_slot(pos).filter(|&s| px.srv_set().at(s).is_some()) {
                                     found = Some((p_idx, s));
                                     break;
                                 }

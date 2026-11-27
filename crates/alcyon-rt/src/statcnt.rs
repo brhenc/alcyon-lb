@@ -268,11 +268,10 @@ impl<'a> Rows<'a> for OwnRows<'a> {
     }
     #[inline]
     fn row(self, p: &'a crate::engine::Proxy, k: usize) -> Option<&'a HotRow> {
-        // `k` is in the proxy's span: its servers are the ones the table was made for (the
-        // shared sets answer `None` past them, which the callers never ask). Out of the slab,
-        // `None`; never another thread's memory.
         let &(base, len) = self.spans.get(p.id as usize)?;
-        debug_assert!(k < len as usize, "row {k} of a proxy of {len}");
+        if k >= len as usize {
+            return None;
+        }
         self.rows.get(base as usize + k)
     }
     #[inline]
@@ -374,6 +373,17 @@ impl TxnCounters {
             t.store(0, Ordering::Relaxed);
         }
         self.clear_max();
+    }
+
+    /// Zeroes all counters and state-history timestamps for slot re-use (`add server`, P1).
+    pub fn clear_for_reuse(&self) {
+        self.clear();
+        self.hot.last_sess.store(0, Ordering::Relaxed);
+        self.hot.sess_rate.reset();
+        self.chkdown.store(0, Ordering::Relaxed);
+        self.last_chg.store(0, Ordering::Relaxed);
+        self.down_since.store(0, Ordering::Relaxed);
+        self.downtime_ms.store(0, Ordering::Relaxed);
     }
 }
 
@@ -554,9 +564,10 @@ impl CounterTable {
     /// every slab until each owner has zeroed its copy (which the owner does before it next
     /// writes); the proxies' [`Self::epochs`] and the other rows are untouched.
     pub fn clear_row(&self, p: usize, k: usize) {
-        debug_assert!(p < self.spans.len(), "proxy {p} of a table of {}", self.spans.len());
-        let (base, n) = self.spans[p];
-        debug_assert!(k < n as usize, "row {k} of a proxy of {n}");
+        let Some(&(base, n)) = self.spans.get(p) else { return };
+        if k >= n as usize {
+            return;
+        }
         self.row_epochs[base as usize + k].fetch_add(1, Ordering::Relaxed);
         self.cleared.fetch_add(1, Ordering::Release);
     }
@@ -565,13 +576,11 @@ impl CounterTable {
     /// slab's maxima of the proxy are current; a slab whose totals were cleared since it last
     /// wrote them is left out. The session rate is not cleared: it is in `rate` of every slab.
     fn each(&self, p: usize, k: usize, mut f: impl FnMut(&HotRow, bool, bool)) {
-        // `p` is in range as in [`Self::clear`].
-        debug_assert!(p < self.spans.len(), "proxy {p} of a table of {}", self.spans.len());
-        // Every proxy has a frontend and a backend row whatever its sections, and the readers
-        // ask for servers below `servers.len()` (`show stat`, the stats page, Prometheus), the
-        // count the span was made with (Alcyon has no `add server`).
-        let ((base, n), epoch) = (self.spans[p], &self.epochs[p]);
-        debug_assert!(k < n as usize, "row {k} of a proxy of {n}");
+        let Some(&(base, n)) = self.spans.get(p) else { return };
+        if k >= n as usize {
+            return;
+        }
+        let epoch = &self.epochs[p];
         let at = base as usize + k;
         let want = epoch.load(Ordering::Relaxed);
         let row_want = self.row_epochs[at].load(Ordering::Relaxed);
@@ -787,4 +796,21 @@ mod tests {
         assert!(t.slabs[1].get().is_none() && t.slabs.get(5).is_none());
     }
 
+    #[test]
+    fn out_of_range_dynamic_slot_counter_queries_are_safe_noops() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend b\n").expect("cfg");
+        let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let mut t = CounterTable::new(std::slice::from_ref(&proxies[0]), 1);
+        t.start_worker(0).expect("slab");
+        let slab = t.slabs[0].get().expect("slab");
+        let own = OwnRows { spans: &t.spans, rows: &slab.rows };
+        assert!(own.row(&proxies[0], 4).is_none());
+        t.clear_row(0, 4);
+        t.clear_row(0, 0);
+        let mut visited = 0;
+        t.each(0, 4, |_, _, _| visited += 1);
+        assert_eq!(visited, 0);
+        t.each(0, 0, |_, _, _| visited += 1);
+        assert_eq!(visited, 1);
+    }
 }
