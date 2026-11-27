@@ -336,11 +336,12 @@ fn json_tags_value(out: &mut String, tags: &str, ty: &str, value: &str) {
 /// that does not apply to the object.
 pub(crate) fn emit_stat_row(out: &mut String, fields: &[String], fmt: StatFormat) {
     let col = |name: &str| STAT_FIELDS.iter().position(|f| *f == name).and_then(|i| fields.get(i)).map_or("", String::as_str);
-    // `stats.rs` writes frontend (0), backend (1) and server (2) rows; Alcyon has no
-    // listener rows (`option socket-stats`, type 3).
+    // `stats.rs` writes frontend (0), backend (1), server (2) and listener (3,
+    // `option socket-stats`) rows; the object letter and name follow the type.
     let (obj, obj_name) = match col("type") {
         "0" => ('F', "Frontend"),
         "2" => ('S', "Server"),
+        "3" => ('L', "Listener"),
         _ => ('B', "Backend"),
     };
     let (iid, sid) = (col("iid"), col("sid"));

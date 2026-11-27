@@ -113,6 +113,7 @@ pub(crate) fn parse_listen_header(
         persist: defaults.is_some_and(|d| d.persist),
         checkcache: defaults.is_some_and(|d| d.checkcache),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
+        socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         cliexp: Vec::new(),
@@ -221,6 +222,7 @@ pub(crate) fn parse_frontend_header(
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
+        socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
         log_opts: defaults.map_or(0, |d| d.log_opts),
@@ -1259,6 +1261,7 @@ pub(crate) fn parse_option_listen(
         "checkcache" => proxy.checkcache = true,
         "http-keep-alive" => proxy.http_mode = HttpMode::KeepAlive,
         "dontlognull" => proxy.dontlognull = true,
+        "socket-stats" => proxy.socket_stats = true,
         "http-ignore-probes" => proxy.http_ignore_probes = true,
         "h1-case-adjust-bogus-client" => proxy.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => proxy.h1_adjust |= crate::ast::H1_ADJ_SERVER,
@@ -1327,6 +1330,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "dontlognull" {
         fe.dontlognull = true;
+        return Ok(());
+    }
+    if tokens[1].text == "socket-stats" {
+        fe.socket_stats = true;
         return Ok(());
     }
     if tokens[1].text == "http-ignore-probes" {
@@ -1426,6 +1433,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("persist") => proxy.persist = false,
         Some("checkcache") => proxy.checkcache = false,
         Some("dontlognull") => proxy.dontlognull = false,
+        Some("socket-stats") => proxy.socket_stats = false,
         Some("http-ignore-probes") => proxy.http_ignore_probes = false,
         Some("h1-case-adjust-bogus-client") => proxy.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => proxy.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
@@ -1456,6 +1464,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("http-server-close") if fe.http_mode == HttpMode::ServerClose => fe.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if fe.http_mode == HttpMode::Close => fe.http_mode = HttpMode::KeepAlive,
         Some("dontlognull") => fe.dontlognull = false,
+        Some("socket-stats") => fe.socket_stats = false,
         Some("http-ignore-probes") => fe.http_ignore_probes = false,
         Some("h1-case-adjust-bogus-client") => fe.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("http-drop-response-trailers") => fe.h1_adjust &= !crate::ast::H1_DROP_RES_TRAILERS,
