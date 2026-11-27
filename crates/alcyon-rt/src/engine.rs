@@ -187,6 +187,21 @@ impl DenseIdx {
         let e = *self.offs.get(srv.0 + 1)? as usize;
         (srv.1 < e - b).then_some(b + srv.1)
     }
+
+    /// Number of configured slots for backend `be`.
+    #[inline]
+    fn be_len(&self, be: usize) -> Option<usize> {
+        let b = *self.offs.get(be)? as usize;
+        let e = *self.offs.get(be + 1)? as usize;
+        Some(e - b)
+    }
+
+    /// Offset past the configured range for a dynamically added server on a known backend.
+    #[inline]
+    fn added_offset(&self, srv: (usize, usize)) -> Option<usize> {
+        let len = self.be_len(srv.0)?;
+        srv.1.checked_sub(len)
+    }
 }
 
 /// What a server keeps idle in one worker. `HAProxy` has two lists: a connection that has
@@ -222,6 +237,8 @@ struct WorkerPool {
     dense: Option<Arc<DenseIdx>>,
     /// Per covered server, the position of its lists in `slab` (`u32::MAX`: none yet).
     slot: Vec<u32>,
+    /// Per backend, `slab` indices for dynamically added servers (`srv >= base_len`), grown only when kept.
+    added_slots: Vec<Vec<u32>>,
     /// The lists of the covered servers that have had a connection, made on first use.
     slab: Vec<((usize, usize), SrvIdle)>,
     /// Connections in all lists: a session whose server connection has the pool to itself
@@ -240,9 +257,15 @@ impl WorkerPool {
     /// Server `srv`'s lists, if it has any: by index, hashed only for a server the pool was
     /// not sized for.
     fn srv_mut(&mut self, srv: (usize, usize)) -> Option<&mut SrvIdle> {
-        if let Some(i) = self.dense.as_ref().and_then(|d| d.at(srv)) {
-            let k = *self.slot.get(i)?;
-            return self.slab.get_mut(k as usize).map(|e| &mut e.1);
+        if let Some(d) = self.dense.as_ref() {
+            if let Some(i) = d.at(srv) {
+                let k = *self.slot.get(i)?;
+                return self.slab.get_mut(k as usize).map(|e| &mut e.1);
+            }
+            if let Some(off) = d.added_offset(srv) {
+                let k = *self.added_slots.get(srv.0)?.get(off)?;
+                return self.slab.get_mut(k as usize).map(|e| &mut e.1);
+            }
         }
         alcyon_sample::work::note(alcyon_sample::work::Op::IdleHash, 1);
         self.servers.get_mut(&srv)
@@ -250,16 +273,41 @@ impl WorkerPool {
 
     /// Server `srv`'s lists, made if it has none ([`server_entry`]).
     fn srv_entry(&mut self, srv: (usize, usize)) -> Option<&mut SrvIdle> {
-        if let Some(i) = self.dense.as_ref().and_then(|d| d.at(srv)) {
-            let k = *self.slot.get(i)?;
-            if k != u32::MAX {
-                return self.slab.get_mut(k as usize).map(|e| &mut e.1);
+        if let Some(d) = self.dense.as_ref() {
+            if let Some(i) = d.at(srv) {
+                let k = *self.slot.get(i)?;
+                if k != u32::MAX {
+                    return self.slab.get_mut(k as usize).map(|e| &mut e.1);
+                }
+                // Bounded like `server_entry`: no list when the memory is not there.
+                self.slab.try_reserve(1).ok()?;
+                self.slot[i] = u32::try_from(self.slab.len()).ok()?;
+                self.slab.push((srv, SrvIdle::default()));
+                return self.slab.last_mut().map(|e| &mut e.1);
             }
-            // Bounded like `server_entry`: no list when the memory is not there.
-            self.slab.try_reserve(1).ok()?;
-            self.slot[i] = u32::try_from(self.slab.len()).ok()?;
-            self.slab.push((srv, SrvIdle::default()));
-            return self.slab.last_mut().map(|e| &mut e.1);
+            if let Some(off) = d.added_offset(srv) {
+                if off < 65_536 {
+                    if self.added_slots.len() <= srv.0 {
+                        let need = srv.0 + 1 - self.added_slots.len();
+                        self.added_slots.try_reserve(need).ok()?;
+                        self.added_slots.resize_with(srv.0 + 1, Vec::new);
+                    }
+                    let slots = &mut self.added_slots[srv.0];
+                    if slots.len() <= off {
+                        let need = off + 1 - slots.len();
+                        slots.try_reserve(need).ok()?;
+                        slots.resize(off + 1, u32::MAX);
+                    }
+                    let k = slots[off];
+                    if k != u32::MAX {
+                        return self.slab.get_mut(k as usize).map(|e| &mut e.1);
+                    }
+                    self.slab.try_reserve(1).ok()?;
+                    slots[off] = u32::try_from(self.slab.len()).ok()?;
+                    self.slab.push((srv, SrvIdle::default()));
+                    return self.slab.last_mut().map(|e| &mut e.1);
+                }
+            }
         }
         alcyon_sample::work::note(alcyon_sample::work::Op::IdleHash, 1);
         server_entry(&mut self.servers, srv)
@@ -470,12 +518,20 @@ pub struct IdlePools {
 /// A server's idle connections in all slots, the most it was seen to use at once since a
 /// purge last looked at it, and the connections it is estimated to need.
 #[derive(Debug, Default)]
-struct SrvIdleCount {
-    idle: AtomicUsize,
-    peak: std::sync::atomic::AtomicU32,
+pub(crate) struct SrvIdleCount {
+    pub(crate) idle: AtomicUsize,
+    pub(crate) peak: std::sync::atomic::AtomicU32,
     /// `srv->est_need_conns`: raised with the connections in use, moved halfway to the
     /// peak by every worker's purge of the server.
-    est_need: std::sync::atomic::AtomicU32,
+    pub(crate) est_need: std::sync::atomic::AtomicU32,
+}
+
+impl SrvIdleCount {
+    pub(crate) fn reset(&self) {
+        self.idle.store(0, Ordering::Relaxed);
+        self.peak.store(0, Ordering::Relaxed);
+        self.est_need.store(0, Ordering::Relaxed);
+    }
 }
 
 impl IdlePools {
@@ -516,8 +572,17 @@ impl IdlePools {
     }
 
     /// Runs `f` on server `srv`'s counts, made on first use.
-    fn with_count<R>(&self, srv: (usize, usize), f: impl Fn(&SrvIdleCount) -> R) -> R {
+    #[inline]
+    fn with_count<R>(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), f: impl Fn(&SrvIdleCount) -> R) -> R {
         if let Some(n) = self.dense.get().and_then(|(ix, counts)| counts.get(ix.at(srv)?)) {
+            return f(n);
+        }
+        self.with_count_slow(proxies, srv, f)
+    }
+
+    #[cold]
+    fn with_count_slow<R>(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), f: impl Fn(&SrvIdleCount) -> R) -> R {
+        if let Some(n) = proxies.and_then(|t| t.get(srv.0)).and_then(|p| p.srv_set().added_idle_count(srv.1)) {
             return f(n);
         }
         alcyon_sample::work::note(alcyon_sample::work::Op::IdleLock, 1);
@@ -529,15 +594,15 @@ impl IdlePools {
 
     /// Server `srv`'s idle connections in every slot, and its peak of connections in use
     /// raised to `used`.
-    fn srv_seen(&self, srv: (usize, usize), used: u32) -> (usize, u32) {
-        let (idle, peak, _) = self.srv_need(srv, used);
+    fn srv_seen(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32) {
+        let (idle, peak, _) = self.srv_need(proxies, srv, used);
         (idle, peak)
     }
 
     /// [`IdlePools::srv_seen`], with the server's estimated need, also raised to `used`
     /// (`srv_use_conn`).
-    fn srv_need(&self, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
-        self.with_count(srv, |n| {
+    fn srv_need(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
+        self.with_count(proxies, srv, |n| {
             let peak = n.peak.fetch_max(used, Ordering::Relaxed).max(used);
             let est = n.est_need.fetch_max(used, Ordering::Relaxed).max(used);
             (n.idle.load(Ordering::Relaxed), peak, est)
@@ -545,11 +610,11 @@ impl IdlePools {
     }
 
     /// Counts `added` connections into server `srv`'s idle ones and `removed` out.
-    fn count_idle(&self, srv: (usize, usize), added: usize, removed: usize) {
+    fn count_idle(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), added: usize, removed: usize) {
         if added == removed {
             return;
         }
-        self.with_count(srv, |n| {
+        self.with_count(proxies, srv, |n| {
             n.idle.fetch_add(added, Ordering::Relaxed);
             let _ = n.idle.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(removed)));
         });
@@ -671,7 +736,7 @@ impl IdlePool {
     fn ensure_sized(&mut self, proxies: &crate::table::Table) {
         if !self.sized {
             self.sized = true;
-            let counts: Vec<usize> = proxies.iter().map(|p| p.srv_set().len()).collect();
+            let counts: Vec<usize> = proxies.iter().map(|p| p.srv_set().base_len()).collect();
             self.size(&counts);
         }
     }
@@ -713,11 +778,11 @@ impl IdlePool {
     }
 
     /// See [`WorkerPool::keep`]; into this worker's slot.
-    fn keep(&mut self, key: IdleKey, conn: IdleConn, is_safe: bool, cfg: SrvPoolCfg, used: u32, now: Instant) -> Result<(), IdleConn> {
+    fn keep(&mut self, proxies: Option<&crate::table::Table>, key: IdleKey, conn: IdleConn, is_safe: bool, cfg: SrvPoolCfg, used: u32, now: Instant) -> Result<(), IdleConn> {
         let srv = key.srv;
         let slot = &self.pools.slots[self.wid];
         let mut pool = IdlePools::lock(slot);
-        let (all, peak, est) = self.pools.srv_need(srv, used);
+        let (all, peak, est) = self.pools.srv_need(proxies, srv, used);
         // The server's need is server-wide and every worker's purge moves it: this worker's
         // copy starts from it, which `keep_with` raises to what it sees.
         let Some(s) = pool.srv_entry(srv) else { return Err(conn) };
@@ -735,7 +800,7 @@ impl IdlePool {
         self.next_purge = pool.next_purge();
         drop(pool);
         if r.is_ok() {
-            self.pools.count_idle(srv, 1, 0);
+            self.pools.count_idle(proxies, srv, 1, 0);
         }
         r.map_err(|(conn, _)| conn)
     }
@@ -748,7 +813,7 @@ impl IdlePool {
     /// The third member says whether the connection is still registered in this worker's
     /// epoll set, for reads: one of its own is; one taken from another worker has been taken
     /// out of that worker's set, under its lock, and is registered nowhere (T434).
-    fn take(&mut self, key: &IdleKey, first_req: bool, mode: alcyon_config::HttpReuse, steal: bool) -> Option<(IdleConn, bool, bool)> {
+    fn take(&mut self, proxies: Option<&crate::table::Table>, key: &IdleKey, first_req: bool, mode: alcyon_config::HttpReuse, steal: bool) -> Option<(IdleConn, bool, bool)> {
         let pools = &*self.pools;
         let own = &pools.slots[self.wid];
         if own.conns.load(Ordering::Relaxed) != 0 {
@@ -757,7 +822,7 @@ impl IdlePool {
             let found = pool.take(key, first_req, mode);
             own.conns.store(pool.conns, Ordering::Relaxed);
             self.next_purge = pool.next_purge();
-            pools.count_idle(key.srv, 0, before - pool.conns);
+            pools.count_idle(proxies, key.srv, 0, before - pool.conns);
             if let Some((conn, safe)) = found {
                 return Some((conn, safe, true));
             }
@@ -795,7 +860,7 @@ impl IdlePool {
                 _ => Some((conn, safe, false)),
             });
             drop(pool);
-            pools.count_idle(key.srv, 0, removed);
+            pools.count_idle(proxies, key.srv, 0, removed);
             if found.is_some() {
                 pools.next_takeover.store(i + 1, Ordering::Relaxed);
                 return found;
@@ -817,7 +882,7 @@ impl IdlePool {
     /// the server's count. A TLS record without data (a session ticket) leaves it idle.
     /// Whether it is still idle here: false also when another worker took it after the
     /// event was reported (it is no longer in this worker's epoll set).
-    pub fn idle_event(&mut self, fd: std::os::fd::RawFd) -> bool {
+    pub fn idle_event(&mut self, proxies: Option<&crate::table::Table>, fd: std::os::fd::RawFd) -> bool {
         let slot = &self.pools.slots[self.wid];
         let mut pool = IdlePools::lock(slot);
         let Some((srv, pos)) = pool.find_fd(fd) else {
@@ -836,7 +901,7 @@ impl IdlePool {
         self.next_purge = pool.next_purge();
         drop(pool);
         p.conn.close();
-        self.pools.count_idle(srv, 0, 1);
+        self.pools.count_idle(proxies, srv, 0, 1);
         false
     }
 
@@ -848,15 +913,15 @@ impl IdlePool {
     /// `conn_backend_get`: whether a worker may take server `srv`'s idle connections from
     /// another worker. Not while the server keeps fewer than its `pool-low-conn` (`low`)
     /// and the process holds fewer fds than `pool_low_count`: a new connection is cheap then.
-    fn may_steal(&self, srv: (usize, usize), low: u32) -> bool {
-        let idle = self.pools.with_count(srv, |n| n.idle.load(Ordering::Relaxed));
+    fn may_steal(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), low: u32) -> bool {
+        let idle = self.pools.with_count(proxies, srv, |n| n.idle.load(Ordering::Relaxed));
         !(idle < usize::try_from(low).unwrap_or(usize::MAX) && self.pools.fds_used() < self.pools.pool_low)
     }
 
     /// `connect_server`: past `pool_high_count` fds in use, closes server `srv`'s oldest idle
     /// connection, this worker's first, then another's whose lock is free (with sharing on;
     /// off, only the next worker is tried, as `HAProxy` stops after one).
-    fn close_one_over_high(&mut self, srv: (usize, usize)) {
+    fn close_one_over_high(&mut self, proxies: Option<&crate::table::Table>, srv: (usize, usize)) {
         let pools = &*self.pools;
         if pools.fds_used() <= pools.pool_high {
             return;
@@ -879,7 +944,7 @@ impl IdlePool {
             }
             drop(pool);
             if closed {
-                pools.count_idle(srv, 0, 1);
+                pools.count_idle(proxies, srv, 0, 1);
                 return;
             }
             if i != self.wid && !pools.shared {
@@ -889,12 +954,12 @@ impl IdlePool {
     }
 
     /// Raises server `srv`'s peak of connections in use to `used`.
-    fn note_used(&self, srv: (usize, usize), used: u32) {
-        let _ = self.pools.srv_seen(srv, used);
+    fn note_used(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) {
+        let _ = self.pools.srv_seen(proxies, srv, used);
     }
 
     /// See [`WorkerPool::purge`]; this worker's slot, when its purge is due.
-    pub fn purge(&mut self, now: Instant, used: impl Fn((usize, usize)) -> u32) {
+    pub fn purge(&mut self, proxies: Option<&crate::table::Table>, now: Instant, used: impl Fn((usize, usize)) -> u32) {
         if self.next_purge.is_none_or(|t| t > now) {
             return;
         }
@@ -907,7 +972,7 @@ impl IdlePool {
         // and a burst's connections outlived it by tens of seconds).
         pool.purge_with(now, |srv, s| {
             let own = s.conns.len();
-            let (all, max_used, est) = pools.with_count(srv, |c| {
+            let (all, max_used, est) = pools.with_count(proxies, srv, |c| {
                 (c.idle.load(Ordering::Relaxed), c.peak.load(Ordering::Relaxed), c.est_need.load(Ordering::Relaxed))
             });
             let all = all.max(own);
@@ -916,7 +981,7 @@ impl IdlePool {
             }
             let in_use = used(srv);
             let (to_kill, est) = srv_purge_step(in_use, all, max_used, est);
-            pools.with_count(srv, |c| {
+            pools.with_count(proxies, srv, |c| {
                 c.est_need.store(est, Ordering::Relaxed);
                 // The peak restarts from the connections in use with each purge of the server.
                 c.peak.store(in_use, Ordering::Relaxed);
@@ -925,7 +990,7 @@ impl IdlePool {
             let n = to_kill.map_or(0, |k| (k.saturating_mul(own) / all).saturating_add(1).min(own));
             // Counted here, as the counts above are: no list of what was closed, whose memory
             // could fail (T465).
-            pools.count_idle(srv, 0, n);
+            pools.count_idle(proxies, srv, 0, n);
             n
         });
         slot.conns.store(pool.conns, Ordering::Relaxed);
@@ -960,10 +1025,10 @@ mod shared_pool_tests {
             let pools = IdlePools::with(2, shared);
             let (mut w0, mut w1) = (pools.worker(0), pools.worker(1));
             let (c, _peer) = alive();
-            assert!(w0.keep(key(), c, false, CFG, 1, t0).is_ok());
+            assert!(w0.keep(None, key(), c, false, CFG, 1, t0).is_ok());
             assert!(!w1.is_empty() || w1.may_find() == shared);
             assert_eq!(w1.total(), 1);
-            assert!(w1.take(&key(), true, Always, false).is_none());
+            assert!(w1.take(None, &key(), true, Always, false).is_none());
             let (tx, rx) = std::sync::mpsc::channel();
             let p = Arc::clone(&pools);
             let holder = std::thread::spawn(move || {
@@ -973,7 +1038,7 @@ mod shared_pool_tests {
             });
             rx.recv().expect("the lock is held");
             let asked = Instant::now();
-            let took = w1.take(&key(), true, Always, true).is_some();
+            let took = w1.take(None, &key(), true, Always, true).is_some();
             holder.join().expect("holder");
             assert_eq!(took, shared);
             if shared {
@@ -982,7 +1047,7 @@ mod shared_pool_tests {
             assert_eq!(w0.is_empty(), shared);
             // The worker the connection was taken from purges nothing and is unscheduled;
             // one that still holds it purges again later.
-            w0.purge(t0 + Duration::from_secs(1), |_| 0);
+            w0.purge(None, t0 + Duration::from_secs(1), |_| 0);
             assert_eq!(w0.next_purge().is_none(), shared);
         }
     }
@@ -1029,9 +1094,9 @@ mod shared_pool_tests {
                 let mut pool = IdlePools::lock(&pools.slots[wid]);
                 assert!(pool.keep(k.clone(), conn, false, CFG, 1, t0).is_ok());
                 pools.slots[wid].conns.store(pool.conns, Ordering::Relaxed);
-                pools.count_idle(k.srv, 1, 0);
+                pools.count_idle(None, k.srv, 1, 0);
             }
-            pools.worker(0).close_one_over_high(key().srv);
+            pools.worker(0).close_one_over_high(None, key().srv);
             peer.set_nonblocking(true).expect("nonblocking");
             let eof = matches!(peer.read(&mut [0u8; 1]), Ok(0));
             assert_eq!(eof, closed, "shared {shared}, held by worker {holder}, high {high}, another server's on worker 1 {other_on_1}");
@@ -1044,10 +1109,10 @@ mod shared_pool_tests {
     #[test]
     fn under_the_low_count_a_server_with_few_idle_connections_is_not_stolen_from() {
         let w = IdlePools::with_counts(1, true, usize::MAX, usize::MAX).worker(0);
-        assert!(w.may_steal(key().srv, 0));
-        assert!(!w.may_steal(key().srv, 2));
+        assert!(w.may_steal(None, key().srv, 0));
+        assert!(!w.may_steal(None, key().srv, 2));
         let w = IdlePools::with_counts(1, true, 0, usize::MAX).worker(0);
-        assert!(w.may_steal(key().srv, 2));
+        assert!(w.may_steal(None, key().srv, 2));
     }
 
     /// The purge of a server restarts its peak of connections in use from the connections in
@@ -1058,15 +1123,15 @@ mod shared_pool_tests {
         let pools = IdlePools::with(1, true);
         let mut w = pools.worker(0);
         let (c, _p) = alive();
-        assert!(w.keep(key(), c, false, CFG, 5, t0).is_ok());
-        assert_eq!(pools.srv_seen(key().srv, 0).1, 5);
+        assert!(w.keep(None, key(), c, false, CFG, 5, t0).is_ok());
+        assert_eq!(pools.srv_seen(None, key().srv, 0).1, 5);
         // A second server, kept later, is not due at that purge: its peak stays.
         let (c2, _p2) = alive();
         let other = IdleKey { srv: (0, 1), ..key() };
-        assert!(w.keep(other.clone(), c2, false, CFG, 7, t0 + Duration::from_millis(300)).is_ok());
-        w.purge(t0 + Duration::from_millis(500), |_| 2);
-        assert_eq!(pools.srv_seen(key().srv, 0).1, 2);
-        assert_eq!(pools.srv_seen(other.srv, 0).1, 7);
+        assert!(w.keep(None, other.clone(), c2, false, CFG, 7, t0 + Duration::from_millis(300)).is_ok());
+        w.purge(None, t0 + Duration::from_millis(500), |_| 2);
+        assert_eq!(pools.srv_seen(None, key().srv, 0).1, 2);
+        assert_eq!(pools.srv_seen(None, other.srv, 0).1, 7);
     }
 
     /// T270: after a burst of 32 connections spread over four workers, eight idle on each,
@@ -1087,7 +1152,7 @@ mod shared_pool_tests {
             for k in 0..8u32 {
                 let (c, p) = alive();
                 peers.push(p);
-                assert!(wk.keep(key(), c, false, CFG, 32 - 8 * w - k, at).is_ok());
+                assert!(wk.keep(None, key(), c, false, CFG, 32 - 8 * w - k, at).is_ok());
             }
         }
         assert_eq!(ws[0].total(), 32);
@@ -1099,7 +1164,7 @@ mod shared_pool_tests {
             (0, 2000, 0), (1, 2100, 0),
         ];
         for (w, ms, left) in steps {
-            ws[w].purge(t0 + Duration::from_millis(ms), |_| 0);
+            ws[w].purge(None, t0 + Duration::from_millis(ms), |_| 0);
             assert_eq!(ws[w].slot().conns.load(Ordering::Relaxed), left, "worker {w} at {ms} ms");
         }
         assert_eq!(ws[0].total(), 0);
@@ -1118,18 +1183,18 @@ mod shared_pool_tests {
         let (c1, mut p1) = alive();
         let (c2, _p2) = alive();
         let fds = [c0.fd.as_raw_fd(), c1.fd.as_raw_fd(), c2.fd.as_raw_fd()];
-        assert!(w.keep(key(), c0, false, CFG, 3, t0).is_ok());
-        assert!(w.keep(IdleKey { srv: (0, 1), ..key() }, c1, false, CFG, 3, t0).is_ok());
-        assert!(w.keep(IdleKey { srv: (0, 2), ..key() }, c2, false, CFG, 3, t0).is_ok());
+        assert!(w.keep(None, key(), c0, false, CFG, 3, t0).is_ok());
+        assert!(w.keep(None, IdleKey { srv: (0, 1), ..key() }, c1, false, CFG, 3, t0).is_ok());
+        assert!(w.keep(None, IdleKey { srv: (0, 2), ..key() }, c2, false, CFG, 3, t0).is_ok());
         drop(p0);
         p1.write_all(b"x").expect("unexpected bytes");
-        assert!(!w.idle_event(fds[0]), "closed by its peer");
-        assert!(!w.idle_event(fds[1]), "bytes nobody asked for");
-        assert!(w.idle_event(fds[2]), "nothing to read: still idle");
-        assert!(!w.idle_event(fds[0]), "no longer in the lists");
+        assert!(!w.idle_event(None, fds[0]), "closed by its peer");
+        assert!(!w.idle_event(None, fds[1]), "bytes nobody asked for");
+        assert!(w.idle_event(None, fds[2]), "nothing to read: still idle");
+        assert!(!w.idle_event(None, fds[0]), "no longer in the lists");
         assert_eq!(w.total(), 1);
         for srv in [(0, 0), (0, 1), (0, 2)] {
-            assert_eq!(pools.with_count(srv, |n| n.idle.load(Ordering::Relaxed)), usize::from(srv.1 == 2));
+            assert_eq!(pools.with_count(None, srv, |n| n.idle.load(Ordering::Relaxed)), usize::from(srv.1 == 2));
         }
     }
 
@@ -1143,9 +1208,9 @@ mod shared_pool_tests {
         w.size(&[IdlePool::DENSE_MAX + 1]);
         assert!(pools.dense.get().is_none(), "not sized");
         let (c, _p) = alive();
-        assert!(w.keep(key(), c, false, CFG, 1, t0).is_ok());
+        assert!(w.keep(None, key(), c, false, CFG, 1, t0).is_ok());
         assert_eq!(w.total(), 1);
-        assert!(w.take(&key(), false, alcyon_config::HttpReuse::Always, true).is_some());
+        assert!(w.take(None, &key(), false, alcyon_config::HttpReuse::Always, true).is_some());
     }
 
     /// A connection whose server closed it while idle does not make the lists refuse the
@@ -1159,19 +1224,19 @@ mod shared_pool_tests {
         let mut w = pools.worker(0);
         let (c0, _p0) = alive();
         let (c1, _p1) = alive();
-        assert!(w.keep(key(), c0, false, CFG, 1, t0).is_ok());
-        assert!(w.keep(key(), c1, false, CFG, 1, t0).is_err(), "the idle list holds a live one");
+        assert!(w.keep(None, key(), c0, false, CFG, 1, t0).is_ok());
+        assert!(w.keep(None, key(), c1, false, CFG, 1, t0).is_err(), "the idle list holds a live one");
         let (c2, _p2) = alive();
         let (c3, p3) = alive();
         let pools = IdlePools::with(1, true);
         let mut w = pools.worker(0);
         let fd3 = c3.fd.as_raw_fd();
-        assert!(w.keep(key(), c3, false, CFG, 1, t0).is_ok());
+        assert!(w.keep(None, key(), c3, false, CFG, 1, t0).is_ok());
         drop(p3);
-        assert!(!w.idle_event(fd3));
-        assert!(w.keep(key(), c2, false, CFG, 1, t0).is_ok(), "the dead one is not weighed");
+        assert!(!w.idle_event(None, fd3));
+        assert!(w.keep(None, key(), c2, false, CFG, 1, t0).is_ok(), "the dead one is not weighed");
         assert_eq!(w.total(), 1);
-        assert_eq!(pools.with_count((0, 0), |n| n.idle.load(Ordering::Relaxed)), 1);
+        assert_eq!(pools.with_count(None, (0, 0), |n| n.idle.load(Ordering::Relaxed)), 1);
     }
 
     /// Another worker's dead idle connections do not make the lists refuse either (T301
@@ -1191,23 +1256,23 @@ mod shared_pool_tests {
             let (c0, p0) = alive();
             let fd0 = c0.fd.as_raw_fd();
             std::thread::scope(|t| {
-                t.spawn(|| assert!(w0.keep(key(), c0, false, cfg, 1, t0).is_ok()));
+                t.spawn(|| assert!(w0.keep(None, key(), c0, false, cfg, 1, t0).is_ok()));
             });
             let _own = own_live.then(|| {
                 let (c, p) = alive();
-                assert!(w1.keep(key(), c, false, CFG, 1, t0).is_ok());
+                assert!(w1.keep(None, key(), c, false, CFG, 1, t0).is_ok());
                 p
             });
             let (c1, _p1) = alive();
-            assert!(w1.keep(key(), c1, false, cfg, 1, t0).is_err(), "worker 0's is alive");
+            assert!(w1.keep(None, key(), c1, false, cfg, 1, t0).is_err(), "worker 0's is alive");
             drop(p0);
             std::thread::scope(|t| {
-                t.spawn(|| assert!(!w0.idle_event(fd0)));
+                t.spawn(|| assert!(!w0.idle_event(None, fd0)));
             });
             assert!(w0.is_empty(), "worker 0's dead one is dropped");
             let (c2, _p2) = alive();
-            assert!(w1.keep(key(), c2, false, cfg, 1, t0).is_ok(), "worker 0's is dead");
-            assert_eq!(pools.with_count((0, 0), |n| n.idle.load(Ordering::Relaxed)), 1 + usize::from(own_live));
+            assert!(w1.keep(None, key(), c2, false, cfg, 1, t0).is_ok(), "worker 0's is dead");
+            assert_eq!(pools.with_count(None, (0, 0), |n| n.idle.load(Ordering::Relaxed)), 1 + usize::from(own_live));
         }
     }
 
@@ -1222,11 +1287,11 @@ mod shared_pool_tests {
         let other = IdleKey { srv: (0, 1), ..key() };
         let (c0, _p0) = alive();
         let (c1, _p1) = alive();
-        assert!(w0.keep(other, c0, false, CFG, 1, t0).is_ok());
-        assert!(w1.keep(key(), c1, false, CFG, 1, t0).is_ok());
-        assert!(w2.take(&key(), true, Always, true).is_some());
+        assert!(w0.keep(None, other, c0, false, CFG, 1, t0).is_ok());
+        assert!(w1.keep(None, key(), c1, false, CFG, 1, t0).is_ok());
+        assert!(w2.take(None, &key(), true, Always, true).is_some());
         assert!(w1.is_empty() && !w0.is_empty());
-        assert!(w2.take(&key(), true, Always, true).is_none());
+        assert!(w2.take(None, &key(), true, Always, true).is_none());
     }
 
     /// `srv_add_to_idle_list` compares `pool-max-conn` and the need estimate with the
@@ -1244,10 +1309,33 @@ mod shared_pool_tests {
         let (c0, _p0) = alive();
         let (c1, _p1) = alive();
         let (c2, _p2) = alive();
-        assert!(w0.keep(key(), c0, true, one, 1, t0).is_ok());
-        assert!(w1.keep(key(), c1, true, one, 1, t0).is_err(), "a second idle connection on another worker");
-        assert!(w1.take(&key(), false, Always, true).is_some());
-        assert!(w1.keep(key(), c2, true, one, 1, t0).is_ok(), "the one idle connection was taken");
+        assert!(w0.keep(None, key(), c0, true, one, 1, t0).is_ok());
+        assert!(w1.keep(None, key(), c1, true, one, 1, t0).is_err(), "a second idle connection on another worker");
+        assert!(w1.take(None, &key(), false, Always, true).is_some());
+        assert!(w1.keep(None, key(), c2, true, one, 1, t0).is_ok(), "the one idle connection was taken");
+    }
+
+    #[test]
+    fn worker_pool_added_slots_reuse_slab_without_hash() {
+        use alcyon_config::HttpReuse::Always;
+        let t0 = Instant::now();
+        let pools = IdlePools::with(1, true);
+        let mut w = pools.worker(0);
+        w.size(&[1]);
+        let added = IdleKey { srv: (0, 1), ..key() };
+        let (c0, _p0) = alive();
+        let (c1, _p1) = alive();
+        let (c2, _p2) = alive();
+        let cfg = SrvPoolCfg { low_conn: 2, ..CFG };
+        let before = alcyon_sample::work::on_this_thread()[alcyon_sample::work::Op::IdleHash as usize];
+        assert!(w.keep(None, added.clone(), c0, false, cfg, 1, t0).is_ok());
+        assert!(w.keep(None, added.clone(), c1, true, cfg, 2, t0).is_ok());
+        assert!(w.take(None, &added, false, Always, false).is_some());
+        assert!(w.keep(None, added.clone(), c2, true, cfg, 2, t0).is_ok());
+        assert!(w.take(None, &added, false, Always, false).is_some());
+        assert!(w.take(None, &added, false, Always, false).is_some());
+        let after = alcyon_sample::work::on_this_thread()[alcyon_sample::work::Op::IdleHash as usize];
+        assert_eq!(after - before, 0, "added slot past dense uses added_slots without hashing");
     }
 }
 
@@ -6701,6 +6789,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let mut closed = 0;
             if let Some(si) = pool.srv_mut((be, srv)) {
                 si.purge_at = None;
+                si.max_used = 0;
+                si.est_need = 0;
                 for p in si.conns.drain(..) {
                     si.safe -= usize::from(p.safe);
                     p.conn.close();
@@ -6714,7 +6804,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             drop(pool);
             self.idle_backend_pool.next_purge = next;
             if closed != 0 {
-                self.idle_backend_pool.pools.count_idle((be, srv), 0, closed);
+                self.idle_backend_pool.pools.count_idle(Some(&self.proxies), (be, srv), 0, closed);
             }
         }
         let (streams, queued) = match srv {
@@ -7261,7 +7351,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     // every `pool-purge-delay` (`srv_cleanup_idle_conns`): this is where that
                     // keyword acts.
                     let proxies = &self.proxies;
-                    self.idle_backend_pool.purge(inst, |(be, s)| {
+                    self.idle_backend_pool.purge(Some(proxies), inst, |(be, s)| {
                         proxies.get(be).and_then(|p| p.srv_set().actconn_cell(s)).map_or(0, |a| a.load(Ordering::Relaxed))
                     });
                     self.housekeeping.purge_at = None;
@@ -7493,7 +7583,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // One of this worker's idle server connections: its server closed it, or
                 // sent what nobody asked for (T434).
                 FdState::Idle => {
-                    if !self.idle_backend_pool.idle_event(ev.fd) {
+                    if !self.idle_backend_pool.idle_event(Some(&self.proxies), ev.fd) {
                         self.fdtab.remove(ev.fd);
                     }
                 }
@@ -10386,6 +10476,9 @@ pub fn clear_server_counters(p: &Proxy, idx: usize) {
     if let Some(t) = p.ids.rows.as_deref() {
         t.clear_row(p.id as usize, crate::statcnt::SRV + idx);
     }
+    if idx >= p.srv_set().base_len() {
+        p.srv_set().clear_added_per_thread_row(idx);
+    }
 }
 
 /// `clear counters` without `all`: the maxima of every proxy, nothing else.
@@ -10671,7 +10764,7 @@ fn release_server(
             // 1 connection for 5 clients one after the other; T540).
             let safe = entry.srv_served >= 2 || xprt.is_h2();
             idle_pool.ensure_sized(proxies);
-            if let Err(conn) = idle_pool.keep(key, IdleConn { fd: srv_fd, xprt, src: entry.sess.bc_src }, safe, cfg, used, crate::txnlog::loop_now()) {
+            if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: entry.sess.bc_src }, safe, cfg, used, crate::txnlog::loop_now()) {
                 // Closing its only descriptor takes it out of the epoll set.
                 fdtab.remove(sfd);
                 conn.close();
@@ -11861,10 +11954,12 @@ impl EngineDispatcher<'_> {
                         // flight, or committed and left that way under the emptied name)
                         // matches no entry: the key is kept (it is touched below) and the
                         // request is load-balanced, as if no persistence matched.
-                        let i = entry.server_id.and_then(|id| (0..be.srv_set().len()).find(|&i| {
-                            be.server_puid(i) == id
-                                && be.srv_set().status_at(i) != Some(crate::check::RETIRING)
-                        }));
+                        let i = entry.server_id.and_then(|id| {
+                            be.srv_set()
+                                .by_puid(id)
+                                .filter(|s| s.raw_status() != Some(crate::check::RETIRING))
+                                .map(|s| s.index())
+                        });
                         let up = |i: usize| be.srv_set().status_cell(i).is_none_or(|s| !matches!(ServerStatus::from(s.load(Ordering::Relaxed)), ServerStatus::Down | ServerStatus::Maint));
                         if let Some(i) = i.filter(|&i| be.ids.persist || up(i)) {
                             found = Some(i);
@@ -12767,7 +12862,7 @@ impl EngineDispatcher<'_> {
                 let i = entry.target_server_idx.unwrap_or_default();
                 let used = proxies.get(entry.srv_backend_idx).and_then(|p| p.srv_set().actconn_cell(i)).map_or(0, |a| a.load(Ordering::Relaxed));
                 idle_pool.ensure_sized(proxies);
-                idle_pool.note_used((entry.srv_backend_idx, i), used);
+                idle_pool.note_used(Some(proxies), (entry.srv_backend_idx, i), used);
                 server_actconn_add(entry, proxies, false);
             } else {
                 release_server(entry, proxies, fdtab, poller, idle_pool, true);
@@ -14712,7 +14807,7 @@ impl EngineDispatcher<'_> {
             captures_req_hdr: Some(&entry.sess.strm.log.req_captures),
             captures_res_hdr: Some(&res_caps_in),
             // The server that answered, for `srv_id` and `srv_name`.
-            srv_id: entry.target_server_idx.and_then(|i| u32::try_from(i + 1).ok()),
+            srv_id: entry.target_server_idx.and_then(|i| proxies.get(entry.srv_backend_idx).map(|p| p.server_puid(i))),
             srv_name: entry
                 .target_server_idx
                 .and_then(|i| proxies.get(entry.srv_backend_idx)?.srv_set().name_at(i)),
@@ -17178,21 +17273,21 @@ impl EngineDispatcher<'_> {
             // `conn_backend_get` takes none of another thread's while the server keeps fewer
             // idle connections than its `pool-low-conn` and few fds are in use.
             let low = s_idx.map_or(0, |i| proxies[be_idx].ids.server_pool(i).low_conn);
-            let steal = key.as_ref().is_none_or(|k| idle_pool.may_steal(k.srv, low));
+            let steal = key.as_ref().is_none_or(|k| idle_pool.may_steal(Some(proxies), k.srv, low));
             let srv = key.as_ref().map(|k| k.srv);
             // Every stream of an HTTP/2 frontend is "not the first request" (`SE_FL_NOT_FIRST`, `mux_h2.c`),
             // and so is every HTTP/3 request, the relay's included (`qcs_new`, `mux_quic.c`): one
             // server connection per HTTP/3 request overflowed a small server's accept queue
             // under a burst of 200 (T523).
             let first_req = entry.sess.is_first_req && !entry.sess.is_h2_child() && entry.sess.client_proto != ClientProto::H3;
-            if let Some((conn, safe, registered)) = key.and_then(|k| idle_pool.take(&k, first_req, proxies[be_idx].http_reuse, steal)) {
+            if let Some((conn, safe, registered)) = key.and_then(|k| idle_pool.take(Some(proxies), &k, first_req, proxies[be_idx].http_reuse, steal)) {
                 entry.srv_served = if safe { 2 } else { 1 };
                 reused = Some((conn, registered));
             }
             // `connect_server`: past `pool_high_count` fds, one of the server's idle
             // connections is closed, whether or not one was reused.
             if let Some(srv) = srv {
-                idle_pool.close_one_over_high(srv);
+                idle_pool.close_one_over_high(Some(proxies), srv);
             }
         }
         // In use from here (`srv_use_conn`, after the takeover): counted before the take, a
@@ -21414,7 +21509,7 @@ mod idle_poll_tests {
     }
 
     fn idle_count(p: &IdlePool) -> usize {
-        p.pools.with_count((0, 0), |n| n.idle.load(Ordering::Relaxed))
+        p.pools.with_count(None, (0, 0), |n| n.idle.load(Ordering::Relaxed))
     }
 
     /// A keep-alive client whose requests take a connection from the server's lists and

@@ -561,15 +561,22 @@ pub fn random(proxy: &Proxy, draws: u32) -> Option<usize> {
 }
 
 /// Weighted Least Connections (`balance leastconn`).
-/// Selects the server with the lowest connection load relative to its configured weight.
-/// Conforms to HAProxy's `fwlc` algorithm (comparing `(actconn + 1) / weight`).
+/// Selects the server with the lowest connection load relative to its configured weight,
+/// rotating the scan start across picks so equal-load ties (e.g. `actconn == 0`) distribute
+/// across all eligible servers rather than starving later/added slots, matching `HAProxy` `fwlc`.
 #[must_use]
 pub fn leastconn(proxy: &Proxy) -> Option<usize> {
+    let n = proxy.srv_set().len();
+    if n == 0 {
+        return first_backup(proxy);
+    }
+    let start = proxy.next_server_idx.fetch_add(1, Ordering::Relaxed) % n;
     let mut best_idx = None;
     let mut best_load_metric = (u64::MAX, 1u64); // (load * other_weight, weight)
 
     // First pass: try primary (non-backup) servers
-    for idx in 0..proxy.srv_set().len() {
+    for step in 0..n {
+        let idx = (start + step) % n;
         let is_backup = proxy.srv_set().backup_at(idx);
         if !is_backup && is_selectable(proxy, idx) {
             let conn = u64::from(proxy.srv_set().actconn_at(idx));

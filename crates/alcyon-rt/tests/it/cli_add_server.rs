@@ -504,3 +504,297 @@ fn add_server_tls_verify_and_custom_id_paths() {
         assert_eq!(cli(&sock2, &format!("add server be/s_ssl 127.0.0.1:{o1} ssl")), "New server registered.\n\n");
     }
 }
+
+fn get_with_headers(addr: SocketAddr, path: &str, hdrs: &[(&str, &str)]) -> String {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n");
+    for (k, v) in hdrs {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn start_cfg(tag: &str, cfg: String) -> (Proc, String) {
+    let dir = std::env::temp_dir().join(format!("addsrv-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("cli.sock").display().to_string();
+    let cfg = cfg.replace("{sock}", &sock);
+    let path = dir.join("c.cfg");
+    std::fs::write(&path, cfg).unwrap();
+    let child = Command::new(binary())
+        .arg("-f")
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(File::create(dir.join("proxy.err")).unwrap()))
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::path::Path::new(&sock).exists() {
+        assert!(Instant::now() < deadline, "no stats socket at {sock}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (Proc(child, dir), sock)
+}
+
+#[test]
+fn add_server_dynamic_lb_algorithms_and_be_srch() {
+    let fe = common::reserve_addr();
+    let (o1, c1) = count_origin("O1\n");
+    let (o2, c2) = count_origin("O2\n");
+    let (o3, c3) = count_origin("O3\n");
+    let cfg = format!(
+        "global\n  stats socket {{sock}} mode 600 level admin\n  nbthread 2\n\
+         defaults\n  mode http\n  timeout connect 1s\n  timeout client 10s\n  timeout server 10s\n\
+         frontend fe\n  bind {fe}\n  use_backend %[req.hdr(x-be)] if {{ req.hdr(x-be) -m found }}\n  default_backend be_rr\n\
+         backend be_rr\n  balance roundrobin\n  server s1 127.0.0.1:{o1}\n\
+         backend be_lc\n  balance leastconn\n  server s1 127.0.0.1:{o1}\n\
+         backend be_first\n  balance first\n  server s1 127.0.0.1:{o1}\n\
+         backend be_rnd\n  balance random\n  server s1 127.0.0.1:{o1}\n\
+         backend be_uri_c\n  balance uri\n  hash-type consistent\n  server s1 127.0.0.1:{o1}\n\
+         backend be_srch\n  balance source\n  hash-type consistent\n  server c1 127.0.0.1:{o1}\n"
+    );
+    let (_p, sock) = start_cfg("lbs", cfg);
+
+    // 1. roundrobin, leastconn, random: add + enable -> receives traffic; disable -> stops.
+    for be in ["be_rr", "be_lc", "be_rnd"] {
+        assert_eq!(cli(&sock, &format!("add server {be}/dyn 127.0.0.1:{o2}")), "New server registered.\n\n");
+        c2.store(0, Ordering::Relaxed);
+        for _ in 0..4 {
+            let r = get_with_headers(fe, "/", &[("x-be", be)]);
+            assert!(r.ends_with("O1\n"), "{be} before enable: {r:?}");
+        }
+        assert_eq!(c2.load(Ordering::Relaxed), 0, "{be} dyn in maint");
+
+        assert_eq!(cli(&sock, &format!("enable server {be}/dyn")), "\n");
+        c1.store(0, Ordering::Relaxed);
+        c2.store(0, Ordering::Relaxed);
+        for _ in 0..16 {
+            let r = get_with_headers(fe, "/", &[("x-be", be)]);
+            assert!(r.contains("200 OK"), "{be} after enable: {r:?}");
+        }
+        assert!(c2.load(Ordering::Relaxed) > 0, "{be} added server must receive traffic");
+
+        assert_eq!(cli(&sock, &format!("disable server {be}/dyn")), "\n");
+        c2.store(0, Ordering::Relaxed);
+        for _ in 0..8 {
+            let r = get_with_headers(fe, "/", &[("x-be", be)]);
+            assert!(r.ends_with("O1\n"), "{be} after disable: {r:?}");
+        }
+        assert_eq!(c2.load(Ordering::Relaxed), 0, "{be} disabled server must stop receiving traffic");
+    }
+
+    // 2. first: while s1 is UP, dyn is untouched; disable s1 -> dyn takes 100%; disable dyn -> 503.
+    assert_eq!(cli(&sock, &format!("add server be_first/dyn 127.0.0.1:{o2}")), "New server registered.\n\n");
+    assert_eq!(cli(&sock, "enable server be_first/dyn"), "\n");
+    c2.store(0, Ordering::Relaxed);
+    for _ in 0..4 {
+        let r = get_with_headers(fe, "/", &[("x-be", "be_first")]);
+        assert!(r.ends_with("O1\n"), "be_first with s1 up: {r:?}");
+    }
+    assert_eq!(c2.load(Ordering::Relaxed), 0);
+    assert_eq!(cli(&sock, "disable server be_first/s1"), "\n");
+    for _ in 0..4 {
+        let r = get_with_headers(fe, "/", &[("x-be", "be_first")]);
+        assert!(r.ends_with("O2\n"), "be_first after disable s1: {r:?}");
+    }
+    assert_eq!(cli(&sock, "disable server be_first/dyn"), "\n");
+    let r = get_with_headers(fe, "/", &[("x-be", "be_first")]);
+    assert!(r.contains("503 "), "be_first all disabled: {r:?}");
+
+    // 3. balance uri + hash-type consistent: add + enable -> some URIs hit dyn; disable -> stops.
+    assert_eq!(cli(&sock, &format!("add server be_uri_c/dyn 127.0.0.1:{o2}")), "New server registered.\n\n");
+    c2.store(0, Ordering::Relaxed);
+    for i in 0..12 {
+        let r = get_with_headers(fe, &format!("/p{i}"), &[("x-be", "be_uri_c")]);
+        assert!(r.ends_with("O1\n"), "be_uri_c before enable: {r:?}");
+    }
+    assert_eq!(c2.load(Ordering::Relaxed), 0);
+    assert_eq!(cli(&sock, "enable server be_uri_c/dyn"), "\n");
+    c1.store(0, Ordering::Relaxed);
+    c2.store(0, Ordering::Relaxed);
+    for i in 0..24 {
+        let r = get_with_headers(fe, &format!("/key_{i}"), &[("x-be", "be_uri_c")]);
+        assert!(r.contains("200 OK"), "be_uri_c after enable: {r:?}");
+    }
+    assert!(c1.load(Ordering::Relaxed) > 0 && c2.load(Ordering::Relaxed) > 0, "be_uri_c splits keys across s1 and dyn");
+    assert_eq!(cli(&sock, "disable server be_uri_c/dyn"), "\n");
+    c2.store(0, Ordering::Relaxed);
+    for i in 0..24 {
+        let r = get_with_headers(fe, &format!("/key_{i}"), &[("x-be", "be_uri_c")]);
+        assert!(r.ends_with("O1\n"), "be_uri_c after disable: {r:?}");
+    }
+    assert_eq!(c2.load(Ordering::Relaxed), 0);
+
+    // 4. be_srch (balance source + hash-type consistent, §6.2): matches oracle exactly.
+    assert_eq!(cli(&sock, &format!("add server be_srch/n 127.0.0.1:{o2}")), "New server registered.\n\n");
+    assert_eq!(cli(&sock, &format!("add server be_srch/n3 127.0.0.1:{o3}")), "New server registered.\n\n");
+    assert_eq!(cli(&sock, "enable server be_srch/n"), "\n");
+    assert_eq!(cli(&sock, "enable server be_srch/n3"), "\n");
+    // Consistent hash from 127.0.0.1 with puids 1 (c1), 2 (n), 3 (n3): deterministic & matches oracle.
+    let mut picked = std::collections::HashSet::new();
+    for _ in 0..6 {
+        let r = get_with_headers(fe, "/", &[("x-be", "be_srch")]);
+        let body = r.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+        picked.insert(body);
+    }
+    assert_eq!(picked.len(), 1, "consistent source hash must pick one server: {picked:?}");
+    // Specifically verify with id 1 (c1) disabled: traffic reaches n / n3, and disabling them stops it.
+    assert_eq!(cli(&sock, "disable server be_srch/c1"), "\n");
+    c1.store(0, Ordering::Relaxed);
+    c2.store(0, Ordering::Relaxed);
+    c3.store(0, Ordering::Relaxed);
+    for _ in 0..4 {
+        let r = get_with_headers(fe, "/", &[("x-be", "be_srch")]);
+        assert!(r.contains("200 OK"), "be_srch with c1 disabled: {r:?}");
+    }
+    assert_eq!(c1.load(Ordering::Relaxed), 0);
+    assert!(c2.load(Ordering::Relaxed) + c3.load(Ordering::Relaxed) == 4);
+    assert_eq!(cli(&sock, "disable server be_srch/n"), "\n");
+    for _ in 0..4 {
+        let r = get_with_headers(fe, "/", &[("x-be", "be_srch")]);
+        assert!(r.ends_with("O3\n"), "be_srch with only n3 up: {r:?}");
+    }
+    assert_eq!(cli(&sock, "disable server be_srch/n3"), "\n");
+    let r = get_with_headers(fe, "/", &[("x-be", "be_srch")]);
+    assert!(r.contains("503 "), "be_srch all disabled: {r:?}");
+}
+
+#[test]
+fn add_server_counters_in_both_modes() {
+    let modes: &[(&str, &str)] = if is_oracle() {
+        &[("shared", "")]
+    } else {
+        &[
+            ("shared", "  tune.alcyon.counters shared\n"),
+            ("per_thread", "  tune.alcyon.counters per-thread\n"),
+        ]
+    };
+    for (tag, counter_line) in modes {
+        let fe = common::reserve_addr();
+        let (o1, _) = count_origin("O1\n");
+        let (o2, _) = count_origin("O2\n");
+        let cfg = format!(
+            "global\n  stats socket {{sock}} mode 600 level admin\n  nbthread 2\n{counter_line}\
+             defaults\n  mode http\n  timeout connect 1s\n  timeout client 10s\n  timeout server 10s\n\
+             frontend fe\n  bind {fe}\n  default_backend be\n\
+             backend be\n  balance roundrobin\n  server s1 127.0.0.1:{o1} disabled\n"
+        );
+        let (_p, sock) = start_cfg(&format!("cnt-{tag}"), cfg);
+
+        assert_eq!(cli(&sock, &format!("add server be/dyn 127.0.0.1:{o2}")), "New server registered.\n\n");
+        assert_eq!(cli(&sock, "enable server be/dyn"), "\n");
+        for _ in 0..5 {
+            let r = get(fe, "/");
+            assert!(r.ends_with("O2\n"), "{tag} resp: {r:?}");
+        }
+        let stat = cli(&sock, "show stat -1 4 -1");
+        let row: Vec<&str> = stat
+            .lines()
+            .find_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f.len() > 9 && f[0] == "be" && f[1] == "dyn").then_some(f)
+            })
+            .expect("dyn row in show stat");
+        let stot: u64 = row[7].parse().expect("stot");
+        let bin: u64 = row[8].parse().expect("bin");
+        assert_eq!(stot, 5, "{tag}: stot should be 5 in {stat}");
+        assert!(bin > 0, "{tag}: bin should be > 0 in {stat}");
+
+        // Delete & reuse slot under per-thread/shared -> counters reset to 0 then increment again.
+        assert_eq!(cli(&sock, "disable server be/dyn"), "\n");
+        assert_eq!(cli(&sock, "del server be/dyn"), "Server deleted.\n\n");
+        assert_eq!(cli(&sock, &format!("add server be/dyn2 127.0.0.1:{o2}")), "New server registered.\n\n");
+        let stat0 = cli(&sock, "show stat -1 4 -1");
+        let stot0: u64 = stat0
+            .lines()
+            .find_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f.len() > 9 && f[0] == "be" && f[1] == "dyn2").then(|| f[7].parse().unwrap())
+            })
+            .expect("dyn2 row");
+        assert_eq!(stot0, 0, "{tag}: reused slot must start at stot 0");
+        assert_eq!(cli(&sock, "enable server be/dyn2"), "\n");
+        for _ in 0..3 {
+            let r = get(fe, "/");
+            assert!(r.ends_with("O2\n"));
+        }
+        let stat1 = cli(&sock, "show stat -1 4 -1");
+        let stot1: u64 = stat1
+            .lines()
+            .find_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f.len() > 9 && f[0] == "be" && f[1] == "dyn2").then(|| f[7].parse().unwrap())
+            })
+            .expect("dyn2 row after traffic");
+        assert_eq!(stot1, 3, "{tag}: reused slot stot should be 3 in {stat1}");
+    }
+}
+
+#[test]
+fn add_server_stick_table_reused_id_and_cookie_persistence() {
+    let fe = common::reserve_addr();
+    let (o1, _) = count_origin("O1\n");
+    let (o2, _) = count_origin("O2\n");
+    let (o3, _) = count_origin("O3\n");
+    let cfg = format!(
+        "global\n  stats socket {{sock}} mode 600 level admin\n  nbthread 2\n\
+         defaults\n  mode http\n  timeout connect 1s\n  timeout client 10s\n  timeout server 10s\n\
+         frontend fe\n  bind {fe}\n  use_backend %[req.hdr(x-be)] if {{ req.hdr(x-be) -m found }}\n  default_backend be_stick\n\
+         backend be_stick\n  balance roundrobin\n  stick-table type string len 16 size 10\n\
+           stick match req.hdr(x-k)\n  stick store-request req.hdr(x-k) if {{ req.hdr(x-store) 1 }}\n\
+           server s1 127.0.0.1:{o1}\n  server s2 127.0.0.1:{o2} disabled\n\
+         backend be_ck\n  balance roundrobin\n  cookie SRV insert indirect nocache\n\
+           server s1 127.0.0.1:{o1} cookie ck1\n  server s2 127.0.0.1:{o2} cookie ck2\n"
+    );
+    let (_p, sock) = start_cfg("persist", cfg);
+
+    // Stick-table: store key k1 pointing to s1 (puid 1), enable s2, delete s1, re-add new server (gets puid 1).
+    let r = get_with_headers(fe, "/", &[("x-be", "be_stick"), ("x-k", "k1"), ("x-store", "1")]);
+    assert!(r.ends_with("O1\n"), "initial stick store: {r:?}");
+    assert_eq!(cli(&sock, "enable server be_stick/s2"), "\n");
+    assert_eq!(cli(&sock, "disable server be_stick/s1"), "\n");
+    assert_eq!(cli(&sock, "del server be_stick/s1"), "Server deleted.\n\n");
+
+    // While puid 1 is absent, k1 falls back to s2 (O2).
+    let r_miss = get_with_headers(fe, "/", &[("x-be", "be_stick"), ("x-k", "k1")]);
+    assert!(r_miss.ends_with("O2\n"), "deleted server id must not route: {r_miss:?}");
+
+    // Add s1_new -> gets lowest free puid 1, starts in Maint (still O2 until enabled).
+    assert_eq!(cli(&sock, &format!("add server be_stick/s1_new 127.0.0.1:{o3}")), "New server registered.\n\n");
+    let r_maint = get_with_headers(fe, "/", &[("x-be", "be_stick"), ("x-k", "k1")]);
+    assert!(r_maint.ends_with("O2\n"), "reused puid in maint must not route: {r_maint:?}");
+
+    // Enable s1_new -> stick-table server_id=1 resolves to s1_new (O3) via by_puid!
+    assert_eq!(cli(&sock, "enable server be_stick/s1_new"), "\n");
+    for _ in 0..4 {
+        let r_hit = get_with_headers(fe, "/", &[("x-be", "be_stick"), ("x-k", "k1")]);
+        assert!(r_hit.ends_with("O3\n"), "reused puid must route to s1_new: {r_hit:?}");
+    }
+
+    // Cookie persistence: delete s1, verify ck1 falls back to s2; add s3 with cookie ck3 & enable -> routes to O3;
+    // also add s1_re reusing deleted slot with cookie ck1 -> routes to O3.
+    assert_eq!(cli(&sock, "disable server be_ck/s1"), "\n");
+    assert_eq!(cli(&sock, "del server be_ck/s1"), "Server deleted.\n\n");
+    let r_ck_gone = get_with_headers(fe, "/", &[("x-be", "be_ck"), ("Cookie", "SRV=ck1")]);
+    assert!(r_ck_gone.ends_with("O2\n"), "deleted cookie routes to s2: {r_ck_gone:?}");
+
+    assert_eq!(cli(&sock, &format!("add server be_ck/s3 127.0.0.1:{o3} cookie ck3")), "New server registered.\n\n");
+    assert_eq!(cli(&sock, "enable server be_ck/s3"), "\n");
+    for _ in 0..4 {
+        let r_ck3 = get_with_headers(fe, "/", &[("x-be", "be_ck"), ("Cookie", "SRV=ck3")]);
+        assert!(r_ck3.ends_with("O3\n"), "added server cookie ck3: {r_ck3:?}");
+    }
+    assert_eq!(cli(&sock, "disable server be_ck/s3"), "\n");
+    assert_eq!(cli(&sock, &format!("add server be_ck/s1_re 127.0.0.1:{o3} cookie ck1")), "New server registered.\n\n");
+    assert_eq!(cli(&sock, "enable server be_ck/s1_re"), "\n");
+    for _ in 0..4 {
+        let r_ck1 = get_with_headers(fe, "/", &[("x-be", "be_ck"), ("Cookie", "SRV=ck1")]);
+        assert!(r_ck1.ends_with("O3\n"), "reused slot cookie ck1: {r_ck1:?}");
+    }
+}

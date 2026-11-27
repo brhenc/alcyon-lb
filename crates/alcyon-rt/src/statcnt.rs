@@ -137,7 +137,7 @@ impl HotRow {
     }
 
     /// Zeroes everything but the session rate (`clear counters all`), as the shared set is.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         for c in self.hrsp.iter().chain(&self.tsum).chain([
             &self.req_tot,
             &self.stot,
@@ -252,12 +252,41 @@ impl<'a> Rows<'a> for SharedRows {
     }
 }
 
+/// Per-worker counter row for a dynamically added server slot (`tune.alcyon.counters per-thread`),
+/// cache-line aligned so worker threads never share lines when writing `Owned` counters.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct PerThreadHotRow {
+    pub row: HotRow,
+    pub seen: AtomicU64,
+}
+
 /// This thread's slab of a [`CounterTable`].
 #[derive(Clone, Copy, Debug)]
 pub struct OwnRows<'a> {
     /// The table's [`CounterTable::spans`] and the slab's rows, loaded once per stream.
     spans: &'a [(u32, u32)],
     rows: &'a [HotRow],
+    wid: usize,
+}
+
+impl<'a> OwnRows<'a> {
+    #[cold]
+    fn added_row(self, p: &'a crate::engine::Proxy, k: usize) -> Option<&'a HotRow> {
+        let s = k.checked_sub(SRV)?;
+        let (pt, epoch_cell) = p.srv_set().added_per_thread_row(s, self.wid)?;
+        let want = epoch_cell.load(Ordering::Acquire);
+        let had = pt.seen.load(Ordering::Relaxed);
+        if want != had {
+            if had >> 32 == want >> 32 {
+                pt.row.rate_max.store(0, Ordering::Relaxed);
+            } else {
+                pt.row.clear();
+            }
+            pt.seen.store(want, Ordering::Relaxed);
+        }
+        Some(&pt.row)
+    }
 }
 
 impl<'a> Rows<'a> for OwnRows<'a> {
@@ -269,10 +298,10 @@ impl<'a> Rows<'a> for OwnRows<'a> {
     #[inline]
     fn row(self, p: &'a crate::engine::Proxy, k: usize) -> Option<&'a HotRow> {
         let &(base, len) = self.spans.get(p.id as usize)?;
-        if k >= len as usize {
-            return None;
+        if k < len as usize {
+            return self.rows.get(base as usize + k);
         }
-        self.rows.get(base as usize + k)
+        self.added_row(p, k)
     }
     #[inline]
     fn obj(self, p: &'a crate::engine::Proxy, k: usize) -> Option<(&'a HotRow, &'a TxnCounters)> {
@@ -287,12 +316,13 @@ impl<'a> Rows<'a> for OwnRows<'a> {
 #[must_use]
 pub fn own_rows(any: &crate::engine::Proxy) -> Option<OwnRows<'_>> {
     let table = any.ids.rows.as_deref()?;
-    let slab = table.slabs.get(crate::engine::worker_id())?.get()?;
+    let wid = crate::engine::worker_id();
+    let slab = table.slabs.get(wid)?.get()?;
     let cleared = table.cleared.load(Ordering::Acquire);
     if cleared != slab.cleared_seen.load(Ordering::Relaxed) {
         slab.catch_up(table, cleared);
     }
-    Some(OwnRows { spans: &table.spans, rows: &slab.rows })
+    Some(OwnRows { spans: &table.spans, rows: &slab.rows, wid })
 }
 
 /// The counters of one frontend, one backend or one server: the per-stream ones
@@ -467,7 +497,7 @@ pub struct CounterTable {
 }
 
 /// One clear of everything in [`CounterTable::epochs`] (which clears the maxima too).
-const CLEAR_ALL: u64 = (1 << 32) | 1;
+pub(crate) const CLEAR_ALL: u64 = (1 << 32) | 1;
 
 impl CounterTable {
     /// The table of `proxies` (`2 + servers` rows each) for `threads` workers.
@@ -749,6 +779,15 @@ pub fn snapshot(p: &crate::engine::Proxy, k: usize) -> Snapshot {
     }
     if let Some(t) = p.ids.rows.as_deref() {
         t.each(p.id as usize, k, |r, totals, maxima| s.add(r, totals, maxima, http, &mut avg));
+        if let Some(srv) = k.checked_sub(SRV) {
+            if let Some((rows, epoch_cell)) = p.srv_set().added_per_thread_rows(srv) {
+                let want = epoch_cell.load(Ordering::Acquire);
+                for pt in rows {
+                    let seen = pt.seen.load(Ordering::Relaxed);
+                    s.add(&pt.row, seen >> 32 == want >> 32, seen == want, http, &mut avg);
+                }
+            }
+        }
     }
     if avg.1 > 0 {
         s.tavg = avg.0.map(|a| a.div_ceil(avg.1));
@@ -803,7 +842,7 @@ mod tests {
         let mut t = CounterTable::new(std::slice::from_ref(&proxies[0]), 1);
         t.start_worker(0).expect("slab");
         let slab = t.slabs[0].get().expect("slab");
-        let own = OwnRows { spans: &t.spans, rows: &slab.rows };
+        let own = OwnRows { spans: &t.spans, rows: &slab.rows, wid: 0 };
         assert!(own.row(&proxies[0], 4).is_none());
         t.clear_row(0, 4);
         t.clear_row(0, 0);

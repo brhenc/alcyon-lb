@@ -73,6 +73,19 @@ struct AddedCell {
     rename: OnceLock<crate::srv_rt::NameSlot>,
     observe: OnceLock<Box<ObserveSlot>>,
     counters: OnceLock<Box<crate::statcnt::TxnCounters>>,
+    idle_count: crate::engine::SrvIdleCount,
+    per_thread: OnceLock<Box<[crate::statcnt::PerThreadHotRow]>>,
+    per_thread_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl AddedCell {
+    fn ensure_per_thread(&self, threads: usize) {
+        let _ = self.per_thread.get_or_init(|| {
+            (0..threads.max(1))
+                .map(|_| crate::statcnt::PerThreadHotRow::default())
+                .collect()
+        });
+    }
 }
 
 impl Default for AddedCell {
@@ -89,6 +102,9 @@ impl Default for AddedCell {
             rename: OnceLock::new(),
             observe: OnceLock::new(),
             counters: OnceLock::new(),
+            idle_count: crate::engine::SrvIdleCount::default(),
+            per_thread: OnceLock::new(),
+            per_thread_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -552,8 +568,20 @@ impl ServerArrays {
             added.queue_max.store(maxqueue, Ordering::Relaxed);
             added.queue_len.store(0, Ordering::Relaxed);
             added.rmaint.store(rmaint.unwrap_or(0), Ordering::Relaxed);
+            added.idle_count.reset();
             if let Some(c) = added.counters.get() {
                 c.clear_for_reuse();
+            }
+            let next_ep = added
+                .per_thread_epoch
+                .fetch_add(crate::statcnt::CLEAR_ALL, Ordering::Release)
+                .wrapping_add(crate::statcnt::CLEAR_ALL);
+            if let Some(rows) = added.per_thread.get() {
+                for pt in rows {
+                    pt.row.clear();
+                    pt.row.sess_rate.reset();
+                    pt.seen.store(next_ep, Ordering::Relaxed);
+                }
             }
             if let Some(obs) = observe {
                 if let Some(existing) = added.observe.get() {
@@ -1280,6 +1308,7 @@ impl<'a> ServerSet<'a> {
                 if let Some(c) = a.counters.get() {
                     c.clear();
                 }
+                a.per_thread_epoch.fetch_add(crate::statcnt::CLEAR_ALL, Ordering::Release);
             }
         }
     }
@@ -1291,7 +1320,42 @@ impl<'a> ServerSet<'a> {
                 if let Some(c) = a.counters.get() {
                     c.clear_max();
                 }
+                a.per_thread_epoch.fetch_add(1, Ordering::Release);
             }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn added_idle_count(&self, i: usize) -> Option<&'a crate::engine::SrvIdleCount> {
+        self.added_cell(i).map(|a| &a.idle_count)
+    }
+
+    #[cold]
+    pub(crate) fn added_per_thread_row(
+        self,
+        i: usize,
+        wid: usize,
+    ) -> Option<(&'a crate::statcnt::PerThreadHotRow, &'a std::sync::atomic::AtomicU64)> {
+        let a = self.added_cell(i)?;
+        let pt = a.per_thread.get()?.get(wid)?;
+        Some((pt, &a.per_thread_epoch))
+    }
+
+    #[cold]
+    pub(crate) fn added_per_thread_rows(
+        self,
+        i: usize,
+    ) -> Option<(&'a [crate::statcnt::PerThreadHotRow], &'a std::sync::atomic::AtomicU64)> {
+        let a = self.added_cell(i)?;
+        let rows = a.per_thread.get()?;
+        Some((rows, &a.per_thread_epoch))
+    }
+
+    #[cold]
+    pub(crate) fn clear_added_per_thread_row(self, i: usize) {
+        if let Some(a) = self.added_cell(i) {
+            a.per_thread_epoch.fetch_add(crate::statcnt::CLEAR_ALL, Ordering::Release);
         }
     }
 
@@ -1992,6 +2056,9 @@ impl ServerSetMut<'_> {
             .get_or_insert_with(|| (0..u32::try_from(len).unwrap_or(u32::MAX)).collect());
         let slot32 = u32::try_from(slot).unwrap_or(u32::MAX);
         order.retain(|&x| x != slot32);
+        if let Some(ck) = self.0.srv.server_cookies.get_mut(slot) {
+            *ck = None;
+        }
         self.0.srv_set().retr_remove(slot);
         crate::track::clear_server_views(self.0, slot);
         if let Some(c) = self.0.srv_counters_if_init(slot) {
@@ -1999,6 +2066,11 @@ impl ServerSetMut<'_> {
         }
         if let Some(t) = self.0.ids.rows.as_deref() {
             t.clear_row(self.0.id as usize, crate::statcnt::SRV + slot);
+        }
+        if slot >= base_len {
+            if let Some(a) = self.0.srv.cells.added(slot) {
+                a.per_thread_epoch.fetch_add(crate::statcnt::CLEAR_ALL, Ordering::Release);
+            }
         }
     }
 
@@ -2063,6 +2135,11 @@ impl ServerSetMut<'_> {
             ppv2,
             mode_http,
         );
+        if slot >= base_len {
+            if let Some(t) = self.0.ids.rows.as_deref() {
+                self.0.srv.cells.added_or_init(slot).ensure_per_thread(t.threads());
+            }
+        }
         if reuse_slot.is_some() {
             self.0.srv_set().retr_remove(slot);
             crate::track::clear_server_views(self.0, slot);
@@ -2647,5 +2724,50 @@ mod tests {
         }
         assert_eq!(p.srv_set().len(), 3);
         assert_eq!(p.srv_set().live().map(|s| s.name()).collect::<Vec<_>>(), ["s2", "s1_new"]);
+    }
+
+    #[test]
+    fn added_server_per_thread_counters_clear_maxima_and_leastconn_empty() {
+        use crate::statcnt::{Rows as _, Write as _};
+
+        // `leastconn` on an empty backend returns `None` cleanly.
+        let empty_cfg = alcyon_config::parse_str("defaults\n    mode http\nbackend empty\n    balance leastconn\n").expect("cfg");
+        let empty_px = crate::engine::Engine::build_shared_state(&empty_cfg).expect("px");
+        assert_eq!(crate::lb::leastconn(&empty_px[0]), None);
+
+        // `per-thread` mode added server row: write, snapshot, clear maxima, clear server, clear all.
+        let c = "global\n    tune.alcyon.counters per-thread\ndefaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1001\n";
+        let config = alcyon_config::parse_str(c).expect("cfg");
+        let shared = crate::engine::Engine::build_shared_state(&config).expect("shared");
+        let table_arc = shared[0].ids.rows.as_ref().expect("CounterTable").clone();
+        table_arc.start_worker(0).expect("worker 0 slab");
+
+        let mut p = shared[0].clone();
+        let s2 = alcyon_config::Server::new("s2".to_string(), "127.0.0.1:1002".parse().expect("addr"));
+        let slot = p.srv_set_mut().insert_dynamic(&s2, &alcyon_config::ast::ServerExtras::default(), true, 2, None);
+        assert_eq!(slot, 1);
+
+        let own = crate::statcnt::own_rows(&p).expect("own_rows");
+        let (row, _cold) = own.obj(&p, crate::statcnt::SRV + slot).expect("added per-thread row");
+        own.w().add(&row.stot, 4);
+        own.w().max(&row.rate_max, 9);
+        let snap = crate::statcnt::snapshot(&p, crate::statcnt::SRV + slot);
+        assert_eq!((snap.stot, snap.rate_max), (4, 9));
+
+        // Clear maxima only -> triggers `had >> 32 == want >> 32` branch on next `own_rows` write.
+        let tbl = crate::table::Table::new(vec![p.clone()]);
+        crate::engine::clear_proxy_maxima(&tbl);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).rate_max, 0);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 4);
+        let row2 = own.row(&tbl[0], crate::statcnt::SRV + slot).expect("row after maxima clear");
+        own.w().add(&row2.stot, 1);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 5);
+
+        // Clear single server counters -> triggers full `pt.row.clear()` branch on next write.
+        crate::engine::clear_server_counters(&tbl[0], slot);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 0);
+        let row3 = own.row(&tbl[0], crate::statcnt::SRV + slot).expect("row after server clear");
+        own.w().add(&row3.stot, 2);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 2);
     }
 }

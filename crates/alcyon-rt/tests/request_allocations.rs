@@ -1829,3 +1829,95 @@ fn added_enabled_server_100_vs_1100_requests_allocation_parity() {
     let _ = be.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T637 S5c: `hash_pick_locks_on_this_thread` stays at 1 per generation change (`enable`,
+/// `set weight`, `disable`), and 0 on steady-state requests or `add` in maintenance, for
+/// `balance uri` + `hash-type consistent` and `balance source` + `hash-type consistent`.
+#[cfg(debug_assertions)]
+#[test]
+fn hash_picks_on_added_server_take_one_lock_per_generation_change() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    for (name, bal) in [
+        ("balance uri consistent", "  balance uri\n  hash-type consistent\n"),
+        ("balance source consistent", "  balance source\n  hash-type consistent\n"),
+    ] {
+        let (srv_listener, srv_addr) = loopback0();
+        let (dyn_listener, dyn_addr) = loopback0();
+        let fe_addr = common::reserve_addr();
+        let running = Arc::new(AtomicBool::new(true));
+        let be1 = start_keepalive_backend(srv_listener, Arc::clone(&running), PLAIN_RSP);
+        let be2 = start_keepalive_backend(dyn_listener, Arc::clone(&running), PLAIN_RSP);
+
+        let dir = std::env::temp_dir().join(format!("reqalloc-hashgen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("cli.sock");
+        let cfg_str = format!(
+            "defaults\n  mode http\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+             frontend fe_http\n  bind {fe_addr}\n  default_backend be_http\n\
+             backend be_http\n{bal}  server s1 {srv_addr}\n"
+        );
+        let config = alcyon_config::parse_str(&cfg_str).expect("parse");
+        let mut engine = Engine::new(&config, 64).expect("Engine::new");
+        engine.bind_cli_socket(&sock).expect("bind cli socket");
+
+        let send_cli = |engine: &mut Engine, cmd: &str| -> String {
+            use std::os::unix::net::UnixStream;
+            let mut s = UnixStream::connect(&sock).expect("cli connect");
+            s.set_nonblocking(true).unwrap();
+            s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+            let mut out = Vec::new();
+            let mut buf = [0u8; 512];
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                let _ = engine.run_once();
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(_) => thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        let mut client = TcpStream::connect(fe_addr).expect("connect to frontend");
+        client.set_nonblocking(true).expect("set_nonblocking");
+        // Initial warm-up builds generation 0 (1 lock).
+        for _ in 0..5 {
+            drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+        }
+
+        // `add server` starts in Maint -> 0 generation bumps -> 0 locks over 20 requests.
+        assert_eq!(send_cli(&mut engine, &format!("add server be_http/s_dyn {dyn_addr}")), "New server registered.\n\n");
+        let l0 = alcyon_rt::lb::hash_pick_locks_on_this_thread();
+        for _ in 0..20 {
+            drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+        }
+        assert_eq!(alcyon_rt::lb::hash_pick_locks_on_this_thread() - l0, 0, "{name}: add in maint must take 0 locks");
+
+        // Each generation change (enable, set weight, disable) takes exactly 1 lock across 20 requests.
+        for (step, cmd) in [
+            ("enable", "enable server be_http/s_dyn"),
+            ("weight", "set server be_http/s_dyn weight 3"),
+            ("disable", "disable server be_http/s_dyn"),
+        ] {
+            assert_eq!(send_cli(&mut engine, cmd), "\n");
+            let before = alcyon_rt::lb::hash_pick_locks_on_this_thread();
+            for _ in 0..20 {
+                drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+            }
+            let got = alcyon_rt::lb::hash_pick_locks_on_this_thread() - before;
+            assert_eq!(got, 1, "{name} ({step}): expected exactly 1 lock per generation change, got {got}");
+        }
+
+        drop(client);
+        for _ in 0..5 {
+            let _ = engine.run_once();
+        }
+        running.store(false, Ordering::Relaxed);
+        let _ = be1.join();
+        let _ = be2.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
