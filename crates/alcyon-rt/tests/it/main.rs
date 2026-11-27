@@ -127,6 +127,7 @@ mod cli_one_command_per_connection;
 mod cli_options;
 mod t612a_cli;
 mod t612a_stats_xss;
+mod cli_severity_output;
 mod cli_set_server;
 mod cli_set_server_health;
 mod cli_show_events;
