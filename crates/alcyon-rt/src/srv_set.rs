@@ -234,7 +234,7 @@ pub struct ServerIdArrays {
     /// `srv_check_port` of a server with no check; empty when no server has one.
     server_check_ports: Vec<u16>,
     /// Each server's `addr` (`check addr`): empty when no server has one.
-    server_check_addrs: Vec<Option<std::net::IpAddr>>,
+    server_check_addrs: Vec<Option<std::net::SocketAddr>>,
     /// Each server's `socks4 <proxy>`: the connection goes to the proxy, which dials the
     /// server; empty when no server has a tunnel (kept off `Proxy`'s inline size,
     /// `struct_sizes.rs`).
@@ -479,7 +479,7 @@ fn server_check_ports(servers: &[alcyon_config::ast::Server]) -> Vec<u16> {
     servers.iter().map(|s| s.check_port.unwrap_or(0)).collect()
 }
 
-fn server_check_addrs(servers: &[alcyon_config::ast::Server]) -> Vec<Option<std::net::IpAddr>> {
+fn server_check_addrs(servers: &[alcyon_config::ast::Server]) -> Vec<Option<std::net::SocketAddr>> {
     if servers.iter().all(|s| s.check_addr().is_none()) {
         return Vec::new();
     }
@@ -729,7 +729,7 @@ impl Proxy {
         self.ids.srv.server_check_ports.get(idx).copied().unwrap_or(0)
     }
 
-    pub fn server_check_addr(&self, idx: usize) -> Option<std::net::IpAddr> {
+    pub fn server_check_addr(&self, idx: usize) -> Option<std::net::SocketAddr> {
         self.ids.srv.server_check_addrs.get(idx).copied().flatten()
     }
 

@@ -39,7 +39,20 @@ pub enum OnErrorMode {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentCheckConfig {
     pub enabled: bool,
-    pub addr: Option<std::net::IpAddr>,
+    /// Where the agent check connects: `agent-addr` (port 0, it carries no port) or, when
+    /// `agent-addr` was never given, the `addr` address and port (`srv_parse_addr`,
+    /// `src/check.c`: `if (!(srv->flags & SRV_F_AGENTADDR)) srv->agent.addr = *sk;`).
+    pub addr: Option<std::net::SocketAddr>,
+    /// `SRV_F_AGENTADDR`: `agent-addr` was written. While it is false the `addr`
+    /// keyword keeps backfilling `addr` (so the last `addr` wins); once `agent-addr`
+    /// appears, later `addr`s touch only the checks. Inherited from the default
+    /// server, as `srv_settings_cpy` inherits the flags.
+    pub agent_addr_set: bool,
+    /// `SRV_F_AGENTPORT`: `agent-port` was written. While it is false the `port` keyword
+    /// keeps backfilling the agent port (`srv_parse_check_port`: `if (!(srv->flags &
+    /// SRV_F_AGENTPORT)) srv->agent.port = srv->check.port;`), so `agent-port` wins
+    /// whatever the order.
+    pub agent_port_set: bool,
     pub port: Option<u16>,
     pub send: Option<Box<str>>,
     pub inter: Option<Duration>,
@@ -70,7 +83,9 @@ pub struct DefaultServerConfig {
     /// `pool-purge-delay`, in milliseconds.
     pub pool_purge_delay: Option<u32>,
     pub check_port: Option<u16>,
-    pub check_addr: Option<std::net::IpAddr>,
+    /// `addr <address>`: the address the checks connect to, with the port that was in
+    /// the argument (0 when there was none).
+    pub check_addr: Option<std::net::SocketAddr>,
     pub observe: ObserveMode,
     pub error_limit: Option<u32>,
     pub on_error: OnErrorMode,
@@ -622,8 +637,9 @@ pub struct ServerPool {
     /// `max-reuse`: how many times an h2 connection is reused (it carries one stream more);
     /// -1, the default, is no limit. Ignored on HTTP/1.1, as `HAProxy` ignores it there (T540).
     pub max_reuse: i32,
-    /// `addr <ipv4|ipv6>`: IP address to send health checks to instead of the server's.
-    pub check_addr: Option<std::net::IpAddr>,
+    /// `addr <address>`: the address to send health checks to instead of the server's,
+    /// with the port that was in the argument (0 when there was none).
+    pub check_addr: Option<std::net::SocketAddr>,
     /// `observe <none|layer4|layer7>`: health adjusting from traffic.
     pub observe: ObserveMode,
     /// `error-limit <count>`: consecutive errors before `on-error` triggers (default 10).
@@ -664,7 +680,7 @@ impl Server {
 
     /// `addr`, `None` when unset.
     #[must_use]
-    pub fn check_addr(&self) -> Option<std::net::IpAddr> {
+    pub fn check_addr(&self) -> Option<std::net::SocketAddr> {
         self.pool.as_ref().and_then(|p| p.check_addr)
     }
 

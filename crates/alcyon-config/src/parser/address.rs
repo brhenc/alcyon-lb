@@ -307,6 +307,259 @@ fn parse_addr(token: &Token, default_port: Option<u16>, allow_name: bool) -> Res
     }
 }
 
+/// The argument of the `addr` server keyword (`srv_parse_addr`, `src/check.c`):
+/// `str2sa_range` with `PA_O_RESOLVE | PA_O_PORT_OK | PA_O_STREAM | PA_O_CONNECT`. A host
+/// name is resolved at once, a single port may follow the address (a range or offset is
+/// refused) and is kept with it, and only stream addresses one can `connect()` to are
+/// accepted (no `udp@`, no `fd@`). What Alcyon cannot use at run time (unix and
+/// abstract sockets) is refused here, where `HAProxy` would accept it.
+///
+/// Returns the address and the port that was in the argument (`0` when there was none).
+/// The error carries only the inner message; the caller adds its `'addr' : ` prefix.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn parse_check_addr_kw(token: &Token) -> Result<(IpAddr, u16), ConfigError> {
+    let line = token.line;
+    let col = token.col;
+    let full = token.text.as_str();
+    let expanded = expand_vars(full);
+    if expanded.is_empty() {
+        // A non-empty argument only becomes empty when a variable expands to nothing.
+        return Err(ConfigError::new(
+            line,
+            col,
+            format!("'{full}' resolves to an empty address (environment variable missing?)"),
+        ));
+    }
+
+    let mut s = expanded.as_str();
+    // What the prefix forced: datagram (refused below) and the address family an
+    // `ipv4@`/`ipv6@` forces (0 when none). `HAProxy`'s `str2sa_range` reads more
+    // prefixes than this, but these are all a check address needs: a unix or abstract
+    // socket (Alcyon cannot run a check against one), a file descriptor and a datagram
+    // (never acceptable here), and the family a prefix forces.
+    let mut dgram = false;
+    let mut family: u8 = 0;
+
+    // `uxdg@` is a unix datagram socket: `str2sa_range` marks it `SOCK_DGRAM`, which a
+    // check address never accepts, so it is refused before the unix sockets below.
+    if s.starts_with("uxdg@") {
+        dgram = true;
+        s = &s["uxdg@".len()..];
+    }
+
+    // The unix and abstract sockets: `HAProxy` accepts them but Alcyon cannot connect a
+    // check to one, so they are refused. A bare path is a unix socket to `HAProxy`,
+    // whatever follows it (even an `@`).
+    let unix_prefix: Option<&'static str> = if s.starts_with("unix@") {
+        Some("unix@")
+    } else if s.starts_with("uxst@") {
+        Some("uxst@")
+    } else if s.starts_with("abns@") {
+        Some("abns@")
+    } else if s.starts_with("abnsz@") {
+        Some("abnsz@")
+    } else if s.starts_with('/') {
+        Some("unix@")
+    } else {
+        None
+    };
+    if let Some(pfx) = unix_prefix {
+        return Err(ConfigError::new(
+            line,
+            col,
+            if dgram {
+                // `ctrl_type` is `SOCK_DGRAM` and `PA_O_DGRAM` was not requested.
+                format!("dgram-type address not acceptable in '{expanded}'.")
+            } else {
+                // Alcyon cannot connect a check to a unix or abstract socket.
+                format!(
+                    "address prefix '{pfx}' is not implemented in Alcyon for 'addr' in '{expanded}'."
+                )
+            },
+        ));
+    }
+    // `PA_O_SOCKET_FD` is not set: a file descriptor is never acceptable here.
+    if s.starts_with("fd@") {
+        return Err(ConfigError::new(
+            line,
+            col,
+            format!("a file descriptor is not acceptable here in '{expanded}'."),
+        ));
+    }
+    // The family prefixes that matter for a check address: `udp@` is a datagram (refused
+    // below), `ipv4@`/`ipv6@` force the family. Any other `something@` is not a prefix:
+    // the whole argument stays an address to parse (and to refuse as one, e.g. a host
+    // name that carries an `@` cannot resolve).
+    if let Some(rest) = s.strip_prefix("udp@") {
+        s = rest;
+        dgram = true;
+    } else if let Some(rest) = s.strip_prefix("ipv4@") {
+        s = rest;
+        family = 4;
+    } else if let Some(rest) = s.strip_prefix("ipv6@") {
+        s = rest;
+        family = 6;
+    }
+
+    // `str2sa_range` searches for the port separator backwards: the last `]` or `:`,
+    // never looking at the first byte (`chr > str2`) but checking it when the scan
+    // found nothing.
+    let mut separator: Option<(usize, char)> = None;
+    for i in (1..s.len()).rev() {
+        let ch = s.as_bytes()[i];
+        if ch == b']' || ch == b':' {
+            separator = Some((i, ch as char));
+            break;
+        }
+    }
+    if separator.is_none() && !s.is_empty() && s.as_bytes()[0] == b':' {
+        separator = Some((0, ':'));
+    }
+    let (host, port_str) = match separator {
+        Some((i, ':')) => (s[..i].to_owned(), s[i + 1..].to_owned()),
+        // A `]` separator (bracketed address) or none: the whole string is the address.
+        _ => (s.to_owned(), String::new()),
+    };
+
+    // The port, with `str2sa_range`'s messages (the last `'%'s` is the original argument).
+    let port: u16 = if port_str.is_empty() {
+        0
+    } else if port_str.starts_with('-') || port_str.starts_with('+') {
+        return Err(ConfigError::new(
+            line,
+            col,
+            format!("port offset not permitted here in '{full}'."),
+        ));
+    } else if port_str.as_bytes()[0].is_ascii_digit() {
+        if port_str.contains('-') {
+            return Err(ConfigError::new(
+                line,
+                col,
+                format!("port range not permitted here in '{full}'."),
+            ));
+        }
+        // `strtol` into an `int`: the digits up to the first non-digit are the number
+        // (a leftover is an "invalid character"), clamped at `LONG_MAX` on overflow, and
+        // truncated to 32 bits before the range check -- so `4294967296` is port 0, as
+        // `HAProxy`'s. `70000` and the like are an "invalid port".
+        match port_str.parse::<i64>() {
+            Ok(n) => {
+                let t = n as i32;
+                if (0..=65535).contains(&t) {
+                    t as u16
+                } else {
+                    return Err(ConfigError::new(
+                        line,
+                        col,
+                        format!("invalid port '{port_str}'."),
+                    ));
+                }
+            }
+            Err(_) => {
+                // `i64` overflow: C's `strtol` clamps at `LONG_MAX` (its low 32 bits are
+                // 2147483647, out of range) -- but a non-digit still wins the message.
+                match port_str.find(|c: char| !c.is_ascii_digit()) {
+                    None => return Err(ConfigError::new(
+                        line,
+                        col,
+                        format!("invalid port '{port_str}'."),
+                    )),
+                    Some(j) => {
+                        return Err(ConfigError::new(
+                            line,
+                            col,
+                            format!(
+                                "invalid character '{}' in port number '{port_str}' in '{full}'.",
+                                port_str[j..].chars().next().unwrap()
+                            ),
+                        ))
+                    }
+                }
+            }
+        }
+    } else {
+        return Err(ConfigError::new(
+            line,
+            col,
+            format!(
+                "invalid character '{}' in port number '{port_str}' in '{full}'.",
+                port_str.chars().next().unwrap()
+            ),
+        ));
+    };
+
+    // The address, the way `str2ip2` reads it: brackets first, then the family-ordered
+    // literals, then a resolution of the host name.
+    let ip = parse_check_addr_host(&host, family, line, col, full)?;
+    if dgram {
+        // `ctrl_type` is `SOCK_DGRAM` and `PA_O_DGRAM` was not requested.
+        return Err(ConfigError::new(
+            line,
+            col,
+            format!("dgram-type address not acceptable in '{full}'."),
+        ));
+    }
+    Ok((ip, port))
+}
+
+/// The address part of the `addr` argument: a bracketed or bare literal, `::` and the
+/// any-addresses, or a host name resolved at load. `family` is the one forced by an
+/// `ipv4@`/`ipv6@` (or `tcp4@`/...) prefix, 0 when none.
+fn parse_check_addr_host(
+    host: &str,
+    family: u8,
+    line: usize,
+    col: usize,
+    full: &str,
+) -> Result<IpAddr, ConfigError> {
+    let err = |m: String| ConfigError::new(line, col, m);
+    let mut h = host;
+    if h.starts_with('[') {
+        // `str2ip2`: a bracketed address is at least `[::]`, at most 40 bytes, and must
+        // close its bracket; a bracket that does not close is refused, not resolved.
+        let len = h.len();
+        if len < 4 || len >= 48 || !h.ends_with(']') {
+            return Err(err(format!("invalid address: '{h}' in '{full}'.")));
+        }
+        h = &h[1..len - 1];
+    }
+    // `str2ip2`: `::` is the any address only when the family is not forced to IPv4.
+    if h == "::" && family != 4 {
+        return Ok(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+    }
+    // Empty and `*` are the any address, and an unspecified family always takes the
+    // IPv4 one, whatever the prefix forced.
+    if h.is_empty() || h == "*" {
+        return Ok(if family == 6 {
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        });
+    }
+    let fam_ok = |ip: &IpAddr| match (family, ip) {
+        (0, _) => true,
+        (4, IpAddr::V4(_)) => true,
+        (6, IpAddr::V6(_)) => true,
+        _ => false,
+    };
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        if fam_ok(&ip) {
+            return Ok(ip);
+        }
+    }
+    // A host name, resolved now (`PA_O_RESOLVE`), in the forced family when there is one.
+    use std::net::ToSocketAddrs;
+    if valid_hostname(h) {
+        if let Ok(addrs) = (h, 0).to_socket_addrs() {
+            if let Some(ip) = addrs.map(|a| a.ip()).find(|ip| fam_ok(ip)) {
+                return Ok(ip);
+            }
+        }
+    }
+    // The first quote is the host part as `str2sa_range` sees it: brackets kept.
+    Err(err(format!("invalid address: '{host}' in '{full}'.")))
+}
+
 pub(crate) fn parse_ip(s: &str, line: usize, col: usize) -> Result<IpAddr, ConfigError> {
     let s = s.trim();
     if s.is_empty() || s == "*" || s == "0" {

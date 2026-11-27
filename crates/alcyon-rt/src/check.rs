@@ -130,8 +130,10 @@ pub struct ServerCheckConfig {
     pub timeout: Duration,
     /// `check port` / `port`: the port the checks connect to instead of the traffic port.
     pub check_port: Option<u16>,
-    /// `check addr` / `addr`: the IP address the checks connect to instead of the server's.
-    pub check_addr: Option<std::net::IpAddr>,
+    /// `check addr` / `addr`: the address the checks connect to instead of the server's,
+    /// with the port the argument carried (it is 0 when the argument had no port, and the
+    /// check then uses the server's port).
+    pub check_addr: Option<std::net::SocketAddr>,
     /// An HTTP check goes as an h2 stream: `check-proto h2`, or the server's `proto h2`
     /// without a `check-proto` (T540; over TLS, `h2` selected in ALPN does it too).
     pub h2: bool,
@@ -2115,8 +2117,20 @@ fn progress_http_check(
                 check.run.req_buf.clear();
                 send_offset = 0;
 
-                let base = addr.map_or_else(|| check.config.check_addr.unwrap_or(check.addr.ip()), |a| a.ip());
-                let target_addr = SocketAddr::new(base, port.unwrap_or(check.addr.port()));
+                // `tcpcheck_eval_connect`: the rule's address, else the `addr` address,
+                // else the server's; the port is the rule's (already the `port` keyword
+                // when the rule gave none; a rule port of 0 is unset, so the keyword is
+                // named again), else the one the `addr` address carries, else the
+                // server's.
+                let base = addr.map_or_else(
+                    || match check.config.check_addr {
+                        Some(ca) => ca.ip(),
+                        None => check.addr.ip(),
+                    },
+                    |a| a.ip(),
+                );
+                let target_addr =
+                    SocketAddr::new(base, check_port_chain(check, &[*port, check.config.check_port]));
                 check.run.http_target_addr = target_addr;
 
                 match connect_check(proxies, check, Some(target_addr), true) {
@@ -2426,8 +2440,13 @@ fn progress_tcp_check(
         match &steps[step_idx] {
             ResolvedTcpStep::Connect { port, implicit, .. } => {
                 let allow_socks4 = *implicit;
-                let target_addr =
-                    SocketAddr::new(check.config.check_addr.unwrap_or(check.addr.ip()), port.unwrap_or(check.addr.port()));
+                // `tcpcheck_eval_connect`: the `addr` address if there is one, else the
+                // server's; the port is the rule's, then `port`, then the one the `addr`
+                // address carries, then the server's.
+                let target_addr = SocketAddr::new(
+                    check.config.check_addr.map_or_else(|| check.addr.ip(), |a| a.ip()),
+                    check_port_chain(check, &[*port, check.config.check_port]),
+                );
                 // The socket in hand is this step's own connection only for the first
                 // step (opened by `progress_tcp_steps_start`) or when this step's connect
                 // is the one in flight. Otherwise it is the previous step's, and a
@@ -2682,12 +2701,27 @@ fn finish_reply(
     CheckStep { next: Some(next), event }
 }
 
-/// Where the plain TCP and protocol checks connect: the server's address, on `check port`
-/// when it has one (T495).
+/// The port of the `tcpcheck_eval_connect` chain (`src/tcpcheck.c`): the first non-zero
+/// port among `ports` (a `port` option parsed to 0 is not one, as in `if (connect->port)`),
+/// then the port the `addr` address carries, then the server's.
+fn check_port_chain(check: &ServerCheckState, ports: &[Option<u16>]) -> u16 {
+    for p in ports.iter().flatten().filter(|&&p| p != 0) {
+        return *p;
+    }
+    let addr_port = check.config.check_addr.map_or(0, |a| a.port());
+    if addr_port != 0 {
+        return addr_port;
+    }
+    check.addr.port()
+}
+
+/// Where the plain TCP and protocol checks connect: the `addr` address if there is one,
+/// else the server's; the port is `port` (the keyword), else the one the `addr` address
+/// carries, else the server's.
 fn check_target(check: &ServerCheckState) -> SocketAddr {
     SocketAddr::new(
-        check.config.check_addr.unwrap_or(check.addr.ip()),
-        check.config.check_port.unwrap_or(check.addr.port()),
+        check.config.check_addr.map_or_else(|| check.addr.ip(), |a| a.ip()),
+        check_port_chain(check, &[check.config.check_port]),
     )
 }
 

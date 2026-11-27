@@ -877,7 +877,7 @@ impl CliApplet {
                     let agent_port = agent_cfg
                         .and_then(|a| a.port)
                         .unwrap_or_else(|| p.server_check_port(s_idx));
-                    let agent_addr_str = agent_cfg.and_then(|a| a.addr).map(|a| a.to_string());
+                    let agent_addr_str = agent_cfg.and_then(|a| a.addr).map(|a| a.ip().to_string());
                     let agent_addr_field = agent_addr_str.as_deref().unwrap_or("-");
                     let agent_state = if agent_cfg.is_some_and(|a| a.enabled) {
                         let view = crate::track::agent_view(p, s_idx);
@@ -935,7 +935,7 @@ impl CliApplet {
                     let bk_forced = u8::from(p.ids.forced_id);
                     let srv_forced = u8::from(p.server_forced_id(s_idx));
                     let srv_fqdn = p.server_srv_fqdn(s_idx);
-                    let check_addr_str = check_addr.map(|a| a.to_string());
+                    let check_addr_str = check_addr.map(|a| a.ip().to_string());
                     let check_addr_field = check_addr_str.as_deref().unwrap_or("-");
                     self.out_buf.extend_from_slice(
                         format!(
