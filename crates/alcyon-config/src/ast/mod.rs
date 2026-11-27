@@ -142,6 +142,8 @@ pub struct ProxyIds {
     pub frontends: Vec<ProxyId>,
     /// `Config::backends`.
     pub backends: Vec<ProxyId>,
+    /// Next numeric id for dynamically added backends (`dynpx_next_id`).
+    pub next_dyn_id: u32,
 }
 
 impl Config {
@@ -250,6 +252,7 @@ impl Config {
             listens: vec![ProxyId::default(); self.listens.len()],
             frontends: vec![ProxyId::default(); self.frontends.len()],
             backends: vec![ProxyId::default(); self.backends.len()],
+            next_dyn_id: 2,
         };
         let mut next = 2u32;
         for (decl, &(k, i)) in order.iter().enumerate() {
@@ -270,6 +273,7 @@ impl Config {
             };
             *slot = ProxyId { iid, decl: u32::try_from(decl).unwrap_or(u32::MAX), forced: forced.is_some() };
         }
+        ids.next_dyn_id = next;
         ids
     }
 }

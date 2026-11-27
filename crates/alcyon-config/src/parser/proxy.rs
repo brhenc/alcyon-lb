@@ -75,6 +75,7 @@ pub(crate) fn parse_listen_header(
         disabled: false,
         be_unpublished: false,
         id: None,
+        guid: None,
         description: None,
         cookie: defaults.and_then(|d| d.cookie.clone()),
         contimeout: timeouts.connect,
@@ -194,6 +195,7 @@ pub(crate) fn parse_frontend_header(
         mode,
         disabled: false,
         id: None,
+        guid: None,
         description: None,
         clitimeout: timeouts.client,
         timeouts,
@@ -275,10 +277,36 @@ pub(crate) fn parse_backend_header(
     if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
         return Err(ConfigError::new(tokens[rest_idx].line, tokens[rest_idx].col, "unexpected extra argument in backend header".to_string()));
     }
-    let mode = defaults.and_then(|d| d.mode).unwrap_or(Mode::Tcp);
+    Ok(backend_from_parts(id, defaults, None, None))
+}
+
+/// Builds a [`BackendSection`] inheriting from `defaults`, optionally overriding `mode` and
+/// setting `guid`, reusing the same inheritance rules as [`parse_backend_header`].
+#[must_use]
+pub fn backend_from_defaults(
+    name: &str,
+    defaults: &DefaultsSection,
+    mode: Option<Mode>,
+    guid: Option<&str>,
+) -> BackendSection {
+    backend_from_parts(
+        name.to_string(),
+        Some(defaults),
+        mode,
+        guid.map(Box::<str>::from),
+    )
+}
+
+fn backend_from_parts(
+    name: String,
+    defaults: Option<&DefaultsSection>,
+    mode_override: Option<Mode>,
+    guid: Option<Box<str>>,
+) -> BackendSection {
+    let mode = mode_override.or_else(|| defaults.and_then(|d| d.mode)).unwrap_or(Mode::Tcp);
     let timeouts = defaults.map_or_else(TimeoutConfig::default, |d| d.timeouts);
 
-    Ok(BackendSection {
+    BackendSection {
         httpchk: defaults.and_then(|d| d.httpchk.clone()),
         httpchk_own: false,
         proto_check: defaults.and_then(|d| d.proto_check.clone()),
@@ -286,7 +314,7 @@ pub(crate) fn parse_backend_header(
         http_check_own: false,
         tcp_checks: defaults.map_or_else(Vec::new, |d| d.tcp_checks.clone()),
         tcp_check: defaults.is_some_and(|d| d.tcp_check),
-        name: id,
+        name,
         logs: defaults.map_or_else(Vec::new, |d| d.logs.clone()),
         log_tag: defaults.and_then(|d| d.log_tag.clone()),
         log_global: defaults.map_or(false, |d| d.log_global),
@@ -305,6 +333,7 @@ pub(crate) fn parse_backend_header(
         disabled: false,
         be_unpublished: false,
         id: None,
+        guid,
         description: None,
         balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
@@ -345,7 +374,39 @@ pub(crate) fn parse_backend_header(
         stats: defaults.map_or_else(StatsConfig::default, |d| d.stats.inherited()),
         error_files: defaults.map_or_else(HashMap::new, |d| d.error_files.clone()),
         error_replies: defaults.map_or_else(HashMap::new, |d| d.error_replies.clone()),
-    })
+    }
+}
+
+/// First invalid character in a proxy/GUID identifier (`HAProxy` `invalid_char`: only ASCII
+/// alphanumeric, `.`, `:`, `_`, `-` are allowed).
+#[must_use]
+pub fn invalid_name_char(name: &str) -> Option<char> {
+    name.bytes()
+        .find(|&b| !b.is_ascii_alphanumeric() && !matches!(b, b'.' | b':' | b'_' | b'-'))
+        .map(char::from)
+}
+
+/// Validates a GUID string (`guid_is_valid_fmt` in `src/guid.c`: 1..=127 valid name characters).
+///
+/// # Errors
+/// Returns `HAProxy`'s `"invalid length"` or `"invalid character '<c>'"` description.
+pub fn validate_guid_fmt(uid: &str) -> Result<(), String> {
+    if uid.is_empty() || uid.len() > 127 {
+        return Err("invalid length".to_string());
+    }
+    if let Some(c) = invalid_name_char(uid) {
+        return Err(format!("invalid character '{c}'"));
+    }
+    Ok(())
+}
+
+fn parse_proxy_guid(guid: &mut Option<Box<str>>, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+    let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+        return Err(ConfigError::new(kw.line, kw.col, "'guid' : expects an argument"));
+    };
+    validate_guid_fmt(&arg.text).map_err(|e| ConfigError::new(arg.line, arg.col, format!("'guid': {e}")))?;
+    *guid = Some(arg.text.as_str().into());
+    Ok(())
 }
 
 /// `id <n>` in a proxy section (`cfg_parse_listen`, `src/cfgparse-listen.c`). `HAProxy`
@@ -386,6 +447,7 @@ pub(crate) fn parse_listen_directive(
             Ok(())
         }
         "id" => parse_proxy_id(&mut proxy.id, tokens, kw),
+        "guid" => parse_proxy_guid(&mut proxy.guid, tokens, kw),
         "cookie" => parse_cookie(&mut proxy.cookie, tokens, kw),
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
@@ -585,6 +647,7 @@ pub(crate) fn parse_frontend_directive(
             Ok(())
         }
         "id" => parse_proxy_id(&mut fe.id, tokens, kw),
+        "guid" => parse_proxy_guid(&mut fe.guid, tokens, kw),
         "disabled" => {
             fe.disabled = true;
             Ok(())
@@ -699,6 +762,7 @@ pub(crate) fn parse_backend_directive(
             Ok(())
         }
         "id" => parse_proxy_id(&mut be.id, tokens, kw),
+        "guid" => parse_proxy_guid(&mut be.guid, tokens, kw),
         "disabled" => {
             be.disabled = true;
             Ok(())

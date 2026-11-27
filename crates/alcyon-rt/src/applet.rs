@@ -65,6 +65,8 @@ pub struct AppletContext<'a> {
     pub now: Tick,
     /// Every worker's mailbox: `show sess` and `shutdown session(s)` ask them all.
     pub mailboxes: &'a Arc<Mailboxes>,
+    /// Named `defaults` sections retained on worker 0 (`show defaults`, `add backend`, T637 S6b).
+    pub defaults_sections: &'a [alcyon_config::DefaultsSection],
     /// The worker serving this CLI connection, and the connection's task, woken when every
     /// worker has answered.
     pub worker_id: usize,
@@ -198,6 +200,13 @@ enum Pending {
         be: usize,
         srv: usize,
         resolved_check: Option<Arc<alcyon_config::ast::ResolvedCheckConfig>>,
+    },
+    /// T637 S6b, `add backend`: waiting for every worker to swap to the table carrying the
+    /// appended backend before answering `"New backend registered."`.
+    AddBackend {
+        published: Arc<Gather<u64>>,
+        guard: RetireGuard,
+        notice: String,
     },
     /// T637 S6a, `del backend`: every worker's count of the backend's streams and queued
     /// requests, asked after the backend went retiring; then, with none held, every worker's
@@ -820,12 +829,23 @@ impl CliApplet {
             } else {
                 self.is_done = true;
             }
+        } else if cmd == "show defaults" || cmd.starts_with("show defaults ") {
+            let mut out = String::new();
+            for d in ctx.defaults_sections {
+                if let Some(ref name) = d.name {
+                    out.push_str(name);
+                    out.push('\n');
+                }
+            }
+            self.finish_msg(out.trim_end_matches('\n'));
         } else if cmd == "show default-server" {
             if self.interactive {
                 self.out_buf.extend_from_slice(b"\n> ");
             } else {
                 self.is_done = true;
             }
+        } else if cmd == "add backend" || cmd.starts_with("add backend ") {
+            self.handle_add_backend(cmd["add backend".len()..].trim(), ctx);
         } else if cmd == "add server" || cmd.starts_with("add server ") {
             self.handle_add_server(cmd["add server".len()..].trim(), ctx);
         } else if cmd == "del backend" || cmd.starts_with("del backend ") {
@@ -1236,6 +1256,157 @@ impl CliApplet {
         let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
         ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire { be, srv: None, gather: Arc::clone(&counts) });
         self.pending = Some(Pending::DelBackend { counts, published: None, be, guard });
+    }
+
+    /// `add backend <name> from <defproxy> [mode <px_mode>] [guid <val>]` (T637 S6b,
+    /// `cli_parse_add_backend`): creates an unpublished backend from a named `defaults` section,
+    /// inserts any `guid` into the shared GUID tree (`Decision P3`), appends via `Table::push`,
+    /// and publishes to all workers under the shared change guard (`P2`).
+    fn handle_add_backend(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let words = cli_words(rest);
+        let be_name = words.first().map(String::as_str).unwrap_or("");
+        if be_name.is_empty() {
+            self.finish_msg("Require backend name.");
+            return;
+        }
+        if let Some(bad) = alcyon_config::invalid_name_char(be_name) {
+            self.finish_msg(&format!("Invalid character '{bad}' in backend name."));
+            return;
+        }
+        let from_kw = words.get(1).map(String::as_str);
+        let def_name = words.get(2).map(String::as_str).unwrap_or("");
+        if from_kw != Some("from") || def_name.is_empty() {
+            self.finish_msg("Usage: add backend <name> from <defproxy>.");
+            return;
+        }
+        let mut mode_override: Option<alcyon_config::Mode> = None;
+        let mut guid_arg: Option<&str> = None;
+        let mut i = 3;
+        while i < words.len() {
+            let key = words[i].as_str();
+            let Some(val) = words.get(i + 1).map(String::as_str).filter(|v| !v.is_empty()) else {
+                self.finish_msg("Usage: add backend <name> from <defproxy> [mode <px_mode>] [guid <val>].");
+                return;
+            };
+            if key == "mode" && mode_override.is_none() {
+                match val {
+                    "tcp" => mode_override = Some(alcyon_config::Mode::Tcp),
+                    "http" => mode_override = Some(alcyon_config::Mode::Http),
+                    "log" | "spop" => {
+                        self.finish_msg("Dynamic backends are compatible with only TCP or HTTP mode.");
+                        return;
+                    }
+                    _ => {
+                        self.finish_msg("Unknown proxy mode.");
+                        return;
+                    }
+                }
+            } else if key == "guid" && guid_arg.is_none() {
+                guid_arg = Some(val);
+            } else {
+                self.finish_msg("Usage: add backend <name> from <defproxy> [mode <px_mode>] [guid <val>].");
+                return;
+            }
+            i += 2;
+        }
+        let Some(defpx) = ctx
+            .defaults_sections
+            .iter()
+            .find(|d| d.name.as_deref() == Some(def_name))
+        else {
+            self.finish_msg(&format!("Cannot find default proxy '{def_name}'."));
+            return;
+        };
+        if defpx.mode.is_none() && mode_override.is_none() {
+            self.finish_msg(&format!(
+                "Mode is required as '{def_name}' default proxy does not explicitly defines it."
+            ));
+            return;
+        }
+        let Some(guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("add backend {rest}")));
+            return;
+        };
+        if let Some(slot) = ctx.proxies.table().slot_by_name(be_name) {
+            let existing = &ctx.proxies[slot];
+            let cap = match (existing.has_frontend, existing.has_backend) {
+                (true, true) => "proxy",
+                (true, false) => "frontend",
+                _ => "backend",
+            };
+            self.finish_msg(&format!(
+                "Error during backend creation : name is already used by other proxy '{cap} {be_name}'."
+            ));
+            return;
+        }
+        if ctx
+            .defaults_sections
+            .iter()
+            .any(|d| d.name.as_deref() == Some(be_name))
+        {
+            self.finish_msg(&format!(
+                "Error during backend creation : name is already used by other proxy 'defaults {be_name}'."
+            ));
+            return;
+        }
+        if let Some(g) = guid_arg {
+            let mut guids = ctx
+                .proxies
+                .table()
+                .guids()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(err) = guids.insert(g, format!("backend {be_name}")) {
+                self.finish_msg(&format!("Error during backend creation : GUID insertion : {err}."));
+                return;
+            }
+        }
+        let be_section = alcyon_config::backend_from_defaults(be_name, defpx, mode_override, guid_arg);
+        let build_res = (|| -> std::io::Result<(Arc<crate::table::Table>, String)> {
+            let mut px = crate::engine::init_proxy_from_backend(
+                0,
+                alcyon_config::ast::ProxyId::default(),
+                &be_section,
+            )?;
+            px.unpublished = crate::engine::SharedFlag::new(true);
+            let live_rows = ctx
+                .proxies
+                .table()
+                .live()
+                .first()
+                .and_then(|&s| ctx.proxies.get(s as usize))
+                .and_then(|p| p.ids.rows.clone());
+            if let Some(rows) = live_rows {
+                px.ids.rows = Some(rows);
+                px.ids.dyn_rows = Some(Arc::new(crate::statcnt::DynProxyRows::new(ctx.mailboxes.len())));
+            }
+            let notice = if Self::be_supports_dynamic_srv(&px) {
+                "New backend registered.".to_string()
+            } else {
+                format!(
+                    "New backend registered (no support for dynamic servers: backend '{be_name}' uses a non dynamic load balancing method)."
+                )
+            };
+            let next = ctx.proxies.table().push(px).map_err(std::io::Error::other)?;
+            Ok((Arc::new(next), notice))
+        })();
+        let (next, notice) = match build_res {
+            Ok(ok) => ok,
+            Err(e) => {
+                if let Some(g) = guid_arg {
+                    ctx.proxies
+                        .table()
+                        .guids()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(g);
+                }
+                self.finish_msg(&format!("Error during backend creation : {e}"));
+                return;
+            }
+        };
+        let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        self.pending = Some(Pending::AddBackend { published, guard, notice });
     }
 
     /// `del server <backend>/<server>` (T637 S4, `cli_parse_delete_server`): the server is
@@ -2322,6 +2493,14 @@ impl CliApplet {
                         }
                     }
                     let mut next_px = ctx.proxies[be].clone();
+                    if let Some(g) = next_px.ids.srv.server_guid(srv) {
+                        ctx.proxies
+                            .table()
+                            .guids()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(g);
+                    }
                     next_px.srv_set_mut().remove(srv);
                     let next = Arc::new(ctx.proxies.table().replace(be, next_px));
                     // Disarm before publish so a disconnect mid-publish does not restore `prev`;
@@ -2378,6 +2557,15 @@ impl CliApplet {
                 }
                 guard.disarm();
                 self.finish_msg("New server registered.");
+                true
+            }
+            Pending::AddBackend { published, mut guard, notice } => {
+                if published.take().is_none() {
+                    self.pending = Some(Pending::AddBackend { published, guard, notice });
+                    return false;
+                }
+                guard.disarm();
+                self.finish_msg(&notice);
                 true
             }
             Pending::DelBackend { counts, published, be, guard } => self.resume_del_backend(counts, published, be, guard, ctx),
@@ -3313,6 +3501,7 @@ mod rv_d_tests {
             run_queue_len: 0,
             now: Tick::ETERNITY,
             mailboxes,
+            defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
         }
@@ -3359,6 +3548,7 @@ mod rv_d_tests {
             run_queue_len: 0,
             now: Tick::ETERNITY,
             mailboxes: &mailboxes,
+            defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
         };
@@ -3415,6 +3605,7 @@ mod rv_d_tests {
             run_queue_len: 0,
             now: Tick::ETERNITY,
             mailboxes: &mailboxes,
+            defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
         };
@@ -3563,5 +3754,79 @@ mod rv_d_tests {
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "New server registered.\n\n");
         assert!(!change_state().busy);
+    }
+
+    #[test]
+    fn add_backend_at_table_limit_refuses_and_cleans_guid() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults dflt\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut full_tbl = crate::engine::Engine::build_shared_state(&cfg).expect("proxies").arc();
+        Arc::get_mut(&mut full_tbl).expect("unique").force_full_for_test();
+        let mut proxies = crate::engine::Proxies::from_table(full_tbl);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        ctx.defaults_sections = &cfg.defaults_sections;
+        applet.handle_add_backend("dyn_fail from dflt guid g_tmp", &mut ctx);
+        let out = std::str::from_utf8(&applet.out_buf).expect("utf8");
+        assert_eq!(out, "Error during backend creation : Maximum number of proxies (131072) reached.\n\n");
+        assert!(!ctx.proxies.table().guids().lock().unwrap().contains("g_tmp"));
+    }
+
+    #[test]
+    fn add_backend_waits_for_table_publish_and_del_server_releases_guid() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str(
+            "defaults dflt\n  mode http\nbackend be\n  server s1 127.0.0.1:80 disabled guid g_srv\n",
+        )
+        .expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        ctx.defaults_sections = &cfg.defaults_sections;
+
+        // Pending::AddBackend waits for table publish before answering.
+        applet.handle_add_backend("dyn_w from dflt", &mut ctx);
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m {
+                table = Some((t, g));
+            }
+        }
+        let (t, g) = table.expect("no add_backend publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "waits while publish pending");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "New backend registered.\n\n");
+
+        // del server releases server GUID from the process GUID tree.
+        applet.out_buf.clear();
+        applet.handle_del_server("be/s1", &mut ctx);
+        let p = applet.pending.take().expect("retire counts");
+        let Pending::Retire { ref counts, .. } = p else { panic!("expected Retire") };
+        let counts = Arc::clone(counts);
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather, .. } = m {
+                gather.reply(0, 0);
+            }
+        }
+        let _ = counts;
+        assert!(!applet.resume_pending(p, &mut ctx));
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m {
+                table = Some((t, g));
+            }
+        }
+        let (t, g) = table.expect("no del_server publish");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert!(!ctx.proxies.table().guids().lock().unwrap().contains("g_srv"));
     }
 }

@@ -1921,3 +1921,92 @@ fn hash_picks_on_added_server_take_one_lock_per_generation_change() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// T637 S6b: a dynamically added hash-balanced backend (`add backend ... from <defaults>` with
+/// `balance uri` + `hash-type consistent`), plus `add server` / `enable server` / `publish backend`,
+/// makes zero additional allocations across `100` vs `1,100` keep-alive requests, and `LbSnapCache`
+/// never reallocates on pick.
+#[test]
+fn added_hash_backend_keepalive_requests_allocate_nothing() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (srv_listener, srv_addr) = loopback0();
+    let fe_addr = common::reserve_addr();
+    let running = Arc::new(AtomicBool::new(true));
+    let be = start_keepalive_backend(srv_listener, Arc::clone(&running), PLAIN_RSP);
+
+    let dir = std::env::temp_dir().join(format!("reqalloc-addbe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("cli.sock");
+    let cfg_str = format!(
+        "defaults d_hash\n  mode http\n  balance uri\n  hash-type consistent\n  \
+         timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend fe_http\n  bind {fe_addr}\n  use_backend %[req.hdr(x-be)] if {{ req.hdr(x-be) -m found }}\n  \
+         default_backend be_static\n\
+         backend be_static\n  server s1 {srv_addr}\n"
+    );
+    let config = alcyon_config::parse_str(&cfg_str).expect("parse");
+    let mut engine = Engine::new(&config, 64).expect("Engine::new");
+    engine.bind_cli_socket(&sock).expect("bind cli socket");
+
+    let send_cli = |engine: &mut Engine, cmd: &str| -> String {
+        use std::os::unix::net::UnixStream;
+        let mut s = UnixStream::connect(&sock).expect("cli connect");
+        s.set_nonblocking(true).unwrap();
+        s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let _ = engine.run_once();
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    assert_eq!(send_cli(&mut engine, "add backend nb_hash from d_hash"), "New backend registered.\n\n");
+    assert_eq!(send_cli(&mut engine, &format!("add server nb_hash/h1 {srv_addr}")), "New server registered.\n\n");
+    assert_eq!(send_cli(&mut engine, "enable server nb_hash/h1"), "\n");
+    assert_eq!(send_cli(&mut engine, "publish backend nb_hash"), "Backend published.\n\n");
+
+    let mut client = TcpStream::connect(fe_addr).expect("connect to frontend");
+    client.set_nonblocking(true).expect("set_nonblocking");
+    let req = b"GET /api/test HTTP/1.1\r\nHost: localhost\r\nx-be: nb_hash\r\n\r\n";
+    for _ in 0..3 {
+        drive_request_bytes(&mut client, &mut engine, req, b"HTTP/1.1 200", b"\r\n\r\nok");
+    }
+
+    let b100 = alcyon_alloc::alloc_counters();
+    for _ in 0..100 {
+        drive_request_bytes(&mut client, &mut engine, req, b"HTTP/1.1 200", b"\r\n\r\nok");
+    }
+    let a100 = b100.diff(&alcyon_alloc::alloc_counters());
+
+    let b1100 = alcyon_alloc::alloc_counters();
+    for _ in 0..1100 {
+        drive_request_bytes(&mut client, &mut engine, req, b"HTTP/1.1 200", b"\r\n\r\nok");
+    }
+    let a1100 = b1100.diff(&alcyon_alloc::alloc_counters());
+
+    println!(
+        "[MEASUREMENT T637 S6b] added hash-balanced backend keep-alive allocations: 100 requests {}, 1100 requests {}",
+        a100.alloc_count, a1100.alloc_count
+    );
+    assert_eq!(
+        a1100.alloc_count, a100.alloc_count,
+        "1000 more requests through dynamically added hash-balanced backend made {} more allocations",
+        a1100.alloc_count as i64 - a100.alloc_count as i64
+    );
+
+    drop(client);
+    for _ in 0..5 {
+        let _ = engine.run_once();
+    }
+    running.store(false, Ordering::Relaxed);
+    let _ = be.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

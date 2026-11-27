@@ -273,12 +273,30 @@ pub fn prewarm() {
     crate::proxy::reserve_scrape_boxes(16);
 }
 
-/// Position `pos` of the proxies in declaration order (`show stat`'s order).
-fn proxy_at(proxies: &crate::table::Table, sorted: bool, pos: usize) -> Option<usize> {
+/// First proxy in declaration order (`min_by_key(decl)`).
+fn first_decl_slot(proxies: &crate::table::Table) -> Option<usize> {
+    proxies.iter().enumerate().min_by_key(|(_, p)| p.ids.decl).map(|(i, _)| i)
+}
+
+/// Next proxy index in declaration order, and the updated `cur.pos` cursor.
+/// When `sorted` is true (`ids.decl` strictly increases with slot), `cur.pos` is the direct
+/// slot index; otherwise `cur.pos` encodes `0 = start`, `slot + 1 = visit slot`, `u32::MAX = end`,
+/// walking `ids.next_decl` in O(1) per proxy without an O(n^2) scan.
+fn next_proxy_decl(proxies: &crate::table::Table, sorted: bool, pos: u32) -> Option<(usize, u32)> {
     if sorted {
-        return (pos < proxies.len()).then_some(pos);
+        let p = pos as usize;
+        return (p < proxies.len()).then_some((p, pos + 1));
     }
-    (0..proxies.len()).find(|&i| proxies.iter().filter(|p| p.ids.decl < proxies[i].ids.decl).count() == pos)
+    let idx = if pos == 0 {
+        first_decl_slot(proxies)?
+    } else {
+        (pos - 1) as usize
+    };
+    let next = (proxies[idx].ids.next_decl as usize)
+        .checked_sub(1)
+        .filter(|&n| n < proxies.len())
+        .map_or(u32::MAX, |n| u32::try_from(n + 1).unwrap_or(u32::MAX));
+    Some((idx, next))
 }
 
 struct Ctx<'a> {
@@ -327,13 +345,34 @@ fn produce(cur: &mut Cursor, c: &Ctx<'_>, q: &Query<'_>, info: &crate::stats::In
                 }
                 // The next row of this kind.
                 let mut found = None;
-                while (cur.pos as usize) < c.proxies.len() {
-                    let Some(p_idx) = proxy_at(c.proxies, c.sorted, cur.pos as usize) else { break };
+                while let Some((p_idx, next_pos)) = (match kind {
+                    Kind::Front | Kind::Back => {
+                        if c.sorted {
+                            next_proxy_decl(c.proxies, true, cur.pos)
+                        } else if cur.pos != u32::MAX {
+                            next_proxy_decl(c.proxies, false, cur.pos)
+                        } else {
+                            None
+                        }
+                    }
+                    Kind::Server => {
+                        let idx = if c.sorted {
+                            Some(cur.pos as usize).filter(|&i| i < c.proxies.len())
+                        } else if cur.pos == u32::MAX {
+                            None
+                        } else if cur.pos == 0 {
+                            first_decl_slot(c.proxies)
+                        } else {
+                            Some((cur.pos - 1) as usize).filter(|&i| i < c.proxies.len())
+                        };
+                        idx.map(|i| (i, cur.pos))
+                    }
+                }) {
                     let px = &c.proxies[p_idx];
                     match kind {
                         Kind::Front | Kind::Back => {
                             let has = if kind == Kind::Front { px.has_frontend } else { px.has_backend };
-                            cur.pos += 1;
+                            cur.pos = next_pos;
                             if has {
                                 found = Some((p_idx, 0));
                                 break;
@@ -346,12 +385,22 @@ fn produce(cur: &mut Cursor, c: &Ctx<'_>, q: &Query<'_>, info: &crate::stats::In
                                 // T652: a deleted slot is no server: skipped,
                                 // as `StatCursor` does, not listed and not the end of the scrape.
                                 if let Some(s) = px.srv_set().listing_slot(pos).filter(|&s| px.srv_set().at(s).is_some()) {
+                                    if !c.sorted && cur.pos == 0 {
+                                        cur.pos = u32::try_from(p_idx + 1).unwrap_or(u32::MAX);
+                                    }
                                     found = Some((p_idx, s));
                                     break;
                                 }
                                 continue;
                             }
-                            cur.pos += 1;
+                            cur.pos = if c.sorted {
+                                cur.pos + 1
+                            } else {
+                                (px.ids.next_decl as usize)
+                                    .checked_sub(1)
+                                    .filter(|&n| n < c.proxies.len())
+                                    .map_or(u32::MAX, |n| u32::try_from(n + 1).unwrap_or(u32::MAX))
+                            };
                             cur.s = 0;
                         }
                     }

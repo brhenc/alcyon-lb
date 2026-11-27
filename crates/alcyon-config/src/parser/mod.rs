@@ -85,6 +85,7 @@ pub(crate) mod defaults;
 pub(crate) use defaults::*;
 pub(crate) mod proxy;
 pub(crate) use proxy::*;
+pub use proxy::{backend_from_defaults, invalid_name_char, validate_guid_fmt};
 pub(crate) mod proxy_options;
 pub(crate) use proxy_options::*;
 pub(crate) mod checks;
@@ -2023,6 +2024,7 @@ pub(crate) fn validate_config(
         }
     }
     validate_tracking(listens, backends)?;
+    validate_guids(listens, frontends, backends)?;
     stick::validate_stick_rules(listens, frontends, backends)?;
     for proxy in listens {
         if proxy.mode == Mode::Http && proxy.cookie.is_some() && proxy.servers.is_empty() {
@@ -2051,6 +2053,53 @@ pub(crate) fn validate_config(
     Ok(())
 }
 
+fn validate_guids(
+    listens: &[ListenSection],
+    frontends: &[FrontendSection],
+    backends: &[BackendSection],
+) -> Result<(), ConfigError> {
+    let any = listens.iter().any(|l| l.guid.is_some() || !l.server_extras.guid.is_empty())
+        || frontends.iter().any(|f| f.guid.is_some())
+        || backends.iter().any(|b| b.guid.is_some() || !b.server_extras.guid.is_empty());
+    if !any {
+        return Ok(());
+    }
+    let mut seen: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    fn insert<'a>(seen: &mut std::collections::BTreeMap<&'a str, String>, guid: &'a str, desc: String) -> Result<(), ConfigError> {
+        if let Some(prev) = seen.get(guid) {
+            return Err(ConfigError::new(1, 1, format!("'guid': duplicate entry with {prev}")));
+        }
+        seen.insert(guid, desc);
+        Ok(())
+    }
+    for l in listens {
+        if let Some(ref g) = l.guid {
+            insert(&mut seen, g, format!("proxy {}", l.name))?;
+        }
+        for &(idx, ref g) in &l.server_extras.guid {
+            if let Some(s) = l.servers.get(idx as usize) {
+                insert(&mut seen, g, format!("server {}/{}", l.name, s.id))?;
+            }
+        }
+    }
+    for f in frontends {
+        if let Some(ref g) = f.guid {
+            insert(&mut seen, g, format!("frontend {}", f.name))?;
+        }
+    }
+    for b in backends {
+        if let Some(ref g) = b.guid {
+            insert(&mut seen, g, format!("backend {}", b.name))?;
+        }
+        for &(idx, ref g) in &b.server_extras.guid {
+            if let Some(s) = b.servers.get(idx as usize) {
+                insert(&mut seen, g, format!("server {}/{}", b.name, s.id))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 
 
 
@@ -2070,6 +2119,45 @@ mod tests {
         assert!(CurrentSection::Backend(be.clone()).explicit_id().is_none());
         be.id = Some(4);
         assert_eq!(CurrentSection::Backend(be).explicit_id(), Some(("backend", "b", 4)));
+    }
+
+    #[test]
+    fn backend_from_defaults_and_guid_parsing() {
+        let cfg = parse_str(
+            "defaults dflt\n  mode http\n  timeout connect 2s\n  balance leastconn\n\
+             frontend fe\n  bind 127.0.0.1:0\n  guid g_fe\n\
+             backend be\n  guid g_be\n  server s1 127.0.0.1:8080 guid g_srv\n\
+             listen li\n  bind 127.0.0.1:0\n  guid g_li\n",
+        )
+        .expect("parse");
+        assert_eq!(cfg.frontends[0].guid.as_deref(), Some("g_fe"));
+        assert_eq!(cfg.backends[0].guid.as_deref(), Some("g_be"));
+        assert_eq!(cfg.backends[0].server_extras.guid.len(), 1);
+        assert_eq!(cfg.backends[0].server_extras.guid[0].1.as_ref(), "g_srv");
+        assert_eq!(cfg.listens[0].guid.as_deref(), Some("g_li"));
+
+        let be = backend_from_defaults("nb", &cfg.defaults_sections[0], Some(Mode::Tcp), Some("g_nb"));
+        assert_eq!(be.name, "nb");
+        assert_eq!(be.mode, Mode::Tcp);
+        assert_eq!(be.guid.as_deref(), Some("g_nb"));
+        assert_eq!(be.balance, BalanceAlgorithm::Leastconn);
+        assert!(be.balance_set);
+        assert_eq!(be.timeouts.connect, Some(Duration::from_secs(2)));
+
+        let err_def = parse_str("defaults d\n  guid g1\n").unwrap_err();
+        assert!(err_def.message.contains("'guid' not allowed in 'defaults' section."), "{err_def:?}");
+        let err_dup = parse_str("backend b1\n  guid g1\nbackend b2\n  guid g1\n").unwrap_err();
+        assert!(err_dup.message.contains("duplicate entry with backend b1"), "{err_dup:?}");
+        let err_missing = parse_str("backend b1\n  guid\n").unwrap_err();
+        assert!(err_missing.message.contains("'guid' : expects an argument"), "{err_missing:?}");
+        let err_srv_fmt = parse_str("backend b1\n  server s1 127.0.0.1:80 guid bad@\n").unwrap_err();
+        assert!(err_srv_fmt.message.contains("invalid character '@'"), "{err_srv_fmt:?}");
+        let err_li_dup = parse_str(
+            "listen l1\n  mode http\n  server s1 127.0.0.1:80 guid gs\n\
+             listen l2\n  mode http\n  server s2 127.0.0.1:81 guid gs\n",
+        )
+        .unwrap_err();
+        assert!(err_li_dup.message.contains("duplicate entry with server l1/s1"), "{err_li_dup:?}");
     }
 
     #[test]

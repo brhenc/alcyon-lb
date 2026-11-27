@@ -245,6 +245,14 @@ pub(crate) fn parse_server(
                 puid = id;
                 i += 1;
             }
+            "guid" => {
+                let arg = server_kw_arg(tokens, i, who, "expects an argument")?;
+                super::proxy::validate_guid_fmt(&arg.text)
+                    .map_err(|e| ConfigError::new(arg.line, arg.col, format!("'guid': {e}")))?;
+                extras.guid.retain(|(idx, _)| *idx != index);
+                extras.guid.push((index, arg.text.as_str().into()));
+                i += 1;
+            }
             "tfo" => tfo = true,
             "no-tfo" => tfo = false,
             "backup" => backup = true,

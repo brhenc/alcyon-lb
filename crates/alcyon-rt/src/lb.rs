@@ -1188,6 +1188,27 @@ impl LbSnapCache {
         Self { slots, ..Default::default() }
     }
 
+    /// Ensures `slots` can hold every hash-balanced proxy in `table` without allocating on a
+    /// request pick, pruning slots whose backend was deleted (`Msg::Table` worker swap).
+    pub fn reserve_for_table(&mut self, table: &crate::table::Table) {
+        let hash_proxies = table.hash_proxies();
+        if hash_proxies == 0 && self.slots.is_empty() {
+            return;
+        }
+        self.slots.retain(|s| {
+            table.get(s.key as usize).is_some_and(|p| {
+                p.has_backend
+                    && matches!(
+                        p.balance,
+                        alcyon_config::BalanceAlgorithm::Uri | alcyon_config::BalanceAlgorithm::Source
+                    )
+            })
+        });
+        if self.slots.capacity() < hash_proxies {
+            self.slots.reserve(hash_proxies - self.slots.len());
+        }
+    }
+
     /// Publishes the slot counts to `show pools` (once per loop pass, only when moved).
     pub fn publish(&mut self) {
         let mut last = self.published;
@@ -1509,5 +1530,24 @@ mod uri_tests {
         assert_eq!(hash_none(b"18446744073709551619", &[]), i64::MAX as u32, "overflow at the add, not the multiply");
         assert_eq!(hash_none(b"999999999999999999999", &[]), i64::MAX as u32, "digits after the overflow are eaten");
         assert_eq!(hash_none(b"", b""), 0, "an empty key");
+    }
+
+    #[test]
+    fn reserve_for_table_grows_capacity_and_prunes_deleted_backend() {
+        use super::LbSnapCache;
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\nbackend h1\n  balance uri\n  hash-type consistent\n  server s1 127.0.0.1:80\n",
+        )
+        .expect("parse");
+        let tbl = crate::engine::Engine::build_shared_state(&cfg).expect("proxies").arc();
+        let mut cache = LbSnapCache::with_hash_proxies(0);
+        assert_eq!(cache.slots.capacity(), 0);
+        cache.reserve_for_table(&tbl);
+        assert!(cache.slots.capacity() >= 1);
+        let _ = tbl[0].select_server_with_key_idx(None, Some("/a"), &mut cache);
+        assert_eq!(cache.slots.len(), 1);
+        let gone = tbl.remove(0);
+        cache.reserve_for_table(&gone);
+        assert!(cache.slots.is_empty());
     }
 }
