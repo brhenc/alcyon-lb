@@ -392,7 +392,7 @@ pub(crate) fn parse_listen_directive(
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
-        "timeout" => parse_timeout_directive(&mut proxy.timeouts, tokens, kw),
+        "timeout" => parse_timeout_directive(&mut proxy.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => parse_retries(&mut proxy.retries, tokens, kw),
         "load-server-state-from-file" => {
             proxy.load_server_state = super::server_state::parse_load(tokens, kw)?;
@@ -610,7 +610,7 @@ pub(crate) fn parse_frontend_directive(
         "grace" => parse_grace(kw),
         "cliexp" => parse_cliexp(kw),
         "srvexp" => parse_srvexp(kw),
-        "timeout" => parse_timeout_directive(&mut fe.timeouts, tokens, kw),
+        "timeout" => parse_timeout_directive(&mut fe.timeouts, tokens, kw, &TimeoutCap::Frontend(&fe.name)),
         "maxconn" => parse_maxconn(&mut fe.maxconn, tokens, kw),
         "backlog" => super::parse_backlog(&mut fe.backlog, tokens, kw),
         "log" => parse_log(&mut fe.logs, tokens, kw).map(|g| fe.log_global |= g),
@@ -731,7 +731,7 @@ pub(crate) fn parse_backend_directive(
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
-        "timeout" => parse_timeout_directive(&mut be.timeouts, tokens, kw),
+        "timeout" => parse_timeout_directive(&mut be.timeouts, tokens, kw, &TimeoutCap::Backend(&be.name)),
         "retries" => parse_retries(&mut be.retries, tokens, kw),
         "load-server-state-from-file" => {
             be.load_server_state = super::server_state::parse_load(tokens, kw)?;

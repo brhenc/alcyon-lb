@@ -534,6 +534,7 @@ mod tcp_response_reject;
 mod tcp_response_rules;
 mod tcp_rule_log_level;
 mod tcp_response_sc_actions;
+mod timeout_fin;
 mod timeout_tunnel_queue;
 mod timer_waits;
 mod tls12;

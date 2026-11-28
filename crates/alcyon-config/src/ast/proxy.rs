@@ -196,7 +196,9 @@ pub struct CookieConfig {
 pub struct TimeoutConfig {
     pub connect: Option<Duration>,
     pub client: Option<Duration>,
+    pub client_fin: Option<Duration>,
     pub server: Option<Duration>,
+    pub server_fin: Option<Duration>,
     pub http_request: Option<Duration>,
     pub http_keep_alive: Option<Duration>,
     pub check: Option<Duration>,
@@ -737,7 +739,10 @@ pub struct StatsConfig {
     /// `stats auth`, `realm`, `show-version`, `http-request` and `scope`; boxed, as almost no
     /// proxy has any of them.
     pub auth: Option<Box<StatsAuth>>,
-    pub raw_timeouts: TimeoutConfig,
+    /// The proxy's own timeouts before `defaults` inherited into them (`%Tt` and the stats
+    /// socket report them). Boxed: it is a `TimeoutConfig`, which `Proxy` holds through this
+    /// `StatsConfig` by value, so a new timeout keyword must not grow every `Proxy`.
+    pub raw_timeouts: Box<TimeoutConfig>,
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).
     pub forwardfor_if_none: bool,
