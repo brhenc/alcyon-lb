@@ -512,3 +512,47 @@ fn load_l3_init_state_with_track_refused() {
         "unable to set init-state and tracking at the same time!",
     );
 }
+
+// The rows above run the binary in a child that the test kills, so no coverage profile
+// comes back from it. These two check the same `fully-down` rows (5, 6) in process: the
+// parse, and the check state the engine builds from it.
+
+/// Row 5's line: `init-state fully-down` parses to `FullyDown`, and its health 0 is not
+/// kept (`show servers state` prints 0, as for a server with no `init_health` entry).
+#[test]
+fn inproc_fully_down_parses_with_zero_health() {
+    let cfg = alcyon_config::parse_str(
+        "defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n\
+         backend b\n  server s1 127.0.0.1:8080 check rise 2 fall 2 init-state fully-down\n  \
+         server s2 127.0.0.1:8081 check rise 2 fall 2 init-state down\n",
+    )
+    .expect("parses");
+    let b = &cfg.backends[0];
+    assert_eq!(b.servers[0].init_state, alcyon_config::InitState::FullyDown);
+    assert!(!b.server_extras.init_health.iter().any(|&(i, _)| i == 0), "fully-down keeps health 0");
+    // `down` is `rise - 1`.
+    assert!(b.server_extras.init_health.contains(&(1, 1)), "{:?}", b.server_extras.init_health);
+}
+
+/// Rows 5 and 6: a `fully-down` server starts DOWN at health 0, one good check leaves it
+/// DOWN (1/2), the second brings it UP.
+#[test]
+fn inproc_fully_down_needs_rise_successes() {
+    use alcyon_rt::{CheckEvent, ServerCheckConfig, ServerCheckState, ServerStatus};
+    let config = ServerCheckConfig {
+        inter: Duration::from_millis(500),
+        rise: 2,
+        fall: 2,
+        timeout: Duration::from_millis(1000),
+        init_state: alcyon_config::InitState::FullyDown,
+        ..Default::default()
+    };
+    let addr: std::net::SocketAddr = "127.0.0.1:1".parse().expect("addr");
+    let mut check = ServerCheckState::new(0, 0, addr, config, alcyon_sched::Tick(0));
+    assert_eq!((check.status, check.health), (ServerStatus::Down, 0));
+    let first = check.on_success(0);
+    assert_eq!((check.status, check.health), (ServerStatus::Down, 1), "after one ok: {first:?}");
+    let second = check.on_success(0);
+    assert_eq!(check.status, ServerStatus::Up);
+    assert!(matches!(second, Some(CheckEvent::WentUp)), "{second:?}");
+}
