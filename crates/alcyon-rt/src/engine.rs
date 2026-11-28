@@ -19754,13 +19754,24 @@ fn unix_now() -> i64 {
 /// goes to the transaction (`HttpTxn::ck`). The scan also runs when the frontend has a
 /// `capture cookie` and the backend no `cookie` line: the blanks around the `=` are still
 /// removed and the cookie still captured, but nothing is done for persistence.
+///
+/// The test of the two lines stays in the caller (a request with neither pays two loads, no
+/// call); the scan is [`manage_client_cookies_scan`].
+#[inline(always)]
 fn manage_client_cookies(sess: &mut TcpSession, fe: &Proxy, be: &Proxy) -> Option<usize> {
+    if be.cookie.is_none() && fe.req_cookie_capture().is_none() {
+        return None;
+    }
+    manage_client_cookies_scan(sess, fe, be)
+}
+
+/// [`manage_client_cookies`] once the backend has a `cookie` line or the frontend a
+/// `capture cookie`.
+#[inline(never)]
+fn manage_client_cookies_scan(sess: &mut TcpSession, fe: &Proxy, be: &Proxy) -> Option<usize> {
     let cfg = be.cookie.as_ref();
     // The frontend's `capture cookie` (rule 5, request side): read here, from the frontend.
     let capture = fe.req_cookie_capture();
-    if cfg.is_none() && capture.is_none() {
-        return None;
-    }
     // `cur_state != SRV_ST_STOPPED`: a draining server still takes its clients. A server's
     // cookie is read when it is looked up; the backend's set is not collected
     // (COOKIEALLOC).
