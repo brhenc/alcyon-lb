@@ -284,6 +284,7 @@ mod hard_stop_websocket_fin;
 mod hatop_compat;
 mod hash_pick_concurrency;
 mod health_check;
+mod server_init_state;
 mod health_checks;
 mod hostile_peer_stalls;
 mod http1_conformance;

@@ -82,6 +82,7 @@ pub(crate) fn parse_server(
     let mut ssl = default_server.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = default_server.is_some_and(|d| d.disabled);
     let mut track = default_server.and_then(|d| d.track.clone());
+    let mut init_state = default_server.map(|d| d.init_state).unwrap_or_default();
     // `srv_settings_cpy` copies `default-server`'s proxy and check mode (src/server.c).
     let mut socks4 = default_server.and_then(|d| d.socks4);
     let mut check_via_socks4 = default_server.is_some_and(|d| d.check_via_socks4);
@@ -284,6 +285,10 @@ pub(crate) fn parse_server(
                 track = Some(server_kw_arg(tokens, i, who, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
                 i += 1;
             }
+            "init-state" => {
+                init_state = parse_init_state(tokens, i, who)?;
+                i += 1;
+            }
             // `srv_parse_tcp_md5sig`: the key is kept only when the server line has an
             // address (a name-based server keeps none); a key over 80 characters is
             // freed and reported as an alert that does not stop the load.
@@ -343,9 +348,23 @@ pub(crate) fn parse_server(
         });
     }
 
+    // `srv_set_init_state` sets the health from the final `rise` and `fall` (defaults 2 and
+    // 3, as in `srv_alloc`), and a final `disabled` wins over it; a later `enabled` re-applies
+    // the `init-state`, so only the final `disabled` and `init_state` matter.
+    let init_health = if disabled {
+        0
+    } else {
+        match init_state {
+            crate::InitState::None => health,
+            crate::InitState::FullyUp => rise.unwrap_or(2) + fall.unwrap_or(3) - 1,
+            crate::InitState::Up => rise.unwrap_or(2),
+            crate::InitState::Down => rise.unwrap_or(2) - 1,
+            crate::InitState::FullyDown => 0,
+        }
+    };
     // Kept apart from the server: a backend of 60,000 of them must stay small.
-    if health != 0 {
-        extras.init_health.push((index, health));
+    if init_health != 0 {
+        extras.init_health.push((index, init_health));
     }
     if let Some(mq) = maxqueue {
         if mq > 0 {
@@ -434,8 +453,36 @@ pub(crate) fn parse_server(
         cookie: cookie.map(String::into_boxed_str),
         disabled,
         track,
+        init_state,
     });
     Ok(())
+}
+
+/// `init-state <none|fully-up|up|down|fully-down>` (`srv_parse_init_state`, `src/server.c`):
+/// the error names all five values, on a bad argument and on a missing one (`but got ''`).
+fn parse_init_state(tokens: &[Token], i: usize, who: Option<&str>) -> Result<crate::InitState, ConfigError> {
+    let arg = server_kw_arg(
+        tokens,
+        i,
+        who,
+        "expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got ''",
+    )?;
+    match arg.text.as_str() {
+        "none" => Ok(crate::InitState::None),
+        "fully-up" => Ok(crate::InitState::FullyUp),
+        "up" => Ok(crate::InitState::Up),
+        "down" => Ok(crate::InitState::Down),
+        "fully-down" => Ok(crate::InitState::FullyDown),
+        _ => Err(ConfigError::new(
+            arg.line,
+            arg.col,
+            format!(
+                "{}'init-state' expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got '{}'",
+                server_prefix(who),
+                arg.text,
+            ),
+        )),
+    }
 }
 
 /// The `addr` server keyword (`srv_parse_addr`, `src/check.c`): `HAProxy`'s full address
@@ -1213,6 +1260,10 @@ pub(crate) fn parse_default_server(
             "enabled" => cfg.disabled = false,
             "track" => {
                 cfg.track = Some(server_kw_arg(tokens, i, None, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
+                i += 1;
+            }
+            "init-state" => {
+                cfg.init_state = parse_init_state(tokens, i, None)?;
                 i += 1;
             }
             // `default-server` has no address, so `srv_parse_tcp_md5sig` stores nothing

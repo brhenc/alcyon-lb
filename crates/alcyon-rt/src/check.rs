@@ -126,6 +126,9 @@ pub struct ServerCheckConfig {
     pub rise: u32,
     /// Consecutive failed checks required to transition from `Up` to `Down`.
     pub fall: u32,
+    /// `init-state`: the health the first check starts from, and the status before it ran
+    /// (`srv_set_init_state`).
+    pub init_state: alcyon_config::InitState,
     /// Timeout for an individual health check connection attempt.
     pub timeout: Duration,
     /// `check port` / `port`: the port the checks connect to instead of the traffic port.
@@ -147,6 +150,7 @@ impl Default for ServerCheckConfig {
             downinter_ms: 0,
             rise: 2,
             fall: 3,
+            init_state: alcyon_config::InitState::None,
             timeout: Duration::from_millis(2000),
             check_port: None,
             check_addr: None,
@@ -451,21 +455,39 @@ impl ServerCheckState {
         config: impl Into<Arc<ServerCheckConfig>>,
         now: Tick,
     ) -> Self {
+        let config = config.into();
+        // `srv_set_init_state` (include/haproxy/server.h), evaluated before the state is
+        // stored so the `Arc` below is moved in whole. `MAINT` is handled where the engine
+        // builds the state for a `disabled` server (it pauses the check and shows `MAINT`);
+        // `none` keeps the historical counter (health 0, status decided by the check loop).
+        let init_state = config.init_state;
+        let (init_status, init_health) = match init_state {
+            alcyon_config::InitState::None => (None, 0),
+            alcyon_config::InitState::FullyUp => (Some(ServerStatus::Up), config.rise + config.fall - 1),
+            alcyon_config::InitState::Up => (Some(ServerStatus::Up), config.rise),
+            alcyon_config::InitState::Down => (Some(ServerStatus::Down), config.rise - 1),
+            alcyon_config::InitState::FullyDown => (Some(ServerStatus::Down), 0),
+        };
         let resolved_config = get_resolved_check_config(proxy_idx, server_idx, addr);
         let formats = CheckFormats::shared_for(resolved_config.as_ref());
         ServerCheckState {
             proxy_idx: crate::engine::usize_to_u32(proxy_idx),
             server_idx: crate::engine::usize_to_u32(server_idx),
             addr,
-            config: config.into(),
-            status: ServerStatus::Up,
+            config,
+            // `srv_set_init_state` (include/haproxy/server.h): `init-state` sets both the
+            // status and the counter the first check starts from -- `up` takes traffic with
+            // `rise` health, `fully-up` with `rise + fall - 1`, `down` refuses with
+            // `rise - 1`, `fully-down` with zero. A `disabled` server overrides this: the
+            // engine puts it in maintenance right after (`set_admin_status(Maint)`).
+            status: init_status.unwrap_or(ServerStatus::Up),
             admin: ServerStatus::Up,
             enabled: true,
             rise_count: 0,
             fall_count: 0,
-            // A new server runs with its counter at zero, as `HAProxy` allocates it: the
-            // first successes climb to `rise` and a failure before that takes it down.
-            health: 0,
+            // `None` runs with the counter at zero, as `HAProxy` allocates it: the first
+            // successes climb to `rise` and a failure before that takes it down.
+            health: init_health,
             in_progress: false,
             sock: None,
             xprt: ServerXprt::Plain,
@@ -583,7 +605,6 @@ impl ServerCheckState {
         info: Option<String>,
     ) -> Option<CheckEvent> {
         self.total_checks += 1;
-        self.failed_checks += 1;
         self.rise_count = 0;
         self.fall_count += 1;
         // See on_success_full: the status-code change is HAProxy's first reporting term.
@@ -596,7 +617,9 @@ impl ServerCheckState {
 
         if self.health == 0 {
             // `check_notify_failure`: a running server whose counter is already at zero (a
-            // new one) goes down on its first failure.
+            // new one) goes down on its first failure -- but the failure is not counted
+            // (`set_server_check_status` increments `failed_checks` only for `health > 0`),
+            // which is why a fresh server's first failed check shows `chkdown=1, chkfail=0`.
             if matches!(self.status, ServerStatus::Up | ServerStatus::Drain) {
                 self.status = ServerStatus::Down;
                 self.down_transitions += 1;
@@ -608,6 +631,10 @@ impl ServerCheckState {
                 None
             };
         }
+        // `set_server_check_status` (src/check.c): a failed check costs one health unit
+        // and is counted in `failed_checks`; below `rise` the counter goes straight to
+        // zero and a running server is marked down.
+        self.failed_checks += 1;
         self.health -= 1;
         if self.health < self.config.rise {
             self.health = 0;

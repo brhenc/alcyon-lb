@@ -65,6 +65,24 @@ pub const PPV2_UNIQUE_ID: u8 = 1 << 0;
 pub const PPV2_AUTHORITY: u8 = 1 << 1;
 pub const PPV2_CRC32C: u8 = 1 << 2;
 
+/// A server's initial health and state, from `init-state` (`srv_set_init_state`,
+/// `include/haproxy/server.h`): the health counter the first check starts from, and whether
+/// the server takes traffic before any check has run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InitState {
+    /// No `init-state`: the server starts with zero health; a first check decides.
+    #[default]
+    None,
+    /// Starts UP at full health (`rise + fall - 1`): only `fall` consecutive failures mark it DOWN.
+    FullyUp,
+    /// Starts UP at `rise`: one failed check marks it DOWN.
+    Up,
+    /// Starts DOWN at `rise - 1`: one successful check marks it UP.
+    Down,
+    /// Starts DOWN at zero health: `rise` consecutive successes mark it UP.
+    FullyDown,
+}
+
 /// Default server options applied to all servers in a backend.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DefaultServerConfig {
@@ -120,6 +138,8 @@ pub struct DefaultServerConfig {
     pub disabled: bool,
     /// `track [<proxy>/]<server>`, as written.
     pub track: Option<Box<str>>,
+    /// `init-state`: the servers' initial health and state (re-applied by a later `enabled`).
+    pub init_state: InitState,
     /// `socks4 <proxy>`: the servers' connections go to the SOCKS4 proxy, which is asked
     /// for each server's address (inherited by the servers, as in `HAProxy`).
     pub socks4: Option<SocketAddr>,
@@ -607,6 +627,8 @@ pub struct Server {
     pub disabled: bool,
     /// `track [<proxy>/]<server>`, as written.
     pub track: Option<Box<str>>,
+    /// `init-state`: the initial health and state (inherited from `default-server`).
+    pub init_state: InitState,
     // `socks4` and `check-via-socks4` are in `ServerExtras` (sparse): a tunnel is rare,
     // and a `Server` is paid 60,000 times over (`struct_sizes.rs`), so they do not live
     // here.
@@ -618,6 +640,7 @@ impl Default for Server {
             id: String::new(),
             addr: SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
             check: false,
+            init_state: InitState::None,
             inter: None,
             fall: None,
             rise: None,
@@ -734,6 +757,7 @@ impl Server {
             id: id.into(),
             addr,
             check: false,
+            init_state: InitState::None,
             inter: None,
             fall: None,
             rise: None,
