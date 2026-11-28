@@ -634,3 +634,54 @@ fn only_the_first_portless_check_is_reported() {
     assert_eq!(err.matches("has neither service port nor check port").count(), 1, "{err}");
     assert!(err.contains("server 's1' has neither"), "{err}");
 }
+
+/// A connect that fails at once (`ENETUNREACH`: TCP to the broadcast address) leaves the
+/// stream with its target but no server connection, so the log line takes the server's
+/// slot from the log stamp. `%sp` is still the bind port plus the offset. HAProxy 3.5-dev11,
+/// `server s1 255.255.255.255:+1`, `retries 0`, bind port P:
+///
+///     255.255.255.255:<P+1> - s1 SC
+#[test]
+fn a_connect_that_fails_at_once_logs_the_offset_port() {
+    let probe = std::net::TcpStream::connect_timeout(&"255.255.255.255:81".parse().unwrap(), Duration::from_millis(100));
+    if !matches!(&probe, Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NETUNREACH.raw_os_error())) {
+        eprintln!("skipped: a connect to 255.255.255.255 does not fail with ENETUNREACH here ({probe:?})");
+        return;
+    }
+    let port = common::reserve_port();
+    let (udp, _udp_lock) = reserve_udp();
+    udp.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    let dir = std::env::temp_dir().join(format!("alcyon-portofs-bcast-{}-{port}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("cfg");
+    let cfg = format!(
+        "defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n  retries 0\n\
+         frontend f\n  bind 127.0.0.1:{port}\n  log 127.0.0.1:{udp} local0 debug\n  \
+         log-format \"%si:%sp %bi %s %ts\"\n  default_backend be\n\
+         backend be\n  server s1 255.255.255.255:+1\n",
+        udp = udp.local_addr().unwrap().port()
+    );
+    std::fs::write(&cfg_path, &cfg).unwrap();
+    let mut child = Command::new(bin())
+        .arg("-f")
+        .arg(&cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(common::Alcyon)
+        .expect("spawn proxy");
+    let fe = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !listening(fe) {
+        assert!(Instant::now() < deadline, "never listened on {fe}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut c = TcpStream::connect(fe).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let mut buf = [0u8; 16];
+    let _ = c.read(&mut buf);
+    let line = next_log_line(&udp);
+    let _ = common::stop(&mut child);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(line, format!("255.255.255.255:{} - s1 SC", port + 1));
+}
