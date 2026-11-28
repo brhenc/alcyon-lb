@@ -10284,7 +10284,11 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
     if send_v2 {
         let src = sess.client_addr;
         let dst = sess.server_addr.or_else(|| (!sess.flags.has(sess_flags::CLI_UNIX)).then_some(proxy.addr));
-        let mut tlv_data = sess.proxy_info.as_ref().map_or_else(Vec::new, |p| p.tlv_data.clone());
+        // Nothing from the client's incoming header: `make_proxy_line_v2` copies no TLVs of
+        // it, only the ones the server line asks for, in the order CRC32c, ALPN, authority,
+        // unique-id after the `set-proxy-v2-tlv-fmt` TLVs.
+        let mut tlv_data = Vec::new();
+        let opts = proxy.srv_set().pp_v2_options_at(idx);
         if let Some(tlvs) = proxy.srv_set().pp_tlv_fmts_at(idx) {
             // `make_proxy_line_v2` appends the server's `pp_tlvs` first, in the order the
             // lines gave them (the `default-server` ones before its own), before the
@@ -10313,7 +10317,41 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
                 append_tlvs(None);
             }
         }
-        if proxy.srv_set().pp_unique_id_at(idx) {
+        if opts & alcyon_config::ast::server::PPV2_CRC32C != 0 {
+            // `PP2_TYPE_CRC32C`: four zero bytes for now; once the whole header, all TLVs
+            // included, is encoded, the CRC32c over it is written into these bytes
+            // (`hash_crc32c(buf, ret)` at the end of `make_proxy_line_v2`).
+            tlv_data.push(alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_CRC32C);
+            tlv_data.extend_from_slice(&4u16.to_be_bytes());
+            tlv_data.extend_from_slice(&[0u8; 4]);
+        }
+        if let Some(alpn) = sess.cli_xprt.alpn() {
+            // `PP2_TYPE_ALPN`: the application protocol the client's connection
+            // negotiated (`conn_get_alpn`), not behind any option.
+            let alpn = &alpn[..alpn.len().min(usize::from(u16::MAX))];
+            tlv_data.push(alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_ALPN);
+            tlv_data.extend_from_slice(&u16::try_from(alpn.len()).unwrap_or(u16::MAX).to_be_bytes());
+            tlv_data.extend_from_slice(alpn);
+        }
+        if opts & alcyon_config::ast::server::PPV2_AUTHORITY != 0 {
+            // `PP2_TYPE_AUTHORITY`: the value of the first authority TLV the client's own
+            // PROXY header carried (`conn_get_tlv`) -- its raw bytes, whatever they are, no
+            // UTF-8 check -- else the SNI of the client's TLS connection (`ssl_sock_get_sni`);
+            // with neither, no TLV.
+            let value: Option<&[u8]> = sess
+                .proxy_info
+                .as_ref()
+                .and_then(|p| p.as_header().find_tlv(alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_AUTHORITY).and_then(Result::ok))
+                .map(|t| t.value)
+                .or_else(|| crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()).sni.map(str::as_bytes));
+            if let Some(value) = value {
+                let value = &value[..value.len().min(usize::from(u16::MAX))];
+                tlv_data.push(alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_AUTHORITY);
+                tlv_data.extend_from_slice(&u16::try_from(value.len()).unwrap_or(u16::MAX).to_be_bytes());
+                tlv_data.extend_from_slice(value);
+            }
+        }
+        if opts & alcyon_config::ast::server::PPV2_UNIQUE_ID != 0 {
             // `PP2_TYPE_UNIQUE_ID`: the stream's ID, built now if nothing has yet (a TCP
             // stream), from the frontend's format; without one, an empty TLV
             // (`stream_generate_unique_id`, `make_proxy_line_v2`).
@@ -10330,7 +10368,12 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
             tlv_data.extend_from_slice(&u16::try_from(id.len()).unwrap_or(u16::MAX).to_be_bytes());
             tlv_data.extend_from_slice(id);
         }
-        Some(alcyon_proto::encode_proxy_v2(alcyon_proto::ProxyCommand::Proxy, src, dst, &tlv_data))
+        let mut hdr = alcyon_proto::encode_proxy_v2(alcyon_proto::ProxyCommand::Proxy, src, dst, &tlv_data);
+        if opts & alcyon_config::ast::server::PPV2_CRC32C != 0 {
+            // The whole header, all TLVs included, is now written: fill in the CRC32c.
+            let _ = alcyon_proto::proxy_protocol::update_crc32c_in_buffer(&mut hdr);
+        }
+        Some(hdr)
     } else if send_v1 {
         let src = sess.client_addr;
         let dst = sess.server_addr.or_else(|| (!sess.flags.has(sess_flags::CLI_UNIX)).then_some(proxy.addr));
@@ -10516,6 +10559,11 @@ fn init_client_session(
         // is resolved (`connect_tcp_backend`): its own server list is not the one to use.
         && proxy.use_backends.is_empty()
         && proxy.default_backend.is_none()
+        // A TLS frontend waits for the client's handshake to complete before it reaches
+        // for a server (`HAProxy` holds the connection until then, measured on the oracle
+        // 2026-11-23): the connect is then made by the step's deferred pass (step 3.6),
+        // which also serves the `accept-proxy` deferral.
+        && sess.cli_xprt.is_ready()
     {
         sess.flags.set_to(sess_flags::LB_PICKED, use_server.is_none());
         // A balanced pick takes its server's slot with it (T590), on the index the session
@@ -13862,6 +13910,11 @@ impl EngineDispatcher<'_> {
                 && entry.sess.cli_xprt.is_ready()
                 && entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE)
                 && !entry.sess.is_done()
+                // A TLS frontend connects to the server only once the client's handshake
+                // has completed (`HAProxy` does not: a stalled handshake holds the
+                // connection with no server, measured on the oracle 2026-11-23).
+                // `is_ready()` is true for a plaintext client, so this defers TLS only.
+                && entry.sess.cli_xprt.is_ready()
                 // A retry waiting out its turnaround connects in step 2 when it is over.
                 && !entry.sess.retry_after.is_set()
             {
