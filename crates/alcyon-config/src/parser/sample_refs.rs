@@ -171,20 +171,6 @@ pub(crate) fn collect(section: &CurrentSection, tokens: &[Token], out: &mut Vec<
             });
             continue;
         }
-        if lf_after_on(i) {
-            out.push(SampleRef {
-                line: t.line,
-                section: kind,
-                proxy: proxy.clone(),
-                acl: false,
-                directive: tokens[0].text.clone(),
-                action: tokens.get(1).map(|t| t.text.clone()).unwrap_or_default(),
-                expr: t.text.clone(),
-                full: None,
-                whole_format: true,
-            });
-            continue;
-        }
         for expr in log_format_exprs(&t.text) {
             push(out, t, false, expr, None);
         }
