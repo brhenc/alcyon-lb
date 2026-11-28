@@ -2273,11 +2273,11 @@ pub struct HttpTxn {
     /// it -- what goes to the server. Runs as the head is parsed, the rules edit it and
     /// the body is read; the log shows it only when the request went out (a request the
     /// proxy answered itself sent nothing, `0`).
-    pub req_out: u64,
+    pub req_adj: i64,
     /// `res.bytes_out`: the response's HTX size as the rules rewrote it -- what goes to
     /// the client -- the relayed message's head plus its body, or twice the HTX size of a
     /// reply the proxy made in place of the server's (`write_reply`).
-    pub res_out: u64,
+    pub res_adj: i64,
     /// What framed the request and the response when they were parsed, read again after
     /// their rules (T439); `None` for a request that did not come in HTTP/1.
     pub req_len_hdrs: Option<LenHdrs>,
@@ -2446,8 +2446,8 @@ impl HttpTxn {
             ck: crate::cookie::CookieTxn::default(),
             req_htx: HTX_NONE,
             rsp_htx: HTX_NONE,
-            req_out: 0,
-            res_out: 0,
+            req_adj: 0,
+            res_adj: 0,
             req_len_hdrs: None,
             rsp_len_hdrs: LenHdrs::default(),
             req_body_dropped: false,
@@ -2460,6 +2460,22 @@ impl HttpTxn {
         }
     }
 
+    /// `req.bytes_out`: the request's HTX size as received plus what the rules' edits
+    /// changed (`0` for a request that never parsed).
+    #[inline(always)]
+    #[must_use]
+    pub fn req_out(&self) -> u64 {
+        if self.req_htx == HTX_NONE { 0 } else { self.req_htx.saturating_add_signed(self.req_adj) }
+    }
+
+    /// `res.bytes_out`: the response's HTX size plus the rules' edits (a reply the proxy
+    /// made counts twice, through `res_adj`).
+    #[inline(always)]
+    #[must_use]
+    pub fn res_out(&self) -> u64 {
+        if self.rsp_htx == HTX_NONE { 0 } else { self.rsp_htx.saturating_add_signed(self.res_adj) }
+    }
+
     /// Records that the first `n` bytes of `data` -- the request, from its current position --
     /// were consumed, and what `%U` counts of them.
     pub fn request_consumed(&mut self, data: &[u8], n: usize) {
@@ -2467,7 +2483,6 @@ impl HttpTxn {
         self.req.consume_counted(data, n, &mut pay);
         if self.req_htx != HTX_NONE {
             self.req_htx += pay;
-            self.req_out += pay;
         }
     }
 
@@ -2501,7 +2516,6 @@ impl HttpTxn {
         // where it is written (`write_reply`).
         if self.rsp_htx != HTX_NONE && !self.local {
             self.rsp_htx += pay;
-            self.res_out += pay;
         }
         if self.rsp.is_done() && self.rsp_interim {
             self.rsp = MsgState::Waiting;

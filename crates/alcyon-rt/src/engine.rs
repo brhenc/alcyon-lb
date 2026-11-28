@@ -3669,8 +3669,8 @@ fn stream_facts<const AT_LOG: bool>(sess: &TcpSession, status: Option<u16>, time
         (0, 0)
     } else if let Some(t) = sess.strm.txn.as_ref() {
         (
-            if forwarded { t.req_out } else { 0 },
-            if t.local || forwarded { t.res_out } else { 0 },
+            if forwarded { t.req_out() } else { 0 },
+            if t.local || forwarded { t.res_out() } else { 0 },
         )
     } else {
         (req_in, res_in)
@@ -11422,7 +11422,6 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     // What the trailers add to `%U` (and to the request as sent, `req.bytes_out`).
     if t.req_htx != crate::txn::HTX_NONE {
         t.req_htx += trailers;
-        t.req_out += trailers;
     }
     // The client's END_STREAM on an extended CONNECT's tunnel ends what the server is sent,
     // once what came before has gone: its FIN, as `HAProxy` sends it, and the stream ends
@@ -11509,7 +11508,6 @@ fn h3_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     // What the trailers add to `%U` (and to the request as sent, `req.bytes_out`).
     if t.req_htx != crate::txn::HTX_NONE {
         t.req_htx += trailers;
-        t.req_out += trailers;
     }
     let before = (cs.rep.len(), t.rsp);
     let srv_gone = matches!(cs.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
@@ -14948,8 +14946,6 @@ impl EngineDispatcher<'_> {
             // What `%B` counts of this head: the message as the server sent it.
             let rsp_size = held.as_deref().map_or(rsp_htx, |h| crate::txn::htx_head_size(h, false)).map(|n| n.saturating_sub(h2_less));
             txn.rsp_htx = rsp_size.unwrap_or(crate::txn::HTX_NONE);
-            // `res.bytes_out` starts as the head the rules have not edited yet.
-            txn.res_out = rsp_size.unwrap_or(0);
         }
         let fe_caps = &proxies[fe_idx].res_capture_slots;
         if wait.is_none() && !fe_caps.is_empty() {
@@ -15837,7 +15833,6 @@ impl EngineDispatcher<'_> {
             if let Some(t) = entry.sess.strm.txn.as_mut().filter(|t| t.rsp_htx != crate::txn::HTX_NONE) {
                 t.rsp_htx += pay;
                 // The relayed body is part of what went out to the client.
-                t.res_out += pay;
             }
             entry.sess.rep.clear();
             match stop {
@@ -19448,11 +19443,7 @@ fn req_hdr_kv_sum(sess: &TcpSession, name: &str) -> u64 {
 /// value the edit adds against the ones it removes.
 fn bump_req_out(sess: &mut TcpSession, delta: i64) {
     if let Some(t) = sess.strm.txn.as_mut() {
-        t.req_out = if delta >= 0 {
-            t.req_out.saturating_add(delta as u64)
-        } else {
-            t.req_out.saturating_sub(delta.unsigned_abs())
-        };
+        t.req_adj += delta;
     }
 }
 
@@ -19460,7 +19451,7 @@ fn bump_req_out(sess: &mut TcpSession, delta: i64) {
 #[inline(always)]
 fn grow_req_out(sess: &mut TcpSession, n: u64) {
     if let Some(t) = sess.strm.txn.as_mut() {
-        t.req_out = t.req_out.saturating_add(n);
+        t.req_adj += n as i64;
     }
 }
 
@@ -19471,7 +19462,7 @@ fn grow_req_out(sess: &mut TcpSession, n: u64) {
 fn shrink_req_out(sess: &mut TcpSession, n: u64) {
     if n != 0 {
         if let Some(t) = sess.strm.txn.as_mut() {
-            t.req_out = t.req_out.saturating_sub(n);
+            t.req_adj -= n as i64;
         }
     }
 }
@@ -20538,11 +20529,7 @@ fn res_bytes_out_delta(txn: &mut Option<crate::txn::HttpTxn>, rh: &RepHead<'_>) 
     }
     rh.delta.set(0);
     if let Some(t) = txn.as_mut() {
-        t.res_out = if d >= 0 {
-            t.res_out.saturating_add(d as u64)
-        } else {
-            t.res_out.saturating_sub(d.unsigned_abs())
-        };
+        t.res_adj += d;
     }
 }
 

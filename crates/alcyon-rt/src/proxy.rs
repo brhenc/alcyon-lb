@@ -3157,10 +3157,11 @@ impl TcpSession {
             let hl = find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
             if let Some(f) = crate::txn::HeadFacts::scan(&raw[..hl], false) {
                 let size = f.size + (raw.len() - hl) as u64;
-                txn.res_out = 2 * size;
                 if txn.rsp_htx == crate::txn::HTX_NONE {
                     txn.rsp_htx = size;
                 }
+                // `res_out` is `rsp_htx + res_adj`: the adjustment makes it twice the reply.
+                txn.res_adj = (2 * size) as i64 - txn.rsp_htx as i64;
             }
         }
         self.rep.clear();
@@ -4428,10 +4429,6 @@ impl TcpSession {
                 txn.close_opt = self.flags.has(sess_flags::CLOSE_CLIENT) && !self.flags.has(sess_flags::STOPPING) && !close && !chunked10;
                 let req_head = parsed_size.unwrap_or(req_htx);
                 txn.req_htx = req_head.unwrap_or(crate::txn::HTX_NONE);
-                // `req.bytes_out` starts as the head the rules have not edited yet (the
-                // request that never parsed counts nothing, like `%U`). Read from the
-                // `Option`, not compared with the sentinel again (insreq).
-                txn.req_out = req_head.unwrap_or(0);
                 txn.req_len_hdrs = Some(len_hdrs);
                 txn.req_http11 = alcyon_proto::h1::version_is_11(ver);
                 txn.req_version = txn::version_digits(ver).unwrap_or(txn.req_version);

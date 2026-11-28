@@ -362,8 +362,6 @@ fn start_text(sess: &mut TcpSession, head: &TextHead, request_line: Option<&str>
 fn start_txn(sess: &mut TcpSession, framing: txn::Framing, req_htx: u64, bad_request: bool, no_mem: bool) {
     let mut txn = HttpTxn::new(framing, false);
     txn.req_htx = req_htx;
-    // `req.bytes_out` starts as the head (the request as the rules rewrote it so far).
-    txn.req_out = req_htx;
     // The client's own method, as the HTTP/1 parser takes it: a reply the proxy makes to a
     // HEAD is its head alone (HEADERS with END_STREAM). Unset, the body of every local reply
     // went out as DATA after it, which a client takes for a protocol error (T580).
@@ -654,7 +652,6 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
     if txn.rsp_htx != txn::HTX_NONE && !txn.local {
         let add = scratch.len() as u64 + u64::from(end && matches!(txn.rsp, MsgState::Body(txn::Body::Chunked(_))));
         txn.rsp_htx += add;
-        txn.res_out += add;
     }
     // Trailers an h2 server sent after a content-length body (T559): with the stream's end.
     let late = if end && trailers.len() <= 2 { late_trailers.take() } else { None };
@@ -671,7 +668,6 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         if txn.rsp_htx != txn::HTX_NONE && !txn.local {
             let add = fields[..n].iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
             txn.rsp_htx += add;
-            txn.res_out += add;
         }
     } else if !scratch.is_empty() || end {
         mux.send_data(id, scratch, end);
@@ -742,7 +738,6 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         rep.consume(sent);
         if txn.rsp_htx != txn::HTX_NONE {
             txn.rsp_htx += sent as u64;
-            txn.res_out += sent as u64;
         }
         if srv_gone && rep.is_empty() {
             // The stream is over once the client has ended too (`h2_request_open`).
@@ -783,7 +778,6 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         // the proxy made in place of the server's response.
         let add = out.len() as u64 + u64::from(end && matches!(txn.rsp, MsgState::Body(txn::Body::Chunked(_))));
         txn.rsp_htx += add;
-        txn.res_out += add;
     }
     // Trailers an h2 server sent after a content-length body (T559): with the stream's end.
     let late = if end && trailers.len() <= 2 { late_trailers.take() } else { None };
@@ -799,7 +793,6 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         if txn.rsp_htx != txn::HTX_NONE && !txn.local {
             let add = fields[..n].iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
             txn.rsp_htx += add;
-            txn.res_out += add;
         }
     } else if !out.is_empty() || end {
         h2.send_data(stream_id, &out, end);
