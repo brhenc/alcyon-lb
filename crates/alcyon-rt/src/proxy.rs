@@ -4594,6 +4594,66 @@ impl TcpSession {
         Ok(changed_io || changed_trans)
     }
 
+    /// Writes the held request bytes to the server (the send half of [`Self::process_srv_io`]).
+    /// `Ok(true)` when the request buffer or the server state moved.
+    fn send_req_to_server(&mut self, window: usize) -> io::Result<bool> {
+        let mut changed = false;
+        let mut head_gone = false;
+        if self.srv_state.can_write() && ((window > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()) {
+            let r = {
+                let sfd = self
+                    .srv
+                    .as_ref()
+                    .map(AsFd::as_fd)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+                match self.srv_xprt.send(sfd, &self.req.readable()[..window]) {
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,
+                    r => r?,
+                }
+            };
+            match r {
+                Io::Done(n) if n > 0 => {
+                    if self.mode == Mode::Http {
+                        if let Some(t) = self.strm.txn.as_mut() {
+                            t.request_consumed(self.req.readable(), n);
+                            head_gone = !matches!(t.req, txn::MsgState::Head { .. });
+                        }
+                    }
+                    self.req.consume(n);
+                    if head_gone {
+                        self.release_forwarded_head();
+                        self.drain_request();
+                    }
+                    changed = true;
+                }
+                Io::Closed => {
+                    self.srv_state = ScState::Closed;
+                    self.ending.get_or_insert(Ending::ServerAbort);
+                    if self.server_close_ends_stream() {
+                        // The write to the closed server failed: the stream ends at it, `SL`.
+                        self.strm.log.term = Some(*b"SL");
+                    }
+                    changed = true;
+                }
+                Io::Done(_) | Io::WouldBlock | Io::Eof => {}
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Sends the request bytes the client already gave to a TCP-mode server that has just
+    /// connected, before the first `tcp-response content` pass: `HAProxy` writes the request
+    /// channel to the server in the pass that finds the connect (`sc_conn_send` in
+    /// src/stconn.c, run from `process_stream`/`back_establish` in src/stream.c) and the
+    /// `AN_RES_INSPECT` verdict only follows, so a connect-time `reject` still delivers them.
+    /// An error ends nothing here: the next `advance` meets it again.
+    pub fn flush_request_on_connect(&mut self) {
+        if self.mode == Mode::Tcp && !self.socks4_active() && self.srv_xprt.is_ready() {
+            let window = self.req_window();
+            let _ = self.send_req_to_server(window);
+        }
+    }
+
     fn process_srv_io(&mut self) -> io::Result<bool> {
         let mut changed = false;
 
@@ -4709,44 +4769,8 @@ impl TcpSession {
         // session without HTX, a head not whole in the window or no h2 layer, none of which a
         // deferred head on a writable h2 layer (not blocked, else written above) can be.
         debug_assert!(self.req_head_deferred.is_none() || window == 0 || !self.srv_state.can_write(), "a deferred head the h2 layer did not take");
-        if self.srv_state.can_write() && ((window > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()) {
-            let r = {
-                let sfd = self
-                    .srv
-                    .as_ref()
-                    .map(AsFd::as_fd)
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
-                match self.srv_xprt.send(sfd, &self.req.readable()[..window]) {
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,
-                    r => r?,
-                }
-            };
-            match r {
-                Io::Done(n) if n > 0 => {
-                    if self.mode == Mode::Http {
-                        if let Some(t) = self.strm.txn.as_mut() {
-                            t.request_consumed(self.req.readable(), n);
-                            head_gone = !matches!(t.req, txn::MsgState::Head { .. });
-                        }
-                    }
-                    self.req.consume(n);
-                    if head_gone {
-                        self.release_forwarded_head();
-                        self.drain_request();
-                    }
-                    changed = true;
-                }
-                Io::Closed => {
-                    self.srv_state = ScState::Closed;
-                    self.ending.get_or_insert(Ending::ServerAbort);
-                    if self.server_close_ends_stream() {
-                        // The write to the closed server failed: the stream ends at it, `SL`.
-                        self.strm.log.term = Some(*b"SL");
-                    }
-                    changed = true;
-                }
-                Io::Done(_) | Io::WouldBlock | Io::Eof => {}
-            }
+        if self.send_req_to_server(window)? {
+            changed = true;
         }
 
         if self.srv_state.can_read() && !self.rep.is_full() && self.reads_server() && !self.srv_cant_recv && self.alloc_or_wait_rep()? {

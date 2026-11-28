@@ -9746,6 +9746,85 @@ fn arm_res_inspect(proxy: &Proxy, sess: &mut TcpSession) {
     }
 }
 
+/// One `tcp-response content` pass: evaluate the armed rules and act on the verdict
+/// (disarm when they are decided, tear the stream down on `reject` or `silent-drop`).
+/// The first pass runs in the pass that detects the server connect (`back_establish` in
+/// src/stream.c starts the `AN_RES_INSPECT` analyser before any of the response has
+/// arrived); the following ones run when the server's data or close wakes the stream.
+fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick) {
+    let be_idx = entry.backend_idx;
+    let res = eval_tcp_res_content_rules(&proxies[be_idx], proxies, sample_registry(), &mut entry.sess, now);
+    if res != ContentEvalResult::Waiting {
+        entry.sess.res_inspect.reset(&crate::proxy::RES_INSPECT_POOL);
+    }
+    match res {
+        ContentEvalResult::Waiting => {}
+        // Released: forward what was held.
+        ContentEvalResult::Done => {
+            entry.sess.advance(now);
+        }
+        // `reject` (src/tcp_rules.c, the `deny` and `reject` labels): it
+        // counts once on the frontend, the backend and the server, logs
+        // `PD`, and the server connection is killed. `shutdown_session_entry`
+        // shows the loop's graceful server close: `shutdown_both` sends the
+        // FIN and discards the read side, so a close with the response still
+        // in the receive buffer cannot turn it into a reset. Alcyon has no
+        // listener counters, so the `li_tgcounters` increment has no place.
+        ContentEvalResult::Reject => {
+            if let Some(srv_fd) = entry.sess.srv.as_ref() {
+                raw::shutdown_both(srv_fd.as_fd());
+            }
+            if entry.sess.strm.log.term.is_none() {
+                entry.sess.strm.log.term = Some(*b"PD");
+            }
+            proxies[entry.proxy_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+            proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_resp.fetch_add(1, Ordering::Relaxed));
+            proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+            if let Some(srv_idx) = entry.target_server_idx {
+                proxies[entry.srv_backend_idx].txn_counters().srv[srv_idx].denied_resp.fetch_add(1, Ordering::Relaxed);
+            }
+            entry.sess.rep.clear();
+            entry.sess.cli_state = ScState::Closed;
+            entry.sess.srv_state = ScState::Closed;
+        }
+        // `close` (src/tcp_rules.c, `ACT_TCP_CLOSE`): the server connection is
+        // reset (`NOLINGER`, a RST not a FIN), the response the rule saw is
+        // dropped not forwarded, and the client is closed cleanly (a FIN).
+        // Not a deny: no `denied_resp`, and the termination state the stream
+        // set is left untouched (`%ts` stays `--`).
+        ContentEvalResult::Close => {
+            if let Some(srv_fd) = entry.sess.srv.as_ref() {
+                raw::abort_with_rst(srv_fd.as_fd());
+            }
+            entry.sess.shutdown_both_client();
+            entry.sess.rep.clear();
+            entry.sess.cli_state = ScState::Closed;
+            entry.sess.srv_state = ScState::Closed;
+        }
+        // `silent-drop` (src/tcp_act.c, `tcp_exec_action_silent_drop`): it
+        // counts `denied_req` on the frontend, the listener and the backend
+        // -- never the server, never `denied_resp` -- and logs `PR`. The
+        // server connection goes the same way as `reject`'s: a close that
+        // cannot turn into a reset.
+        ContentEvalResult::SilentDrop(ttl) => {
+            let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+            entry.sess.silent_drop_client(is_ipv6, ttl);
+            if let Some(srv_fd) = entry.sess.srv.as_ref() {
+                raw::shutdown_both(srv_fd.as_fd());
+            }
+            if entry.sess.strm.log.term.is_none() {
+                entry.sess.strm.log.term = Some(*b"PR");
+            }
+            proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+            proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
+            proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+            entry.sess.rep.clear();
+            entry.sess.cli_state = ScState::Closed;
+            entry.sess.srv_state = ScState::Closed;
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 /// `tune.alcyon.h3-path` (T509, Alcyon-only until the relay is removed): `mux` serves HTTP/3
 /// request streams through the h3 mux and the bridge, `relay` through the HTTP/1 relay.
@@ -11526,6 +11605,13 @@ fn check_srv_connect(
 
                 if let Ok(None) = conn_err {
                     entry.sess.server_connected(now);
+                    // The first `tcp-response content` evaluation, on the empty response,
+                    // where `back_establish` starts the `AN_RES_INSPECT` analyser.
+                    if entry.sess.res_inspect_pending() {
+                        // The request the client already sent goes first, as in `HAProxy`.
+                        entry.sess.flush_request_on_connect();
+                        res_inspect_pass(entry, proxies, now);
+                    }
                     if has_observe {
                         observe_l4_ok(entry, proxies);
                     }
@@ -13504,79 +13590,11 @@ impl EngineDispatcher<'_> {
                     }
                 }
 
-                // Step 3.45: TCP mode, `tcp-response content` rules over the response so far.
+                // Step 3.45: TCP mode, `tcp-response content` rules over the response so
+                // far. The first pass ran in `check_srv_connect`, on the connect itself;
+                // these are the wake passes on the server's data or close.
                 if entry.sess.res_inspect_pending() && !entry.sess.is_done() {
-                    let be_idx = entry.backend_idx;
-                    let res = eval_tcp_res_content_rules(&self.proxies[be_idx], &self.proxies, sample_registry(), &mut entry.sess, now);
-                    if res != ContentEvalResult::Waiting {
-                        entry.sess.res_inspect.reset(&crate::proxy::RES_INSPECT_POOL);
-                    }
-                    match res {
-                        ContentEvalResult::Waiting => {}
-                        // Released: forward what was held.
-                        ContentEvalResult::Done => {
-                            entry.sess.advance(now);
-                        }
-                        // `reject` (src/tcp_rules.c, the `deny` and `reject` labels): it
-                        // counts once on the frontend, the backend and the server, logs
-                        // `PD`, and the server connection is killed. `shutdown_session_entry`
-                        // shows the loop's graceful server close: `shutdown_both` sends the
-                        // FIN and discards the read side, so a close with the response still
-                        // in the receive buffer cannot turn it into a reset. Alcyon has no
-                        // listener counters, so the `li_tgcounters` increment has no place.
-                        ContentEvalResult::Reject => {
-                            if let Some(srv_fd) = entry.sess.srv.as_ref() {
-                                raw::shutdown_both(srv_fd.as_fd());
-                            }
-                            if entry.sess.strm.log.term.is_none() {
-                                entry.sess.strm.log.term = Some(*b"PD");
-                            }
-                            self.proxies[entry.proxy_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
-                            self.proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_resp.fetch_add(1, Ordering::Relaxed));
-                            self.proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
-                            if let Some(srv_idx) = entry.target_server_idx {
-                                self.proxies[entry.srv_backend_idx].txn_counters().srv[srv_idx].denied_resp.fetch_add(1, Ordering::Relaxed);
-                            }
-                            entry.sess.rep.clear();
-                            entry.sess.cli_state = ScState::Closed;
-                            entry.sess.srv_state = ScState::Closed;
-                        }
-                        // `close` (src/tcp_rules.c, `ACT_TCP_CLOSE`): the server connection is
-                        // reset (`NOLINGER`, a RST not a FIN), the response the rule saw is
-                        // dropped not forwarded, and the client is closed cleanly (a FIN).
-                        // Not a deny: no `denied_resp`, and the termination state the stream
-                        // set is left untouched (`%ts` stays `--`).
-                        ContentEvalResult::Close => {
-                            if let Some(srv_fd) = entry.sess.srv.as_ref() {
-                                raw::abort_with_rst(srv_fd.as_fd());
-                            }
-                            entry.sess.shutdown_both_client();
-                            entry.sess.rep.clear();
-                            entry.sess.cli_state = ScState::Closed;
-                            entry.sess.srv_state = ScState::Closed;
-                        }
-                        // `silent-drop` (src/tcp_act.c, `tcp_exec_action_silent_drop`): it
-                        // counts `denied_req` on the frontend, the listener and the backend
-                        // -- never the server, never `denied_resp` -- and logs `PR`. The
-                        // server connection goes the same way as `reject`'s: a close that
-                        // cannot turn into a reset.
-                        ContentEvalResult::SilentDrop(ttl) => {
-                            let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
-                            entry.sess.silent_drop_client(is_ipv6, ttl);
-                            if let Some(srv_fd) = entry.sess.srv.as_ref() {
-                                raw::shutdown_both(srv_fd.as_fd());
-                            }
-                            if entry.sess.strm.log.term.is_none() {
-                                entry.sess.strm.log.term = Some(*b"PR");
-                            }
-                            self.proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
-                            self.proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
-                            self.proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
-                            entry.sess.rep.clear();
-                            entry.sess.cli_state = ScState::Closed;
-                            entry.sess.srv_state = ScState::Closed;
-                        }
-                    }
+                    res_inspect_pass(entry, &self.proxies, now);
                 }
                 if !rare_check_armed(entry) {
                     entry.sess.flags.clear(sess_flags::RARE_ARMED);
