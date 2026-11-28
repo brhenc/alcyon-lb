@@ -430,6 +430,24 @@ thread_local! {
     static QUEUED: std::cell::RefCell<Vec<(alcyon_sched::TaskRef, usize, Option<usize>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The port offset of the server whose `socks4` handshake the next pass drives (a
+    /// `server` address written `:+N` or `:-N`; `0` for every other server): the request is
+    /// rebuilt from the destination plus it, as the connect computed it. The engine sets it
+    /// right before the pass of a session whose handshake is open
+    /// ([`set_socks4_port_ofst`], only then: only the engine opens a handshake, never a pass),
+    /// and only `process_srv_io`'s handshake step reads it. Not a per-pass argument: PORTOFS
+    /// carried it through every `advance` (~90 instructions per request on keepalive with the
+    /// slot lookup), for the few passes of a `socks4` connect.
+    static SOCKS4_PORT_OFST: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets the port offset the next pass rebuilds the `socks4` request with
+/// ([`TcpSession::advance`]); see `SOCKS4_PORT_OFST`.
+pub fn set_socks4_port_ofst(ofst: i32) {
+    SOCKS4_PORT_OFST.set(ofst);
+}
+
 /// The requests this thread queued for server `srv` of backend `be` (T637 S4: one worker's
 /// part of `del server`'s `srv_in_use`).
 #[must_use]
@@ -1612,8 +1630,11 @@ impl TcpSession {
     /// replaced, `set_target` again). Only that later request's own rules, before its
     /// connect, could see the old connection with the new destination.
     #[must_use]
-    pub fn bc_dst(&self, ofst: i32) -> Option<SocketAddr> {
-        self.target_addr.filter(|_| !self.bc_idle).map(|t| crate::engine::connect_addr(t, self.server_addr, ofst))
+    /// `ofst` is called only for a server with no port of its own and a destination
+    /// (the only case the offset is added in), so the slot lookup stays off every
+    /// `SampleContext` and log line of an ordinary server.
+    pub fn bc_dst(&self, ofst: impl FnOnce() -> i32) -> Option<SocketAddr> {
+        self.target_addr.filter(|_| !self.bc_idle).map(|t| crate::engine::connect_addr_with(t, self.server_addr, ofst))
     }
 
     /// Whether the session is a stream of an HTTP/2 connection (T280).
@@ -4587,7 +4608,7 @@ impl TcpSession {
     /// Advances the server side. Returns `true` if anything changed.
     ///
     /// Mirrors 1.0's `process_srv()`.
-    fn process_srv(&mut self, srv_port_ofst: i32) -> io::Result<bool> {
+    fn process_srv(&mut self) -> io::Result<bool> {
         match self.srv_state {
             ScState::Init if self.mode == Mode::Http => Ok(false),
             ScState::Init => {
@@ -4609,7 +4630,7 @@ impl TcpSession {
                     self.srv_state = ScState::Error;
                     return Ok(true);
                 }
-                self.process_srv_active(srv_port_ofst)
+                self.process_srv_active()
             }
             _ => Ok(false),
         }
@@ -4673,8 +4694,8 @@ impl TcpSession {
         }
     }
 
-    fn process_srv_active(&mut self, srv_port_ofst: i32) -> io::Result<bool> {
-        let changed_io = self.process_srv_io(srv_port_ofst)?;
+    fn process_srv_active(&mut self) -> io::Result<bool> {
+        let changed_io = self.process_srv_io()?;
 
         let changed_trans = self.process_srv_transitions();
         Ok(changed_io || changed_trans)
@@ -4736,7 +4757,7 @@ impl TcpSession {
         }
     }
 
-    fn process_srv_io(&mut self, srv_port_ofst: i32) -> io::Result<bool> {
+    fn process_srv_io(&mut self) -> io::Result<bool> {
         let mut changed = false;
 
         // A `socks4` tunnel completes before any traffic: the 16-byte request goes out,
@@ -4758,7 +4779,7 @@ impl TcpSession {
             // plus the server's offset, cut to 16 bits.
             let target = self
                 .target_addr
-                .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |t| crate::engine::connect_addr(t, self.server_addr, srv_port_ofst));
+                .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |t| crate::engine::connect_addr(t, self.server_addr, SOCKS4_PORT_OFST.get()));
             let mut hs = crate::socks4::Hs {
                 sent: ((self.flags.0 & sess_flags::SOCKS4_SENT_MASK) >> sess_flags::SOCKS4_SENT_SHIFT) as u8,
                 receiving: self.flags.has(sess_flags::SOCKS4_RECV),
@@ -4997,16 +5018,13 @@ impl TcpSession {
     /// One pass of the state machine and its re-arms. A side re-armed while its write
     /// direction is shut (`ScState::ShutW`) is left marked (`sess_flags::FIN_ARMED`) for the
     /// engine to apply `timeout client-fin`/`server-fin` over ([`Self::apply_fin_timeouts`]).
-    /// `srv_port_ofst` is the port offset of the server the stream is connected to
-    /// (a `server` address written `:+N` or `:-N`): the `socks4` request is rebuilt from
-    /// the destination plus that offset, as the connect computed it. `0` for every other
-    /// server. The session does not store it: it is the server's, and the engine reads it
-    /// from the server's slot (`ServerSet::port_ofst_at`) on the way in.
-    pub fn advance(&mut self, now: Tick, srv_port_ofst: i32) {
+    /// A pass that drives a `socks4` handshake rebuilds its request with the port offset the
+    /// engine set for it ([`set_socks4_port_ofst`]).
+    pub fn advance(&mut self, now: Tick) {
         self.passes_ran_out = false;
         for pass in 0..16 {
             let a = self.process_cli();
-            let b = self.process_srv(srv_port_ofst).unwrap_or_else(|e| {
+            let b = self.process_srv().unwrap_or_else(|e| {
                 if crate::buf::is_oom(&e) {
                     self.fail_alloc();
                 } else {
@@ -5048,7 +5066,8 @@ impl TcpSession {
         // A test-only entry: it has no frontend/backend to read the fin timeouts from and no server slot
         // (no port offset), so
         // it applies none (the runtime does, after [`Self::advance`]).
-        self.advance(now, 0);
+        SOCKS4_PORT_OFST.set(0);
+        self.advance(now);
         Ok(())
     }
 
