@@ -15050,7 +15050,7 @@ impl EngineDispatcher<'_> {
             // The scan wrote the captured cookie into the working copy; the log line reads the
             // real slots. The later write-backs are gated on `http-after-response` or a body
             // wait, which a `capture cookie` alone has none of, so carry it back here.
-            if !res_caps.is_empty() || !entry.sess.strm.log.res_captures.is_empty() {
+            if proxies[fe_idx].res_cookie_capture().is_some() && (!res_caps.is_empty() || !entry.sess.strm.log.res_captures.is_empty()) {
                 note_res_caps_clone();
                 entry.sess.strm.log.res_captures.clone_from(&res_caps);
             }
@@ -16046,6 +16046,11 @@ impl EngineDispatcher<'_> {
                         error_page,
                     } => {
                         let status_code = deny_status.unwrap_or(403);
+                        // `http_process_req_common`'s `deny` label still runs the cookie scan
+                        // when the frontend has a `capture cookie`: the cookie is logged.
+                        if proxies[proxy_idx].req_cookie_capture().is_some() {
+                            let _ = manage_client_cookies(sess, &proxies[proxy_idx], &proxies[proxy_idx]);
+                        }
                         // Denied by the proxy: `PR`, not a rule's answer (`LR`). Set before the
                         // reply is formatted, for a `hdr` that reads `txn.sess_term_state`.
                         sess.strm.log.term = Some(*b"PR");
@@ -16071,6 +16076,10 @@ impl EngineDispatcher<'_> {
                         // The request is held until `timeout tarpit` (`timeout connect` when
                         // unset) has passed, then answered like a `deny` with status 500.
                         let held = sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.tarpit && w.backend == be_stage && w.rule == rule_idx);
+                        // The `tarpit` label runs the cookie scan too (`http_process_req_common`).
+                        if held.is_none() && proxies[proxy_idx].req_cookie_capture().is_some() {
+                            let _ = manage_client_cookies(sess, &proxies[proxy_idx], &proxies[proxy_idx]);
+                        }
                         let deadline = held.map_or_else(
                             || {
                                 let t = &proxies[proxy_idx].stats_config.raw_timeouts;

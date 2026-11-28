@@ -242,6 +242,11 @@ row!(row12, "", &["sid=abc"], &[], &["sid=abc"], &[], "%CC|%CS|%{+Q}CC|%{+Q}CS",
 row!(row13, "  capture cookie sid len 32\n", &["sid=abc"], &[], &["sid=abc"], &[], "%CC|%CS|%{+Q}CC|%{+Q}CS", "sid=abc|-|\"sid=abc\"|\"\"");
 row!(row14, "  capture cookie sid len 100\n", &[COOKIES_LEN_90], &["sid=xyz"], &[COOKIES_LEN_90], &["sid=xyz"], "%CC %CS", LOG_LEN_63);
 
+/// A request an `http-request deny` stops is still scanned (`http_process_req_common`, the
+/// `deny` label runs `http_manage_client_side_cookies`): the client cookie is captured, the
+/// server's `%CS` stays empty. Measured on HAProxy 3.5-dev11, 2026-11-28.
+row!(row15_deny, "  capture cookie sid len 32\n  http-request deny\n", &["sid=abc"], &[], &[], &[], "%CC %CS", "sid=abc -");
+
 /// `<bin> -c -f` on a configuration with the line in `where`: whether it loaded and the
 /// combined output.
 fn check_cfg(line: &str, where_: &str) -> (bool, String) {
