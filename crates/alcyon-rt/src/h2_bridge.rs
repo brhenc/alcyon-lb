@@ -637,7 +637,6 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
     let mut state = txn.rsp;
     // Already at the trailer section (it was not all here before): nothing to take first.
     let mut used = if state.at_trailer_section() { 0 } else { state.take_body_to_trailers(data, mux.data_budget(id), scratch) };
-    eprintln!("DBG-STATE {state:?} used={used} data={:?}", std::str::from_utf8(data));
     // A chunked body's trailer section, once all of it is here: the trailers of the stream
     // (T520), or nothing but the end of the message.
     let mut trailers = &data[..0];
