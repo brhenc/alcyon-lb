@@ -425,3 +425,28 @@ fn socks4_default_server_and_literal_proxy_validation() {
         assert!(err.message.contains("'socks4'"), "{bad}: {}", err.message);
     }
 }
+
+/// `socks4` takes `str2sa_range` with `PA_O_PORT_MAND` (`srv_parse_socks4`): the proxy's
+/// port must be written and not 0. HAProxy 3.5-dev11, on `server s1 127.0.0.1:8080 <kw>` (it
+/// names the server `b/s1`, Alcyon `s1`, as for every server keyword):
+///
+///     socks4 stream+     -> 'server b/s1' : 'socks4 stream+' : missing port specification in 'stream+'.
+///     socks4 127.0.0.1:  -> 'server b/s1' : 'socks4 127.0.0.1:' : missing port specification in '127.0.0.1:'.
+///     socks4 127.0.0.1:0 -> 'server b/s1' : 'socks4 127.0.0.1:0' : invalid port '0'.
+///     socks4 :1080, socks4 stream+:1080 -> valid
+#[test]
+fn socks4_port_is_mandatory_and_not_zero() {
+    for (arg, want) in [
+        ("stream+", "'socks4 stream+' : missing port specification in 'stream+'."),
+        ("127.0.0.1:", "'socks4 127.0.0.1:' : missing port specification in '127.0.0.1:'."),
+        ("127.0.0.1:0", "'socks4 127.0.0.1:0' : invalid port '0'."),
+    ] {
+        let err = server_line(&format!("socks4 {arg}")).expect_err(arg);
+        assert!(err.message.contains(want), "socks4 {arg}: {}", err.message);
+        // `default-server` takes the same parse.
+        assert!(default_server_line(&format!("socks4 {arg}")).is_err(), "default-server socks4 {arg}");
+    }
+    for arg in [":1080", "stream+:1080"] {
+        server_line(&format!("socks4 {arg}")).unwrap_or_else(|e| panic!("socks4 {arg}: {}", e.message));
+    }
+}

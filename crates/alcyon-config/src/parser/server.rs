@@ -1139,6 +1139,17 @@ fn parse_socks4_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<So
             format!("{prefix}'socks4' : the proxy must be a literal <addr>:<port>; resolving its name is not supported"),
         ));
     }
+    // `PA_O_PORT_MAND` (`srv_parse_socks4`): an empty port (`stream+`, `127.0.0.1:`) is
+    // `missing port specification`, a written 0 is `invalid port '0'`.
+    if addr.port() == 0 {
+        let prefix = server_keywords::server_prefix(who);
+        let arg = &tok.text;
+        let what = match arg.rsplit_once(':') {
+            Some((_, p)) if !p.is_empty() && p.bytes().all(|b| b == b'0') => format!("invalid port '{p}'."),
+            _ => format!("missing port specification in '{arg}'."),
+        };
+        return Err(ConfigError::new(tok.line, tok.col, format!("{prefix}'socks4 {arg}' : {what}")));
+    }
     Ok(addr)
 }
 
