@@ -1592,16 +1592,19 @@ impl TcpSession {
 
     /// `bc_dst`: where the server connection was made, or is being made, to -- the
     /// server's address with the destination filling in what it leaves unset
-    /// (`connect_addr`, as the connect computed it). Derived rather than stored, which
-    /// would cost a `SessionEntry` 32 bytes or a box per connect. It reads `server_addr`
-    /// as it is now, which is the value the connect used: `set-dst` runs before the
-    /// connect, and a server that takes the destination's address or port is never
-    /// reused for a later request (its kept connection is replaced, `set_target` again).
-    /// Only that later request's own rules, before its connect, could see the old
-    /// connection with the new destination.
+    /// (`connect_addr`, as the connect computed it), plus the server's port offset:
+    /// a `server` address written `:+N` or `:-N` has `ofst` = the offset (its stored
+    /// port is 0) and connects to the destination port plus it. `ofst` is 0 for every
+    /// other server, so the result is the connect's for them. Derived rather than
+    /// stored, which would cost a `SessionEntry` 32 bytes or a box per connect. It
+    /// reads `server_addr` as it is now, which is the value the connect used:
+    /// `set-dst` runs before the connect, and a server that takes the destination's
+    /// address or port is never reused for a later request (its kept connection is
+    /// replaced, `set_target` again). Only that later request's own rules, before its
+    /// connect, could see the old connection with the new destination.
     #[must_use]
-    pub fn bc_dst(&self) -> Option<SocketAddr> {
-        self.target_addr.filter(|_| !self.bc_idle).map(|t| crate::engine::connect_addr(t, self.server_addr))
+    pub fn bc_dst(&self, ofst: i32) -> Option<SocketAddr> {
+        self.target_addr.filter(|_| !self.bc_idle).map(|t| crate::engine::connect_addr(t, self.server_addr, ofst))
     }
 
     /// Whether the session is a stream of an HTTP/2 connection (T280).
@@ -4538,7 +4541,7 @@ impl TcpSession {
     /// Advances the server side. Returns `true` if anything changed.
     ///
     /// Mirrors 1.0's `process_srv()`.
-    fn process_srv(&mut self) -> io::Result<bool> {
+    fn process_srv(&mut self, srv_port_ofst: i32) -> io::Result<bool> {
         match self.srv_state {
             ScState::Init if self.mode == Mode::Http => Ok(false),
             ScState::Init => {
@@ -4560,7 +4563,7 @@ impl TcpSession {
                     self.srv_state = ScState::Error;
                     return Ok(true);
                 }
-                self.process_srv_active()
+                self.process_srv_active(srv_port_ofst)
             }
             _ => Ok(false),
         }
@@ -4624,8 +4627,8 @@ impl TcpSession {
         }
     }
 
-    fn process_srv_active(&mut self) -> io::Result<bool> {
-        let changed_io = self.process_srv_io()?;
+    fn process_srv_active(&mut self, srv_port_ofst: i32) -> io::Result<bool> {
+        let changed_io = self.process_srv_io(srv_port_ofst)?;
 
         let changed_trans = self.process_srv_transitions();
         Ok(changed_io || changed_trans)
@@ -4687,7 +4690,7 @@ impl TcpSession {
         }
     }
 
-    fn process_srv_io(&mut self) -> io::Result<bool> {
+    fn process_srv_io(&mut self, srv_port_ofst: i32) -> io::Result<bool> {
         let mut changed = false;
 
         // A `socks4` tunnel completes before any traffic: the 16-byte request goes out,
@@ -4705,10 +4708,11 @@ impl TcpSession {
                 .ok_or(io::ErrorKind::NotConnected)?;
             // The address the socket dials is the proxy; the address it must dial, what the
             // 16-byte request carries, is the server's, as the connect computed it
-            // (`connect_addr`, the `target_addr` the connect stored).
+            // (`connect_addr`, the `target_addr` the connect stored): destination port
+            // plus the server's offset, cut to 16 bits.
             let target = self
                 .target_addr
-                .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |t| crate::engine::connect_addr(t, self.server_addr));
+                .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |t| crate::engine::connect_addr(t, self.server_addr, srv_port_ofst));
             let mut hs = crate::socks4::Hs {
                 sent: ((self.flags.0 & sess_flags::SOCKS4_SENT_MASK) >> sess_flags::SOCKS4_SENT_SHIFT) as u8,
                 receiving: self.flags.has(sess_flags::SOCKS4_RECV),
@@ -4948,11 +4952,16 @@ impl TcpSession {
     /// are the frontend's `timeout client-fin` and the backend's `timeout server-fin`;
     /// [`Self::arm_client`]/[`Self::arm_server`] apply them to a side whose write direction
     /// Alcyon has shut (a `ScState::ShutW` one) instead of the base I/O timeout.
-    pub fn advance(&mut self, now: Tick, cli_fin: u32, srv_fin: u32) {
+    /// `srv_port_ofst` is the port offset of the server the stream is connected to
+    /// (a `server` address written `:+N` or `:-N`): the `socks4` request is rebuilt from
+    /// the destination plus that offset, as the connect computed it. `0` for every other
+    /// server. The session does not store it: it is the server's, and the engine reads it
+    /// from the server's slot (`ServerSet::port_ofst_at`) on the way in.
+    pub fn advance(&mut self, now: Tick, cli_fin: u32, srv_fin: u32, srv_port_ofst: i32) {
         self.passes_ran_out = false;
         for pass in 0..16 {
             let a = self.process_cli();
-            let b = self.process_srv().unwrap_or_else(|e| {
+            let b = self.process_srv(srv_port_ofst).unwrap_or_else(|e| {
                 if crate::buf::is_oom(&e) {
                     self.fail_alloc();
                 } else {
@@ -4991,9 +5000,9 @@ impl TcpSession {
     /// # Errors
     /// None: an error ends its side of the session instead (T261).
     pub fn process(&mut self, now: Tick) -> io::Result<()> {
-        // A test-only entry (the runtime drives [`Self::advance`] with the proxies' fin
-        // timeouts); it has no frontend/backend to read them from.
-        self.advance(now, 0, 0);
+        // A test-only entry (no frontend/backend to read the fin timeouts from, no server slot:
+        // no port offset).
+        self.advance(now, 0, 0, 0);
         Ok(())
     }
 

@@ -343,15 +343,25 @@ fn range_port(part: &str, elem: &str, line: usize, col: usize) -> Result<u32, Co
 }
 
 pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool), ConfigError> {
-    parse_addr(token, default_port, false).map(|(a, q, _)| (a, q))
+    parse_addr(token, default_port, false, false).map(|(a, q, _, _)| (a, q))
 }
 
 /// A `server` line's address: as [`parse_socket_addr`], and a host that is not an IP
 /// address is a name (`str2sa_range` with `fqdn`), returned third with the unspecified
 /// address in its place. It is resolved once the configuration is read
-/// (`resolve_server_addrs`, `srv_init_addr` in `HAProxy`).
-pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool, Option<String>), ConfigError> {
-    parse_addr(token, default_port, true)
+/// (`resolve_server_addrs`, `srv_init_addr` in `HAProxy`). A port starting with `+` or
+/// `-` is a port offset (`PA_O_PORT_OFS`): the address is stored with port 0 and the
+/// offset is returned fourth; at connect time the proxy adds it to the port the client
+/// connected to (`SRV_F_MAPPORTS`).
+pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool, Option<String>, i32), ConfigError> {
+    parse_addr(token, default_port, true, true)
+}
+
+/// The address of a `socks4 <addr>:<port>` keyword: as [`parse_server_addr`], but
+/// `str2sa_range` without `PA_O_PORT_OFS` (`srv_parse_socks4`), so a port offset is
+/// refused with `port offset not permitted here`.
+pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool, Option<String>), ConfigError> {
+    parse_addr(token, None, true, false).map(|(a, q, n, _)| (a, q, n))
 }
 
 /// `localhost` is a name like any other on a server line (libc gives `::1` first on most
@@ -365,8 +375,63 @@ fn host_ip(s: &str, allow_name: bool, name: &mut Option<String>, line: usize, co
     parse_ip(s, line, col)
 }
 
+/// The port part of a `+offset` / `-offset` address, `str2sa_range` with `PA_O_PORT_OFS`.
+/// `part` starts with the sign; `num` is the rest, exactly as `strtol` would see it.
+/// There is no range check: `strtol` takes any number, `+` or `-` alone is offset 0, and
+/// the value is cut to 32 bits like HAProxy's `int` (`70000` stays, a bigger number wraps).
+/// Without `allow_offset` (`bind`, `log`, `stats socket`, `nameserver`) HAProxy's message
+/// is `port offset not permitted here in '<the whole address>'`.
+fn parse_port_offset(
+    part: &str,
+    allow_offset: bool,
+    full: &str,
+    line: usize,
+    col: usize,
+) -> Result<i32, ConfigError> {
+    let num = &part[1..];
+    if !allow_offset {
+        return Err(ConfigError::new(line, col, format!("port offset not permitted here in '{full}'")));
+    }
+    // `strtol(num, &endptr, 10)`: an optional sign, then decimal digits. The first sign is
+    // `part[0]`; a second one in `num` flips it (HAProxy negates the `strtol` result for
+    // `-N`, so `--N` is a positive offset). A token cannot carry blanks: the parser splits
+    // on them before `parse_addr` sees the address.
+    let mut i = 0;
+    let mut neg = part.as_bytes()[0] == b'-';
+    if i < num.len() && (num.as_bytes()[i] == b'+' || num.as_bytes()[i] == b'-') {
+        neg ^= num.as_bytes()[i] == b'-';
+        i += 1;
+    }
+    let start = i;
+    while i < num.len() && num.as_bytes()[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < num.len() {
+        return Err(ConfigError::new(
+            line,
+            col,
+            format!(
+                "invalid character '{}' in port number '{}' in '{}'",
+                num.as_bytes()[i] as char, num, full
+            ),
+        ));
+    }
+    let value: i64 = if i == start {
+        0
+    } else {
+        num[start..i].bytes().fold(0i64, |n, b| n.saturating_mul(10).saturating_add(i64::from(b - b'0')))
+    };
+    let value = if neg { value.wrapping_neg() } else { value };
+    Ok(value as i32)
+}
+
 #[allow(clippy::too_many_lines)]
-fn parse_addr(token: &Token, default_port: Option<u16>, allow_name: bool) -> Result<(SocketAddr, bool, Option<String>), ConfigError> {
+fn parse_addr(
+    token: &Token,
+    default_port: Option<u16>,
+    allow_name: bool,
+    allow_offset: bool,
+) -> Result<(SocketAddr, bool, Option<String>, i32), ConfigError> {
     let mut name = None;
     let expanded = expand_vars(token.text.as_str());
 
@@ -436,15 +501,11 @@ fn parse_addr(token: &Token, default_port: Option<u16>, allow_name: bool) -> Res
         if let Some(bracket_end) = s.find(']') {
             let ip_str = &s[1..bracket_end];
             let rest = &s[bracket_end + 1..];
-            let port = if let Some(stripped) = rest.strip_prefix(':') {
+            let (port, ofst) = if let Some(stripped) = rest.strip_prefix(':') {
                 if stripped.is_empty() {
-                    default_port.unwrap_or(0)
+                    (default_port.unwrap_or(0), 0)
                 } else if stripped.starts_with('+') || stripped.starts_with('-') {
-                    return Err(ConfigError::new(
-                        token.line,
-                        token.col + bracket_end + 1,
-                        format!("port offsets like '{stripped}' are not implemented"),
-                    ));
+                    (0, parse_port_offset(stripped, allow_offset, expanded.as_str(), token.line, token.col + bracket_end + 1)?)
                 } else if stripped.contains('-') {
                     return Err(ConfigError::new(
                         token.line,
@@ -452,16 +513,19 @@ fn parse_addr(token: &Token, default_port: Option<u16>, allow_name: bool) -> Res
                         format!("port ranges like '{stripped}' are not implemented"),
                     ));
                 } else {
-                    stripped.parse::<u16>().map_err(|_| {
-                        ConfigError::new(
-                            token.line,
-                            token.col + bracket_end + 1,
-                            format!("invalid port '{stripped}' (must be 0..=65535)"),
-                        )
-                    })?
+                    (
+                        stripped.parse::<u16>().map_err(|_| {
+                            ConfigError::new(
+                                token.line,
+                                token.col + bracket_end + 1,
+                                format!("invalid port '{stripped}' (must be 0..=65535)"),
+                            )
+                        })?,
+                        0,
+                    )
                 }
             } else if let Some(port) = default_port {
-                port
+                (port, 0)
             } else {
                 return Err(ConfigError::new(
                     token.line,
@@ -470,22 +534,18 @@ fn parse_addr(token: &Token, default_port: Option<u16>, allow_name: bool) -> Res
                 ));
             };
             let ip = parse_ip(ip_str, token.line, token.col)?;
-            return Ok((SocketAddr::new(ip, port), is_quic, name));
+            return Ok((SocketAddr::new(ip, port), is_quic, name, ofst));
         }
     }
 
     if let Some(colon_pos) = s.rfind(':') {
         let (host_part, port_part_with_colon) = s.split_at(colon_pos);
         let port_part = &port_part_with_colon[1..];
-        
-        let port: u16 = if port_part.is_empty() {
-            default_port.unwrap_or(0)
+
+        let (port, ofst): (u16, i32) = if port_part.is_empty() {
+            (default_port.unwrap_or(0), 0)
         } else if port_part.starts_with('+') || port_part.starts_with('-') {
-            return Err(ConfigError::new(
-                token.line,
-                token.col + colon_pos + 1,
-                format!("port offsets like '{port_part}' are not implemented"),
-            ));
+            (0, parse_port_offset(port_part, allow_offset, expanded.as_str(), token.line, token.col + colon_pos + 1)?)
         } else if port_part.contains('-') {
             return Err(ConfigError::new(
                 token.line,
@@ -493,22 +553,25 @@ fn parse_addr(token: &Token, default_port: Option<u16>, allow_name: bool) -> Res
                 format!("port ranges like '{port_part}' are not implemented"),
             ));
         } else {
-            port_part.parse().map_err(|_| {
-                ConfigError::new(
-                    token.line,
-                    token.col + colon_pos + 1,
-                    format!("invalid port '{port_part}' (must be 0..=65535)"),
-                )
-            })?
+            (
+                port_part.parse().map_err(|_| {
+                    ConfigError::new(
+                        token.line,
+                        token.col + colon_pos + 1,
+                        format!("invalid port '{port_part}' (must be 0..=65535)"),
+                    )
+                })?,
+                0,
+            )
         };
         let ip = host_ip(host_part, allow_name, &mut name, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, port), is_quic, name))
+        Ok((SocketAddr::new(ip, port), is_quic, name, ofst))
     } else if let Some(port) = default_port {
         let ip = host_ip(s, allow_name, &mut name, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, port), is_quic, name))
+        Ok((SocketAddr::new(ip, port), is_quic, name, 0))
     } else if s.is_empty() {
         let ip = parse_ip(s, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, 0), is_quic, name))
+        Ok((SocketAddr::new(ip, 0), is_quic, name, 0))
     } else {
         Err(ConfigError::new(
             token.line,

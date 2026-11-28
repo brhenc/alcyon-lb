@@ -572,6 +572,10 @@ pub struct Server {
     pub send_proxy_v2: bool,
     /// `check-send-proxy`: the health check sends a PROXY protocol v1 header.
     pub check_send_proxy: bool,
+    /// Port offset of a `+N`/`-N` server address (`SRV_F_MAPPORTS` with an offset): the
+    /// proxy connects to the client's destination port plus this. `0` for a fixed port or
+    /// no port. Declared here, in the padding before `weight`, so `Server` stays 184 bytes.
+    pub port_ofst: i32,
     /// Server load balancing weight.
     pub weight: Option<u32>,
     /// Server connection limit.
@@ -620,6 +624,7 @@ impl Default for Server {
             send_proxy: false,
             send_proxy_v2: false,
             check_send_proxy: false,
+            port_ofst: 0,
             weight: None,
             maxconn: None,
             pool: None,
@@ -735,6 +740,7 @@ impl Server {
             send_proxy: false,
             send_proxy_v2: false,
             check_send_proxy: false,
+            port_ofst: 0,
             weight: None,
             maxconn: None,
             pool: None,

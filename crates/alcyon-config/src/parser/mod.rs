@@ -2148,6 +2148,58 @@ pub(crate) fn validate_config(
             }
         }
     }
+    // `init_srv_check` (`src/check.c`): a health check needs a port from somewhere —
+    // `check port`, the port of the address of `check addr`, or the server's own port.
+    // A server whose port is an offset (`+N`/`-N`) or absent is `SRV_F_MAPPORTS` and has
+    // none of those: refuse, unless a `tcp-check` `connect` step carries one. `HAProxy`
+    // prints one alert per such server, without file and line.
+    let mut check_port_alerts: Vec<(usize, String)> = Vec::new();
+    'proxies: for (ptype, name, servers, extras, tcp_check, tcp_checks) in listens
+        .iter()
+        .map(|l| ("proxy", &l.name, &l.servers, &l.server_extras, l.tcp_check, &l.tcp_checks))
+        .chain(backends.iter().map(|b| ("backend", &b.name, &b.servers, &b.server_extras, b.tcp_check, &b.tcp_checks)))
+    {
+        for s in servers {
+            if !s.check {
+                continue;
+            }
+            // The port the check connects to: `check port`, then the server's own port
+            // (`check addr` here carries an IP and never a port).
+            if s.check_port.is_some_and(|p| p > 0) || s.addr.port() > 0 {
+                continue;
+            }
+            // A server whose address is a name resolves at check time: `init_srv_check`
+            // skips the test for non-inet addresses, and so does this one.
+            let check_inet = s.pool.as_ref().and_then(|p| p.check_addr).is_some() || !s.addr.ip().is_unspecified();
+            if !check_inet {
+                continue;
+            }
+            // The `tcp-check` rules only count with `option tcp-check`; without it
+            // `HAProxy` warns and ignores them, so the rule set is empty.
+            let rules: &[crate::ast::TcpCheckAction] = if tcp_check { tcp_checks } else { &[] };
+            let line = extras.name_lines.get(s.id.as_str()).copied().unwrap_or(0) as usize;
+            let msg = if rules.is_empty() {
+                format!("config: {ptype} '{name}': server '{}' has neither service port nor check port.", s.id)
+            } else {
+                // `get_first_tcpcheck_rule`: the first rule after comments.
+                let first = rules.iter().find(|r| !matches!(r, crate::ast::TcpCheckAction::Comment(_)));
+                let first_has_port = matches!(first, Some(crate::ast::TcpCheckAction::Connect { port: Some(p), .. }) if *p > 0);
+                if !first_has_port {
+                    format!("config: {ptype} '{name}': server '{}' has neither service port nor check port nor tcp_check rule 'connect' with port information.", s.id)
+                } else if rules.iter().any(|r| matches!(r, crate::ast::TcpCheckAction::Connect { port: None, .. }) || matches!(r, crate::ast::TcpCheckAction::Connect { port: Some(0), .. })) {
+                    format!("config: {ptype} '{name}': server '{}' has neither service port nor check port, and a tcp_check rule 'connect' with no port information.", s.id)
+                } else {
+                    continue;
+                }
+            };
+            // `init_srv_check` returns `ERR_ABORT`: the check stops at the first one.
+            check_port_alerts.push((line, msg));
+            break 'proxies;
+        }
+    }
+    if !check_port_alerts.is_empty() {
+        return Err(ConfigError::alerts(check_port_alerts));
+    }
     validate_tracking(listens, backends)?;
     stick::validate_stick_rules(listens, frontends, backends)?;
     for proxy in listens {

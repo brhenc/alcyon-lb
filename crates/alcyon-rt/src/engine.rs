@@ -3793,7 +3793,7 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         bc_err: s.bc_err.copied(),
         bc_reused: Some(s.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
         term_state: Some(sess_term_state(s)),
-        bc_dst: s.bc_dst(),
+        bc_dst: s.bc_dst(s.strm.log.server.map_or(0, |i| be.srv_set().port_ofst_at(i.get() as usize - 1))),
         bc_src: s.bc_src(),
         // The stream's five logs ride with every stream context: the timer fetches
         // (`req.timer.tq`, `res.timer.data`, ...) read them, and they are `duration_since`
@@ -3881,7 +3881,16 @@ fn stream_log_data<'a>(entry: &'a SessionEntry, proxies: &'a (impl crate::table:
     let fe = &proxies[proxy_idx];
     let be = proxies.get(entry.backend_idx).filter(|_| proxies.len() > 1).unwrap_or(fe);
     crate::logfmt::LogData {
-        server_addr: entry.sess.bc_dst(),
+        server_addr: {
+            // The server's port offset, by its slot, as the connect applied it.
+            let slot = entry
+                .target_server_idx
+                .or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1));
+            let ofst = slot
+                .and_then(|i| proxies.get(entry.srv_backend_idx).map(|p| p.srv_set().port_ofst_at(i)))
+                .unwrap_or(0);
+            entry.sess.bc_dst(ofst)
+        },
         backend_addr: entry.sess.bc_src(),
         server: entry
             .target_server_idx
@@ -9808,7 +9817,7 @@ fn eval_tcp_res_content_rules(
         bc_err: sess.bc_err.copied(),
         bc_reused: Some(sess.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
         term_state: Some(sess_term_state(sess)),
-        bc_dst: sess.bc_dst(),
+        bc_dst: sess.bc_dst(sess.strm.log.server.map_or(0, |i| proxy.srv_set().port_ofst_at(i.get() as usize - 1))),
         bc_src: sess.bc_src(),
         last_rule: last_rule_at(sess.strm.log.last_rule),
         uniq_id: Some(sess.strm.log.uniq_id),
@@ -10101,7 +10110,7 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
         ContentEvalResult::Done => {
             let cli_fin = fin_ms[entry.proxy_idx][0];
             let srv_fin = fin_ms[entry.backend_idx][1];
-            entry.sess.advance(now, cli_fin, srv_fin);
+            entry.sess.advance(now, cli_fin, srv_fin, stream_port_ofst(entry, proxies));
         }
         // `reject` (src/tcp_rules.c, the `deny` and `reject` labels): it
         // counts once on the frontend, the backend and the server, logs
@@ -10414,19 +10423,35 @@ fn maps_destination(server: SocketAddr) -> bool {
 
 /// The address a connection to `server` goes to: `alloc_dst_address` (src/backend.c). A
 /// server without an address connects to the destination's, and one without a port to
-/// the destination port -- which `set-dst-port` may have rewritten. The server keeps its
-/// configured address as its identity (selection, `actconn`, stats); only the socket
-/// sees this one.
-pub(crate) fn connect_addr(server: SocketAddr, dst: Option<SocketAddr>) -> SocketAddr {
+/// the destination port -- which `set-dst-port` may have rewritten -- plus `ofst`, the
+/// server's `+N`/`-N` port offset: a `server` address written `:+N` or `:-N` keeps port
+/// 0 (the offset is not a port) and connects to the destination port plus the offset,
+/// cut to 16 bits as `set_host_port` does. The server keeps its configured address as
+/// its identity (selection, `actconn`, stats); only the socket sees this one.
+pub(crate) fn connect_addr(server: SocketAddr, dst: Option<SocketAddr>, ofst: i32) -> SocketAddr {
     let Some(dst) = dst else { return server };
     let ip = if server.ip().is_unspecified() { dst.ip() } else { server.ip() };
-    let port = if server.port() == 0 { dst.port() } else { server.port() };
+    // `base_port += get_host_port(*ss)` in C: an int addition, cut to 16 bits by the
+    // store. A plain no-port server has `ofst` 0 and keeps the destination port.
+    let port = if server.port() == 0 { (dst.port() as i32).wrapping_add(ofst) as u16 } else { server.port() };
     SocketAddr::new(ip, port)
 }
 
 /// The `socks4 <proxy>` address of slot `s_idx`'s server, if any: the socket then
 /// connects to the proxy, and the server's own address rides in the 16-byte SOCKS4
 /// request the tunnel sends first (`srv_parse_socks4`, `src/server.c`).
+/// The port offset of the server the stream is connected to: read from its slot in its
+/// backend's set, falling back to the slot the log was stamped with, `0` when there is no
+/// slot. It is what `advance` hands the session so the `socks4` request can be rebuilt the
+/// way the connect computed it (`connect_addr`).
+fn stream_port_ofst(entry: &SessionEntry, proxies: &crate::table::Table) -> i32 {
+    entry
+        .target_server_idx
+        .or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1))
+        .and_then(|i| proxies.get(entry.srv_backend_idx).map(|p| p.srv_set().port_ofst_at(i)))
+        .unwrap_or(0)
+}
+
 fn socks4_proxy_of(proxies: &crate::table::Table, be_idx: usize, s_idx: Option<usize>) -> Option<SocketAddr> {
     s_idx.and_then(|i| proxies[be_idx].srv_set().socks4_at(i))
 }
@@ -10799,7 +10824,7 @@ fn init_client_session(
             sess.target_addr = Some(target);
             let srv_set = proxy.srv_set();
             let s_idx = srv_set.slot_of_addr(target);
-            let real = connect_addr(target, sess.server_addr);
+            let real = connect_addr(target, sess.server_addr, s_idx.map_or(0, |i| srv_set.port_ofst_at(i)));
             let socks4 = socks4_proxy_of(proxies, proxy_idx, s_idx);
             let connected = crate::socks4::connect_opts(
                 real,
@@ -11958,7 +11983,7 @@ fn retry_server_connect(
 
     set_target(entry, target_addr);
     let be_srv = proxies[be_idx].srv_set();
-    let real = connect_addr(target_addr, entry.sess.server_addr);
+    let real = connect_addr(target_addr, entry.sess.server_addr, s_idx.map_or(0, |i| be_srv.port_ofst_at(i)));
     let socks4 = socks4_proxy_of(proxies, be_idx, s_idx);
     if let Ok((srv_fd, immediate)) = crate::socks4::connect_opts(
         real,
@@ -12743,7 +12768,7 @@ impl EngineDispatcher<'_> {
             let before = snapshot(entry);
             // HTTP multiplexers apply `client-fin`/`server-fin`, which Alcyon refuses at load
             // in `mode http` (`validate_config`), so both are unset here: no proxy chase.
-            entry.sess.advance(now, 0, 0);
+            entry.sess.advance(now, 0, 0, stream_port_ofst(entry, proxies));
             if before == snapshot(entry) {
                 ran_out = false;
                 break;
@@ -13467,7 +13492,7 @@ impl EngineDispatcher<'_> {
         if let Some(o) = self.sessions.get_mut(owner_idx).filter(|o| !o.sess.is_done() && o.sess.h2_ctx.as_ref().is_some_and(|h| h.tx_consumed < h.tx_buf.len())) {
             // An HTTP/2 connection's proxy is `mode http`, which refuses the fin timeouts,
             // so they are 0; the client side's timer is the H2 connection's anyway.
-            o.sess.advance(now, 0, 0);
+            o.sess.advance(now, 0, 0, stream_port_ofst(o, &self.proxies));
         }
         for i in 0..n {
             let Some(link) = self.sessions.get(owner_idx).and_then(|e| e.sess.h2_owner()).and_then(|o| o.children.get(i).copied()) else { break };
@@ -13914,7 +13939,7 @@ impl EngineDispatcher<'_> {
                 // once the matching side has shut its write direction.
                 let cli_fin = self.fin_ms[entry.proxy_idx][0];
                 let srv_fin = self.fin_ms[entry.backend_idx][1];
-                entry.sess.advance(now, cli_fin, srv_fin);
+                entry.sess.advance(now, cli_fin, srv_fin, stream_port_ofst(entry, &self.proxies));
                 // The same stamp for a layer that completed in the pass: the PROXY or CIP
                 // header read, the TLS accept.
                 entry.sess.handshake_done();
@@ -15341,7 +15366,13 @@ impl EngineDispatcher<'_> {
             bc_err: entry.sess.bc_err.copied(),
             bc_reused: Some(entry.sess.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
             term_state: Some(sess_term_state(&entry.sess)),
-            bc_dst: entry.sess.bc_dst(),
+            bc_dst: {
+                let slot = entry.target_server_idx.or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1));
+                let ofst = slot
+                    .and_then(|i| proxies.get(be_idx).map(|p| p.srv_set().port_ofst_at(i)))
+                    .unwrap_or(0);
+                entry.sess.bc_dst(ofst)
+            },
             bc_src: entry.sess.bc_src(),
             last_rule: last_rule_at(entry.sess.strm.log.last_rule),
             prio: (entry.sess.strm.log.prio_class, entry.sess.strm.log.prio_offset),
@@ -17983,7 +18014,7 @@ impl EngineDispatcher<'_> {
         // `socks4 <proxy>`: a new connection goes out to the proxy; the tunnel request
         // carries the server's address and is driven before any traffic. A pooled
         // connection finished its handshake when it was made.
-        let real = connect_addr(target_addr, entry.sess.server_addr);
+        let real = connect_addr(target_addr, entry.sess.server_addr, s_idx.map_or(0, |i| proxies[be_idx].srv_set().port_ofst_at(i)));
         let socks4 = socks4_proxy_of(proxies, be_idx, s_idx);
 
         let mut reused = None;
@@ -18265,7 +18296,7 @@ impl EngineDispatcher<'_> {
         // the real server address and is driven by the stream before any traffic
         // (`TcpSession::process_srv_io`), mirroring `tcp_connect_server` +
         // `conn_send_socks4_proxy_request`.
-        let real = connect_addr(target_addr, entry.sess.server_addr);
+        let real = connect_addr(target_addr, entry.sess.server_addr, s_idx.map_or(0, |i| proxies[be_idx].srv_set().port_ofst_at(i)));
         let socks4 = socks4_proxy_of(proxies, be_idx, s_idx);
         set_target(entry, target_addr);
         // A connect that completed at once (`connect()` returning 0, which a TCP socket on
@@ -21760,7 +21791,7 @@ fn after_res_on_reply<'r>(
             bc_err: sess.bc_err.copied(),
             bc_reused: Some(sess.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
             term_state: Some(sess_term_state(sess)),
-            bc_dst: sess.bc_dst(),
+            bc_dst: sess.bc_dst(sess.strm.log.server.map_or(0, |i| proxies[be_idx].srv_set().port_ofst_at(i.get() as usize - 1))),
             bc_src: sess.bc_src(),
             last_rule: last_rule_at(sess.strm.log.last_rule),
             uniq_id: Some(sess.strm.log.uniq_id),

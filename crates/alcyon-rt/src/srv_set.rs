@@ -264,6 +264,12 @@ pub struct ServerIdArrays {
     /// has none and the outer `None` means no server of the proxy does, so a proxy without
     /// the keyword pays nothing to look (read it with [`ServerSet::pp_tlv_fmts_at`]).
     server_pp_tlv_fmts: Option<Arc<Vec<Option<Arc<SrvPpv2Tlvs>>>>>,
+    /// Each server's port offset: `+N`/`-N` after the port of a `server` address (a
+    /// `SRV_F_MAPPORTS` server with a non-zero offset), `0` for a fixed port or no port.
+    /// The address itself keeps port 0 (it is the server's identity), so the offset lives
+    /// beside it, here off `Proxy`'s inline size (`struct_sizes.rs`); read it with
+    /// [`ServerSet::port_ofst_at`].
+    server_port_ofst: Vec<i32>,
 }
 
 impl Default for ServerArrays {
@@ -384,6 +390,13 @@ impl ServerIdArrays {
             server_pool: pool_cfgs(servers, mode_http),
             server_restored: Vec::new(),
             server_pp_tlv_fmts: pp_tlv_fmts(servers.len(), extras),
+            server_port_ofst: {
+                if servers.iter().any(|s| s.port_ofst != 0) {
+                    servers.iter().map(|s| s.port_ofst).collect()
+                } else {
+                    Vec::new()
+                }
+            },
         }
     }
 }
@@ -1022,6 +1035,13 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn pp_v2_options_at(&self, i: usize) -> u8 {
         self.0.srv.server_pp_v2_options.get(i).copied().unwrap_or(0)
+    }
+
+    /// Slot `i`'s port offset: a `server` address written `:+N` or `:-N` connects to the
+    /// client's destination port plus this; `0` for a fixed port or no port.
+    #[must_use]
+    pub fn port_ofst_at(&self, i: usize) -> i32 {
+        self.0.ids.srv.server_port_ofst.get(i).copied().unwrap_or(0)
     }
 
     /// Slot `i`'s `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` TLVs, in send order, `None` when
