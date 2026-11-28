@@ -548,3 +548,18 @@ fn a_client_ssl_status_code_fetch_is_refused() {
         "{text}"
     );
 }
+
+/// A `tcp-check comment` after the last expect rule is not a rule that decides the check:
+/// the expect rule's `status-code` still sets the code (measured on 3.5-dev11: `code: 11`).
+#[test]
+fn a_trailing_comment_rule_does_not_hide_the_last_status_code() {
+    let srv = fake(says_ok_then_holds);
+    let line = check_line(&tcp_body(
+        srv,
+        "  tcp-check expect string OK status-code int(11)\n  tcp-check comment foo",
+        "300ms",
+    ));
+    for part in ["succeeded, reason: Layer7 check passed", "code: 11"] {
+        assert!(line.contains(part), "expected `{part}` in:\n{line}");
+    }
+}

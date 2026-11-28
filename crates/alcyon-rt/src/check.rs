@@ -2683,7 +2683,9 @@ fn progress_tcp_check(
     // Evaluated before the socket cleanup, which returns the run (and its variables)
     // to the pool.
     let last_code = if code == "L7OK" {
-        match steps.last() {
+        // A trailing `tcp-check comment` is not evaluated: the rule that decided is the last
+        // other one (measured: `expect ... status-code int(11)` then `comment x` gives code 11).
+        match steps.iter().rev().find(|s| !matches!(s, ResolvedTcpStep::Comment(_))) {
             Some(ResolvedTcpStep::Expect { status_code: Some(e), .. }) => tcp_status_code(check, proxies, e),
             _ => None,
         }
