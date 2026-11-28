@@ -144,6 +144,9 @@ pub struct StatsSocket {
     pub mode: Option<u32>,
     pub level: Option<String>,
     pub expose_fd: bool,
+    /// The line of the `stats socket` in the merged configuration text (0 for sockets
+    /// created in code, such as the master's worker socket).
+    pub line: usize,
 }
 
 /// What a `stats socket` listens on (`str2sa_range`, src/tools.c, with the forms Alcyon serves).
@@ -247,6 +250,9 @@ pub struct GlobalSection {
     pub stats_socket: Option<String>,
     /// What the first `stats socket` listens on; set whenever `stats_socket` is.
     pub stats_socket_addr: Option<StatsAddr>,
+    /// The line of the first `stats socket` in the merged configuration text (0 when it
+    /// comes from the command line or from code).
+    pub stats_socket_line: usize,
     /// Permissions mode for admin socket.
     pub stats_socket_mode: Option<u32>,
     /// Privilege level for admin socket.

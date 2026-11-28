@@ -113,7 +113,13 @@ pub(crate) fn parse_global_directive(
                     crate::ast::StatsAddr::Unix(p) => p.clone(),
                     other => other.name(),
                 };
-                let mut sock = crate::ast::StatsSocket { path, addr, ..Default::default() };
+                let mut sock = crate::ast::StatsSocket {
+                    path,
+                    addr,
+                    // The line of the `stats socket` statement, for the bind-failure line.
+                    line: kw.line,
+                    ..Default::default()
+                };
                 // `HAProxy` reads the words after the address with the `bind` keyword table
                 // (`cli_parse_global`, `src/cli.c`): `mode`, `level` and `expose-fd` are
                 // implemented, every other known `bind` keyword is refused by Alcyon, and
@@ -213,6 +219,7 @@ pub(crate) fn parse_global_directive(
                     global.stats_socket_mode = sock.mode;
                     global.stats_socket_level = sock.level;
                     global.stats_socket_expose_fd = sock.expose_fd;
+                    global.stats_socket_line = sock.line;
                 } else {
                     global.extra_stats_sockets.push(sock);
                 }

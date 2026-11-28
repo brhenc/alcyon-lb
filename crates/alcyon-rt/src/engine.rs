@@ -3123,6 +3123,123 @@ fn listeners_for(
     Ok(out)
 }
 
+/// One listener that could not be bound, the way `HAProxy`'s `protocol_bind_all` reports
+/// it (`src/protocol.c`): one `[ALERT]` line per failed bind -- file and line of the
+/// `bind` (or `stats socket`), the proxy (`frontend` for a frontend, `proxy` for a
+/// `listen` section, the frontend `GLOBAL` for a stats socket), the protocol name, and
+/// the bind's own `errmsg` (`cannot bind socket (<why>) for [<ip>:<port>]` for TCP,
+/// `cannot bind UNIX socket (<why>) [<path>]` for unix). `HAProxy` reports every failure
+/// and then exits 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindFailure {
+    /// The line of the `bind` (or `stats socket`) in the merged configuration text.
+    pub line: usize,
+    /// `proxy_type_str`: `frontend`, `proxy`, or `frontend` with the name `GLOBAL`.
+    pub proxy_type: &'static str,
+    /// The proxy name; `GLOBAL` for the stats sockets.
+    pub proxy: String,
+    /// The protocol name: `tcpv6`, `tcpv4`, `unix_stream` (or `abns`).
+    pub proto: &'static str,
+    /// The bind's `errmsg`, without the trailing period.
+    pub errmsg: String,
+}
+
+impl BindFailure {
+    /// The sentence `protocol_bind_all` prints: `Binding [<file>:<line>] for <type>
+    /// <name>: protocol <proto>: <errmsg>.`
+    #[must_use]
+    pub fn sentence(&self, file: &str, line: usize) -> String {
+        format!(
+            "Binding [{file}:{line}] for {} {}: protocol {}: {}.",
+            self.proxy_type, self.proxy, self.proto, self.errmsg
+        )
+    }
+}
+
+/// The enabled proxies' binds in the order `HAProxy` creates its receivers: the sections
+/// in file order (`Config::proxy_order` -- backends carry no binds), each section's
+/// `bind` lines in order. `proxy_type_str`: a `listen` section is a `proxy`, a frontend
+/// a `frontend`.
+fn proxy_binds<'a>(config: &'a Config) -> Vec<(&'static str, &'a str, u32, u32, &'a [alcyon_config::ast::BindConfig])> {
+    let mut out = Vec::with_capacity(config.proxy_order.len());
+    for (kind, idx) in &config.proxy_order {
+        if *kind == alcyon_config::ast::ProxyKind::Backend {
+            continue;
+        }
+        if *kind == alcyon_config::ast::ProxyKind::Listen {
+            if let Some(l) = config.listens.get(*idx) {
+                if !l.disabled {
+                    out.push(("proxy", l.name.as_str(), l.backlog, l.maxconn, l.binds.as_slice()));
+                }
+            }
+        } else if let Some(f) = config.frontends.get(*idx) {
+            if !f.disabled {
+                out.push(("frontend", f.name.as_str(), f.backlog, f.maxconn, f.binds.as_slice()));
+            }
+        }
+    }
+    out
+}
+
+/// One TCP bind, checked the way a worker would bind it (same socket options,
+/// [`crate::listener::Listener::bind_tuned`]); the [`BindFailure`] when it fails. The
+/// check socket is closed as soon as the `bind` returns: the workers open the real
+/// listening sockets. On a reload the replaced process's sockets are handed over with
+/// `SO_REUSEPORT` set, so the check bind on the same address only ever succeeds.
+fn prebind_tcp_one(
+    line: usize,
+    addr: SocketAddr,
+    sock: Option<&alcyon_config::ast::SocketTuning>,
+    p_backlog: u32,
+    p_maxconn: u32,
+    proxy_type: &'static str,
+    proxy: &str,
+) -> Option<BindFailure> {
+    let backlog = crate::listener::listener_backlog(sock.and_then(|s| s.backlog), p_backlog, p_maxconn);
+    let err = crate::listener::Listener::bind_tuned(
+        addr,
+        backlog,
+        0,
+        sock.unwrap_or(&alcyon_config::ast::SocketTuning::default()),
+    )
+    .err()?;
+    let why = err.to_string();
+    let why = why.split(" (os error").next().unwrap_or(&why);
+    Some(BindFailure {
+        line,
+        proxy_type,
+        proxy: proxy.to_string(),
+        proto: if addr.is_ipv4() { "tcpv4" } else { "tcpv6" },
+        // `sock_inet.c`: the address is printed without brackets, so an IPv6 listener
+        // ends `for [::1:port]`.
+        errmsg: format!("cannot bind socket ({why}) for [{}:{}]", addr.ip(), addr.port()),
+    })
+}
+
+/// Checks every TCP `bind` (IPv4 and IPv6) once before the worker threads start, so a
+/// failure is reported as `HAProxy`'s `protocol_bind_all` reports it -- one `[ALERT]`
+/// line per failed bind, **all** of them, before the last line -- instead of surfacing
+/// late in a worker. Each check performs the socket creation, options and `bind` a
+/// worker would ([`crate::listener::Listener::bind_tuned`]), closes the socket, and
+/// moves on to the next bind.
+///
+/// QUIC binds are pre-bound separately ([`prebind_quic`]); unix binds by
+/// [`prebind_unix`].
+pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
+    let mut failures = Vec::new();
+    for (ptype, name, p_backlog, p_maxconn, binds) in proxy_binds(config) {
+        for b in binds {
+            if b.quic || b.unix.is_some() {
+                continue;
+            }
+            if let Some(f) = prebind_tcp_one(b.line, b.addr, b.sock.as_deref(), p_backlog, p_maxconn, ptype, name) {
+                failures.push(f);
+            }
+        }
+    }
+    failures
+}
+
 static PREBOUND_UNIX: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::os::fd::OwnedFd>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -3131,22 +3248,15 @@ static PREBOUND_UNIX: std::sync::LazyLock<std::sync::Mutex<std::collections::Has
 /// Workers then clone (`dup`) the prebound descriptor in [`listeners_for_unix`], so
 /// `nbthread > 1` shares one listening socket on the path.
 ///
-/// # Errors
-/// Fails on the first UNIX bind path that cannot be bound safely.
-pub fn prebind_unix(config: &Config) -> io::Result<()> {
+/// Every bind failure is collected (not just the first) and returned as a
+/// [`BindFailure`], the way `HAProxy`'s `protocol_bind_all` reports each of them. A
+/// socket that bound is left alone when the start later aborts, as `HAProxy` does:
+/// only the sockets are closed, the created files stay.
+pub fn prebind_unix(config: &Config) -> io::Result<Vec<BindFailure>> {
     let mut map = PREBOUND_UNIX.lock().map_err(|_| io::Error::other("poisoned"))?;
     map.clear();
-    let listens = config
-        .listens
-        .iter()
-        .filter(|l| !l.disabled)
-        .map(|l| ("listen", l.name.as_str(), l.backlog, l.maxconn, l.binds.as_slice()));
-    let frontends = config
-        .frontends
-        .iter()
-        .filter(|f| !f.disabled)
-        .map(|f| ("frontend", f.name.as_str(), f.backlog, f.maxconn, f.binds.as_slice()));
-    for (kind, name, p_backlog, p_maxconn, binds) in listens.chain(frontends) {
+    let mut failures = Vec::new();
+    for (ptype, name, p_backlog, p_maxconn, binds) in proxy_binds(config) {
         for b in binds {
             let Some(path) = b.unix_path() else { continue };
             let backlog = crate::listener::listener_backlog(
@@ -3154,23 +3264,27 @@ pub fn prebind_unix(config: &Config) -> io::Result<()> {
                 p_backlog,
                 p_maxconn,
             );
-            let listener = bind_or_adopt_unix(path, backlog, 0).map_err(|e| {
-                let why = e.to_string();
-                let why = why.split(" (os error").next().unwrap_or(&why).to_string();
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "Binding for {kind} {name}: protocol unix_stream: cannot bind UNIX socket ({why}) [{}].",
-                        path.display()
-                    ),
-                )
-            })?;
+            let listener = match bind_or_adopt_unix(path, backlog, 0) {
+                Ok(l) => l,
+                Err(e) => {
+                    let why = e.to_string();
+                    let why = why.split(" (os error").next().unwrap_or(&why);
+                    failures.push(BindFailure {
+                        line: b.line,
+                        proxy_type: ptype,
+                        proxy: name.to_string(),
+                        proto: "unix_stream",
+                        errmsg: format!("cannot bind UNIX socket ({why}) [{}]", path.display()),
+                    });
+                    continue;
+                }
+            };
             crate::handover::expose_unix(path, listener.borrowed_fd())?;
             let fd = listener.borrowed_fd().try_clone_to_owned()?;
             map.insert(path.to_path_buf(), fd);
         }
     }
-    Ok(())
+    Ok(failures)
 }
 
 /// Drops the main thread's hold on prebound UNIX listeners once every worker has adopted

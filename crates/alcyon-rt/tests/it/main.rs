@@ -69,6 +69,7 @@ mod balance_uri_map;
 mod bind_address_list;
 mod bind_client_auth;
 mod bind_crl;
+mod bind_failure_messages;
 mod bind_name;
 mod bind_options_per_bind;
 mod listen_backlog;
