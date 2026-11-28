@@ -310,6 +310,10 @@ pub struct TxnCounters {
     pub smax: AtomicU32,
     /// Times a check took it down (`chkdown`), for a server.
     pub chkdown: AtomicU64,
+    /// A `tcp-response content reject` on a stream it served (`dresp`), and a
+    /// `tcp-response content silent-drop` (`dreq`): `HAProxy`'s `sv_tgcounters`.
+    pub denied_req: AtomicU64,
+    pub denied_resp: AtomicU64,
     /// A server's last state change in [`now_ms`] (0: none since the start), when it went
     /// down (0: it is not) and the time it has been down before that, in milliseconds.
     pub last_chg: AtomicU64,
@@ -367,6 +371,8 @@ impl TxnCounters {
         for t in &self.tmax {
             t.store(0, Ordering::Relaxed);
         }
+        self.denied_req.store(0, Ordering::Relaxed);
+        self.denied_resp.store(0, Ordering::Relaxed);
         self.clear_max();
     }
 }

@@ -13423,25 +13423,46 @@ impl EngineDispatcher<'_> {
                         ContentEvalResult::Done => {
                             entry.sess.advance(now);
                         }
-                        // `reject` (src/tcp_rules.c): the server connection is killed, the
-                        // client's closed with nothing forwarded.
+                        // `reject` (src/tcp_rules.c, the `deny` and `reject` labels): it
+                        // counts once on the frontend, the backend and the server, logs
+                        // `PD`, and the server connection is killed. `shutdown_session_entry`
+                        // shows the loop's graceful server close: `shutdown_both` sends the
+                        // FIN and discards the read side, so a close with the response still
+                        // in the receive buffer cannot turn it into a reset. Alcyon has no
+                        // listener counters, so the `li_tgcounters` increment has no place.
                         ContentEvalResult::Reject => {
                             if let Some(srv_fd) = entry.sess.srv.as_ref() {
-                                raw::abort_with_rst(srv_fd.as_fd());
+                                raw::shutdown_both(srv_fd.as_fd());
+                            }
+                            if entry.sess.strm.log.term.is_none() {
+                                entry.sess.strm.log.term = Some(*b"PD");
+                            }
+                            self.proxies[entry.proxy_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+                            self.proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+                            if let Some(srv_idx) = entry.target_server_idx {
+                                self.proxies[entry.srv_backend_idx].txn_counters().srv[srv_idx].denied_resp.fetch_add(1, Ordering::Relaxed);
                             }
                             entry.sess.rep.clear();
-                            self.proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
                             entry.sess.cli_state = ScState::Closed;
                             entry.sess.srv_state = ScState::Closed;
                         }
+                        // `silent-drop` (src/tcp_act.c, `tcp_exec_action_silent_drop`): it
+                        // counts `denied_req` on the frontend, the listener and the backend
+                        // -- never the server, never `denied_resp` -- and logs `PR`. The
+                        // server connection goes the same way as `reject`'s: a close that
+                        // cannot turn into a reset.
                         ContentEvalResult::SilentDrop(ttl) => {
                             let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
                             entry.sess.silent_drop_client(is_ipv6, ttl);
                             if let Some(srv_fd) = entry.sess.srv.as_ref() {
-                                raw::abort_with_rst(srv_fd.as_fd());
+                                raw::shutdown_both(srv_fd.as_fd());
                             }
+                            if entry.sess.strm.log.term.is_none() {
+                                entry.sess.strm.log.term = Some(*b"PR");
+                            }
+                            self.proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                            self.proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                             entry.sess.rep.clear();
-                            self.proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
                             entry.sess.cli_state = ScState::Closed;
                             entry.sess.srv_state = ScState::Closed;
                         }
