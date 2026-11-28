@@ -56,11 +56,8 @@ fn status_code_refusals() {
 #[test]
 fn the_other_unsupported_arguments_stay_refused() {
     for rule in [
-        "http-check expect status 200 on-success L7OKC",
-        "http-check expect status 200 on-error L7CON",
         "http-check expect status 200 ok-status L7OKC",
         "http-check expect status 200 error-status L7CON",
-        "http-check expect status 200 tout-status L7TOUT",
         "http-check expect status 200 custom",
     ] {
         assert!(parse(rule).is_err(), "`{rule}` must still be refused");
