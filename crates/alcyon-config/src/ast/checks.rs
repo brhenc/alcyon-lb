@@ -156,6 +156,10 @@ pub enum TcpCheckAction {
         /// The named status reported when `timeout check` expires while this rule waits,
         /// or `Unknown` (the check then reports `L7TOUT`).
         tout_status: TcpCheckExpectStatus,
+        /// `status-code <expr>`: the raw expression, evaluated at the check completion
+        /// (the expect rule that decides pass or failure) and stored as the check's code.
+        /// The line names the `tcp-check expect` directive, for the load-time refusal.
+        status_code: Option<(String, usize)>,
     },
     Comment(String),
 }
@@ -313,6 +317,9 @@ pub enum ResolvedTcpStep {
         /// The named status reported when `timeout check` expires while this rule waits,
         /// or `Unknown` (the check then reports `L7TOUT`).
         tout_status: TcpCheckExpectStatus,
+        /// `status-code <expr>`: the raw expression, evaluated at the check completion
+        /// (the expect rule that decides pass or failure) and stored as the check's code.
+        status_code: Option<String>,
     },
     Comment(String),
 }

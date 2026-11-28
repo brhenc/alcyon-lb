@@ -1067,7 +1067,14 @@ pub(crate) fn write_server_row(
     // A star while a check is running; the code only for the statuses that carry data
     // (L57DATA and above); the info text as `last_chk`.
     let check_status = Opt(check_state.as_ref().map(|c| Star(c.in_progress, c.last_status_code)));
-    let check_code = Opt(check_state.as_ref().filter(|c| c.carries_code()).map(|c| c.http_code.unwrap_or(0)));
+    // `mkf_u32(FN_OUTPUT, sv->check.code)`: the `short` promoted to `int` and taken as an
+    // unsigned 32-bit value (4294967291 for a stored -5, 4464 for a stored 70000).
+    let check_code = Opt(
+        check_state
+            .as_ref()
+            .filter(|c| c.carries_code())
+            .map(|c| (c.http_code.unwrap_or(0) as i16) as i32 as u32),
+    );
     let last_chk = check_state.as_ref().and_then(|c| c.last_status_info.as_deref()).unwrap_or("");
     // From the first completed check on (`HCHK_STATUS_CHECKED`), not while `INI`.
     let check_duration = Opt(check_state.as_ref().filter(|c| c.last_status_code != "INI").map(|c| c.check_duration_ms));

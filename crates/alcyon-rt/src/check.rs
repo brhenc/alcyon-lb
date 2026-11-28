@@ -725,10 +725,11 @@ impl ServerCheckState {
 
     /// `check_append_info` (src/check.c): `, reason: <desc>[, code: N][, info: "..."], check
     /// duration: Nms`, the part of a state-change message that says what the check found.
+    /// The code is the `short` promoted to `int`, so it prints signed (`code: -5`).
     pub fn append_info(&self, out: &mut String) {
         let _ = write!(out, ", reason: {}", self.last_status_desc);
         if self.carries_code() {
-            let _ = write!(out, ", code: {}", self.http_code.unwrap_or(0));
+            let _ = write!(out, ", code: {}", self.http_code.unwrap_or(0) as i16 as i32);
         }
         if let Some(ref info) = self.last_status_info {
             let _ = write!(out, ", info: \"{info}\"");
@@ -2594,6 +2595,35 @@ fn tcp_connect_failure_info(steps: &[ResolvedTcpStep], idx: usize, err: Option<&
 /// `tune.bufsize`: an input buffer this full ends the wait for more data.
 const TCP_CHECK_BUFSIZE: usize = 16384;
 
+/// `tcpcheck_expect_onerror_message` / `tcpcheck_expect_onsuccess_message`: evaluate the
+/// rule's `status-code` expression in the check context, cast the sample through a
+/// string to a signed int and keep the low 16 bits -- `check->code` is a `short` in the
+/// oracle, so `int(70000)` stores 4464 and `int(-5)` stores -5 (printed `code: -5` in
+/// the log, `4294967291` in `show stat`). A missing sample or a cast that fails leaves
+/// the code where it was.
+fn tcp_status_code(check: &ServerCheckState, proxies: &crate::table::Table, expr: &str) -> Option<u16> {
+    let Some(px) = proxies.get(check.proxy()) else { return None };
+    let smp = with_check_ctx(check, px, proxies, &check.run.vars, None, |_, ctx| {
+        alcyon_sample::Expr::cached(expr)
+            .ok()
+            .and_then(|e| e.eval_sample(crate::engine::sample_registry(), ctx))
+    })?;
+    // A sample that is already a signed int is used as is; anything else goes through
+    // the oracle's two-step cast (to a string, then to a signed int).
+    let i = match smp {
+        alcyon_sample::Sample::Sint(i) => i,
+        other => match alcyon_sample::cast::cast(other, alcyon_sample::SampleType::Str)
+            .and_then(|s| alcyon_sample::cast::cast(s, alcyon_sample::SampleType::Sint))
+        {
+            // A cast to a signed int, once it succeeds, gives a signed-int sample; the
+            // other outcomes (no string, no integer in it) leave the code where it was.
+            Some(alcyon_sample::Sample::Sint(i)) => i,
+            _ => return None,
+        },
+    };
+    Some(i as u16)
+}
+
 /// Starts execution of TCP multi-step check.
 fn progress_tcp_steps_start(
     check: &mut ServerCheckState,
@@ -2908,6 +2938,7 @@ fn progress_tcp_check(
                 min_recv,
                 comment: _,
                 err_status,
+                status_code,
                 ..
             } => {
                 let sock = check.sock.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
@@ -3015,15 +3046,19 @@ fn progress_tcp_check(
                 if matched != *negate {
                     step_idx += 1;
                 } else {
+                    // `tcpcheck_expect_onerror_message`: the failing rule's `status-code`
+                    // expression sets the check's code.
+                    let code = status_code.as_deref().and_then(|e| tcp_status_code(check, proxies, e));
                     let info = tcp_expect_failure_info(&steps, step_idx, recv_buf.is_empty(), matched);
                     cleanup_check_socket(check, fdtab, poller);
+                    let status_code_val = code;
                     // The rule's `error-status`, `L7RSP` when it names none.
                     let (code, desc) = if *err_status != TcpCheckExpectStatus::Unknown {
                         named_expect_status(*err_status)
                     } else {
                         ("L7RSP", "Layer7 invalid response")
                     };
-                    let event = check.on_failure_full(code, desc, duration, None, Some(info));
+                    let event = check.on_failure_full(code, desc, duration, status_code_val, Some(info));
                     let next = check.schedule_next(now);
                     check.next_check = next;
                     return Ok(CheckStep {
@@ -3039,7 +3074,10 @@ fn progress_tcp_check(
     }
 
     // All steps completed successfully!
-    cleanup_check_socket(check, fdtab, poller);
+    // `tcpcheck_expect_onsuccess_message`: the last rule's `status-code` expression sets
+    // the check's code; a last rule without one (or a cast that fails) leaves the zero.
+    // Evaluated before the socket cleanup, which returns the run (and its variables)
+    // to the pool.
     // The status of a success is the status of the last rule evaluated: a `connect` reports
     // `L4OK`, a `send` reports `L7OK`, and an `expect` reports its `ok-status` (`L7OK`
     // without one). A `comment` is not evaluated in this sense, so the last rule evaluated
@@ -3050,6 +3088,11 @@ fn progress_tcp_check(
         .rev()
         .find(|s| !matches!(s, ResolvedTcpStep::Comment(_)))
         .expect("the parser always holds the implicit connect");
+    let last_code = match last {
+        ResolvedTcpStep::Expect { status_code: Some(e), .. } => tcp_status_code(check, proxies, e),
+        _ => None,
+    };
+    cleanup_check_socket(check, fdtab, poller);
     let (code, desc, http_code, info) = if let ResolvedTcpStep::Connect { implicit, .. } = last {
         // The connect `HAProxy` adds itself carries no `info`.
         ("L4OK", "Layer4 check passed", None, if *implicit { None } else { Some("(tcp-check)".to_string()) })
@@ -3059,7 +3102,7 @@ fn progress_tcp_check(
         } else {
             ("L7OK", "Layer7 check passed")
         };
-        (code, desc, Some(0), Some("(tcp-check)".to_string()))
+        (code, desc, last_code.or(Some(0)), Some("(tcp-check)".to_string()))
     } else {
         // A `send`: it always reports `L7OK`.
         ("L7OK", "Layer7 check passed", Some(0), Some("(tcp-check)".to_string()))
@@ -4475,6 +4518,7 @@ mod tests {
             ok_status: TcpCheckExpectStatus::Unknown,
             err_status: TcpCheckExpectStatus::Unknown,
             tout_status: TcpCheckExpectStatus::Unknown,
+            status_code: None,
         }
     }
 
