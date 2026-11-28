@@ -361,37 +361,8 @@ fn str10(s: &str) -> (i64, &str) {
 /// `strtol` reads nothing from `()`, so an empty `()` is 0, and the first non-digit only
 /// has to be the `)`, so `sc-inc-gpc0(3)x` is 3.
 fn after_res_sc_counter(act_str: &str, prefix: &str, act_token: &Token) -> Result<Option<u8>, ConfigError> {
-    if act_str == prefix {
-        return Ok(Some(0));
-    }
-    let Some(rest) = act_str.strip_prefix(prefix) else { return Ok(None) };
-    let line = act_token.line;
-    let col = act_token.col;
-    let gpt0 = prefix == "sc-set-gpt0";
-    let expects = if gpt0 {
-        format!("invalid stick table track ID '{act_str}'. Expects {prefix}(<Track ID>)")
-    } else {
-        format!("invalid stick table track ID. Expects {act_str}(<Track ID>)")
-    };
-    if !rest.starts_with('(') {
-        return Err(ConfigError::new(line, col, expects));
-    }
-    let (val, after) = str10(&rest[1..]);
-    if !after.starts_with(')') {
-        return Err(ConfigError::new(line, col, expects));
-    }
-    if val < 0 || val >= 3 {
-        return Err(ConfigError::new(
-            line,
-            col,
-            if gpt0 {
-                format!("invalid stick table track ID '{act_str}'. The max allowed ID is 2")
-            } else {
-                "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)".to_string()
-            },
-        ));
-    }
-    Ok(Some(val as u8))
+    // The same reader as the request-side rules, so the ceiling follows `tune.stick-counters`.
+    super::rules_tcp::parse_sc_counter_action(act_str, prefix, act_token)
 }
 
 /// `set-var`, `set-var-fmt` and `unset-var` without their `(<var-name>)` (`parse_store`).
