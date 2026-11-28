@@ -6690,6 +6690,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // A worker on its own answers itself; `share_mailboxes` joins it to the others.
         let mailboxes = crate::mailbox::Mailboxes::new(1)?;
         crate::resolvers::dr_set_mailboxes(&mailboxes);
+        crate::track::set_marked_mailboxes(&mailboxes);
         let mb_fd = mailboxes.fd(0).as_raw_fd();
         fdtab.insert(mb_fd, FdState::Mailbox, Interest::READ);
         poller.add(mailboxes.fd(0), raw_fd_to_u64(mb_fd), true, false)?;
@@ -6928,6 +6929,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         self.mailbox_wid = wid;
         crate::buf_wait::join(boxes, wid);
         crate::resolvers::dr_set_mailboxes(boxes);
+        crate::track::set_marked_mailboxes(boxes);
         Ok(())
     }
 
@@ -7028,6 +7030,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 SessFilter::Server { be, srv } => e.srv_backend_idx == be && e.target_server_idx == Some(srv),
                 SessFilter::Backend(be) => e.srv_backend_idx == be,
                 SessFilter::Id(id) => crate::mailbox::sess_id(wid, idx) == id,
+                SessFilter::Backup(be) => {
+                    e.srv_backend_idx == be
+                        && e.target_server_idx.is_some_and(|t| proxies[be].srv_set().backup_at(t))
+                }
             };
             if hit {
                 shutdown_session_entry(e, proxies, wake);

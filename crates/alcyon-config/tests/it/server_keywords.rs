@@ -83,8 +83,8 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("observe layer4", Accepts),
     ("observe none", Accepts),
     ("on-error fastinter", Accepts),
-    ("on-marked-down shutdown-sessions", Refuses),
-    ("on-marked-up shutdown-backup-sessions", Refuses),
+    ("on-marked-down shutdown-sessions", Accepts),
+    ("on-marked-up shutdown-backup-sessions", Accepts),
     ("pool-conn-name str(a)", Refuses),
     ("pool-low-conn 5", Accepts),
     ("pool-max-conn 5", Accepts),
@@ -296,6 +296,27 @@ fn a_missing_argument_is_an_error() {
         let err = server_line(kw).expect_err(kw);
         assert!(err.message.contains(&format!("'{kw}'")), "{kw}: {}", err.message);
         assert!(default_server_line(kw).is_err(), "default-server {kw}");
+    }
+}
+
+/// `on-marked-down` and `on-marked-up` each take exactly one word
+/// (`srv_parse_on_marked_down` / `srv_parse_on_marked_up`, `src/server.c`): any other word
+/// is refused, and a missing argument is reported as the empty word. Measured on the
+/// reference, which ends the alert with a dot:
+/// `'server be/s1' : 'on-marked-down' expects 'shutdown-sessions' but got 'bad'.`
+#[test]
+fn on_marked_arguments_follow_the_reference() {
+    let rows = [
+        ("on-marked-down bad", "expects 'shutdown-sessions' but got 'bad'"),
+        ("on-marked-down", "expects 'shutdown-sessions' but got ''"),
+        ("on-marked-up bad", "expects 'shutdown-backup-sessions' but got 'bad'"),
+        ("on-marked-up", "expects 'shutdown-backup-sessions' but got ''"),
+    ];
+    for &(line, expect) in &rows {
+        let err = server_line(line).expect_err(line);
+        assert!(err.message.contains(expect), "server {line}: {}", err.message);
+        let err = default_server_line(line).expect_err(line);
+        assert!(err.message.contains(expect), "default-server {line}: {}", err.message);
     }
 }
 

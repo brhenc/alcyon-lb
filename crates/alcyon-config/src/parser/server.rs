@@ -81,6 +81,8 @@ pub(crate) fn parse_server(
     let mut proxy_v2_options = default_server.map_or(0, |d| d.proxy_v2_options);
     let mut ssl = default_server.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = default_server.is_some_and(|d| d.disabled);
+    let mut on_marked_down_shutdown = default_server.is_some_and(|d| d.on_marked_down_shutdown);
+    let mut on_marked_up_shutdown_backup = default_server.is_some_and(|d| d.on_marked_up_shutdown_backup);
     let mut track = default_server.and_then(|d| d.track.clone());
     let mut init_state = default_server.map(|d| d.init_state).unwrap_or_default();
     // `srv_settings_cpy` copies `default-server`'s proxy and check mode (src/server.c).
@@ -223,6 +225,24 @@ pub(crate) fn parse_server(
             "on-error" => {
                 on_error = parse_on_error(
                     server_kw_arg(tokens, i, who, "expects one of 'fastinter', 'fail-check', 'sudden-death' or 'mark-down' as argument.")?,
+                    who,
+                )?;
+                i += 1;
+            }
+            "on-marked-down" => {
+                on_marked_down_shutdown = parse_on_marked(
+                    server_kw_arg(tokens, i, who, "expects 'shutdown-sessions' but got ''")?,
+                    "on-marked-down",
+                    "shutdown-sessions",
+                    who,
+                )?;
+                i += 1;
+            }
+            "on-marked-up" => {
+                on_marked_up_shutdown_backup = parse_on_marked(
+                    server_kw_arg(tokens, i, who, "expects 'shutdown-backup-sessions' but got ''")?,
+                    "on-marked-up",
+                    "shutdown-backup-sessions",
                     who,
                 )?;
                 i += 1;
@@ -452,6 +472,8 @@ pub(crate) fn parse_server(
         tfo,
         cookie: cookie.map(String::into_boxed_str),
         disabled,
+        on_marked_down_shutdown,
+        on_marked_up_shutdown_backup,
         track,
         init_state,
     });
@@ -577,6 +599,22 @@ fn parse_on_error(tok: &Token, who: Option<&str>) -> Result<OnErrorMode, ConfigE
                 tok.line,
                 tok.col,
                 format!("{prefix}'on-error' expects one of 'fastinter', 'fail-check', 'sudden-death' or 'mark-down' but got '{other}'"),
+            ))
+        }
+    }
+}
+
+/// `on-marked-down shutdown-sessions` and `on-marked-up shutdown-backup-sessions`
+/// (`srv_parse_on_marked_down` / `srv_parse_on_marked_up`): each takes its one word.
+fn parse_on_marked(tok: &Token, kw: &str, want: &str, who: Option<&str>) -> Result<bool, ConfigError> {
+    match tok.text.as_str() {
+        w if w == want => Ok(true),
+        other => {
+            let prefix = server_keywords::server_prefix(who);
+            Err(ConfigError::new(
+                tok.line,
+                tok.col,
+                format!("{prefix}'{kw}' expects '{want}' but got '{other}'"),
             ))
         }
     }
@@ -1228,6 +1266,24 @@ pub(crate) fn parse_default_server(
             "on-error" => {
                 cfg.on_error = parse_on_error(
                     server_kw_arg(tokens, i, None, "expects one of 'fastinter', 'fail-check', 'sudden-death' or 'mark-down' as argument.")?,
+                    None,
+                )?;
+                i += 1;
+            }
+            "on-marked-down" => {
+                cfg.on_marked_down_shutdown = parse_on_marked(
+                    server_kw_arg(tokens, i, None, "expects 'shutdown-sessions' but got ''")?,
+                    "on-marked-down",
+                    "shutdown-sessions",
+                    None,
+                )?;
+                i += 1;
+            }
+            "on-marked-up" => {
+                cfg.on_marked_up_shutdown_backup = parse_on_marked(
+                    server_kw_arg(tokens, i, None, "expects 'shutdown-backup-sessions' but got ''")?,
+                    "on-marked-up",
+                    "shutdown-backup-sessions",
                     None,
                 )?;
                 i += 1;
