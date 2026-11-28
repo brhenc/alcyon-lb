@@ -485,6 +485,7 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
         TcpResAction::Accept
         | TcpResAction::Reject
         | TcpResAction::SilentDrop
+        | TcpResAction::Close
         | TcpResAction::SetVarFmt { .. }
         | TcpResAction::UnsetVar { .. }
         | TcpResAction::ScIncGpc0 { .. }
