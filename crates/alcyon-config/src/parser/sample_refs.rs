@@ -136,12 +136,12 @@ pub(crate) fn collect(section: &CurrentSection, tokens: &[Token], out: &mut Vec<
                 && matches!(tokens[i - 1].text.as_str(), "uri" | "body" | "meth" | "ver"))
                 || (tokens[0].text == "option" && tokens.get(1).is_some_and(|t| t.text == "httpchk")))
     };
-    // The `on-success` / `on-error` formats of a `tcp-check expect` rule are whole
-    // log-formats: `HAProxy` compiles each with `parse_logformat_string` and refuses them
-    // in the words of a format, not of a bare expression.
+    // The `on-success` / `on-error` formats of a `tcp-check expect` or `http-check expect`
+    // rule are whole log-formats: `HAProxy` compiles each with `parse_logformat_string` and
+    // refuses them in the words of a format, not of a bare expression.
     let lf_after_on = |i: usize| {
         i > 0
-            && tokens[0].text == "tcp-check"
+            && matches!(tokens[0].text.as_str(), "tcp-check" | "http-check")
             && tokens.get(1).is_some_and(|t| t.text == "expect")
             && matches!(tokens[i - 1].text.as_str(), "on-success" | "on-error")
     };
@@ -155,6 +155,20 @@ pub(crate) fn collect(section: &CurrentSection, tokens: &[Token], out: &mut Vec<
             continue;
         }
         if literal_after(i) || whole_lf(i) {
+            continue;
+        }
+        if lf_after_on(i) {
+            out.push(SampleRef {
+                line: t.line,
+                section: kind,
+                proxy: proxy.clone(),
+                acl: false,
+                directive: tokens[0].text.clone(),
+                action: tokens.get(1).map(|t| t.text.clone()).unwrap_or_default(),
+                expr: t.text.clone(),
+                full: None,
+                whole_format: true,
+            });
             continue;
         }
         if lf_after_on(i) {

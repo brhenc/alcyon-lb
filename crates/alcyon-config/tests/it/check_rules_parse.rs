@@ -24,6 +24,10 @@ fn http_check_rules_haproxy_accepts() {
         "http-check expect hdr name x value y comment z",
         "http-check expect !status 200",
         "http-check expect ! status 200",
+        "http-check expect status 200 on-success \"up\"",
+        "http-check expect status 200 on-error \"down\"",
+        "http-check expect status 200 on-success \"up\" on-error \"down\"",
+        "http-check expect string a on-error x",
         "http-check connect addr 127.0.0.1:1234",
         "http-check connect addr 127.0.0.1 port 5",
         "http-check connect port 5 comment c send-proxy",
@@ -210,7 +214,9 @@ fn tcp_check_rules_haproxy_refuses() {
 fn unimplemented_rules_are_refused() {
     for rule in [
         "http-check expect custom",
-        "http-check expect string a on-error x",
+        "http-check expect ! on-success x",
+        "http-check expect status 200 on-success",
+        "http-check expect status 200 on-error",
         "http-check disable-on-404",
         "http-check set-var(txn.x) str(a)",
         "http-check connect ssl",

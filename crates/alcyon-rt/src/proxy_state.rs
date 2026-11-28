@@ -819,9 +819,9 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
     }
     for r in &config.sample_refs {
         let in_line = |e: String| format!("parsing [line {}]: {e}", r.line);
-        // The `on-success` / `on-error` formats of a `tcp-check expect` rule, refused in
-        // `HAProxy`'s own words (src/tcpcheck.c `parse_tcpcheck_expect`).
-        if r.whole_format && r.directive.as_str() == "tcp-check" && r.action.as_str() == "expect" {
+        // The `on-success` / `on-error` formats of an `expect` rule, refused in `HAProxy`'s own
+        // words (src/tcpcheck.c `parse_tcpcheck_expect`).
+        if r.whole_format && matches!(r.directive.as_str(), "tcp-check" | "http-check") && r.action.as_str() == "expect" {
             if let Err(e) = crate::logfmt::LogFormat::compile(&r.expr, registry) {
                 // `HAProxy`'s `parse_logformat_string` error names the sample with a stray
                 // closing bracket (`<...]>`) of its own.
@@ -831,8 +831,8 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
                     .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
                     .unwrap_or(e);
                 return Err(in_line(format!(
-                    "'tcp-check expect' : '{}' invalid log-format string ({inner}).",
-                    r.expr
+                    "'{} expect' : '{}' invalid log-format string ({inner}).",
+                    r.directive, r.expr
                 )));
             }
             continue;
