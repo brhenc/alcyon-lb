@@ -19456,6 +19456,26 @@ fn bump_req_out(sess: &mut TcpSession, delta: i64) {
     }
 }
 
+/// [`bump_req_out`] for an edit that only adds (`add-header`): `n` bytes, no sign to test.
+#[inline(always)]
+fn grow_req_out(sess: &mut TcpSession, n: u64) {
+    if let Some(t) = sess.strm.txn.as_mut() {
+        t.req_out = t.req_out.saturating_add(n);
+    }
+}
+
+/// [`bump_req_out`] for an edit that only removes (`del-header`): `n` bytes. A removal that
+/// matched nothing (the common `del-header` of a header the request lacks) changes nothing,
+/// so it does not touch the transaction.
+#[inline(always)]
+fn shrink_req_out(sess: &mut TcpSession, n: u64) {
+    if n != 0 {
+        if let Some(t) = sess.strm.txn.as_mut() {
+            t.req_out = t.req_out.saturating_sub(n);
+        }
+    }
+}
+
 fn set_req_header(sess: &mut TcpSession, name: &str, val: &str) {
     let add = name.len() as i64 + val.len() as i64;
     if sess.has_htx {
@@ -19527,7 +19547,7 @@ fn add_req_header(sess: &mut TcpSession, name: &str, val: &str) {
         sess.req_headers = Some(hdrs);
         sess.htx_modified = true;
     }
-    bump_req_out(sess, name.len() as i64 + val.len() as i64);
+    grow_req_out(sess, name.len() as u64 + val.len() as u64);
 }
 
 /// Whether the head in the request buffer is the HTX's (an HTTP/1 head nothing has edited
@@ -19723,7 +19743,7 @@ fn del_req_header(sess: &mut TcpSession, name: &str) {
     } else {
         0
     };
-    bump_req_out(sess, -(removed as i64));
+    shrink_req_out(sess, removed);
 }
 
 /// Sizes the HTX message the `http-request` rules rewrite, as `HAProxy` holds the request
