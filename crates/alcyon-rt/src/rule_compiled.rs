@@ -558,7 +558,8 @@ pub fn http_res(rules: &[alcyon_config::HttpResRule], acls: &Acls) -> Vec<Rule> 
         .map(|r| match &r.action {
             HttpResAction::SetHeader { name, fmt } | HttpResAction::AddHeader { name, fmt } => res_header(r.cond.as_ref(), acls, name, fmt),
             HttpResAction::Capture { expr, .. } | HttpResAction::Pause { expr: Some(expr), .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
-            HttpResAction::Return { lf_string, error_page, .. } => Rule::new(r.cond.as_ref(), acls, None, None).with_reply(lf_string.as_deref(), error_page.as_ref()),
+            HttpResAction::Return { lf_string, error_page, .. }
+            | HttpResAction::Deny { lf_string, error_page, .. } => Rule::new(r.cond.as_ref(), acls, None, None).with_reply(lf_string.as_deref(), error_page.as_ref()),
             HttpResAction::Redirect { location, cookie, .. } => {
                 let cookie = match cookie {
                     Some(alcyon_config::RedirectCookie::SetFmt(f)) => Some(f.as_str()),

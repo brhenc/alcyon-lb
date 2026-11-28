@@ -204,17 +204,18 @@ pub(crate) fn parse_errorfiles_directive(
 const DEFAULT_PAGE_CODES: [u16; 21] =
     [200, 400, 401, 403, 404, 405, 407, 408, 410, 413, 414, 421, 422, 425, 429, 431, 500, 501, 502, 503, 504];
 
-/// `default-errorfiles` -- written, or implied by a `deny` with no body -- for a status
-/// with no built-in page. `HAProxy` refuses the rule ("status code '418' not handled by
-/// default with 'default-errorfiles' argument"); Alcyon accepted it and sent an empty reply.
-pub(crate) fn check_default_errorfiles(status: u16, at: &Token) -> Result<(), ConfigError> {
+/// `default-errorfiles` -- written, or implied by a `deny` with no body -- or `errorfiles
+/// <name>`, for a status with no built-in page. `HAProxy` (`http_parse_http_reply`) refuses
+/// the rule ("status code '418' not handled by default with 'default-errorfiles'
+/// argument"); `errorfile <file>` is exempt, as the file brings its own status.
+pub(crate) fn check_default_errorfiles(status: u16, at: &Token, keyword: &str) -> Result<(), ConfigError> {
     if DEFAULT_PAGE_CODES.contains(&status) {
         Ok(())
     } else {
         Err(ConfigError::new(
             at.line,
             at.col,
-            format!("status code '{status}' not handled by default with 'default-errorfiles' argument"),
+            format!("status code '{status}' not handled by default with '{keyword}' argument"),
         ))
     }
 }
@@ -304,6 +305,21 @@ fn parse_http_error_directive(
 /// Returns the content-type, the encoded custom-header/body string (the existing
 /// `\0HDR:`/`\0BODY:` convention `http-request return` already produces), and the page
 /// source, if any of the page-selection keywords was given.
+/// `HAProxy`'s `http_parse_http_reply` takes one body or page: the first such keyword
+/// wins, and a second one is refused ("unexpected '<kw>' argument, '<old>' already
+/// defined").
+fn first_body<'a>(body_kw: &mut Option<&'a Token>, kw: &'a Token) -> Result<(), ConfigError> {
+    if let Some(old) = *body_kw {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("unexpected '{}' argument, '{}' already defined", kw.text, old.text),
+        ));
+    }
+    *body_kw = Some(kw);
+    Ok(())
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn parse_error_body_args(
     tokens: &[Token],
@@ -316,12 +332,30 @@ pub(crate) fn parse_error_body_args(
     let mut lf_string = None;
     let mut custom_headers: Vec<(String, String)> = Vec::new();
     let mut error_page = None;
-    // The last body given: (its keyword, whether it is a log-format, whether it is non-empty).
-    let mut body: Option<(&Token, bool, bool)> = None;
+    // The status the reply is sent with: the one the caller resolved (it may be needed
+    // before this point, for `errorfiles <name>`), the last `status`/`deny_status` winning.
+    let mut status = status_for_errorfiles;
+    // The first body or page keyword given: `HAProxy` (`http_parse_http_reply`) takes one,
+    // and refuses the second with "unexpected '<kw>' argument, '<old>' already defined".
+    let mut body_kw: Option<&Token> = None;
+    // The last payload given, if one is a literal or a log-format (`file`/`string`/
+    // `lf-file`/`lf-string`): (whether it is a log-format, whether it is non-empty). The
+    // page keywords do not set it: they carry their own body, and `HAProxy` checks the
+    // status and the content type only for these four.
+    let mut payload: Option<(bool, bool)> = None;
     let mut i = start;
     while i < limit {
         match tokens[i].text.as_str() {
             "status" | "deny_status" if i + 1 < limit => {
+                let code = parse_u16(&tokens[i + 1], "deny_status")?;
+                if !(200..=599).contains(&code) {
+                    return Err(ConfigError::new(
+                        tokens[i + 1].line,
+                        tokens[i + 1].col,
+                        format!("Unexpected status code '{code}'"),
+                    ));
+                }
+                status = code;
                 i += 2;
             }
             "content-type" if i + 1 < limit => {
@@ -329,42 +363,58 @@ pub(crate) fn parse_error_body_args(
                 i += 2;
             }
             "lf-string" if i + 1 < limit => {
-                body = Some((&tokens[i], true, true));
+                first_body(&mut body_kw, &tokens[i])?;
+                payload = Some((true, true));
                 lf_string = Some(tokens[i + 1].text.clone());
                 i += 2;
             }
             // `string` and `file` are literal in HAProxy: only the `lf-` forms are log-formats.
             // The body is kept as a format, so a literal one has its `%` doubled.
             "string" if i + 1 < limit => {
-                body = Some((&tokens[i], false, !tokens[i + 1].text.is_empty()));
+                first_body(&mut body_kw, &tokens[i])?;
+                payload = Some((false, !tokens[i + 1].text.is_empty()));
                 lf_string = Some(tokens[i + 1].text.replace('%', "%%"));
                 i += 2;
             }
             "lf-file" if i + 1 < limit => {
-                body = Some((&tokens[i], true, true));
+                first_body(&mut body_kw, &tokens[i])?;
+                payload = Some((true, true));
                 lf_string = Some(load_reply_file(&tokens[i + 1], owner.is_some())?);
                 i += 2;
             }
             "file" if i + 1 < limit => {
+                first_body(&mut body_kw, &tokens[i])?;
                 let text = load_reply_file(&tokens[i + 1], owner.is_some())?;
-                body = Some((&tokens[i], false, !text.is_empty()));
+                payload = Some((false, !text.is_empty()));
                 lf_string = Some(text.replace('%', "%%"));
                 i += 2;
             }
             "hdr" if i + 2 < limit => {
-                custom_headers.push((tokens[i + 1].text.clone(), tokens[i + 2].text.clone()));
+                // `HAProxy` (`http_parse_http_reply`) drops, with a warning, a `hdr` whose
+                // name is one of the lines a reply always writes itself; it is not part of
+                // the encoded reply.
+                let name = tokens[i + 1].text.as_str();
+                if !(name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("transfer-encoding")
+                    || name.eq_ignore_ascii_case("content-type"))
+                {
+                    custom_headers.push((name.to_string(), tokens[i + 2].text.clone()));
+                }
                 i += 3;
             }
             "default-errorfiles" => {
-                check_default_errorfiles(status_for_errorfiles, &tokens[i])?;
+                first_body(&mut body_kw, &tokens[i])?;
+                check_default_errorfiles(status, &tokens[i], "default-errorfiles")?;
                 error_page = Some(ErrorPageSource::DefaultErrorfiles);
                 i += 1;
             }
             "errorfile" if i + 1 < limit => {
+                first_body(&mut body_kw, &tokens[i])?;
                 error_page = Some(ErrorPageSource::Raw(load_errorfile_bytes(&tokens[i + 1])?));
                 i += 2;
             }
             "errorfiles" if i + 1 < limit => {
+                first_body(&mut body_kw, &tokens[i])?;
                 let name = &tokens[i + 1].text;
                 if http_errors_section(name).is_none() {
                     return Err(ConfigError::new(
@@ -373,6 +423,10 @@ pub(crate) fn parse_error_body_args(
                         format!("unknown http-errors section '{name}'"),
                     ));
                 }
+                // Like `default-errorfiles`, an `errorfiles` section must have a built-in
+                // page for the status (the section's own pages are looked up by it);
+                // `errorfile <file>` is exempt, as the file brings its own status.
+                check_default_errorfiles(status_for_errorfiles, &tokens[i], "errorfiles")?;
                 // A section without a page for the status is accepted, as HAProxy accepts
                 // it (with a warning): `deny`/`return` then send an empty reply -- the
                 // status line and `content-length: 0` -- which is what an empty template
@@ -402,16 +456,29 @@ pub(crate) fn parse_error_body_args(
         }
     }
 
-    // `HAProxy` (`http_parse_http_reply`) will not send a body of unknown type: a log-format
-    // one needs `content-type` even when it is empty, a literal one when it is not (T341).
-    if content_type.is_none() {
-        let why = match body {
-            Some((_, true, _)) => Some("a content type must be defined with a log-format payload"),
-            Some((_, false, true)) => Some("a content type must be defined when non-empty payload is configured"),
-            _ => None,
-        };
-        if let (Some((kw, ..)), Some(why)) = (body, why) {
-            return Err(ConfigError::new(kw.line, kw.col, why));
+    // `HAProxy` (`http_parse_http_reply`) will not send a body for a 204 or a 304 ("No body
+    // expected for <status> responses"; a log-format one counts even when it is empty, a
+    // literal one only when it is not), and it will not send a body of unknown type either:
+    // a log-format one needs `content-type` even when it is empty, a literal one when it is
+    // not (T341). Both checks apply to every user of the shared reply.
+    if let (Some(kw), Some((logfmt, non_empty))) = (body_kw, payload) {
+        if (status == 204 || status == 304) && (logfmt || non_empty) {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("No body expected for {status} responses"),
+            ));
+        }
+        if content_type.is_none() {
+            let why = if logfmt {
+                Some("a content type must be defined with a log-format payload")
+            } else {
+                non_empty
+                    .then_some("a content type must be defined when non-empty payload is configured")
+            };
+            if let Some(why) = why {
+                return Err(ConfigError::new(kw.line, kw.col, why));
+            }
         }
     }
 

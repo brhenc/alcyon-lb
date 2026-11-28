@@ -374,6 +374,19 @@ pub enum HttpResAction {
         lf_string: Option<String>,
         error_page: Option<ErrorPageSource>,
     },
+    /// `http-response deny ...`: the server's response is dropped and the client gets this
+    /// reply, built as `http-request deny` builds it (see `HttpReqAction::Deny`): the
+    /// default status is 502, and `default-errorfiles` is implied when nothing, or only a
+    /// `deny_status`, is given. Unlike `return`, the stream is terminated in `PH` and the
+    /// log's status is this rule's status, even when an `errorfile`'s own status line is
+    /// sent. Every fired deny counts in `dresp`, on the frontend, the backend and the
+    /// server.
+    Deny {
+        status: u16,
+        content_type: Option<String>,
+        lf_string: Option<String>,
+        error_page: Option<ErrorPageSource>,
+    },
     /// `do-log`: send the stream's log line for the `http-res` step, with no argument.
     DoLog,
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`].

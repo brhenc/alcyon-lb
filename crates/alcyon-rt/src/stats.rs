@@ -1093,7 +1093,8 @@ pub(crate) fn write_server_row(
     r.set("smax", c.smax.load(std::sync::atomic::Ordering::Relaxed).max(scur));
     r.set("slim", slim);
     r.set("stot", n.stot);
-    r.set("dresp", c.denied_resp.load(std::sync::atomic::Ordering::Relaxed));
+    // `http-response deny` counts in the hot row, `tcp-response reject` in the transaction counters.
+    r.set("dresp", n.dresp + c.denied_resp.load(std::sync::atomic::Ordering::Relaxed));
     r.set("eresp", n.eresp);
     r.set("lbtot", n.lbtot);
     r.set("connect", n.connect);
