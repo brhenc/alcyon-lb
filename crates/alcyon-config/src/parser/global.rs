@@ -1470,10 +1470,10 @@ fn mode_from_stroct(word: &str) -> Option<u32> {
     let mut val: i64 = 0;
     let mut digits = 0;
     for &b in rest.as_bytes() {
-        let d = i64::from(b - b'0');
-        if !(0..8).contains(&d) {
+        // `b - b'0'` would underflow (a debug-build panic) for bytes below `0`.
+        let Some(d) = char::from(b).to_digit(8).map(i64::from) else {
             return None;
-        }
+        };
         digits += 1;
         val = if neg {
             match val.checked_mul(-8).and_then(|v| v.checked_sub(d)) {
