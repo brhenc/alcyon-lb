@@ -868,6 +868,8 @@ pub(crate) fn parse_tcp_check_directive(
             let mut err_status = TcpCheckExpectStatus::Unknown;
             let mut tout_status = TcpCheckExpectStatus::Unknown;
             let mut status_code = None;
+            let mut on_success = None;
+            let mut on_error = None;
 
             let mut i = 2;
             while i < tokens.len() {
@@ -926,6 +928,30 @@ pub(crate) fn parse_tcp_check_directive(
                     return Err(check_err(kw, "only one pattern expected"));
                 }
                 match ptext {
+                    "on-success" | "on-error" => {
+                        if in_pattern {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("'tcp-check expect' : [!] not supported with '{ptext}'."),
+                            ));
+                        }
+                        i += 1;
+                        let Some(t) = tokens.get(i) else {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("'tcp-check expect' : '{ptext}' expects a string as argument."),
+                            ));
+                        };
+                        if ptext == "on-success" {
+                            on_success = Some(t.text.clone());
+                        } else {
+                            on_error = Some(t.text.clone());
+                        }
+                        i += 1;
+                        continue;
+                    }
                     "string" => {
                         i += 1;
                         if i < tokens.len() {
@@ -997,7 +1023,7 @@ pub(crate) fn parse_tcp_check_directive(
                         };
                         status_code = Some((arg.text.clone(), kw.line));
                     }
-                    "on-error" | "on-success" | "rstring-lf" => {
+                    "rstring-lf" => {
                         return Err(ConfigError::new(
                             kw.line,
                             kw.col,
@@ -1035,6 +1061,8 @@ pub(crate) fn parse_tcp_check_directive(
                 err_status,
                 tout_status,
                 status_code,
+                on_success,
+                on_error,
             });
             Ok(())
         }
@@ -1266,6 +1294,8 @@ pub(crate) fn build_resolved_tcp_steps(
                 err_status,
                 tout_status,
                 status_code,
+                on_success,
+                on_error,
             } => {
                 steps.push(ResolvedTcpStep::Expect {
                     pattern: pattern.into(),
@@ -1276,6 +1306,8 @@ pub(crate) fn build_resolved_tcp_steps(
                     err_status: *err_status,
                     tout_status: *tout_status,
                     status_code: status_code.as_ref().map(|(e, _)| e.clone()),
+                    on_success: on_success.clone(),
+                    on_error: on_error.clone(),
                 });
             }
             TcpCheckAction::Comment(c) => {

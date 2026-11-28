@@ -217,7 +217,7 @@ fn unimplemented_rules_are_refused() {
     ] {
         assert!(parse("http", "option httpchk", rule).is_err(), "`{rule}` is accepted");
     }
-    for rule in ["tcp-check expect string a on-error x", "tcp-check expect rstring-lf a"] {
+    for rule in ["tcp-check expect rstring-lf a"] {
         assert!(parse("tcp", "option tcp-check", rule).is_err(), "`{rule}` is accepted");
     }
     // `L7OKC` puts the server in HAProxy's stopping (NOLB) state, which Alcyon has no notion

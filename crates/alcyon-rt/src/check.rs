@@ -265,9 +265,11 @@ pub struct ServerCheckState {
     pub last_status_info: Option<Box<str>>,
     /// The backend's resolved check, shared by its servers (T304).
     pub resolved_config: Option<Arc<ResolvedCheckConfig>>,
-    /// The `http-check send` log-formats, compiled once from `resolved_config` and shared
-    /// with the servers that share it.
-    pub http_send: Option<Arc<HttpSendFormats>>,
+    /// The check's compiled log-formats, built once from `resolved_config` and shared with
+    /// the servers that share it: the `http-check send` formats for an HTTP check, the
+    /// `on-success` / `on-error` formats of its `tcp-check expect` rules for a tcp-check
+    /// (the two are mutually exclusive).
+    pub formats: Option<Arc<CheckFormats>>,
     pub check_duration_ms: u32,
     pub total_checks: u64,
     pub failed_checks: u64,
@@ -447,7 +449,7 @@ impl ServerCheckState {
         now: Tick,
     ) -> Self {
         let resolved_config = get_resolved_check_config(proxy_idx, server_idx, addr);
-        let http_send = HttpSendFormats::shared_for(resolved_config.as_ref());
+        let formats = CheckFormats::shared_for(resolved_config.as_ref());
         ServerCheckState {
             proxy_idx: crate::engine::usize_to_u32(proxy_idx),
             server_idx: crate::engine::usize_to_u32(server_idx),
@@ -479,7 +481,7 @@ impl ServerCheckState {
             http_code: None,
             last_status_info: None,
             resolved_config,
-            http_send,
+            formats,
             check_duration_ms: 0,
             total_checks: 0,
             failed_checks: 0,
@@ -835,27 +837,7 @@ pub struct HttpSendFormats {
 }
 
 impl HttpSendFormats {
-    /// The formats of `cfg`, compiled once per resolved check: the servers that share a
-    /// resolved check share its formats too.
-    fn shared_for(cfg: Option<&Arc<ResolvedCheckConfig>>) -> Option<Arc<Self>> {
-        thread_local! {
-            static LAST: std::cell::RefCell<Option<(Arc<ResolvedCheckConfig>, Option<Arc<HttpSendFormats>>)>> =
-                const { std::cell::RefCell::new(None) };
-        }
-        let cfg = cfg?;
-        LAST.with(|last| {
-            let mut last = last.borrow_mut();
-            if let Some((_, fmts)) = last.as_ref().filter(|(prev, _)| Arc::ptr_eq(prev, cfg)) {
-                return fmts.clone();
-            }
-            let fmts = Self::for_config(Some(cfg)).map(Arc::new);
-            *last = Some((Arc::clone(cfg), fmts.clone()));
-            fmts
-        })
-    }
-
-    fn for_config(cfg: Option<&ResolvedCheckConfig>) -> Option<Self> {
-        let Some(ResolvedCheckConfig::Http(chk)) = cfg else { return None };
+    fn for_config(chk: &ResolvedHttpCheck) -> Self {
         let reg = crate::engine::sample_registry();
         let compile = |f: &str| LogFormat::compile(f, reg).ok();
         let steps = chk
@@ -870,7 +852,86 @@ impl HttpSendFormats {
                 _ => None,
             })
             .collect();
-        Some(HttpSendFormats { steps })
+        HttpSendFormats { steps }
+    }
+}
+
+/// The compiled `on-success` / `on-error` log-formats of one `tcp-check expect` step.
+#[derive(Debug, Clone)]
+pub struct TcpExpectStepFormats {
+    on_success: Option<LogFormat>,
+    on_error: Option<LogFormat>,
+}
+
+/// The log-formats of every step of a resolved tcp-check, indexed by step index in
+/// `ResolvedCheckConfig::TcpSteps`.
+#[derive(Debug, Clone)]
+pub struct TcpExpectMsgFormats {
+    steps: Vec<Option<TcpExpectStepFormats>>,
+}
+
+impl TcpExpectMsgFormats {
+    fn for_config(steps: &[ResolvedTcpStep]) -> Self {
+        let reg = crate::engine::sample_registry();
+        // The formats are compiled and refused at load (`check_sample_refs`); a failure here
+        // falls back to the generic info, as `HttpSendFormats` does.
+        let compile = |f: &str| LogFormat::compile(f, reg).ok();
+        let steps = steps
+            .iter()
+            .map(|step| match step {
+                ResolvedTcpStep::Expect { on_success, on_error, .. } => Some(TcpExpectStepFormats {
+                    on_success: on_success.as_deref().and_then(compile),
+                    on_error: on_error.as_deref().and_then(compile),
+                }),
+                _ => None,
+            })
+            .collect();
+        TcpExpectMsgFormats { steps }
+    }
+}
+
+/// The log-formats compiled once per resolved check config: the `http-check send` formats
+/// for a resolved HTTP check, or the `tcp-check expect` `on-success`/`on-error` formats
+/// for a resolved tcp-check -- the two never coexist, as the resolved config is one or the
+/// other. Shared by every server that shares the resolved check.
+#[derive(Debug, Clone)]
+pub struct CheckFormats {
+    pub http_send: Option<HttpSendFormats>,
+    pub tcp_expect: Option<TcpExpectMsgFormats>,
+}
+
+impl CheckFormats {
+    /// The formats of `cfg`, compiled once per resolved check: the servers that share a
+    /// resolved check share their formats too.
+    fn shared_for(cfg: Option<&Arc<ResolvedCheckConfig>>) -> Option<Arc<Self>> {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(Arc<ResolvedCheckConfig>, Option<Arc<CheckFormats>>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let cfg = cfg?;
+        LAST.with(|last| {
+            let mut last = last.borrow_mut();
+            if let Some((_, fmts)) = last.as_ref().filter(|(prev, _)| Arc::ptr_eq(prev, cfg)) {
+                return fmts.clone();
+            }
+            let fmts = Self::for_config(cfg).map(Arc::new);
+            *last = Some((Arc::clone(cfg), fmts.clone()));
+            fmts
+        })
+    }
+
+    fn for_config(cfg: &ResolvedCheckConfig) -> Option<Self> {
+        Some(match cfg {
+            ResolvedCheckConfig::Http(chk) => CheckFormats {
+                http_send: Some(HttpSendFormats::for_config(chk)),
+                tcp_expect: None,
+            },
+            ResolvedCheckConfig::TcpSteps(steps) => CheckFormats {
+                http_send: None,
+                tcp_expect: Some(TcpExpectMsgFormats::for_config(steps)),
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -1260,8 +1321,9 @@ fn build_http_request_payload_into(
     }
 
     let step_fmts = check
-        .http_send
+        .formats
         .as_ref()
+        .and_then(|f| f.http_send.as_ref())
         .and_then(|f| f.steps.get(step_idx))
         .and_then(Option::as_ref);
     let px = proxies.get(check.proxy());
@@ -1792,7 +1854,7 @@ pub fn step_check(
 
     if check.resolved_config.is_none() {
         check.resolved_config = get_resolved_check_config(check.proxy(), check.server(), check.addr);
-        check.http_send = HttpSendFormats::shared_for(check.resolved_config.as_ref());
+        check.formats = CheckFormats::shared_for(check.resolved_config.as_ref());
     }
 
     if check.in_progress {
@@ -2936,7 +2998,7 @@ fn progress_tcp_check(
                 pattern,
                 negate,
                 min_recv,
-                comment: _,
+                comment,
                 err_status,
                 status_code,
                 ..
@@ -3048,17 +3110,40 @@ fn progress_tcp_check(
                 } else {
                     // `tcpcheck_expect_onerror_message`: the failing rule's `status-code`
                     // expression sets the check's code.
-                    let code = status_code.as_deref().and_then(|e| tcp_status_code(check, proxies, e));
-                    let info = tcp_expect_failure_info(&steps, step_idx, recv_buf.is_empty(), matched);
+                    let status_code_val = status_code.as_deref().and_then(|e| tcp_status_code(check, proxies, e));
+                    // The rule's `on-error` log-format,
+                    // when it has one, replaces the generic message; the rule's comment is
+                    // concatenated to the result.
+                    let mut info = tcp_expect_failure_info(&steps, step_idx, recv_buf.is_empty(), matched);
+                    if let Some(fmt) = check
+                        .formats
+                        .as_ref()
+                        .and_then(|f| f.tcp_expect.as_ref())
+                        .and_then(|f| f.steps.get(step_idx))
+                        .and_then(|s| s.as_ref())
+                        .and_then(|s| s.on_error.as_ref())
+                    {
+                        if let Some(px) = proxies.get(check.proxy()) {
+                            info.clear();
+                            let reg = crate::engine::sample_registry();
+                            with_check_ctx(check, px, proxies, &check.run.vars, None, |data, ctx| {
+                                fmt.render_value_into(&mut info, data, reg, ctx);
+                            });
+                            if let Some(c) = comment {
+                                info.push_str(" comment: ");
+                                info.push_str(c);
+                            }
+                        }
+                    }
+                    let info = if info.is_empty() { None } else { Some(info) };
                     cleanup_check_socket(check, fdtab, poller);
-                    let status_code_val = code;
                     // The rule's `error-status`, `L7RSP` when it names none.
                     let (code, desc) = if *err_status != TcpCheckExpectStatus::Unknown {
                         named_expect_status(*err_status)
                     } else {
                         ("L7RSP", "Layer7 invalid response")
                     };
-                    let event = check.on_failure_full(code, desc, duration, status_code_val, Some(info));
+                    let event = check.on_failure_full(code, desc, duration, status_code_val, info);
                     let next = check.schedule_next(now);
                     check.next_check = next;
                     return Ok(CheckStep {
@@ -3092,6 +3177,31 @@ fn progress_tcp_check(
         ResolvedTcpStep::Expect { status_code: Some(e), .. } => tcp_status_code(check, proxies, e),
         _ => None,
     };
+    // `tcpcheck_expect_onsuccess_message`, on the rule the check ends on: its `on-success`
+    // log-format when it has one -- an empty result carries no `info` at all -- else
+    // `info: "(tcp-check)"`. Rendered before the socket cleanup, which returns the run
+    // (and its variables) to the pool.
+    let mut on_success_info: Option<String> = None;
+    if let ResolvedTcpStep::Expect { .. } = last {
+        let idx = steps.iter().position(|s| std::ptr::eq(s, last)).unwrap_or(0);
+        if let Some(fmt) = check
+            .formats
+            .as_ref()
+            .and_then(|f| f.tcp_expect.as_ref())
+            .and_then(|f| f.steps.get(idx))
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.on_success.as_ref())
+        {
+            if let Some(px) = proxies.get(check.proxy()) {
+                let mut rendered = String::new();
+                let reg = crate::engine::sample_registry();
+                with_check_ctx(check, px, proxies, &check.run.vars, None, |data, ctx| {
+                    fmt.render_value_into(&mut rendered, data, reg, ctx);
+                });
+                on_success_info = Some(rendered);
+            }
+        }
+    }
     cleanup_check_socket(check, fdtab, poller);
     let (code, desc, http_code, info) = if let ResolvedTcpStep::Connect { implicit, .. } = last {
         // The connect `HAProxy` adds itself carries no `info`.
@@ -3102,7 +3212,12 @@ fn progress_tcp_check(
         } else {
             ("L7OK", "Layer7 check passed")
         };
-        (code, desc, last_code.or(Some(0)), Some("(tcp-check)".to_string()))
+        let info = match on_success_info {
+            Some(s) if !s.is_empty() => Some(s),
+            Some(_) => None,
+            None => Some("(tcp-check)".to_string()),
+        };
+        (code, desc, last_code.or(Some(0)), info)
     } else {
         // A `send`: it always reports `L7OK`.
         ("L7OK", "Layer7 check passed", Some(0), Some("(tcp-check)".to_string()))
@@ -4519,6 +4634,8 @@ mod tests {
             err_status: TcpCheckExpectStatus::Unknown,
             tout_status: TcpCheckExpectStatus::Unknown,
             status_code: None,
+            on_success: None,
+            on_error: None,
         }
     }
 

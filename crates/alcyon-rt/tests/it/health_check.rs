@@ -403,7 +403,7 @@ fn the_servers_that_share_a_resolved_check_share_its_send_formats() {
         register_resolved_check(9_001, 2, Arc::clone(&other));
         let checks: Vec<ServerCheckState> =
             (0..3).map(|i| ServerCheckState::new(9_001, i, addr, ServerCheckConfig::default(), alcyon_sched::Tick(0))).collect();
-        let (Some(f0), Some(f1), Some(f2)) = (&checks[0].http_send, &checks[1].http_send, &checks[2].http_send) else { continue };
+        let (Some(f0), Some(f1), Some(f2)) = (&checks[0].formats, &checks[1].formats, &checks[2].formats) else { continue };
         if !checks[0].resolved_config.as_ref().is_some_and(|r| Arc::ptr_eq(r, &shared)) {
             continue;
         }

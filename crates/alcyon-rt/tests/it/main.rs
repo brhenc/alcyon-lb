@@ -107,6 +107,7 @@ mod check_port;
 mod check_send_proxy;
 mod check_columns_workers;
 mod check_stats_columns;
+mod tcp_check_expect_messages;
 mod check_status_word;
 mod check_verdicts;
 mod tcp_check_status;

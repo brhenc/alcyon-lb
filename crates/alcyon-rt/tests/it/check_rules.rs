@@ -451,7 +451,6 @@ fn unimplemented_check_rules_are_refused_at_load() {
         "http-check send meth GET hdr-lf a b",
         "http-check set-var(txn.x) str(a)",
         "tcp-check connect ssl",
-        "tcp-check expect string a on-success b",
         "http-check expect rstring \"(\"",
         "http-check send meth GET\n  http-check send meth GET",
     ];

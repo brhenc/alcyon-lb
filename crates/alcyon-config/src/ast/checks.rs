@@ -160,6 +160,12 @@ pub enum TcpCheckAction {
         /// (the expect rule that decides pass or failure) and stored as the check's code.
         /// The line names the `tcp-check expect` directive, for the load-time refusal.
         status_code: Option<(String, usize)>,
+        /// `on-success <fmt>`: the log-format string reported as the check's `info` when
+        /// the check succeeds on this rule.
+        on_success: Option<String>,
+        /// `on-error <fmt>`: the log-format string reported as the check's `info` when the
+        /// check fails on this rule (a timeout keeps its own info).
+        on_error: Option<String>,
     },
     Comment(String),
 }
@@ -320,6 +326,12 @@ pub enum ResolvedTcpStep {
         /// `status-code <expr>`: the raw expression, evaluated at the check completion
         /// (the expect rule that decides pass or failure) and stored as the check's code.
         status_code: Option<String>,
+        /// `on-success <fmt>`: the log-format string reported as the check's `info` when
+        /// the check succeeds on this rule.
+        on_success: Option<String>,
+        /// `on-error <fmt>`: the log-format string reported as the check's `info` when the
+        /// check fails on this rule (a timeout keeps its own info).
+        on_error: Option<String>,
     },
     Comment(String),
 }
