@@ -100,6 +100,28 @@ pub enum MatchType {
     Reg,
 }
 
+/// A named check status of a `tcp-check expect` rule (`ok-status`, `error-status`,
+/// `tout-status`); `Unknown` when the rule names none.
+///
+/// `L7OKC` ("conditionally passed") is the one status the parser never stores: it puts the
+/// server in HAProxy's stopping (NOLB) state, which Alcyon has no notion of, so the parser
+/// refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TcpCheckExpectStatus {
+    #[default]
+    Unknown,
+    L4Ok,
+    L6Ok,
+    L7Ok,
+    L4Con,
+    L6Rsp,
+    L7Rsp,
+    L7Sts,
+    L4Tout,
+    L6Tout,
+    L7Tout,
+}
+
 /// Action in a `tcp-check` rule list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpCheckAction {
@@ -114,6 +136,15 @@ pub enum TcpCheckAction {
         negate: bool,
         min_recv: Option<i64>,
         comment: Option<String>,
+        /// The named status reported when the check succeeds on this rule, or `Unknown` (the
+        /// rule then reports `L7OK`).
+        ok_status: TcpCheckExpectStatus,
+        /// The named status reported when the check fails on this rule, or `Unknown` (the
+        /// rule then reports `L7RSP`).
+        err_status: TcpCheckExpectStatus,
+        /// The named status reported when `timeout check` expires while this rule waits,
+        /// or `Unknown` (the check then reports `L7TOUT`).
+        tout_status: TcpCheckExpectStatus,
     },
     Comment(String),
 }
@@ -249,6 +280,15 @@ pub enum ResolvedTcpStep {
         /// end of the response.
         min_recv: i64,
         comment: Option<String>,
+        /// The named status reported when the check succeeds on this rule, or `Unknown` (the
+        /// rule then reports `L7OK`).
+        ok_status: TcpCheckExpectStatus,
+        /// The named status reported when the check fails on this rule, or `Unknown` (the
+        /// rule then reports `L7RSP`).
+        err_status: TcpCheckExpectStatus,
+        /// The named status reported when `timeout check` expires while this rule waits,
+        /// or `Unknown` (the check then reports `L7TOUT`).
+        tout_status: TcpCheckExpectStatus,
     },
     Comment(String),
 }

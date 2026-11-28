@@ -22,7 +22,7 @@ use std::sync::Arc;
 use alcyon_config::ast::{
     get_resolved_check_config, HttpCheckExpectPattern, MatchType, MysqlCheckVersion, ResolvedCheckConfig,
     ResolvedHttpCheck, ResolvedHttpExpectRule, ResolvedHttpSend, ResolvedHttpStep, ResolvedTcpExpectPattern,
-    ResolvedTcpStep,
+    ResolvedTcpStep, TcpCheckExpectStatus,
 };
 use alcyon_sched::task::TaskRef;
 use alcyon_sched::Tick;
@@ -2296,8 +2296,39 @@ fn tcp_timeout_status(steps: &[ResolvedTcpStep], idx: usize) -> (&'static str, &
     let info = Some(tcp_step_suffix(steps, idx));
     match steps.get(idx) {
         Some(ResolvedTcpStep::Connect { .. }) => ("L4TOUT", "Layer4 timeout", info),
+        // A timeout while an `expect` waits reads the head's `tout-status`, if it names one.
+        Some(ResolvedTcpStep::Expect {
+            tout_status, ..
+        }) if *tout_status != TcpCheckExpectStatus::Unknown => {
+            let (c, d) = named_expect_status(*tout_status);
+            (c, d, info)
+        }
         _ => ("L7TOUT", "Layer7 timeout", info),
     }
+}
+
+/// The `HCHK_STATUS_*` code of a named `tcp-check expect` status and its description,
+/// taken from the `CHECK_STATUSES` table.
+fn named_expect_status(st: TcpCheckExpectStatus) -> (&'static str, &'static str) {
+    let code = match st {
+        TcpCheckExpectStatus::L4Ok => "L4OK",
+        TcpCheckExpectStatus::L6Ok => "L6OK",
+        TcpCheckExpectStatus::L7Ok => "L7OK",
+        TcpCheckExpectStatus::L4Con => "L4CON",
+        TcpCheckExpectStatus::L6Rsp => "L6RSP",
+        TcpCheckExpectStatus::L7Rsp => "L7RSP",
+        TcpCheckExpectStatus::L7Sts => "L7STS",
+        TcpCheckExpectStatus::L4Tout => "L4TOUT",
+        TcpCheckExpectStatus::L6Tout => "L6TOUT",
+        TcpCheckExpectStatus::L7Tout => "L7TOUT",
+        TcpCheckExpectStatus::Unknown => return ("UNK", "Unknown"),
+    };
+    let desc = CHECK_STATUSES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, d)| *d)
+        .unwrap_or("Unknown");
+    (code, desc)
 }
 
 /// The script of a check that is running one.
@@ -2615,6 +2646,8 @@ fn progress_tcp_check(
                 negate,
                 min_recv,
                 comment: _,
+                err_status,
+                ..
             } => {
                 let sock = check.sock.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
 
@@ -2664,7 +2697,13 @@ fn progress_tcp_check(
                 } else {
                     let info = tcp_expect_failure_info(&steps, step_idx, recv_buf.is_empty(), matched);
                     cleanup_check_socket(check, fdtab, poller);
-                    let event = check.on_failure_full("L7RSP", "Layer7 invalid response", duration, None, Some(info));
+                    // The rule's `error-status`, `L7RSP` when it names none.
+                    let (code, desc) = if *err_status != TcpCheckExpectStatus::Unknown {
+                        named_expect_status(*err_status)
+                    } else {
+                        ("L7RSP", "Layer7 invalid response")
+                    };
+                    let event = check.on_failure_full(code, desc, duration, None, Some(info));
                     let next = check.schedule_next(now);
                     check.next_check = next;
                     return Ok(CheckStep {
@@ -2681,17 +2720,29 @@ fn progress_tcp_check(
 
     // All steps completed successfully!
     cleanup_check_socket(check, fdtab, poller);
-    let code = if steps.len() == 1 && matches!(steps[0], ResolvedTcpStep::Connect { .. }) {
-        "L4OK"
+    // The status of a success is the status of the last rule evaluated: a `connect` reports
+    // `L4OK`, a `send` reports `L7OK`, and an `expect` reports its `ok-status` (`L7OK`
+    // without one). A `comment` is not evaluated in this sense, so the last rule evaluated
+    // is the last step that is not a `comment`. The parser always adds the implicit
+    // `connect` when the script does not start with one, so the walk stops on a rule.
+    let last = steps
+        .iter()
+        .rev()
+        .find(|s| !matches!(s, ResolvedTcpStep::Comment(_)))
+        .expect("the parser always holds the implicit connect");
+    let (code, desc, http_code, info) = if let ResolvedTcpStep::Connect { implicit, .. } = last {
+        // The connect `HAProxy` adds itself carries no `info`.
+        ("L4OK", "Layer4 check passed", None, if *implicit { None } else { Some("(tcp-check)".to_string()) })
+    } else if let ResolvedTcpStep::Expect { ok_status, .. } = last {
+        let (code, desc) = if *ok_status != TcpCheckExpectStatus::Unknown {
+            named_expect_status(*ok_status)
+        } else {
+            ("L7OK", "Layer7 check passed")
+        };
+        (code, desc, Some(0), Some("(tcp-check)".to_string()))
     } else {
-        "L7OK"
-    };
-    // HAProxy's tcp-check success carries `info: "(tcp-check)"` (measured: a two-connect
-    // script logs `Layer7 check passed, code: 0, info: "(tcp-check)"`).
-    let (desc, http_code, info) = if code == "L4OK" {
-        ("Layer4 check passed", None, Some("(tcp-check)".to_string()))
-    } else {
-        ("Layer7 check passed", Some(0), Some("(tcp-check)".to_string()))
+        // A `send`: it always reports `L7OK`.
+        ("L7OK", "Layer7 check passed", Some(0), Some("(tcp-check)".to_string()))
     };
     let event = check.on_success_full(code, desc, duration, http_code, info);
     let next = check.schedule_next(now);
@@ -4050,6 +4101,25 @@ mod tests {
         assert_eq!([r("L7OKC"), r("L7OKCD")], [4; 2]);
     }
 
+    /// A named `ok-status`/`error-status`/`tout-status` reads its description from
+    /// [`CHECK_STATUSES`], so the reason text a check logs for it is the table's, word for
+    /// word.
+    #[test]
+    fn a_named_expect_status_reads_the_check_statuses_table() {
+        let s = |e| named_expect_status(e);
+        assert_eq!(s(TcpCheckExpectStatus::L4Ok), ("L4OK", "Layer4 check passed"));
+        assert_eq!(s(TcpCheckExpectStatus::L6Ok), ("L6OK", "Layer6 check passed"));
+        assert_eq!(s(TcpCheckExpectStatus::L7Ok), ("L7OK", "Layer7 check passed"));
+        assert_eq!(s(TcpCheckExpectStatus::L4Con), ("L4CON", "Layer4 connection problem"));
+        assert_eq!(s(TcpCheckExpectStatus::L6Rsp), ("L6RSP", "Layer6 invalid response"));
+        assert_eq!(s(TcpCheckExpectStatus::L7Rsp), ("L7RSP", "Layer7 invalid response"));
+        assert_eq!(s(TcpCheckExpectStatus::L7Sts), ("L7STS", "Layer7 wrong status"));
+        assert_eq!(s(TcpCheckExpectStatus::L4Tout), ("L4TOUT", "Layer4 timeout"));
+        assert_eq!(s(TcpCheckExpectStatus::L6Tout), ("L6TOUT", "Layer6 timeout"));
+        assert_eq!(s(TcpCheckExpectStatus::L7Tout), ("L7TOUT", "Layer7 timeout"));
+        assert_eq!(s(TcpCheckExpectStatus::Unknown), ("UNK", "Unknown"));
+    }
+
     /// The state word of `X-Haproxy-Server-State` (`httpchk_build_status_header`) across
     /// the health counter, `rise 2 fall 2`. `HAProxy` 3.5-dev8-885761-29, 2026-10-03, sent
     /// `UP 0/2` with health 1 while running, `UP` at full health, `DOWN` at 0; `DOWN 1/2`
@@ -4077,7 +4147,15 @@ mod tests {
     }
 
     fn expect(pattern: ResolvedTcpExpectPattern, negate: bool, comment: Option<&str>) -> ResolvedTcpStep {
-        ResolvedTcpStep::Expect { pattern, negate, min_recv: -1, comment: comment.map(String::from) }
+        ResolvedTcpStep::Expect {
+            pattern,
+            negate,
+            min_recv: -1,
+            comment: comment.map(String::from),
+            ok_status: TcpCheckExpectStatus::Unknown,
+            err_status: TcpCheckExpectStatus::Unknown,
+            tout_status: TcpCheckExpectStatus::Unknown,
+        }
     }
 
     /// The words `HAProxy` puts after a failing tcp-check step: the step, what it did, its

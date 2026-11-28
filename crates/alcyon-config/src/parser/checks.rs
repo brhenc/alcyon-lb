@@ -197,6 +197,51 @@ fn check_err(kw: &Token, msg: impl Into<String>) -> ConfigError {
     ConfigError::new(kw.line, kw.col, msg.into())
 }
 
+/// The named status of a `tcp-check expect` rule, as `HAProxy`'s parser accepts it: the
+/// values are compared in any letter case, and a value outside the list is refused with
+/// `HAProxy`'s own message (minus the final `.` its config printer adds).
+fn parse_expect_status(kw: &Token, name: &str, val: &str) -> Result<TcpCheckExpectStatus, ConfigError> {
+    let lower = val.to_ascii_lowercase();
+    if let Some(st) = match (name, lower.as_str()) {
+        ("ok-status", "l4ok") => Some(TcpCheckExpectStatus::L4Ok),
+        ("ok-status", "l6ok") => Some(TcpCheckExpectStatus::L6Ok),
+        ("ok-status", "l7ok") => Some(TcpCheckExpectStatus::L7Ok),
+        ("error-status", "l4con") => Some(TcpCheckExpectStatus::L4Con),
+        ("error-status", "l6rsp") => Some(TcpCheckExpectStatus::L6Rsp),
+        ("error-status", "l7rsp") => Some(TcpCheckExpectStatus::L7Rsp),
+        ("error-status", "l7sts") => Some(TcpCheckExpectStatus::L7Sts),
+        ("tout-status", "l4tout") => Some(TcpCheckExpectStatus::L4Tout),
+        ("tout-status", "l6tout") => Some(TcpCheckExpectStatus::L6Tout),
+        ("tout-status", "l7tout") => Some(TcpCheckExpectStatus::L7Tout),
+        _ => None,
+    } {
+        return Ok(st);
+    }
+    // `L7OKC` ("conditionally passed") puts the server in `HAProxy`'s stopping (NOLB) state,
+    // which Alcyon has no notion of: refuse it, in `ok-status` and in `error-status`, in any
+    // letter case.
+    if (name == "ok-status" || name == "error-status") && lower == "l7okc" {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!(
+                "'tcp-check expect {name} L7OKC' is not implemented in Alcyon: the server has \
+                 no stopping (NOLB) state"
+            ),
+        ));
+    }
+    let supported = match name {
+        "ok-status" => "'L4OK', 'L6OK', 'L7OK' or 'L7OKC'",
+        "error-status" => "'L4CON', 'L6RSP', 'L7RSP' or 'L7STS'",
+        _ => "'L4TOUT', 'L6TOUT' or 'L7TOUT'",
+    };
+    Err(ConfigError::new(
+        kw.line,
+        kw.col,
+        format!("'{name}' only supports {supported} status (got '{val}')."),
+    ))
+}
+
 /// `-m <str|beg|end|sub|reg>` after a header `name` or `value` keyword of `expect hdr`.
 /// Returns the pattern text and where parsing resumes.
 fn parse_hdr_pattern(
@@ -794,16 +839,24 @@ pub(crate) fn parse_tcp_check_directive(
             let mut min_recv = None;
             let mut comment = None;
             let mut pattern = None;
+            let mut ok_status = TcpCheckExpectStatus::Unknown;
+            let mut err_status = TcpCheckExpectStatus::Unknown;
+            let mut tout_status = TcpCheckExpectStatus::Unknown;
 
             let mut i = 2;
+            // A `!` directly before a keyword (`!ok-status`), which HAProxy's `in_pattern`
+            // tracks per keyword and Alcyon's `negate` cannot.
+            let mut prev_bang = false;
             while i < tokens.len() {
                 let token_text = &tokens[i].text;
                 if token_text == "!" {
                     negate = true;
+                    prev_bang = true;
                     i += 1;
                     continue;
                 }
                 if token_text == "min-recv" {
+                    prev_bang = false;
                     i += 1;
                     if i < tokens.len() {
                         min_recv = Some(parse_min_recv(&tokens[i].text, kw)?);
@@ -812,6 +865,7 @@ pub(crate) fn parse_tcp_check_directive(
                     continue;
                 }
                 if token_text == "comment" {
+                    prev_bang = false;
                     i += 1;
                     if i < tokens.len() {
                         comment = Some(tokens[i].text.clone());
@@ -821,8 +875,11 @@ pub(crate) fn parse_tcp_check_directive(
                 }
 
                 let mut ptext = token_text.as_str();
+                let mut bang = prev_bang;
+                prev_bang = false;
                 if ptext.starts_with('!') {
                     negate = true;
+                    bang = true;
                     ptext = &ptext[1..];
                 }
 
@@ -852,8 +909,30 @@ pub(crate) fn parse_tcp_check_directive(
                             pattern = Some(TcpCheckExpectPattern::RString(tokens[i].text.clone()));
                         }
                     }
-                    "error-status" | "on-error" | "on-success" | "ok-status" | "status-code" | "tout-status"
-                    | "string-lf" | "binary-lf" | "rstring-lf" => {
+                    "ok-status" | "error-status" | "tout-status" => {
+                        if bang {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("[!] not supported with '{ptext}'"),
+                            ));
+                        }
+                        i += 1;
+                        let Some(val) = tokens.get(i) else {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("'{ptext}' expects a string as argument"),
+                            ));
+                        };
+                        let st = parse_expect_status(kw, ptext, &val.text)?;
+                        match ptext {
+                            "ok-status" => ok_status = st,
+                            "error-status" => err_status = st,
+                            _ => tout_status = st,
+                        }
+                    }
+                    "on-error" | "on-success" | "status-code" | "string-lf" | "binary-lf" | "rstring-lf" => {
                         return Err(ConfigError::new(
                             kw.line,
                             kw.col,
@@ -887,6 +966,9 @@ pub(crate) fn parse_tcp_check_directive(
                 negate,
                 min_recv,
                 comment,
+                ok_status,
+                err_status,
+                tout_status,
             });
             Ok(())
         }
@@ -1100,12 +1182,18 @@ pub(crate) fn build_resolved_tcp_steps(
                 negate,
                 min_recv,
                 comment,
+                ok_status,
+                err_status,
+                tout_status,
             } => {
                 steps.push(ResolvedTcpStep::Expect {
                     pattern: pattern.into(),
                     negate: *negate,
                     min_recv: min_recv.unwrap_or(-1),
                     comment: comment.clone(),
+                    ok_status: *ok_status,
+                    err_status: *err_status,
+                    tout_status: *tout_status,
                 });
             }
             TcpCheckAction::Comment(c) => {
