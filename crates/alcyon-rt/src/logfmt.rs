@@ -1431,22 +1431,22 @@ fn strarray_close(out: &mut Out, o: Opts) {
 /// `+E` escapes it like any value.
 fn cap_value(out: &mut Out, s: &[u8], o: Opts) {
     if o.cbor {
-        let mut i = 0;
-        while i < s.len() {
-            if !hdr_escaped(s[i]) {
-                let start = i;
-                while i < s.len() && !hdr_escaped(s[i]) {
-                    i += 1;
-                }
-                cbor_head(out, 0x60, (i - start) as u64, o.bin);
-                cbor_put(out, &s[start..i], o.bin);
-            } else {
-                let b = s[i];
-                i += 1;
+        // `_lf_cbor_map_escape_byte` flushes the pending run before every escaped byte, even
+        // an empty one (a `60` chunk); the trailing run is flushed only when it is not empty.
+        let mut pending = 0;
+        for (i, &b) in s.iter().enumerate() {
+            if hdr_escaped(b) {
+                cbor_head(out, 0x60, (i - pending) as u64, o.bin);
+                cbor_put(out, &s[pending..i], o.bin);
+                pending = i + 1;
                 cbor_head(out, 0x60, 3, o.bin);
                 let hex = b"0123456789ABCDEF";
                 cbor_put(out, &[b'#', hex[(b >> 4) as usize], hex[(b & 0xF) as usize]], o.bin);
             }
+        }
+        if pending < s.len() {
+            cbor_head(out, 0x60, (s.len() - pending) as u64, o.bin);
+            cbor_put(out, &s[pending..], o.bin);
         }
     } else if o.json {
         for &c in s {

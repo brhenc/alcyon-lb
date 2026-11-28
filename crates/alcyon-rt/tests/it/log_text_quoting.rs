@@ -203,3 +203,20 @@ fn quoted_and_encoded_text_fields_match_haproxy() {
     assert_eq!(row("{\"hr\""), JSON_ESC_EXPECT, "escape json row");
     assert_eq!(row("BF626872"), CBOR_ESC_EXPECT, "escape cbor row");
 }
+
+/// `_lf_encode_bytes` flushes the pending run of unescaped bytes before every escaped byte,
+/// even when that run is empty, so two escaped bytes in a row have an empty text chunk (`60`)
+/// between them and a leading escaped byte is preceded by one. Measured on the oracle
+/// (3.5-dev11, 2026-11-28) with `X-B: a#b\x01"\q`:
+/// `%{+cbor}o %(x)hr` -> `BF61787F617B 61 61 63 233233 61 62 63 233031 60 63 233232 62 5C71 61 7D FF FF` (one capture)
+#[test]
+fn consecutive_escaped_bytes_have_an_empty_cbor_chunk_between_them() {
+    use alcyon_rt::{LogData, LogFormat};
+    use alcyon_sample::{sample_registry, SampleContext};
+    let caps: Vec<Option<Vec<u8>>> = vec![Some(b"a#b\x01\"\\q".to_vec())];
+    let d = LogData { req_captures: Some(&caps), ..LogData::default() };
+    let reg = sample_registry();
+    let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx::default(), live: None };
+    let line = LogFormat::compile("%{+cbor}o %(x)hr", reg).expect("compiles").render(&d, reg, &ctx);
+    assert_eq!(line, "BF61787F617B6161632332336162632330316063233232625C71617DFFFF");
+}
