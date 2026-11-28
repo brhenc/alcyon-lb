@@ -488,6 +488,8 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
         | TcpResAction::Close
         | TcpResAction::SetVarFmt { .. }
         | TcpResAction::UnsetVar { .. }
+        | TcpResAction::SetLogLevel(_)
+        | TcpResAction::DoLog
         | TcpResAction::ScIncGpc0 { .. }
         | TcpResAction::ScIncGpc1 { .. }
         | TcpResAction::ScIncGpc { .. } => Vec::new(),

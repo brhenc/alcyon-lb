@@ -3,9 +3,9 @@
 
 //! `tcp-response content`: which actions load. Measured against `HAProxy`
 //! 3.5-dev8-885761-29 with `haproxy -c`, 2026-10-03 (`tcp_parse_tcp_rep`, `src/tcp_rules.c`).
-//! Alcyon implements accept, reject, silent-drop, set-var, set-var-fmt, unset-var and the
-//! stick-counter actions (`sc-inc-gpc0`, `sc-inc-gpc1`, `sc-set-gpt0`, `sc-inc-gpc`,
-//! `sc-add-gpc`, `sc-set-gpt`) on the response; every other action `HAProxy` takes there is
+//! Alcyon implements accept, reject, silent-drop, close, set-var, set-var-fmt, unset-var,
+//! the stick-counter actions (`sc-inc-gpc0`, `sc-inc-gpc1`, `sc-set-gpt0`, `sc-inc-gpc`,
+//! `sc-add-gpc`, `sc-set-gpt`), set-log-level and do-log on the response; every other action `HAProxy` takes there is
 //! refused until it is implemented, and the ones `HAProxy` refuses are refused too.
 
 use alcyon_config::parse_str;
@@ -30,6 +30,10 @@ fn the_implemented_response_actions_load() {
         "set-var(res.p) res.payload(0,0)",
         "set-var-fmt(res.p) \"%[res.len]\"",
         "unset-var(res.p)",
+        "set-log-level err",
+        "set-log-level silent",
+        "set-log-level alert if { res.len gt 0 }",
+        "do-log",
         "reject unless { res.payload(0,0),fix_is_valid }",
         // The stick-counter actions, as on the request side (the id-less `sc-inc-gpc0`
         // takes sc0, the value may be an expression of the response).
@@ -49,13 +53,30 @@ fn the_implemented_response_actions_load() {
 }
 
 #[test]
+fn set_log_level_and_do_log_parse_to_their_variants() {
+    use alcyon_config::TcpResAction;
+    let cfg = backend_rule("set-log-level err").expect("set-log-level err");
+    assert!(matches!(
+        cfg.backends[0].tcp_res_content_rules[0].action,
+        TcpResAction::SetLogLevel(4)
+    ));
+    let cfg = backend_rule("set-log-level silent").expect("set-log-level silent");
+    assert!(matches!(
+        cfg.backends[0].tcp_res_content_rules[0].action,
+        TcpResAction::SetLogLevel(-1)
+    ));
+    let cfg = backend_rule("do-log").expect("do-log");
+    assert!(matches!(cfg.backends[0].tcp_res_content_rules[0].action, TcpResAction::DoLog));
+}
+
+#[test]
 fn response_actions_haproxy_refuses_or_alcyon_does_not_run_are_refused() {
     // HAProxy refuses these on the response side.
     for action in ["track-sc0 src", "set-src src", "set-dst dst", "use-service prometheus-exporter", "switch-mode http"] {
         assert!(backend_rule(action).is_err(), "HAProxy refuses tcp-response content {action}");
     }
     // HAProxy accepts these; Alcyon does not run them on the response yet.
-    for action in ["do-log"] {
+    for action in ["set-nice", "set-tos"] {
         let err = backend_rule(action).expect_err(action);
         assert!(err.message.contains("not implemented"), "{action}: {}", err.message);
     }

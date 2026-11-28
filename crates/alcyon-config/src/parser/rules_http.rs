@@ -177,8 +177,15 @@ fn expect_cond_in(list: &str, tokens: &[Token], at: usize, act_token: &Token) ->
 /// The argument of `set-log-level` (`stream_parse_set_log_level`, `src/stream.c`): exactly
 /// one, `silent` or a syslog level name, then the optional condition. What it becomes is
 /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name;
-/// anything else is refused.
-fn parse_set_log_level_arg(list: &str, tokens: &[Token], act_token: &Token) -> Result<(i8, Option<AclCondition>), ConfigError> {
+/// anything else is refused. With `tcp_trailing` the refusal for a trailing word is the
+/// `tcp-request` / `tcp-response` one ([`super::parse_rule_condition`]) instead of the
+/// HTTP one ([`expect_cond_in`]).
+pub(crate) fn parse_set_log_level_arg(
+    list: &str,
+    tokens: &[Token],
+    act_token: &Token,
+    tcp_trailing: bool,
+) -> Result<(i8, Option<AclCondition>), ConfigError> {
     let bad = || {
         ConfigError::new(
             act_token.line,
@@ -186,7 +193,10 @@ fn parse_set_log_level_arg(list: &str, tokens: &[Token], act_token: &Token) -> R
             format!("'{list} set-log-level' expects exactly 1 argument (log level name or 'silent')"),
         )
     };
-    let Some(arg) = tokens.get(2) else {
+    // The argument follows the action keyword wherever it sits: `http-request` rules keep
+    // it at `tokens[2]`, `tcp-request|response content` rules one further along (`tokens[3]`).
+    let act_idx = tokens.iter().position(|t| std::ptr::eq(t, act_token)).unwrap_or(1);
+    let Some(arg) = tokens.get(act_idx + 1) else {
         return Err(bad());
     };
     let level = if arg.text == "silent" {
@@ -206,7 +216,12 @@ fn parse_set_log_level_arg(list: &str, tokens: &[Token], act_token: &Token) -> R
     if level == 0 {
         return Err(bad());
     }
-    Ok((level, expect_cond_in(list, tokens, 3, act_token)?))
+    let cond = if tcp_trailing {
+        super::parse_rule_condition(tokens, act_idx + 2).map(|(_, cond)| cond)?
+    } else {
+        expect_cond_in(list, tokens, act_idx + 2, act_token)?
+    };
+    Ok((level, cond))
 }
 
 /// The leading number of a word, the way `atoi` (`src/tools.c`) reads one: over whitespace,
@@ -1226,7 +1241,7 @@ fn parse_http_req_rule_at(
     } else if act_str == "set-log-level" {
         // `stream_parse_set_log_level` (src/stream.c): the stream's lines go out at the
         // named level, `silent` sends none of them.
-        let (level, cond) = parse_set_log_level_arg("http-request", tokens, act_token)?;
+        let (level, cond) = parse_set_log_level_arg("http-request", tokens, act_token, false)?;
         rules.push(HttpReqRule { action: HttpReqAction::SetLogLevel(level), cond, line: 0 });
     } else if act_str == "set-nice" {
         // `stream_parse_set_nice` (src/stream.c): the stream's task runs with the nice from
@@ -1533,7 +1548,7 @@ fn parse_http_res_rule_at(
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
         rules.push(HttpResRule { action: HttpResAction::DoLog, cond, line: 0 });
     } else if act_str == "set-log-level" {
-        let (level, cond) = parse_set_log_level_arg("http-response", tokens, act_token)?;
+        let (level, cond) = parse_set_log_level_arg("http-response", tokens, act_token, false)?;
         rules.push(HttpResRule { action: HttpResAction::SetLogLevel(level), cond, line: 0 });
     } else if act_str == "set-nice" {
         let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token)?;
@@ -1977,7 +1992,7 @@ pub(crate) fn parse_http_after_res_rule(
     } else if act_str == "set-log-level" {
         // `HAProxy` lists `set-log-level` for `http-after-response` (not `set-nice`, which
         // the fall-through below refuses).
-        let (level, cond) = parse_set_log_level_arg("http-after-response", tokens, act_token)?;
+        let (level, cond) = parse_set_log_level_arg("http-after-response", tokens, act_token, false)?;
         rules.push(HttpAfterResRule { action: HttpAfterResAction::SetLogLevel(level), cond });
     } else {
         return Err(ConfigError::new(

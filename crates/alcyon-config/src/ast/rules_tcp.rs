@@ -110,6 +110,9 @@ pub enum TcpReqContentAction {
     ScAddGpc { idx: usize, sc: u8, expr: String },
     ScSetGpt { idx: usize, sc: u8, expr: String },
     DoLog,
+    /// `set-log-level <level>|silent`: the stream's log level from the next line on, as
+    /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name.
+    SetLogLevel(i8),
     UseService { service: String },
     Lua { name: String },
 }
@@ -128,6 +131,11 @@ pub enum TcpResAction {
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-log-level <level>|silent`: the stream's log level from the next line on, as
+    /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name.
+    SetLogLevel(i8),
+    /// Send the stream's line for the `tcp-res-cont` step.
+    DoLog,
     ScIncGpc0 { sc: u8 },
     ScIncGpc1 { sc: u8 },
     ScSetGpt0 { sc: u8, expr: String },
