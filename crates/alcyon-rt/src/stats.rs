@@ -937,7 +937,8 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
         r.set("cache_hits", 0);
     }
     fill_counters(&mut r, &n, c, http, false);
-    r.set("dses", 0);
+    // `tcp-request session reject`, counted on the frontend (`HAProxy`: `denied_sess`).
+    r.set("dses", proxy.stats.iter().map(|s| s.denied_sess.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("wrew", 0);
     r.default_untracked('F', http, "");
     r.emit(out, fmt);

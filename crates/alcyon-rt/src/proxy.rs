@@ -1721,6 +1721,26 @@ impl TcpSession {
         }
     }
 
+    /// Refuses the session's client in a `tcp-request` `reject`: the client sees an EOF,
+    /// not a reset -- `HAProxy`'s deny ends in `stream_abort`, and the client side closes
+    /// with a FIN. A mux stream's connection ends the way its aborts already do (its
+    /// per-stream close is T300 stage 4).
+    pub fn reject_client(&mut self) {
+        match self.cli.fd() {
+            Some(fd) => {
+                if matches!(&self.cli_xprt, ClientXprt::Tls(t) if t.handshake_done()) {
+                    self.cli_xprt.send_close_notify(fd);
+                }
+                raw::shutdown_write(fd);
+            }
+            None => {
+                if let Some(c) = self.h2_child_mut() {
+                    c.end_conn(ConnEnd::Abort);
+                }
+            }
+        }
+    }
+
     /// `silent-drop` on the client connection; a stream's, through its owner.
     pub fn silent_drop_client(&mut self, is_ipv6: bool, ttl: u8) {
         match self.cli.fd() {
