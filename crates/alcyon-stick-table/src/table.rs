@@ -580,6 +580,16 @@ impl StickTable {
         }
         let mut out = 0u64;
         self.update_entry(key, |e| {
+            // A tag write touches no counter: a table may store `gpt(<n>)` without any `gpc`.
+            if let GpcOp::SetTag(v) = op {
+                match which {
+                    Gpc::Idx(i) => e.gpt[i] = v,
+                    // `One` is no tag: refused above, never here.
+                    Gpc::Zero | Gpc::One => e.gpt0 = v,
+                }
+                out = u64::from(v);
+                return;
+            }
             let (cnt, rate, counter) = match which {
                 Gpc::Zero => (&mut e.gpc0, e.gpc0_rate.as_mut(), f.gpc0),
                 Gpc::One => (&mut e.gpc1, e.gpc1_rate.as_mut(), f.gpc1),
@@ -603,14 +613,7 @@ impl StickTable {
                     }
                 }
                 GpcOp::Clr => out = std::mem::take(cnt),
-                GpcOp::SetTag(v) => {
-                    match which {
-                        Gpc::Idx(i) => e.gpt[i] = v,
-                        // `One` is no tag: refused above, never here.
-                        Gpc::Zero | Gpc::One => e.gpt0 = v,
-                    }
-                    out = u64::from(v);
-                }
+                GpcOp::SetTag(_) => unreachable!("handled above"),
             }
         })
         .ok()?;
@@ -1028,6 +1031,21 @@ mod tests {
         assert_eq!(e.gpc1_rate.as_ref().unwrap().rate(), 1);
         // No counter, no rate: nothing happens.
         assert_eq!(rate_only.gpc_op(&key, true, Gpc::Idx(0), GpcOp::Inc), None);
+    }
+
+    /// A table that stores `gpt(<n>)` and no `gpc` array: the tag write must not index the
+    /// (empty) counter array (`http-response sc-set-gpt(1,0)` on `store gpt(2)` panicked).
+    #[test]
+    fn gpc_op_sets_a_tag_of_a_table_with_no_gpc_array() {
+        let key = StickKey::Integer(1);
+        let tags = StickTable::new(StickTableConfig {
+            key_type: KeyType::Integer,
+            flags: TrackFlags::default(),
+            extra: StickExtra { gpt_n: 2, ..StickExtra::default() },
+            ..Default::default()
+        });
+        assert_eq!(tags.gpc_op(&key, true, Gpc::Idx(1), GpcOp::SetTag(5)), Some(5));
+        assert_eq!(tags.get_entry(&key).unwrap().unwrap().gpt, vec![0, 5]);
     }
 
     /// The conversions measured on `HAProxy` 3.5-dev8-885761-29 (see `tests/stick_key_types.rs`
