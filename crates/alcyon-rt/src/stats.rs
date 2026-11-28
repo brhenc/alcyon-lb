@@ -1285,6 +1285,9 @@ pub struct StatCursor {
     /// The listener rows (`option socket-stats`): the CLI's `show stat` lists them; the
     /// stats page and its `;csv` / `;json` variants do not show them yet.
     listeners: bool,
+    /// The listener rows carry their address: only on a CLI connection at `operator` level or
+    /// above (`STAT_F_SHLGNDS`, `stats_parse_cli_stat`).
+    li_addr: bool,
     /// The page's `;scope=` text, NUL-terminated (`STAT_SCOPE_TXT_MAXLEN` + 1): the proxies
     /// whose name does not hold it are skipped whole. Empty for the CLI's `show stat`.
     scope: [u8; 21],
@@ -1302,7 +1305,14 @@ const ST_DONE: u8 = 7;
 impl StatCursor {
     #[must_use]
     pub fn new(fmt: StatFormat, iid: Option<i32>, typ: Option<i32>, sid: Option<i32>) -> StatCursor {
-        StatCursor { fmt, iid, typ, sid, step: ST_HEADER, px: u32::MAX, s: 0, l: 0, rows: 0, legends: true, listeners: true, scope: [0; 21] }
+        StatCursor { fmt, iid, typ, sid, step: ST_HEADER, px: u32::MAX, s: 0, l: 0, rows: 0, legends: true, listeners: true, li_addr: true, scope: [0; 21] }
+    }
+
+    /// A `show stat` of a connection below `operator` level leaves the listener rows' `addr` empty.
+    #[must_use]
+    pub fn with_listener_addr(mut self, shown: bool) -> StatCursor {
+        self.li_addr = shown;
+        self
     }
 
     /// The cursor of a stats page's `;csv` or `;json`: the server address only if the section
@@ -1422,7 +1432,7 @@ impl StatCursor {
                     if self.sid.is_some_and(|f| f != -1 && u32::try_from(f).ok() != Some(rows[l].luid)) {
                         continue;
                     }
-                    write_listener_row(out, self.fmt, p, &rows[l], pid, p.ids.iid, self.legends);
+                    write_listener_row(out, self.fmt, p, &rows[l], pid, p.ids.iid, self.li_addr);
                     break;
                 }
                 ST_SERVERS => {

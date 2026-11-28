@@ -713,3 +713,40 @@ fn option_socket_stats_tcp_listen() {
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&cfg);
 }
+
+/// A `level user` stats socket does not show the listeners' `addr` (`STAT_F_SHLGNDS` is set only
+/// from `operator` up, `stats_parse_cli_stat`); the other listener columns stay. Measured on the
+/// oracle.
+#[test]
+fn option_socket_stats_user_level_hides_the_address() {
+    let (p1, p2) = (common::reserve_port(), common::reserve_port());
+    let dir = std::env::temp_dir();
+    let id = format!("alcyon_socket_stats_user_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let sock = dir.join(format!("{id}.sock"));
+    let cfg = dir.join(format!("{id}.cfg"));
+    std::fs::write(
+        &cfg,
+        format!(
+            "global\n  thread-groups 1\n  stats socket {s} level user\n\
+             defaults\n  mode http\n  timeout client 1s\n\
+             frontend g\n  option socket-stats\n  bind 127.0.0.1:{p1} name web\n  bind 127.0.0.1:{p2}\n\
+             \x20 http-request return status 200 content-type text/plain string hello\n",
+            s = sock.display()
+        ),
+    )
+    .expect("write config");
+    let mut child = Command::new(bin()).arg("-f").arg(&cfg).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn proxy");
+    wait_sock(&sock);
+    let r = rows_sock(&sock, "g");
+    let names: Vec<&str> = r.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(names, vec!["FRONTEND", "web", "sock-2"], "the rows: {r:?}");
+    for sv in ["web", "sock-2"] {
+        let m = &r.iter().find(|(s, _)| s == sv).unwrap().1;
+        assert_eq!(m.get("addr").map(String::as_str), Some(""), "{sv} addr at level user");
+        assert_eq!(m.get("proto").map(String::as_str), Some("tcpv4"), "{sv} proto");
+        assert_eq!(m.get("type").map(String::as_str), Some("3"), "{sv} type");
+    }
+    common::stop(&mut child);
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&cfg);
+}
