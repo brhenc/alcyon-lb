@@ -187,11 +187,26 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             "port" => {
-                check_port = Some(parse_u16(server_kw_arg(tokens, i, who, "expects a port number as argument.")?, "port")?);
+                let p = parse_u16(server_kw_arg(tokens, i, who, "expects a port number as argument.")?, "port")?;
+                check_port = Some(p);
+                // `srv_parse_check_port` (`src/check.c`): `if (!(srv->flags &
+                // SRV_F_AGENTPORT)) srv->agent.port = srv->check.port;` — while
+                // `agent-port` was never written the agent check uses this port.
+                if !agent.agent_port_set {
+                    agent.port = Some(p);
+                }
                 i += 1;
             }
             "addr" => {
-                check_addr = Some(parse_check_addr(server_kw_arg(tokens, i, who, "expects <ipv4|ipv6> as argument.")?, who)?);
+                let (ip, port) =
+                    parse_check_addr(server_kw_arg(tokens, i, who, "expects <ipv4|ipv6> as argument.")?, who)?;
+                check_addr = Some(std::net::SocketAddr::new(ip, port));
+                // `srv_parse_addr` (`src/check.c`): `if (!(srv->flags & SRV_F_AGENTADDR))
+                // srv->agent.addr = *sk;` — while `agent-addr` was never written the agent
+                // check follows the `addr` address, port included, and the last `addr` wins.
+                if !agent.agent_addr_set {
+                    agent.addr = Some(std::net::SocketAddr::new(ip, port));
+                }
                 i += 1;
             }
             "observe" => {
@@ -413,15 +428,55 @@ pub(crate) fn parse_server(
     Ok(())
 }
 
-fn parse_check_addr(tok: &Token, who: Option<&str>) -> Result<std::net::IpAddr, ConfigError> {
-    tok.text.parse::<std::net::IpAddr>().map_err(|_| {
+/// The `addr` server keyword (`srv_parse_addr`, `src/check.c`): `HAProxy`'s full address
+/// reader, keeping the port the argument carries. The inner message comes from
+/// `parse_check_addr_kw`; the `'<server>' : 'addr' : ` prefix is added here.
+fn parse_check_addr(tok: &Token, who: Option<&str>) -> Result<(std::net::IpAddr, u16), ConfigError> {
+    match super::address::parse_check_addr_kw(tok) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let prefix = server_keywords::server_prefix(who);
+            Err(ConfigError::new(e.line, e.col, format!("{prefix}'addr' : {}", e.message)))
+        }
+    }
+}
+
+/// The `agent-addr` server keyword (`srv_parse_agent_addr`, `src/check.c`): read with
+/// `str2ip` = `str2ip2(str, sa, 1)`, so brackets, `::`, `*` or empty, an IP literal, or a
+/// resolvable host name (no port, no address prefix, no environment variables). The port
+/// is always 0: `str2ip` leaves it unset.
+fn parse_agent_addr(tok: &Token, who: Option<&str>) -> Result<std::net::IpAddr, ConfigError> {
+    let s = tok.text.as_str();
+    let fail = || {
         let prefix = server_keywords::server_prefix(who);
         ConfigError::new(
             tok.line,
             tok.col,
-            format!("{prefix}'addr' : invalid address '{}'.", tok.text),
+            // The display layer appends one '.'; the C message already ends in '.', hence '..'.
+            format!("{prefix}parsing agent-addr failed. Check if '{s}' is correct address.."),
         )
-    })
+    };
+    let mut h = s;
+    if h.starts_with('[') {
+        let len = h.len();
+        if len < 4 || len >= 48 || !h.ends_with(']') {
+            return Err(fail());
+        }
+        h = &h[1..len - 1];
+    }
+    if h == "::" {
+        return Ok(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+    }
+    if h.is_empty() || h == "*" {
+        return Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return Ok(ip);
+    }
+    match super::address::libc_resolve(h) {
+        Some(ip) => Ok(ip),
+        None => Err(fail()),
+    }
 }
 
 fn parse_observe(tok: &Token, who: Option<&str>) -> Result<ObserveMode, ConfigError> {
@@ -1084,11 +1139,25 @@ pub(crate) fn parse_default_server(
                 i += 1;
             }
             "port" => {
-                cfg.check_port = Some(parse_u16(server_kw_arg(tokens, i, None, "expects a port number as argument.")?, "port")?);
+                let p = parse_u16(server_kw_arg(tokens, i, None, "expects a port number as argument.")?, "port")?;
+                cfg.check_port = Some(p);
+                // As for a `server` line: while `agent-port` was never written the agent
+                // check uses this port (`srv_parse_check_port`).
+                if !cfg.agent.agent_port_set {
+                    cfg.agent.port = Some(p);
+                }
                 i += 1;
             }
             "addr" => {
-                cfg.check_addr = Some(parse_check_addr(server_kw_arg(tokens, i, None, "expects <ipv4|ipv6> as argument.")?, None)?);
+                let (ip, port) =
+                    parse_check_addr(server_kw_arg(tokens, i, None, "expects <ipv4|ipv6> as argument.")?, None)?;
+                cfg.check_addr = Some(std::net::SocketAddr::new(ip, port));
+                // As for a `server` line: while `agent-addr` was never written the agent
+                // check follows the `addr` address, port included, and the last `addr` wins
+                // (`srv_parse_addr`).
+                if !cfg.agent.agent_addr_set {
+                    cfg.agent.addr = Some(std::net::SocketAddr::new(ip, port));
+                }
                 i += 1;
             }
             "observe" => {
@@ -1179,11 +1248,19 @@ pub(crate) fn parse_agent_keyword(
             i
         }
         "agent-addr" => {
-            agent.addr = Some(parse_check_addr(server_kw_arg(tokens, i, who, "expects an address as argument.")?, who)?);
+            let ip = parse_agent_addr(server_kw_arg(tokens, i, who, "expects an address as argument.")?, who)?;
+            agent.addr = Some(std::net::SocketAddr::new(ip, 0));
+            // `set_srv_agent_addr`: from here on the `addr` keyword no longer feeds the
+            // agent address.
+            agent.agent_addr_set = true;
             i + 1
         }
         "agent-port" => {
-            agent.port = Some(parse_u16(server_kw_arg(tokens, i, who, "expects a port number as argument.")?, "agent-port")?);
+            let p = parse_u16(server_kw_arg(tokens, i, who, "expects a port number as argument.")?, "agent-port")?;
+            agent.port = Some(p);
+            // `set_srv_agent_port`: from here on the `port` keyword no longer feeds the
+            // agent port.
+            agent.agent_port_set = true;
             i + 1
         }
         "agent-send" => {
