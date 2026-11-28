@@ -586,6 +586,39 @@ fn unimplemented_check_rules_are_refused_at_load() {
     }
 }
 
+/// `http-check expect` `on-success` / `on-error` load-time errors are `HAProxy`'s own words
+/// (`parse_tcpcheck_expect`, measured on 3.5-dev11): the keyword needs a string, refuses a
+/// `!`, and its log-format is compiled at load.
+#[test]
+fn http_check_expect_on_messages_refused_in_haproxys_words() {
+    let rows = [
+        ("http-check expect ! on-success x", "'http-check expect' : [!] not supported with 'on-success'."),
+        ("http-check expect status 200 on-success", "'http-check expect' : 'on-success' expects a string as argument."),
+        ("http-check expect status 200 on-error", "'http-check expect' : 'on-error' expects a string as argument."),
+        (
+            "http-check expect status 200 on-error \"%[no_such_fetch]\"",
+            "'http-check expect' : '%[no_such_fetch]' invalid log-format string (failed to parse sample expression <no_such_fetch]> : unknown fetch method 'no_such_fetch').",
+        ),
+        (
+            "http-check expect status 200 on-success \"%[no_such_fetch]\"",
+            "'http-check expect' : '%[no_such_fetch]' invalid log-format string (failed to parse sample expression <no_such_fetch]> : unknown fetch method 'no_such_fetch').",
+        ),
+    ];
+    for (rule, want) in rows {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let path = dir.path().join("p.cfg");
+        let cfg = format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nbackend b\n  option httpchk\n  {rule}\n  server s 127.0.0.1:1 check\n"
+        );
+        std::fs::write(&path, cfg).expect("write");
+        let bin = std::env::var("CHECK_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+        let out = Command::new(bin).arg("-c").arg("-f").arg(&path).output().expect("run");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "`{rule}` was accepted");
+        assert!(err.contains(want), "`{rule}`: expected `{want}` in:\n{err}");
+    }
+}
+
 /// A server that answers each request with `parts`, each followed by a pause (ms).
 fn slow_server(parts: Vec<(&'static str, u64)>) -> SocketAddr {
     fake(move |mut s| {

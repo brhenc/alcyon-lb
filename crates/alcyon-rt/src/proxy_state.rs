@@ -819,6 +819,24 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
     }
     for r in &config.sample_refs {
         let in_line = |e: String| format!("parsing [line {}]: {e}", r.line);
+        // The `on-success` / `on-error` formats of an `expect` rule, refused in `HAProxy`'s own
+        // words (src/tcpcheck.c `parse_tcpcheck_expect`).
+        if r.whole_format && matches!(r.directive.as_str(), "tcp-check" | "http-check") && r.action.as_str() == "expect" {
+            if let Err(e) = crate::logfmt::LogFormat::compile(&r.expr, registry) {
+                // `HAProxy`'s `parse_logformat_string` error names the sample with a stray
+                // closing bracket (`<...]>`) of its own.
+                let inner = e
+                    .strip_prefix("failed to parse sample expression <")
+                    .and_then(|rest| rest.split_once("> :"))
+                    .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
+                    .unwrap_or(e);
+                return Err(in_line(format!(
+                    "'{} expect' : '{}' invalid log-format string ({inner}).",
+                    r.directive, r.expr
+                )));
+            }
+            continue;
+        }
         if r.whole_format {
             // T455: a rule's format is compiled at load, as `parse_logformat_string` does: an
             // alias that does not exist, or that Alcyon cannot render, is refused here and not

@@ -580,10 +580,13 @@ pub(crate) fn parse_http_check_directive(
                         // when it fails (in place of the reason phrase or the content
                         // messages). The sample expressions in it are load-checked from the
                         // line's tokens, like the other check log-formats.
+                        // `HAProxy`'s words (`parse_tcpcheck_expect`), prefix included.
                         if in_pattern {
-                            return Err(check_err(kw, format!("[!] not supported with '{key}'")));
+                            return Err(check_err(kw, format!("'http-check expect' : [!] not supported with '{key}'.")));
                         }
-                        let v = arg(1, "a string")?;
+                        let v = tokens
+                            .get(i + 1)
+                            .ok_or_else(|| check_err(kw, format!("'http-check expect' : '{key}' expects a string as argument.")))?;
                         if key == "on-success" {
                             on_success = Some(v.text.clone());
                         } else {
