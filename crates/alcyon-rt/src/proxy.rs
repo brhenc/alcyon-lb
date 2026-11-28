@@ -1077,6 +1077,15 @@ pub mod sess_flags {
     /// A backend's `tcp-request content reject` ended the stream: the backend had been chosen,
     /// so it counts the stream although its termination state is `PR`.
     pub const BE_REJECTED: u32 = 1 << 28;
+    /// The client's timer was armed this pass while its write side is shut (`ScState::ShutW`),
+    /// on `timeout client`: the engine applies the frontend's `timeout client-fin` over it
+    /// right after the pass ([`super::TcpSession::apply_fin_timeouts`]). The common pass
+    /// never sets it, so it reads no fin timeout.
+    pub const CLI_FIN_ARMED: u32 = 1 << 29;
+    /// The server's, as [`CLI_FIN_ARMED`], for the backend's `timeout server-fin`.
+    pub const SRV_FIN_ARMED: u32 = 1 << 30;
+    /// Both `*_FIN_ARMED` bits.
+    pub const FIN_ARMED: u32 = CLI_FIN_ARMED | SRV_FIN_ARMED;
 }
 
 /// Packed boolean flags on [`TcpSession`].
@@ -2337,7 +2346,7 @@ impl TcpSession {
             h2_flood_config: alcyon_proto::H2FloodConfig::default(),
         };
         // The client is not half-closed at the accept, so no `timeout client-fin` yet.
-        s.arm_client(now, 0);
+        s.arm_client(now);
         s
     }
 
@@ -2523,24 +2532,51 @@ impl TcpSession {
     /// `ScState::ShutR`) waits nothing -- the client no longer sends, so its timer is
     /// disabled; a side whose write Alcyon has shut (it sent the client its FIN,
     /// `ScState::ShutW`) runs the frontend's `timeout client-fin` where it is set, else
-    /// `timeout client`; `timeout tunnel` still replaces the base timeout (T267).
-    pub(crate) fn arm_client(&mut self, now: Tick, cli_fin: u32) {
+    /// `timeout client`; `timeout tunnel` still replaces the base timeout (T267). The fin
+    /// timeout is the engine's to apply ([`Self::apply_fin_timeouts`]): this arms the base one
+    /// and marks the side, so the common pass is one state compare.
+    pub(crate) fn arm_client(&mut self, now: Tick) {
         if self.h2_ctx.is_some() {
             self.arm_h2_connection(now);
             return;
         }
+        if matches!(self.cli_state, ScState::ShutR | ScState::ShutW) {
+            self.arm_client_half_closed(now);
+            return;
+        }
+        // A stream of an HTTP/2 connection has a timer of its own, as `HAProxy`'s streams
+        // have, its connection none while streams are attached (T300).
+        let ms = self.tunnel_ms().unwrap_or(self.timeouts.client);
+        self.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+    }
+
+    /// [`Self::arm_client`] for a half-closed client, off the common pass.
+    #[cold]
+    #[inline(never)]
+    fn arm_client_half_closed(&mut self, now: Tick) {
         if self.cli_state == ScState::ShutR {
             self.cli_exp = Tick::ETERNITY;
             return;
         }
-        let ms = if self.cli_state == ScState::ShutW && cli_fin != 0 {
-            cli_fin
-        } else {
-            // A stream of an HTTP/2 connection has a timer of its own, as `HAProxy`'s
-            // streams have, its connection none while streams are attached (T300).
-            self.tunnel_ms().unwrap_or(self.timeouts.client)
-        };
+        let ms = self.tunnel_ms().unwrap_or(self.timeouts.client);
         self.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        self.flags.set(sess_flags::CLI_FIN_ARMED);
+    }
+
+    /// `timeout client-fin` (the frontend's, `cli_fin`) and `timeout server-fin` (the
+    /// backend's, `srv_fin`), in ms, 0 unset, over the timer of each side the pass just armed
+    /// while its write direction was shut (`sess_flags::FIN_ARMED`). The engine calls it
+    /// after [`Self::advance`] when one of those bits is set.
+    #[cold]
+    #[inline(never)]
+    pub fn apply_fin_timeouts(&mut self, now: Tick, cli_fin: u32, srv_fin: u32) {
+        if self.flags.has(sess_flags::CLI_FIN_ARMED) && cli_fin != 0 {
+            self.cli_exp = now.add(cli_fin);
+        }
+        if self.flags.has(sess_flags::SRV_FIN_ARMED) && srv_fin != 0 {
+            self.srv_exp = now.add(srv_fin);
+        }
+        self.flags.clear(sess_flags::FIN_ARMED);
     }
 
     /// The deadline of an HTTP/2 connection (`h2c_update_timeout`, `src/mux_h2.c`). With a
@@ -2657,18 +2693,28 @@ impl TcpSession {
 
     /// The server's I/O timer, as [`Self::arm_client`]'s: a side Alcyon no longer reads
     /// (`ScState::ShutR`) waits nothing, a side whose write Alcyon has shut (`ScState::ShutW`)
-    /// runs the backend's `timeout server-fin` where it is set, else `timeout server`.
-    fn arm_server(&mut self, now: Tick, srv_fin: u32) {
+    /// runs the backend's `timeout server-fin` where it is set, else `timeout server` (applied
+    /// by [`Self::apply_fin_timeouts`], as the client's).
+    fn arm_server(&mut self, now: Tick) {
+        if matches!(self.srv_state, ScState::ShutR | ScState::ShutW) {
+            self.arm_server_half_closed(now);
+            return;
+        }
+        let ms = self.tunnel_ms().unwrap_or(self.timeouts.server);
+        self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+    }
+
+    /// [`Self::arm_server`] for a half-closed server, off the common pass.
+    #[cold]
+    #[inline(never)]
+    fn arm_server_half_closed(&mut self, now: Tick) {
         if self.srv_state == ScState::ShutR {
             self.srv_exp = Tick::ETERNITY;
             return;
         }
-        let ms = if self.srv_state == ScState::ShutW && srv_fin != 0 {
-            srv_fin
-        } else {
-            self.tunnel_ms().unwrap_or(self.timeouts.server)
-        };
+        let ms = self.tunnel_ms().unwrap_or(self.timeouts.server);
         self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        self.flags.set(sess_flags::SRV_FIN_ARMED);
     }
 
     /// Attaches a server-side connection that is still connecting.
@@ -2718,10 +2764,10 @@ impl TcpSession {
             }
         }
         // The server just connected: not half-closed, so no `timeout server-fin` yet.
-        self.arm_server(now, 0);
+        self.arm_server(now);
         // A TCP stream is a tunnel from here: the client's timer, armed at accept, restarts.
         if self.mode == Mode::Tcp && self.tunnel_ms().is_some() {
-            self.arm_client(now, 0);
+            self.arm_client(now);
         }
         // `AN_RES_INSPECT` runs from here, before any of the response has arrived.
         if let Some(r) = self.res_inspect.as_mut() {
@@ -4948,16 +4994,15 @@ impl TcpSession {
     /// engine's close paths to act on in the same pass: nothing is returned for a caller to
     /// drop. The engine dropped every error `process` returned, and an error ended nothing
     /// until a timeout fired (T261).
-    /// One pass of the state machine and its re-arms. `cli_fin` and `srv_fin` (ms, 0 unset)
-    /// are the frontend's `timeout client-fin` and the backend's `timeout server-fin`;
-    /// [`Self::arm_client`]/[`Self::arm_server`] apply them to a side whose write direction
-    /// Alcyon has shut (a `ScState::ShutW` one) instead of the base I/O timeout.
+    /// One pass of the state machine and its re-arms. A side re-armed while its write
+    /// direction is shut (`ScState::ShutW`) is left marked (`sess_flags::FIN_ARMED`) for the
+    /// engine to apply `timeout client-fin`/`server-fin` over ([`Self::apply_fin_timeouts`]).
     /// `srv_port_ofst` is the port offset of the server the stream is connected to
     /// (a `server` address written `:+N` or `:-N`): the `socks4` request is rebuilt from
     /// the destination plus that offset, as the connect computed it. `0` for every other
     /// server. The session does not store it: it is the server's, and the engine reads it
     /// from the server's slot (`ServerSet::port_ofst_at`) on the way in.
-    pub fn advance(&mut self, now: Tick, cli_fin: u32, srv_fin: u32, srv_port_ofst: i32) {
+    pub fn advance(&mut self, now: Tick, srv_port_ofst: i32) {
         self.passes_ran_out = false;
         for pass in 0..16 {
             let a = self.process_cli();
@@ -4983,13 +5028,13 @@ impl TcpSession {
                     ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
                 )
             {
-                self.arm_client(now, cli_fin);
+                self.arm_client(now);
             }
             if matches!(
                 self.srv_state,
                 ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
             ) {
-                self.arm_server(now, srv_fin);
+                self.arm_server(now);
             }
         }
         self.arm_request(now);
@@ -5000,9 +5045,10 @@ impl TcpSession {
     /// # Errors
     /// None: an error ends its side of the session instead (T261).
     pub fn process(&mut self, now: Tick) -> io::Result<()> {
-        // A test-only entry (no frontend/backend to read the fin timeouts from, no server slot:
-        // no port offset).
-        self.advance(now, 0, 0, 0);
+        // A test-only entry: it has no frontend/backend to read the fin timeouts from and no server slot
+        // (no port offset), so
+        // it applies none (the runtime does, after [`Self::advance`]).
+        self.advance(now, 0);
         Ok(())
     }
 
@@ -5046,7 +5092,7 @@ impl TcpSession {
                         h2.enqueue_frame(&alcyon_proto::h2::Frame::GoAway { last_stream_id: last, error_code: alcyon_proto::h2::H2Error::NoError, debug_data: Vec::new() });
                         self.flags.set(sess_flags::H2_IDLE_GOAWAY);
                         self.cli_exp = Tick::ETERNITY;
-                        self.arm_client(now, 0);
+                        self.arm_client(now);
                     }
                     self.ending.get_or_insert(Ending::Timeout(Which::Client));
                     return true;
@@ -5057,7 +5103,7 @@ impl TcpSession {
                 if self.h2_preface_pending() && !self.flags.has(sess_flags::H2_IDLE_GOAWAY) {
                     self.flags.set(sess_flags::H2_IDLE_GOAWAY);
                     self.cli_exp = Tick::ETERNITY;
-                    self.arm_client(now, 0);
+                    self.arm_client(now);
                     return false;
                 }
                 self.cli_state = ScState::Error;
