@@ -536,6 +536,9 @@ pub(crate) fn parse_http_check_directive(
             let mut comment = None;
             let mut on_success = None;
             let mut on_error = None;
+            let mut ok_status = None;
+            let mut err_status = None;
+            let mut tout_status = None;
             let mut pattern = None;
             let mut i = 2;
             let one_pattern = |pattern: &Option<HttpCheckExpectPattern>| {
@@ -639,13 +642,63 @@ pub(crate) fn parse_http_check_directive(
                         }
                         i += 1;
                     }
-                    "ok-status" | "error-status" | "tout-status" | "status-code" | "custom" => {
+                    "status-code" | "custom" => {
                         return Err(check_err(
                             kw,
                             format!(
                                 "'http-check expect {key}' is not supported: Alcyon does not implement it, and the rule would be evaluated without it"
                             ),
                         ));
+                    }
+                    // The status the rule makes the check report on success, on failure, or
+                    // when `timeout check` expires on it. `L7OKC` would stop the server
+                    // (`NOLB`), which Alcyon has no state for.
+                    "ok-status" | "error-status" | "tout-status" => {
+                        if in_pattern {
+                            return Err(check_err(kw, format!("[!] not supported with '{key}'.")));
+                        }
+                        let v = arg(1, "a string")?;
+                        let value = v.text.to_ascii_uppercase();
+                        let status = match (key, value.as_str()) {
+                            ("ok-status", "L4OK" | "L6OK" | "L7OK") => Some(match value.as_str() {
+                                "L4OK" => "L4OK",
+                                "L6OK" => "L6OK",
+                                _ => "L7OK",
+                            }),
+                            ("error-status", "L4CON" | "L6RSP" | "L7RSP" | "L7STS") => Some(match value.as_str() {
+                                "L4CON" => "L4CON",
+                                "L6RSP" => "L6RSP",
+                                "L7RSP" => "L7RSP",
+                                _ => "L7STS",
+                            }),
+                            ("tout-status", "L4TOUT" | "L6TOUT" | "L7TOUT") => Some(match value.as_str() {
+                                "L4TOUT" => "L4TOUT",
+                                "L6TOUT" => "L6TOUT",
+                                _ => "L7TOUT",
+                            }),
+                            ("ok-status" | "error-status", "L7OKC") => {
+                                return Err(check_err(
+                                    kw,
+                                    format!(
+                                        "'http-check expect {key} L7OKC' is not implemented in Alcyon: the server has no stopping (NOLB) state"
+                                    ),
+                                ));
+                            }
+                            _ => {
+                                let list = match key {
+                                    "ok-status" => "'L4OK', 'L6OK', 'L7OK' or 'L7OKC'",
+                                    "error-status" => "'L4CON', 'L6RSP', 'L7RSP' or 'L7STS'",
+                                    _ => "'L4TOUT', 'L6TOUT' or 'L7TOUT'",
+                                };
+                                return Err(check_err(kw, format!("'{key}' only supports {list} status (got '{v}').", v = v.text)));
+                            }
+                        };
+                        match key {
+                            "ok-status" => ok_status = status,
+                            "error-status" => err_status = status,
+                            _ => tout_status = status,
+                        }
+                        i += 1;
                     }
                     other => {
                         return Err(check_err(
@@ -662,7 +715,7 @@ pub(crate) fn parse_http_check_directive(
                 return Err(check_err(kw, "http-check expect requires pattern"));
             };
             http_check_add_check(rules, httpchk, httpchk_own, HttpCheckRuleKind::Expect, kw)?;
-            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment, on_success, on_error });
+            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment, on_success, on_error, ok_status, err_status, tout_status });
             Ok(())
         }
         "connect" => {
@@ -1204,6 +1257,9 @@ pub(crate) fn build_resolved_http_check(
                 comment,
                 on_success,
                 on_error,
+                ok_status,
+                err_status,
+                tout_status,
             } => {
                 steps.push(ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
                     pattern: pattern.clone(),
@@ -1213,6 +1269,9 @@ pub(crate) fn build_resolved_http_check(
                     on_success: on_success.clone(),
                     on_error: on_error.clone(),
                     step: index + 1,
+                    ok_status: *ok_status,
+                    err_status: *err_status,
+                    tout_status: *tout_status,
                 }));
             }
             HttpCheckAction::SetVar { var_name, expr } => {
@@ -1261,10 +1320,25 @@ pub(crate) fn build_resolved_http_check(
             // After the request: the implicit send of `option httpchk` is rule 0 when
             // the section has no `http-check` line.
             step: rule_index.max(1) + 1,
+            ok_status: None,
+            err_status: None,
+            tout_status: None,
         }));
     }
 
-    ResolvedHttpCheck { send_state, steps }
+    // `HAProxy` reports the success through the `ok_status` of the last rule that sets
+    // its current step (connect, send or expect); the default `L7OKD` is the same as
+    // none of them.
+    let ok_status = steps
+        .iter()
+        .rev()
+        .find(|s| matches!(s, ResolvedHttpStep::Connect { .. } | ResolvedHttpStep::Send(_) | ResolvedHttpStep::Expect(_)))
+        .and_then(|s| match s {
+            ResolvedHttpStep::Expect(r) => r.ok_status,
+            _ => None,
+        });
+
+    ResolvedHttpCheck { send_state, steps, ok_status }
 }
 
 pub(crate) fn build_resolved_tcp_steps(
@@ -1438,6 +1512,41 @@ pub(crate) fn register_section_checks(
             );
         }
         shared = Some(resolved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `ok-status` of a rule does not apply when the check completes on another
+    /// rule: the last rule it runs (a `connect`) reports the success, not the expect.
+    #[test]
+    fn an_ok_status_does_not_apply_when_the_check_completes_on_another_rule() {
+        let server = Server::default();
+        let expect = |ok_status| HttpCheckAction::Expect {
+            pattern: HttpCheckExpectPattern::Status(vec![(200, 399)]),
+            negate: false,
+            min_recv: -1,
+            comment: None,
+            on_success: None,
+            on_error: None,
+            ok_status,
+            err_status: None,
+            tout_status: None,
+        };
+        let last_rule_is_connect = build_resolved_http_check(
+            None,
+            &[expect(Some("L6OK")), HttpCheckAction::Connect { addr: None, port: None, send_proxy: false }],
+            &server,
+        );
+        assert_eq!(last_rule_is_connect.ok_status, None);
+        let last_rule_is_expect = build_resolved_http_check(
+            None,
+            &[expect(Some("L6OK")), expect(Some("L4OK"))],
+            &server,
+        );
+        assert_eq!(last_rule_is_expect.ok_status, Some("L4OK"));
     }
 }
 

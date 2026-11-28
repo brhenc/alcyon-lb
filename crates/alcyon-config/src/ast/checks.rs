@@ -55,6 +55,12 @@ pub enum HttpCheckAction {
         /// `on-error <fmt>`: a log-format rendered when this rule fails, in place of the
         /// default message; empty when not given.
         on_error: Option<String>,
+        /// `ok-status`: the status to report when the check passes on this rule.
+        ok_status: Option<&'static str>,
+        /// `error-status`: the status to report when the check fails on this rule.
+        err_status: Option<&'static str>,
+        /// `tout-status`: the status to report when `timeout check` expires on this rule.
+        tout_status: Option<&'static str>,
     },
     Comment(String),
     SendState,
@@ -242,6 +248,9 @@ pub enum ResolvedCheckConfig {
 pub struct ResolvedHttpCheck {
     pub send_state: bool,
     pub steps: Vec<ResolvedHttpStep>,
+    /// The `ok-status` of the last rule the check completes on (`HAProxy` reports the
+    /// success through its `ok_status`, or `L7OKD` for a default); `None` without it.
+    pub ok_status: Option<&'static str>,
 }
 
 /// Single step in an HTTP health check sequence.
@@ -294,6 +303,10 @@ pub struct ResolvedHttpExpectRule {
     /// The step `HAProxy` names in this rule's failure messages: its index among the
     /// section's `http-check` lines plus one; 2 for the expect added when there is none.
     pub step: usize,
+    /// `ok-status` / `error-status` / `tout-status` of this rule, upper-cased.
+    pub ok_status: Option<&'static str>,
+    pub err_status: Option<&'static str>,
+    pub tout_status: Option<&'static str>,
 }
 
 /// Single step in a multi-step TCP health check.
