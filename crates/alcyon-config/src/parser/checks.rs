@@ -934,7 +934,9 @@ pub(crate) fn build_resolved_http_check(
         steps.push(ResolvedHttpStep::Connect {
             addr: None,
             port: server.check_port,
-            send_proxy: server_send_proxy,
+            // The server's `check-send-proxy` applies only to the default (implicit)
+            // connect; an explicit `http-check connect` has its own `send-proxy`.
+            send_proxy: server_send_proxy || server.check_send_proxy,
         });
     }
 
@@ -1070,7 +1072,9 @@ pub(crate) fn build_resolved_tcp_steps(
     if !has_connect {
         steps.push(ResolvedTcpStep::Connect {
             port: server.check_port,
-            send_proxy: server.send_proxy || server.send_proxy_v2,
+            // The server's `check-send-proxy` applies only to the default (implicit)
+            // connect; an explicit `tcp-check connect` has its own `send-proxy`.
+            send_proxy: server.send_proxy || server.send_proxy_v2 || server.check_send_proxy,
             implicit: true,
             rule_port: None,
             comment: None,
@@ -1181,7 +1185,9 @@ pub(crate) fn register_section_checks(
             let chk = build_resolved_http_check(httpchk, http_checks, server);
             ResolvedCheckConfig::Http(Box::new(chk))
         } else {
-            ResolvedCheckConfig::TcpConnect
+            // A plain check: the PROXY protocol is sent only for `check-send-proxy`
+            // (the server's `send-proxy`/`send-proxy-v2` behavior is left untouched).
+            ResolvedCheckConfig::TcpConnect { send_proxy: server.check_send_proxy }
         };
 
         let resolved = match shared.take() {

@@ -55,6 +55,7 @@ pub(crate) fn parse_server(
     let mut rise = default_server.and_then(|d| d.rise);
     let mut send_proxy = default_server.is_some_and(|d| d.send_proxy);
     let mut send_proxy_v2 = default_server.is_some_and(|d| d.send_proxy_v2);
+    let mut check_send_proxy = default_server.is_some_and(|d| d.check_send_proxy);
     // `srv_settings_cpy` copies `default-server`'s TLVs first; the server's own
     // `set-proxy-v2-tlv-fmt` entries are appended, so the inherited ones are sent first.
     let mut ppv2_tlvs = default_server.map(|d| d.ppv2_tlvs.clone()).unwrap_or_default();
@@ -135,6 +136,10 @@ pub(crate) fn parse_server(
             "no-send-proxy" => send_proxy = false,
             "send-proxy-v2" => send_proxy_v2 = true,
             "no-send-proxy-v2" => send_proxy_v2 = false,
+            // `check-send-proxy` affects only health checks; the server's own
+            // `send-proxy` is left alone (`srv_parse_check_send_proxy`, src/check.c).
+            "check-send-proxy" => check_send_proxy = true,
+            "no-check-send-proxy" => check_send_proxy = false,
             "socks4" => {
                 socks4 = Some(parse_socks4_addr(tokens, i, who)?);
                 i += 1;
@@ -301,7 +306,7 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             // What these turn on, Alcyon never does: they leave the server as Alcyon runs it.
-            "stick" | "no-check-send-proxy" | "no-check-reuse-pool"
+            "stick" | "no-check-reuse-pool"
             | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
             _ => i = unimplemented_server_keyword(tokens, i, who)?,
         }
@@ -381,6 +386,7 @@ pub(crate) fn parse_server(
         rise,
         send_proxy,
         send_proxy_v2,
+        check_send_proxy,
         weight,
         maxconn,
         pool: {
@@ -1027,6 +1033,10 @@ pub(crate) fn parse_default_server(
             "no-send-proxy" => cfg.send_proxy = false,
             "send-proxy-v2" => cfg.send_proxy_v2 = true,
             "no-send-proxy-v2" => cfg.send_proxy_v2 = false,
+            // `check-send-proxy` affects only health checks; the server's own
+            // `send-proxy` is left alone (`srv_parse_check_send_proxy`, src/check.c).
+            "check-send-proxy" => cfg.check_send_proxy = true,
+            "no-check-send-proxy" => cfg.check_send_proxy = false,
             // `default-server` inherits `socks4`/`check-via-socks4` to its servers
             // (`srv_settings_cpy` copies both from the default server).
             "socks4" => {
@@ -1143,7 +1153,7 @@ pub(crate) fn parse_default_server(
                 cfg.resolvers = Some(server_kw_arg(tokens, i, None, "expects <resolvers_id> as argument.")?.text.as_str().into());
                 i += 1;
             }
-            "stick" | "no-check-send-proxy" | "no-check-reuse-pool"
+            "stick" | "no-check-reuse-pool"
             | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
             _ => i = unimplemented_server_keyword(tokens, i, None)?,
         }

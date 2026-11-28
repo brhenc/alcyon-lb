@@ -1131,7 +1131,7 @@ fn build_http_request_payload_into(
     payload.clear();
 
     if send_proxy {
-        let _ = write!(payload, "PROXY TCP4 {} {} 0 {}\r\n", target_addr.ip(), target_addr.ip(), target_addr.port());
+        write_check_proxy_v1(payload, check.sock.as_ref(), target_addr);
     }
 
     let step_fmts = check
@@ -1729,6 +1729,25 @@ pub fn step_check(
                     Ok(Some(io::Error::from(io::ErrorKind::NotConnected)))
                 };
                 if let Ok(None) = connect_res {
+                    // `check-send-proxy`: the PROXY protocol v1 header goes on the raw
+                    // connection, before the (TLS) handshake. If it cannot be sent in full
+                    // the check fails.
+                    if check.resolved_config
+                        .as_deref()
+                        .is_some_and(|r| matches!(r, ResolvedCheckConfig::TcpConnect { send_proxy: true }))
+                    {
+                        let target = check_target(check);
+                        if !send_check_proxy_header(check, target) {
+                            cleanup_check_socket(check, fdtab, poller);
+                            let event = check.on_failure_full("L7RSP", "Connection closed by server", duration, None, None);
+                            let next = check.schedule_next(now);
+                            check.next_check = next;
+                            return Ok(CheckStep {
+                                next: Some(next),
+                                event,
+                            });
+                        }
+                    }
                     if let Some(step) = check_handshake_step(check, fdtab, poller, raw_fd, now, duration) {
                         return Ok(step);
                     }
@@ -1911,7 +1930,7 @@ pub fn step_check(
         // A reference to the backend's shared check (it was a deep copy per run).
         let resolved = check.resolved_config.clone();
 
-        match resolved.as_deref().unwrap_or(&ResolvedCheckConfig::TcpConnect) {
+        match resolved.as_deref().unwrap_or(&ResolvedCheckConfig::TcpConnect { send_proxy: false }) {
             ResolvedCheckConfig::Http(_) => {
                 check.run.vars.clear();
                 check.run.req_buf.clear();
@@ -1973,11 +1992,14 @@ pub fn step_check(
                     }
                 }
             }
-            ResolvedCheckConfig::TcpConnect => {
+            ResolvedCheckConfig::TcpConnect { send_proxy } => {
                 check.run.sub_state = CheckSubState::TcpConnecting;
                 match connect_check(proxies, check, None, true) {
                     Ok((sock, immediate)) => {
-                        if immediate {
+                        // `check-send-proxy`: the PROXY protocol v1 header goes right after
+                        // the connect (the `TcpConnecting` step sends it), so an immediate
+                        // connect is not finished yet.
+                        if immediate && !*send_proxy {
                             let event = check.on_success(0);
                             let next = check.schedule_next(now);
                             check.next_check = next;
@@ -2424,7 +2446,7 @@ fn progress_tcp_check(
 
     while step_idx < steps.len() {
         match &steps[step_idx] {
-            ResolvedTcpStep::Connect { port, implicit, .. } => {
+            ResolvedTcpStep::Connect { port, implicit, send_proxy, .. } => {
                 let allow_socks4 = *implicit;
                 let target_addr =
                     SocketAddr::new(check.config.check_addr.unwrap_or(check.addr.ip()), port.unwrap_or(check.addr.port()));
@@ -2457,10 +2479,15 @@ fn progress_tcp_check(
                             return Ok(step);
                         }
                         check.run.tcp_connect_step = None;
+                        if let Some(step) = finish_tcp_connect_step(
+                            check, fdtab, poller, now, duration, target_addr, *send_proxy,
+                        ) {
+                            return Ok(step);
+                        }
                         step_idx += 1;
                         continue;
                     }
-                    
+
                     let connect_err = connect_res.as_ref().ok().and_then(Option::as_ref);
                     let info = tcp_connect_failure_info(&steps, step_idx, connect_err);
                     cleanup_check_socket(check, fdtab, poller);
@@ -2483,7 +2510,7 @@ fn progress_tcp_check(
                 send_offset = 0;
 
                 let connected = connect_check(proxies, check, Some(target_addr), allow_socks4);
-                if let Ok((sock, immediate)) = connected {
+                if let Ok((sock, _)) = connected {
                         let raw_fd = sock.as_raw_fd();
                         check.run.check_fd = Some(raw_fd);
                         check.run.tcp_connect_step = Some(step_idx);
@@ -2502,11 +2529,6 @@ fn progress_tcp_check(
                             true,
                         );
                         check.sock = Some(sock);
-
-                        if immediate {
-                            step_idx += 1;
-                            continue;
-                        }
                         check.run.sub_state = CheckSubState::TcpRunning {
                             step_idx,
                             send_offset,
@@ -2738,6 +2760,77 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
         check.xprt = std::mem::replace(&mut check.xprt, ServerXprt::Plain).into_h2()?;
     }
     Ok((sock, false))
+}
+
+/// The PROXY protocol v1 line a check sends (`conn_send_proxy` -> `make_proxy_line_v1`):
+/// the check connection's own address and port as the source, the address it connected to
+/// as the destination, `TCP4` or `TCP6` by family, and `UNKNOWN` when the two differ or the
+/// local address cannot be read. Built on the stack, appended to `out`.
+fn write_check_proxy_v1(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAddr) {
+    let local = match sock.map(rustix::net::getsockname) {
+        Some(Ok(rustix::net::SocketAddrAny::V4(v4))) => Some(SocketAddr::V4(std::net::SocketAddrV4::new(*v4.ip(), v4.port()))),
+        Some(Ok(rustix::net::SocketAddrAny::V6(v6))) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*v6.ip(), v6.port(), 0, 0))),
+        _ => None,
+    };
+    let hdr = match (local, dst) {
+        (Some(SocketAddr::V4(s)), SocketAddr::V4(d)) => {
+            alcyon_proto::proxy_protocol::ProxyHeader::new_v1_ipv4(*s.ip(), *d.ip(), s.port(), d.port())
+        }
+        (Some(SocketAddr::V6(s)), SocketAddr::V6(d)) => {
+            alcyon_proto::proxy_protocol::ProxyHeader::new_v1_ipv6(*s.ip(), *d.ip(), s.port(), d.port())
+        }
+        _ => alcyon_proto::proxy_protocol::ProxyHeader::new_v1_unknown(),
+    };
+    let mut buf = [0u8; alcyon_proto::proxy_protocol::PP1_MAX_LINE_LEN];
+    if let Ok(n) = hdr.encode(&mut buf) {
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// Sends the `PROXY` protocol v1 header a check must send first (the `check-send-proxy`
+/// header, or the one of an explicit `tcp-check connect send-proxy`), built into the
+/// pooled request buffer. Returns `false` when the header cannot be sent in full (the
+/// socket is dead or the send would block).
+fn send_check_proxy_header(check: &mut ServerCheckState, target_addr: SocketAddr) -> bool {
+    check.run.req_buf.clear();
+    let Some(sock) = check.sock.as_ref() else {
+        return false;
+    };
+    write_check_proxy_v1(&mut check.run.req_buf, Some(sock), target_addr);
+    let mut off = 0;
+    while off < check.run.req_buf.len() {
+        match check.xprt.send(sock.as_fd(), &check.run.req_buf[off..]) {
+            Ok(Io::Done(n)) => off += n,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Completes a `tcp-check connect` step: when the step sends the PROXY protocol, the
+/// header goes out before the check moves on. Returns `None` when the step is complete
+/// and the caller advances, or the step that ends the check.
+fn finish_tcp_connect_step(
+    check: &mut ServerCheckState,
+    fdtab: &mut FdTab,
+    poller: &mut Poller,
+    now: Tick,
+    duration: u32,
+    target_addr: SocketAddr,
+    send_proxy: bool,
+) -> Option<CheckStep> {
+    if !send_proxy {
+        return None;
+    }
+    if !send_check_proxy_header(check, target_addr) {
+        cleanup_check_socket(check, fdtab, poller);
+        let event = check.on_failure_full("L7RSP", "Connection closed by server", duration, None, None);
+        let next = check.schedule_next(now);
+        check.next_check = next;
+        Some(CheckStep { next: Some(next), event })
+    } else {
+        None
+    }
 }
 
 /// The Host header an HTTP check sends, the automatic SNI of a TLS check
@@ -4364,7 +4457,8 @@ mod tests {
             &mut scratch,
         );
         let text = String::from_utf8_lossy(&payload);
-        assert!(text.starts_with("PROXY TCP4 127.0.0.1 127.0.0.1 0 8080\r\n"));
+        // No check socket: the source is unknown, so the line is `PROXY UNKNOWN`.
+        assert!(text.starts_with("PROXY UNKNOWN\r\n"), "{text}");
         assert!(text.contains("x-lit: 1\r\n"));
         assert!(text.contains("host: example.com\r\n"));
 
@@ -4518,6 +4612,195 @@ mod tests {
             cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
         }
     }
+
+    /// Grading (2026-11-28, measured on the 3.5-dev11 oracle): the header a check sends
+    /// names the check connection's own source address and port, and the family of the
+    /// addresses: `PROXY TCP4 127.0.0.1 127.0.0.1 <sport> <port>` and
+    /// `PROXY TCP6 ::1 ::1 <sport> <port>`.
+    #[test]
+    fn check_send_proxy_header_names_the_source_port_and_the_family() {
+        use std::io::Read as _;
+        for host in ["127.0.0.1", "::1"] {
+            let listener = std::net::TcpListener::bind((host, 0)).unwrap();
+            let dst = listener.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(dst).unwrap();
+            let src = client.local_addr().unwrap();
+            let mut s = ServerCheckState::new(0, 0, dst, ServerCheckConfig::default(), Tick(0));
+            s.sock = Some(OwnedFd::from(client));
+            assert!(send_check_proxy_header(&mut s, dst));
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut got = vec![0u8; 128];
+            let n = peer.read(&mut got).unwrap();
+            let fam = if dst.is_ipv4() { "TCP4" } else { "TCP6" };
+            let want = format!("PROXY {fam} {} {} {} {}\r\n", src.ip(), dst.ip(), src.port(), dst.port());
+            assert_eq!(String::from_utf8_lossy(&got[..n]), want);
+        }
+    }
+
+    /// `check-send-proxy`: the PROXY protocol v1 header is written to the check's request
+    /// buffer and sent on the check socket; a missing or unconnected socket fails the send,
+    /// and a failed send fails the `tcp-check connect` step with L7RSP.
+    #[test]
+    fn check_send_proxy_header_sends_and_finishes_connect_step() {
+        let target = "127.0.0.1:8080".parse().unwrap();
+
+        // No socket: the header cannot be sent.
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
+        assert!(!send_check_proxy_header(&mut s, target));
+
+        // Unconnected socket: the send fails, but the header was still built.
+        let sock = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            None,
+        ).unwrap();
+        s.sock = Some(sock);
+        assert!(!send_check_proxy_header(&mut s, target));
+        // An unbound socket reads as 0.0.0.0:0 for its own address.
+        assert_eq!(s.run.req_buf, b"PROXY TCP4 0.0.0.0 127.0.0.1 0 8080\r\n");
+
+        // Connected socket: the header is written and sent.
+        let (_listener, fd) = stalled_socket();
+        s.sock = Some(fd);
+        assert!(send_check_proxy_header(&mut s, target));
+
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+
+        // `finish_tcp_connect_step` with no send-proxy is a no-op.
+        assert!(finish_tcp_connect_step(&mut s, &mut fdtab, &mut poller, Tick(0), 0, target, false).is_none());
+
+        // send-proxy on a connected socket: the header goes out, the step continues.
+        assert!(finish_tcp_connect_step(&mut s, &mut fdtab, &mut poller, Tick(0), 0, target, true).is_none());
+
+        // send-proxy on an unconnected socket: the check fails with L7RSP.
+        let bad = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            None,
+        ).unwrap();
+        s.sock = Some(bad);
+        let step = finish_tcp_connect_step(&mut s, &mut fdtab, &mut poller, Tick(0), 0, target, true).unwrap();
+        assert!(step.event.is_some());
+        assert_eq!(s.last_status_code, "L7RSP");
+    }
+
+    /// A plain `check` with `check-send-proxy`: when the connection reports as ready but the
+    /// PROXY header cannot be sent, `step_check` fails the check with L7RSP.
+    #[test]
+    fn a_tcp_connect_check_with_check_send_proxy_fails_when_the_header_cannot_be_sent() {
+        let sock = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            None,
+        ).unwrap();
+        let bad_fd = sock.as_raw_fd();
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
+        s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpConnect { send_proxy: true }));
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+        fdtab.insert(bad_fd, FdState::Conn { task: TaskRef::NONE, conn: 0 }, Interest::WRITE);
+        fdtab.set_ready(bad_fd, true, true);
+        s.run.check_fd = Some(bad_fd);
+        s.sock = Some(sock);
+        s.in_progress = true;
+        s.exp = Tick(10_000);
+        s.run.start_tick = Tick(0);
+        s.run.sub_state = CheckSubState::TcpConnecting;
+        let step = step_check(&mut s, &mut fdtab, &mut poller, Tick(1), &crate::table::Table::new(Vec::new())).unwrap();
+        assert!(step.event.is_some());
+        assert_eq!(s.last_status_code, "L7RSP");
+    }
+
+    /// `check-send-proxy` on a plain `check`: the fresh `TcpConnect` dispatch opens the
+    /// connection, and an immediate connect that still owes the PROXY header is not finished
+    /// until the header is sent (it waits in `TcpConnecting`).
+    #[test]
+    fn a_plain_check_with_check_send_proxy_connects_and_waits_for_the_header() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut s = ServerCheckState::new(0, 0, addr, ServerCheckConfig::default(), Tick(0));
+        s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpConnect { send_proxy: true }));
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+        let step = step_check(&mut s, &mut fdtab, &mut poller, Tick(1), &crate::table::Table::new(Vec::new())).unwrap();
+        assert!(s.in_progress);
+        assert!(s.sock.is_some());
+        assert!(matches!(s.run.sub_state, CheckSubState::TcpConnecting));
+        assert!(step.next.is_some());
+        cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
+    }
+
+    /// `tcp-check connect` with `check-send-proxy`: when the connect completes on a ready
+    /// socket, the PROXY header is sent and the step advances (`finish_tcp_connect_step`).
+    #[test]
+    fn a_tcp_check_connect_step_sends_the_proxy_header_when_connect_completes() {
+        let (_listener, fd) = stalled_socket();
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
+        s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            port: None,
+            send_proxy: true,
+            implicit: true,
+            rule_port: None,
+            comment: None,
+        }])));
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+        let raw_fd = fd.as_raw_fd();
+        fdtab.insert(raw_fd, FdState::Conn { task: TaskRef::NONE, conn: 0 }, Interest::WRITE);
+        fdtab.set_ready(raw_fd, true, true);
+        s.run.check_fd = Some(raw_fd);
+        s.sock = Some(fd);
+        s.in_progress = true;
+        s.exp = Tick(10_000);
+        s.run.sub_state = CheckSubState::TcpRunning { step_idx: 0, send_offset: 0, recv_buf: Vec::new() };
+        let step = progress_tcp_check(&mut s, &mut fdtab, &mut poller, Tick(1), 0, &crate::table::Table::new(Vec::new())).unwrap();
+        assert!(step.event.is_some());
+        assert!(step.next.is_some());
+        cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
+    }
+
+    /// `tcp-check connect` with `check-send-proxy`: when the PROXY header cannot be sent in
+    /// full (the socket's send buffer is full), the check fails with L7RSP.
+    #[test]
+    fn a_tcp_check_connect_step_fails_when_the_proxy_header_cannot_be_sent() {
+        let (_listener, fd) = stalled_socket();
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
+        s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            port: None,
+            send_proxy: true,
+            implicit: true,
+            rule_port: None,
+            comment: None,
+        }])));
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+        let raw_fd = fd.as_raw_fd();
+        fdtab.insert(raw_fd, FdState::Conn { task: TaskRef::NONE, conn: 0 }, Interest::WRITE);
+        fdtab.set_ready(raw_fd, true, true);
+        s.run.check_fd = Some(raw_fd);
+        s.sock = Some(fd);
+        s.in_progress = true;
+        s.exp = Tick(10_000);
+        s.run.sub_state = CheckSubState::TcpRunning { step_idx: 0, send_offset: 0, recv_buf: Vec::new() };
+        // Fill the socket's send buffer so the PROXY header send cannot complete in one go.
+        let payload = vec![b'x'; 1 << 20];
+        {
+            let sock = s.sock.as_ref().unwrap();
+            loop {
+                match s.xprt.send(sock.as_fd(), &payload) {
+                    Ok(Io::Done(_)) => continue,
+                    _ => break,
+                }
+            }
+        }
+        let step = progress_tcp_check(&mut s, &mut fdtab, &mut poller, Tick(1), 0, &crate::table::Table::new(Vec::new())).unwrap();
+        assert!(step.event.is_some());
+        assert_eq!(s.last_status_code, "L7RSP");
+        cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
+    }
+
 }
 
 /// What the stats pages read of a server's check: its own state on the worker that runs the
