@@ -2028,7 +2028,7 @@ pub(crate) fn validate_config(
     // none of those: refuse, unless a `tcp-check` `connect` step carries one. `HAProxy`
     // prints one alert per such server, without file and line.
     let mut check_port_alerts: Vec<(usize, String)> = Vec::new();
-    for (ptype, name, servers, extras, tcp_check, tcp_checks) in listens
+    'proxies: for (ptype, name, servers, extras, tcp_check, tcp_checks) in listens
         .iter()
         .map(|l| ("proxy", &l.name, &l.servers, &l.server_extras, l.tcp_check, &l.tcp_checks))
         .chain(backends.iter().map(|b| ("backend", &b.name, &b.servers, &b.server_extras, b.tcp_check, &b.tcp_checks)))
@@ -2066,7 +2066,9 @@ pub(crate) fn validate_config(
                     continue;
                 }
             };
+            // `init_srv_check` returns `ERR_ABORT`: the check stops at the first one.
             check_port_alerts.push((line, msg));
+            break 'proxies;
         }
     }
     if !check_port_alerts.is_empty() {

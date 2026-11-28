@@ -620,3 +620,17 @@ fn load_time_rows() {
         );
     }
 }
+
+/// `init_srv_check` returns `ERR_ABORT` for the first server with neither service port nor
+/// check port, and the configuration check stops there: one alert, not one per server.
+#[test]
+fn only_the_first_portless_check_is_reported() {
+    let bin = bin();
+    let (rc, err) = check_cfg(
+        &bin,
+        &load_cfg_multi("  server s1 127.0.0.1 check\n  server s2 127.0.0.1 check\n  server-template t 2 127.0.0.1:+10 check"),
+    );
+    assert_ne!(rc, 0, "rc={rc}\n{err}");
+    assert_eq!(err.matches("has neither service port nor check port").count(), 1, "{err}");
+    assert!(err.contains("server 's1' has neither"), "{err}");
+}
