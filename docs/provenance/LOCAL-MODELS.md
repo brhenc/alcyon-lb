@@ -49,7 +49,7 @@ How the code came in:
 | Gemini 4 Neon, xhigh | 6 | 9118 | 8794 |
 | Qwen3.8-27B NariQ 3.0bpw | 2 | 753 | 330 |
 | Gemini 4 Neon, high | 1 | 282 | 282 |
-| Ternary-Bonsai-2.5-27B | 4 | 1348 | 1330 |
+| Ternary-Bonsai-2.5-27B | 4 | 1348 | 1329 |
 
 ## Commits
 
@@ -209,4 +209,4 @@ Each file is shown as `path +added/still-on-HEAD`.
 | 2026-11-27 | CHKSENDPROXY | Ternary-Bonsai-2.5-27B | `7d6767f0dc` | 508 | 497 | `crates/alcyon-config/src/ast/checks.rs` +3/3<br>`crates/alcyon-config/src/ast/server.rs` +6/6<br>`crates/alcyon-config/src/parser/checks.rs` +9/9<br>`crates/alcyon-config/src/parser/server.rs` +12/12<br>`crates/alcyon-config/src/parser/server_keywords.rs` +1/1<br>`crates/alcyon-config/tests/it/server_keywords.rs` +5/5<br>`crates/alcyon-rt/src/check.rs` +251/240<br>`crates/alcyon-rt/tests/it/check_port.rs` +2/2<br>`crates/alcyon-rt/tests/it/check_send_proxy.rs` +218/218<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
 | 2026-11-27 | REDIRIGNEMPTY | Ternary-Bonsai-2.5-27B | `3f71fbbe04` | 308 | 308 | `crates/alcyon-config/src/ast/rules_http.rs` +6/6<br>`crates/alcyon-config/src/parser/rules_http.rs` +4/4<br>`crates/alcyon-config/tests/it/response_redirect.rs` +10/10<br>`crates/alcyon-rt/src/engine.rs` +13/13<br>`crates/alcyon-rt/tests/it/http_response_redirect_ignore_empty.rs` +274/274<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
 | 2026-11-27 | SETSEVOUT | Ternary-Bonsai-2.5-27B | `718847ef69` | 231 | 224 | `crates/alcyon-rt/src/applet.rs` +109/102<br>`crates/alcyon-rt/tests/it/cli_severity_output.rs` +121/121<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
-| 2026-11-27 | USESRVLF | Ternary-Bonsai-2.5-27B | `51ffade3df` | 301 | 301 | `crates/alcyon-config/src/parser/mod.rs` +10/10<br>`crates/alcyon-rt/src/engine.rs` +21/21<br>`crates/alcyon-rt/src/rule_compiled.rs` +17/17<br>`crates/alcyon-rt/src/srv_set.rs` +8/8<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/server_disabled_use_server.rs` +1/1<br>`crates/alcyon-rt/tests/it/use_server_log_format.rs` +239/239<br>`docs/differences.md` +4/4 | unmodified model output |
+| 2026-11-27 | USESRVLF | Ternary-Bonsai-2.5-27B | `51ffade3df` | 301 | 300 | `crates/alcyon-config/src/parser/mod.rs` +10/10<br>`crates/alcyon-rt/src/engine.rs` +21/21<br>`crates/alcyon-rt/src/rule_compiled.rs` +17/17<br>`crates/alcyon-rt/src/srv_set.rs` +8/8<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/server_disabled_use_server.rs` +1/1<br>`crates/alcyon-rt/tests/it/use_server_log_format.rs` +239/239<br>`docs/differences.md` +4/3 | unmodified model output |
