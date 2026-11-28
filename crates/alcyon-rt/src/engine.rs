@@ -3543,17 +3543,32 @@ fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::HttpReqRu
 /// connection attempt, once made, counts as forwarded. A connection retry (`retried`) is an
 /// error too (`conn_retries` with no error flag); a redispatch is one retry, so it is
 /// covered.
-fn stream_facts(sess: &TcpSession, status: Option<u16>, timers: bool) -> alcyon_sample::StreamFacts {
+fn stream_facts(sess: &TcpSession, status: Option<u16>, timers: bool, at_log: bool) -> alcyon_sample::StreamFacts {
     let log = &sess.strm.log;
     let used = sess.max_retries.saturating_sub(sess.conn_retries);
-    // The byte counters `bytes_in`/`bytes_out`/`req.bytes_in`/`res.bytes_in` read (`logs`,
-    // stream.c): the same `%U` and `%B` the log prints. `req.bytes_out`/`res.bytes_out` are
-    // refused (`NOT_IMPLEMENTED`): Alcyon does not count what it forwards after rewriting.
+    let forwarded = log.queue.is_some() || log.connect.is_some();
     let req_in = stream_bytes_in(sess);
     let res_in = stream_bytes_out(sess);
+    // `req.bytes_out`/`res.bytes_out` (`logs`, stream.c) read what went out on each side: the
+    // request's and response's HTX size after the rules' rewrites, `2x` for a reply the proxy
+    // made itself (`http_forward_proxy_resp` and the stream send both advance the counter).
+    // The oracle snapshots `logs` only at stream close (`stream_process_counters`), so during a
+    // rule pass the counters still read zero (`at_log` is false there); only the log's context
+    // reads them final. In `mode tcp` there is no HTX: every byte is relayed, so what went to
+    // the peer is what came from it.
+    let (req_out, res_out) = if !at_log {
+        (0, 0)
+    } else if let Some(t) = sess.strm.txn.as_ref() {
+        (
+            if forwarded { t.req_out } else { 0 },
+            if t.local || forwarded { t.res_out } else { 0 },
+        )
+    } else {
+        (req_in, res_in)
+    };
     alcyon_sample::StreamFacts {
         error: used > 0 || status.is_some_and(|s| s >= 500),
-        forwarded: log.queue.is_some() || log.connect.is_some(),
+        forwarded,
         toapplet: log.applet,
         retries: u32::from(used),
         redispatched: sess.flags.has(sess_flags::REDISPATCHED),
@@ -3566,6 +3581,8 @@ fn stream_facts(sess: &TcpSession, status: Option<u16>, timers: bool) -> alcyon_
         srv_queue: if log.queue_is_srv { log.be_queue } else { 0 },
         req_in,
         res_in,
+        req_out,
+        res_out,
     }
 }
 
@@ -3575,7 +3592,7 @@ fn stream_facts(sess: &TcpSession, status: Option<u16>, timers: bool) -> alcyon_
 /// (`src/http_ana.c`), after the rules ran. `Alcyon` stamps its `request` at parse for
 /// the log's `%Tq`, which the log's contexts read.
 fn request_phase_facts(sess: &TcpSession) -> alcyon_sample::StreamFacts {
-    let mut facts = stream_facts(sess, None, true);
+    let mut facts = stream_facts(sess, None, true, false);
     if let Some(timers) = facts.timers.as_mut() {
         timers[1] = -1;
     }
@@ -3667,7 +3684,7 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         // The stream's five logs ride with every stream context: the timer fetches
         // (`req.timer.tq`, `res.timer.data`, ...) read them, and they are `duration_since`
         // on instants the stream already holds, not clock reads.
-        stream: Some(stream_facts(s, None, true)),
+        stream: Some(stream_facts(s, None, true, true)),
         uniq_id: stream_has_strm(s).then_some(s.strm.log.uniq_id),
         waiting_entity: s.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| {
             let (rules, stage) = if w.backend { (&be.http_req_rules, true) } else { (&fe.http_req_rules, false) };
@@ -3902,7 +3919,10 @@ fn stream_status(s: &TcpSession) -> i64 {
 /// the wire otherwise (an HTTP/2 client's request, a response the server did not make).
 fn stream_bytes_out(s: &TcpSession) -> u64 {
     let l = &s.strm.log;
-    s.strm.txn.as_ref().and_then(|t| t.rsp_htx).filter(|_| l.bytes_from_server > 0).unwrap_or(l.bytes_from_server)
+    match s.strm.txn.as_ref().map(|t| t.rsp_htx) {
+        Some(n) if n != crate::txn::HTX_NONE && l.bytes_from_server > 0 => n,
+        _ => l.bytes_from_server,
+    }
 }
 
 /// A request that never parsed counts nothing (`HAProxy`: `U=0` with `<BADREQ>`).
@@ -3911,7 +3931,7 @@ fn stream_bytes_in(s: &TcpSession) -> u64 {
     if s.mode == Mode::Http && l.request.is_none() {
         0
     } else {
-        s.strm.txn.as_ref().and_then(|t| t.req_htx).unwrap_or_else(|| s.bytes_in.saturating_sub(l.bytes_in_at_start))
+        s.strm.txn.as_ref().map(|t| t.req_htx).filter(|n| *n != crate::txn::HTX_NONE).unwrap_or_else(|| s.bytes_in.saturating_sub(l.bytes_in_at_start))
     }
 }
 
@@ -9102,7 +9122,7 @@ fn eval_tcp_req_session_rules(
         captures_res_hdr: Some(&sess.strm.log.res_captures),
         // The stream exists by the time these rules run: `fc.timer.total` reads its
         // `t_close` (0 until the stream is logged) and `fc.timer.handshake` rides with it.
-        stream: Some(stream_facts(sess, None, true)),
+        stream: Some(stream_facts(sess, None, true, false)),
         ..Default::default()
     };
 
@@ -9362,7 +9382,7 @@ fn eval_tcp_req_content_rules(
         captures_res_hdr: Some(&sess.strm.log.res_captures),
         // The stream exists by the time these rules run: the timer fetches read its logs,
         // `-1` where nothing is stamped yet.
-        stream: Some(stream_facts(sess, None, true)),
+        stream: Some(stream_facts(sess, None, true, false)),
         uniq_id: Some(sess.strm.log.uniq_id),
         ..Default::default()
     };
@@ -11234,9 +11254,10 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     let (mut moved, trailers) = crate::h2_bridge::pump_request_body(h2, &mut ch.stream, &mut cs.req);
     // A stream's entry has its transaction until it is freed.
     let Some(t) = cs.strm.txn.as_mut() else { return moved };
-    // What the trailers add to `%U`.
-    if let Some(u) = t.req_htx.as_mut() {
-        *u += trailers;
+    // What the trailers add to `%U` (and to the request as sent, `req.bytes_out`).
+    if t.req_htx != crate::txn::HTX_NONE {
+        t.req_htx += trailers;
+        t.req_out += trailers;
     }
     // The client's END_STREAM on an extended CONNECT's tunnel ends what the server is sent,
     // once what came before has gone: its FIN, as `HAProxy` sends it, and the stream ends
@@ -11320,8 +11341,10 @@ fn h3_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     ch.stream.body.drop_trailers = cs.drop_req_trailers;
     let (mut moved, trailers) = crate::h2_bridge::pump_request_body_mux(mux, &mut ch.stream, &mut cs.req);
     let Some(t) = cs.strm.txn.as_mut() else { return moved };
-    if let Some(u) = t.req_htx.as_mut() {
-        *u += trailers;
+    // What the trailers add to `%U` (and to the request as sent, `req.bytes_out`).
+    if t.req_htx != crate::txn::HTX_NONE {
+        t.req_htx += trailers;
+        t.req_out += trailers;
     }
     let before = (cs.rep.len(), t.rsp);
     let srv_gone = matches!(cs.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
@@ -14758,7 +14781,10 @@ impl EngineDispatcher<'_> {
         if wait.is_none() {
             entry.sess.strm.log.data = Some(crate::txnlog::loop_now());
             // What `%B` counts of this head: the message as the server sent it.
-            txn.rsp_htx = held.as_deref().map_or(rsp_htx, |h| crate::txn::htx_head_size(h, false)).map(|n| n.saturating_sub(h2_less));
+            let rsp_size = held.as_deref().map_or(rsp_htx, |h| crate::txn::htx_head_size(h, false)).map(|n| n.saturating_sub(h2_less));
+            txn.rsp_htx = rsp_size.unwrap_or(crate::txn::HTX_NONE);
+            // `res.bytes_out` starts as the head the rules have not edited yet.
+            txn.res_out = rsp_size.unwrap_or(0);
         }
         let fe_caps = &proxies[fe_idx].res_capture_slots;
         if wait.is_none() && !fe_caps.is_empty() {
@@ -15197,7 +15223,7 @@ impl EngineDispatcher<'_> {
             res_body: has_wait.then_some(res_body.as_slice()),
             unique_id: entry.sess.strm.log.unique_id.as_deref(),
             accept_date: Some(entry.sess.strm.log.date()),
-            stream: Some(stream_facts(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream))),
+            stream: Some(stream_facts(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream), false)),
             bc_err: entry.sess.bc_err.copied(),
             bc_reused: Some(entry.sess.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
             term_state: Some(sess_term_state(&entry.sess)),
@@ -15217,6 +15243,7 @@ impl EngineDispatcher<'_> {
         };
         let rh = RepHead {
             htx: std::cell::RefCell::new(alcyon_proto::htx::HtxSlice::over_received_with(entry.sess.rep.htx_slice_mut(), htx_region, htx_tail, htx_blocks)),
+            delta: std::cell::Cell::new(0),
         };
         ctx.res_htx = Some(&rh);
 
@@ -15470,6 +15497,9 @@ impl EngineDispatcher<'_> {
             if stopped.is_some() {
                 break 'rules stopped;
             }
+            // What the `http-response` rules rewrote is what goes on to the client: the head
+            // change into the stream's `res.bytes_out` tally, before the after-response rules.
+            res_bytes_out_delta(&mut entry.sess.strm.txn, &rh);
 
             // The backend's `cookie` line: the server's own cookie edited, the persistence
             // cookie inserted (`http_manage_server_side_cookies` and the insertion in
@@ -15557,6 +15587,8 @@ impl EngineDispatcher<'_> {
                     break 'rules Some(stop);
                 }
             }
+            // The after-response rules' rewrite too, the same way.
+            res_bytes_out_delta(&mut entry.sess.strm.txn, &rh);
             None
         };
         if res_uses_log_level {
@@ -15623,8 +15655,10 @@ impl EngineDispatcher<'_> {
             srv_msg.measure_head_by(|| Some((total_hdr_len, 0)));
             let used = srv_msg.advance_counted(entry.sess.rep.readable(), &mut pay);
             let srv_complete = srv_msg.is_done() && used == entry.sess.rep.readable().len() && entry.sess.strm.txn.as_ref().is_some_and(|t| t.srv_reusable);
-            if let Some(t) = entry.sess.strm.txn.as_mut().and_then(|t| t.rsp_htx.as_mut()) {
-                *t += pay;
+            if let Some(t) = entry.sess.strm.txn.as_mut().filter(|t| t.rsp_htx != crate::txn::HTX_NONE) {
+                t.rsp_htx += pay;
+                // The relayed body is part of what went out to the client.
+                t.res_out += pay;
             }
             entry.sess.rep.clear();
             match stop {
@@ -19217,18 +19251,51 @@ fn reread_request_length(sess: &mut TcpSession) -> bool {
     true
 }
 
+/// What removing or replacing the request headers matched by `name` changes `req.bytes_out`
+/// by, in the non-HTX request (`req_headers`): their bytes of name and value. The HTX request
+/// gets the same from `htx.set_header` / `htx.remove_header`'s return, in the pass they take.
+fn req_hdr_kv_sum(sess: &TcpSession, name: &str) -> u64 {
+    sess.req_headers
+        .as_deref()
+        .map_or(0, |h| {
+            h.iter()
+                .filter(|(k, _)| header_name_matches(k, name))
+                .map(|(k, v)| k.len() as u64 + v.len() as u64)
+                .sum()
+        })
+}
+
+/// What a request rule's edit changes `req.bytes_out` by: the bytes of the header name and
+/// value the edit adds against the ones it removes.
+fn bump_req_out(sess: &mut TcpSession, delta: i64) {
+    if let Some(t) = sess.strm.txn.as_mut() {
+        t.req_out = if delta >= 0 {
+            t.req_out.saturating_add(delta as u64)
+        } else {
+            t.req_out.saturating_sub(delta.unsigned_abs())
+        };
+    }
+}
+
 fn set_req_header(sess: &mut TcpSession, name: &str, val: &str) {
+    let add = name.len() as i64 + val.len() as i64;
     if sess.has_htx {
-        sess.with_htx_mut(|htx| {
-            let _ = htx.set_header(name, val);
-        });
+        // `htx.set_header` reports the message bytes the replaced headers took, in the same
+        // pass it rewrites, so the `req.bytes_out` delta needs no second scan. A set that does
+        // not fit (or a missing HTX) changes nothing, and leaves no bytes to count.
+        match sess.with_htx_mut(|htx| htx.set_header(name, val)) {
+            Some(Ok(removed)) => bump_req_out(sess, add - removed as i64),
+            None | Some(Err(_)) => {}
+        }
         return;
     }
+    let removed = req_hdr_kv_sum(sess, name);
     let mut hdrs = sess.req_headers.take().unwrap_or_default();
     hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
     hdrs.push((name.to_string(), val.to_string()));
     sess.req_headers = Some(hdrs);
     sess.htx_modified = true;
+    bump_req_out(sess, add - removed as i64);
 }
 
 /// [`add_req_header`] for a header `HAProxy` adds with `http_add_header` and fails the request
@@ -19275,12 +19342,13 @@ fn add_req_header(sess: &mut TcpSession, name: &str, val: &str) {
         sess.with_htx_mut(|htx| {
             let _ = htx.add_header(name, val);
         });
-        return;
+    } else {
+        let mut hdrs = sess.req_headers.take().unwrap_or_default();
+        hdrs.push((name.to_string(), val.to_string()));
+        sess.req_headers = Some(hdrs);
+        sess.htx_modified = true;
     }
-    let mut hdrs = sess.req_headers.take().unwrap_or_default();
-    hdrs.push((name.to_string(), val.to_string()));
-    sess.req_headers = Some(hdrs);
-    sess.htx_modified = true;
+    bump_req_out(sess, name.len() as i64 + val.len() as i64);
 }
 
 /// Whether the head in the request buffer is the HTX's (an HTTP/1 head nothing has edited
@@ -19442,26 +19510,41 @@ fn req_head_len(sess: &TcpSession) -> usize {
 }
 
 fn del_req_header(sess: &mut TcpSession, name: &str) {
-    // `-m beg|end|sub|reg` names a set of headers: remove each that matches.
-    if !sess.has_htx {
+    // `-m beg|end|sub|reg` names a set of headers: remove each that matches. The message bytes
+    // the removal frees are counted in the same pass, so `req.bytes_out` needs no second scan.
+    let removed = if !sess.has_htx {
         let mut hdrs = sess.req_headers.take().unwrap_or_default();
-        hdrs.retain(|(k, _)| !header_name_matches(k, name));
+        let mut removed = 0u64;
+        hdrs.retain(|(k, v)| {
+            let m = header_name_matches(k, name);
+            if m {
+                removed += k.len() as u64 + v.len() as u64;
+            }
+            !m
+        });
         sess.req_headers = Some(hdrs);
         sess.htx_modified = true;
-        return;
-    }
-    if name.starts_with('\0') {
+        removed
+    } else if name.starts_with('\0') {
         // Tombstoned by block: the indices of the others stay.
+        let removed = sess.htx_slice().map_or(0, |h| {
+            h.header_blocks()
+                .filter(|(_, k, _)| header_name_matches(k, name))
+                .map(|(_, k, v)| k.len() as u64 + v.len() as u64)
+                .sum()
+        });
         let blocks: Vec<usize> = sess.htx_slice().map_or_else(Vec::new, |h| h.header_blocks().filter(|(_, k, _)| header_name_matches(k, name)).map(|(i, _, _)| i).collect());
         if !blocks.is_empty() {
             sess.with_htx_mut(|htx| blocks.iter().for_each(|&i| htx.remove_block(i)));
         }
+        removed
     } else if sess.htx_slice().is_some_and(|h| h.get_header_bytes(name.as_bytes()).is_some()) {
         // A header the request does not have leaves its head as it was.
-        sess.with_htx_mut(|htx| {
-            let _ = htx.remove_header(name);
-        });
-    }
+        sess.with_htx_mut(|htx| htx.remove_header(name)).unwrap_or(0)
+    } else {
+        0
+    };
+    bump_req_out(sess, -(removed as i64));
 }
 
 /// Sizes the HTX message the `http-request` rules rewrite, as `HAProxy` holds the request
@@ -20165,6 +20248,29 @@ pub fn response_head_writes() -> u64 {
 /// evaluated before.
 struct RepHead<'b> {
     htx: std::cell::RefCell<alcyon_proto::htx::HtxSlice<'b>>,
+    /// What the response rules' rewrites change `res.bytes_out` by: the bytes of the header
+    /// names and values they add against the ones they remove, as the head counts them. The
+    /// rules hold a shared `&RepHead`, so the tally is interior; the runner reads and zeroes it
+    /// when a pass is done (`res_bytes_out_delta`).
+    delta: std::cell::Cell<i64>,
+}
+
+/// What a pass of the response rules changed `res.bytes_out` by: the rewrite tally the rules
+/// left in `rh`, applied to the stream's tally and zeroed for the next pass. `txn` is the
+/// stream's tally (a field distinct from the response head `rh` borrows).
+fn res_bytes_out_delta(txn: &mut Option<crate::txn::HttpTxn>, rh: &RepHead<'_>) {
+    let d = rh.delta.get();
+    if d == 0 {
+        return;
+    }
+    rh.delta.set(0);
+    if let Some(t) = txn.as_mut() {
+        t.res_out = if d >= 0 {
+            t.res_out.saturating_add(d as u64)
+        } else {
+            t.res_out.saturating_sub(d.unsigned_abs())
+        };
+    }
 }
 
 impl alcyon_sample::registry::ResHead for RepHead<'_> {
@@ -20588,11 +20694,14 @@ fn res_action(
                 return Ok(true);
             }
             // A plain name is compared as bytes; a pattern (`-m beg` ...) reads the name as text.
-            let freed = if name.starts_with('\0') {
+            // `res_remove` reports both the raw HTX size freed and the message bytes (name and
+            // value) it took, in the one pass, so the `res.bytes_out` delta needs no second scan.
+            let (freed, kv) = if name.starts_with('\0') {
                 res_remove(&mut rh.htx.borrow_mut(), |k| header_name_matches(&alcyon_sample::registry::htx_value_text(k, false), name))
             } else {
                 res_remove(&mut rh.htx.borrow_mut(), |k| k.eq_ignore_ascii_case(name.as_bytes()))
             };
+            rh.delta.set(rh.delta.get() - kv as i64);
             res_htx_resize(freed, 0);
             return Ok(true);
         }
@@ -20600,6 +20709,7 @@ fn res_action(
             return crate::reuse::with_string(|val| {
                 rc.fmt.iter().for_each(|f| render_res_format(f, val, ctx, registry, *status));
                 if htx_hdr_add(name, val) && res_add(&mut rh.htx.borrow_mut(), name, val) {
+                    rh.delta.set(rh.delta.get() + name.len() as i64 + val.len() as i64);
                     Ok(true)
                 } else {
                     failed()
@@ -20691,9 +20801,10 @@ fn res_action(
     crate::reuse::with_string(|val| {
         rc.fmt.iter().for_each(|f| render_res_format(f, val, ctx, registry, *status));
         let mut h = rh.htx.borrow_mut();
-        let freed = res_remove(&mut h, |k| k.eq_ignore_ascii_case(act_name.as_bytes()));
+        let (freed, kv) = res_remove(&mut h, |k| k.eq_ignore_ascii_case(act_name.as_bytes()));
         res_htx_resize(freed, 0);
         if htx_hdr_add(act_name, val) && res_add(&mut h, act_name, val) {
+            rh.delta.set(rh.delta.get() + act_name.len() as i64 + val.len() as i64 - kv as i64);
             Ok(true)
         } else {
             failed()
@@ -20701,19 +20812,23 @@ fn res_action(
     })
 }
 
-/// X3b: every header block of `h` whose name `hit` matches removed; the HTX size they took
-/// ([`htx_hdr_size`]).
-fn res_remove(h: &mut alcyon_proto::htx::HtxSlice<'_>, hit: impl Fn(&[u8]) -> bool) -> usize {
+/// X3b: every header block of `h` whose name `hit` matches removed; returns the raw HTX size
+/// they took ([`htx_hdr_size`], the `8` of the descriptor and the name and value) and the
+/// message size `res.bytes_out` counts (name and value only, no descriptor). Both come from
+/// the one pass, so a caller never scans the block twice.
+fn res_remove(h: &mut alcyon_proto::htx::HtxSlice<'_>, hit: impl Fn(&[u8]) -> bool) -> (usize, u64) {
     let mut freed = 0;
+    let mut msg = 0u64;
     for i in 0..h.num_blocks() {
-        let size = match crate::txn::htx_header_at(h, i) {
-            Some((k, v, _)) if hit(k) => 8 + k.len() + v.len(),
+        let (size, klen, vlen) = match crate::txn::htx_header_at(h, i) {
+            Some((k, v, _)) if hit(k) => (8 + k.len() + v.len(), k.len(), v.len()),
             _ => continue,
         };
         freed += size;
+        msg += klen as u64 + vlen as u64;
         h.remove_block(i);
     }
-    freed
+    (freed, msg)
 }
 
 /// X3b: a header block `name: value` added after the others; false when the HTX has no room
@@ -21321,7 +21436,7 @@ fn after_res_on_reply<'r>(
     CURRENT_SRV_STATUS.set(0);
     CURRENT_RES_TR.set(-1);
     res_htx_init(sess.bufsize, None, &version, &reason_text, hdrs_size, raw.len() - hdr_end - eoh_len);
-    let rh = RepHead { htx: std::cell::RefCell::new(h) };
+    let rh = RepHead { htx: std::cell::RefCell::new(h), delta: std::cell::Cell::new(0) };
     // The variables are the session's own, in `CURRENT_VARS` for the run that makes the
     // reply (`step_stream`).
     let mut vars = std::mem::take(&mut sess.strm.vars);
@@ -21367,7 +21482,7 @@ fn after_res_on_reply<'r>(
             res_htx: Some(&rh),
             unique_id: sess.strm.log.unique_id.as_deref(),
             accept_date: Some(sess.strm.log.date()),
-            stream: Some(stream_facts(sess, Some(status), true)),
+            stream: Some(stream_facts(sess, Some(status), true, false)),
             captures_req_hdr: Some(&sess.strm.log.req_captures),
             captures_res_hdr: Some(&res_caps_in),
             bc_err: sess.bc_err.copied(),

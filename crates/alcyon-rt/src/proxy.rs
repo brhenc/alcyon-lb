@@ -3080,13 +3080,17 @@ impl TcpSession {
         };
         // `res.bytes_out` of a reply the proxy made in place of the server's is twice what a
         // relay of the same bytes would count as `%B` (measured on the oracle): the head as
-        // `HAProxy` counts a server's (`HeadFacts`), plus the body it carries. Only when no
-        // server's response was counted already: an `http-response` rule that replaces one
-        // leaves `%B` the server's message, and `rsp_htx` still holds it.
-        if txn.rsp_htx.is_none() && !raw.is_empty() {
+        // `HAProxy` counts a server's (`HeadFacts`), plus the body it carries. `%B` itself
+        // stays the server's message when one was counted already (an `http-response` rule
+        // that replaces it); the reply's own size is then `rsp_htx`'s only when nothing was.
+        if !raw.is_empty() {
             let hl = find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
             if let Some(f) = crate::txn::HeadFacts::scan(&raw[..hl], false) {
-                txn.rsp_htx = Some(f.size + (raw.len() - hl) as u64);
+                let size = f.size + (raw.len() - hl) as u64;
+                txn.res_out = 2 * size;
+                if txn.rsp_htx == crate::txn::HTX_NONE {
+                    txn.rsp_htx = size;
+                }
             }
         }
         self.rep.clear();
@@ -4352,7 +4356,11 @@ impl TcpSession {
                 let chunked10 = framing == txn::Framing::Chunked && !alcyon_proto::h1::version_is_11(ver);
                 let mut txn = HttpTxn::new(framing, close || self.flags.has(sess_flags::CLOSE_CLIENT) || chunked10);
                 txn.close_opt = self.flags.has(sess_flags::CLOSE_CLIENT) && !self.flags.has(sess_flags::STOPPING) && !close && !chunked10;
-                txn.req_htx = parsed_size.unwrap_or(req_htx);
+                let req_head = parsed_size.unwrap_or(req_htx).unwrap_or(crate::txn::HTX_NONE);
+                txn.req_htx = req_head;
+                // `req.bytes_out` starts as the head the rules have not edited yet (the
+                // request that never parsed counts nothing, like `%U`).
+                txn.req_out = if req_head == crate::txn::HTX_NONE { 0 } else { req_head };
                 txn.req_len_hdrs = Some(len_hdrs);
                 txn.req_http11 = alcyon_proto::h1::version_is_11(ver);
                 txn.req_version = txn::version_digits(ver).unwrap_or(txn.req_version);
