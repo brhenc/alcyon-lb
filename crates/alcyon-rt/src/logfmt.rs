@@ -529,6 +529,21 @@ pub const STREAM_TIMER_FETCHES: [&str; 8] = [
     "bc.timer.connect",
 ];
 
+/// The sample fetches whose `use` flag carries `LW_BYTES` for `lf_expr_postcheck`
+/// (`SMP_USE_RQFIN | RSFIN | TXFIN | SSFIN`, `src/sample.c`'s `smp_logs_kws`): a format
+/// that reads one waits for the transfer's end as much as one that carries an alias of
+/// the same name.
+const LW_BYTES_FETCHES: [&str; 8] = [
+    "bytes_in",
+    "bytes_out",
+    "req.bytes_in",
+    "res.bytes_in",
+    "txn.timer.total",
+    "txn.timer.user",
+    "fc.timer.total",
+    "res.timer.data",
+];
+
 impl LogFormat {
     /// Compiles `fmt`, checking every expression's fetch and converters against
     /// `registry`.
@@ -676,6 +691,62 @@ impl LogFormat {
     #[must_use]
     pub fn has_alias(&self) -> bool {
         self.nodes.iter().any(|n| matches!(n, Node::Alias(..)))
+    }
+
+    /// Whether the format reads no node at all: `HAProxy`'s `lf_expr_isempty`
+    /// (`expr->str[0] == 0`), the test `http_process_res_common` and `sess_establish`
+    /// make before logging a line that carries no `LW_BYTES` alias. A `log-format ""`
+    /// compiles to the same empty node list.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Whether any alias of the format is `HAProxy`'s `LW_BYTES` (`src/log.c`'s
+    /// `logformat_aliases`): a value that is only right when the transfer is over, so the
+    /// stream's `logwait` carries `LW_BYTES` and the transaction line is written at the
+    /// close, not early at the response head or the connect. Read once per format at the
+    /// config load; the alias's `lw` flag is a property of the name, never of the stream.
+    #[must_use]
+    pub fn waits_for_bytes(&self) -> bool {
+        self.nodes.iter().any(|n| match n {
+            Node::Alias(a, ..) => matches!(
+                a,
+                Alias::Bytes
+                    | Alias::BytesUp
+                    | Alias::UniqueId
+                    | Alias::TActive
+                    | Alias::TConnect
+                    | Alias::THandshake
+                    | Alias::TIdle
+                    | Alias::TRequestTotal
+                    | Alias::TResponse
+                    | Alias::TRequest
+                    | Alias::TData
+                    | Alias::TTotal
+                    | Alias::TUser
+                    | Alias::TQueue
+                    | Alias::ActConn
+                    | Alias::BeConn
+                    | Alias::BeQueue
+                    | Alias::FeConn
+                    | Alias::Retries
+                    | Alias::SrvConn
+                    | Alias::SrvQueue
+                    | Alias::TermState
+            ),
+            Node::Expr(e, ..) => {
+                // The sample forms that `lf_expr_postcheck` counts as `LW_BYTES`: the
+                // fetches flagged `SMP_USE_RQFIN | RSFIN | TXFIN | SSFIN` in
+                // `src/sample.c` -- only the byte counts and the end-of-transfer timers.
+                // `req.timer.tq` (`SMP_USE_HRQHV`), `fc.timer.handshake` (`L4CLI`),
+                // `bc.timer.connect` and the queue fetches (`L4SRV`) carry none of the
+                // four, and the only other `req.bytes_out`/`res.bytes_out` that do are
+                // refused at the load (the registry's `NOT_IMPLEMENTED`).
+                LW_BYTES_FETCHES.contains(&e.fetch_name.as_str())
+            }
+            Node::Text(_) => false,
+        })
     }
 
     /// [`LogFormat::render_value`] appended to `out`, in `out`'s own buffer when what is
