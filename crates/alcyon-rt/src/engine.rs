@@ -19295,8 +19295,8 @@ enum ResOp<'a> {
     Add(&'a str, &'a crate::rule_compiled::Rule),
     Del(&'a str),
     Status(u16, Option<&'a str>),
-    /// `http-response redirect location <fmt> code <c> [cookie]`.
-    Redirect(u16, Option<&'a alcyon_config::RedirectCookie>, &'a crate::rule_compiled::Rule),
+    /// `http-response redirect location <fmt> code <c> [cookie] [ignore-empty]`.
+    Redirect(u16, Option<&'a alcyon_config::RedirectCookie>, bool, &'a crate::rule_compiled::Rule),
     /// `http-response return`: status, content type, formatted body, error page.
     Return(u16, Option<&'a str>, Option<&'a alcyon_config::ErrorPageSource>, &'a crate::rule_compiled::Rule),
     /// The `http-after-response` pattern-file actions (`set-map`, `del-map`, `del-acl`), and
@@ -19342,7 +19342,9 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::AddHeader { name, .. } => Self::Add(name, rc),
             alcyon_config::HttpResAction::DelHeader { name } => Self::Del(name),
             alcyon_config::HttpResAction::SetStatus { status, reason } => Self::Status(*status, reason.as_deref()),
-            alcyon_config::HttpResAction::Redirect { code, cookie, .. } => Self::Redirect(*code, cookie.as_ref(), rc),
+            alcyon_config::HttpResAction::Redirect { code, cookie, ignore_empty, .. } => {
+                Self::Redirect(*code, cookie.as_ref(), *ignore_empty, rc)
+            }
             alcyon_config::HttpResAction::Return { status, content_type, error_page, .. } => {
                 Self::Return(*status, content_type.as_deref(), error_page.as_ref(), rc)
             }
@@ -19805,10 +19807,16 @@ fn res_action(
                 error_page: error_page.cloned(),
             });
         }
-        ResOp::Redirect(code, cookie, rc) => {
+        ResOp::Redirect(code, cookie, ignore_empty, rc) => {
             // `http_apply_redirect_rule` (src/http_ana.c) for a `location` redirect: the
             // answer to the client is the redirect, and the server's response is dropped.
-            let mut reply = format!("HTTP/1.1 {code} {}\r\ncontent-length: 0\r\nlocation: {}\r\n", status_reason(code), render_rule_fmt(rc, ctx, registry));
+            let location = render_rule_fmt(rc, ctx, registry);
+            // An empty location with `ignore-empty` skips the rule: processing continues with
+            // the remaining rules and the response is forwarded (no reply is sent).
+            if location.is_empty() && ignore_empty {
+                return Ok(true);
+            }
+            let mut reply = format!("HTTP/1.1 {code} {}\r\ncontent-length: 0\r\nlocation: {location}\r\n", status_reason(code));
             if matches!(code, 302 | 303 | 307) {
                 reply.push_str("cache-control: no-cache\r\n");
             }
