@@ -294,6 +294,9 @@ pub struct CheckRun {
     pub recv_buf: Vec<u8>,
     /// Reusable scratch string for `http-check` log-format rendering.
     pub scratch: String,
+    /// Reusable buffer for a `tcp-check expect binary-lf`: the rendered log-format is
+    /// parsed as hex digits here for the rule, one check at a time.
+    pub lf_needle: Vec<u8>,
     /// Target address of the current `http-check connect` step (for `send-proxy`).
     pub http_target_addr: SocketAddr,
     /// Whether the current `http-check connect` step must prepend a `PROXY` line.
@@ -314,6 +317,7 @@ impl CheckRun {
             req_buf: Vec::new(),
             recv_buf: Vec::new(),
             scratch: String::new(),
+            lf_needle: Vec::new(),
             http_target_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             pending_send_proxy: false,
             socks4: None,
@@ -350,6 +354,7 @@ impl alcyon_alloc::Poolable for Box<CheckRun> {
         self.req_buf.clear();
         self.recv_buf.clear();
         self.scratch.clear();
+        self.lf_needle.clear();
         self.sub_state = CheckSubState::Idle;
         self.tcp_connect_step = None;
         self.check_fd = None;
@@ -857,6 +862,51 @@ impl HttpSendFormats {
     }
 }
 
+/// The log-formats of every `[!]string-lf` / `[!]binary-lf` expect of a resolved TCP check,
+/// indexed by step in its `steps` (`None` for a step without one).
+#[derive(Debug, Clone)]
+pub struct TcpExpectFormats {
+    steps: Vec<Option<LogFormat>>,
+}
+
+impl TcpExpectFormats {
+    /// The formats of `cfg`, compiled once per resolved check: the servers that share a
+    /// resolved check share its formats too, and a check evaluation renders instead of
+    /// re-parsing the format.
+    fn shared_for(cfg: Option<&Arc<ResolvedCheckConfig>>) -> Option<Arc<Self>> {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(Arc<ResolvedCheckConfig>, Option<Arc<TcpExpectFormats>>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let cfg = cfg?;
+        LAST.with(|last| {
+            let mut last = last.borrow_mut();
+            if let Some((_, fmts)) = last.as_ref().filter(|(prev, _)| Arc::ptr_eq(prev, cfg)) {
+                return fmts.clone();
+            }
+            let fmts = Self::for_config(Some(cfg)).map(Arc::new);
+            *last = Some((Arc::clone(cfg), fmts.clone()));
+            fmts
+        })
+    }
+
+    fn for_config(cfg: Option<&ResolvedCheckConfig>) -> Option<Self> {
+        let Some(ResolvedCheckConfig::TcpSteps(steps)) = cfg else { return None };
+        let reg = crate::engine::sample_registry();
+        let steps = steps
+            .iter()
+            .map(|step| match step {
+                ResolvedTcpStep::Expect {
+                    pattern: ResolvedTcpExpectPattern::StringLf(f) | ResolvedTcpExpectPattern::BinaryLf(f),
+                    ..
+                } => LogFormat::compile(f, reg).ok(),
+                _ => None,
+            })
+            .collect();
+        Some(Self { steps })
+    }
+}
+
 /// Runs `f` with the log data and sample context of a check: the backend as both frontend
 /// and backend, the server, the unique ID, the check's variables and, once a response is
 /// in, the response (`res.fhdr` and the like).
@@ -901,6 +951,26 @@ fn with_check_ctx<R>(
     ctx.unique_id = unique_id.as_deref();
     data.unique_id = unique_id.as_deref();
     f(&data, &ctx.as_ctx())
+}
+
+/// Renders the compiled log-format of a `tcp-check expect` `[!]string-lf` / `[!]binary-lf`
+/// step the way the check's session would (`sess_build_logline`): the backend as frontend
+/// and backend, the server, the check's variables. `None` when there is nothing to render
+/// (the proxy is gone, or the format did not compile): the caller reports an empty
+/// log-format string, the way `HAProxy` does when `sess_build_logline` yields nothing.
+fn render_tcp_check_format<'a>(
+    check: &ServerCheckState,
+    proxies: &crate::table::Table,
+    lf: Option<&LogFormat>,
+    scratch: &'a mut String,
+) -> Option<&'a str> {
+    let lf = lf?;
+    let px = proxies.get(check.proxy())?;
+    scratch.clear();
+    with_check_ctx(check, px, proxies, &check.run.vars, None, |data, ctx| {
+        lf.render_value_into(scratch, data, crate::engine::sample_registry(), ctx);
+    });
+    Some(scratch.as_str())
 }
 
 /// Evaluates one `set-var` / `unset-var` step on `vars`; a `set-var` sees `resp` when there is one.
@@ -2394,6 +2464,8 @@ fn tcp_step_suffix(steps: &[ResolvedTcpStep], idx: usize) -> String {
                 s.push_str(&format!(" (expect binary '{hex}')"));
             }
             ResolvedTcpExpectPattern::RString(_) => s.push_str(" (expect regex)"),
+            ResolvedTcpExpectPattern::StringLf(_) => s.push_str(" (expect log-format string)"),
+            ResolvedTcpExpectPattern::BinaryLf(_) => s.push_str(" (expect log-format binary)"),
         },
         _ => {}
     }
@@ -2416,6 +2488,12 @@ fn tcp_expect_failure_info(steps: &[ResolvedTcpStep], idx: usize, empty: bool, m
             }
             Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::Binary(_), .. }) => {
                 format!("{what} (binary) at step {id}")
+            }
+            Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::StringLf(_), .. }) => {
+                format!("{what} (log-format string) at step {id}")
+            }
+            Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::BinaryLf(_), .. }) => {
+                format!("{what} (log-format binary) at step {id}")
             }
             _ => format!("{what} (regex) at step {id}"),
         }
@@ -2680,7 +2758,66 @@ fn progress_tcp_check(
                 // resumes from the head of its run of `expect` rules (which is also the step
                 // a timeout then names). Matched data is not consumed; a `send` or a new
                 // `connect` drops it.
-                let decided = check_reply::tcp_expect(pattern, *min_recv, &recv_buf, last_read);
+                let mut lf_error: Option<&'static str> = None;
+                // `[!]string-lf` / `[!]binary-lf`: the format is compiled once per resolved
+                // check (`TcpExpectFormats`) and rendered here in the check's session; an
+                // empty render, or a hex string `parse_binary` refuses, fails the step with
+                // HAProxy's words, without the step suffix.
+                let lf_fmts: Option<Arc<TcpExpectFormats>> = match pattern {
+                    ResolvedTcpExpectPattern::StringLf(_) | ResolvedTcpExpectPattern::BinaryLf(_) => {
+                        TcpExpectFormats::shared_for(check.resolved_config.as_ref())
+                    }
+                    _ => None,
+                };
+                let lf = lf_fmts.as_deref().and_then(|f| f.steps.get(step_idx).and_then(Option::as_ref));
+                let decided: Option<bool> = match pattern {
+                    ResolvedTcpExpectPattern::StringLf(_) => {
+                        let mut scratch = std::mem::take(&mut check.run.scratch);
+                        let d = match render_tcp_check_format(check, proxies, lf, &mut scratch) {
+                            Some(needle) if !needle.is_empty() => {
+                                check_reply::tcp_expect_lf(needle.as_bytes(), *min_recv, &recv_buf, last_read)
+                            }
+                            _ => {
+                                lf_error = Some("log-format string evaluated to an empty string");
+                                None
+                            }
+                        };
+                        check.run.scratch = scratch;
+                        d
+                    }
+                    ResolvedTcpExpectPattern::BinaryLf(_) => {
+                        let mut scratch = std::mem::take(&mut check.run.scratch);
+                        let d = match render_tcp_check_format(check, proxies, lf, &mut scratch) {
+                            Some(needle) if !needle.is_empty() => {
+                                if check_reply::parse_binary_hex(needle, &mut check.run.lf_needle).is_err() {
+                                    lf_error =
+                                        Some("Failed to parse hexastring resulting of eval of a log-format string");
+                                    None
+                                } else {
+                                    check_reply::tcp_expect_lf(&check.run.lf_needle, *min_recv, &recv_buf, last_read)
+                                }
+                            }
+                            _ => {
+                                lf_error = Some("log-format string evaluated to an empty string");
+                                None
+                            }
+                        };
+                        check.run.scratch = scratch;
+                        d
+                    }
+                    _ => check_reply::tcp_expect(pattern, *min_recv, &recv_buf, last_read),
+                };
+                if let Some(info) = lf_error {
+                    cleanup_check_socket(check, fdtab, poller);
+                    let event =
+                        check.on_failure_full("L7RSP", "Layer7 invalid response", duration, None, Some(info.to_string()));
+                    let next = check.schedule_next(now);
+                    check.next_check = next;
+                    return Ok(CheckStep {
+                        next: Some(next),
+                        event,
+                    });
+                }
                 let wait = decided.is_none();
                 let matched = decided.unwrap_or(false);
                 if wait {

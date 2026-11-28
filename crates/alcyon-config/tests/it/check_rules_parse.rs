@@ -136,8 +136,38 @@ fn tcp_check_rules_haproxy_accepts() {
         "tcp-check expect ok-status L4OK string a",
         "tcp-check expect !string a ok-status L4OK",
         "tcp-check expect min-recv 2 string a ok-status L6OK",
+        "tcp-check expect string-lf a",
+        "tcp-check expect !string-lf a",
+        "tcp-check expect ! string-lf a",
+        "tcp-check expect binary-lf 4f4b",
+        "tcp-check expect !binary-lf 4f4b",
+        "tcp-check expect min-recv 3 string-lf ok-%[srv_id]",
+        "tcp-check expect string-lf a comment c",
+        "tcp-check expect min-recv 3 binary-lf 4f%[str(4b)]",
     ] {
         parse("tcp", "option tcp-check", rule).unwrap_or_else(|e| panic!("HAProxy accepts `{rule}`: {e}"));
+    }
+}
+
+/// `[!]string-lf` and `[!]binary-lf` keep the log-format text in the rule (the check
+/// renders it when it runs, `tcpcheck_eval_expect`), and `!` negates as on `string`.
+#[test]
+fn tcp_check_expect_lf_patterns_keep_the_format() {
+    use alcyon_config::{TcpCheckAction, TcpCheckExpectPattern};
+    for (rule, negate, want) in [
+        ("tcp-check expect string-lf ok-%[srv_id]", false, TcpCheckExpectPattern::StringLf("ok-%[srv_id]".into())),
+        ("tcp-check expect ! string-lf bad-%[srv_id]", true, TcpCheckExpectPattern::StringLf("bad-%[srv_id]".into())),
+        ("tcp-check expect !string-lf bad-%[srv_id]", true, TcpCheckExpectPattern::StringLf("bad-%[srv_id]".into())),
+        ("tcp-check expect binary-lf 4f%[str(4b)]", false, TcpCheckExpectPattern::BinaryLf("4f%[str(4b)]".into())),
+        ("tcp-check expect !binary-lf 4f%[str(4b)]", true, TcpCheckExpectPattern::BinaryLf("4f%[str(4b)]".into())),
+    ] {
+        let cfg = parse("tcp", "option tcp-check", rule).unwrap_or_else(|e| panic!("HAProxy accepts `{rule}`: {e}"));
+        let [TcpCheckAction::Expect { pattern, negate: n, min_recv, .. }] = &cfg.backends[0].tcp_checks[..] else {
+            panic!("`{rule}` parsed to something else");
+        };
+        assert_eq!(*n, negate, "`{rule}`");
+        assert!(min_recv.is_none() || min_recv == &Some(-1), "`{rule}`");
+        assert_eq!(*pattern, want, "`{rule}`");
     }
 }
 
@@ -156,6 +186,9 @@ fn tcp_check_rules_haproxy_refuses() {
         "tcp-check expect string a rstring b",
         "tcp-check expect comment",
         "tcp-check expect bogus",
+        "tcp-check expect string-lf",
+        "tcp-check expect binary-lf",
+        "tcp-check expect string a string-lf b",
         "tcp-check bogus",
         "tcp-check",
         "tcp-check send",
@@ -179,7 +212,7 @@ fn unimplemented_rules_are_refused() {
     ] {
         assert!(parse("http", "option httpchk", rule).is_err(), "`{rule}` is accepted");
     }
-    for rule in ["tcp-check expect string-lf a", "tcp-check expect string a on-error x", "tcp-check send-lf a"] {
+    for rule in ["tcp-check expect string a on-error x", "tcp-check send-lf a", "tcp-check expect rstring-lf a"] {
         assert!(parse("tcp", "option tcp-check", rule).is_err(), "`{rule}` is accepted");
     }
     // `L7OKC` puts the server in HAProxy's stopping (NOLB) state, which Alcyon has no notion

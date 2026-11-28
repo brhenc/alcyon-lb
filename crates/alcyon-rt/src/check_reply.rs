@@ -264,20 +264,76 @@ pub fn tcp_expect(
     last_read: bool,
 ) -> Option<bool> {
     use alcyon_config::ast::ResolvedTcpExpectPattern as P;
-    let mut wait = buf.is_empty() && !last_read;
     let needed = match pattern {
         P::String(t) => t.len(),
         P::Binary(b) => b.len(),
         P::RString(_) => 0,
+        // The check renders the format and calls [`tcp_expect_lf`] with the result;
+        // matching the raw format text would be wrong.
+        P::StringLf(_) | P::BinaryLf(_) => unreachable!("string-lf/binary-lf patterns are rendered before matching"),
     };
+    tcp_expect_core(needed, min_recv, buf, last_read, || pattern.matches(buf))
+}
+
+/// The wait/decide shape of `tcp-check expect`, shared by the fixed patterns and the
+/// `[!]string-lf` / `[!]binary-lf` needles: `None` waits for more, `Some(matched)` decides.
+fn tcp_expect_core(
+    needed: usize,
+    min_recv: i64,
+    buf: &[u8],
+    last_read: bool,
+    matched: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let mut wait = buf.is_empty() && !last_read;
     if !wait && !last_read {
         wait = buf.len() < needed || (min_recv > 0 && (buf.len() as i64) < min_recv);
     }
-    let matched = !wait && pattern.matches(buf);
-    if !wait && !matched && !last_read && min_recv == -1 {
+    let hit = !wait && matched();
+    if !wait && !hit && !last_read && min_recv == -1 {
         wait = true;
     }
-    (!wait).then_some(matched)
+    (!wait).then_some(hit)
+}
+
+/// `tcp-check expect [!]string-lf` / `[!]binary-lf` on what has been read: the check has
+/// already rendered the log-format (`sess_build_logline`) and, for `binary-lf`, parsed
+/// the result as hex digits, and passes the resulting needle here. The waiting is the
+/// [`tcp_expect`] waiting with the needle's length in place of the pattern's.
+pub fn tcp_expect_lf(needle: &[u8], min_recv: i64, buf: &[u8], last_read: bool) -> Option<bool> {
+    tcp_expect_core(
+        needle.len(),
+        min_recv,
+        buf,
+        last_read,
+        || needle.is_empty() || buf.windows(needle.len()).any(|w| w == needle),
+    )
+}
+
+/// `parse_binary` (`src/tools.c`) on what a `binary-lf` format rendered: pairs of hex
+/// digits, in either case; anything else, and an odd length, fail. The decoded bytes go
+/// in `out`, cleared first (a check's reusable buffer, not a fresh allocation).
+pub fn parse_binary_hex(text: &str, out: &mut Vec<u8>) -> Result<(), ()> {
+    fn hex_of(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let b = text.as_bytes();
+    if b.len() % 2 != 0 {
+        return Err(());
+    }
+    out.clear();
+    let mut i = 0;
+    while i < b.len() {
+        let hi = hex_of(b[i]).ok_or(())?;
+        let lo = hex_of(b[i + 1]).ok_or(())?;
+        out.push(hi * 16 + lo);
+        i += 2;
+    }
+    Ok(())
 }
 
 /// An `http-check` reply: parsed as the check parses it, then every header value split
@@ -374,6 +430,52 @@ mod tests {
         assert_eq!(tcp_expect(&s, 5, b"OK", false), None);
         assert_eq!(tcp_expect(&s, -1, b"NO", false), None);
         assert_eq!(tcp_expect(&s, -1, b"NO", true), Some(false));
+    }
+
+    #[test]
+    #[should_panic(expected = "rendered before matching")]
+    fn tcp_expect_refuses_an_unrendered_lf_pattern() {
+        // A `string-lf` / `binary-lf` pattern reaches `tcp_expect` only if the check
+        // evaluated it without rendering the format; matching the format text would be
+        // wrong, so the arm is a bug, not a fallback.
+        let s = alcyon_config::ast::ResolvedTcpExpectPattern::StringLf("a".into());
+        let _ = tcp_expect(&s, 0, b"a", true);
+    }
+
+    #[test]
+    fn tcp_expect_lf_waits_and_decides_on_the_rendered_needle() {
+        // `tcpcheck_eval_expect`: the needle is what the log-format rendered (or the hex
+        // parsed from it); the waiting uses the needle's length, the match is a substring.
+        assert_eq!(tcp_expect_lf(b"OK", 0, b"", false), None); // nothing read yet: wait
+        assert_eq!(tcp_expect_lf(b"OK", -1, b"O", false), None); // shorter than the needle: wait
+        assert_eq!(tcp_expect_lf(b"OK", -1, b"xOKy", false), Some(true));
+        assert_eq!(tcp_expect_lf(b"OK", 0, b"NO", false), Some(false)); // min-recv 0: conclusive
+        assert_eq!(tcp_expect_lf(b"OK", -1, b"NO", false), None); // no min-recv: wait for more
+        assert_eq!(tcp_expect_lf(b"OK", -1, b"NO", true), Some(false)); // the end: decide
+        assert_eq!(tcp_expect_lf(b"OK", 5, b"xOK", false), None); // below min-recv: wait
+        assert_eq!(tcp_expect_lf(b"OK", 2, b"xOK", true), Some(true));
+        assert_eq!(tcp_expect_lf(b"", -1, b"anything", false), Some(true)); // empty needle matches
+        assert_eq!(tcp_expect_lf(b"", 0, b"", true), Some(true));
+        assert_eq!(tcp_expect_lf(b"", 5, b"", false), None); // but min-recv still waits
+        assert_eq!(tcp_expect_lf(b"OK", -1, b"O", true), Some(false)); // last read, too short
+    }
+
+    #[test]
+    fn parse_binary_hex_reads_pairs_and_refuses_the_rest() {
+        let mut out = Vec::new();
+        assert!(parse_binary_hex("4f4b", &mut out).is_ok());
+        assert_eq!(out, [0x4f, 0x4b]);
+        assert!(parse_binary_hex("4F4B0a", &mut out).is_ok());
+        assert_eq!(out, [0x4f, 0x4b, 0x0a]);
+        assert!(parse_binary_hex("", &mut out).is_ok());
+        assert!(out.is_empty());
+        // A stale longer buffer is truncated to the new needle.
+        out.resize(8, 0);
+        assert!(parse_binary_hex("4f", &mut out).is_ok());
+        assert_eq!(out, [0x4f]);
+        assert!(parse_binary_hex("4z", &mut out).is_err()); // not a hex digit
+        assert!(parse_binary_hex("4", &mut out).is_err()); // odd length
+        assert!(parse_binary_hex("4f g", &mut out).is_err()); // space is not a hex digit
     }
 
     #[test]

@@ -155,6 +155,11 @@ pub enum TcpCheckExpectPattern {
     String(String),
     Binary(Vec<u8>),
     RString(String),
+    /// `string-lf`: the pattern is a log-format, rendered when the rule runs.
+    StringLf(String),
+    /// `binary-lf`: the pattern is a log-format whose result is parsed as hex digits when
+    /// the rule runs.
+    BinaryLf(String),
 }
 
 /// Version for `option mysql-check`.
@@ -299,6 +304,11 @@ pub enum ResolvedTcpExpectPattern {
     String(String),
     Binary(Vec<u8>),
     RString(String),
+    /// `string-lf`: the format text; the check renders it and matches the result.
+    StringLf(String),
+    /// `binary-lf`: the format text; the check renders it, parses the result as hex
+    /// digits and matches those bytes.
+    BinaryLf(String),
 }
 
 impl From<&TcpCheckExpectPattern> for ResolvedTcpExpectPattern {
@@ -307,6 +317,8 @@ impl From<&TcpCheckExpectPattern> for ResolvedTcpExpectPattern {
             TcpCheckExpectPattern::String(s) => Self::String(s.clone()),
             TcpCheckExpectPattern::Binary(b) => Self::Binary(b.clone()),
             TcpCheckExpectPattern::RString(r) => Self::RString(r.clone()),
+            TcpCheckExpectPattern::StringLf(s) => Self::StringLf(s.clone()),
+            TcpCheckExpectPattern::BinaryLf(s) => Self::BinaryLf(s.clone()),
         }
     }
 }
@@ -333,6 +345,12 @@ impl ResolvedTcpExpectPattern {
             ResolvedTcpExpectPattern::RString(pattern) => {
                 let data_str = String::from_utf8_lossy(data);
                 alcyon_regex::UserRegex::new_nocapture(pattern).is_ok_and(|re| re.is_match(&data_str))
+            }
+            // The check renders the format first and matches the result with
+            // `alcyon_rt::check_reply::tcp_expect_lf`; matching the raw text would be
+            // wrong, so a direct call is a bug.
+            ResolvedTcpExpectPattern::StringLf(_) | ResolvedTcpExpectPattern::BinaryLf(_) => {
+                unreachable!("string-lf/binary-lf patterns are rendered before matching")
             }
         }
     }
@@ -387,5 +405,20 @@ pub fn get_resolved_check_config(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResolvedTcpExpectPattern;
+
+    #[test]
+    #[should_panic(expected = "rendered before matching")]
+    fn lf_patterns_are_rendered_before_matching() {
+        // A `[!]string-lf` / `[!]binary-lf` pattern only matches bytes once the check has
+        // rendered the log-format; matching the raw format text would be wrong, so this
+        // call is a bug, not a fallback.
+        let p = ResolvedTcpExpectPattern::BinaryLf("4f4b".into());
+        let _ = p.matches(b"OK");
+    }
 }
 

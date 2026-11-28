@@ -524,6 +524,7 @@ mod systemd_notify;
 mod table_converters;
 mod pause_rule;
 mod tarpit;
+mod tcp_check_expect_lf;
 mod tcp_frontend_backend;
 mod tcp_options;
 mod tcp_raw_fetches;
