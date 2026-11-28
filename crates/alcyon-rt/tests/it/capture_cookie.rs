@@ -246,6 +246,9 @@ row!(row14, "  capture cookie sid len 100\n", &[COOKIES_LEN_90], &["sid=xyz"], &
 /// `deny` label runs `http_manage_client_side_cookies`): the client cookie is captured, the
 /// server's `%CS` stays empty. Measured on HAProxy 3.5-dev11, 2026-11-28.
 row!(row15_deny, "  capture cookie sid len 32\n  http-request deny\n", &["sid=abc"], &[], &[], &[], "%CC %CS", "sid=abc -");
+/// `http-request tarpit` goes through the same `deny` label after the tarpit delay, so the
+/// client cookie is captured there too.
+row!(row16_tarpit, "  capture cookie sid len 32\n  timeout tarpit 100ms\n  http-request tarpit\n", &["sid=abc"], &[], &[], &[], "%CC %CS", "sid=abc -");
 
 /// `<bin> -c -f` on a configuration with the line in `where`: whether it loaded and the
 /// combined output.
