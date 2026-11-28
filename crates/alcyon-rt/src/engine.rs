@@ -3652,7 +3652,7 @@ fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::HttpReqRu
 /// connection attempt, once made, counts as forwarded. A connection retry (`retried`) is an
 /// error too (`conn_retries` with no error flag); a redispatch is one retry, so it is
 /// covered.
-fn stream_facts(sess: &TcpSession, status: Option<u16>, timers: bool, at_log: bool) -> alcyon_sample::StreamFacts {
+fn stream_facts<const AT_LOG: bool>(sess: &TcpSession, status: Option<u16>, timers: bool) -> alcyon_sample::StreamFacts {
     let log = &sess.strm.log;
     let used = sess.max_retries.saturating_sub(sess.conn_retries);
     let forwarded = log.queue.is_some() || log.connect.is_some();
@@ -3662,10 +3662,10 @@ fn stream_facts(sess: &TcpSession, status: Option<u16>, timers: bool, at_log: bo
     // request's and response's HTX size after the rules' rewrites, `2x` for a reply the proxy
     // made itself (`http_forward_proxy_resp` and the stream send both advance the counter).
     // The oracle snapshots `logs` only at stream close (`stream_process_counters`), so during a
-    // rule pass the counters still read zero (`at_log` is false there); only the log's context
+    // rule pass the counters still read zero (`AT_LOG` is false there, a constant per caller); only the log's context
     // reads them final. In `mode tcp` there is no HTX: every byte is relayed, so what went to
     // the peer is what came from it.
-    let (req_out, res_out) = if !at_log {
+    let (req_out, res_out) = if !AT_LOG {
         (0, 0)
     } else if let Some(t) = sess.strm.txn.as_ref() {
         (
@@ -3701,7 +3701,7 @@ fn stream_facts(sess: &TcpSession, status: Option<u16>, timers: bool, at_log: bo
 /// (`src/http_ana.c`), after the rules ran. `Alcyon` stamps its `request` at parse for
 /// the log's `%Tq`, which the log's contexts read.
 fn request_phase_facts(sess: &TcpSession) -> alcyon_sample::StreamFacts {
-    let mut facts = stream_facts(sess, None, true, false);
+    let mut facts = stream_facts::<false>(sess, None, true);
     if let Some(timers) = facts.timers.as_mut() {
         timers[1] = -1;
     }
@@ -3793,7 +3793,7 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         // The stream's five logs ride with every stream context: the timer fetches
         // (`req.timer.tq`, `res.timer.data`, ...) read them, and they are `duration_since`
         // on instants the stream already holds, not clock reads.
-        stream: Some(stream_facts(s, None, true, true)),
+        stream: Some(stream_facts::<true>(s, None, true)),
         uniq_id: stream_has_strm(s).then_some(s.strm.log.uniq_id),
         waiting_entity: s.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| {
             let (rules, stage) = if w.backend { (&be.http_req_rules, true) } else { (&fe.http_req_rules, false) };
@@ -9239,7 +9239,7 @@ fn eval_tcp_req_session_rules(
         captures_res_hdr: Some(&sess.strm.log.res_captures),
         // The stream exists by the time these rules run: `fc.timer.total` reads its
         // `t_close` (0 until the stream is logged) and `fc.timer.handshake` rides with it.
-        stream: Some(stream_facts(sess, None, true, false)),
+        stream: Some(stream_facts::<false>(sess, None, true)),
         ..Default::default()
     };
 
@@ -9499,7 +9499,7 @@ fn eval_tcp_req_content_rules(
         captures_res_hdr: Some(&sess.strm.log.res_captures),
         // The stream exists by the time these rules run: the timer fetches read its logs,
         // `-1` where nothing is stamped yet.
-        stream: Some(stream_facts(sess, None, true, false)),
+        stream: Some(stream_facts::<false>(sess, None, true)),
         uniq_id: Some(sess.strm.log.uniq_id),
         ..Default::default()
     };
@@ -15388,7 +15388,7 @@ impl EngineDispatcher<'_> {
             res_body: has_wait.then_some(res_body.as_slice()),
             unique_id: entry.sess.strm.log.unique_id.as_deref(),
             accept_date: Some(entry.sess.strm.log.date()),
-            stream: Some(stream_facts(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream), false)),
+            stream: Some(stream_facts::<false>(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream))),
             bc_err: entry.sess.bc_err.copied(),
             bc_reused: Some(entry.sess.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
             term_state: Some(sess_term_state(&entry.sess)),
@@ -21840,7 +21840,7 @@ fn after_res_on_reply<'r>(
             res_htx: Some(&rh),
             unique_id: sess.strm.log.unique_id.as_deref(),
             accept_date: Some(sess.strm.log.date()),
-            stream: Some(stream_facts(sess, Some(status), true, false)),
+            stream: Some(stream_facts::<false>(sess, Some(status), true)),
             captures_req_hdr: Some(&sess.strm.log.req_captures),
             captures_res_hdr: Some(&res_caps_in),
             bc_err: sess.bc_err.copied(),
