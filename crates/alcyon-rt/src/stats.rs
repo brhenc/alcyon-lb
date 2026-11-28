@@ -1289,7 +1289,7 @@ pub struct StatCursor {
     l: u32,
     /// Rows written (JSON separates them).
     rows: u32,
-    /// Server rows carry their address: always for the CLI, for the page under `stats show-legends`.
+    /// Server rows carry their address: for the CLI at `operator` level and above, for the page under `stats show-legends`.
     legends: bool,
     /// The CLI's `desc` word (`STAT_F_SHOW_FDESC`): the `typed` row gets `:"<desc>"` after
     /// the value. Never set for the stats page.
@@ -1320,10 +1320,13 @@ impl StatCursor {
         StatCursor { fmt, iid, typ, sid, step: ST_HEADER, px: u32::MAX, s: 0, l: 0, rows: 0, legends: true, desc, listeners: true, li_addr: true, scope: [0; 21] }
     }
 
-    /// A `show stat` of a connection below `operator` level leaves the listener rows' `addr` empty.
+    /// A `show stat` of a connection below `operator` level leaves the `addr` of the listener and
+    /// server rows (and the backend's `algo`) empty: `STAT_F_SHLGNDS` is only set from that level
+    /// (`stats.c` `stats_parse_cli_stat`; `stats-proxy.c` `stats_fill_li_stats`, `stats_fill_sv_stats`).
     #[must_use]
     pub fn with_listener_addr(mut self, shown: bool) -> StatCursor {
         self.li_addr = shown;
+        self.legends = shown;
         self
     }
 
