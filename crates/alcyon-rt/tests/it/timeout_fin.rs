@@ -320,8 +320,10 @@ fn fin_timeouts() {
         match result {
             Err(e) => failures.push(format!("row {}: {e}", i + 1)),
             Ok((end_ms, ts, tt)) => {
-                let end_ok = end_ms.saturating_sub(row.end_ms).min(row.end_ms.saturating_sub(end_ms)) <= 500;
-                let tt_ok = tt.saturating_sub(row.tt).min(row.tt.saturating_sub(tt)) <= 50;
+                // The distance either way: one of the two saturating differences is always 0, so
+                // their `min` judged nothing.
+                let end_ok = end_ms.abs_diff(row.end_ms) <= 500;
+                let tt_ok = tt.abs_diff(row.tt) <= 50;
                 if !end_ok {
                     failures.push(format!("row {}: connection ended at {end_ms} ms, expected ~{} ms", i + 1, row.end_ms));
                 }
