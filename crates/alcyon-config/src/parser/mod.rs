@@ -1787,14 +1787,8 @@ pub(crate) fn parse_use_server(
             "'use-server' requires either 'if' or 'unless' followed by a condition.",
         ));
     }
-    if tokens[1].text.contains("%[") || tokens[1].text.contains('%') {
-        return Err(ConfigError::new(
-            tokens[1].line,
-            tokens[1].col,
-            "'use-server' with a log-format server name is not implemented by Alcyon; \
-             the rule would pick no server",
-        ));
-    }
+    // A log-format server name (`%` / `%[`) is allowed: it is compiled at load and evaluated
+    // per request (`rule_compiled::use_server`), exactly like `use_backend`.
     // The check above leaves a condition to parse, so this never yields `None`.
     let server = tokens[1].text.clone();
     rules.extend(parse_acl_condition_from_tokens(&tokens[2..])?.map(|cond| UseServerRule { server, cond }));
@@ -2006,8 +2000,13 @@ pub(crate) fn validate_config(
     }
 
     // `use-server` names are resolved when the configuration loads (`check_config_validity`).
+    // A log-format name (`%` / `%[`) is resolved per request, so only static names are looked
+    // up here.
     for l in listens {
         for r in &l.use_servers {
+            if r.server.contains('%') {
+                continue;
+            }
             if !l.servers.iter().any(|s| s.id == r.server) {
                 return Err(ConfigError::alerts(vec![(0, format!(
                     "proxy '{}' : unable to find server '{}' referenced in a 'use-server' rule.", l.name, r.server))]));
@@ -2016,6 +2015,9 @@ pub(crate) fn validate_config(
     }
     for b in backends {
         for r in &b.use_servers {
+            if r.server.contains('%') {
+                continue;
+            }
             if !b.servers.iter().any(|s| s.id == r.server) {
                 return Err(ConfigError::alerts(vec![(0, format!(
                     "backend '{}' : unable to find server '{}' referenced in a 'use-server' rule.", b.name, r.server))]));

@@ -159,8 +159,10 @@ The plain pattern `^/(a+)+$`, with no PCRE-only feature, is not backtracking at 
 `use_backend %[req.hdr(x)]` (a backend name built per request) is refused at load with
 `'use_backend' with a log-format backend name is not implemented by Alcyon`. HAProxy accepts
 it, skips the rule when the built name is no backend, and does not check the name at load.
-`use-server` with a log-format server name is refused the same way. Name the backends in
-`use_backend ... if` rules instead.
+`use-server` with a log-format server name is implemented (the name is built per request and
+looked up by name): it picks a server that is found and up, skips the rule when the server is down
+or in maintenance, and breaks out of the rules — leaving the backend's load balancer to run —
+when the name renders to the empty string or names no server.
 
 ## Out of Milestone 1 scope: refused at load (T164)
 
