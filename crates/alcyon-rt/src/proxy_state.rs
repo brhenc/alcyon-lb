@@ -824,6 +824,27 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
             // alias that does not exist, or that Alcyon cannot render, is refused here and not
             // printed as text per request. (Its expressions were checked by their own refs.)
             if let Err(e) = crate::logfmt::LogFormat::compile(&r.expr, registry) {
+                if r.directive == "tcp-check" {
+                    // `parse_tcpcheck_send` reports the format's error in its own words, and
+                    // the failed expression named with its closing `]` (the log-format parser
+                    // passes the expression text through it).
+                    let inner = e.strip_prefix("failed to parse sample expression <").map_or_else(
+                        || e.clone(),
+                        |p| {
+                            let at = p.find('>').unwrap_or(p.len());
+                            let mut inner = String::from("failed to parse sample expression <");
+                            inner.push_str(&p[..at]);
+                            inner.push(']');
+                            inner.push_str(&p[at..]);
+                            inner
+                        },
+                    );
+                    let msg = format!(
+                        "'{} {}' : '{}' invalid log-format string ({}).",
+                        r.directive, r.action, r.expr, inner
+                    );
+                    return Err(in_line(msg));
+                }
                 if e.starts_with("failed to parse sample expression") {
                     continue;
                 }

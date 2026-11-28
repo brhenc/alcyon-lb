@@ -451,7 +451,6 @@ fn unimplemented_check_rules_are_refused_at_load() {
         "http-check send meth GET hdr-lf a b",
         "http-check set-var(txn.x) str(a)",
         "tcp-check connect ssl",
-        "tcp-check send-lf foo",
         "tcp-check expect string a on-success b",
         "http-check expect rstring \"(\"",
         "http-check send meth GET\n  http-check send meth GET",
@@ -466,6 +465,57 @@ fn unimplemented_check_rules_are_refused_at_load() {
         let bin = env!("CARGO_BIN_EXE_alcyon");
         let out = Command::new(bin).arg("-c").arg("-f").arg(&path).output().expect("run");
         assert!(!out.status.success(), "`{rule}` was accepted");
+    }
+}
+
+/// The log-format of a `tcp-check send-lf` / `send-binary-lf` is compiled when the proxy
+/// loads (`parse_logformat_string`): an unknown fetch is refused with `HAProxy`'s (3.5-dev11,
+/// measured 2026-11-23) words, including the failed expression's closing `]`.
+#[test]
+fn tcp_check_send_lf_invalid_format_is_refused_when_the_proxy_loads() {
+    for rule in ["tcp-check send-lf \"%[no_such]\"", "tcp-check send-binary-lf \"%[no_such]\""] {
+        let action = if rule.contains("binary") { "send-binary-lf" } else { "send-lf" };
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let path = dir.path().join("p.cfg");
+        let cfg = format!(
+            "defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nbackend b\n  option tcp-check\n  {rule}\n  server s 127.0.0.1:1 check\n"
+        );
+        std::fs::write(&path, cfg).expect("write");
+        let bin = env!("CARGO_BIN_EXE_alcyon");
+        let out = Command::new(bin).arg("-c").arg("-f").arg(&path).output().expect("run");
+        let err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "`{rule}` was accepted");
+        let want = format!(
+            "'tcp-check {action}' : '%[no_such]' invalid log-format string (failed to parse sample expression <no_such]> : unknown fetch method 'no_such')."
+        );
+        assert!(err.contains(&want), "expected `{want}` in:\n{err}");
+    }
+    // A form the format compiler rejects before it parses any sample expression: the
+    // message is the compiler's own, inside the same envelope.
+    for rule in ["tcp-check send-lf \"%[str(1))\"", "tcp-check send-binary-lf \"%[str(1))\""] {
+        let action = if rule.contains("binary") { "send-binary-lf" } else { "send-lf" };
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let path = dir.path().join("p.cfg");
+        let cfg = format!(
+            "defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nbackend b\n  option tcp-check\n  {rule}\n  server s 127.0.0.1:1 check\n"
+        );
+        std::fs::write(&path, cfg).expect("write");
+        let bin = env!("CARGO_BIN_EXE_alcyon");
+        let out = Command::new(bin).arg("-c").arg("-f").arg(&path).output().expect("run");
+        let err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "`{rule}` was accepted");
+        let want = format!(
+            "'tcp-check {action}' : '%[str(1))' invalid log-format string (missing ']' after 'str(1))')."
+        );
+        assert!(err.contains(&want), "expected `{want}` in:\n{err}");
     }
 }
 

@@ -297,6 +297,13 @@ pub struct CheckRun {
     /// Reusable buffer for a `tcp-check expect binary-lf`: the rendered log-format is
     /// parsed as hex digits here for the rule, one check at a time.
     pub lf_needle: Vec<u8>,
+    /// The rendered (and, for `send-binary-lf`, hex-decoded) bytes of the `SendLf` step in
+    /// progress, rendered once when the step is reached (`HAProxy`'s `check->bo` for
+    /// `TCPCHK_ACT_SEND` with a log-format). Empty until the step is fully sent.
+    pub tcp_lf_buf: Vec<u8>,
+    /// The `SendLf` step index `tcp_lf_buf` was rendered for; `usize::MAX` when it holds
+    /// nothing.
+    pub tcp_lf_step: usize,
     /// Target address of the current `http-check connect` step (for `send-proxy`).
     pub http_target_addr: SocketAddr,
     /// Whether the current `http-check connect` step must prepend a `PROXY` line.
@@ -318,6 +325,8 @@ impl CheckRun {
             recv_buf: Vec::new(),
             scratch: String::new(),
             lf_needle: Vec::new(),
+            tcp_lf_buf: Vec::new(),
+            tcp_lf_step: usize::MAX,
             http_target_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             pending_send_proxy: false,
             socks4: None,
@@ -355,6 +364,8 @@ impl alcyon_alloc::Poolable for Box<CheckRun> {
         self.recv_buf.clear();
         self.scratch.clear();
         self.lf_needle.clear();
+        self.tcp_lf_buf.clear();
+        self.tcp_lf_step = usize::MAX;
         self.sub_state = CheckSubState::Idle;
         self.tcp_connect_step = None;
         self.check_fd = None;
@@ -904,6 +915,47 @@ impl TcpExpectFormats {
             })
             .collect();
         Some(Self { steps })
+    }
+}
+
+/// The log-format of every `tcp-check send-lf` / `send-binary-lf` step in a resolved TCP
+/// check, indexed by step index in `ResolvedTcpSteps::steps`.
+#[derive(Debug, Clone)]
+pub struct TcpSendFormats {
+    steps: Vec<Option<LogFormat>>,
+}
+
+impl TcpSendFormats {
+    /// The formats of `cfg`, compiled once per resolved check: the servers that share a
+    /// resolved check share its formats too.
+    fn shared_for(cfg: Option<&Arc<ResolvedCheckConfig>>) -> Option<Arc<Self>> {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(Arc<ResolvedCheckConfig>, Option<Arc<TcpSendFormats>>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let cfg = cfg?;
+        LAST.with(|last| {
+            let mut last = last.borrow_mut();
+            if let Some((_, fmts)) = last.as_ref().filter(|(prev, _)| Arc::ptr_eq(prev, cfg)) {
+                return fmts.clone();
+            }
+            let fmts = Self::for_config(Some(cfg)).map(Arc::new);
+            *last = Some((Arc::clone(cfg), fmts.clone()));
+            fmts
+        })
+    }
+
+    fn for_config(cfg: Option<&ResolvedCheckConfig>) -> Option<Self> {
+        let Some(ResolvedCheckConfig::TcpSteps(steps)) = cfg else { return None };
+        let reg = crate::engine::sample_registry();
+        let steps = steps
+            .iter()
+            .map(|step| match step {
+                ResolvedTcpStep::SendLf { fmt, .. } => LogFormat::compile(fmt, reg).ok(),
+                _ => None,
+            })
+            .collect();
+        Some(TcpSendFormats { steps })
     }
 }
 
@@ -2409,6 +2461,22 @@ fn tcp_steps_of(check: &ServerCheckState) -> &[ResolvedTcpStep] {
 /// The step number `HAProxy` gives rule `idx` of a `tcp-check` script: rules count from 1,
 /// and the connect it adds itself, when the script does not start with one, is step 0 (so
 /// the first rule after it is step 1). Comment rules take an index too.
+/// Decodes the rendered log-format of a `send-binary-lf` step into `out`, the way
+/// `parse_binary` does: an even number of characters, each pair an ASCII hex digit.
+/// Spaces and a `0x` prefix are not accepted. `out` is left untouched on failure.
+fn parse_binary_into(src: &str, out: &mut Vec<u8>) -> bool {
+    if src.len() % 2 != 0 {
+        return false;
+    }
+    for pair in src.as_bytes().chunks_exact(2) {
+        let (Some(h), Some(l)) = ((pair[0] as char).to_digit(16), (pair[1] as char).to_digit(16)) else {
+            return false;
+        };
+        out.push((h << 4 | l) as u8);
+    }
+    true
+}
+
 fn tcp_step_id(steps: &[ResolvedTcpStep], idx: usize) -> usize {
     if matches!(steps.first(), Some(ResolvedTcpStep::Connect { implicit: true, .. })) {
         idx
@@ -2419,8 +2487,11 @@ fn tcp_step_id(steps: &[ResolvedTcpStep], idx: usize) -> usize {
 
 /// The comment of a rule: its own, or that of the `tcp-check comment` just before it.
 fn tcp_step_comment(steps: &[ResolvedTcpStep], idx: usize) -> Option<&str> {
-    if let Some(ResolvedTcpStep::Expect { comment: Some(c), .. } | ResolvedTcpStep::Connect { comment: Some(c), .. }) =
-        steps.get(idx)
+    if let Some(
+        ResolvedTcpStep::Expect { comment: Some(c), .. }
+        | ResolvedTcpStep::Connect { comment: Some(c), .. }
+        | ResolvedTcpStep::SendLf { comment: Some(c), .. },
+    ) = steps.get(idx)
     {
         return Some(c);
     }
@@ -2457,6 +2528,8 @@ fn tcp_step_suffix(steps: &[ResolvedTcpStep], idx: usize) -> String {
         Some(ResolvedTcpStep::Connect { rule_port: Some(p), .. }) => s.push_str(&format!(" (connect port {p})")),
         Some(ResolvedTcpStep::Connect { .. }) => s.push_str(" (connect)"),
         Some(ResolvedTcpStep::Send(_)) => s.push_str(" (send)"),
+        // `HAProxy` names the step by its action, not by which kind of data it sends.
+        Some(ResolvedTcpStep::SendLf { .. }) => s.push_str(" (send)"),
         Some(ResolvedTcpStep::Expect { pattern, .. }) => match pattern {
             ResolvedTcpExpectPattern::String(t) => s.push_str(&format!(" (expect string '{t}')")),
             ResolvedTcpExpectPattern::Binary(b) => {
@@ -2684,6 +2757,116 @@ fn progress_tcp_check(
                     // The input buffer is released when a `send` is evaluated.
                     recv_buf.clear();
                 }
+                while send_offset < data.len() {
+                    match check.xprt.send(sock.as_fd(), &data[send_offset..]) {
+                        Ok(Io::Done(n)) => {
+                            send_offset += n;
+                        }
+                        Ok(Io::WouldBlock) => {
+                            fdtab.clear_ready(raw_fd, false, true);
+                            check.run.sub_state = CheckSubState::TcpRunning {
+                                step_idx,
+                                send_offset,
+                                recv_buf,
+                            };
+                            return Ok(CheckStep::pending(Some(check.exp)));
+                        }
+                        Ok(Io::Closed | Io::Eof) | Err(_) => {
+                            cleanup_check_socket(check, fdtab, poller);
+                            let event = check.on_failure_full(
+                                "L7RSP",
+                                "Layer7 invalid response",
+                                duration,
+                                None,
+                                Some(format!("at step {} of tcp-check", step_idx + 1)),
+                            );
+                            let next = check.schedule_next(now);
+                            check.next_check = next;
+                            return Ok(CheckStep {
+                                next: Some(next),
+                                event,
+                            });
+                        }
+                    }
+                }
+                send_offset = 0;
+                step_idx += 1;
+            }
+            ResolvedTcpStep::SendLf {
+                fmt: _,
+                binary,
+                comment: _,
+            } => {
+                // A connect that passed left its socket in place.
+                let sock = check.sock.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+
+                let raw_fd = sock.as_raw_fd();
+                if send_offset == 0 {
+                    // The input buffer is released when a `send` is evaluated.
+                    recv_buf.clear();
+                }
+                // The log-format is rendered once per step, into the pooled run buffer,
+                // and the partial send resumes against it (`HAProxy` keeps it in
+                // `check->bo` until the step is fully sent).
+                if check.run.tcp_lf_step != step_idx {
+                    check.run.tcp_lf_buf.clear();
+                    // The formats are compiled once per resolved check and shared through
+                    // the thread's last one (the same cache `http-check` uses); a step
+                    // that reached this point owns its format: load refuses a script whose
+                    // `send-lf` would not compile.
+                    let fmts = resolved
+                        .as_ref()
+                        .and_then(|cfg| TcpSendFormats::shared_for(Some(cfg)))
+                        .expect("the tcp check ran from its resolved config");
+                    let lf = fmts
+                        .steps
+                        .get(step_idx)
+                        .and_then(Option::as_ref)
+                        .expect("the send-lf format is compiled with the check config; load refuses it otherwise");
+                    let px = proxies
+                        .get(check.proxy())
+                        .expect("the proxy owns its check");
+                    // The pooled scratch renders the log-format (`HAProxy` builds it into a
+                    // transient buffer); it is taken and restored around the render, so no
+                    // String is allocated per check.
+                    let mut rendered = std::mem::take(&mut check.run.scratch);
+                    rendered.clear();
+                    let reg = crate::engine::sample_registry();
+                    with_check_ctx(&*check, px, proxies, &check.run.vars, None, |data, ctx| {
+                        lf.render_value_into(&mut rendered, data, reg, ctx);
+                    });
+                    let built = if *binary {
+                        parse_binary_into(&rendered, &mut check.run.tcp_lf_buf)
+                    } else {
+                        check.run.tcp_lf_buf.extend_from_slice(rendered.as_bytes());
+                        true
+                    };
+                    check.run.scratch = rendered;
+                    if !built {
+                        // `parse_binary` rejected the rendered hex: the step fails at the
+                        // step's own id (`tcpcheck_get_step_id`).
+                        cleanup_check_socket(check, fdtab, poller);
+                        let info = format!(
+                            "tcp-check send : failed to build log-format string at step {}",
+                            tcp_step_id(&steps, step_idx)
+                        );
+                        let event = check.on_failure_full(
+                            "L7RSP",
+                            "Layer7 invalid response",
+                            duration,
+                            None,
+                            Some(info),
+                        );
+                        let next = check.schedule_next(now);
+                        check.next_check = next;
+                        return Ok(CheckStep {
+                            next: Some(next),
+                            event,
+                        });
+                    }
+                    check.run.tcp_lf_step = step_idx;
+                }
+                let data = &check.run.tcp_lf_buf;
                 while send_offset < data.len() {
                     match check.xprt.send(sock.as_fd(), &data[send_offset..]) {
                         Ok(Io::Done(n)) => {
@@ -4306,12 +4489,17 @@ mod tests {
             expect(ResolvedTcpExpectPattern::Binary(vec![0x61, 0x0A]), false, None),
             expect(ResolvedTcpExpectPattern::RString("a".into()), true, Some("own")),
             expect(ResolvedTcpExpectPattern::String("s".into()), false, None),
+            ResolvedTcpStep::SendLf { fmt: "f".into(), binary: false, comment: None },
+            ResolvedTcpStep::SendLf { fmt: "g".into(), binary: true, comment: Some("c2".into()) },
         ];
         assert_eq!(tcp_step_suffix(&steps, 0), " at initial connection step of tcp-check");
         assert_eq!(tcp_step_suffix(&steps, 1), " at step 1 of tcp-check");
         assert_eq!(tcp_step_suffix(&steps, 2), " at step 2 of tcp-check (send) comment: 'c1'");
         assert_eq!(tcp_step_suffix(&steps, 3), " at step 3 of tcp-check (expect binary '610A')");
         assert_eq!(tcp_step_suffix(&steps, 4), " at step 4 of tcp-check (expect regex) comment: 'own'");
+        // `HAProxy` names a `send-lf` / `send-binary-lf` step by its action: `(send)`.
+        assert_eq!(tcp_step_suffix(&steps, 6), " at step 6 of tcp-check (send)");
+        assert_eq!(tcp_step_suffix(&steps, 7), " at step 7 of tcp-check (send) comment: 'c2'");
         assert_eq!(tcp_step_suffix(&steps, 9), " at step 9 of tcp-check");
         let own = vec![connect(false, Some(7), Some("cc")), connect(false, None, None)];
         assert_eq!(tcp_step_suffix(&own, 0), " at step 1 of tcp-check (connect port 7) comment: 'cc'");

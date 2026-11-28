@@ -793,13 +793,38 @@ pub(crate) fn parse_tcp_check_directive(
             rules.push(TcpCheckAction::Connect { port, send_proxy, comment });
             Ok(())
         }
-        "send-lf" | "send-binary-lf" => Err(check_err(
-            kw,
-            format!(
-                "'tcp-check {}' is not supported: Alcyon does not implement log-format data, which would be sent as written",
-                tokens[1].text
-            ),
-        )),
+        // `send-lf` and `send-binary-lf` render their log-format string at check time;
+        // `parse_logformat_string` (with `SMP_VAL_BE_CHK_RUL`) compiles it here, so a bad
+        // fetch or converter is refused at load, not sent as written.
+        "send-lf" | "send-binary-lf" => {
+            let action = tokens[1].text.as_str();
+            let Some(fmt) = tokens.get(2) else {
+                return Err(check_err(kw, format!("'{0} {action}' : 'string' expects a {action} as argument.", kw.text)));
+            };
+            let mut comment = None;
+            let mut i = 3;
+            while i < tokens.len() {
+                if tokens[i].text == "comment" {
+                    i += 1;
+                    let Some(t) = tokens.get(i) else {
+                        return Err(check_err(kw, format!("'{0} {action}' : 'comment' expects a string as argument..", kw.text)));
+                    };
+                    comment = Some(t.text.clone());
+                } else {
+                    return Err(check_err(
+                        kw,
+                        format!("'{0} {action}' : expects 'comment' but got '{1}' as argument..", kw.text, tokens[i].text),
+                    ));
+                }
+                i += 1;
+            }
+            rules.push(if action == "send-lf" {
+                TcpCheckAction::SendLf { fmt: fmt.text.clone(), comment }
+            } else {
+                TcpCheckAction::SendBinaryLf { fmt: fmt.text.clone(), comment }
+            });
+            Ok(())
+        }
         "send" => {
             if tokens.len() < 3 {
                 return Err(ConfigError::new(
@@ -1190,6 +1215,20 @@ pub(crate) fn build_resolved_tcp_steps(
             }
             TcpCheckAction::Send(data) => {
                 steps.push(ResolvedTcpStep::Send(data.clone()));
+            }
+            TcpCheckAction::SendLf { fmt, comment } => {
+                steps.push(ResolvedTcpStep::SendLf {
+                    fmt: fmt.clone(),
+                    binary: false,
+                    comment: comment.clone(),
+                });
+            }
+            TcpCheckAction::SendBinaryLf { fmt, comment } => {
+                steps.push(ResolvedTcpStep::SendLf {
+                    fmt: fmt.clone(),
+                    binary: true,
+                    comment: comment.clone(),
+                });
             }
             TcpCheckAction::Expect {
                 pattern,
