@@ -20498,6 +20498,18 @@ fn htx_reply_into(raw: &[u8], out: &mut Vec<u8>) {
     lowercase_header_names(out);
 }
 
+/// `http_parse_path` (`src/http.c`) of a request target: an absolute path as it is, what follows
+/// the authority of an absolute URI (`/` when it ends with the authority).
+fn redir_path(uri: &str) -> &str {
+    if uri.starts_with('/') {
+        return uri;
+    }
+    match uri.split_once("://") {
+        Some((_, rest)) => rest.find(['/', '?', '#']).map_or("/", |i| &rest[i..]),
+        None => uri,
+    }
+}
+
 /// The `302 Found` reply a `redir` server sends for `GET`/`HEAD`: `location: <prefix><path>`, or
 /// just `<path>` when the prefix is `/` (`http_perform_server_redirect`, `src/http_ana.c`). The
 /// path comes from this request, so the reply cannot be precomputed at load. It is built in the
@@ -20513,10 +20525,13 @@ fn send_redir_reply(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx
         }
         // The path is read from the session now, not passed in: holding it as a borrow while the
         // session is borrowed mutably to write the reply is not expressible.
-        if let Some(path) = sess.req_uri.as_deref() {
+        // `http_parse_path`: an absolute URI contributes what follows its authority, not the
+        // whole target.
+        if let Some(path) = sess.req_uri.as_deref().map(redir_path) {
             buf.extend_from_slice(path.as_bytes());
         }
-        buf.extend_from_slice(b"\r\nconnection: close\r\n\r\n");
+        // No `connection: close`: the 302 is a plain keep-alive response (`http_perform_server_redirect`).
+        buf.extend_from_slice(b"\r\n\r\n");
         send_reply_in(sess, proxies, fe_idx, be_idx, buf, None);
     });
 }

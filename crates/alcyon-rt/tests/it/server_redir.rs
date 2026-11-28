@@ -296,3 +296,54 @@ fn row11_redir_in_tcp_mode() {
         "unexpected stderr: {stderr}"
     );
 }
+
+/// Reads one response (head plus `content-length` body) off a kept-alive connection.
+fn read_one(c: &mut TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+            let cl = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                .unwrap_or(0);
+            if buf.len() >= i + 4 + cl {
+                return buf;
+            }
+        }
+        match c.read(&mut chunk) {
+            Ok(0) | Err(_) => return buf,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+/// H2: the 302 does not close the client connection (HAProxy sends no `connection: close`
+/// for a keep-alive request): a `POST` on the same connection reaches the server.
+#[test]
+fn keepalive_get_302_then_post_on_same_connection() {
+    let p = start("  server s1 {be} redir http://cdn.example.com");
+    let mut c = TcpStream::connect(p.fe).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.write_all(b"GET /1 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let r1 = parse_response(&read_one(&mut c));
+    assert_eq!(r1.status, "HTTP/1.1 302 Found");
+    assert_eq!(header(&r1, "location"), Some("http://cdn.example.com/1"));
+    assert_eq!(header(&r1, "connection"), None, "no connection: close on a keep-alive request");
+    c.write_all(b"POST /2 HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi").unwrap();
+    let r2 = parse_response(&read_one(&mut c));
+    assert_eq!(r2.status, "HTTP/1.1 200 OK");
+    assert_eq!(r2.body, b"S1");
+}
+
+/// X1: an absolute-URI request line is redirected with its path only (`http_parse_path`).
+#[test]
+fn absolute_uri_redirects_to_its_path() {
+    let p = start("  server s1 {be} redir http://cdn.example.com");
+    let resp = parse_response(&exchange(
+        &p,
+        "GET http://h/abs?q=1 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    ));
+    assert_redirect(&resp, "http://cdn.example.com/abs?q=1");
+}
