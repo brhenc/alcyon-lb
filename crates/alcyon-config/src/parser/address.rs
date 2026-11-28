@@ -43,19 +43,36 @@ pub(crate) fn expand_vars(s: &str) -> String {
 /// `HAProxy` `src/tools.c`: `sizeof(sun_path) - 1 - strlen(".99999.tmp") = 97`).
 pub(crate) const UNIX_BIND_MAX_PATH: usize = 97;
 
-/// Parsed address of a `bind` line: either an inet `SocketAddr` (plain TCP or QUIC) or
+/// Parsed address of one `bind` element: either an inet `SocketAddr` (plain TCP or QUIC) or
 /// an `AF_UNIX` stream socket path.
 pub(crate) struct ParsedBindAddr {
     pub addr: SocketAddr,
     pub quic: bool,
     pub unix: Option<std::path::PathBuf>,
+    /// End of a `<port>-<end>` element: `Some(end)` listens on `addr.port()..=end`, one
+    /// listener per port in increasing order (`create_listeners`, `HAProxy` `src/listener.c`);
+    /// `None` for a single port or a unix path.
+    pub port_end: Option<u16>,
 }
 
-/// Parses a `bind` line's address token in a `frontend` or `listen` section: accepts
-/// `unix@<path>`, bare `/<path>`, `stream+unix@<path>`, and `stream+/<path>`, while
-/// keeping `abns@`, `abnsz@`, `uxdg@`, `unix@@`, and QUIC-on-unix refused with `HAProxy`'s
-/// measured messages where it has one.
-pub(crate) fn parse_bind_addr(token: &Token) -> Result<ParsedBindAddr, ConfigError> {
+/// The number of listeners one parsed element makes: a `<port>-<end>` range makes
+/// `end - port + 1`, everything else one.
+pub(crate) fn bind_listener_count(el: &ParsedBindAddr) -> usize {
+    el.port_end
+        .map_or(1, |end| (end as usize) - (el.addr.port() as usize) + 1)
+}
+
+/// Parses a `bind` line's address token in a `frontend` or `listen` section. The address is
+/// a **list**, comma-separated (`str2listener`, `HAProxy` `src/cfgparse.c`), and each element
+/// may carry a `<port>-<end>` port range (`PA_O_PORT_RANGE`): the result is one parsed
+/// element per address, in the order of the list. A trailing comma ends the list; an empty
+/// element inside it resolves to nothing.
+///
+/// Each element accepts `unix@<path>`, bare `/<path>`, `stream+unix@<path>`,
+/// `stream+/<path>`, `quic+`, `quic4@`/`quic6@`, and the `ipv4@`/`ipv6@` family prefixes,
+/// while keeping `abns@`, `abnsz@`, `uxdg@`, `unix@@`, and QUIC-on-unix refused with
+/// `HAProxy`'s measured messages where it has one.
+pub(crate) fn parse_bind_addr(token: &Token) -> Result<Vec<ParsedBindAddr>, ConfigError> {
     let expanded = expand_vars(token.text.as_str());
     if expanded.is_empty() && token.text.contains("${") {
         return Err(ConfigError::new(
@@ -67,8 +84,46 @@ pub(crate) fn parse_bind_addr(token: &Token) -> Result<ParsedBindAddr, ConfigErr
             ),
         ));
     }
+    if !expanded.contains(',') {
+        return Ok(vec![parse_bind_element(expanded.as_str(), token, true)?]);
+    }
+    let mut out = Vec::new();
+    let mut rest = expanded.as_str();
+    while !rest.is_empty() {
+        let Some(comma) = rest.find(',') else {
+            out.push(parse_bind_element(rest, token, false)?);
+            break;
+        };
+        let (elem, tail) = rest.split_at(comma);
+        out.push(parse_bind_element(elem, token, false)?);
+        rest = &tail[1..];
+    }
+    Ok(out)
+}
 
-    let mut s = expanded.as_str();
+/// One element of the list: the prefixes and the unix path are per element, the inet part
+/// through [`parse_bind_inet`]. `whole` is the element that is the entire token (the empty
+/// case keeps the historical acceptance instead of the list's "empty address" refusal).
+fn parse_bind_element(s0: &str, token: &Token, whole: bool) -> Result<ParsedBindAddr, ConfigError> {
+    if s0.is_empty() {
+        if whole {
+            // `${UNDEF}` without braces and the like: what the single-address path kept.
+            return Ok(ParsedBindAddr {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                quic: false,
+                unix: None,
+                port_end: None,
+            });
+        }
+        // An empty element of the list (`bind ,x`, `bind x,,y`), measured:
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            "'bind' : '' resolves to an empty address (environment variable missing?)".to_string(),
+        ));
+    }
+
+    let mut s = s0;
     let mut is_quic_proto = false;
     if let Some(stripped) = s.strip_prefix("stream+") {
         s = stripped;
@@ -82,7 +137,7 @@ pub(crate) fn parse_bind_addr(token: &Token) -> Result<ParsedBindAddr, ConfigErr
         return Err(ConfigError::new(
             token.line,
             token.col,
-            format!("'bind' : dgram-type address not acceptable in '{expanded}'"),
+            format!("'bind' : dgram-type address not acceptable in '{s0}'"),
         ));
     }
     // `unix@@` stays refused in U1 (abstract-looking form; check before `unix@`).
@@ -99,41 +154,192 @@ pub(crate) fn parse_bind_addr(token: &Token) -> Result<ParsedBindAddr, ConfigErr
             return Err(ConfigError::new(
                 token.line,
                 token.col,
-                format!("'bind' : unsupported stream protocol for datagram family 1 address '{expanded}'"),
+                format!("'bind' : unsupported stream protocol for datagram family 1 address '{s0}'"),
             ));
         }
         if path.is_empty() {
             return Err(ConfigError::new(
                 token.line,
                 token.col,
-                format!("'bind' : empty unix socket path in '{expanded}'"),
+                format!("'bind' : empty unix socket path in '{s0}'"),
             ));
         }
         if path.as_bytes().contains(&0) {
             return Err(ConfigError::new(
                 token.line,
                 token.col,
-                format!("'bind' : invalid NUL byte in socket path '{expanded}'"),
+                format!("'bind' : invalid NUL byte in socket path '{s0}'"),
             ));
         }
         if path.len() > UNIX_BIND_MAX_PATH {
             return Err(ConfigError::new(
                 token.line,
                 token.col,
-                format!("'bind' : socket path '{expanded}' too long (max {UNIX_BIND_MAX_PATH})"),
+                format!("'bind' : socket path '{s0}' too long (max {UNIX_BIND_MAX_PATH})"),
             ));
         }
         return Ok(ParsedBindAddr {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             quic: false,
             unix: Some(std::path::PathBuf::from(path)),
+            port_end: None,
         });
     }
 
-    // `quic4@/<path>` and `quic6@/<path>`: IPv4/IPv6 family, so do not misclassify `/...` as
-    // unix; fall through to inet parsing, which reports missing port as HAProxy does.
-    let (addr, quic, _) = parse_addr(token, None, false)?;
-    Ok(ParsedBindAddr { addr, quic, unix: None })
+    parse_bind_inet(s0, token, is_quic_proto)
+}
+
+/// The inet part of one `bind` element: the `quic+`/`quic4@`/`quic6@` prefixes, the
+/// `ipv4@`/`ipv6@` family prefixes (`str2sa_range` takes them on `bind` too), and the port
+/// part with its `<port>-<end>` range (`PA_O_PORT_RANGE`). The single-port messages stay the
+/// historical ones; the range and offset messages are `HAProxy`'s, measured.
+fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<ParsedBindAddr, ConfigError> {
+    let mut s = s0;
+    let mut quic = is_quic_proto;
+    let mut family = None;
+    if let Some(stripped) = s.strip_prefix("quic+") {
+        s = stripped;
+        quic = true;
+    } else if let Some(stripped) = s.strip_prefix("quic4@") {
+        s = stripped;
+        quic = true;
+    } else if let Some(stripped) = s.strip_prefix("quic6@") {
+        s = stripped;
+        quic = true;
+    } else if let Some(stripped) = s.strip_prefix("ipv4@") {
+        s = stripped;
+        family = Some(4);
+    } else if let Some(stripped) = s.strip_prefix("ipv6@") {
+        s = stripped;
+        family = Some(6);
+    }
+
+    let unsupported_prefixes = [
+        "dgram+", "quic4+", "quic6+", "backend@", "ring@",
+        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@", "ip@",
+        "tcp4@", "mptcp4@", "udp4@", "tcp6@", "mptcp6@", "udp6@",
+        "tcp@", "mptcp@", "udp@", "sockpair@", "rhttp@",
+    ];
+    for prefix in unsupported_prefixes {
+        if s.starts_with(prefix) {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("address prefix '{prefix}' is not implemented"),
+            ));
+        }
+    }
+
+    // `str2sa` with `AF_INET`/`AF_INET6` forced: the address must match the family (the
+    // wildcard does both, `ipv4@:80` and `ipv6@*:80` are valid, measured).
+    let family_ok = |ip: IpAddr, written: &str| -> Result<(), ConfigError> {
+        if let Some(f) = family {
+            let bad = (f == 4 && ip.is_ipv6())
+                || (f == 6 && ip.is_ipv4() && !matches!(ip, IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+            if bad {
+                return Err(ConfigError::new(
+                    token.line,
+                    token.col,
+                    format!("'bind' : invalid address: '{written}' in '{s0}'"),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    if s.starts_with('[') {
+        if let Some(bracket_end) = s.find(']') {
+            let ip_str = &s[1..bracket_end];
+            let rest = &s[bracket_end + 1..];
+            let (port, port_end) = if let Some(port) = rest.strip_prefix(':') {
+                bind_port_part(port, s0, token.line, token.col + bracket_end + 1)?
+            } else {
+                return Err(ConfigError::new(
+                    token.line,
+                    token.col,
+                    format!("missing port in address '{s}'"),
+                ));
+            };
+            let ip = parse_ip(ip_str, token.line, token.col)?;
+            family_ok(ip, &format!("[{ip_str}]"))?;
+            return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, port_end });
+        }
+    }
+
+    if let Some(colon_pos) = s.rfind(':') {
+        let (host_part, port_part_with_colon) = s.split_at(colon_pos);
+        let port_part = &port_part_with_colon[1..];
+        let (port, port_end) = bind_port_part(port_part, s0, token.line, token.col + colon_pos + 1)?;
+        let ip = parse_ip(host_part, token.line, token.col)?;
+        family_ok(ip, host_part)?;
+        return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, port_end });
+    }
+    if s.is_empty() {
+        Ok(ParsedBindAddr {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            quic,
+            unix: None,
+            port_end: None,
+        })
+    } else {
+        Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("missing port in address '{s}'"),
+        ))
+    }
+}
+
+/// The port part of an inet `bind` element: a single port (the historical syntax and
+/// messages) or a `<port>-<end>` range. `elem` is the whole element, as `HAProxy` quotes it
+/// in the range and offset errors; both range ports must be in 1..=65535 with `end >= port`
+/// (`str2sa_range`, `PA_O_PORT_RANGE`), and a leading `+`/`-` is an offset, which `bind` does
+/// not permit (`PA_O_PORT_OFS` unset there).
+fn bind_port_part(port: &str, elem: &str, line: usize, col: usize) -> Result<(u16, Option<u16>), ConfigError> {
+    if port.is_empty() {
+        return Ok((0, None));
+    }
+    if port.starts_with('+') || port.starts_with('-') {
+        return Err(ConfigError::new(
+            line,
+            col,
+            format!("'bind' : port offset not permitted here in '{elem}'"),
+        ));
+    }
+    if let Some(dash) = port.find('-') {
+        let (lo, hi) = port.split_at(dash);
+        let lo = range_port(lo, elem, line, col)?;
+        let hi = range_port(&hi[1..], elem, line, col)?;
+        if lo > hi {
+            return Err(ConfigError::new(
+                line,
+                col,
+                format!("'bind' : invalid port range '{lo}-{hi}'"),
+            ));
+        }
+        return Ok((u16::try_from(lo).unwrap(), Some(u16::try_from(hi).unwrap())));
+    }
+    let port: u16 = port.parse().map_err(|_| {
+        ConfigError::new(line, col, format!("invalid port '{port}' (must be 0..=65535)"))
+    })?;
+    Ok((port, None))
+}
+
+/// One port of a range: digits only, then 1..=65535, as `strtol` in `str2sa_range` enforces.
+/// `27621-` leaves the high part empty, which is `0` here and refused with the empty text.
+fn range_port(part: &str, elem: &str, line: usize, col: usize) -> Result<u32, ConfigError> {
+    if let Some(b) = part.bytes().find(|b| !b.is_ascii_digit()) {
+        return Err(ConfigError::new(
+            line,
+            col,
+            format!("'bind' : invalid character '{}' in port number '{}' in '{elem}'", b as char, part),
+        ));
+    }
+    let v: u32 = if part.is_empty() { 0 } else { part.parse().unwrap_or(u32::MAX) };
+    if v < 1 || v > 65535 {
+        return Err(ConfigError::new(line, col, format!("'bind' : invalid port '{part}'")));
+    }
+    Ok(v)
 }
 
 pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool), ConfigError> {
