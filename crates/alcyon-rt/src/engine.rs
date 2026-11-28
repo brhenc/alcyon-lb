@@ -17065,6 +17065,38 @@ impl EngineDispatcher<'_> {
         entry.sess.queue.leave();
         count_server_session(proxies, be_idx, picked_idx);
 
+        // A server with a `redir` prefix answers `GET`/`HEAD` with a `302` to
+        // `<prefix><path>` and is never contacted (`http_perform_server_redirect`,
+        // `src/http_ana.c`); other methods are forwarded to the server as usual. The
+        // server's session was counted above; no backend connection is opened, so the slot
+        // taken with the pick is released without one.
+        if let Some(idx) = picked_idx {
+            if let Some(prefix) = be.srv_set().redir_at(idx) {
+                if matches!(entry.sess.req_method.as_deref(), Some("GET") | Some("HEAD"))
+                    && entry.sess.req_uri.as_deref().is_some()
+                {
+                    entry.target_server_idx = Some(idx);
+                    entry.srv_backend_idx = be_idx;
+                    entry.sess.strm.log.server = crate::txnlog::server_slot(idx);
+                    // No connection is opened, so it is not counted in use: the pick already
+                    // counted a `maxconn` server, and a server without one is counted here, as
+                    // the path below does with the connection it opens. The session is closed
+                    // with the response (its `connection: close` sets `close_after`), which
+                    // releases the server the same way the connection path does.
+                    if !counted {
+                        proxies[be_idx].srv_set().actconn_inc(idx);
+                    }
+                    // The `Location` is `<prefix><path>`; the path comes from this request, so
+                    // the reply is built here, not at load. It is built in the per-thread
+                    // reply buffer (no per-request allocation; the buffer is reused from one
+                    // reply to the next, T437) and then goes through the same header rewrite
+                    // and `http-after-response` rules as any other reply.
+                    send_redir_reply(&mut entry.sess, proxies, entry.proxy_idx, be_idx, prefix);
+                    return None;
+                }
+            }
+        }
+
         // The connection kept from this session's last transaction, if this request goes
         // to the same server: no new connection, no pool round trip. Otherwise it goes to
         // the pool (or is closed) and the request is routed as usual.
@@ -20466,6 +20498,29 @@ fn htx_reply_into(raw: &[u8], out: &mut Vec<u8>) {
     lowercase_header_names(out);
 }
 
+/// The `302 Found` reply a `redir` server sends for `GET`/`HEAD`: `location: <prefix><path>`, or
+/// just `<path>` when the prefix is `/` (`http_perform_server_redirect`, `src/http_ana.c`). The
+/// path comes from this request, so the reply cannot be precomputed at load. It is built in the
+/// per-thread reply buffer (no per-request allocation; the buffer is reused from one reply to
+/// the next, T437) and then goes through the same header rewrite and `http-after-response`
+/// rules as any other reply.
+fn send_redir_reply(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, prefix: &str) {
+    crate::reuse::with_bytes2(|buf| {
+        buf.clear();
+        buf.extend_from_slice(b"HTTP/1.1 302 Found\r\ncache-control: no-cache\r\ncontent-length: 0\r\nlocation: ");
+        if prefix != "/" {
+            buf.extend_from_slice(prefix.as_bytes());
+        }
+        // The path is read from the session now, not passed in: holding it as a borrow while the
+        // session is borrowed mutably to write the reply is not expressible.
+        if let Some(path) = sess.req_uri.as_deref() {
+            buf.extend_from_slice(path.as_bytes());
+        }
+        buf.extend_from_slice(b"\r\nconnection: close\r\n\r\n");
+        send_reply_in(sess, proxies, fe_idx, be_idx, buf, None);
+    });
+}
+
 fn send_proxy_reply(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, raw: &[u8], emit: Option<&LogEmit<'_>>) {
     // Written in a per-thread buffer, reused from one reply to the next (T437).
     crate::reuse::with_bytes2(|buf| send_proxy_reply_in(sess, proxies, fe_idx, be_idx, raw, buf, emit));
@@ -20473,6 +20528,12 @@ fn send_proxy_reply(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx
 
 fn send_proxy_reply_in(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, raw: &[u8], buf: &mut Vec<u8>, emit: Option<&LogEmit<'_>>) {
     htx_reply_into(raw, buf);
+    send_reply_in(sess, proxies, fe_idx, be_idx, buf, emit);
+}
+
+/// `buf` already holds a whole reply; rewrite its header names to the client's case, run the
+/// `http-after-response` rules on it, then write it out.
+fn send_reply_in(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, buf: &mut Vec<u8>, emit: Option<&LogEmit<'_>>) {
     rewrite_header_names(buf, client_case_table(&proxies[fe_idx]));
     let raw = &buf[..];
     if let Ok(out) = after_res_on_reply(sess, proxies, fe_idx, be_idx, raw, emit) {

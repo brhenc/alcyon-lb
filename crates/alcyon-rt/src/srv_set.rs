@@ -79,6 +79,13 @@ struct ServerCells {
     /// [`ServerArrays`]) because `ServerArrays` sits inline in `Proxy`, whose size is
     /// bounded in `struct_sizes.rs`.
     md5sig: Option<Box<[Option<Arc<str>>]>>,
+    /// Each server's `redir <prefix>`, in `base` order: `GET`/`HEAD` requests to such a
+    /// server are a `302` to `<prefix><path>`, the server never contacted. Built once at
+    /// load and read plain; absent when no server of the backend has a prefix, so a backend
+    /// without redirects allocates nothing here. Lives in the `Arc`'d cells (not in
+    /// [`ServerArrays`]) because `ServerArrays` sits inline in `Proxy`, whose size is
+    /// bounded in `struct_sizes.rs`.
+    redir: Option<Box<[Option<Arc<str>>]>>,
     queue_max: std::sync::OnceLock<Box<ServerQueueState>>,
 }
 
@@ -318,10 +325,22 @@ impl ServerArrays {
                 queue: (0..n).map(|_| AtomicU32::new(0)).collect(),
             })
         });
+        // Each server's `redir` prefix, in `base` order; `None` when no server has one.
+        // `extras.redir` is sparse (server index, prefix), as `md5sig` above is.
+        let redir = (!extras.redir.is_empty()).then(|| {
+            let mut prefixes = vec![None; n];
+            for &(i, ref prefix) in &extras.redir {
+                if let Some(slot) = prefixes.get_mut(i as usize) {
+                    *slot = Some(Arc::from(prefix.as_ref()));
+                }
+            }
+            prefixes.into_boxed_slice()
+        });
         Self {
             cells: Arc::new(ServerCells {
                 base,
                 md5sig,
+                redir,
                 queue_max: queue_max.map(std::sync::OnceLock::from).unwrap_or_default(),
             }),
             servers: servers.iter().map(|s| s.addr).collect(),
@@ -958,6 +977,21 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn cookie_at(&self, i: usize) -> Option<&'a str> {
         self.0.srv.server_cookies.get(i).and_then(Option::as_deref)
+    }
+
+    /// Slot `i`'s redirect prefix (`server ... redir <prefix>`), `None` for a server without
+    /// one. By slot, not by address: only the picked server's slot carries its prefix. For a
+    /// backend whose servers have no prefix the lookup touches only the empty `Option`.
+    #[inline]
+    #[must_use]
+    pub fn redir_at(&self, i: usize) -> Option<&'a str> {
+        self.0
+            .srv
+            .cells
+            .redir
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(Option::as_deref)
     }
 
     /// Whether slot `i` sends a PROXY protocol v1 header.

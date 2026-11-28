@@ -93,7 +93,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("pool-conn-name", Arg::Word, Refuse(
         "Alcyon does not implement it; requests it should keep apart would share server connections",
     )),
-    kw!("redir", Arg::Word, ROUTE),
     kw!("shard", Arg::Word, Ignore("peers only")),
     kw!("slowstart", Arg::Delay, Ignore("the warm-up of a server coming back up")),
     kw!("source", Arg::Word, ROUTE),

@@ -88,6 +88,9 @@ pub struct DefaultServerConfig {
     /// `tfo` / `no-tfo`: TCP Fast Open on the connection to the server.
     pub tfo: bool,
     pub cookie: Option<String>,
+    /// `redir <prefix>`: `GET`/`HEAD` requests to the servers become a `302` to
+    /// `<prefix><path>` instead of reaching them.
+    pub redir: Option<String>,
     /// `disabled` / `enabled`: servers declared after start in maintenance.
     pub disabled: bool,
     /// `track [<proxy>/]<server>`, as written.
@@ -428,6 +431,11 @@ pub struct ServerExtras {
     /// before `connect` (`alcyon-rt`). Sparse, as most servers have none: kept here, not
     /// in `Server`, whose size is bounded in `struct_sizes.rs`.
     pub md5sig: Vec<(u32, Box<str>)>,
+    /// The `redir <prefix>` of each server that has one (its own or inherited from
+    /// `default-server`): `GET`/`HEAD` requests to such a server become a `302` to
+    /// `<prefix><path>` instead of reaching the server. Sparse, as most servers have
+    /// none: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub redir: Vec<(u32, Box<str>)>,
     /// The line of the `server` line of each server that has a `track`, for the alerts of
     /// the check after the parse (`unable to find required server ... for tracking`).
     pub track_line: Vec<(u32, u32)>,

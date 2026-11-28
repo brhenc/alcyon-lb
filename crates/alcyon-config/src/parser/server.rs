@@ -75,6 +75,7 @@ pub(crate) fn parse_server(
     let mut backup = default_server.is_some_and(|d| d.backup);
     let mut tfo = default_server.is_some_and(|d| d.tfo);
     let mut cookie = default_server.and_then(|d| d.cookie.clone());
+    let mut redir = default_server.and_then(|d| d.redir.clone());
     let mut proxy_v2_unique_id = default_server.is_some_and(|d| d.proxy_v2_unique_id);
     let mut ssl = default_server.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = default_server.is_some_and(|d| d.disabled);
@@ -216,6 +217,10 @@ pub(crate) fn parse_server(
                 cookie = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
                 i += 1;
             }
+            "redir" => {
+                redir = Some(server_kw_arg(tokens, i, who, "expects <prefix> as argument.")?.text.clone());
+                i += 1;
+            }
             "proxy-v2-options" => {
                 i += 1;
                 proxy_v2_unique_id |= parse_proxy_v2_options(tokens.get(i), kw)?;
@@ -328,6 +333,9 @@ pub(crate) fn parse_server(
     }
     if let Some(key) = md5sig {
         extras.md5sig.push((index, key.into_boxed_str()));
+    }
+    if let Some(prefix) = redir {
+        extras.redir.push((index, prefix.into_boxed_str()));
     }
     if puid != 0 {
         extras.puid.push((index, puid));
@@ -1106,6 +1114,10 @@ pub(crate) fn parse_default_server(
             }
             "cookie" => {
                 cfg.cookie = Some(server_kw_arg(tokens, i, None, "expects <value> as argument.")?.text.clone());
+                i += 1;
+            }
+            "redir" => {
+                cfg.redir = Some(server_kw_arg(tokens, i, None, "expects <prefix> as argument.")?.text.clone());
                 i += 1;
             }
             "proxy-v2-options" => {

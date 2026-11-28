@@ -1967,6 +1967,27 @@ pub(crate) fn validate_config(
             ));
         }
     }
+    // `server ... redir <prefix>` is an HTTP-only feature (`src/proxy.c`): refuse it in any
+    // non-HTTP proxy. The proxy is named as `HAProxy` names it (`proxy` for a listen).
+    let check_redir = |type_str: &str, name: &str, servers: &[crate::ast::Server], extras: &ServerExtras| -> Result<(), ConfigError> {
+        for &(i, _) in &extras.redir {
+            if let Some(s) = servers.get(i as usize) {
+                let line = extras.name_lines.get(s.id.as_str()).copied().unwrap_or(1) as usize;
+                return Err(ConfigError::new(
+                    line,
+                    1,
+                    format!("{type_str} '{name}' : server cannot have cookie or redirect prefix in non-HTTP mode."),
+                ));
+            }
+        }
+        Ok(())
+    };
+    for l in listens.iter().filter(|l| l.mode != Mode::Http) {
+        check_redir("proxy", &l.name, &l.servers, &l.server_extras)?;
+    }
+    for b in backends.iter().filter(|b| b.mode != Mode::Http) {
+        check_redir("backend", &b.name, &b.servers, &b.server_extras)?;
+    }
     let bufsize = global.and_then(|g| g.bufsize).unwrap_or(16384);
     if bufsize < 16384 {
         // `src/proxy.c`: an HTTP proxy (frontend or listen) whose `bind` offers `h2` by ALPN
