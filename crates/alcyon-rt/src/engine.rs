@@ -3956,7 +3956,7 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
     let s = &entry.sess;
     let l = &s.strm.log;
     let term = term_state(entry);
-    let routed = !http || (l.request.is_some() && !matches!(&term, b"PR" | b"LR"));
+    let routed = !http || (l.request.is_some() && (!matches!(&term, b"PR" | b"LR") || s.flags.has(sess_flags::BE_REJECTED)));
     let status = stream_status(s);
     // Classified once for the frontend, backend and server rows.
     let class = crate::statcnt::status_class(status);
@@ -8190,6 +8190,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
             }
 
+            // The connection is counted before the `tcp-request connection` rules run, so one
+            // they refuse is a `conn_tot` (`cum_conn`, `listener.c` `listener_accept`) but no
+            // session (`stot` subtracts `denied_conn`). An HTTP/3 request stream (`l_idx` is
+            // `None`) is a stream of its QUIC connection, counted at its admission.
+            if l_idx.is_some() {
+                self.proxies[proxy_idx].counters().cum_conn.fetch_add(1, Ordering::Relaxed);
+                self.proxies[proxy_idx].li_counters(luid).map(|li| li.cum_conn.fetch_add(1, Ordering::Relaxed));
+            }
             // 2. `tcp-request connection` rules, `track-sc*` among them, in rule order.
             let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log };
             let step_emit = self.any_step_log.then_some(&emit_val);
@@ -8248,10 +8256,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             // An HTTP/3 request stream (`l_idx` is `None`) is a stream of its QUIC connection,
             // which `admit_quic_connections` counted as the session: no connection counter.
             if l_idx.is_some() {
-                proxy.counters().cum_conn.fetch_add(1, Ordering::Relaxed);
                 proxy.counters().fe_sess_rate.tick();
                 proxy.counters().fe_conn_rate.tick();
-                proxy.li_counters(luid).map(|li| li.cum_conn.fetch_add(1, Ordering::Relaxed));
             }
             // Once per TCP connection; a QUIC connection is counted by the QUIC listener,
             // not per HTTP/3 request stream (`l_idx` is `None` for those).
@@ -17036,6 +17042,13 @@ impl EngineDispatcher<'_> {
                     // EOF, as the frontend's rules do.
                     entry.sess.reject_client();
                     entry.sess.strm.log.term.get_or_insert(*b"PR");
+                    // No server was ever connected: the response side must not read the closed
+                    // server as a lost response and count a 502 (`SH`); the request ends with
+                    // status 0, a `hrsp_other`.
+                    if let Some(t) = entry.sess.strm.txn.as_mut() {
+                        t.aborted = true;
+                    }
+                    entry.sess.flags.set(sess_flags::BE_REJECTED);
                     proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     entry.sess.cli_state = ScState::Closed;

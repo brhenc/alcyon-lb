@@ -1074,6 +1074,9 @@ pub mod sess_flags {
     pub const SOCKS4_ALL: u32 = SOCKS4_SEND | SOCKS4_RECV | SOCKS4_FAILED | SOCKS4_SENT_MASK;
     /// Client connection was accepted on an `AF_UNIX` stream bind (`bind unix@` or `/path`).
     pub const CLI_UNIX: u32 = 1 << 27;
+    /// A backend's `tcp-request content reject` ended the stream: the backend had been chosen,
+    /// so it counts the stream although its termination state is `PR`.
+    pub const BE_REJECTED: u32 = 1 << 28;
 }
 
 /// Packed boolean flags on [`TcpSession`].
