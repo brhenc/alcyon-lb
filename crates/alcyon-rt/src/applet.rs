@@ -1441,7 +1441,7 @@ impl CliApplet {
         // skipped, so the oracle dumps the whole table for `show stat float`); Alcyon keeps
         // the base behaviour where a non-format word is a filter, so `float` fails the
         // lookup. `show info float` is refused either way.
-        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc);
+        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc).with_listener_addr(self.level >= CliLevel::Operator);
         self.stat_dump = Some(crate::stats_stream::Dump::new(crate::stats_stream::Page::Rows(rows), false, 0));
     }
 

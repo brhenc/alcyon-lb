@@ -1798,6 +1798,10 @@ pub struct ProxyIdInfo {
     pub non_purgeable: bool,
     /// Each listener's numeric id (`luid`) by `bind` line, as `so_id` reads it.
     pub listener_ids: Vec<u32>,
+    /// `option socket-stats`: the per-listener counters, one row per `bind` line (same order
+    /// as `listener_ids`), or `None` when the proxy does not set the option: no allocation and
+    /// no cost to the rest of the frontend.
+    pub li_rows: Option<Arc<[crate::statcnt::LiRow]>>,
     /// `option http-server-close`: the server connection carries one request. Read when a
     /// request goes to a server and when its response ends.
     pub http_mode: alcyon_config::ast::HttpMode,
@@ -2110,6 +2114,16 @@ impl Proxy {
     #[must_use]
     pub fn counters(&self) -> &ProxyStats {
         &self.stats[0]
+    }
+
+    /// `option socket-stats`: the counters of the listener a session came in on (`luid`), or
+    /// nothing when the proxy does not set the option, where the caller pays one branch and
+    /// does none of what the option turns on.
+    #[inline]
+    #[must_use]
+    pub fn li_counters(&self, luid: Option<u32>) -> Option<&crate::statcnt::LiCounters> {
+        let luid = luid?;
+        self.ids.li_rows.as_deref()?.iter().find(|r| r.luid == luid).map(|r| &r.counters)
     }
 
     /// Returns the indices of eligible servers for request routing.
@@ -3980,6 +3994,20 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
             w.add(&fe.bout, bout);
         }
     }
+    // `option socket-stats`: the listener the session came in on carries the same
+    // increments, so its rows add up to the frontend's. No listener, or a proxy
+    // without the option: `li_counters` is `None` and this is one comparison.
+    if let Some(li) = proxies[entry.proxy_idx].li_counters(s.so_id_opt()) {
+        if http && entry.sess.strm.log.request.is_none() {
+            li.failed_req.fetch_add(1, Ordering::Relaxed);
+        }
+        if bin != 0 {
+            li.req_in.fetch_add(bin, Ordering::Relaxed);
+        }
+        if bout != 0 {
+            li.res_in.fetch_add(bout, Ordering::Relaxed);
+        }
+    }
 
     if !routed {
         return;
@@ -5267,6 +5295,32 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
     all_binds
 }
 
+/// `option socket-stats`: the per-listener rows of a section that sets the option, one per
+/// `bind` line in the same order as [`alcyon_config::ast::listener_ids`]; `None` when the
+/// option is not set, so a frontend that does not ask for it allocates nothing. An unnamed
+/// `bind` is named `sock-<luid>`, what `so_name` and the `svname` column then read
+/// (`check_config_validity`, `HAProxy`).
+fn socket_stats_rows(socket_stats: bool, binds: &[alcyon_config::ast::BindConfig]) -> Option<Arc<[crate::statcnt::LiRow]>> {
+    if !socket_stats {
+        return None;
+    }
+    let rows: Vec<crate::statcnt::LiRow> = alcyon_config::ast::listener_ids(binds)
+        .into_iter()
+        .zip(binds.iter())
+        .map(|(luid, b)| {
+            let (addr, proto) = if b.unix_path().is_some() {
+                ("unix".to_string(), "unix_stream".to_string())
+            } else if b.addr.is_ipv4() {
+                (b.addr.to_string(), "tcpv4".to_string())
+            } else {
+                (b.addr.to_string(), "tcpv6".to_string())
+            };
+            crate::statcnt::LiRow { luid, name: b.name.clone().unwrap_or_else(|| format!("sock-{luid}")), addr, proto, counters: Default::default() }
+        })
+        .collect();
+    Some(rows.into())
+}
+
 fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, listen: &alcyon_config::ListenSection) -> io::Result<Proxy> {
     let mut http_req_rules = listen.http_req_rules.clone();
     with_buffered_request(&mut http_req_rules, listen.buffer_request);
@@ -5336,6 +5390,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: alcyon_config::ast::listener_ids(&listen.binds),
+            li_rows: socket_stats_rows(listen.socket_stats, &listen.binds),
             http_mode: listen.http_mode,
             persist: listen.persist,
             checkcache: listen.checkcache,
@@ -5519,6 +5574,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             next_decl: 0,
             forced_id: ids.forced,
             listener_ids: alcyon_config::ast::listener_ids(&frontend_binds(fe)),
+            li_rows: socket_stats_rows(fe.socket_stats, &frontend_binds(fe)),
             http_mode: fe.http_mode,
             retry_on: alcyon_config::RE_CONN_FAILED,
             first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path()).map(|p| p.display().to_string().into_boxed_str()),
@@ -6227,7 +6283,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 for mut listener in bound {
                     listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                     listener.maxconn = proxies[proxy_idx].maxconn.clone();
-                    listener.name = b.name.as_deref().map(Into::into);
+                    listener.name = b.name.as_deref().map(Into::into).or_else(|| {
+                        // `option socket-stats`: the unnamed `bind` is named `sock-<luid>`
+                        // (`check_config_validity`, `HAProxy`), what `so_name` then reads.
+                        proxies[proxy_idx].ids.li_rows.as_ref().map(|_| format!("sock-{}", listener.luid).into())
+                    });
                     listener.accept_proxy = b.accept_proxy || b.accept_proxy_v2;
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
                     listener.accept_netscaler_cip = b.accept_netscaler_cip;
@@ -6274,7 +6334,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     for mut listener in bound {
                         listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                         listener.maxconn = proxies[proxy_idx].maxconn.clone();
-                        listener.name = b.name.as_deref().map(Into::into);
+                        listener.name = b.name.as_deref().map(Into::into).or_else(|| {
+                            // `option socket-stats`: the unnamed `bind` is named `sock-<luid>`
+                            // (`check_config_validity`, `HAProxy`), what `so_name` then reads.
+                            proxies[proxy_idx].ids.li_rows.as_ref().map(|_| format!("sock-{}", listener.luid).into())
+                        });
                         listener.accept_proxy = b.accept_proxy || b.accept_proxy_v2;
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
                         listener.accept_netscaler_cip = b.accept_netscaler_cip;
@@ -8138,6 +8202,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 ConnEvalOutcome::Reject => {
                     raw::abort_with_rst(cli_fd.as_fd());
                     self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
+                    self.proxies[proxy_idx].li_counters(luid).map(|li| li.denied_conn.fetch_add(1, Ordering::Relaxed));
                     for (t_idx, ref key) in tracked_sc.iter().flatten() {
                         if let Some(ref tbl) = self.proxies[*t_idx].stick_table {
                             let _ = tbl.update_entry(key, |data| {
@@ -8155,6 +8220,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 ConnEvalOutcome::SilentDrop(ttl) => {
                     raw::silent_drop(cli_fd.as_fd(), peer_addr.is_some_and(|a| a.is_ipv6()), ttl);
                     self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
+                    self.proxies[proxy_idx].li_counters(luid).map(|li| li.denied_conn.fetch_add(1, Ordering::Relaxed));
                     for (t_idx, ref key) in tracked_sc.iter().flatten() {
                         if let Some(ref tbl) = self.proxies[*t_idx].stick_table {
                             let _ = tbl.update_entry(key, |data| {
@@ -8178,6 +8244,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 proxy.counters().cum_conn.fetch_add(1, Ordering::Relaxed);
                 proxy.counters().fe_sess_rate.tick();
                 proxy.counters().fe_conn_rate.tick();
+                proxy.li_counters(luid).map(|li| li.cum_conn.fetch_add(1, Ordering::Relaxed));
             }
             // Once per TCP connection; a QUIC connection is counted by the QUIC listener,
             // not per HTTP/3 request stream (`l_idx` is `None` for those).
@@ -8194,6 +8261,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 if proxy.counters().act_conn.load(Ordering::Relaxed) > proxy.counters().max_conn.load(Ordering::Relaxed) {
                     proxy.counters().max_conn.store(proxy.counters().act_conn.load(Ordering::Relaxed), Ordering::Relaxed);
                 }
+                proxy.li_counters(luid).map(|li| {
+                    let act = li.act_conn.fetch_add(1, Ordering::Relaxed) + 1;
+                    li.max_conn.fetch_max(act, Ordering::Relaxed);
+                });
             }
 
             if let Some(l_idx) = l_idx.filter(|&i| self.listeners[i].is_full()) {
@@ -8632,6 +8703,7 @@ fn run_deferred_session_rules(proxy_idx: usize, proxies: &crate::table::Table, s
             let is_ipv6 = sess.fc_src().or(sess.client_addr).is_some_and(|a| a.is_ipv6());
             sess.silent_drop_client(is_ipv6, ttl);
             proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+            proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
         }
     }
     sess.proxy_hdr_err = Some(crate::proxy::ProxyHdrError::SessionRefused);
@@ -10178,6 +10250,7 @@ fn init_client_session(
             let is_ipv6 = peer_addr.is_some_and(|a| a.is_ipv6());
             sess.silent_drop_client(is_ipv6, ttl);
             proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+            proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
             return None;
         }
     }
@@ -10317,6 +10390,9 @@ pub fn shutdown_session_entry(
         // ... nor does an HTTP/3 request stream (T504): its connection does.
         if proxy_idx < proxies.len() && !entry.sess.is_h2_child() && entry.sess.client_proto != ClientProto::H3 {
             proxies[proxy_idx].counters().act_conn.fetch_sub(1, Ordering::Relaxed);
+            proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| {
+                li.act_conn.fetch_sub(1, Ordering::Relaxed);
+            });
             crate::globalconn::release();
         }
         if let Some(s_idx) = entry.target_server_idx.filter(|_| !entry.sess.srv_uncounted()) {
@@ -11583,6 +11659,9 @@ fn cleanup_done(
     proxies[proxy_idx].counters().bytes_out.fetch_add(entry.sess.bytes_out, Ordering::Relaxed);
     if !entry.actconn_reclaimed && entry.sess.client_proto != ClientProto::H3 {
         proxies[proxy_idx].counters().act_conn.fetch_sub(1, Ordering::Relaxed);
+        proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| {
+            li.act_conn.fetch_sub(1, Ordering::Relaxed);
+        });
         crate::globalconn::release();
 
         if let Some(s_idx) = entry.target_server_idx.filter(|_| !entry.sess.srv_uncounted()) {
@@ -13404,6 +13483,7 @@ impl EngineDispatcher<'_> {
                             entry.sess.reject_client();
                             entry.sess.strm.log.term.get_or_insert(*b"PR");
                             self.proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                            self.proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                             entry.sess.cli_state = ScState::Closed;
                             entry.sess.srv_state = ScState::Closed;
                             entry.sess.flags.set(sess_flags::TCP_INSPECT_DONE);
@@ -13413,6 +13493,7 @@ impl EngineDispatcher<'_> {
                             entry.sess.silent_drop_client(is_ipv6, ttl);
                             entry.sess.strm.log.term.get_or_insert(*b"PR");
                             self.proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                            self.proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                             entry.sess.cli_state = ScState::Closed;
                             entry.sess.srv_state = ScState::Closed;
                             entry.sess.flags.set(sess_flags::TCP_INSPECT_DONE);
@@ -13451,6 +13532,7 @@ impl EngineDispatcher<'_> {
                                 entry.sess.strm.log.term = Some(*b"PD");
                             }
                             self.proxies[entry.proxy_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
+                            self.proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_resp.fetch_add(1, Ordering::Relaxed));
                             self.proxies[be_idx].counters().denied_resp.fetch_add(1, Ordering::Relaxed);
                             if let Some(srv_idx) = entry.target_server_idx {
                                 self.proxies[entry.srv_backend_idx].txn_counters().srv[srv_idx].denied_resp.fetch_add(1, Ordering::Relaxed);
@@ -13488,6 +13570,7 @@ impl EngineDispatcher<'_> {
                                 entry.sess.strm.log.term = Some(*b"PR");
                             }
                             self.proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                            self.proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                             self.proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                             entry.sess.rep.clear();
                             entry.sess.cli_state = ScState::Closed;
@@ -13720,6 +13803,7 @@ impl EngineDispatcher<'_> {
                     // is a `conn_tot` and a `ssl_failed_handshake`, not an `stot` or a `rate`.
                     let c = self.proxies[e.proxy_idx].counters();
                     c.ssl_failed_hs.fetch_add(1, Ordering::Relaxed);
+                    self.proxies[e.proxy_idx].li_counters(e.sess.so_id_opt()).map(|li| li.ssl_failed_hs.fetch_add(1, Ordering::Relaxed));
                     c.fe_sess_rate.untick();
                 }
                 // `session_kill_embryonic`: `err` with `log-separate-errors`, else `info`.
@@ -13910,6 +13994,7 @@ impl EngineDispatcher<'_> {
             entry.sess.strm.log.term = in_request.then_some(*b"IR");
             let fe = &self.proxies[entry.proxy_idx];
             fe.txn_counters().fe.hot.eint.fetch_add(1, Ordering::Relaxed);
+            fe.li_counters(entry.sess.so_id_opt()).map(|li| li.internal_errors.fetch_add(1, Ordering::Relaxed));
             // The backend once the stream has one (`SF_BE_ASSIGNED`), as `HAProxy` counts.
             if let Some(be) = counted_backend(entry).and_then(|i| self.proxies.get(i)) {
                 be.txn_counters().be.hot.eint.fetch_add(1, Ordering::Relaxed);
@@ -15185,6 +15270,7 @@ impl EngineDispatcher<'_> {
                 ResStop::SilentDrop => {
                     entry.sess.strm.log.term = Some(*b"PR");
                     proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                    proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     proxies[entry.backend_idx.min(proxies.len() - 1)].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
                     entry.sess.refuse_request(true, is_ipv6, 0);
@@ -15359,6 +15445,7 @@ impl EngineDispatcher<'_> {
             let (status, realm) = match &rule.action {
                 alcyon_config::HttpReqAction::Deny { deny_status, .. } => {
                     proxies[serving].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                    proxies[serving].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     (deny_status.unwrap_or(403), None)
                 }
                 alcyon_config::HttpReqAction::Auth { realm } => (401, Some(realm.as_deref().unwrap_or("HAProxy Statistics"))),
@@ -16059,6 +16146,7 @@ impl EngineDispatcher<'_> {
                         };
                         // `dreq` of the proxy whose rule denied (`http_req_get_intercept_rule`).
                         proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                        proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                         for_tracked(proxies, sess, |data| data.count_err());
                         send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
                         return Ok(RuleFlow::Replied);
@@ -16115,6 +16203,7 @@ impl EngineDispatcher<'_> {
                     | alcyon_config::HttpReqAction::SilentDropTtl(_) => {
                         sess.strm.log.term = Some(*b"PR");
                         proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                        proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                         for_tracked(proxies, sess, |data| data.count_err());
                         let is_ipv6 = sess.client_addr.is_some_and(|a| a.is_ipv6());
                         let (silent, ttl) = match rule.action {
@@ -16867,6 +16956,7 @@ impl EngineDispatcher<'_> {
                     entry.sess.reject_client();
                     entry.sess.strm.log.term.get_or_insert(*b"PR");
                     proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                    proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     entry.sess.cli_state = ScState::Closed;
                     entry.sess.srv_state = ScState::Closed;
                     return None;
@@ -16879,6 +16969,7 @@ impl EngineDispatcher<'_> {
                     // backend too (`HAProxy`: `sess->be_tgcounters->denied_req`).
                     proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                    proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     entry.sess.cli_state = ScState::Closed;
                     entry.sess.srv_state = ScState::Closed;
                     return None;
@@ -17477,6 +17568,7 @@ impl EngineDispatcher<'_> {
                     entry.sess.reject_client();
                     entry.sess.strm.log.term.get_or_insert(*b"PR");
                     proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                    proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     entry.sess.cli_state = ScState::Closed;
                     entry.sess.srv_state = ScState::Closed;
                     return;
@@ -17489,6 +17581,7 @@ impl EngineDispatcher<'_> {
                     // backend too (`HAProxy`: `sess->be_tgcounters->denied_req`).
                     proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     proxies[be_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                    proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     entry.sess.cli_state = ScState::Closed;
                     entry.sess.srv_state = ScState::Closed;
                     return;

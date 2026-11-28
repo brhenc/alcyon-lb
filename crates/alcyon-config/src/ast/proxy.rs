@@ -99,6 +99,9 @@ pub struct DefaultsSection {
     pub checkcache: bool,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
@@ -610,6 +613,9 @@ pub struct ListenSection {
     pub checkcache: bool,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
@@ -860,6 +866,7 @@ impl Default for ListenSection {
             persist: false,
             checkcache: false,
             dontlognull: false,
+            socket_stats: false,
             http_ignore_probes: false,
             log_opts: 0,
             cliexp: Vec::new(),
@@ -985,6 +992,9 @@ pub struct FrontendSection {
     pub http_mode: HttpMode,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
@@ -1066,6 +1076,7 @@ impl Default for FrontendSection {
             buffer_request: false,
             http_mode: HttpMode::KeepAlive,
             dontlognull: false,
+            socket_stats: false,
             http_ignore_probes: false,
             h1_adjust: 0,
             log_opts: 0,
