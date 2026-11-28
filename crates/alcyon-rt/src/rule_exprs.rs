@@ -940,6 +940,12 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
                 check_sample_expr(expr, registry)
                     .map_err(|e| format!("{what} '{name}': error detected while parsing http-check set-var({var_name}) : {e}"))?;
             }
+            if let alcyon_config::ast::HttpCheckAction::Expect { status_code: Some(expr), .. } = act {
+                // `HAProxy` parses the `status-code` expression at load (`sample_parse_expr`):
+                // `'http-check expect' : error detected while parsing status-code expression : unknown fetch method 'bogus'.`
+                check_sample_expr(expr, registry)
+                    .map_err(|e| format!("{what} '{name}': error detected while parsing status-code expression : {e}"))?;
+            }
             if let alcyon_config::ast::HttpCheckAction::Expect { pattern, .. } = act {
                 use alcyon_config::ast::HttpCheckExpectPattern as P;
                 let lfs: Vec<&str> = match pattern {

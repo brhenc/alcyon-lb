@@ -61,6 +61,10 @@ pub enum HttpCheckAction {
         err_status: Option<&'static str>,
         /// `tout-status`: the status to report when `timeout check` expires on this rule.
         tout_status: Option<&'static str>,
+        /// `status-code <expr>`: evaluated against the response once the rule is, and the
+        /// result, cast to an integer, overrides the reported status code, as `HAProxy`'s
+        /// `tcpcheck_expect_on{success,error}_message` do.
+        status_code: Option<String>,
     },
     Comment(String),
     SendState,
@@ -300,6 +304,9 @@ pub struct ResolvedHttpExpectRule {
     /// `on-error <fmt>`: a log-format rendered when this rule fails, in place of the
     /// default message; empty when not given.
     pub on_error: Option<String>,
+    /// `status-code <expr>`: evaluated against the response once the rule is, and the
+    /// result, cast to an integer, overrides the reported status code.
+    pub status_code: Option<String>,
     /// The step `HAProxy` names in this rule's failure messages: its index among the
     /// section's `http-check` lines plus one; 2 for the expect added when there is none.
     pub step: usize,
