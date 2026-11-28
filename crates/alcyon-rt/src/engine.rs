@@ -1776,9 +1776,8 @@ pub struct ProxyIdInfo {
     pub timeout_ms: [u32; 6],
     /// `timeout client-fin` (a frontend's) and `timeout server-fin` (a backend's), in ms
     /// (0 unset): a side's I/O timeout once Alcyon has shut its write direction (sent it a
-    /// FIN) -- [`crate::proxy::TcpSession::arm_client`] reads it off the frontend,
-    /// [`crate::proxy::TcpSession::arm_server`] off the backend, at the re-arm. Here, in the
-    /// box, because `Proxy` is held to its size.
+    /// FIN) -- `apply_fin_timeouts` reads it off the frontend and the backend after a pass
+    /// that re-armed such a side. Here, in the box, because `Proxy` is held to its size.
     pub fin_ms: [u32; 2],
     /// The transaction counters `show stat` prints (T165), made on first use. Here, in the
     /// box, because `Proxy` is held to its size.
@@ -2686,10 +2685,6 @@ pub struct Engine {
     /// Every proxy, shared by the workers (T160). Runtime changes go through the atomics
     /// inside each `Proxy` (T177).
     pub proxies: Proxies,
-    /// `timeout client-fin` / `server-fin` per proxy, as a flat array built once at load so
-    /// the hot path reads it by index without the `Proxy` indirection. Index 0 is the
-    /// client-fin, index 1 the server-fin, in milliseconds (0 = unset).
-    fin_ms: Vec<[u32; 2]>,
     pub checks: Vec<ServerCheckState>,
     pub agent_checks: Vec<crate::agent_check::AgentCheckState>,
     /// The `resolvers` sections the servers use, on worker 0 with the checks they change
@@ -6578,7 +6573,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             scheduler,
             fdtab,
             listeners,
-            fin_ms: proxies.iter().map(|p| p.ids.fin_ms).collect(),
             proxies,
             checks,
             agent_checks,
@@ -6804,9 +6798,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     g.reply(wid, t.epoch());
                     self.has_observe = t.iter().any(|p| p.has_observe);
                     self.any_set_nice = any_proxy_set_nice(&t);
-                    // Rebuild the flat `timeout client-fin`/`server-fin` array with the table
-                    // before `t` moves into the new `Proxies`.
-                    self.fin_ms = t.iter().map(|p| p.ids.fin_ms).collect();
                     self.proxies = Proxies::from_table(t);
                 }
                 crate::mailbox::Msg::Shutdown(f, g) => {
@@ -7763,7 +7754,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             sessions: &mut self.sessions,
             applets: &mut self.applets,
             lb_snap: &mut self.lb_snap,
-            fin_ms: &self.fin_ms,
             proxies: &mut self.proxies,
             checks: &mut self.checks,
             agent_checks: &mut self.agent_checks,
@@ -9950,12 +9940,23 @@ fn arm_res_inspect(proxy: &Proxy, sess: &mut TcpSession) {
     }
 }
 
+/// `timeout client-fin` (the frontend's) and `timeout server-fin` (the backend's) over the
+/// sides [`TcpSession::advance`] re-armed while half-closed (`sess_flags::FIN_ARMED`). Off
+/// the common pass: the caller tests the flag bits, and the proxies are read only here.
+#[cold]
+#[inline(never)]
+fn apply_fin_timeouts(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick) {
+    let cli_fin = proxies[entry.proxy_idx].ids.fin_ms[0];
+    let srv_fin = proxies[entry.backend_idx].ids.fin_ms[1];
+    entry.sess.apply_fin_timeouts(now, cli_fin, srv_fin);
+}
+
 /// One `tcp-response content` pass: evaluate the armed rules and act on the verdict
 /// (disarm when they are decided, tear the stream down on `reject` or `silent-drop`).
 /// The first pass runs in the pass that detects the server connect (`back_establish` in
 /// src/stream.c starts the `AN_RES_INSPECT` analyser before any of the response has
 /// arrived); the following ones run when the server's data or close wakes the stream.
-fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick, step_emit: Option<&LogEmit<'_>>, fin_ms: &[[u32; 2]]) {
+fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick, step_emit: Option<&LogEmit<'_>>) {
     let be_idx = entry.backend_idx;
     let res = eval_tcp_res_content_rules(&proxies[be_idx], entry.proxy_idx, proxies, sample_registry(), &mut entry.sess, now, step_emit);
     if res != ContentEvalResult::Waiting {
@@ -9965,9 +9966,10 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
         ContentEvalResult::Waiting => {}
         // Released: forward what was held.
         ContentEvalResult::Done => {
-            let cli_fin = fin_ms[entry.proxy_idx][0];
-            let srv_fin = fin_ms[entry.backend_idx][1];
-            entry.sess.advance(now, cli_fin, srv_fin);
+            entry.sess.advance(now);
+            if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
+                apply_fin_timeouts(entry, proxies, now);
+            }
         }
         // `reject` (src/tcp_rules.c, the `deny` and `reject` labels): it
         // counts once on the frontend, the backend and the server, logs
@@ -10891,9 +10893,6 @@ struct EngineDispatcher<'a> {
     applets: &'a mut AppletArena,
     lb_snap: &'a mut crate::lb::LbSnapCache,
     proxies: &'a mut Proxies,
-    /// `timeout client-fin`/`server-fin` per proxy (see `Engine::fin_ms`); read flat by the
-    /// stream pass, applied once a side has shut its write direction.
-    fin_ms: &'a [[u32; 2]],
     checks: &'a mut [ServerCheckState],
     agent_checks: &'a mut [crate::agent_check::AgentCheckState],
     resolvers: &'a mut [crate::resolvers::Section],
@@ -11203,7 +11202,7 @@ fn h2_child_start(
     crate::h2_bridge::start_request(&mut child.sess, d);
     // The stream's own `timeout client` starts with it (T300); it is not half-closed yet, so
     // no `timeout client-fin`.
-    child.sess.arm_client(now, 0);
+    child.sess.arm_client(now);
     if let Some(o) = owner.sess.h2_owner_mut() {
         o.children.push(crate::proxy::H2ChildLink { idx: child_idx, task, stream_id });
     }
@@ -11261,7 +11260,7 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     // see the bytes the mux takes and gives (T300).
     // The stream is `mode http`, whose fin timeouts are refused, so none here.
     if moved && matches!(os.cli_state, ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW) {
-        cs.arm_client(now, 0);
+        cs.arm_client(now);
     }
     // A body the rules left without framing is dropped as it comes (T442).
     cs.drain_request();
@@ -11332,7 +11331,7 @@ fn h3_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     moved |= before != (cs.rep.len(), t.rsp);
     // `mode http`: no fin timeout (see the stream-start arm above).
     if moved {
-        cs.arm_client(now, 0);
+        cs.arm_client(now);
     }
     cs.drain_request();
     moved
@@ -11889,7 +11888,7 @@ fn check_srv_connect(
     lb_snap: &mut crate::lb::LbSnapCache,
     has_observe: bool,
     step_emit: Option<&LogEmit<'_>>,
-    fin_ms: &[[u32; 2]],
+
 ) {
     if entry.sess.srv_state == ScState::Connecting {
         if let Some(sfd) = entry.srv_raw_fd {
@@ -11906,7 +11905,7 @@ fn check_srv_connect(
                     if entry.sess.res_inspect_pending() {
                         // The request the client already sent goes first, as in `HAProxy`.
                         entry.sess.flush_request_on_connect();
-                        res_inspect_pass(entry, proxies, now, step_emit, fin_ms);
+                        res_inspect_pass(entry, proxies, now, step_emit);
                     }
                     if has_observe {
                         observe_l4_ok(entry, proxies);
@@ -12606,7 +12605,7 @@ impl EngineDispatcher<'_> {
             let before = snapshot(entry);
             // HTTP multiplexers apply `client-fin`/`server-fin`, which Alcyon refuses at load
             // in `mode http` (`validate_config`), so both are unset here: no proxy chase.
-            entry.sess.advance(now, 0, 0);
+            entry.sess.advance(now);
             if before == snapshot(entry) {
                 ran_out = false;
                 break;
@@ -12940,7 +12939,7 @@ impl EngineDispatcher<'_> {
                 entry.sess.flags.set(sess_flags::CLI_LINGER);
                 entry.sess.req.clear();
                 // The client was reset to `Ready` for the next request: not half-closed.
-                entry.sess.arm_client(now, 0);
+                entry.sess.arm_client(now);
                 return;
             }
             close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
@@ -13330,7 +13329,7 @@ impl EngineDispatcher<'_> {
         if let Some(o) = self.sessions.get_mut(owner_idx).filter(|o| !o.sess.is_done() && o.sess.h2_ctx.as_ref().is_some_and(|h| h.tx_consumed < h.tx_buf.len())) {
             // An HTTP/2 connection's proxy is `mode http`, which refuses the fin timeouts,
             // so they are 0; the client side's timer is the H2 connection's anyway.
-            o.sess.advance(now, 0, 0);
+            o.sess.advance(now);
         }
         for i in 0..n {
             let Some(link) = self.sessions.get(owner_idx).and_then(|e| e.sess.h2_owner()).and_then(|o| o.children.get(i).copied()) else { break };
@@ -13571,7 +13570,7 @@ impl EngineDispatcher<'_> {
                     owner.sess.h2_idle_start = now;
                 }
                 // The H2 connection arms its own timer (`arm_h2_connection`), no fin.
-                owner.sess.arm_client(now, 0);
+                owner.sess.arm_client(now);
             }
         } else {
             // The connection ends with the stream, as the session did with its transaction.
@@ -13713,7 +13712,7 @@ impl EngineDispatcher<'_> {
 
             // Step 1: Server connect check if connecting
             let was_connected = self.any_connect_log && entry.sess.strm.log.connect.is_some();
-            check_srv_connect(entry, self.proxies, self.fdtab, self.poller, now, self.lb_snap, self.has_observe, self.step_emit, &self.fin_ms);
+            check_srv_connect(entry, self.proxies, self.fdtab, self.poller, now, self.lb_snap, self.has_observe, self.step_emit);
             log_if_newly_connected(self.any_connect_log, was_connected, entry, self.proxies, self.step_emit);
 
             // A readiness event on either socket: reading it may make progress again.
@@ -13772,12 +13771,12 @@ impl EngineDispatcher<'_> {
                 // before the pass receives the first byte (the stream's `t_idle` runs from
                 // after it, and a stream created in the pass clones the stamped value).
                 entry.sess.handshake_done();
-                // `timeout client-fin`/`server-fin` (0 = unset; `mode http` refuses them at
-                // load). Read flat from the per-worker array: `advance` applies each only
-                // once the matching side has shut its write direction.
-                let cli_fin = self.fin_ms[entry.proxy_idx][0];
-                let srv_fin = self.fin_ms[entry.backend_idx][1];
-                entry.sess.advance(now, cli_fin, srv_fin);
+                entry.sess.advance(now);
+                // `timeout client-fin`/`server-fin` (`mode http` refuses them at load), over
+                // a side the pass re-armed with its write direction shut: one flag test here.
+                if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
+                    apply_fin_timeouts(entry, self.proxies, now);
+                }
                 // The same stamp for a layer that completed in the pass: the PROXY or CIP
                 // header read, the TLS accept.
                 entry.sess.handshake_done();
@@ -13901,7 +13900,7 @@ impl EngineDispatcher<'_> {
                 // far. The first pass ran in `check_srv_connect`, on the connect itself;
                 // these are the wake passes on the server's data or close.
                 if entry.sess.res_inspect_pending() && !entry.sess.is_done() {
-                    res_inspect_pass(entry, &self.proxies, now, self.step_emit, &self.fin_ms);
+                    res_inspect_pass(entry, &self.proxies, now, self.step_emit);
                 }
                 if !rare_check_armed(entry) {
                     entry.sess.flags.clear(sess_flags::RARE_ARMED);
