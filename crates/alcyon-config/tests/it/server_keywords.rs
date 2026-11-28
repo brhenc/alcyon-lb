@@ -92,7 +92,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("proto h1", Accepts),
     ("proto h2", Accepts),
     ("proxy-v2-options ssl", Refuses),
-    ("redir http://example.com", Refuses),
+    ("redir http://example.com", Accepts),
     ("resolve-net 10.0.0.0/8", Accepts),
     ("resolve-opts allow-dup-ip", Accepts),
     ("resolve-prefer ipv4", Accepts),
