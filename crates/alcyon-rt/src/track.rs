@@ -138,7 +138,8 @@ pub fn set_raw(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: u
 /// `Proxy::server_statuses` by the time this runs, so every worker closes the streams it
 /// holds itself, from a `Msg::Shutdown` on its mailbox, and no worker blocks.
 fn marked_shutdown(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usize, before: u8, after: u8) {
-    let stopped = |v: u8| ServerStatus::from(v) != ServerStatus::Up;
+    // `SRV_ST_STOPPED` is `Down` and `Maint`; a draining server is still `SRV_ST_RUNNING`.
+    let stopped = |v: u8| matches!(ServerStatus::from(v), ServerStatus::Down | ServerStatus::Maint);
     let (was_stopped, stopped) = (stopped(before), stopped(after));
     if was_stopped == stopped {
         return;

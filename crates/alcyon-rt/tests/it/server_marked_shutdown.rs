@@ -482,3 +482,24 @@ fn load_time_rows_accept_the_keywords() {
         assert_eq!(code, Some(0), "server `{srv}` default `{def}`: stderr {err:?}");
     }
 }
+
+/// A draining server is still running (`SRV_ST_RUNNING` with the drain flag): only a move to
+/// `SRV_ST_STOPPED` (`down`, `maint`) runs `on-marked-down`, so `set server ... state drain`
+/// leaves the streams alone (measured on the oracle).
+#[test]
+fn drain_does_not_run_on_marked_down() {
+    let s1 = hold_at();
+    hold(s1);
+    let px = start(
+        "tcp",
+        1,
+        "",
+        &format!("  server s1 {s1} on-marked-down shutdown-sessions\n"),
+    );
+    let mut c = client(&px, b"ping");
+    cli(&px, "set server be/s1 state drain");
+    assert!(
+        !closed(&mut c, Duration::from_millis(600)),
+        "on-marked-down: `set server be/s1 state drain` closed the session on s1"
+    );
+}
