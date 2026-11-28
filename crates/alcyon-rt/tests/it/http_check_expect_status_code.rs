@@ -146,8 +146,7 @@ fn status_code_overrides_the_reported_code_on_success() {
 
 /// `show stat` reports the overridden value in its `check_code` column (measured on
 /// `HAProxy` and `Alcyon`: `check_status` `L7OK`, `check_code` `77`, not `200`).
-#[test]
-fn show_stat_reports_the_overridden_check_code() {
+fn show_stat_check(rules: &str) -> (String, String) {
     let dir = tempfile::TempDir::new().expect("tmp");
     let sock = dir.path().join("stats.sock");
     let srv = http_server(R200);
@@ -157,7 +156,7 @@ fn show_stat_reports_the_overridden_check_code() {
          timeout server 2s\n  timeout check 1s\nfrontend f\n  bind {front}\n  default_backend b\nbackend b\n\
          {body}\n",
         sock = sock.display(),
-        body = http_body(srv, "  http-check expect status 200 status-code int(77)")
+        body = http_body(srv, rules)
     );
     let path = dir.path().join("p.cfg");
     std::fs::write(&path, &cfg).expect("write cfg");
@@ -191,9 +190,24 @@ fn show_stat_reports_the_overridden_check_code() {
         if seen.is_some() { break; }
         thread::sleep(Duration::from_millis(20));
     }
-    let (status, code) = seen.expect("no server row in `show stat`");
+    seen.expect("no server row in `show stat`")
+}
+
+#[test]
+fn show_stat_reports_the_overridden_check_code() {
+    let (status, code) = show_stat_check("  http-check expect status 200 status-code int(77)");
     assert_eq!(status, "L7OK", "the check passed");
     assert_eq!(code, "77", "`check_code` is the `status-code` value, not the response's 200");
+}
+
+/// `check->code` is a `short` that `show stat` prints as an unsigned 32-bit column: a
+/// negative value reads `4294967291` there (measured on `HAProxy`), while the log line
+/// prints `-5`.
+#[test]
+fn show_stat_prints_a_negative_check_code_as_unsigned() {
+    let (status, code) = show_stat_check("  http-check expect status 200 status-code int(-5)");
+    assert_eq!(status, "L7OK", "the check passed");
+    assert_eq!(code, "4294967291", "`check_code` is a u32 column");
 }
 
 /// A `503 Err` reply with the same rule: the check fails with `L7STS` and the code is
