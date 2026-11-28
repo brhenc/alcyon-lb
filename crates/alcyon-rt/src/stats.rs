@@ -191,6 +191,8 @@ pub fn stats_csv_header() -> String {
     let mut s = String::with_capacity(2048);
     s.push_str("# ");
     s.push_str(&STAT_FIELDS.join(","));
+    // `HAProxy` (`stats_dump_csv_header`) ends the header with a comma like every row.
+    s.push(',');
     s.push('\n');
     s
 }
@@ -348,7 +350,8 @@ impl StatRow {
     }
 
     /// Appends the row in `fmt`; the CSV row is what [`StatRow::finish`] returns.
-    pub(crate) fn emit(&self, out: &mut String, fmt: StatFormat) {
+    /// `desc` is the `STAT_F_SHOW_FDESC` flag: `typed` only, the CSV row never changes.
+    pub(crate) fn emit(&self, out: &mut String, fmt: StatFormat, desc: bool) {
         match fmt {
             StatFormat::Csv => {
                 // `HAProxy` ends every row with a comma after the last column.
@@ -358,7 +361,7 @@ impl StatRow {
                 }
                 out.push('\n');
             }
-            _ => crate::stats_typed::emit_stat_row(out, &self.fields, fmt),
+            _ => crate::stats_typed::emit_stat_row(out, &self.fields, fmt, desc),
         }
     }
 
@@ -498,14 +501,16 @@ pub fn format_show_info_counts(
     cum_reqs: u64,
 ) -> String {
     let pairs = show_info_pairs(start_time, pid, total_tasks, run_queue_len, active_conns, max_conns, cum_conns, cum_reqs);
-    crate::stats_typed::render_info(&pairs, StatFormat::Csv)
+    crate::stats_typed::render_info(&pairs, StatFormat::Csv, false)
 }
 
-/// [`format_show_info_counts`] as `typed` lines or JSON (`show info typed|json`).
+/// [`format_show_info_counts`] as `typed` lines or JSON (`show info typed|json`), with the
+/// `desc` flag the CLI sets from its `desc` word.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn format_show_info_as(
     fmt: StatFormat,
+    desc: bool,
     start_time: Instant,
     pid: u32,
     total_tasks: usize,
@@ -516,7 +521,7 @@ pub fn format_show_info_as(
     cum_reqs: u64,
 ) -> String {
     let pairs = show_info_pairs(start_time, pid, total_tasks, run_queue_len, active_conns, max_conns, cum_conns, cum_reqs);
-    crate::stats_typed::render_info(&pairs, fmt)
+    crate::stats_typed::render_info(&pairs, fmt, desc)
 }
 
 /// This worker's identifier (`Worker_id`): a random UUID, drawn once.
@@ -891,7 +896,7 @@ fn balance_name(proxy: &Proxy) -> &'static str {
     }
 }
 
-pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy, _pid: u32, iid: u32) {
+pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy, _pid: u32, iid: u32, desc: bool) {
     let c = proxy.ids.tc.get().map_or(&*EMPTY, |p| &p.fe);
     let n = crate::statcnt::snapshot(proxy, crate::statcnt::FE);
     let http = proxy.mode == alcyon_config::Mode::Http;
@@ -941,7 +946,7 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     r.set("dses", proxy.stats.iter().map(|s| s.denied_sess.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("wrew", 0);
     r.default_untracked('F', http, "");
-    r.emit(out, fmt);
+    r.emit(out, fmt, desc);
 }
 
 pub(crate) fn write_server_row(
@@ -954,6 +959,7 @@ pub(crate) fn write_server_row(
     iid: u32,
     sid: u32,
     legends: bool,
+    desc: bool,
 ) {
     let srv = proxy.srv_set().at(s_idx);
     let srv_name = srv.map_or("srv", |s| s.name());
@@ -1094,10 +1100,10 @@ pub(crate) fn write_server_row(
         r.set("addr", srv_addr);
     }
     r.default_untracked('S', proxy.mode == alcyon_config::Mode::Http, "");
-    r.emit(out, fmt);
+    r.emit(out, fmt, desc);
 }
 
-pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy, _pid: u32, iid: u32, legends: bool) {
+pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy, _pid: u32, iid: u32, legends: bool, desc: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     let c = proxy.ids.tc.get().map_or(&*EMPTY, |p| &p.be);
     let n = crate::statcnt::snapshot(proxy, crate::statcnt::BE);
@@ -1179,7 +1185,7 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     }
     fill_counters(&mut r, &n, c, http, true);
     r.default_untracked('B', http, if legends { balance_name(proxy) } else { "" });
-    r.emit(out, fmt);
+    r.emit(out, fmt, desc);
 }
 
 /// Generates `show stat` CSV text with optional filtering by proxy iid, type bitmask, and server sid.
@@ -1192,11 +1198,12 @@ pub fn format_show_stat_filtered(
     type_filter: Option<i32>,
     sid_filter: Option<i32>,
 ) -> String {
-    format_show_stat_as(proxies, checks, pid, iid_filter, type_filter, sid_filter, StatFormat::Csv)
+    format_show_stat_as(proxies, checks, pid, iid_filter, type_filter, sid_filter, StatFormat::Csv, false)
 }
 
-/// [`format_show_stat_filtered`] in the given format: CSV, `typed` lines or JSON. The rows of
-/// a [`StatCursor`], all at once: what the stats page and the CLI send a buffer at a time.
+/// [`format_show_stat_filtered`] in the given format: CSV, `typed` lines or JSON, with the
+/// `desc` flag the CLI sets from its `desc` word. The rows of a [`StatCursor`], all at once:
+/// what the stats page and the CLI send a buffer at a time.
 #[must_use]
 pub fn format_show_stat_as(
     proxies: &crate::table::Table,
@@ -1206,9 +1213,10 @@ pub fn format_show_stat_as(
     type_filter: Option<i32>,
     sid_filter: Option<i32>,
     fmt: StatFormat,
+    desc: bool,
 ) -> String {
     let mut out = String::with_capacity(4096);
-    let mut cur = StatCursor::new(fmt, iid_filter, type_filter, sid_filter);
+    let mut cur = StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc);
     // The CLI is never scoped: no serving proxy (`u32::MAX`), as in HAProxy.
     while cur.next_unit(proxies, checks, pid, u32::MAX, &mut out) {}
     out
@@ -1233,6 +1241,9 @@ pub struct StatCursor {
     rows: u32,
     /// Server rows carry their address: always for the CLI, for the page under `stats show-legends`.
     legends: bool,
+    /// The CLI's `desc` word (`STAT_F_SHOW_FDESC`): the `typed` row gets `:"<desc>"` after
+    /// the value. Never set for the stats page.
+    desc: bool,
     /// The page's `;scope=` text, NUL-terminated (`STAT_SCOPE_TXT_MAXLEN` + 1): the proxies
     /// whose name does not hold it are skipped whole. Empty for the CLI's `show stat`.
     scope: [u8; 21],
@@ -1248,8 +1259,8 @@ const ST_DONE: u8 = 6;
 
 impl StatCursor {
     #[must_use]
-    pub fn new(fmt: StatFormat, iid: Option<i32>, typ: Option<i32>, sid: Option<i32>) -> StatCursor {
-        StatCursor { fmt, iid, typ, sid, step: ST_HEADER, px: u32::MAX, s: 0, rows: 0, legends: true, scope: [0; 21] }
+    pub fn new(fmt: StatFormat, iid: Option<i32>, typ: Option<i32>, sid: Option<i32>, desc: bool) -> StatCursor {
+        StatCursor { fmt, iid, typ, sid, step: ST_HEADER, px: u32::MAX, s: 0, rows: 0, legends: true, desc, scope: [0; 21] }
     }
 
     /// The cursor of a stats page's `;csv` or `;json`: the server address only if the section
@@ -1257,7 +1268,7 @@ impl StatCursor {
     /// keeps out the proxies whose name does not hold it.
     #[must_use]
     pub fn page(fmt: StatFormat, show_legends: bool, scope: &str) -> StatCursor {
-        let mut cursor = StatCursor { legends: show_legends, ..StatCursor::new(fmt, None, None, None) };
+        let mut cursor = StatCursor { legends: show_legends, ..StatCursor::new(fmt, None, None, None, false) };
         let n = scope.len().min(20);
         cursor.scope[..n].copy_from_slice(scope.as_bytes());
         cursor
@@ -1266,7 +1277,7 @@ impl StatCursor {
     /// The whole of `show stat`, as [`format_show_stat`] gives it.
     #[must_use]
     pub fn csv() -> StatCursor {
-        StatCursor::new(StatFormat::Csv, None, None, None)
+        StatCursor::new(StatFormat::Csv, None, None, None, false)
     }
 
     fn type_wanted(&self, t: i32) -> bool {
@@ -1345,7 +1356,7 @@ impl StatCursor {
                     self.step = ST_SERVERS;
                     let p = &proxies[i];
                     if p.has_frontend && self.type_wanted(0) && self.proxy_rows_wanted() {
-                        write_frontend_row(out, self.fmt, p, pid, p.ids.iid);
+                        write_frontend_row(out, self.fmt, p, pid, p.ids.iid, self.desc);
                         break;
                     }
                 }
@@ -1366,14 +1377,14 @@ impl StatCursor {
                     if self.sid.is_some_and(|f| f != -1 && u32::try_from(f).ok() != Some(sid)) {
                         continue;
                     }
-                    write_server_row(out, self.fmt, p, s, crate::stats_html::check_of(p, checks, i, s), pid, p.ids.iid, sid, self.legends);
+                    write_server_row(out, self.fmt, p, s, crate::stats_html::check_of(p, checks, i, s), pid, p.ids.iid, sid, self.legends, self.desc);
                     break;
                 }
                 ST_BACKEND => {
                     self.step = ST_PROXY;
                     let p = &proxies[i];
                     if p.has_backend && self.type_wanted(1) && self.proxy_rows_wanted() {
-                        write_backend_row(out, self.fmt, p, pid, p.ids.iid, self.legends);
+                        write_backend_row(out, self.fmt, p, pid, p.ids.iid, self.legends, self.desc);
                         break;
                     }
                 }

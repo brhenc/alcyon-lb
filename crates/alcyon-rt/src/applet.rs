@@ -1338,15 +1338,17 @@ impl CliApplet {
         }
     }
 
-    /// `show info [typed|json]`. `desc` and `float` change the output in ways Alcyon does not
-    /// implement: they are refused rather than ignored.
+    /// `show info [typed|json] [desc]`. `float` changes the output in a way Alcyon does not
+    /// implement: it is refused rather than ignored. `desc` is the `STAT_F_SHOW_FDESC` flag:
+    /// the plain and `typed` forms append `:"<desc>"` after every value, the JSON one does not.
     fn handle_show_info(&mut self, cmd: &str, ctx: &AppletContext) {
         let args: Vec<&str> = cmd.split_whitespace().skip(2).collect();
         let fmt = Self::stat_format(&args);
-        if let Some(a) = args.iter().find(|a| matches!(**a, "desc" | "float")) {
-            self.finish_msg(&format!("'show info {a}' is not supported by Alcyon."));
+        if args.iter().any(|a| *a == "float") {
+            self.finish_msg("'show info float' is not supported by Alcyon.");
             return;
         }
+        let desc = args.iter().any(|a| *a == "desc");
         // `actconn`: includes the QUIC connections `maxconn` holds (T504).
         let active_conns = crate::globalconn::current();
         let max_conns: u32 = ctx.proxies.iter().map(|p| p.maxconn.get()).sum();
@@ -1354,6 +1356,7 @@ impl CliApplet {
         let cum_reqs: u64 = ctx.proxies.iter().map(|p| crate::statcnt::snapshot(p, crate::statcnt::FE).req_tot).sum();
         let info = crate::stats::format_show_info_as(
             fmt,
+            desc,
             ctx.start_time,
             ctx.pid,
             ctx.total_tasks,
@@ -1367,15 +1370,18 @@ impl CliApplet {
         self.end_stat_answer();
     }
 
-    /// The format a `show info` / `show stat` command asks for (`json` wins over `typed`).
+    /// The format a `show info` / `show stat` command asks for: the last of the `typed` and
+    /// `json` words wins, as `HAProxy`'s parse loop re-sets the flag for every word it reads.
     fn stat_format(args: &[&str]) -> crate::stats::StatFormat {
-        if args.contains(&"json") {
-            crate::stats::StatFormat::Json
-        } else if args.contains(&"typed") {
-            crate::stats::StatFormat::Typed
-        } else {
-            crate::stats::StatFormat::Csv
+        let mut fmt = crate::stats::StatFormat::Csv;
+        for a in args {
+            match *a {
+                "typed" => fmt = crate::stats::StatFormat::Typed,
+                "json" => fmt = crate::stats::StatFormat::Json,
+                _ => {}
+            }
         }
+        fmt
     }
 
     /// Ends a `show info` / `show stat` answer: the prompt in interactive mode, otherwise the
@@ -1394,22 +1400,27 @@ impl CliApplet {
         let mut type_filter = None;
         let mut sid_filter = None;
 
-        // `show stat [domain <d>] [{<iid>|<proxy>} <type> <sid>] [typed|json] [desc] [up|no-maint]`:
-        // the keywords can come anywhere after `stat`; what is left are the three filters.
+        // `show stat [{<iid>|<proxy>} <type> <sid>] [typed|json|desc]*`: the format words can
+        // come anywhere after `stat`, as `HAProxy`'s keyword loop reads them; what is left
+        // are the three filters. `desc` is the `STAT_F_SHOW_FDESC` flag: the `typed` rows
+        // get `:"<desc>"` after the value, the CSV and JSON rows never do.
         let all: Vec<&str> = cmd.split_whitespace().skip(2).collect();
         let fmt = Self::stat_format(&all);
-        if all.contains(&"desc") {
-            self.finish_msg("'show stat desc' is not supported by Alcyon.");
-            return;
-        }
-        let mut parts: Vec<&str> = vec!["show", "stat"];
-        parts.extend(all.iter().copied().filter(|p| !matches!(*p, "typed" | "json")));
-        // parts = ["show", "stat", "be", "4", "-1"]
-        if parts.len() >= 3 {
-            if let Ok(id) = parts[2].parse::<i32>() {
+        let desc = all.iter().any(|a| *a == "desc");
+        let words: Vec<&str> = all.iter().copied().filter(|p| !matches!(*p, "typed" | "json" | "desc")).collect();
+        // `HAProxy` (`cli_parse_show_stat`) reads the first three words as the filter when
+        // three remain without the format words: `show stat typed desc desc typed` answers
+        // "No such proxy.", not a dump.
+        let filter = if all.len() >= 3 && words.len() < 3 {
+            &all[0..3]
+        } else {
+            &words[0..words.len().min(3)]
+        };
+        if !filter.is_empty() {
+            if let Ok(id) = filter[0].parse::<i32>() {
                 iid_filter = Some(id);
-            } else if parts[2] != "-1" {
-                if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == parts[2]) {
+            } else {
+                if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == filter[0]) {
                     iid_filter = Some(i32::try_from(ctx.proxies[p_idx].ids.iid).unwrap_or(-2));
                 } else {
                     // `stats_dump_stat_to_buffer`'s proxy lookup (`stats_find_proxy`): a name
@@ -1418,16 +1429,19 @@ impl CliApplet {
                     return;
                 }
             }
+            if filter.len() >= 2 {
+                type_filter = filter[1].parse::<i32>().ok();
+            }
+            if filter.len() >= 3 {
+                sid_filter = filter[2].parse::<i32>().ok();
+            }
         }
-        if parts.len() >= 4 {
-            type_filter = parts[3].parse::<i32>().ok();
-        }
-        if parts.len() >= 5 {
-            sid_filter = parts[4].parse::<i32>().ok();
-        }
-
         // Written a buffer at a time by `pump_table`, then ended by `end_stat_answer`.
-        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter);
+        // `HAProxy`'s keyword loop has no `float` word for `show stat` (unknown words are
+        // skipped, so the oracle dumps the whole table for `show stat float`); Alcyon keeps
+        // the base behaviour where a non-format word is a filter, so `float` fails the
+        // lookup. `show info float` is refused either way.
+        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc);
         self.stat_dump = Some(crate::stats_stream::Dump::new(crate::stats_stream::Page::Rows(rows), false, 0));
     }
 
