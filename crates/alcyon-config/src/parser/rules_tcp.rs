@@ -354,11 +354,19 @@ fn parse_tcp_res_content_at(
     let name = act.split('(').next().unwrap_or(act);
     if matches!(
         name,
-        "close" | "send-spoe-group" | "set-nice" | "sc-add-gpc" | "sc-inc-gpc"
-            | "sc-inc-gpc0" | "sc-inc-gpc1" | "sc-set-gpt" | "sc-set-gpt0" | "set-vars-from-map"
+        "send-spoe-group" | "set-nice" | "set-vars-from-map"
             | "set-fc-mark" | "set-fc-tos" | "set-mark" | "set-tos" | "set-bandwidth-limit"
     ) {
         return Err(ConfigError::new(at.line, at.col, format!("'tcp-response content {name}' is not implemented")));
+    }
+    // `close` is response-only: it is not one of the request actions that
+    // `parse_tcp_req_content` knows, so it is parsed here, before that call, with its
+    // condition. A stray word after it is refused by `parse_rule_condition` with HAProxy's
+    // own words (`'tcp-response content close' only accepts 'if' or 'unless', ...`).
+    if name == "close" {
+        let (_, cond) = parse_rule_condition(tokens, 3)?;
+        rules.push(TcpResContentRule { action: TcpResAction::Close, cond, line: 0 });
+        return Ok(());
     }
     let mut parsed = Vec::new();
     parse_tcp_req_content(&mut parsed, tokens, kw)?;
@@ -376,13 +384,24 @@ fn parse_tcp_res_content_at(
             TcpReqContentAction::UnsetVar { var_name } => TcpResAction::UnsetVar { var_name },
             TcpReqContentAction::SetLogLevel(level) => TcpResAction::SetLogLevel(level),
             TcpReqContentAction::DoLog => TcpResAction::DoLog,
+            // The stick-counter actions run on the response side too, on the tracked entries
+            // (`tcp-request content track-sc* src`), with the expression samples the response
+            // (`SMP_OPT_DIR_RES` in `action_set_gpt`, src/stick_table.c).
+            TcpReqContentAction::ScIncGpc0 { sc } => TcpResAction::ScIncGpc0 { sc },
+            TcpReqContentAction::ScIncGpc1 { sc } => TcpResAction::ScIncGpc1 { sc },
+            TcpReqContentAction::ScSetGpt0 { sc, expr } => TcpResAction::ScSetGpt0 { sc, expr },
+            TcpReqContentAction::ScIncGpc { idx, sc } => TcpResAction::ScIncGpc { idx, sc },
+            TcpReqContentAction::ScAddGpc { idx, sc, expr } => TcpResAction::ScAddGpc { idx, sc, expr },
+            TcpReqContentAction::ScSetGpt { idx, sc, expr } => TcpResAction::ScSetGpt { idx, sc, expr },
             _ => {
                 return Err(ConfigError::new(
                     at.line,
                     at.col,
                     format!(
-                        "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'set-var(*)', \
-                         'set-var-fmt(*)', 'unset-var(*)', 'set-log-level' or 'do-log' (got '{act}')"
+                        "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'close', \
+                         'set-var(*)', 'set-var-fmt(*)', 'unset-var(*)', 'sc-inc-gpc0(*)', \
+                         'sc-inc-gpc1(*)', 'sc-set-gpt0(*)', 'sc-inc-gpc(*)', 'sc-add-gpc(*)', \
+                         'sc-set-gpt(*)', 'set-log-level' or 'do-log' (got '{act}')"
                     ),
                 ))
             }

@@ -154,13 +154,15 @@ million steps on a real header is a pattern to rewrite.
 The plain pattern `^/(a+)+$`, with no PCRE-only feature, is not backtracking at all on Alcyon
 (it runs in `regex`, linear time) and gives the answer PCRE2 gives.
 
-## `use_backend` with a log-format name
+## `use_backend` and `use-server` with a log-format name
 
-`use_backend %[req.hdr(x)]` (a backend name built per request) is refused at load with
-`'use_backend' with a log-format backend name is not implemented by Alcyon`. HAProxy accepts
-it, skips the rule when the built name is no backend, and does not check the name at load.
-`use-server` with a log-format server name is refused the same way. Name the backends in
-`use_backend ... if` rules instead.
+No difference any more. `use_backend %[req.hdr(x)]` (a backend name built per request) works
+as in HAProxy: the rule is skipped when the built name is no backend, and the name is not
+checked at load (measured 11-28 against 3.5-dev11: `b1`, `b2`, an unknown name and no header
+pick the same backends on both). `use-server` with a log-format server name is implemented (the name is built per request and
+looked up by name): it picks a server that is found and up, skips the rule when the server is down
+or in maintenance, and breaks out of the rules — leaving the backend's load balancer to run —
+when the name renders to the empty string or names no server.
 
 ## Out of Milestone 1 scope: refused at load (T164)
 
@@ -321,6 +323,33 @@ work and the connections left in the backlog wait for the next poll. Alcyon's de
 limit: its listener is polled level-triggered and an accept loop drains the backlog it finds,
 which is what every measurement so far was made with. Set `tune.maxaccept 4` to get
 HAProxy's behaviour.
+
+## HTTP/1 header names keep their case; `tune.alcyon.h1-lowercase-headers on|off` (X5, decision D-E)
+
+HAProxy writes the name of every header it forwards on HTTP/1 in lower case, in both directions:
+the names it received and the ones a rule added. Alcyon writes each name in the case it came in
+(or the case the rule wrote it in). This is deliberate and is the default: lowercasing breaks
+software that matches header names by case, and some setups cannot work with it at all, for
+example ad serving that aggregates and serves responses from many different origin servers.
+
+Measured on 11-26 (HAProxy 3.5-dev11, Alcyon aaa48971), `frontend` with
+`http-request set-header X-Added-Req yes` and `http-response set-header X-Added-Resp yes`, the
+client sending `X-Client-Mixed`, the server answering `X-Backend-Mixed`:
+
+| where | HAProxy | Alcyon (default) | Alcyon, `tune.alcyon.h1-lowercase-headers on` |
+|---|---|---|---|
+| the server receives | `x-client-mixed`, `x-added-req` | `X-Client-Mixed`, `X-Added-Req` | `x-client-mixed`, `x-added-req` |
+| the client receives | `x-backend-mixed`, `x-added-resp` | `X-Backend-Mixed`, `X-Added-Resp` | `x-backend-mixed`, `x-added-resp` |
+
+- `tune.alcyon.h1-lowercase-headers on` (global, Alcyon-only; HAProxy refuses it as unknown)
+  writes every forwarded HTTP/1 header name in lower case, as HAProxy does. It is off when unset
+  and is meant only for a setup that depends on HAProxy's lower-case names.
+- `h1-case-adjust`, `h1-case-adjust-file` and `option h1-case-adjust-bogus-client|server` work as
+  in HAProxy and are applied on top of either mode: a name in the table is written in the
+  table's case (`h1_format_htx_hdr`, `crates/alcyon-proto/src/h1_encode.rs`).
+- Header values are not affected; only names.
+- Tests that compare HTTP/1 heads with HAProxy compare header names case-insensitively, or set
+  `tune.alcyon.h1-lowercase-headers on`.
 
 ## Chunked bodies: chunks are not merged (T302)
 
@@ -964,3 +993,115 @@ thread sleeps until a signal arrives or a worker ends. What is left, each with i
   master process still naps 20 ms in its loop (`bin/alcyon/master.rs`);
 * while a reload is in progress, the old process looks at its child every 20 ms;
 * a server queue with waiters: every 2 ms (`QueueWait`), as before.
+
+## Bind client certificate verification: webpki vs OpenSSL `X509_V_ERR` (T655 C1a, C1b)
+
+`bind ... ssl verify none|optional|required ca-file <file> [ca-verify-file <file>] [crl-file <file>]
+[crt-ignore-err <all|list>] [ca-ignore-err <all|list>] [no-ca-names]` validates client certificate
+chains and CRLs exclusively with `rustls-webpki` (`crates/alcyon-tls/src/client_verify.rs`),
+keeping the result as OpenSSL `X509_V_ERR_*` codes for `ssl_c_verify`, `ssl_c_err` and
+`ssl_c_ca_err`. Because webpki enforces a stricter RFC 5280 profile (X.509 v3 certificates and
+v2 CRLs) and defines fewer, coarser error variants than OpenSSL, six operator-visible differences
+apply:
+
+* **QUIC binds:** `verify optional`, `verify required`, `ca-verify-file`, `crl-file`,
+  `crt-ignore-err` and `ca-ignore-err` are refused at load on `quic4@`/`quic6@` binds
+  (`'<kw>' is not supported on QUIC binds yet`); `verify none` and `no-ca-names` (which require no
+  verifier) stay accepted.
+* **X.509 v1 client certificates:** HAProxy (OpenSSL) accepts X.509 v1 client certificates
+  (such as `reg-tests/ssl/certs/client1.pem`); Alcyon refuses them because `rustls-webpki`
+  validates X.509 v3 certificates only (`UnsupportedCertVersion`), recording
+  `X509_V_ERR_UNSPECIFIED` (1) and sending TLS alert 46 (`certificate_unknown`). Even under
+  `crt-ignore-err all`, where `UnsupportedCertVersion` (1) is ignored during
+  `VerifyClientIdentity` (`ssl_c_err = 1`), the handshake still fails at `CertificateVerify` with
+  alert 46 because `rustls24::crypto::verify_tls1{2,3}_signature` parses the leaf via
+  `rustls-webpki`. Issue X.509 v3 client certificates instead.
+* **X.509 v1 CRLs:** HAProxy (OpenSSL) accepts v1 CRLs, while `rustls-webpki`
+  (`OwnedCertRevocationList::from_der`) requires RFC 5280 v2 CRLs (`UnsupportedCrlVersion`).
+  Issue v2 CRLs (e.g. with `crlnumber` enabled in OpenSSL).
+* **Not-yet-valid and expired-CRL alerts:** for a certificate with `notBefore` in the future
+  (`X509_V_ERR_CERT_NOT_YET_VALID` = 9), rustls sends TLS alert 45 (`certificate_expired`, per
+  RFC 8446 §6.2) where OpenSSL sends alert 42 (`bad_certificate`). For an expired CRL
+  (`X509_V_ERR_CRL_HAS_EXPIRED` = 12), rustls sends alert 48 (`unknown_ca`) where OpenSSL sends
+  alert 45 (`certificate_expired`).
+* **Non-relaxable errors under `crt-ignore-err` / `ca-ignore-err`:** `BindClientVerifier` never
+  returns `Ok` unless `rustls-webpki` verified a chain to a configured trust anchor on some pass
+  or every untrusted-issuer code OpenSSL raises for the chain's shape (`18` self-signed leaf,
+  `20` + `21` missing leaf issuer, `19` self-signed intermediate, or `20` missing intermediate
+  issuer) is ignored at its OpenSSL depth. Consequently, an ignored error that webpki cannot look
+  past (such as disjoint expired leaf and intermediate validity windows, or a trusted certificate
+  with `notBefore > notAfter` or invalid signature) fails with alert 48 (`unknown_ca`) unless the
+  corresponding untrusted-issuer codes are also ignored (stricter than HAProxy, never more
+  permissive).
+* **A forged chain that copies a trusted CA's name** (the client signs its leaf with its own key
+  under the subject of a CA in `ca-file`, optionally sending that self-made CA): webpki finds the
+  trusted CA by name, the signature check fails, and rustls sends alert 51 (`decrypt_error`)
+  where OpenSSL sends 48 (`unknown_ca`). Alcyon never accepts such a chain where HAProxy refuses
+  it (measured 2026-11-24 over eight ignore lists). Under `crt-ignore-err all ca-ignore-err all`
+  both accept, but `ssl_c_verify` can differ: 78 where OpenSSL reports 19 for the leaf sent with
+  its self-made CA, and 21 where OpenSSL reports 10 for an expired leaf sent alone. With
+  `crt-ignore-err 18,19,20,21` or `ca-ignore-err 19,20` (or `all`), HAProxy accepts some of
+  these chains and Alcyon refuses them.
+* **webpki → `X509_V_ERR` mapping table:** webpki variants with an exact OpenSSL twin map to
+  that code; coarser webpki errors map to the closest OpenSSL code below. Where webpki does not
+  expose chain depth (signature, name-constraint, or unknown-future errors), errors default to
+  `ssl_c_err` (leaf); validity, `UnknownIssuer`, EKU, intermediate parse errors, and inherently
+  CA/CRL errors distinguish `ssl_c_err` (depth 0) from `ssl_c_ca_err` (depth > 0).
+
+| `webpki::Error` | OpenSSL `X509_V_ERR` | Code | Notes |
+|---|---|---:|---|
+| `CertNotValidYet` | `X509_V_ERR_CERT_NOT_YET_VALID` | 9 | exact twin |
+| `CertExpired` | `X509_V_ERR_CERT_HAS_EXPIRED` | 10 | exact twin |
+| `InvalidCertValidity` | `X509_V_ERR_CERT_NOT_YET_VALID` / `CERT_HAS_EXPIRED` | 9 / 10 | compares `now` against `notBefore` (9) then `notAfter` (10) as OpenSSL does; fallback `14` if unparseable |
+| `CertRevoked` | `X509_V_ERR_CERT_REVOKED` | 23 | exact twin |
+| `CrlExpired` | `X509_V_ERR_CRL_HAS_EXPIRED` | 12 | exact twin |
+| `UnknownRevocationStatus` | `X509_V_ERR_UNABLE_TO_GET_CRL` | 3 | exact twin |
+| `InvalidCrlSignatureForPublicKey` | `X509_V_ERR_CRL_SIGNATURE_FAILURE` | 8 | exact twin |
+| `IssuerNotCrlSigner` | `X509_V_ERR_KEYUSAGE_NO_CRL_SIGN` | 35 | exact twin |
+| `InvalidSignatureForPublicKey` | `X509_V_ERR_CERT_SIGNATURE_FAILURE` | 7 | exact twin |
+| `UnknownIssuer` | `X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT` / `SELF_SIGNED_CERT_IN_CHAIN` / `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` (+ `UNABLE_TO_VERIFY_LEAF_SIGNATURE`) | 18 / 19 / 20 (+ 21) | exact twin (refined from leaf/chain subject vs issuer; missing leaf issuer requires 20 and 21) |
+| `RequiredEkuNotFound` | `X509_V_ERR_INVALID_PURPOSE` | 26 | exact twin |
+| `EmptyEkuExtension`, `CaUsedAsEndEntity` | `X509_V_ERR_INVALID_PURPOSE` | 26 | coarse (no dedicated OpenSSL code) |
+| `EndEntityUsedAsCa` | `X509_V_ERR_INVALID_CA` | 79 | exact twin |
+| `PathLenConstraintViolated` | `X509_V_ERR_PATH_LENGTH_EXCEEDED` | 25 | exact twin |
+| `MaximumPathDepthExceeded` | `X509_V_ERR_CERT_CHAIN_TOO_LONG` | 22 | exact twin |
+| `MaximumPathBuildCallsExceeded`, `MaximumSignatureChecksExceeded` | `X509_V_ERR_CERT_CHAIN_TOO_LONG` | 22 | coarse (webpki DoS budget; no OpenSSL twin) |
+| `NameConstraintViolation` | `X509_V_ERR_PERMITTED_VIOLATION` | 47 | coarse (webpki merges permitted=47 and excluded=48) |
+| `InvalidNetworkMaskConstraint`, `MalformedNameConstraint` | `X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX` | 52 | coarse |
+| `UnsupportedCriticalExtension` | `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION` | 34 | exact twin |
+| `SignatureAlgorithmMismatch` | `X509_V_ERR_SIGNATURE_ALGORITHM_MISMATCH` | 77 | exact twin |
+| `UnsupportedSignatureAlgorithm`, `UnsupportedCrlSignatureAlgorithm` | `X509_V_ERR_UNSUPPORTED_SIGNATURE_ALGORITHM` | 76 | exact twin |
+| `UnsupportedSignatureAlgorithmForPublicKey`, `UnsupportedCrlSignatureAlgorithmForPublicKey` | `X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY` | 78 | near twin |
+| `ExtensionValueInvalid`, `MalformedExtensions` | `X509_V_ERR_INVALID_EXTENSION` | 41 | exact/near twin |
+| `CertNotValidForName` | `X509_V_ERR_HOSTNAME_MISMATCH` | 62 | exact twin |
+| `MalformedDnsIdentifier`, `UnsupportedNameType` | `X509_V_ERR_UNSUPPORTED_NAME_SYNTAX` | 53 | coarse |
+| `BadDerTime` | `X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD` | 13 | coarse (OpenSSL splits 13/14) |
+| `UnsupportedDeltaCrl`, `UnsupportedRevocationReason` | `X509_V_ERR_UNSUPPORTED_EXTENSION_FEATURE` | 45 | coarse (CRL) |
+| `UnsupportedIndirectCrl`, `UnsupportedRevocationReasonsPartitioning`, `UnsupportedCrlIssuingDistributionPoint` | `X509_V_ERR_DIFFERENT_CRL_SCOPE` | 44 | coarse (CRL) |
+| `UnsupportedCertVersion`, `BadDer`, `TrailingData`, `InvalidSerialNumber`, `InvalidCrlNumber`, `UnsupportedCrlVersion`, `MaximumNameConstraintComparisonsExceeded`, other | `X509_V_ERR_UNSPECIFIED` | 1 | coarse (no OpenSSL twin; v1 certs land here) |
+
+## UNIX domain socket `bind` listeners (T655 U1)
+
+`frontend` and `listen` sections accept `bind unix@<path>`, bare `bind /<path>`,
+`bind stream+unix@<path>` and `bind stream+/<path>` (with `${VAR}` expansion) in `mode http`
+and `mode tcp`, plaintext and `ssl`, under any `nbthread`, including `-sf` and `-x -sf` reload.
+
+What stays refused at load (compared to HAProxy 3.5-dev11):
+
+* **Abstract and datagram UNIX addresses on `bind`:** `abns@`, `abnsz@`, `uxdg@`, `unix@@`,
+  empty `unix@`, and `quic+unix@` / `quic+/` (QUIC over UNIX). Note that HAProxy parses
+  `unix@@foo` as a relative path `@foo`; Alcyon refuses it explicitly.
+* **UNIX socket ownership and permission keywords on `bind`:** `mode`, `uid`, `gid`, `user`
+  and `group` are refused at load (`stats socket` still accepts `mode`). Fresh UNIX bind
+  sockets take the process `umask` (`0777 & ~umask`).
+* **UNIX `server` addresses:** `server s unix@<path>` and `server s /<path>` remain refused
+  until T655 U2.
+
+Deliberate security difference at bind time (stricter than HAProxy):
+
+* **Refusal to overwrite non-sockets:** HAProxy replaces an existing entry at the bind path
+  via `link` + `rename`, which overwrites regular files, symlinks (and dangling symlinks) and
+  FIFOs. Alcyon checks the path (and its `<path>.<pid>.tmp` staging name) with `lstat` before
+  binding and uses `RENAME_NOREPLACE` when the target was absent; it refuses to start and
+  leaves any existing non-socket untouched. Existing stale or live UNIX sockets are replaced
+  atomically.

@@ -1705,7 +1705,7 @@ fn parse_res_redirect(tokens: &[Token]) -> Result<(HttpResAction, Option<AclCond
     }
     let cond_idx = args_end(tokens, 2);
     let limit = cond_idx.unwrap_or(tokens.len());
-    let (mut kind, mut location, mut code, mut cookie) = (None, String::new(), 302, None);
+    let (mut kind, mut location, mut code, mut cookie, mut ignore_empty) = (None, String::new(), 302, None, false);
     let mut i = 2;
     while i < limit {
         let t = &tokens[i];
@@ -1754,7 +1754,8 @@ fn parse_res_redirect(tokens: &[Token]) -> Result<(HttpResAction, Option<AclCond
                 i += 2;
             }
             "ignore-empty" => {
-                return Err(ConfigError::new(t.line, t.col, format!("'http-response redirect {word}' is not implemented.")));
+                ignore_empty = true;
+                i += 1;
             }
             "drop-query" | "keep-query" | "append-slash" => i += 1,
             _ => {
@@ -1778,7 +1779,7 @@ fn parse_res_redirect(tokens: &[Token]) -> Result<(HttpResAction, Option<AclCond
         Some(Kind::Other) => Err(ConfigError::new(at.line, at.col, "response only supports redirect type 'location'.")),
         Some(Kind::Location) => {
             let cond = cond_idx.map(|idx| parse_acl_condition_from_tokens(&tokens[idx..])).transpose()?.flatten();
-            Ok((HttpResAction::Redirect { location, code, cookie }, cond))
+            Ok((HttpResAction::Redirect { location, code, cookie, ignore_empty }, cond))
         }
     }
 }

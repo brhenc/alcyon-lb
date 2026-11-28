@@ -170,6 +170,8 @@ const IMPLEMENTED: &[&str] = &[
     "log-health-checks",
     // A connection that carried nothing is not logged (T128).
     "dontlognull",
+    // The listeners count for themselves: one `show stat` row per `bind` (T702).
+    "socket-stats",
     // A connection that sends nothing is sent nothing and not logged (T272).
     "http-ignore-probes",
     // Which streams are logged, and at which level (T131).

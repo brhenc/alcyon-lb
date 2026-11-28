@@ -310,6 +310,10 @@ pub struct TxnCounters {
     pub smax: AtomicU32,
     /// Times a check took it down (`chkdown`), for a server.
     pub chkdown: AtomicU64,
+    /// A `tcp-response content reject` on a stream it served (`dresp`), and a
+    /// `tcp-response content silent-drop` (`dreq`): `HAProxy`'s `sv_tgcounters`.
+    pub denied_req: AtomicU64,
+    pub denied_resp: AtomicU64,
     /// A server's last state change in [`now_ms`] (0: none since the start), when it went
     /// down (0: it is not) and the time it has been down before that, in milliseconds.
     pub last_chg: AtomicU64,
@@ -367,6 +371,8 @@ impl TxnCounters {
         for t in &self.tmax {
             t.store(0, Ordering::Relaxed);
         }
+        self.denied_req.store(0, Ordering::Relaxed);
+        self.denied_resp.store(0, Ordering::Relaxed);
         self.clear_max();
     }
 }
@@ -411,6 +417,50 @@ impl ProxyCounters {
     pub fn new(servers: usize) -> Self {
         ProxyCounters { fe: TxnCounters::default(), be: TxnCounters::default(), srv: (0..servers).map(|_| TxnCounters::default()).collect(), srv_events: crate::srvlog::Queue::default(), check_ops: crate::track::CheckOps::default(), check_views: crate::track::CheckViews::default(), agent_views: crate::track::AgentViews::default() }
     }
+}
+
+/// `option socket-stats`: the counters of one listener of a proxy that sets the option, the
+/// frontend's counters split by the listener the connection came in on (`l->counters`,
+/// `HAProxy`): incremented at the same places as the frontend's, through the session's
+/// listener. Kept the way the frontend's `ProxyStats` is: one set per proxy, written by every
+/// worker into the shared table. Absent (a `None` slot in the proxy's list) on proxies without
+/// the option.
+#[derive(Debug, Default)]
+pub struct LiCounters {
+    /// Connections the listener has seen (`conn_tot`; `stot` subtracts the failed handshakes).
+    pub cum_conn: AtomicU64,
+    /// Client handshakes that failed on it (`ssl_failed_handshake`).
+    pub ssl_failed_hs: AtomicU64,
+    /// Connections open on it now (`scur`).
+    pub act_conn: AtomicU32,
+    /// The most connections open on it at once (`smax`).
+    pub max_conn: AtomicU32,
+    /// Connections refused on it by `tcp-request connection` rules (`dcon`).
+    pub denied_conn: AtomicU64,
+    /// Requests refused on it (`dreq`).
+    pub denied_req: AtomicU64,
+    /// Responses refused on it (`dresp`).
+    pub denied_resp: AtomicU64,
+    /// Requests the proxy failed on it (`ereq`).
+    pub failed_req: AtomicU64,
+    /// Internal errors on it (`eint`).
+    pub internal_errors: AtomicU64,
+    /// Request bytes read on it (`bin`).
+    pub req_in: AtomicU64,
+    /// Response bytes written on it (`bout`).
+    pub res_in: AtomicU64,
+}
+
+/// One listener row of `show stat`: the listener's name, address and protocol (the `svname`,
+/// `addr` and `proto` columns) and its [`LiCounters`].
+#[derive(Debug)]
+pub struct LiRow {
+    /// The listener's luid (the `sid` column, and the `show stat` id filter).
+    pub luid: u32,
+    pub name: String,
+    pub addr: String,
+    pub proto: String,
+    pub counters: LiCounters,
 }
 
 /// Rows of every worker's [`Slab`], for `show pools` (pool `counters`): allocated is the rows

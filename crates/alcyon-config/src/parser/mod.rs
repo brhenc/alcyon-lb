@@ -15,7 +15,7 @@ use crate::ast::{LogForwardSection, LogProfileSection, RingSection, ProxyKind, S
     register_http_errors_section, register_resolved_check, register_resolved_check_for_addr,
     AclCondition, AclRule, AclTerm, BackendSection, BalanceAlgorithm, BindConfig, Config, CookieConfig,
     DefaultServerConfig, DefaultsSection, ErrorPageSource, FrontendSection, GlobalSection, ProxyV2Tlv,
-    GlobalSetVar, HashPreserveAffinity, HashType, UriHash, HttpAfterResAction, HttpAfterResRule, HttpCheckAction, HttpCheckExpectPattern,
+    GlobalSetVar, HashFunction, HashMethod, HashPreserveAffinity, HashType, UriHash, HttpAfterResAction, HttpAfterResRule, HttpCheckAction, HttpCheckExpectPattern,
     HttpChkConfig, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, HttpReuse, RedirectCookie, RedirectKind, RedirectRule, RetriesValue,
     HeaderCapture, ListenSection, LogConfig, LogFacility, LogFormatSpec, LogLevel, LogTarget, MatchType, Mode,
     MysqlCheckVersion, ProtoCheckConfig, ResolvedCheckConfig, ResolvedHttpCheck,
@@ -581,8 +581,9 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     }
 
     if let Some(g) = global.as_ref() {
-        apply_ssl_bases(g, &mut listens, &mut frontends, &mut backends);
+        apply_ssl_bases(g, &mut listens, &mut frontends, &mut backends, &mut log_forwards);
     }
+    check_bind_client_auth(&listens, &frontends, &log_forwards)?;
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
     if let Some(g) = global.as_ref() {
         apply_ssl_default_versions(g, &mut listens, &mut frontends, &mut backends)?;
@@ -811,15 +812,30 @@ fn apply_ssl_bases(
     listens: &mut [ListenSection],
     frontends: &mut [FrontendSection],
     backends: &mut [BackendSection],
+    log_forwards: &mut [LogForwardSection],
 ) {
     let (crt_base, ca_base) = (global.crt_base.as_deref(), global.ca_base.as_deref());
     if crt_base.is_none() && ca_base.is_none() {
         return;
     }
-    let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
+    let lf_binds = log_forwards.iter_mut().flat_map(|lf| lf.binds.iter_mut()).filter_map(|b| {
+        if let crate::ast::LogForwardBind::Tcp(bind) = b { Some(bind) } else { None }
+    });
+    let binds = listens
+        .iter_mut()
+        .flat_map(|l| l.binds.iter_mut())
+        .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()))
+        .chain(lf_binds);
     for bind in binds {
         for crt in &mut bind.crt {
             under_base(crt_base, crt);
+        }
+        if let Some(ca) = bind.client_auth.as_deref_mut() {
+            for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
+                if let Some(p) = slot.as_mut().filter(|p| !p.starts_with('@')) {
+                    under_base(ca_base, p);
+                }
+            }
         }
     }
     let mut servers: Vec<&mut Server> = Vec::new();
@@ -834,6 +850,191 @@ fn apply_ssl_bases(
     for ds in defaults {
         rebase_server_ssl(&mut ds.ssl, crt_base, ca_base);
     }
+}
+
+/// Decodes one base64 block (ignoring ASCII whitespace) into DER bytes; `None` if malformed.
+fn decode_pem_base64(body: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad = 0usize;
+    for b in body.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            if qlen < 2 {
+                return None;
+            }
+            quad[qlen] = 0;
+            qlen += 1;
+            pad += 1;
+        } else {
+            if pad > 0 {
+                return None;
+            }
+            quad[qlen] = val(b)?;
+            qlen += 1;
+        }
+        if qlen == 4 {
+            let n = (u32::from(quad[0]) << 18) | (u32::from(quad[1]) << 12) | (u32::from(quad[2]) << 6) | u32::from(quad[3]);
+            out.push((n >> 16) as u8);
+            if pad < 2 {
+                out.push((n >> 8) as u8);
+            }
+            if pad == 0 {
+                out.push(n as u8);
+            }
+            qlen = 0;
+            if pad > 0 {
+                break;
+            }
+        }
+    }
+    if qlen != 0 || out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Checks that `path` is readable and contains at least one PEM block whose label is in `labels`
+/// with valid base64 DER starting with a SEQUENCE (`0x30`).
+fn pem_file_has_block(path: &str, labels: &[&str]) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut rest = text.as_str();
+    while let Some(pos) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[pos + "-----BEGIN ".len()..];
+        let Some(end_hdr) = after_begin.find("-----") else { break };
+        let label = &after_begin[..end_hdr];
+        let body_start = &after_begin[end_hdr + "-----".len()..];
+        let end_marker = format!("-----END {label}-----");
+        let Some(end_pos) = body_start.find(&end_marker) else { break };
+        let body = &body_start[..end_pos];
+        rest = &body_start[end_pos + end_marker.len()..];
+        if labels.contains(&label) {
+            if let Some(der) = decode_pem_base64(body) {
+                if der.first() == Some(&0x30) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks that `path` is readable and contains at least one PEM X.509 certificate block
+/// (`ssl_store_load_locations_file` in `HAProxy` `src/cfgparse-ssl.c`).
+fn pem_ca_file_is_loadable(path: &str) -> bool {
+    path == "@system-ca"
+        || pem_file_has_block(path, &["CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE"])
+}
+
+/// Checks that `path` is readable and contains at least one PEM X.509 CRL block.
+fn pem_crl_file_is_loadable(path: &str) -> bool {
+    pem_file_has_block(path, &["X509 CRL"])
+}
+
+/// Validates bind `ca-file` / `ca-verify-file` / `crl-file` loadability, QUIC client-auth
+/// refusals, and `verify optional|required` requiring a CA file (`ca-file` or `ca-verify-file`),
+/// matching `HAProxy`'s `bind_parse_*` (`src/cfgparse-ssl.c`) and `ssl_sock_prepare_ctx`
+/// (`src/ssl_sock.c`).
+fn check_bind_client_auth(
+    listens: &[ListenSection],
+    frontends: &[FrontendSection],
+    log_forwards: &[LogForwardSection],
+) -> Result<(), ConfigError> {
+    let check_one = |section: &str, proxy_name: &str, bind: &BindConfig| -> Result<(), ConfigError> {
+        let Some(ca) = bind.client_auth.as_deref() else {
+            return Ok(());
+        };
+        let bind_arg = if ca.bind_arg.is_empty() { bind.display_addr() } else { ca.bind_arg.clone() };
+        for (kw, path) in [
+            ("ca-file", ca.ca_file.as_deref()),
+            ("ca-verify-file", ca.ca_verify_file.as_deref()),
+        ] {
+            if let Some(path) = path {
+                if !pem_ca_file_is_loadable(path) {
+                    return Err(ConfigError::new(
+                        bind.line,
+                        1,
+                        format!("'bind {bind_arg}' in section '{section}' : '{kw}' : unable to load {path}"),
+                    ));
+                }
+            }
+        }
+        if let Some(path) = ca.crl_file.as_deref() {
+            if !pem_crl_file_is_loadable(path) {
+                return Err(ConfigError::new(
+                    bind.line,
+                    1,
+                    format!("'bind {bind_arg}' in section '{section}' : 'crl-file' : unable to load {path}"),
+                ));
+            }
+        }
+        if bind.quic {
+            let quic_unsupported = if matches!(ca.verify, crate::ast::BindVerify::Optional | crate::ast::BindVerify::Required) {
+                Some("verify")
+            } else if ca.ca_verify_file.is_some() {
+                Some("ca-verify-file")
+            } else if ca.crl_file.is_some() {
+                Some("crl-file")
+            } else if !ca.crt_ignore_err.is_empty() {
+                Some("crt-ignore-err")
+            } else if !ca.ca_ignore_err.is_empty() {
+                Some("ca-ignore-err")
+            } else {
+                None
+            };
+            if let Some(kw) = quic_unsupported {
+                return Err(ConfigError::new(
+                    bind.line,
+                    1,
+                    format!("'bind {bind_arg}' in section '{section}' : '{kw}' is not supported on QUIC binds yet"),
+                ));
+            }
+        }
+        if bind.ssl
+            && matches!(ca.verify, crate::ast::BindVerify::Optional | crate::ast::BindVerify::Required)
+            && ca.ca_file.is_none()
+            && ca.ca_verify_file.is_none()
+        {
+            return Err(ConfigError::alerts(vec![(
+                bind.line,
+                format!("Proxy '{proxy_name}': verify is enabled but no CA file specified for bind '{bind_arg}' at {{at}}."),
+            )]));
+        }
+        Ok(())
+    };
+    for l in listens {
+        for bind in &l.binds {
+            check_one("listen", &l.name, bind)?;
+        }
+    }
+    for f in frontends {
+        for bind in &f.binds {
+            check_one("frontend", &f.name, bind)?;
+        }
+    }
+    for lf in log_forwards {
+        for b in &lf.binds {
+            if let crate::ast::LogForwardBind::Tcp(bind) = b {
+                check_one("log-forward", &lf.name, bind)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Global `ssl-server-verify`: what a `server` line's `verify` is when it does not say
@@ -1586,14 +1787,8 @@ pub(crate) fn parse_use_server(
             "'use-server' requires either 'if' or 'unless' followed by a condition.",
         ));
     }
-    if tokens[1].text.contains("%[") || tokens[1].text.contains('%') {
-        return Err(ConfigError::new(
-            tokens[1].line,
-            tokens[1].col,
-            "'use-server' with a log-format server name is not implemented by Alcyon; \
-             the rule would pick no server",
-        ));
-    }
+    // A log-format server name (`%` / `%[`) is allowed: it is compiled at load and evaluated
+    // per request (`rule_compiled::use_server`), exactly like `use_backend`.
     // The check above leaves a condition to parse, so this never yields `None`.
     let server = tokens[1].text.clone();
     rules.extend(parse_acl_condition_from_tokens(&tokens[2..])?.map(|cond| UseServerRule { server, cond }));
@@ -1805,8 +2000,13 @@ pub(crate) fn validate_config(
     }
 
     // `use-server` names are resolved when the configuration loads (`check_config_validity`).
+    // A log-format name (`%` / `%[`) is resolved per request, so only static names are looked
+    // up here.
     for l in listens {
         for r in &l.use_servers {
+            if r.server.contains('%') {
+                continue;
+            }
             if !l.servers.iter().any(|s| s.id == r.server) {
                 return Err(ConfigError::alerts(vec![(0, format!(
                     "proxy '{}' : unable to find server '{}' referenced in a 'use-server' rule.", l.name, r.server))]));
@@ -1815,6 +2015,9 @@ pub(crate) fn validate_config(
     }
     for b in backends {
         for r in &b.use_servers {
+            if r.server.contains('%') {
+                continue;
+            }
             if !b.servers.iter().any(|s| s.id == r.server) {
                 return Err(ConfigError::alerts(vec![(0, format!(
                     "backend '{}' : unable to find server '{}' referenced in a 'use-server' rule.", b.name, r.server))]));
@@ -2055,13 +2258,91 @@ backend b2
     server s1 127.0.0.1:8001
 ";
         let config = parse_str(sample).unwrap();
-        assert_eq!(config.backends[0].hash_type, Some(HashType::Consistent));
+        // `hash-type consistent` alone means `sdbm avalanche` in `cfgparse-listen.c`.
+        assert_eq!(
+            config.backends[0].hash_type,
+            Some(HashType {
+                method: HashMethod::Consistent,
+                function: HashFunction::Sdbm,
+                avalanche: true,
+            })
+        );
         assert_eq!(
             config.backends[0].hash_preserve_affinity,
             Some(HashPreserveAffinity::MaxConn)
         );
-        assert_eq!(config.backends[1].hash_type, Some(HashType::MapBased));
+        assert_eq!(
+            config.backends[1].hash_type,
+            Some(HashType {
+                method: HashMethod::MapBased,
+                function: HashFunction::Sdbm,
+                avalanche: false,
+            })
+        );
         assert_eq!(config.backends[1].hash_preserve_affinity, None);
+
+        // Naming a function turns the consistent default off; `avalanche` after the
+        // function turns it back on, for every function.
+        let fn_default = parse_str("backend b\n hash-type consistent sdbm\n server s1 127.0.0.1:8001\n").unwrap();
+        assert_eq!(
+            fn_default.backends[0].hash_type,
+            Some(HashType {
+                method: HashMethod::Consistent,
+                function: HashFunction::Sdbm,
+                avalanche: false,
+            })
+        );
+        let aval = parse_str("backend b\n hash-type consistent djb2 avalanche\n server s1 127.0.0.1:8001\n").unwrap();
+        assert_eq!(
+            aval.backends[0].hash_type,
+            Some(HashType {
+                method: HashMethod::Consistent,
+                function: HashFunction::Djb2,
+                avalanche: true,
+            })
+        );
+        for (name, function) in [
+            ("sdbm", HashFunction::Sdbm),
+            ("djb2", HashFunction::Djb2),
+            ("wt6", HashFunction::Wt6),
+            ("crc32", HashFunction::Crc32),
+            ("none", HashFunction::None),
+        ] {
+            let cfg = parse_str(&format!(
+                "backend b\n hash-type map-based {name}\n server s1 127.0.0.1:8001\n"
+            ))
+            .expect("the hash function names parse");
+            assert_eq!(
+                cfg.backends[0].hash_type,
+                Some(HashType {
+                    method: HashMethod::MapBased,
+                    function,
+                    avalanche: false,
+                })
+            );
+        }
+
+        // HAProxy's refusals, same words (`src/cfgparse-listen.c`).
+        let md5 = parse_str("backend b\n hash-type map-based md5\n server s1 127.0.0.1:8001\n").unwrap_err();
+        assert_eq!(
+            md5.message,
+            "'hash-type' only supports 'sdbm', 'djb2', 'crc32', or 'wt6' hash functions."
+        );
+        let upper = parse_str("backend b\n hash-type consistent SDBM\n server s1 127.0.0.1:8001\n").unwrap_err();
+        assert_eq!(
+            upper.message,
+            "'hash-type' only supports 'sdbm', 'djb2', 'crc32', or 'wt6' hash functions."
+        );
+        let bad_mod = parse_str("backend b\n hash-type consistent sdbm foo\n server s1 127.0.0.1:8001\n").unwrap_err();
+        assert_eq!(
+            bad_mod.message,
+            "'hash-type' only supports 'avalanche' as a modifier for hash functions."
+        );
+        let legacy = parse_str("backend b\n hash-type avalanche\n server s1 127.0.0.1:8001\n").unwrap_err();
+        assert_eq!(
+            legacy.message,
+            "experimental feature 'hash-type avalanche' is not supported anymore, please use 'hash-type map-based sdbm avalanche' instead."
+        );
 
         let always = parse_str("backend b\n hash-preserve-affinity always\n server s1 127.0.0.1:8001\n").unwrap();
         assert_eq!(always.backends[0].hash_preserve_affinity, Some(HashPreserveAffinity::Always));
