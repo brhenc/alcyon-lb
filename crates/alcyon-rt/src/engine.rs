@@ -22726,3 +22726,21 @@ mod soft_stop_idle_tests {
         assert!(res.is_ok(), "run_loop returned error: {res:?}");
     }
 }
+
+#[cfg(test)]
+mod redir_path_tests {
+    use super::redir_path;
+
+    /// `http_parse_path` (`src/http.c`): an origin-form target is the path, an absolute URI
+    /// gives what follows its authority (`/` when nothing does), and any other form (`*`, an
+    /// authority-form target) is left as it is.
+    #[test]
+    fn redir_path_takes_the_path_of_each_target_form() {
+        assert_eq!(redir_path("/a/b?q=1"), "/a/b?q=1");
+        assert_eq!(redir_path("http://h/abs?q=1"), "/abs?q=1");
+        assert_eq!(redir_path("http://h?q"), "?q");
+        assert_eq!(redir_path("https://h"), "/");
+        assert_eq!(redir_path("*"), "*");
+        assert_eq!(redir_path("h:443"), "h:443");
+    }
+}

@@ -1434,22 +1434,6 @@ fn text<S: AsRef<[u8]> + ?Sized>(out: &mut Out, s: Option<&S>, o: Opts) {
     }
 }
 
-/// `lf_text_len`: the value of `%ID`, `%sslc` and `%sslv`. An empty or absent text is `""`
-/// quoted or JSON, `-` when mandatory, and nothing in CBOR, where an empty text writes no
-/// item at all (the node turns the value into the null).
-fn lf_text<S: AsRef<[u8]> + ?Sized>(out: &mut Out, s: Option<&S>, o: Opts) {
-    let s = s.map_or(&b""[..], AsRef::as_ref);
-    if s.is_empty() {
-        if o.json || o.quote {
-            out.push_str("\"\"");
-        } else if o.mandatory && !o.cbor {
-            out.push('-');
-        }
-        return;
-    }
-    text(out, Some(s), o);
-}
-
 /// `LOG_VARTEXT_START`: open a variable text — an indefinite-length CBOR text, or a quote
 /// when quoted or JSON.
 fn vartext_start(out: &mut Out, o: Opts) {
