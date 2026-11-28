@@ -2115,6 +2115,37 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    /// The frontend's `capture cookie` (request side): the name a `Cookie` header's cookie
+    /// must start with and the length the `name=value` is cut to. It is the trailing marker
+    /// entry of `req_capture_slots` (header names are real and rule slots have an empty
+    /// name, so the cookie name is stored with a leading NUL). `None` without a
+    /// `capture cookie` line.
+    #[inline]
+    #[must_use]
+    pub fn req_cookie_capture(&self) -> Option<(&[u8], usize)> {
+        self.req_capture_slots.last().and_then(|(name, len)| name.strip_prefix('\0').map(|n| (n.as_bytes(), *len)))
+    }
+    /// The frontend's `capture cookie` (response side), from `res_capture_slots`.
+    #[inline]
+    #[must_use]
+    pub fn res_cookie_capture(&self) -> Option<(&[u8], usize)> {
+        self.res_capture_slots.last().and_then(|(name, len)| name.strip_prefix('\0').map(|n| (n.as_bytes(), *len)))
+    }
+    /// The number of `req_capture_slots` entries that are header or rule captures: the index
+    /// of the trailing `capture cookie` entry, or the slot count when there is none.
+    #[inline]
+    #[must_use]
+    pub fn req_header_slot_count(&self) -> usize {
+        self.req_capture_slots.len() - usize::from(self.req_cookie_capture().is_some())
+    }
+    /// The number of `res_capture_slots` entries that are header or rule captures (see
+    /// [`Proxy::req_header_slot_count`]).
+    #[inline]
+    #[must_use]
+    pub fn res_header_slot_count(&self) -> usize {
+        self.res_capture_slots.len() - usize::from(self.res_cookie_capture().is_some())
+    }
+
     /// The counters this worker counts into (see [`Proxy::stats`]).
     #[inline]
     #[must_use]
@@ -3352,6 +3383,17 @@ fn capture_slots(
     slots.into_iter().map(Option::unwrap_or_default).collect()
 }
 
+/// Append the frontend's `capture cookie` to the end of the capture slots as a marker entry
+/// (a name with a leading NUL, so the header-capture loops and the `%hr`/`%hs` fetches skip
+/// it: header names never start with a NUL, and rule slots have an empty name). `None`
+/// leaves `slots` untouched, so a frontend with no `capture cookie` pays nothing.
+fn with_cookie_capture(slots: Arc<[(String, usize)]>, cookie: Option<&alcyon_config::CookieCapture>) -> Arc<[(String, usize)]> {
+    let Some(c) = cookie else { return slots; };
+    let mut v: Vec<(String, usize)> = slots.iter().cloned().collect();
+    v.push((format!("\u{0}{}", c.name), c.len));
+    Arc::from(v)
+}
+
 /// The `http-request capture` expressions of `rules`, parsed once, parallel to the rules.
 /// `Expr::parse` was running on every request; an expression that does not parse was
 /// refused when the configuration loaded.
@@ -3391,8 +3433,9 @@ fn begin_http_stream(entry: &mut SessionEntry, proxies: &crate::table::Table, fe
         // A request that reached here was parsed into HTX (H1 and H2 alike).
         let htx = entry.sess.htx_slice();
         for (slot, (name, len)) in caps.iter_mut().zip(fe.req_capture_slots.iter()) {
-            // A slot no header fills (`declare capture`, a rule's) has no name.
-            if name.is_empty() {
+            // A slot no header fills (`declare capture`, a rule's) has no name; the
+            // `capture cookie` marker (a NUL name) is filled by the cookie scan instead.
+            if name.is_empty() || name.starts_with('\0') {
                 continue;
             }
             // The last header of the name, as bytes: a value is text holding any escaped byte
@@ -3877,6 +3920,11 @@ fn stream_bytes_in(s: &TcpSession) -> u64 {
 fn session_log_data<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, pid: u32) -> crate::logfmt::LogData<'a> {
     let l = &s.strm.log;
     let sum = |p: &Proxy| p.stats.iter().map(|st| u64::from(st.act_conn.load(Ordering::Relaxed))).sum::<u64>();
+    // The capture vectors are sized to the frontend's slots in `begin_http_stream`; a stream
+    // that dies before that (a 408 timeout, a client that leaves mid-request) has shorter ones,
+    // so slice only to what is there, never past the end.
+    let req_hdr = fe.req_header_slot_count().min(l.req_captures.len());
+    let res_hdr = fe.res_header_slot_count().min(l.res_captures.len());
     crate::logfmt::LogData {
         client: s.client_addr,
         frontend_addr: s.server_addr,
@@ -3918,8 +3966,12 @@ fn session_log_data<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, pid: u3
         pid,
         hostname: log_hostname(),
         request_line: l.request_line.as_deref(),
-        req_captures: (!fe.req_capture_slots.is_empty()).then_some(l.req_captures.as_slice()),
-        res_captures: (!fe.res_capture_slots.is_empty()).then_some(l.res_captures.as_slice()),
+        // The header and rule captures only: the trailing `capture cookie` slot (a NUL name)
+        // is read separately as `req_cookie`/`res_cookie`, so `%hr`/`%hs` skip it.
+        req_captures: (req_hdr > 0).then_some(&l.req_captures[..req_hdr]),
+        res_captures: (res_hdr > 0).then_some(&l.res_captures[..res_hdr]),
+        req_cookie: l.req_captures.get(fe.req_header_slot_count()).and_then(|c| c.as_deref()),
+        res_cookie: l.res_captures.get(fe.res_header_slot_count()).and_then(|c| c.as_deref()),
         unique_id: l.unique_id.as_deref(),
         ..crate::logfmt::LogData::default()
     }
@@ -5396,6 +5448,14 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
     with_buffered_request(&mut http_req_rules, listen.buffer_request);
     let mut tcp_req_content_rules = listen.tcp_req_content_rules.clone();
     let req_capture_slots = capture_slots(&listen.req_header_captures, &mut http_req_rules, &mut tcp_req_content_rules);
+    // `capture cookie`: a `listen` section in `mode http` keeps it as the trailing marker
+    // entry of both capture-slot lists (see the frontend above).
+    let cookie = if listen.mode == Mode::Http { listen.cookie_capture.as_ref() } else { None };
+    let req_capture_slots = with_cookie_capture(req_capture_slots, cookie);
+    let res_capture_slots = with_cookie_capture(
+        Arc::from_iter(listen.res_header_captures.iter().map(|c| (c.name.clone(), c.len))),
+        cookie,
+    );
     let timeouts = section_timeouts(&listen.timeouts, listen.clitimeout, listen.srvtimeout, listen.contimeout);
 
     let retries = u16::try_from(listen.retries).unwrap_or(u16::MAX);
@@ -5546,7 +5606,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         extra_log: extra_log_formats(listen.error_log_format.as_deref(), listen.log_format_sd.as_deref()),
         unique_id_header: listen.unique_id_header.as_deref().map(Box::from),
         req_capture_slots,
-        res_capture_slots: listen.res_header_captures.iter().map(|c| (c.name.clone(), c.len)).collect(),
+        res_capture_slots,
         log_count: Arc::default(),
         log_cursors: Arc::default(),
         hash_type: listen.hash_type.unwrap_or_default(),
@@ -5598,6 +5658,15 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
     with_buffered_request(&mut http_req_rules, fe.buffer_request);
     let mut tcp_req_content_rules = fe.tcp_req_content_rules.clone();
     let req_capture_slots = capture_slots(&fe.req_header_captures, &mut http_req_rules, &mut tcp_req_content_rules);
+    // `capture cookie`: only a frontend in `mode http` keeps it (a `mode tcp` one is warned
+    // about at load and ignored). It becomes the trailing marker entry of both capture-slot
+    // lists, so the capture slot is the last entry of `req_captures`/`res_captures`.
+    let cookie = if fe.mode == Mode::Http { fe.cookie_capture.as_ref() } else { None };
+    let req_capture_slots = with_cookie_capture(req_capture_slots, cookie);
+    let res_capture_slots = with_cookie_capture(
+        Arc::from_iter(fe.res_header_captures.iter().map(|c| (c.name.clone(), c.len))),
+        cookie,
+    );
     let timeouts = section_timeouts(&fe.timeouts, fe.clitimeout, None, None);
 
     let mut cliexp = Vec::new();
@@ -5736,7 +5805,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         extra_log: extra_log_formats(fe.error_log_format.as_deref(), fe.log_format_sd.as_deref()),
         unique_id_header: fe.unique_id_header.as_deref().map(Box::from),
         req_capture_slots,
-        res_capture_slots: fe.res_header_captures.iter().map(|c| (c.name.clone(), c.len)).collect(),
+        res_capture_slots,
         log_count: Arc::default(),
         log_cursors: Arc::default(),
         hash_type: alcyon_config::HashType::default(),
@@ -14699,7 +14768,9 @@ impl EngineDispatcher<'_> {
             // A slot no header fills (a rule's) has no name. The value goes into the slot's
             // memory of the previous response (T437).
             for (slot, (name, len)) in entry.sess.strm.log.res_captures.iter_mut().zip(fe_caps.iter()) {
-                if name.is_empty() {
+                // A rule's slot has no name; the `capture cookie` marker (a NUL name) is
+                // filled by the cookie scan instead.
+                if name.is_empty() || name.starts_with('\0') {
                     continue;
                 }
                 let found = head
@@ -14865,6 +14936,10 @@ impl EngineDispatcher<'_> {
             || !proxies[fe_idx].http_after_res_rules.is_empty()
             || !proxies[be_idx].tcp_res_content_rules.is_empty()
             || proxies[be_idx].cookie.is_some()
+            // The frontend's `capture cookie` runs the same response scan with no persistence;
+            // it must not take the no-rules fast path, or the scan (and the capture slot it
+            // fills) is skipped.
+            || proxies[fe_idx].res_cookie_capture().is_some()
             || proxies[be_idx].ids.checkcache
             || !proxies[be_idx].srvexp.is_empty();
 
@@ -15399,9 +15474,13 @@ impl EngineDispatcher<'_> {
             // The backend's `cookie` line: the server's own cookie edited, the persistence
             // cookie inserted (`http_manage_server_side_cookies` and the insertion in
             // `http_process_res_common`), between the `http-response` and the
-            // `http-after-response` rules.
-            if let Some(cfg) = &proxies[be_idx].cookie {
+            // `http-after-response` rules. The frontend's `capture cookie` runs the same
+            // scan with no persistence, so it reaches here too (it strips the blanks around
+            // `=` and fills the capture slot, but sets no `%tsc`).
+            if proxies[be_idx].cookie.is_some() || proxies[fe_idx].res_cookie_capture().is_some() {
                 let be = &proxies[be_idx];
+                let cfg = be.cookie.as_ref();
+                let capture = proxies[fe_idx].res_cookie_capture();
                 let target = entry.target_server_idx.filter(|_| entry.srv_backend_idx == be_idx).map(|i| crate::cookie::Target {
                     value: be.srv_set().cookie_at(i).map(str::as_bytes),
                 });
@@ -15410,12 +15489,34 @@ impl EngineDispatcher<'_> {
                     safe_method: matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE"),
                     post: method == "POST",
                 };
-                // A cold path (a `cookie` line): the `Set-Cookie` blocks edited in place and
-                // the rest of the head walked as bytes; no pair list is built (COOKIEALLOC).
-                let sck = crate::reuse::with_bytes(|scratch| crate::cookie::process_response_htx(cfg, target, &cookie_txn, req, status, unix_now(), &mut rh.htx.borrow_mut(), scratch));
-                if let Some(txn) = entry.sess.strm.txn.as_mut() {
-                    txn.ck.sck = sck;
+                // The captured server cookie's slot, taken out of the response-capture working
+                // copy so the scan can fill it (written back with the rest of `res_caps`).
+                let mut cap_slot: Option<Vec<u8>> = None;
+                let cap_idx = capture.map(|_| proxies[fe_idx].res_header_slot_count());
+                if let Some(idx) = cap_idx {
+                    cap_slot = std::mem::take(&mut res_caps[idx]);
                 }
+                // A cold path (a `cookie` line or a `capture cookie`): the `Set-Cookie` blocks
+                // edited in place and the rest of the head walked as bytes; no pair list is
+                // built (COOKIEALLOC).
+                let sck = crate::reuse::with_bytes(|scratch| crate::cookie::process_response_htx(cfg, capture, &mut cap_slot, target, &cookie_txn, req, status, unix_now(), &mut rh.htx.borrow_mut(), scratch));
+                if let Some(idx) = cap_idx {
+                    res_caps[idx] = cap_slot;
+                }
+                // The `%tsc` state is the backend's persistence cookie; a `capture cookie`
+                // alone must not touch it.
+                if cfg.is_some() {
+                    if let Some(txn) = entry.sess.strm.txn.as_mut() {
+                        txn.ck.sck = sck;
+                    }
+                }
+            }
+            // The scan wrote the captured cookie into the working copy; the log line reads the
+            // real slots. The later write-backs are gated on `http-after-response` or a body
+            // wait, which a `capture cookie` alone has none of, so carry it back here.
+            if proxies[fe_idx].res_cookie_capture().is_some() && (!res_caps.is_empty() || !entry.sess.strm.log.res_captures.is_empty()) {
+                note_res_caps_clone();
+                entry.sess.strm.log.res_captures.clone_from(&res_caps);
             }
 
             // `option checkcache`: a response that may be stored by a cache and sets a cookie is
@@ -16462,6 +16563,11 @@ impl EngineDispatcher<'_> {
                         error_page,
                     } => {
                         let status_code = deny_status.unwrap_or(403);
+                        // `http_process_req_common`'s `deny` label still runs the cookie scan
+                        // when the frontend has a `capture cookie`: the cookie is logged.
+                        if proxies[proxy_idx].req_cookie_capture().is_some() {
+                            let _ = manage_client_cookies(sess, &proxies[proxy_idx], &proxies[proxy_idx]);
+                        }
                         // Denied by the proxy: `PR`, not a rule's answer (`LR`). Set before the
                         // reply is formatted, for a `hdr` that reads `txn.sess_term_state`.
                         sess.strm.log.term = Some(*b"PR");
@@ -16488,6 +16594,10 @@ impl EngineDispatcher<'_> {
                         // The request is held until `timeout tarpit` (`timeout connect` when
                         // unset) has passed, then answered like a `deny` with status 500.
                         let held = sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.tarpit && w.backend == be_stage && w.rule == rule_idx);
+                        // The `tarpit` label runs the cookie scan too (`http_process_req_common`).
+                        if held.is_none() && proxies[proxy_idx].req_cookie_capture().is_some() {
+                            let _ = manage_client_cookies(sess, &proxies[proxy_idx], &proxies[proxy_idx]);
+                        }
                         let deadline = held.map_or_else(
                             || {
                                 let t = &proxies[proxy_idx].stats_config.raw_timeouts;
@@ -17448,8 +17558,9 @@ impl EngineDispatcher<'_> {
         }
         rewrite_request_connection(&mut entry.sess, server_close(proxies, proxy_idx, be_idx));
 
-        // The backend's `cookie` line: the client's cookies are cut and may name the server.
-        let cookie_server = manage_client_cookies(&mut entry.sess, &proxies[be_idx]);
+        // The backend's `cookie` line (or the frontend's `capture cookie`): the client's
+        // cookies are cut and may name the server.
+        let cookie_server = manage_client_cookies(&mut entry.sess, &proxies[proxy_idx], &proxies[be_idx]);
         // `use-server` comes first: a server it picked (SF_ASSIGNED) is not overridden by
         // the cookie, which is still cut as above.
         let cookie_server = Self::use_server(&entry.sess, be_idx, proxies).or(cookie_server);
@@ -19641,9 +19752,16 @@ fn unix_now() -> i64 {
 /// `http_manage_client_side_cookies`: the backend's `cookie` line applied to the request's
 /// `Cookie` headers, which are cut in place (`indirect`, `prefix`) and may name the server
 /// (`server ... cookie <value>`). Returns that server's index. What the response needs
-/// goes to the transaction (`HttpTxn::ck`).
-fn manage_client_cookies(sess: &mut TcpSession, be: &Proxy) -> Option<usize> {
-    let cfg = be.cookie.as_ref()?;
+/// goes to the transaction (`HttpTxn::ck`). The scan also runs when the frontend has a
+/// `capture cookie` and the backend no `cookie` line: the blanks around the `=` are still
+/// removed and the cookie still captured, but nothing is done for persistence.
+fn manage_client_cookies(sess: &mut TcpSession, fe: &Proxy, be: &Proxy) -> Option<usize> {
+    let cfg = be.cookie.as_ref();
+    // The frontend's `capture cookie` (rule 5, request side): read here, from the frontend.
+    let capture = fe.req_cookie_capture();
+    if cfg.is_none() && capture.is_none() {
+        return None;
+    }
     // `cur_state != SRV_ST_STOPPED`: a draining server still takes its clients. A server's
     // cookie is read when it is looked up; the backend's set is not collected
     // (COOKIEALLOC).
@@ -19670,6 +19788,12 @@ fn manage_client_cookies(sess: &mut TcpSession, be: &Proxy) -> Option<usize> {
     let mut touched = false;
     let mut changed = false;
     let was_modified = sess.htx_modified;
+    // The captured cookie's slot, taken out of the stream log so it can be written while the
+    // HTX is mutably borrowed (its buffer is kept for the next request through `caphdr`).
+    let mut cap_slot = None;
+    if capture.is_some() {
+        cap_slot = std::mem::take(&mut sess.strm.log.req_captures[fe.req_header_slot_count()]);
+    }
     crate::reuse::with_bytes(|scratch| {
         sess.with_htx_mut(|htx| {
             let n = htx.num_blocks();
@@ -19681,7 +19805,7 @@ fn manage_client_cookies(sess: &mut TcpSession, be: &Proxy) -> Option<usize> {
                 };
                 if let Some(value) = value {
                     touched = true;
-                    if crate::cookie::cut_cookie_value(cfg, now, &servers, n_servers, value, scratch, &mut st, &mut srv) {
+                    if crate::cookie::cut_cookie_value(cfg, capture, &mut cap_slot, now, &servers, n_servers, value, scratch, &mut st, &mut srv) {
                         changed = true;
                         if scratch.is_empty() {
                             htx.remove_block(i);
@@ -19694,6 +19818,9 @@ fn manage_client_cookies(sess: &mut TcpSession, be: &Proxy) -> Option<usize> {
             }
         });
     });
+    if capture.is_some() {
+        sess.strm.log.req_captures[fe.req_header_slot_count()] = cap_slot;
+    }
     // Nothing in the `Cookie` headers changed: the head is left as it came (X2).
     if !changed {
         sess.htx_modified = was_modified;

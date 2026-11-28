@@ -85,9 +85,16 @@ pub struct LogData<'a> {
     pub hostname: &'a str,
     /// The request line as received; `None` prints `<BADREQ>`.
     pub request_line: Option<&'a str>,
-    /// Header captures, one per configured slot; `None` when the frontend has none.
+    /// Header captures, one per configured header or rule slot (the `capture cookie` slot is
+    /// excluded); `None` when the frontend has no header or rule capture.
     pub req_captures: Option<&'a [Option<Vec<u8>>]>,
     pub res_captures: Option<&'a [Option<Vec<u8>>]>,
+    /// The captured client cookie (`%CC`), cut to the `capture cookie` length; `None` when
+    /// nothing was captured (a `capture cookie` with no matching cookie logs `-`, or `""`
+    /// under `+Q`).
+    pub req_cookie: Option<&'a [u8]>,
+    /// The captured server cookie (`%CS`).
+    pub res_cookie: Option<&'a [u8]>,
     pub unique_id: Option<&'a str>,
 }
 
@@ -176,6 +183,8 @@ impl Default for LogData<'_> {
             request_line: None,
             req_captures: None,
             res_captures: None,
+            req_cookie: None,
+            res_cookie: None,
             unique_id: None,
         }
     }
@@ -1699,11 +1708,15 @@ fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static 
         Alias::Orig => text(out, Some(origin.unwrap_or("")), o),
         Alias::Bytes => int(out, i64::try_from(d.bytes_out).unwrap_or(i64::MAX)),
         Alias::BytesUp => int(out, i64::try_from(d.bytes_in).unwrap_or(i64::MAX)),
-        // Alcyon has no `capture cookie`, so there is never a cookie to show.
-        // A value that is not there is `-` unquoted in a log line, `""` quoted or JSON
-        // (`lf_text_len` takes the quotetext branch before the MANDATORY dash), and
-        // nothing in a rule's format (T455).
-        Alias::CookieClient | Alias::CookieServer => missing(out, o, log),
+        // `capture cookie`: the cookie the frontend's scan kept, cut to its length. An absent
+        // or empty one is `-` unquoted in a log line, `""` quoted or JSON (`lf_text_len` takes
+        // the quotetext branch before the MANDATORY dash), and nothing in a rule's format (T455).
+        Alias::CookieClient | Alias::CookieServer => {
+            match if a == Alias::CookieClient { d.req_cookie } else { d.res_cookie } {
+                Some(v) if !v.is_empty() => text(out, Some(v), o),
+                _ => missing(out, o, log),
+            }
+        }
         Alias::Hostname => text(out, Some(d.hostname), o),
         Alias::UniqueId => match d.unique_id {
             Some(v) => text(out, Some(v), o),
