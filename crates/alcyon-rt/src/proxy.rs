@@ -1072,6 +1072,8 @@ pub mod sess_flags {
     pub const SOCKS4_SENT_MASK: u32 = 0x1f << SOCKS4_SENT_SHIFT;
     /// Every `SOCKS4_*` flag bit.
     pub const SOCKS4_ALL: u32 = SOCKS4_SEND | SOCKS4_RECV | SOCKS4_FAILED | SOCKS4_SENT_MASK;
+    /// Client connection was accepted on an `AF_UNIX` stream bind (`bind unix@` or `/path`).
+    pub const CLI_UNIX: u32 = 1 << 27;
 }
 
 /// Packed boolean flags on [`TcpSession`].
@@ -1719,6 +1721,26 @@ impl TcpSession {
         }
     }
 
+    /// Refuses the session's client in a `tcp-request` `reject`: the client sees an EOF,
+    /// not a reset -- `HAProxy`'s deny ends in `stream_abort`, and the client side closes
+    /// with a FIN. A mux stream's connection ends the way its aborts already do (its
+    /// per-stream close is T300 stage 4).
+    pub fn reject_client(&mut self) {
+        match self.cli.fd() {
+            Some(fd) => {
+                if matches!(&self.cli_xprt, ClientXprt::Tls(t) if t.handshake_done()) {
+                    self.cli_xprt.send_close_notify(fd);
+                }
+                raw::shutdown_write(fd);
+            }
+            None => {
+                if let Some(c) = self.h2_child_mut() {
+                    c.end_conn(ConnEnd::Abort);
+                }
+            }
+        }
+    }
+
     /// `silent-drop` on the client connection; a stream's, through its owner.
     pub fn silent_drop_client(&mut self, is_ipv6: bool, ttl: u8) {
         match self.cli.fd() {
@@ -1831,6 +1853,7 @@ impl TcpSession {
         }
         c.flags.set_to(sess_flags::CLOSE_CLIENT, owner.flags.has(sess_flags::CLOSE_CLIENT));
         c.flags.set_to(sess_flags::STOPPING, owner.flags.has(sess_flags::STOPPING));
+        c.flags.set_to(sess_flags::CLI_UNIX, owner.flags.has(sess_flags::CLI_UNIX));
         c.bytes_in = owner.bytes_in;
         c.bytes_out = owner.bytes_out;
         // The bytes not credited yet are the stream's to credit (with its request): the
@@ -1934,7 +1957,8 @@ impl TcpSession {
             | sess_flags::RARE_ARMED
             | sess_flags::TCP_INSPECT_DONE
             | sess_flags::RESET_WITH_REQUEST
-            | sess_flags::KEEP_REQUEST_LINE;
+            | sess_flags::KEEP_REQUEST_LINE
+            | sess_flags::CLI_UNIX;
         let TcpSession {
             // The connection's, the same for each of its streams (`h2_child_init` copies
             // the ones a stream may change).

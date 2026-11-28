@@ -620,7 +620,8 @@ pub fn server_name_lookups_on_this_thread() -> u64 {
     SERVER_NAME_LOOKUPS.with(std::cell::Cell::get)
 }
 
-/// The `use-server` rules', in their order: the condition and resolved server index.
+/// The `use-server` rules', in their order: the condition and the resolved server index
+/// (static name) or the log-format to build the name per request (dynamic name).
 pub fn use_server(
     rules: &[alcyon_config::UseServerRule],
     acls: &Acls,
@@ -628,9 +629,17 @@ pub fn use_server(
     section: &str,
     name: &str,
 ) -> Result<Vec<Rule>, String> {
-    rules
-        .iter()
-        .map(|r| {
+    let mut out = Vec::with_capacity(rules.len());
+    for r in rules {
+        if r.server.contains('%') {
+            // A log-format name: `HAProxy` builds it per request (`process_server_rules`,
+            // `src/stream.c`) and looks the result up by name. It must parse at load, as the
+            // expression `HAProxy` parses there; no static lookup here.
+            let fmt = Format::compile_checked(&r.server, false)?;
+            let mut rule = Rule::new(Some(&r.cond), acls, None, None);
+            rule.fmt = Some(fmt);
+            out.push(rule);
+        } else {
             #[cfg(debug_assertions)]
             SERVER_NAME_LOOKUPS.with(|n| n.set(n.get() + 1));
             let idx = servers.iter().position(|s| s.id == r.server).ok_or_else(|| {
@@ -638,9 +647,10 @@ pub fn use_server(
             })?;
             let mut rule = Rule::new(Some(&r.cond), acls, None, None);
             rule.server = Some(idx);
-            Ok(rule)
-        })
-        .collect()
+            out.push(rule);
+        }
+    }
+    Ok(out)
 }
 
 /// The `force-be-switch` conditions, compiled.

@@ -23,6 +23,10 @@ fn the_implemented_response_actions_load() {
         "accept",
         "reject",
         "silent-drop",
+        // `close` is response-only: it resets the server connection and closes the client at
+        // once. It parses with an optional `if`/`unless`, and refuses a stray word after it.
+        "close",
+        "close if { res.len gt 0 }",
         "set-var(res.p) res.payload(0,0)",
         "set-var-fmt(res.p) \"%[res.len]\"",
         "unset-var(res.p)",
@@ -51,7 +55,7 @@ fn response_actions_haproxy_refuses_or_alcyon_does_not_run_are_refused() {
         assert!(backend_rule(action).is_err(), "HAProxy refuses tcp-response content {action}");
     }
     // HAProxy accepts these; Alcyon does not run them on the response yet.
-    for action in ["close", "do-log"] {
+    for action in ["do-log"] {
         let err = backend_rule(action).expect_err(action);
         assert!(err.message.contains("not implemented"), "{action}: {}", err.message);
     }

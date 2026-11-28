@@ -98,58 +98,110 @@ pub(crate) fn parse_global_directive(
                 }
             }
             if tokens.len() >= 3 {
-                let addr = stats_socket_addr(&tokens[2])?;
+                // `str2sa_range` (`src/tools.c`) runs `env_expand` on every address, quoted
+                // or not, before it reads it: classify the expanded form, but keep the
+                // original text for the messages (`HAProxy` prints the argument as written).
+                let expanded = expand_vars(tokens[2].text.as_str());
+                if expanded.is_empty() {
+                    return refuse(format!(
+                        "'stats socket' : '{}' resolves to an empty address (environment variable missing?)",
+                        tokens[2].text
+                    ));
+                }
+                let addr = stats_socket_addr(&expanded, tokens[2].text.as_str(), tokens[2].line, tokens[2].col)?;
                 let path = match &addr {
                     crate::ast::StatsAddr::Unix(p) => p.clone(),
                     other => other.name(),
                 };
                 let mut sock = crate::ast::StatsSocket { path, addr, ..Default::default() };
+                // `HAProxy` reads the words after the address with the `bind` keyword table
+                // (`cli_parse_global`, `src/cli.c`): `mode`, `level` and `expose-fd` are
+                // implemented, every other known `bind` keyword is refused by Alcyon, and
+                // everything else is unknown. Nothing is dropped silently.
                 let mut i = 3;
                 while i < tokens.len() {
                     match tokens[i].text.as_str() {
-                        "mode" if i + 1 < tokens.len() => {
-                            i += 1;
-                            let mode_val = u32::from_str_radix(&tokens[i].text, 8)
-                                .or_else(|_| tokens[i].text.parse::<u32>())
-                                .map_err(|_| {
-                                    ConfigError::new(
-                                        tokens[i].line,
-                                        tokens[i].col,
-                                        format!("invalid socket mode <{}>", tokens[i].text),
-                                    )
-                                })?;
-                            sock.mode = Some(mode_val);
-                        }
-                        "level" if i + 1 < tokens.len() => {
-                            i += 1;
-                            if !matches!(tokens[i].text.as_str(), "user" | "operator" | "admin") {
+                        "mode" => {
+                            // `bind_parse_mode`: `strtol(word, 8)`; valid only when the whole
+                            // word was consumed. `mode` alone is the empty word.
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            let Some(mode_val) = mode_from_stroct(word) else {
                                 return Err(ConfigError::new(
                                     tokens[i].line,
                                     tokens[i].col,
                                     format!(
-                                        "'stats socket' : ''level' only supports 'user', 'operator', and 'admin' (got '{}')'",
-                                        tokens[i].text
+                                        "'stats socket' : ''mode' : missing or invalid mode '{}' (octal integer expected)'",
+                                        word
+                                    ),
+                                ));
+                            };
+                            if i + 1 < tokens.len() {
+                                i += 1;
+                            }
+                            sock.mode = Some(mode_val);
+                        }
+                        "level" => {
+                            // `bind_parse_level`: `user`, `operator` or `admin`; `level`
+                            // alone is the missing-argument error, not a drop.
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''level' : missing level'".to_string(),
+                                ));
+                            }
+                            if !matches!(word, "user" | "operator" | "admin") {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    format!(
+                                        "'stats socket' : ''level' only supports 'user', 'operator', and 'admin' (got '{word}')'"
                                     ),
                                 ));
                             }
-                            sock.level = Some(tokens[i].text.clone());
+                            i += 1;
+                            sock.level = Some(word.to_string());
                         }
                         // Until this arm existed, `expose-fd listeners` fell into the
                         // catch-all below and was accepted and dropped -- so a HAProxy
                         // config asking for hitless reload parsed cleanly and got none.
                         "expose-fd" => {
-                            let what = tokens.get(i + 1).map(|t| t.text.as_str());
-                            if what != Some("listeners") {
+                            // `bind_parse_expose_fd`: `listeners` only.
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
                                 return Err(ConfigError::new(
                                     tokens[i].line,
                                     tokens[i].col,
-                                    "'expose-fd' only supports 'listeners'".to_string(),
+                                    "'stats socket' : ''expose-fd' : missing fd type'".to_string(),
+                                ));
+                            }
+                            if word != "listeners" {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    format!(
+                                        "'stats socket' : ''expose-fd' only supports 'listeners' (got '{word}')'"
+                                    ),
                                 ));
                             }
                             i += 1;
                             sock.expose_fd = true;
                         }
-                        _ => {}
+                        word => {
+                            // A keyword `HAProxy` knows after `bind` that Alcyon does not
+                            // implement on `stats socket`: refuse it, like
+                            // `unimplemented_bind_keyword` does on a `bind` line, instead
+                            // of serving the socket as if it had taken effect.
+                            let msg = if super::bind_keywords::is_bind_keyword(word) {
+                                format!(
+                                    "'stats socket' : '{word}' is not supported: Alcyon does not implement it, and would serve the socket without it."
+                                )
+                            } else {
+                                format!("'stats socket' : unknown keyword '{word}'.")
+                            };
+                            return Err(ConfigError::new(tokens[i].line, tokens[i].col, msg));
+                        }
                     }
                     i += 1;
                 }
@@ -1400,7 +1452,58 @@ fn parse_debug_panic(tokens: &[Token], kw: &Token, allowed: bool) -> Result<crat
     Ok(crate::ast::DebugPanic { at_response, under_lock, path: path.text.clone() })
 }
 
-fn stats_socket_addr(tok: &Token) -> Result<crate::ast::StatsAddr, ConfigError> {
+/// `strtol(word, &end, 8)` as `bind_parse_mode` (`src/cfgparse-unix.c`) uses it: skips
+/// leading blanks, takes one optional `+` or `-`, then octal digits, stopping at the
+/// first other byte. `Some(mode)` only when the whole word was consumed and the word is
+/// not empty; overflow saturates like `strtol` (`LONG_MAX`/`LONG_MIN`) and is truncated
+/// the way `HAProxy`'s `mode_t` field takes it.
+fn mode_from_stroct(word: &str) -> Option<u32> {
+    if word.is_empty() {
+        return None;
+    }
+    let rest = word.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r'));
+    let (neg, rest) = match rest.as_bytes().first() {
+        Some(b'+') => (false, &rest[1..]),
+        Some(b'-') => (true, &rest[1..]),
+        _ => (false, rest),
+    };
+    let mut val: i64 = 0;
+    let mut digits = 0;
+    for &b in rest.as_bytes() {
+        // `b - b'0'` would underflow (a debug-build panic) for bytes below `0`.
+        let Some(d) = char::from(b).to_digit(8).map(i64::from) else {
+            return None;
+        };
+        digits += 1;
+        val = if neg {
+            match val.checked_mul(-8).and_then(|v| v.checked_sub(d)) {
+                Some(v) => v,
+                None => return Some(i64::MIN as u32),
+            }
+        } else {
+            match val.checked_mul(8).and_then(|v| v.checked_add(d)) {
+                Some(v) => v,
+                None => return Some(i64::MAX as u32),
+            }
+        };
+    }
+    // `strtol` with no digit at all leaves `endptr` at the start of the word, so
+    // `+`, `-` and a run of blanks alone are invalid, like the empty word.
+    if digits == 0 {
+        return None;
+    }
+    Some(val as u32)
+}
+
+/// Classifies the `stats socket` address. `expanded` is the address after `expand_vars`
+/// (`str2sa_range` reads the expanded form) and drives the classification; `orig` is the
+/// token as written, which `HAProxy` keeps in every message it prints for the address.
+fn stats_socket_addr(
+    expanded: &str,
+    orig: &str,
+    line: usize,
+    col: usize,
+) -> Result<crate::ast::StatsAddr, ConfigError> {
     use crate::ast::StatsAddr;
     use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
     #[derive(Clone, Copy, PartialEq)]
@@ -1411,10 +1514,10 @@ fn stats_socket_addr(tok: &Token) -> Result<crate::ast::StatsAddr, ConfigError> 
         V4,
         V6,
     }
-    let arg = tok.text.as_str();
-    let err = |m: String| ConfigError::new(tok.line, tok.col, format!("'stats socket' : {m}"));
+    let arg = orig;
+    let err = |m: String| ConfigError::new(line, col, format!("'stats socket' : {m}"));
     let unsupported = |what: &str| err(format!("{what} are not supported by Alcyon for 'stats socket' in '{arg}'"));
-    let mut rest = arg;
+    let mut rest = expanded;
     let mut dgram = false;
     if let Some(r) = rest.strip_prefix("stream+") {
         rest = r;

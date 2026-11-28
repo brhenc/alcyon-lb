@@ -113,6 +113,7 @@ pub(crate) fn parse_listen_header(
         persist: defaults.is_some_and(|d| d.persist),
         checkcache: defaults.is_some_and(|d| d.checkcache),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
+        socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         cliexp: Vec::new(),
@@ -221,6 +222,7 @@ pub(crate) fn parse_frontend_header(
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
+        socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
         log_opts: defaults.map_or(0, |d| d.log_opts),
@@ -849,6 +851,63 @@ pub(crate) fn parse_backend_directive(
     }
 }
 
+/// Parses `all` or a comma-separated list of numeric IDs (`1..=94`) and `X509_V_ERR_*` names
+/// (`bind_parse_ignore_err` in `HAProxy` `src/cfgparse-ssl.c`).
+fn parse_ignore_err_list(
+    kw_name: &str,
+    tok: &Token,
+    prefix: &str,
+) -> Result<crate::ast::X509ErrMask, ConfigError> {
+    if tok.text == "all" {
+        return Ok(crate::ast::X509ErrMask::ALL);
+    }
+    let mut mask = crate::ast::X509ErrMask::EMPTY;
+    for item in tok.text.split(',').filter(|s| !s.is_empty()) {
+        if item.as_bytes()[0].is_ascii_digit() {
+            let end = item.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(item.len());
+            let code = item[..end].parse::<i32>().unwrap_or(i32::MAX);
+            if !(1..=crate::ast::X509_V_ERR_MAX).contains(&code) {
+                return Err(ConfigError::new(
+                    tok.line,
+                    tok.col,
+                    format!(
+                        "{prefix} : '{kw_name}' : ID '{code}' out of range (1..{}) in error IDs list '{}'",
+                        crate::ast::X509_V_ERR_MAX,
+                        tok.text
+                    ),
+                ));
+            }
+            if let Ok(c) = u8::try_from(code) {
+                mask.insert(c);
+            }
+        } else {
+            let Some(code) = crate::ast::x509_v_err_code(item) else {
+                return Err(ConfigError::new(
+                    tok.line,
+                    tok.col,
+                    format!(
+                        "{prefix} : '{kw_name}' : error constant '{item}' unknown in error IDs list '{}'",
+                        tok.text
+                    ),
+                ));
+            };
+            if let Ok(c) = u8::try_from(code) {
+                mask.insert(c);
+            }
+        }
+    }
+    Ok(mask)
+}
+
+fn client_auth_mut<'a>(bind: &'a mut BindConfig, bind_arg: &str) -> &'a mut crate::ast::BindClientAuth {
+    bind.client_auth.get_or_insert_with(|| {
+        Box::new(crate::ast::BindClientAuth {
+            bind_arg: bind_arg.to_string(),
+            ..Default::default()
+        })
+    })
+}
+
 /// Parses one `bind` line of a `listen` or a `frontend` (`section` names which, for the
 /// messages): the address, then the keywords. Both sections share this, so a keyword is
 /// honoured or refused the same way in either (T110).
@@ -856,7 +915,13 @@ pub(crate) fn parse_backend_directive(
 /// A keyword Alcyon handles is read here; every other one goes to
 /// `bind_keywords::unimplemented_bind_keyword`, which refuses it (or an unknown one, as
 /// `HAProxy` does): a keyword that is accepted must reach the data path.
-pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<BindConfig, ConfigError> {
+///
+/// The address may be a comma **list** with `<port>-<end>` ranges (`str2listener`): the
+/// result is one `BindConfig` per listener — per element of the list, per port of a range in
+/// increasing order — in the order they must be numbered, all carrying the line's keywords.
+/// Each listener then behaves exactly as if the line had been written as several `bind`
+/// lines with one address each.
+pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<Vec<BindConfig>, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
             kw.line,
@@ -864,13 +929,18 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
             "<bind> expects <addr:port> as argument.",
         ));
     }
-    let (addr, quic) = parse_socket_addr(&tokens[1], None)?;
+    let elements = parse_bind_addr(&tokens[1])?;
+    // The listeners this line makes: `bind_parse_id` refuses `id` on more than one
+    // (`conf->listeners.n != conf->listeners.p`).
+    let listeners = elements.iter().map(bind_listener_count).sum::<usize>();
+    let first = &elements[0];
     let mut bind = BindConfig {
         sock: None,
         client_auth: None,
         line: kw.line,
-        addr,
-        quic,
+        addr: first.addr,
+        unix: first.unix.as_ref().map(|p| Box::new(p.clone())),
+        quic: first.quic,
         ssl: false,
         crt: Vec::new(),
         alpn: Vec::new(),
@@ -919,25 +989,38 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                         ));
                     }
                 };
-                let ca = bind.client_auth.get_or_insert_with(|| {
-                    Box::new(crate::ast::BindClientAuth {
-                        bind_arg: tokens[1].text.clone(),
-                        ..Default::default()
-                    })
-                });
-                ca.verify = mode;
+                client_auth_mut(&mut bind, &tokens[1].text).verify = mode;
                 i += 1;
             }
             "ca-file" => {
                 let a = arg(i, "missing CAfile path")?;
-                let ca = bind.client_auth.get_or_insert_with(|| {
-                    Box::new(crate::ast::BindClientAuth {
-                        bind_arg: tokens[1].text.clone(),
-                        ..Default::default()
-                    })
-                });
-                ca.ca_file = Some(a.text.clone());
+                client_auth_mut(&mut bind, &tokens[1].text).ca_file = Some(a.text.clone());
                 i += 1;
+            }
+            "ca-verify-file" => {
+                let a = arg(i, "missing CAfile path")?;
+                client_auth_mut(&mut bind, &tokens[1].text).ca_verify_file = Some(a.text.clone());
+                i += 1;
+            }
+            "crl-file" => {
+                let a = arg(i, "missing CRLfile path")?;
+                client_auth_mut(&mut bind, &tokens[1].text).crl_file = Some(a.text.clone());
+                i += 1;
+            }
+            "crt-ignore-err" => {
+                let a = arg(i, "missing error IDs list")?;
+                let mask = parse_ignore_err_list("crt-ignore-err", a, &prefix)?;
+                client_auth_mut(&mut bind, &tokens[1].text).crt_ignore_err.union_with(mask);
+                i += 1;
+            }
+            "ca-ignore-err" => {
+                let a = arg(i, "missing error IDs list")?;
+                let mask = parse_ignore_err_list("ca-ignore-err", a, &prefix)?;
+                client_auth_mut(&mut bind, &tokens[1].text).ca_ignore_err.union_with(mask);
+                i += 1;
+            }
+            "no-ca-names" => {
+                client_auth_mut(&mut bind, &tokens[1].text).no_ca_names = true;
             }
             "alpn" => {
                 bind.alpn = arg(i, "missing ALPN protocol list")?
@@ -965,6 +1048,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                     return Err(ConfigError::new(a.line, a.col, format!("{prefix} : 'id' : custom id has to be > 0")));
                 }
                 bind.id = u32::try_from(value).ok();
+                if listeners > 1 {
+                    return Err(ConfigError::new(a.line, a.col, format!("{prefix} : 'id' can only be used with a single socket")));
+                }
                 i += 1;
             }
             "accept-proxy" => bind.accept_proxy = true,
@@ -1087,7 +1173,31 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
     }
     bind.min_ver = versions.min;
     bind.max_ver = versions.max;
-    Ok(bind)
+    // `str2listener`'s one listener per address and per port, in the order of the list: one
+    // `BindConfig` per element, a range's ports in increasing order. They are pushed onto the
+    // proxy's `binds` by the caller, so `listener_ids` (`alcyon_config::ast`) numbers them one
+    // after the other and the next `bind` line goes on from the last of these.
+    let mut binds = Vec::new();
+    for el in &elements {
+        let mut b = bind.clone();
+        b.addr = el.addr;
+        b.quic = el.quic;
+        b.unix = el.unix.as_ref().map(|p| Box::new(p.clone()));
+        match el.port_end {
+            None => binds.push(b),
+            Some(end) => {
+                let start = el.addr.port();
+                binds.push(b);
+                let first = binds.len() - 1;
+                for port in (start + 1)..=end {
+                    let mut one = binds[first].clone();
+                    one.addr.set_port(port);
+                    binds.push(one);
+                }
+            }
+        }
+    }
+    Ok(binds)
 }
 
 /// `bind_parse_id`: a listener id may be given once in a proxy.
@@ -1099,7 +1209,8 @@ fn check_bind_id(binds: &[BindConfig], bind: &BindConfig, kw: &Token, section: &
             kw.col,
             format!(
                 "'bind {}' in section '{section}' : 'id' : custom id {id} already used by 'bind {}'",
-                bind.addr, other.addr
+                bind.display_addr(),
+                other.display_addr()
             ),
         ));
     }
@@ -1111,22 +1222,23 @@ pub(crate) fn parse_listen_bind(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let bind = parse_bind(tokens, kw, "listen")?;
-    let mut bind = bind;
-    // As a frontend's (`parse_frontend_bind`): `src/cfgparse.c` treats both alike.
-    if bind.quic && !bind.ssl {
-        return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+    let binds = parse_bind(tokens, kw, "listen")?;
+    for mut bind in binds {
+        // As a frontend's (`parse_frontend_bind`): `src/cfgparse.c` treats both alike.
+        if bind.quic && !bind.ssl {
+            return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        }
+        if bind.quic && bind.alpn.is_empty() {
+            bind.alpn.push("h3".to_string());
+        }
+        if !bind.is_unix() && proxy.binds.iter().all(BindConfig::is_unix) {
+            proxy.addr = bind.addr;
+        }
+        check_bind_id(&proxy.binds, &bind, kw, "listen")?;
+        proxy.accept_proxy |= bind.accept_proxy;
+        proxy.accept_proxy_v2 |= bind.accept_proxy_v2;
+        proxy.binds.push(bind);
     }
-    if bind.quic && bind.alpn.is_empty() {
-        bind.alpn.push("h3".to_string());
-    }
-    if proxy.binds.is_empty() {
-        proxy.addr = bind.addr;
-    }
-    check_bind_id(&proxy.binds, &bind, kw, "listen")?;
-    proxy.accept_proxy |= bind.accept_proxy;
-    proxy.accept_proxy_v2 |= bind.accept_proxy_v2;
-    proxy.binds.push(bind);
     Ok(())
 }
 
@@ -1135,21 +1247,23 @@ pub(crate) fn parse_frontend_bind(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let mut bind = parse_bind(tokens, kw, "frontend")?;
-    if fe.bind.is_none() {
-        fe.bind = Some(bind.addr);
-    }
-    fe.accept_proxy |= bind.accept_proxy;
-    fe.accept_proxy_v2 |= bind.accept_proxy_v2;
+    let binds = parse_bind(tokens, kw, "frontend")?;
+    for mut bind in binds {
+        if !bind.is_unix() && fe.bind.is_none() {
+            fe.bind = Some(bind.addr);
+        }
+        fe.accept_proxy |= bind.accept_proxy;
+        fe.accept_proxy_v2 |= bind.accept_proxy_v2;
 
-    if bind.quic && !bind.ssl {
-        return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        if bind.quic && !bind.ssl {
+            return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        }
+        if bind.quic && bind.alpn.is_empty() {
+            bind.alpn.push("h3".to_string());
+        }
+        check_bind_id(&fe.binds, &bind, kw, "frontend")?;
+        fe.binds.push(bind);
     }
-    if bind.quic && bind.alpn.is_empty() {
-        bind.alpn.push("h3".to_string());
-    }
-    check_bind_id(&fe.binds, &bind, kw, "frontend")?;
-    fe.binds.push(bind);
     Ok(())
 }
 
@@ -1187,6 +1301,7 @@ pub(crate) fn parse_option_listen(
         "checkcache" => proxy.checkcache = true,
         "http-keep-alive" => proxy.http_mode = HttpMode::KeepAlive,
         "dontlognull" => proxy.dontlognull = true,
+        "socket-stats" => proxy.socket_stats = true,
         "http-ignore-probes" => proxy.http_ignore_probes = true,
         "h1-case-adjust-bogus-client" => proxy.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => proxy.h1_adjust |= crate::ast::H1_ADJ_SERVER,
@@ -1255,6 +1370,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "dontlognull" {
         fe.dontlognull = true;
+        return Ok(());
+    }
+    if tokens[1].text == "socket-stats" {
+        fe.socket_stats = true;
         return Ok(());
     }
     if tokens[1].text == "http-ignore-probes" {
@@ -1354,6 +1473,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("persist") => proxy.persist = false,
         Some("checkcache") => proxy.checkcache = false,
         Some("dontlognull") => proxy.dontlognull = false,
+        Some("socket-stats") => proxy.socket_stats = false,
         Some("http-ignore-probes") => proxy.http_ignore_probes = false,
         Some("h1-case-adjust-bogus-client") => proxy.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => proxy.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
@@ -1384,6 +1504,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("http-server-close") if fe.http_mode == HttpMode::ServerClose => fe.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if fe.http_mode == HttpMode::Close => fe.http_mode = HttpMode::KeepAlive,
         Some("dontlognull") => fe.dontlognull = false,
+        Some("socket-stats") => fe.socket_stats = false,
         Some("http-ignore-probes") => fe.http_ignore_probes = false,
         Some("h1-case-adjust-bogus-client") => fe.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("http-drop-response-trailers") => fe.h1_adjust &= !crate::ast::H1_DROP_RES_TRAILERS,

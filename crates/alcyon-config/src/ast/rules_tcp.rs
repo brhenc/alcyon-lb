@@ -121,6 +121,10 @@ pub enum TcpResAction {
     Accept,
     Reject,
     SilentDrop,
+    /// Reset the server connection and close the client side at once; the response bytes the
+    /// rule saw are not forwarded but are still counted (`%B`, `bout`). Final: later
+    /// `tcp-response content` rules do not run.
+    Close,
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
