@@ -3956,7 +3956,7 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
     let s = &entry.sess;
     let l = &s.strm.log;
     let term = term_state(entry);
-    let routed = !http || (l.request.is_some() && !matches!(&term, b"PR" | b"LR"));
+    let routed = !http || (l.request.is_some() && (!matches!(&term, b"PR" | b"LR") || s.flags.has(sess_flags::BE_REJECTED)));
     let status = stream_status(s);
     // Classified once for the frontend, backend and server rows.
     let class = crate::statcnt::status_class(status);
@@ -16961,6 +16961,13 @@ impl EngineDispatcher<'_> {
                     // EOF, as the frontend's rules do.
                     entry.sess.reject_client();
                     entry.sess.strm.log.term.get_or_insert(*b"PR");
+                    // No server was ever connected: the response side must not read the closed
+                    // server as a lost response and count a 502 (`SH`); the request ends with
+                    // status 0, a `hrsp_other`.
+                    if let Some(t) = entry.sess.strm.txn.as_mut() {
+                        t.aborted = true;
+                    }
+                    entry.sess.flags.set(sess_flags::BE_REJECTED);
                     proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     entry.sess.cli_state = ScState::Closed;

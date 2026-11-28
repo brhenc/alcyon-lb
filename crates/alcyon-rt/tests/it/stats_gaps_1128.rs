@@ -87,3 +87,16 @@ fn connection_reject_counts() {
     assert_eq!(col(&r, "f", "FRONTEND", "conn_tot"), "3");
     assert_eq!(col(&r, "f", "FRONTEND", "stot"), "0");
 }
+
+const CONTENT_REJECT: &str = "frontend f\n  mode http\n  bind {fe}\n  default_backend be\nbackend be\n  mode http\n  tcp-request content reject\n  server s1 127.0.0.1:1\n";
+
+/// A backend `tcp-request content reject` closes the request with no HTTP status: HAProxy counts it
+/// in `hrsp_other` of the frontend and of the backend, not in `hrsp_5xx`.
+#[test]
+fn backend_content_reject_hrsp() {
+    let r = rows("admin", CONTENT_REJECT, &[b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"]);
+    for (px, sv) in [("be", "BACKEND"), ("f", "FRONTEND")] {
+        assert_eq!(col(&r, px, sv, "hrsp_5xx"), "0", "{px} hrsp_5xx");
+        assert_eq!(col(&r, px, sv, "hrsp_other"), "1", "{px} hrsp_other");
+    }
+}
