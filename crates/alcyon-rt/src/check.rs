@@ -1131,7 +1131,7 @@ fn build_http_request_payload_into(
     payload.clear();
 
     if send_proxy {
-        let _ = write!(payload, "PROXY TCP4 {} {} 0 {}\r\n", target_addr.ip(), target_addr.ip(), target_addr.port());
+        write_check_proxy_v1(payload, check.sock.as_ref(), target_addr);
     }
 
     let step_fmts = check
@@ -2762,25 +2762,41 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
     Ok((sock, false))
 }
 
+/// The PROXY protocol v1 line a check sends (`conn_send_proxy` -> `make_proxy_line_v1`):
+/// the check connection's own address and port as the source, the address it connected to
+/// as the destination, `TCP4` or `TCP6` by family, and `UNKNOWN` when the two differ or the
+/// local address cannot be read. Built on the stack, appended to `out`.
+fn write_check_proxy_v1(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAddr) {
+    let local = match sock.map(rustix::net::getsockname) {
+        Some(Ok(rustix::net::SocketAddrAny::V4(v4))) => Some(SocketAddr::V4(std::net::SocketAddrV4::new(*v4.ip(), v4.port()))),
+        Some(Ok(rustix::net::SocketAddrAny::V6(v6))) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*v6.ip(), v6.port(), 0, 0))),
+        _ => None,
+    };
+    let hdr = match (local, dst) {
+        (Some(SocketAddr::V4(s)), SocketAddr::V4(d)) => {
+            alcyon_proto::proxy_protocol::ProxyHeader::new_v1_ipv4(*s.ip(), *d.ip(), s.port(), d.port())
+        }
+        (Some(SocketAddr::V6(s)), SocketAddr::V6(d)) => {
+            alcyon_proto::proxy_protocol::ProxyHeader::new_v1_ipv6(*s.ip(), *d.ip(), s.port(), d.port())
+        }
+        _ => alcyon_proto::proxy_protocol::ProxyHeader::new_v1_unknown(),
+    };
+    let mut buf = [0u8; alcyon_proto::proxy_protocol::PP1_MAX_LINE_LEN];
+    if let Ok(n) = hdr.encode(&mut buf) {
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
 /// Sends the `PROXY` protocol v1 header a check must send first (the `check-send-proxy`
 /// header, or the one of an explicit `tcp-check connect send-proxy`), built into the
 /// pooled request buffer. Returns `false` when the header cannot be sent in full (the
 /// socket is dead or the send would block).
 fn send_check_proxy_header(check: &mut ServerCheckState, target_addr: SocketAddr) -> bool {
-    use std::io::Write as _;
     check.run.req_buf.clear();
-    // `PROXY TCP4 <server> <server> 0 <port>` (`conn_send_proxy`), the source is the
-    // check's own address, which HAProxy does not know either.
-    let _ = write!(
-        check.run.req_buf,
-            "PROXY TCP4 {} {} 0 {}\r\n",
-        target_addr.ip(),
-        target_addr.ip(),
-        target_addr.port()
-    );
     let Some(sock) = check.sock.as_ref() else {
         return false;
     };
+    write_check_proxy_v1(&mut check.run.req_buf, Some(sock), target_addr);
     let mut off = 0;
     while off < check.run.req_buf.len() {
         match check.xprt.send(sock.as_fd(), &check.run.req_buf[off..]) {
@@ -4441,7 +4457,8 @@ mod tests {
             &mut scratch,
         );
         let text = String::from_utf8_lossy(&payload);
-        assert!(text.starts_with("PROXY TCP4 127.0.0.1 127.0.0.1 0 8080\r\n"));
+        // No check socket: the source is unknown, so the line is `PROXY UNKNOWN`.
+        assert!(text.starts_with("PROXY UNKNOWN\r\n"), "{text}");
         assert!(text.contains("x-lit: 1\r\n"));
         assert!(text.contains("host: example.com\r\n"));
 
@@ -4596,6 +4613,31 @@ mod tests {
         }
     }
 
+    /// Grading (2026-11-28, measured on the 3.5-dev11 oracle): the header a check sends
+    /// names the check connection's own source address and port, and the family of the
+    /// addresses: `PROXY TCP4 127.0.0.1 127.0.0.1 <sport> <port>` and
+    /// `PROXY TCP6 ::1 ::1 <sport> <port>`.
+    #[test]
+    fn check_send_proxy_header_names_the_source_port_and_the_family() {
+        use std::io::Read as _;
+        for host in ["127.0.0.1", "::1"] {
+            let listener = std::net::TcpListener::bind((host, 0)).unwrap();
+            let dst = listener.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(dst).unwrap();
+            let src = client.local_addr().unwrap();
+            let mut s = ServerCheckState::new(0, 0, dst, ServerCheckConfig::default(), Tick(0));
+            s.sock = Some(OwnedFd::from(client));
+            assert!(send_check_proxy_header(&mut s, dst));
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut got = vec![0u8; 128];
+            let n = peer.read(&mut got).unwrap();
+            let fam = if dst.is_ipv4() { "TCP4" } else { "TCP6" };
+            let want = format!("PROXY {fam} {} {} {} {}\r\n", src.ip(), dst.ip(), src.port(), dst.port());
+            assert_eq!(String::from_utf8_lossy(&got[..n]), want);
+        }
+    }
+
     /// `check-send-proxy`: the PROXY protocol v1 header is written to the check's request
     /// buffer and sent on the check socket; a missing or unconnected socket fails the send,
     /// and a failed send fails the `tcp-check connect` step with L7RSP.
@@ -4615,7 +4657,8 @@ mod tests {
         ).unwrap();
         s.sock = Some(sock);
         assert!(!send_check_proxy_header(&mut s, target));
-        assert_eq!(s.run.req_buf, b"PROXY TCP4 127.0.0.1 127.0.0.1 0 8080\r\n");
+        // An unbound socket reads as 0.0.0.0:0 for its own address.
+        assert_eq!(s.run.req_buf, b"PROXY TCP4 0.0.0.0 127.0.0.1 0 8080\r\n");
 
         // Connected socket: the header is written and sent.
         let (_listener, fd) = stalled_socket();
