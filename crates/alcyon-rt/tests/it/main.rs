@@ -322,6 +322,7 @@ mod keepalive_binary;
 mod large_response_latency;
 mod http_response_deny_reply;
 mod http_response_return;
+mod http_response_sc_actions;
 mod last_rule_redirect;
 mod lb_attempt_counters;
 mod lb_chash;

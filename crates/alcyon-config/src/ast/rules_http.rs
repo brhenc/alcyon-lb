@@ -393,6 +393,50 @@ pub enum HttpResAction {
     SetLogLevel(i8),
     /// `set-nice <n>`, as [`HttpReqAction::SetNice`].
     SetNice(i16),
+    /// `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`, as the [`HttpReqAction`]
+    /// variants of the same name, run when the response arrives.
+    TrackSc0 {
+        expr: String,
+        table: Option<String>,
+    },
+    TrackSc1 {
+        expr: String,
+        table: Option<String>,
+    },
+    TrackSc2 {
+        expr: String,
+        table: Option<String>,
+    },
+    /// `sc-inc-gpc0(<sc>)`, as [`HttpReqAction::ScIncGpc0`].
+    ScIncGpc0 {
+        sc: u8,
+    },
+    /// `sc-inc-gpc1(<sc>)`, as [`HttpReqAction::ScIncGpc1`].
+    ScIncGpc1 {
+        sc: u8,
+    },
+    /// `sc-set-gpt0(<sc>) <value>`, as [`HttpReqAction::ScSetGpt0`]: the value is the
+    /// response's own sample (`status`, ...), read when the rule runs.
+    ScSetGpt0 {
+        sc: u8,
+        expr: String,
+    },
+    /// `sc-inc-gpc(<idx>,<sc>)`, `sc-add-gpc(<idx>,<sc>) <value>` and
+    /// `sc-set-gpt(<idx>,<sc>) <value>`, as the [`HttpReqAction`] variants of the same name.
+    ScIncGpc {
+        idx: usize,
+        sc: u8,
+    },
+    ScAddGpc {
+        idx: usize,
+        sc: u8,
+        expr: String,
+    },
+    ScSetGpt {
+        idx: usize,
+        sc: u8,
+        expr: String,
+    },
 }
 
 /// The three kinds of `http-request redirect`.

@@ -555,19 +555,21 @@ impl StickTable {
     pub fn gpc_op(&self, key: &StickKey, create: bool, which: Gpc, op: GpcOp) -> Option<i64> {
         let x = &self.config.extra;
         let f = self.config.flags;
-        // `gpc0`, `gpc1` and `gpt0` of a table that stores the array form are its elements 0 and 1.
+        // `gpc0`, `gpc1` and `gpt0` of a table that stores the array form are its elements 0 and
+        // 1; a stored scalar *rate* keeps the legacy field even without the scalar counter
+        // (`HAProxy` updates `gpc0_rate` from `sc-inc-gpc0` where only it is stored).
         let tag = matches!(op, GpcOp::SetTag(_));
         let which = match which {
-            Gpc::Zero if !(if tag { f.gpt0 } else { f.gpc0 }) => Gpc::Idx(0),
-            Gpc::One if !f.gpc1 => Gpc::Idx(1),
+            Gpc::Zero if !(if tag { f.gpt0 } else { f.gpc0 || x.gpc0_rate_ms.is_some() }) => Gpc::Idx(0),
+            Gpc::One if !(f.gpc1 || x.gpc1_rate_ms.is_some()) => Gpc::Idx(1),
             w => w,
         };
         let stored = match (op, which) {
             (GpcOp::SetTag(_), Gpc::Zero) => f.gpt0,
             (GpcOp::SetTag(_), Gpc::Idx(i)) => i < x.gpt_n,
             (GpcOp::SetTag(_), Gpc::One) => false,
-            (_, Gpc::Zero) => f.gpc0,
-            (_, Gpc::One) => f.gpc1,
+            (_, Gpc::Zero) => f.gpc0 || x.gpc0_rate_ms.is_some(),
+            (_, Gpc::One) => f.gpc1 || x.gpc1_rate_ms.is_some(),
             (_, Gpc::Idx(i)) => i < x.gpc_n,
         };
         if !stored {
@@ -578,29 +580,40 @@ impl StickTable {
         }
         let mut out = 0u64;
         self.update_entry(key, |e| {
-            let (cnt, rate) = match which {
-                Gpc::Zero => (&mut e.gpc0, e.gpc0_rate.as_mut()),
-                Gpc::One => (&mut e.gpc1, e.gpc1_rate.as_mut()),
-                Gpc::Idx(i) => (&mut e.gpc[i], e.gpc_rate.get_mut(i)),
+            // A tag write touches no counter: a table may store `gpt(<n>)` without any `gpc`.
+            if let GpcOp::SetTag(v) = op {
+                match which {
+                    Gpc::Idx(i) => e.gpt[i] = v,
+                    // `One` is no tag: refused above, never here.
+                    Gpc::Zero | Gpc::One => e.gpt0 = v,
+                }
+                out = u64::from(v);
+                return;
+            }
+            let (cnt, rate, counter) = match which {
+                Gpc::Zero => (&mut e.gpc0, e.gpc0_rate.as_mut(), f.gpc0),
+                Gpc::One => (&mut e.gpc1, e.gpc1_rate.as_mut(), f.gpc1),
+                Gpc::Idx(i) => (&mut e.gpc[i], e.gpc_rate.get_mut(i), true),
             };
             match op {
                 GpcOp::Inc | GpcOp::Add(_) => {
                     let n = if let GpcOp::Add(n) = op { n } else { 1 };
-                    *cnt = cnt.saturating_add(n);
-                    if let Some(r) = rate {
+                    if counter {
+                        // The rate first, then the counter, each where the table stores it;
+                        // the value is the counter's.
+                        if let Some(r) = rate {
+                            r.tick(n);
+                        }
+                        *cnt = cnt.saturating_add(n);
+                        out = *cnt;
+                    } else if let Some(r) = rate {
+                        // No stored counter: `HAProxy` returns the rate's current value.
                         r.tick(n);
+                        out = r.rate();
                     }
-                    out = *cnt;
                 }
                 GpcOp::Clr => out = std::mem::take(cnt),
-                GpcOp::SetTag(v) => {
-                    match which {
-                        Gpc::Idx(i) => e.gpt[i] = v,
-                        // `One` is no tag: refused above, never here.
-                        Gpc::Zero | Gpc::One => e.gpt0 = v,
-                    }
-                    out = u64::from(v);
-                }
+                GpcOp::SetTag(_) => unreachable!("handled above"),
             }
         })
         .ok()?;
@@ -997,6 +1010,42 @@ mod tests {
         assert_eq!((e.gpc.clone(), e.gpt.clone()), (vec![1, 3], vec![4, 0]));
         assert_eq!(e.gpc_rate[1].rate(), 3);
         assert_eq!(array.gpc_op(&key, true, Gpc::Idx(2), GpcOp::Inc), None, "past the end");
+        // A stored scalar rate moves without the scalar counter: the rate ticks, the counter
+        // does not, and the value is the rate's current one (`HAProxy`'s `action_inc_gpc0`).
+        let rate_only = StickTable::new(StickTableConfig {
+            key_type: KeyType::Integer,
+            flags: TrackFlags::default(),
+            extra: StickExtra {
+                gpc0_rate_ms: Some(1000),
+                gpc1_rate_ms: Some(1000),
+                ..StickExtra::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(rate_only.gpc_op(&key, true, Gpc::Zero, GpcOp::Inc), Some(1), "the rate's value");
+        assert_eq!(rate_only.gpc_op(&key, true, Gpc::Zero, GpcOp::Add(2)), Some(3), "the rate's value");
+        assert_eq!(rate_only.gpc_op(&key, true, Gpc::One, GpcOp::Inc), Some(1));
+        let e = rate_only.get_entry(&key).unwrap().unwrap();
+        assert_eq!((e.gpc0, e.gpc1), (0, 0), "the counters are not stored");
+        assert_eq!(e.gpc0_rate.as_ref().unwrap().rate(), 3);
+        assert_eq!(e.gpc1_rate.as_ref().unwrap().rate(), 1);
+        // No counter, no rate: nothing happens.
+        assert_eq!(rate_only.gpc_op(&key, true, Gpc::Idx(0), GpcOp::Inc), None);
+    }
+
+    /// A table that stores `gpt(<n>)` and no `gpc` array: the tag write must not index the
+    /// (empty) counter array (`http-response sc-set-gpt(1,0)` on `store gpt(2)` panicked).
+    #[test]
+    fn gpc_op_sets_a_tag_of_a_table_with_no_gpc_array() {
+        let key = StickKey::Integer(1);
+        let tags = StickTable::new(StickTableConfig {
+            key_type: KeyType::Integer,
+            flags: TrackFlags::default(),
+            extra: StickExtra { gpt_n: 2, ..StickExtra::default() },
+            ..Default::default()
+        });
+        assert_eq!(tags.gpc_op(&key, true, Gpc::Idx(1), GpcOp::SetTag(5)), Some(5));
+        assert_eq!(tags.get_entry(&key).unwrap().unwrap().gpt, vec![0, 5]);
     }
 
     /// The conversions measured on `HAProxy` 3.5-dev8-885761-29 (see `tests/stick_key_types.rs`

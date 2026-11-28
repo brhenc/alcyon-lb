@@ -805,6 +805,16 @@ pub(crate) fn parse_sc_counter_action(
     }))
 }
 
+/// The same action on the `http-response` list. Its messages are the ones
+/// [`parse_sc_counter_action`] already gives (the oracle's), so this is that function.
+pub(crate) fn parse_sc_counter_action_oracle(
+    act_str: &str,
+    prefix: &str,
+    act_tok: &Token,
+) -> Result<Option<u8>, ConfigError> {
+    parse_sc_counter_action(act_str, prefix, act_tok)
+}
+
 /// The number of a `track-sc<n>` action, read exactly as `cfg_parse_track_sc_num` does
 /// (`src/cfgparse.c`, 3.5-dev11): `read_uint64` eats decimal digits only, so the empty
 /// suffix is 0 and `-1` is "Wrong"; on overflow it saturates at `u64::MAX`, and the caller
