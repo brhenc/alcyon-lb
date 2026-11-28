@@ -739,7 +739,8 @@ pub(crate) fn parse_backend_tcp_request(
 /// digits saturating at `i64::MAX` on overflow, and with no digits at all the value is 0 and
 /// the scan stops at the first byte; only the byte right after the number is checked, and it
 /// must be `)`, so `(1)x` is valid but `(1` is not. The counter must be below
-/// `tune.stick-counters` (always 3 here: there is no `tune.stick-counters`).
+/// `tune.stick-counters`, and with that at 0 the action is refused outright, before anything
+/// else is parsed ("Cannot use ..., stick-counters are disabled via tune.stick-counters").
 /// `parse_set_gpt` words its errors differently: the word is quoted, the `Expects` names
 /// `sc-set-gpt0` itself, and the limit has no `(tune.stick-counters)`.
 /// `Ok(None)` if `act_str` does not start with `prefix`.
@@ -752,6 +753,10 @@ pub(crate) fn parse_sc_counter_action(
         return Ok(None);
     };
     let err = |m: String| ConfigError::new(act_tok.line, act_tok.col, m);
+    let stk = STICK_COUNTERS.with(std::cell::Cell::get);
+    if stk == 0 {
+        return Err(err(format!("Cannot use '{act_str}', stick-counters are disabled via tune.stick-counters")));
+    }
     let quoted = prefix == "sc-set-gpt0";
     let expects = if quoted {
         format!("invalid stick table track ID '{act_str}'. Expects sc-set-gpt0(<Track ID>)")
@@ -787,17 +792,17 @@ pub(crate) fn parse_sc_counter_action(
     // (the oracle takes `(4294967296)` as counter 0 and a saturated `(-9999...)` too).
     #[allow(clippy::cast_possible_truncation)]
     let val = (if neg { -mag } else { mag }) as i32;
-    match val {
+    // `sc < 0 || sc >= nb`: the ceiling is `tune.stick-counters` (3 by default).
+    if val >= 0 && val < i32::from(stk) {
         // The counter, as `parse_inc_gpc`/`parse_set_gpt` store it (`rule->arg.gpc.sc`).
-        0 => Ok(Some(0)),
-        1 => Ok(Some(1)),
-        2 => Ok(Some(2)),
-        _ => Err(err(if quoted {
-            format!("invalid stick table track ID '{act_str}'. The max allowed ID is 2")
-        } else {
-            "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)".to_string()
-        })),
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        return Ok(Some(val as u8));
     }
+    Err(err(if quoted {
+        format!("invalid stick table track ID '{act_str}'. The max allowed ID is {}", stk - 1)
+    } else {
+        format!("invalid stick table track ID. The max allowed ID is {} (tune.stick-counters)", stk - 1)
+    }))
 }
 
 /// The number of a `track-sc<n>` action, read exactly as `cfg_parse_track_sc_num` does
@@ -821,8 +826,15 @@ pub(crate) fn parse_track_sc_num(suffix: &str) -> Result<u32, String> {
     // number is truncated to 32 bits (the oracle parses `track-sc4294967296` as 0).
     #[allow(clippy::cast_possible_truncation)]
     let num = num as u32;
-    if num >= 3 {
-        return Err(format!("{num} track-sc number exceeding 2 (tune.stick-counters-1) value"));
+    // `cfg_parse_track_sc_num`: `num >= nb` against `tune.stick-counters`, worded
+    // differently when the ceiling is 0.
+    let stk = STICK_COUNTERS.with(std::cell::Cell::get);
+    if num >= u32::from(stk) {
+        return Err(if stk == 0 {
+            format!("{num} track-sc number not usable, stick-counters are disabled by tune.stick-counters")
+        } else {
+            format!("{num} track-sc number exceeding {} (tune.stick-counters-1) value", stk - 1)
+        });
     }
     Ok(num)
 }
@@ -874,6 +886,14 @@ pub(crate) fn parse_gpc_array_action(
     let err = |m: String| ConfigError::new(act_tok.line, act_tok.col, m);
     let add = prefix == "sc-add-gpc";
     let what = if prefix == "sc-set-gpt" { "GPT" } else { "GPC" };
+    // `sc-inc-gpc` and `sc-set-gpt` refuse everything when stick counters are disabled;
+    // `sc-add-gpc` has no such early check, it reports the ceiling as `max allowed ID -1`.
+    let stk = STICK_COUNTERS.with(std::cell::Cell::get);
+    if stk == 0 && !add {
+        return Err(err(format!(
+            "Cannot use '{act_str}', stick-counters are disabled via tune.stick-counters"
+        )));
+    }
     let expects = format!("Expects {prefix}(<{what} ID>,<Track ID>)");
     let Some(args) = rest.strip_prefix('(') else {
         return Err(err(if add {
@@ -901,9 +921,11 @@ pub(crate) fn parse_gpc_array_action(
     };
     debug_assert!(tail.is_empty());
     match after[..sc_digits].parse::<i64>() {
-        Ok(sc) if (0..3).contains(&sc) => Ok(Some((idx, u8::try_from(sc).unwrap_or(0)))),
+        // `sc < 0 || sc >= nb`: the ceiling is `tune.stick-counters` (3 by default).
+        Ok(sc) if (0..stk as i64).contains(&sc) => Ok(Some((idx, sc as u8))),
         _ => Err(err(format!(
-            "invalid stick table track ID '{act_str}'. The max allowed ID is 2{}",
+            "invalid stick table track ID '{act_str}'. The max allowed ID is {}{}",
+            stk as i64 - 1,
             if prefix == "sc-set-gpt" { "" } else { " (tune.stick-counters)" }
         ))),
     }

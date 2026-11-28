@@ -157,6 +157,9 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     clear_userlists();
     warn::reset();
     acl_scope::begin();
+    // `tune.stick-counters` resets to the default for every config, as the process-wide
+    // `global.tune.nb_stk_ctr` starts at `MAX_SESS_STKCTR` for every load.
+    STICK_COUNTERS.with(|c| c.set(3));
     struct EndScope;
     impl Drop for EndScope {
         fn drop(&mut self) {
@@ -680,6 +683,56 @@ thread_local! {
     /// `-dr`: a server whose name does not resolve starts in maintenance instead of failing
     /// the load (`GTUNE_RESOLVE_DONTFAIL`).
     static RESOLVE_DONTFAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// `global.tune.nb_stk_ctr` as of the line being parsed: `tune.stick-counters`, or 3
+    /// (`MAX_SESS_STKCTR`) when the `global` section does not set it. The `track-sc*` and
+    /// `sc-inc-gpc*` / `sc-add-gpc*` / `sc-set-gpt*` rule parsers read it the way `HAProxy`
+    /// reads the global: at the point the rule line is parsed, so a `tune.stick-counters`
+    /// written in a `global` section only binds rules parsed after it. Alcyon implements
+    /// three slots, so only 0..=3 is accepted; `parse_str` resets it to 3.
+    static STICK_COUNTERS: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
+}
+
+/// The whole-word `strtol` the `tune.stick-counters` and `sc-*` parsers rely on, measured
+/// against the oracle: an optional sign, then as many digits as there are; overflow
+/// saturates at `i64::MIN`/`MAX` and then truncates to `i32` the way the `int` there does.
+/// `None` when the word holds no number at all, or when it ends before the word does
+/// (`*error != 0` in `stk_parse_stick_counters` and the action parsers).
+pub(crate) fn strtol_word(word: &str) -> Option<i32> {
+    let (neg, rest) = match word.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => match word.strip_prefix('+') {
+            Some(d) => (false, d),
+            None => (false, word),
+        },
+    };
+    if rest.is_empty() {
+        // No digit: `strtol` reads 0, but only the empty word consumes it (a bare
+        // `tune.stick-counters` is valid and means 0); a sign alone leaves `*error` on it.
+        return (!neg).then_some(0);
+    }
+    if !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `strtol` clamps at `LONG_MIN`/`LONG_MAX` on overflow, sign included.
+    let mut saturated: Option<i64> = None;
+    let mut value: i64 = 0;
+    for b in rest.bytes() {
+        if saturated.is_some() {
+            continue;
+        }
+        match value.checked_mul(10).and_then(|v| v.checked_add(i64::from(b - b'0'))) {
+            Some(v) => value = v,
+            None => saturated = Some(if neg { i64::MIN } else { i64::MAX }),
+        }
+    }
+    let signed = match saturated {
+        Some(clamped) => clamped,
+        None => if neg { -value } else { value },
+    };
+    Some(signed as i32)
 }
 
 /// `-dr` on the command line, for the next [`parse_str`] on this thread.
