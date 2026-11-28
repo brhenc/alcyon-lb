@@ -10455,15 +10455,15 @@ pub(crate) fn connect_addr_with(server: SocketAddr, dst: Option<SocketAddr>, ofs
 /// connects to the proxy, and the server's own address rides in the 16-byte SOCKS4
 /// request the tunnel sends first (`srv_parse_socks4`, `src/server.c`).
 /// The port offset of the server the stream is connected to: read from its slot in its
-/// backend's set, falling back to the slot the log was stamped with, `0` when there is no
-/// slot. It is what `advance` hands the session so the `socks4` request can be rebuilt the
-/// way the connect computed it (`connect_addr`).
+/// backend's set, `0` when there is no slot. It is what `advance` hands the session so the
+/// `socks4` request can be rebuilt the way the connect computed it (`connect_addr`). A
+/// `socks4` handshake starts only once the connect has set `target_server_idx`, and the
+/// release that clears it ends the handshake, so there is no other slot to fall back to.
 #[cold]
 #[inline(never)]
 fn stream_port_ofst(entry: &SessionEntry, proxies: &crate::table::Table) -> i32 {
     entry
         .target_server_idx
-        .or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1))
         .and_then(|i| proxies.get(entry.srv_backend_idx).map(|p| p.srv_set().port_ofst_at(i)))
         .unwrap_or(0)
 }
