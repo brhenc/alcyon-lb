@@ -1084,6 +1084,9 @@ impl CliApplet {
             self.is_done = true;
         } else {
             let msg = crate::cli_unknown::answer(&cli_words(cmd));
+            // `cli_parse_request` answers an unknown command with `cli_msg`, an info message
+            // (`[6]:` under `set severity-output number`, measured).
+            self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
             self.out_buf.extend_from_slice(msg.as_bytes());
             if self.interactive {
                 self.out_buf.extend_from_slice(b"\n> ");
@@ -2450,13 +2453,7 @@ impl CliApplet {
         if msg.is_empty() {
             return;
         }
-        if let Some(fmt) = self.severity_output {
-            let code = crate::syslog::level_code(severity) as usize;
-            self.out_buf.extend_from_slice(match fmt {
-                SeverityOutput::Number => Self::NUMBER_TAGS[code].as_bytes(),
-                SeverityOutput::String => Self::STRING_TAGS[code].as_bytes(),
-            });
-        }
+        self.out_buf.extend_from_slice(self.severity_tag(severity).as_bytes());
         if let Some(end) = msg.as_bytes().iter().rposition(|&b| b != b'\n').map(|i| i + 1) {
             self.out_buf.extend_from_slice(&msg.as_bytes()[..end]);
             self.out_buf.push(b'\n');
@@ -2470,6 +2467,17 @@ impl CliApplet {
         } else {
             self.out_buf.push(b'\n');
             self.is_done = true;
+        }
+    }
+
+    /// The tag `set severity-output` puts before a feedback message of this severity, or
+    /// `""` when the session has no format.
+    fn severity_tag(&self, severity: LogLevel) -> &'static str {
+        let code = crate::syslog::level_code(severity) as usize;
+        match self.severity_output {
+            None => "",
+            Some(SeverityOutput::Number) => Self::NUMBER_TAGS[code],
+            Some(SeverityOutput::String) => Self::STRING_TAGS[code],
         }
     }
 
@@ -2545,7 +2553,7 @@ impl CliApplet {
 
     fn apply_weight(&mut self, ctx: &mut AppletContext, loc: (usize, usize), arg: Option<&str>) {
         let Some(arg) = arg else {
-            self.finish_msg("Require <weight> or <weight%>.");
+            self.finish_err("Require <weight> or <weight%>.");
             return;
         };
         let (p_idx, s_idx) = loc;
@@ -2556,7 +2564,7 @@ impl CliApplet {
                 ctx.proxies[p_idx].set_weight(s_idx, w);
                 self.finish_msg("");
             }
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
         }
     }
 
@@ -2769,7 +2777,7 @@ impl CliApplet {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         match Self::find_server(parts.first().copied().unwrap_or(""), ctx) {
             Ok(loc) => self.apply_weight(ctx, loc, parts.get(1).copied()),
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
         }
     }
 

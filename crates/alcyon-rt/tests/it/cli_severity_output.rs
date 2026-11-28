@@ -119,3 +119,14 @@ fn severity_output_rows_match_oracle() {
         assert_eq!(out, expected, "row {}: got {out:?}, expected {expected:?}", i + 1);
     }
 }
+
+/// Grading rows (measured on the 3.5-dev11 oracle on 2026-11-28): an unknown command's
+/// answer is an info message (`[6]:`, not `[3]:`), and a `set weight` refusal is an error.
+#[test]
+fn unknown_command_is_info_and_set_weight_refusal_is_an_error() {
+    let p = start();
+    let out = cli(&p, "set severity-output number; bogus_cmd");
+    assert!(out.starts_with("\n[6]: Unknown command: 'bogus_cmd'"), "{out:?}");
+    let out = cli(&p, "set severity-output string; set weight be/s1 x");
+    assert_eq!(out, "\n[err]: Empty weight string empty or preceded by garbage\n\n");
+}
