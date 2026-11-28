@@ -3876,12 +3876,12 @@ fn stream_log_data<'a>(entry: &'a SessionEntry, proxies: &'a (impl crate::table:
     let fe = &proxies[proxy_idx];
     let be = proxies.get(entry.backend_idx).filter(|_| proxies.len() > 1).unwrap_or(fe);
     crate::logfmt::LogData {
-        // The server's port offset, by its slot, as the connect applied it.
+        // The server's port offset, by its slot, as the connect applied it. `target_addr` and
+        // `target_server_idx` are set and cleared together, so no other slot is needed here.
         server_addr: entry.sess.bc_dst(|| {
-            let slot = entry
+            entry
                 .target_server_idx
-                .or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1));
-            slot.and_then(|i| proxies.get(entry.srv_backend_idx).map(|p| p.srv_set().port_ofst_at(i)))
+                .and_then(|i| proxies.get(entry.srv_backend_idx).map(|p| p.srv_set().port_ofst_at(i)))
                 .unwrap_or(0)
         }),
         backend_addr: entry.sess.bc_src(),
