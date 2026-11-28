@@ -3,7 +3,12 @@
 
 use super::*;
 
-fn expand_vars(s: &str) -> String {
+/// `env_expand` (`HAProxy` `src/tools.c`): `$VAR` and `${VAR}`, the longest run of
+/// letters, digits and `_` after the `$` (an optional `}` is consumed only when a `{`
+/// was); an unset variable is the empty string. `parse_bind_addr` runs it on every `bind`
+/// address; `stats socket` runs it on its own (`cli_parse_global` runs `str2sa_range` on
+/// the address, which does the same expansion), before the address is classified.
+pub(crate) fn expand_vars(s: &str) -> String {
     let mut out = String::new();
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
