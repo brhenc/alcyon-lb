@@ -335,20 +335,6 @@ fn after_res_gpc_action(act_str: &str, prefix: &str, act_token: &Token) -> Resul
     })
 }
 
-/// `strtol(str, &err, 10)` on the digits of a stick-table track ID: an optional sign, then
-/// decimal digits, and `err` lands where the digits stopped. A value past `long` clamps, as
-/// `strtol` does. A token holds no whitespace, so `strtol`'s leading-space skip is
-/// unreachable. Returns the value and the rest of the string from the first non-digit.
-fn str10(s: &str) -> (i64, &str) {
-    let (sign, s) = match s.as_bytes().first() {
-        Some(b'+') => (1, &s[1..]),
-        Some(b'-') => (-1, &s[1..]),
-        _ => (1, s),
-    };
-    let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-    let mag: i64 = if n == 0 { 0 } else { s[..n].parse().unwrap_or(i64::MAX) };
-    (if sign < 0 { -mag } else { mag }, &s[n..])
-}
 
 /// The legacy single-counter forms of `http-after-response`: `sc-inc-gpc0`, `sc-inc-gpc1`
 /// and `sc-set-gpt0` with an optional `(<track ID>)`. `HAProxy`'s `parse_inc_gpc`/
