@@ -11608,6 +11608,8 @@ fn check_srv_connect(
                     // The first `tcp-response content` evaluation, on the empty response,
                     // where `back_establish` starts the `AN_RES_INSPECT` analyser.
                     if entry.sess.res_inspect_pending() {
+                        // The request the client already sent goes first, as in `HAProxy`.
+                        entry.sess.flush_request_on_connect();
                         res_inspect_pass(entry, proxies, now);
                     }
                     if has_observe {
