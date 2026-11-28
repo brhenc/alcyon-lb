@@ -761,7 +761,10 @@ pub(crate) fn parse_sc_counter_action(
     if b.get(stop) != Some(&b')') {
         return Err(err(expects));
     }
-    let val = if neg { -mag } else { mag };
+    // `rule->arg.gpc.sc` is an `int`: the `long` that `strtol` returns is truncated to 32 bits
+    // (the oracle takes `(4294967296)` as counter 0 and a saturated `(-9999...)` too).
+    #[allow(clippy::cast_possible_truncation)]
+    let val = (if neg { -mag } else { mag }) as i32;
     match val {
         // The counter, as `parse_inc_gpc`/`parse_set_gpt` store it (`rule->arg.gpc.sc`).
         0 => Ok(Some(0)),

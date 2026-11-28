@@ -57,6 +57,11 @@ const ROWS: &[Row] = &[
     Row { rule: "tcp-request content sc-inc-gpc0(01)", expect: None },
     // Only the byte right after the number is checked, so `(1)x` is valid, counter 1.
     Row { rule: "tcp-request content sc-inc-gpc0(1)x", expect: None },
+    // `rule->arg.gpc.sc` and `arg.gpt.sc` are `int`: the `strtol` result (a `long`) is truncated
+    // to 32 bits, so 2^32 is counter 0 and a saturated negative overflow is 0 too.
+    Row { rule: "tcp-request content sc-inc-gpc0(4294967296)", expect: None },
+    Row { rule: "http-request sc-inc-gpc1(-99999999999999999999)", expect: None },
+    Row { rule: "tcp-request content sc-set-gpt0(4294967296) 1", expect: None },
     // `sc-set-gpt0` quotes the word and has no `(tune.stick-counters)` on the limit.
     Row { rule: "tcp-request content sc-set-gpt0(3) 1", expect: Some("invalid stick table track ID 'sc-set-gpt0(3)'. The max allowed ID is 2") },
     Row { rule: "tcp-request content sc-set-gpt0(abc) 1", expect: Some("invalid stick table track ID 'sc-set-gpt0(abc)'. Expects sc-set-gpt0(<Track ID>)") },
