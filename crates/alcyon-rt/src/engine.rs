@@ -15339,7 +15339,7 @@ impl EngineDispatcher<'_> {
                     let be_idx = if entry.backend_idx < proxies.len() { entry.backend_idx } else { entry.proxy_idx };
                     send_proxy_reply(&mut entry.sess, proxies, entry.proxy_idx, be_idx, &raw, None);
                 }
-                ResStop::Return { .. } => {
+                ResStop::Return { status, .. } => {
                     let be_idx = if entry.backend_idx < proxies.len() { entry.backend_idx } else { entry.proxy_idx };
                     let (mut raw, custom) = return_raw;
                     if custom {
@@ -15349,6 +15349,15 @@ impl EngineDispatcher<'_> {
                     entry.sess.strm.log.term = Some(*b"LH");
                     send_proxy_reply(&mut entry.sess, proxies, entry.proxy_idx, be_idx, &raw, None);
                     if let Some(t) = entry.sess.strm.txn.as_mut() {
+                        // `http_action_return` sets `s->txn.http->status` to the rule's
+                        // status before `http_reply_message`, which keeps it: the log reports
+                        // the rule's status, not the status line of an `errorfile` reply,
+                        // whose bytes the client still gets. A rewritten status line (an
+                        // `http-after-response` `set-status`, or the 500 of a reply that does
+                        // not fit) leaves the head's status logged.
+                        if !custom && t.status == reply_head_status(&raw) {
+                            t.status = status;
+                        }
                         t.keeps_srv = srv_complete;
                     }
                 }
@@ -16174,7 +16183,13 @@ impl EngineDispatcher<'_> {
                         // reads `txn.sess_term_state` sees `LR`.
                         sess.strm.log.term.get_or_insert(*b"LR");
                         let body = resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], *status, error_page.as_ref(), content_type.as_ref(), rc.reply.as_deref(), rc.page.as_deref());
-                        // Built in a per-thread buffer that is reused (T437).
+                        // The status line of an `errorfile` reply's own head (0 for a reply
+                        // built from a template), to keep the log at the rule's status after
+                        // the reply goes out (see below).
+                        let raw_status = match &body {
+                            ResolvedErrorBody::Raw(bytes) => reply_head_status(bytes),
+                            ResolvedErrorBody::Custom { .. } => 0,
+                        };
                         crate::reuse::with_bytes(|full_resp| {
                             match body {
                                 ResolvedErrorBody::Raw(bytes) => send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, bytes, step_emit),
@@ -16188,6 +16203,20 @@ impl EngineDispatcher<'_> {
                                 }
                             }
                         });
+                        // `http_action_return` sets `s->txn.http->status` to the rule's status
+                        // before `http_reply_message`, which keeps it (it only fills a status
+                        // still -1): the log and the `status` fetch report the rule's status,
+                        // not the status line of an `errorfile` reply, whose bytes the client
+                        // still gets. A rewritten status line (an `http-after-response`
+                        // `set-status`, or the 500 of a reply that does not fit) leaves the
+                        // head's status logged.
+                        if raw_status != 0 {
+                            if let Some(t) = sess.strm.txn.as_mut() {
+                                if t.status == raw_status {
+                                    t.status = *status;
+                                }
+                            }
+                        }
                         // `http_req_get_intercept_rule` sets `last_entity` once `http_action_return`
                         // returns, so `http-after-response` inside `return` sees nothing, while the
                         // log line sees the rule.
@@ -21031,6 +21060,15 @@ fn builtin_error_page(status: u16) -> Option<&'static [u8]> {
         .iter()
         .find(|(code, _)| *code == status)
         .map(|(_, msg)| msg.as_bytes())
+}
+
+/// The status of a raw reply's own status line, 0 when it has none (an empty `errorfile`):
+/// `status_of_line` on the first line's bytes, no string. The whole reply is not passed:
+/// a status line without reason phrase ends at the line feed, and the second word of the
+/// rest of the head would not parse.
+fn reply_head_status(raw: &[u8]) -> u16 {
+    let line = raw.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    crate::txn::status_of_line(line)
 }
 
 /// What `deny`/`return` will actually send for a given status, once `error_page` (and, for
