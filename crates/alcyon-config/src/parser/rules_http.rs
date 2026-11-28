@@ -325,6 +325,75 @@ fn http_gpc_action(act_str: &str, prefix: &str, act_token: &Token) -> Result<Opt
     })
 }
 
+/// `parse_gpc_array_action` with `http-after-response`'s wording: the same `HAProxy` function
+/// (`parse_inc_gpc`, `parse_add_gpc` and `parse_set_gpt`, `src/stick_table.c`) is called for
+/// the rule list, so only the named rule changes.
+fn after_res_gpc_action(act_str: &str, prefix: &str, act_token: &Token) -> Result<Option<(usize, u8)>, ConfigError> {
+    parse_gpc_array_action(act_str, prefix, act_token).map_err(|mut e| {
+        e.message = format!("error detected while parsing 'http-after-response {act_str}' rule : {}.", e.message);
+        e
+    })
+}
+
+/// `strtol(str, &err, 10)` on the digits of a stick-table track ID: an optional sign, then
+/// decimal digits, and `err` lands where the digits stopped. A value past `long` clamps, as
+/// `strtol` does. A token holds no whitespace, so `strtol`'s leading-space skip is
+/// unreachable. Returns the value and the rest of the string from the first non-digit.
+fn str10(s: &str) -> (i64, &str) {
+    let (sign, s) = match s.as_bytes().first() {
+        Some(b'+') => (1, &s[1..]),
+        Some(b'-') => (-1, &s[1..]),
+        _ => (1, s),
+    };
+    let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let mag: i64 = if n == 0 { 0 } else { s[..n].parse().unwrap_or(i64::MAX) };
+    (if sign < 0 { -mag } else { mag }, &s[n..])
+}
+
+/// The legacy single-counter forms of `http-after-response`: `sc-inc-gpc0`, `sc-inc-gpc1`
+/// and `sc-set-gpt0` with an optional `(<track ID>)`. `HAProxy`'s `parse_inc_gpc`/
+/// `parse_set_gpt` (`src/stick_table.c`) read the ID with `strtol` and name the whole
+/// argument in the error: `sc-inc-gpc0`/`sc-inc-gpc1` as
+/// `invalid stick table track ID. Expects <arg>(<Track ID>)` and, out of range,
+/// `invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)`;
+/// `sc-set-gpt0` as `invalid stick table track ID '<arg>'. Expects sc-set-gpt0(<Track ID>)`
+/// and, out of range, `invalid stick table track ID '<arg>'. The max allowed ID is 2`.
+/// `strtol` reads nothing from `()`, so an empty `()` is 0, and the first non-digit only
+/// has to be the `)`, so `sc-inc-gpc0(3)x` is 3.
+fn after_res_sc_counter(act_str: &str, prefix: &str, act_token: &Token) -> Result<Option<u8>, ConfigError> {
+    if act_str == prefix {
+        return Ok(Some(0));
+    }
+    let Some(rest) = act_str.strip_prefix(prefix) else { return Ok(None) };
+    let line = act_token.line;
+    let col = act_token.col;
+    let gpt0 = prefix == "sc-set-gpt0";
+    let expects = if gpt0 {
+        format!("invalid stick table track ID '{act_str}'. Expects {prefix}(<Track ID>)")
+    } else {
+        format!("invalid stick table track ID. Expects {act_str}(<Track ID>)")
+    };
+    if !rest.starts_with('(') {
+        return Err(ConfigError::new(line, col, expects));
+    }
+    let (val, after) = str10(&rest[1..]);
+    if !after.starts_with(')') {
+        return Err(ConfigError::new(line, col, expects));
+    }
+    if val < 0 || val >= 3 {
+        return Err(ConfigError::new(
+            line,
+            col,
+            if gpt0 {
+                format!("invalid stick table track ID '{act_str}'. The max allowed ID is 2")
+            } else {
+                "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)".to_string()
+            },
+        ));
+    }
+    Ok(Some(val as u8))
+}
+
 /// `set-var`, `set-var-fmt` and `unset-var` without their `(<var-name>)` (`parse_store`).
 fn refuse_bare_var_action(list: &str, act_token: &Token) -> Result<(), ConfigError> {
     let act = act_token.text.as_str();
@@ -1997,6 +2066,30 @@ pub(crate) fn parse_http_after_res_rule(
         // the fall-through below refuses).
         let (level, cond) = parse_set_log_level_arg("http-after-response", tokens, act_token, false)?;
         rules.push(HttpAfterResRule { action: HttpAfterResAction::SetLogLevel(level), cond });
+    } else if let Some(sc) = after_res_sc_counter(act_str, "sc-inc-gpc0", act_token)? {
+        let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc0 { sc }, cond });
+    } else if let Some(sc) = after_res_sc_counter(act_str, "sc-inc-gpc1", act_token)? {
+        let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc1 { sc }, cond });
+    } else if let Some(sc) = after_res_sc_counter(act_str, "sc-set-gpt0", act_token)? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
+        // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt0 { sc, expr }, cond });
+    } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-inc-gpc", act_token)? {
+        let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc { idx, sc }, cond });
+    } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-add-gpc", act_token)? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
+        // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScAddGpc { idx, sc, expr }, cond });
+    } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-set-gpt", act_token)? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
+        // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt { idx, sc, expr }, cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,
