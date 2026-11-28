@@ -4604,11 +4604,7 @@ impl TcpSession {
         let mut head_gone = false;
         if self.srv_state.can_write() && ((window > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()) {
             let r = {
-                let sfd = self
-                    .srv
-                    .as_ref()
-                    .map(AsFd::as_fd)
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+                let sfd = self.srv.as_ref().map(AsFd::as_fd).ok_or(io::ErrorKind::NotConnected)?;
                 match self.srv_xprt.send(sfd, &self.req.readable()[..window]) {
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,
                     r => r?,
