@@ -333,6 +333,7 @@ mod log_stdout_full_pipe;
 mod log_tag_sample;
 mod logfmt;
 mod logfmt_quote_escape;
+mod log_quoted_absent;
 mod logfmt_unknown_fetch;
 mod log_format_arg_refusals;
 mod many_log_lines;
