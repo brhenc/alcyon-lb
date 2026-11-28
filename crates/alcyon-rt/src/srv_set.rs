@@ -415,12 +415,18 @@ impl ServerIdArrays {
             server_pool: pool_cfgs(servers, mode_http),
             server_restored: Vec::new(),
             server_pp_tlv_fmts: pp_tlv_fmts(servers.len(), extras),
-            server_port_ofst: {
-                if servers.iter().any(|s| s.port_ofst != 0) {
-                    servers.iter().map(|s| s.port_ofst).collect()
-                } else {
-                    Vec::new()
+            // `extras.port_ofst` is sparse (server index, offset); the set keeps one per
+            // server, or none when no server of the section has an offset.
+            server_port_ofst: if extras.port_ofst.is_empty() {
+                Vec::new()
+            } else {
+                let mut ofst = vec![0; servers.len()];
+                for &(i, o) in &extras.port_ofst {
+                    if let Some(slot) = ofst.get_mut(i as usize) {
+                        *slot = o;
+                    }
                 }
+                ofst
             },
         }
     }

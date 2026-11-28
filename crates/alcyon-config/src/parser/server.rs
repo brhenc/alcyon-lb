@@ -397,6 +397,9 @@ pub(crate) fn parse_server(
     if let Some(prefix) = redir {
         extras.redir.push((index, prefix.into_boxed_str()));
     }
+    if port_ofst != 0 {
+        extras.port_ofst.push((index, port_ofst));
+    }
     if puid != 0 {
         extras.puid.push((index, puid));
     }
@@ -450,7 +453,6 @@ pub(crate) fn parse_server(
         send_proxy,
         send_proxy_v2,
         check_send_proxy,
-        port_ofst,
         weight,
         maxconn,
         pool: {
