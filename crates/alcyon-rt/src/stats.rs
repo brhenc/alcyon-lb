@@ -916,7 +916,8 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     let stot = proxy.stats.iter().map(|s| s.cum_conn.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>();
     // A connection whose TLS handshake failed is a `conn_tot` but never became a session.
     let failed_hs: u64 = proxy.stats.iter().map(|s| s.ssl_failed_hs.load(std::sync::atomic::Ordering::Relaxed)).sum();
-    r.set("stot", stot.saturating_sub(failed_hs));
+    let denied: u64 = proxy.stats.iter().map(|s| s.denied_conn.load(std::sync::atomic::Ordering::Relaxed)).sum();
+    r.set("stot", stot.saturating_sub(failed_hs).saturating_sub(denied));
     r.set("dreq", proxy.stats.iter().map(|s| s.denied_req.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("dresp", proxy.stats.iter().map(|s| s.denied_resp.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("dcon", proxy.stats.iter().map(|s| s.denied_conn.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
@@ -969,9 +970,10 @@ pub(crate) fn write_listener_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     r.set("smax", li.max_conn.load(rel));
     // `slim` is the `bind` line's `maxconn`, which Alcyon does not take: 0.
     r.set("slim", 0u32);
-    // `stot` and `conn_tot` are the same on the frontend row, so they are here too.
-    let stot = li.cum_conn.load(rel).saturating_sub(li.ssl_failed_hs.load(rel));
-    r.set("stot", stot);
+    // `conn_tot` is every connection the listener saw less its failed handshakes; `stot` also
+    // leaves out those a `tcp-request connection` rule refused.
+    let conn_tot = li.cum_conn.load(rel).saturating_sub(li.ssl_failed_hs.load(rel));
+    r.set("stot", conn_tot.saturating_sub(li.denied_conn.load(rel)));
     r.set("bin", li.req_in.load(rel));
     r.set("bout", li.res_in.load(rel));
     r.set("dreq", li.denied_req.load(rel));
@@ -987,7 +989,7 @@ pub(crate) fn write_listener_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     if legends {
         r.set("addr", &l.addr);
     }
-    r.set("conn_tot", stot);
+    r.set("conn_tot", conn_tot);
     r.set("dses", 0);
     r.set("wrew", 0);
     r.set("eint", li.internal_errors.load(rel));

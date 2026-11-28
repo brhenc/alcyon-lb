@@ -74,3 +74,16 @@ fn server_addr_hidden_below_operator() {
     let oper = rows("operator", SRV_CFG, &[]);
     assert_eq!(col(&oper, "be", "s1", "addr"), "127.0.0.1:1");
 }
+
+const CONN_REJECT: &str = "frontend f\n  mode tcp\n  bind {fe}\n  tcp-request connection reject\n  default_backend be\nbackend be\n  mode tcp\n  server s1 127.0.0.1:1\n";
+
+/// The frontend counts every accepted connection in `conn_tot`, the refused ones included
+/// (`session_accept_fd` bumps `cum_conn`/`cum_sess` before the `tcp-request connection` rules
+/// run, `session.c`), and `dcon` the refusals. `wait_listening` makes the third connection.
+#[test]
+fn connection_reject_counts() {
+    let r = rows("admin", CONN_REJECT, &[b"x\n", b"x\n"]);
+    assert_eq!(col(&r, "f", "FRONTEND", "dcon"), "3");
+    assert_eq!(col(&r, "f", "FRONTEND", "conn_tot"), "3");
+    assert_eq!(col(&r, "f", "FRONTEND", "stot"), "0");
+}

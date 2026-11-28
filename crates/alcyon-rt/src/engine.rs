@@ -8183,6 +8183,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
             }
 
+            // The connection is counted before the `tcp-request connection` rules run, so one
+            // they refuse is a `conn_tot` (`cum_conn`, `listener.c` `listener_accept`) but no
+            // session (`stot` subtracts `denied_conn`). An HTTP/3 request stream (`l_idx` is
+            // `None`) is a stream of its QUIC connection, counted at its admission.
+            if l_idx.is_some() {
+                self.proxies[proxy_idx].counters().cum_conn.fetch_add(1, Ordering::Relaxed);
+                self.proxies[proxy_idx].li_counters(luid).map(|li| li.cum_conn.fetch_add(1, Ordering::Relaxed));
+            }
             // 2. `tcp-request connection` rules, `track-sc*` among them, in rule order.
             let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log };
             let step_emit = self.any_step_log.then_some(&emit_val);
@@ -8241,10 +8249,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             // An HTTP/3 request stream (`l_idx` is `None`) is a stream of its QUIC connection,
             // which `admit_quic_connections` counted as the session: no connection counter.
             if l_idx.is_some() {
-                proxy.counters().cum_conn.fetch_add(1, Ordering::Relaxed);
                 proxy.counters().fe_sess_rate.tick();
                 proxy.counters().fe_conn_rate.tick();
-                proxy.li_counters(luid).map(|li| li.cum_conn.fetch_add(1, Ordering::Relaxed));
             }
             // Once per TCP connection; a QUIC connection is counted by the QUIC listener,
             // not per HTTP/3 request stream (`l_idx` is `None` for those).
