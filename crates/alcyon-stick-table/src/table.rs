@@ -595,25 +595,24 @@ impl StickTable {
                 Gpc::One => (&mut e.gpc1, e.gpc1_rate.as_mut(), f.gpc1),
                 Gpc::Idx(i) => (&mut e.gpc[i], e.gpc_rate.get_mut(i), true),
             };
-            match op {
-                GpcOp::Inc | GpcOp::Add(_) => {
-                    let n = if let GpcOp::Add(n) = op { n } else { 1 };
-                    if counter {
-                        // The rate first, then the counter, each where the table stores it;
-                        // the value is the counter's.
-                        if let Some(r) = rate {
-                            r.tick(n);
-                        }
-                        *cnt = cnt.saturating_add(n);
-                        out = *cnt;
-                    } else if let Some(r) = rate {
-                        // No stored counter: `HAProxy` returns the rate's current value.
-                        r.tick(n);
-                        out = r.rate();
-                    }
+            // The tag write returned above: what is left is `Clr`, `Inc` or `Add`.
+            if matches!(op, GpcOp::Clr) {
+                out = std::mem::take(cnt);
+                return;
+            }
+            let n = if let GpcOp::Add(n) = op { n } else { 1 };
+            if counter {
+                // The rate first, then the counter, each where the table stores it;
+                // the value is the counter's.
+                if let Some(r) = rate {
+                    r.tick(n);
                 }
-                GpcOp::Clr => out = std::mem::take(cnt),
-                GpcOp::SetTag(_) => unreachable!("handled above"),
+                *cnt = cnt.saturating_add(n);
+                out = *cnt;
+            } else if let Some(r) = rate {
+                // No stored counter: `HAProxy` returns the rate's current value.
+                r.tick(n);
+                out = r.rate();
             }
         })
         .ok()?;
