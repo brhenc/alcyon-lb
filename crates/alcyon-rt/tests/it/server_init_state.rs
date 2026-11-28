@@ -513,9 +513,10 @@ fn load_l3_init_state_with_track_refused() {
     );
 }
 
-// The rows above run the binary in a child that the test kills, so no coverage profile
-// comes back from it. These two check the same `fully-down` rows (5, 6) in process: the
-// parse, and the check state the engine builds from it.
+// The rows above run the binary in a child; covercheck did not count its `fully-down`
+// lines from them (11-28, cause not found: the child is stopped with SIGUSR1, which should
+// write its profile). These two check the same rows (5, 6) in process: the parse, and the
+// check state the engine builds from it.
 
 /// Row 5's line: `init-state fully-down` parses to `FullyDown`, and its health 0 is not
 /// kept (`show servers state` prints 0, as for a server with no `init_health` entry).

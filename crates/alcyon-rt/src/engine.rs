@@ -19473,9 +19473,8 @@ fn set_req_header(sess: &mut TcpSession, name: &str, val: &str) {
         // `htx.set_header` reports the message bytes the replaced headers took, in the same
         // pass it rewrites, so the `req.bytes_out` delta needs no second scan. A set that does
         // not fit (or a missing HTX) changes nothing, and leaves no bytes to count.
-        match sess.with_htx_mut(|htx| htx.set_header(name, val)) {
-            Some(Ok(removed)) => bump_req_out(sess, add - removed as i64),
-            None | Some(Err(_)) => {}
+        if let Some(Ok(removed)) = sess.with_htx_mut(|htx| htx.set_header(name, val)) {
+            bump_req_out(sess, add - removed as i64);
         }
         return;
     }
