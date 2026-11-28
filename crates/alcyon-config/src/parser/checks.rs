@@ -1549,6 +1549,7 @@ mod tests {
             ok_status,
             err_status: None,
             tout_status: None,
+            status_code: None,
         };
         let last_rule_is_connect = build_resolved_http_check(
             None,

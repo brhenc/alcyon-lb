@@ -731,7 +731,7 @@ mod in_place {
 
     fn apply(s: &mut HtxSlice<'_>, e: &Edit) -> Result<(), HtxError> {
         match e {
-            Edit::Set(n, v) => s.set_header(n, v),
+            Edit::Set(n, v) => s.set_header(n, v).map(|_| ()),
             Edit::Add(n, v) => s.add_header(n, v),
             Edit::Del(n) => {
                 s.remove_header(n);
