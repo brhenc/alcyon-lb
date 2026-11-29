@@ -135,6 +135,7 @@ mod cli_batch_coverage;
 mod cli_changes_all_workers;
 mod cli_clear_counters;
 mod cli_del_server;
+mod cli_frontend_control;
 mod cli_levels;
 mod cli_get_var;
 mod cli_payload_refill;

@@ -190,6 +190,9 @@ enum Pending {
     /// A command that found the change guard held (P2: it waits, as in `HAProxy`); the
     /// guard's release wakes the connection, and the command runs again.
     Wait(String),
+    /// `disable`/`enable`/`shutdown frontend`: every worker has paused, resumed, or stopped
+    /// the target proxy's listeners; the reply is a single empty line.
+    FrontendControl(Arc<Gather<()>>),
 }
 
 /// What a `show quic` waiting for the workers prints: which connections, and (T569, `alcyon-acks`)
@@ -1040,6 +1043,11 @@ impl CliApplet {
             self.handle_set_severity_output(cmd);
         } else if let Some(rest) = cmd.strip_prefix("set maxconn ") {
             self.handle_set_maxconn(rest.trim(), ctx);
+        } else if cmd.starts_with("disable frontend")
+            || cmd.starts_with("enable frontend")
+            || cmd.starts_with("shutdown frontend")
+        {
+            self.handle_frontend_control(cmd, ctx);
         } else if cmd == "expert-mode" || cmd.starts_with("expert-mode ") {
             // `cli_parse_expert_experimental_mode` (src/cli.c:2254): no argument reports
             // it, `on` sets it and any other word clears it.
@@ -2030,6 +2038,14 @@ impl CliApplet {
                 self.finish_msg(if by_id && !hit { "No such session (use 'show sess')." } else { "" });
                 true
             }
+            Pending::FrontendControl(g) => {
+                let Some(_) = g.take() else {
+                    self.pending = Some(Pending::FrontendControl(g));
+                    return false;
+                };
+                self.finish_msg("");
+                true
+            }
             Pending::Quic(g, filter) => {
                 let Some(per_worker) = g.take() else {
                     self.pending = Some(Pending::Quic(g, filter));
@@ -2353,6 +2369,89 @@ impl CliApplet {
         }
     }
 
+    /// `disable frontend <name>`, `enable frontend <name>` and `shutdown frontend <name>`
+    /// (`cli_parse_disable_frontend`, `cli_parse_enable_frontend` and
+    /// `cli_parse_shutdown_frontend` in `src/proxy.c`): pause, resume, or permanently stop a
+    /// frontend's (a `listen` counts) listeners, reflected as `PAUSED`, `OPEN`, `STOP` in
+    /// `show stat`. Admin-only, enforced by the dispatch; `GLOBAL` and pure backends are not
+    /// frontends.
+    fn handle_frontend_control(&mut self, cmd: &str, ctx: &mut AppletContext) {
+        let (verb, rest) = if cmd.starts_with("disable frontend") {
+            ("disable", &cmd["disable frontend".len()..])
+        } else if cmd.starts_with("enable frontend") {
+            ("enable", &cmd["enable frontend".len()..])
+        } else {
+            ("shutdown", &cmd["shutdown frontend".len()..])
+        };
+        // `cli_find_frontend`: a missing `<name>` is its own error, before the lookup.
+        let name = rest.trim();
+        if name.is_empty() {
+            return self.finish_err("A frontend name is expected.");
+        }
+        // Only frontends and `listen`s: `GLOBAL` and pure backends are not frontends.
+        let Some(p_idx) = ctx.proxies.iter().position(|p| p.has_frontend && p.name == name) else {
+            return self.finish_err("No such frontend.");
+        };
+        let state = ctx.proxies[p_idx].frontend_state.state();
+        // `shutdown` is not blocked by the current state: it only reports when already stopped.
+        if verb == "shutdown" {
+            if state == crate::engine::FrontendState::STOPPED {
+                self.finish_notice("Frontend was already shut down.");
+                return;
+            }
+            self.frontend_stop(p_idx, ctx);
+            return;
+        }
+        if verb == "disable" {
+            if state == crate::engine::FrontendState::STOPPED {
+                self.finish_notice("Frontend was previously shut down, cannot disable.");
+                return;
+            }
+            if state == crate::engine::FrontendState::PAUSED {
+                self.finish_notice("All sockets are already disabled.");
+                return;
+            }
+            // OPEN
+            self.frontend_pause(p_idx, ctx);
+            return;
+        }
+        // `enable`
+        if state == crate::engine::FrontendState::STOPPED {
+            self.finish_err("Frontend was previously shut down, cannot enable.");
+            return;
+        }
+        if state == crate::engine::FrontendState::PAUSED {
+            self.frontend_resume(p_idx, ctx);
+            return;
+        }
+        // OPEN
+        self.finish_notice("All sockets are already enabled.");
+    }
+
+    /// `disable frontend`: mark the proxy paused and ask every worker to pause its listeners.
+    fn frontend_pause(&mut self, p_idx: usize, ctx: &mut AppletContext) {
+        ctx.proxies[p_idx].frontend_state.set(crate::engine::FrontendState::PAUSED);
+        let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::PauseFrontend(p_idx, Arc::clone(&g)));
+        self.pending = Some(Pending::FrontendControl(Arc::clone(&g)));
+    }
+
+    /// `enable frontend`: mark the proxy open and ask every worker to resume its listeners.
+    fn frontend_resume(&mut self, p_idx: usize, ctx: &mut AppletContext) {
+        ctx.proxies[p_idx].frontend_state.set(crate::engine::FrontendState::OPEN);
+        let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::ResumeFrontend(p_idx, Arc::clone(&g)));
+        self.pending = Some(Pending::FrontendControl(Arc::clone(&g)));
+    }
+
+    /// `shutdown frontend`: mark the proxy stopped and ask every worker to stop its listeners.
+    fn frontend_stop(&mut self, p_idx: usize, ctx: &mut AppletContext) {
+        ctx.proxies[p_idx].frontend_state.set(crate::engine::FrontendState::STOPPED);
+        let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::StopFrontend(p_idx, Arc::clone(&g)));
+        self.pending = Some(Pending::FrontendControl(Arc::clone(&g)));
+    }
+
     fn handle_enable_server(&mut self, target: &str, ctx: &mut AppletContext) {
         let Some((px_name, sv_name)) = target.split_once('/') else {
             self.finish_msg("Require 'backend/server'.");
@@ -2508,6 +2607,13 @@ impl CliApplet {
     /// connection's severity tag when armed.
     fn finish_msg(&mut self, msg: &str) {
         self.output_msg(msg, LogLevel::Info);
+        self.close_command();
+    }
+
+    /// A notice (`cli_msg(appctx, LOG_NOTICE, ...)`, e.g. `All sockets are already
+    /// disabled.`): the message with the connection's severity tag when armed.
+    fn finish_notice(&mut self, msg: &str) {
+        self.output_msg(msg, LogLevel::Notice);
         self.close_command();
     }
 
@@ -3185,6 +3291,36 @@ mod rv_d_tests {
         let out = std::str::from_utf8(&applet.out_buf).expect("utf8");
         assert_eq!(out, "Server still has connections attached to it, cannot remove it.\n\n");
         assert_eq!(ctx.proxies[0].srv_set().status_at(0), Some(crate::check::ServerStatus::Maint as u8));
+    }
+
+    /// `disable frontend` parks until every worker has paused its listeners, then answers.
+    #[test]
+    fn frontend_control_waits_for_the_workers_before_answering() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nfrontend f\n  bind 127.0.0.1:8080\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(2).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_frontend_control("disable frontend f", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::FrontendControl(_))), "parked");
+        let p = applet.pending.take().expect("pending");
+        assert!(!applet.resume_pending(p, &mut ctx), "no replies yet");
+        assert!(matches!(&applet.pending, Some(Pending::FrontendControl(_))), "kept pending");
+        let mut gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::PauseFrontend(_, g) = m {
+                gather = Some(g);
+            }
+        }
+        let gather = gather.expect("no PauseFrontend");
+        gather.reply(0, ());
+        gather.reply(1, ());
+        let p = applet.pending.take().expect("counting");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "\n");
+        assert_eq!(proxies[0].frontend_state.state(), crate::engine::FrontendState::PAUSED);
     }
 
     /// P2: a change that finds the guard held waits, as in `HAProxy`, and runs when it is released.
