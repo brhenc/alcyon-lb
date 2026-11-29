@@ -592,12 +592,25 @@ fn indexed_fields<'h>(head: &'h [u8], ix: &'h alcyon_proto::response_head::RspHe
     ix.fields().iter().map(move |f| (f.name(head), f.value(head).trim_ascii()))
 }
 
+/// The head of a `103` an `early-hint` rule queued ahead of a reply the proxy made itself
+/// (a `deny` after the hints): `HAProxy` sends the 103 first, then the reply. `(head, eoh)`.
+fn queued_hint(txn: &HttpTxn, data: &[u8]) -> Option<(usize, usize)> {
+    if !txn.local || !data.starts_with(b"HTTP/1.1 103 ") {
+        return None;
+    }
+    find_eoh(data)
+}
+
 /// [`forward_response`] for any mux the bridge drives (T509), the DATA staged in `scratch`.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, scratch: &mut Vec<u8>, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_proto::response_head::RspHead>) -> bool {
     let id = u64::from(stream_id);
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
+    }
+    while let Some((h, e)) = queued_hint(txn, rep.readable()) {
+        mux.send_interim(id, &rep.readable()[..h]);
+        rep.consume(h + e);
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
@@ -696,6 +709,10 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
 pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_proto::response_head::RspHead>) -> bool {
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
+    }
+    while let Some((h, e)) = queued_hint(txn, rep.readable()) {
+        h2.send_interim(stream_id, &rep.readable()[..h]);
+        rep.consume(h + e);
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);

@@ -510,6 +510,7 @@ pub fn http_req(rules: &[alcyon_config::HttpReqRule], acls: &Acls) -> Vec<Rule> 
                 | HttpReqAction::ReplaceUri { repl, .. } => (None, Some((repl.as_str(), true))),
                 HttpReqAction::SetHeader { fmt, .. }
                 | HttpReqAction::AddHeader { fmt, .. }
+                | HttpReqAction::EarlyHint { fmt, .. }
                 | HttpReqAction::SetPath { fmt }
                 | HttpReqAction::SetPathq { fmt }
                 | HttpReqAction::SetQuery { fmt }

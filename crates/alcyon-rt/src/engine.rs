@@ -1322,6 +1322,33 @@ mod pool_tests {
 /// `proxies[be_idx].servers.at(s_idx)` asks for: plaintext, or TLS with the SNI its
 /// expression gives over this stream. This is where `server ... ssl` reaches the data
 /// path (T113). A TLS session that cannot be set up is a connect failure.
+/// Enable the TCP keepalive on a socket according to the proxy's `option clitcpka`
+/// (an accepted client socket) or `option srvtcpka` (a connection to a server), as
+/// `HAProxy` does in `session_accept_fd` (src/session.c) and `tcp_connect_server`
+/// (src/proto_tcp.c): `SO_KEEPALIVE` is turned on, and `TCP_KEEPCNT`, `TCP_KEEPIDLE`
+/// and `TCP_KEEPINTVL` are each set only when their setting is non-zero. A proxy
+/// without the option makes no `setsockopt` call at all.
+fn set_tcp_keepalive(proxy: &Proxy, fd: &impl AsFd, server: bool) {
+    let (on, cnt, idle, intvl) = if server {
+        (proxy.srvtcpka, proxy.srvtcpka_cnt, proxy.srvtcpka_idle, proxy.srvtcpka_intvl)
+    } else {
+        (proxy.clitcpka, proxy.clitcpka_cnt, proxy.clitcpka_idle, proxy.clitcpka_intvl)
+    };
+    if !on {
+        return;
+    }
+    let _ = rustix::net::sockopt::set_socket_keepalive(fd, true);
+    if cnt != 0 {
+        let _ = rustix::net::sockopt::set_tcp_keepcnt(fd, cnt);
+    }
+    if idle != 0 {
+        let _ = rustix::net::sockopt::set_tcp_keepidle(fd, Duration::from_secs(idle as u64));
+    }
+    if intvl != 0 {
+        let _ = rustix::net::sockopt::set_tcp_keepintvl(fd, Duration::from_secs(intvl as u64));
+    }
+}
+
 fn attach_server_to(
     sess: &mut TcpSession,
     proxies: &crate::table::Table,
@@ -1331,6 +1358,10 @@ fn attach_server_to(
     srv_fd: OwnedFd,
     now: Tick,
 ) {
+    // `option srvtcpka` (src/proto_tcp.c, `tcp_connect_server`): the keepalive options are
+    // set on the freshly connected socket, so a connection later reused from the idle pool
+    // keeps them.
+    set_tcp_keepalive(&proxies[be_idx], &srv_fd, true);
     let tls = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i)));
     // `proto h2`: h2 from the first byte, over TLS whatever ALPN selects (T540).
     let h2 = s_idx.is_some_and(|i| proxies.get(be_idx).is_some_and(|p| p.ids.server_pool(i).h2));
@@ -1715,7 +1746,7 @@ pub struct ProxyStats {
 impl Proxy {
     /// The proxy's transaction counters, made when first needed.
     pub fn txn_counters(&self) -> &crate::statcnt::ProxyCounters {
-        self.ids.tc.get_or_init(|| Arc::new(crate::statcnt::ProxyCounters::new(self.srv_set().len())))
+        self.ids.tc.get_or_init(|| Arc::new(crate::statcnt::ProxyCounters::new(self.srv_set().base_len())))
     }
 }
 
@@ -1779,9 +1810,9 @@ pub struct ProxyIdInfo {
     /// FIN) -- `apply_fin_timeouts` reads it off the frontend and the backend after a pass
     /// that re-armed such a side. Here, in the box, because `Proxy` is held to its size.
     pub fin_ms: [u32; 2],
-    /// The transaction counters `show stat` prints (T165), made on first use. Here, in the
-    /// box, because `Proxy` is held to its size.
-    pub tc: std::sync::OnceLock<Arc<crate::statcnt::ProxyCounters>>,
+    /// The transaction counters `show stat` prints (T165), made on first use and shared by
+    /// every clone of this proxy. Here, in the box, because `Proxy` is held to its size.
+    pub tc: Arc<std::sync::OnceLock<Arc<crate::statcnt::ProxyCounters>>>,
     /// `tune.alcyon.counters per-thread` (T582): the per-thread counter rows of every proxy,
     /// one table shared by all of them; `None` under `shared`.
     pub rows: Option<Arc<crate::statcnt::CounterTable>>,
@@ -2067,6 +2098,9 @@ pub struct Proxy {
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing and neither logged nor counted (T272).
     pub ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on a plain HTTP/1
+    /// listener; a preface is answered with `405` instead. Set at load; read only.
+    pub disable_h2_upgrade: bool,
     /// `option dontlog-normal`, `option log-separate-errors`, `option logasap`: the
     /// `alcyon_config::LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -2111,6 +2145,20 @@ pub struct Proxy {
     pub chash: Arc<crate::lb::ChashRing>,
     /// `balance roundrobin`'s weighted order, shared by the workers.
     pub fwrr: Arc<crate::lb::Fwrr>,
+    /// `option clitcpka` (frontend/listen): `SO_KEEPALIVE` and the `clitcpka-*` settings on
+    /// every accepted client connection. Set once at load; read when the connection is
+    /// accepted. A frontend without the option makes no extra `setsockopt` call.
+    pub clitcpka: bool,
+    pub clitcpka_cnt: u32,
+    pub clitcpka_idle: u32,
+    pub clitcpka_intvl: u32,
+    /// `option srvtcpka` (backend/listen): `SO_KEEPALIVE` and the `srvtcpka-*` settings on
+    /// every connection to a server. Set once at load; read when the server connection is
+    /// opened. A backend without the option makes no extra `setsockopt` call.
+    pub srvtcpka: bool,
+    pub srvtcpka_cnt: u32,
+    pub srvtcpka_idle: u32,
+    pub srvtcpka_intvl: u32,
 }
 
 impl Proxy {
@@ -5734,6 +5782,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         log_format: compile_log_format(listen.log_format.as_ref(), listen.mode == Mode::Http),
         dont_log_null: listen.dontlognull,
         ignore_probes: listen.http_ignore_probes,
+        disable_h2_upgrade: listen.disable_h2_upgrade,
         log_opts: listen.log_opts,
         log_steps: listen.log_steps,
         any_log_profile: false,
@@ -5750,6 +5799,14 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         hash_preserve_affinity: listen.hash_preserve_affinity.unwrap_or_default(),
         chash: Arc::new(crate::lb::ChashRing::new(listen.balance_uri)),
         fwrr: Arc::default(),
+        clitcpka: listen.clitcpka,
+        clitcpka_cnt: listen.clitcpka_cnt,
+        clitcpka_idle: listen.clitcpka_idle,
+        clitcpka_intvl: listen.clitcpka_intvl,
+        srvtcpka: listen.srvtcpka,
+        srvtcpka_cnt: listen.srvtcpka_cnt,
+        srvtcpka_idle: listen.srvtcpka_idle,
+        srvtcpka_intvl: listen.srvtcpka_intvl,
     })
 }
 
@@ -5934,6 +5991,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         log_format: compile_log_format(fe.log_format.as_ref(), fe.mode == Mode::Http),
         dont_log_null: fe.dontlognull,
         ignore_probes: fe.http_ignore_probes,
+        disable_h2_upgrade: fe.disable_h2_upgrade,
         log_opts: fe.log_opts,
         log_steps: fe.log_steps,
         any_log_profile: false,
@@ -5950,6 +6008,16 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         hash_preserve_affinity: alcyon_config::HashPreserveAffinity::default(),
         chash: Arc::default(),
         fwrr: Arc::default(),
+        clitcpka: fe.clitcpka,
+        clitcpka_cnt: fe.clitcpka_cnt,
+        clitcpka_idle: fe.clitcpka_idle,
+        clitcpka_intvl: fe.clitcpka_intvl,
+        // A frontend makes no server connection: `srvtcpka` belongs to the backend it routes
+        // to, so the frontend's copy is always unset.
+        srvtcpka: false,
+        srvtcpka_cnt: 0,
+        srvtcpka_idle: 0,
+        srvtcpka_intvl: 0,
     })
 }
 
@@ -6090,6 +6158,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         extra_log: None,
         dont_log_null: false,
         ignore_probes: false,
+        disable_h2_upgrade: false,
         log_opts: 0,
         log_steps: be.log_steps,
         any_log_profile: false,
@@ -6105,6 +6174,16 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         hash_preserve_affinity: be.hash_preserve_affinity.unwrap_or_default(),
         chash: Arc::new(crate::lb::ChashRing::new(be.balance_uri)),
         fwrr: Arc::default(),
+        srvtcpka: be.srvtcpka,
+        srvtcpka_cnt: be.srvtcpka_cnt,
+        srvtcpka_idle: be.srvtcpka_idle,
+        srvtcpka_intvl: be.srvtcpka_intvl,
+        // A backend makes no accepted client connection: `clitcpka` belongs to the frontend
+        // that routes to it, so the backend's copy is always unset.
+        clitcpka: false,
+        clitcpka_cnt: 0,
+        clitcpka_idle: 0,
+        clitcpka_intvl: 0,
     })
 }
 
@@ -8253,6 +8332,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 break;
             };
             crate::globalconn::note_accept();
+            // `option clitcpka` (src/session.c, `session_accept_fd`): the keepalive options are
+            // set on the freshly accepted client socket; a frontend without the option makes no
+            // `setsockopt` call. UNIX sockets have no keepalive.
+            if !UNIX {
+                set_tcp_keepalive(&self.proxies[proxy_idx], &cli_fd, false);
+            }
             if UNIX {
                 self.admit_connection_impl::<true>(proxy_idx, Some(l_idx), cli_fd, None, None, None);
             } else {
@@ -10702,6 +10787,7 @@ fn init_client_session(
     sess.h2_flood_config = global_h2_flood_config;
     let fe = &proxies[proxy_idx];
     sess.accept_unsafe_request = fe.stats_config.accept_unsafe_request;
+    sess.flags.set_to(sess_flags::H2_UPGRADE_DISABLED, fe.disable_h2_upgrade);
     sess.http_request_ms = fe.stats_config.raw_timeouts.http_request.map_or(0, millis_to_u32);
     sess.keep_alive_ms = fe.stats_config.raw_timeouts.http_keep_alive.map_or(0, millis_to_u32);
     sess.flags.set_to(sess_flags::CLOSE_CLIENT, client_close(proxies, proxy_idx));
@@ -10970,6 +11056,7 @@ fn clear_one(p: &Proxy) {
         c.be.clear();
         c.srv.iter().for_each(crate::statcnt::TxnCounters::clear);
     }
+    p.srv_set().clear_added_counters();
     // The per-thread rows: each owner zeroes its own (T582).
     if let Some(t) = p.ids.rows.as_deref() {
         t.clear(p.id as usize, true);
@@ -10982,8 +11069,8 @@ fn clear_one(p: &Proxy) {
 /// `srv_stats_clear_extra_counters` in `HAProxy`).
 pub fn clear_server_counters(p: &Proxy, idx: usize) {
     p.srv_set().retr_remove(idx);
-    if let Some(c) = p.ids.tc.get() {
-        c.srv.get(idx).map(crate::statcnt::TxnCounters::clear);
+    if let Some(c) = p.srv_counters_if_init(idx) {
+        c.clear();
     }
     // The per-thread rows: each owner zeroes its own (T582), the readers count it as zero.
     if let Some(t) = p.ids.rows.as_deref() {
@@ -11000,6 +11087,7 @@ pub fn clear_proxy_maxima(proxies: &crate::table::Table) {
             c.be.clear_max();
             c.srv.iter().for_each(crate::statcnt::TxnCounters::clear_max);
         }
+        p.srv_set().clear_added_counters_max();
         if let Some(t) = p.ids.rows.as_deref() {
             t.clear(p.id as usize, false);
         }
@@ -14521,7 +14609,7 @@ impl EngineDispatcher<'_> {
             if let Some(be) = counted_backend(entry).and_then(|i| self.proxies.get(i)) {
                 be.txn_counters().be.hot.eint.fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(srv) = entry.target_server_idx.and_then(|i| self.proxies.get(entry.srv_backend_idx)?.txn_counters().srv.get(i)) {
+            if let Some(srv) = entry.target_server_idx.and_then(|i| self.proxies.get(entry.srv_backend_idx)?.srv_counters(i)) {
                 srv.hot.eint.fetch_add(1, Ordering::Relaxed);
             }
             let client = entry.sess.client_addr.map_or_else(String::new, |a| format!(", client {a}"));
@@ -17258,6 +17346,62 @@ impl EngineDispatcher<'_> {
                         });
                         if !fits && STRICT_MODE.get() {
                             return Err(500);
+                        }
+                    }
+                    alcyon_config::HttpReqAction::EarlyHint { name, .. } => {
+                        // A `103 Early Hints` interim response, sent to the client while the
+                        // request is still being processed. HTTP/1.0 never gets one (HTTP/1.1
+                        // and HTTP/2 do). A run of unconditional `early-hint` rules shares one
+                        // 103; the run ends (and the 103 goes out) at the next rule that is not
+                        // an unconditional `early-hint`.
+                        let is_h2 = sess.is_h2();
+                        // Start the 103 for this run (the status line goes out once). As in
+                        // `HAProxy`'s `http_early_hint_start`, the transaction's status is 103
+                        // while a run is open, and goes back to 0 when the run ends. HTTP/1.0
+                        // (and a session without a request yet) gets no 103.
+                        let started = match sess.strm.txn.as_mut() {
+                            Some(txn) if is_h2 || txn.req_http11 => {
+                                let started = txn.status != 103;
+                                txn.status = 103;
+                                started
+                            }
+                            _ => continue,
+                        };
+                        if started {
+                            sess.rep.put(b"HTTP/1.1 103 Early Hints\r\n");
+                        }
+                        // Add this rule's header to the 103.
+                        crate::reuse::with_string(|val| {
+                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(sess), registry, sess, proxies));
+                            sess.rep.put(name.as_bytes());
+                            sess.rep.put(b": ");
+                            sess.rep.put(val.as_bytes());
+                            sess.rep.put(b"\r\n");
+                        });
+                        // Does the run continue? (the next rule is an unconditional
+                        // `early-hint` in the same rule list)
+                        let continues = rules.get(rule_idx + 1).is_some_and(|next| {
+                            matches!(&next.action, alcyon_config::HttpReqAction::EarlyHint { .. }) && next.cond.is_none()
+                        });
+                        if !continues {
+                            // Terminate the 103 head (the empty line) so the client can parse it.
+                            sess.rep.put(b"\r\n");
+                            if let Some(txn) = sess.strm.txn.as_mut() {
+                                // The run is over: rules after it set their own status (a deny).
+                                txn.status = 0;
+                                if is_h2 && txn.rsp == MsgState::Waiting {
+                                    // HTTP/2: the 103 stays in `rep` and the owner pass forwards
+                                    // it as an interim HEADERS (`forward_response`); a later 103
+                                    // and the final response follow it in `rep`.
+                                    txn.rsp = MsgState::head(crate::txn::Framing::None);
+                                    txn.rsp_interim = true;
+                                }
+                            }
+                            if !is_h2 {
+                                // HTTP/1: send the 103 to the client now, before any later
+                                // rule (e.g. `deny`) clears `rep`.
+                                sess.flush_early_hint();
+                            }
                         }
                     }
                     alcyon_config::HttpReqAction::DelHeader { name } => {

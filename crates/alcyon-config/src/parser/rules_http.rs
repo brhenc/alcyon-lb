@@ -781,6 +781,22 @@ fn parse_http_req_rule_at(
             HttpReqAction::AddHeader { name, fmt }
         };
         rules.push(HttpReqRule { action, cond, line: 0 });
+    } else if act_str == "early-hint" {
+        if tokens.len() < 4 {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                "error detected while parsing 'http-request early-hint' rule : expects exactly 2 arguments.",
+            ));
+        }
+        let name = tokens[2].text.clone();
+        let fmt = tokens[3].text.clone();
+        let cond = expect_cond_in("http-request", tokens, 4, act_token)?;
+        rules.push(HttpReqRule {
+            action: HttpReqAction::EarlyHint { name, fmt },
+            cond,
+            line: 0,
+        });
     } else if act_str == "del-header" {
         if tokens.len() < 3 {
             return Err(ConfigError::new(
