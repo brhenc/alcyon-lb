@@ -426,3 +426,45 @@ fn tls_relative_crt() {
     let mut child = start_cfg(&cfg_path, &root.join("elsewhere"), fe);
     common::stop(&mut child);
 }
+
+/// Sends one command on the stats socket at `cli` and returns the answer.
+fn cli_cmd(cli: SocketAddr, cmd: &str) -> String {
+    let mut c = TcpStream::connect(cli).expect("connect cli");
+    c.set_read_timeout(Some(Duration::from_secs(2))).expect("read timeout");
+    c.write_all(format!("{cmd}\n").as_bytes()).expect("write");
+    let mut out = String::new();
+    let _ = c.read_to_string(&mut out);
+    out
+}
+
+/// Without `default-path` (mode `current`), a relative ACL file keeps the name it is written
+/// with: `show acl` lists it as `paths.lst` and the CLI finds it by that name, as 3.5-dev11
+/// does (it lists `0 (paths.lst) pattern loaded from file 'paths.lst' ...`).
+#[test]
+fn current_mode_keeps_the_written_acl_name() {
+    let (_dir, root) = build_layout();
+    let fe = common::reserve_addr();
+    let cli = common::reserve_addr();
+    let cfg = format!(
+        "global\n\
+         thread-groups 1\n\
+         stats socket ipv4@{cli} level admin\n\
+         defaults\n\
+         mode http\n\
+         timeout client 2s\n\
+         timeout server 2s\n\
+         timeout connect 2s\n\
+         frontend f\n\
+         bind {fe}\n\
+         acl ok path -f paths.lst\n\
+         http-request return status 200 content-type text/plain string ok if ok\n",
+    );
+    let cfg_path = root.join("pkg/conf").join("cur.cfg");
+    std::fs::write(&cfg_path, cfg).expect("write");
+    let mut child = start_cfg(&cfg_path, &root.join("pkg/files"), fe);
+    let shown = cli_cmd(cli, "show acl");
+    assert!(shown.contains("0 (paths.lst) pattern loaded from file 'paths.lst'"), "show acl: {shown}");
+    let entries = cli_cmd(cli, "show acl paths.lst");
+    assert!(entries.contains("/allowed"), "show acl paths.lst: {entries}");
+    common::stop(&mut child);
+}

@@ -55,7 +55,14 @@ impl DefaultPath {
     /// or `virt@`) are returned unchanged. For `file@`/`opt@` the file after the prefix is
     /// resolved and the prefix is kept.
     pub fn resolve(&self, path: &str, file: &str, cwd: &Path) -> String {
-        if path.starts_with('/') || path.starts_with('@') || path.starts_with("virt@") {
+        // `current` (the default) is the working directory, which a relative path already
+        // reads from: the path stays as written, so the name `show acl`/`show map` print and
+        // the CLI finds a file by is the one in the configuration, as in HAProxy.
+        if self.mode == DefaultPathMode::Current
+            || path.starts_with('/')
+            || path.starts_with('@')
+            || path.starts_with("virt@")
+        {
             return path.to_string();
         }
         if let Some(rest) = path.strip_prefix("file@").or_else(|| path.strip_prefix("opt@")) {
@@ -235,7 +242,8 @@ mod tests {
     #[test]
     fn resolve_current() {
         let dp = DefaultPath::default();
-        assert_eq!(dp.resolve("pkg/files/paths.lst", "/d/pkg/conf/mode.cfg", &p("/d")), "/d/pkg/files/paths.lst");
+        // The path stays as written: the working directory is where it is read from.
+        assert_eq!(dp.resolve("pkg/files/paths.lst", "/d/pkg/conf/mode.cfg", &p("/d")), "pkg/files/paths.lst");
     }
 
     #[test]
@@ -249,6 +257,11 @@ mod tests {
         assert_eq!(dp.resolve("opt@e503.http", "/d/pkg/conf/mode.cfg", &p("/elsewhere")), "opt@/d/pkg/conf/e503.http");
         // An absolute file part is not affected.
         assert_eq!(dp.resolve("file@/abs/m.map", "/d/pkg/conf/mode.cfg", &p("/elsewhere")), "file@/abs/m.map");
+    }
+
+    #[test]
+    fn base_for_current_is_the_working_directory() {
+        assert_eq!(DefaultPath::default().base_for("/d/pkg/conf/mode.cfg", &p("/d")), p("/d"));
     }
 
     #[test]
