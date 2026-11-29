@@ -682,6 +682,14 @@ fn main() {
         alcyon_config::env::set_file(&config_files[0].display().to_string());
     }
     alcyon_config::set_resolve_dontfail(opts.ignore_resolve_fail);
+    // Set up the `default-path` context: the file starts of the merged configuration and the
+    // working directory (after any `-C`), so the relative paths named in the configuration are
+    // resolved against the right base when they are read. Alcyon does not `chdir()`, so every
+    // read site resolves the path itself.
+    alcyon_config::set_path_ctx(
+        Some(config_starts.iter().map(|(l, p)| (*l as usize, p.clone())).collect()),
+        std::env::current_dir().ok(),
+    );
     let parsed = alcyon_config::parse_str(&combined_config);
     for name in ["HAPROXY_HTTP_LOG_FMT", "HAPROXY_HTTP_CLF_LOG_FMT", "HAPROXY_HTTPS_LOG_FMT", "HAPROXY_TCP_LOG_FMT", "HAPROXY_TCP_CLF_LOG_FMT"] {
         std::env::remove_var(name);
@@ -937,6 +945,15 @@ fn main() {
     alcyon_sample::patref::scan_config(&combined_config, &|line| {
         let (file, l) = locate(&config_starts, line);
         (file.to_string(), l)
+    }, &|path, line| {
+        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
+        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
+        // sees the resolved path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let (file, _) = locate(&config_starts, line);
+        config.global.as_ref()
+            .map(|g| g.default_path.resolve(path, &file, &cwd))
+            .unwrap_or_else(|| path.to_string())
     });
 
     // 10. Enforce memory limits if requested (-m <megabytes>): a budget for `maxconn`
