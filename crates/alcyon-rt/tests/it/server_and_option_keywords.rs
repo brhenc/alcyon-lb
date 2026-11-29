@@ -362,7 +362,7 @@ fn option_redispatch_in_defaults_is_inherited() {
 /// An option that changes what reaches the server is refused rather than ignored.
 /// `HAProxy` 3.5-dev8 accepts `option allbackups` in a backend and sends traffic to all the
 /// backup servers; Alcyon does not. (`option forwarded` was the example until T124 implemented
-/// it, `http-drop-request-trailers` until T381, `srvtcpka` until this option was implemented.) A
+/// it, `http-drop-request-trailers` until T381, `srvtcpka` and `tcpka` until TCPKA.) A
 /// tuning option is accepted with a warning.
 #[test]
 fn alcyon_c_refuses_an_option_it_cannot_honour_and_warns_about_tuning() {
@@ -370,7 +370,7 @@ fn alcyon_c_refuses_an_option_it_cannot_honour_and_warns_about_tuning() {
     assert_ne!(code, Some(0), "`option allbackups` was accepted and would do nothing:\n{text}");
     assert!(text.contains("allbackups"), "{text}");
 
-    let (code, text) = check("tcpka.cfg", &format!("{DEFAULTS}backend b\n  option tcpka\n  server s1 127.0.0.1:8080\n"));
+    let (code, text) = check("smartconnect.cfg", &format!("{DEFAULTS}backend b\n  option tcp-smart-connect\n  server s1 127.0.0.1:8080\n"));
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("warning") && text.contains("tcpka"), "{text}");
+    assert!(text.contains("warning") && text.contains("tcp-smart-connect"), "{text}");
 }

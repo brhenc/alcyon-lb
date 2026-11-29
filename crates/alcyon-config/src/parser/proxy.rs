@@ -1420,6 +1420,8 @@ pub(crate) fn parse_option_listen(
         "tcp-check" => proxy.tcp_check = true,
         "clitcpka" => proxy.clitcpka = true,
         "srvtcpka" => proxy.srvtcpka = true,
+        // `option tcpka`: both sides, as this section has both capabilities.
+        "tcpka" => (proxy.clitcpka, proxy.srvtcpka) = (true, true),
         _ => {
             parse_proto_check_option(&mut proxy.proto_check, tokens, kw)?;
         }
@@ -1444,7 +1446,8 @@ pub(crate) fn parse_option_frontend(
     if !check_option(OptSection::Frontend, tokens, kw)? {
         return Ok(());
     }
-    if tokens[1].text == "clitcpka" {
+    // `option tcpka` in a frontend: the client side only (`PR_CAP_FE`).
+    if tokens[1].text == "clitcpka" || tokens[1].text == "tcpka" {
         fe.clitcpka = true;
         return Ok(());
     }
@@ -1557,6 +1560,8 @@ pub(crate) fn parse_option_backend(
         }
         "tcp-check" => be.tcp_check = true,
         "srvtcpka" => be.srvtcpka = true,
+        // `option tcpka` in a backend: the server side only (`PR_CAP_BE`).
+        "tcpka" => be.srvtcpka = true,
         _ => {
             parse_proto_check_option(&mut be.proto_check, tokens, kw)?;
         }
@@ -1595,6 +1600,8 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("accept-unsafe-violations-in-http-response") => proxy.stats.accept_unsafe_response = false,
         Some("log-health-checks") => proxy.log_health_checks = false,
         Some("forwarded") => proxy.forwarded = None,
+        Some("clitcpka") => proxy.clitcpka = false,
+        Some("srvtcpka") => proxy.srvtcpka = false,
         _ => {}
     }
     Ok(())
@@ -1621,6 +1628,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("h1-case-adjust-bogus-client") => fe.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("http-drop-response-trailers") => fe.h1_adjust &= !crate::ast::H1_DROP_RES_TRAILERS,
         Some(n @ ("dontlog-normal" | "log-separate-errors" | "logasap")) => fe.log_opts &= !crate::ast::log_opt_bit(n),
+        Some("clitcpka") => fe.clitcpka = false,
         _ => {}
     }
     Ok(())
@@ -1648,6 +1656,7 @@ pub(crate) fn parse_no_backend(be: &mut BackendSection, tokens: &[Token], kw: &T
         Some("log-health-checks") => be.log_health_checks = false,
         Some("forwarded") => be.forwarded = None,
         Some("accept-unsafe-violations-in-http-response") => be.stats.accept_unsafe_response = false,
+        Some("srvtcpka") => be.srvtcpka = false,
         _ => {}
     }
     Ok(())
@@ -1777,25 +1786,40 @@ fn parse_tcpka_cnt_value(tokens: &[Token], kw: &Token) -> Result<u32, ConfigErro
             format!("'{}' expects an integer value", kw.text),
         ));
     }
-    // A keepalive count is written in decimal in every valid config. HAProxy reads it with
-    // `strtol(..., 0)` (also accepting hex/octal), but a non-decimal count is never a valid
-    // keepalive setting, so reject it with the same "unexpected character" message HAProxy
-    // emits for a trailing non-digit.
+    // `strtol(args[1], &res, 0)` stored in an `unsigned int`: an optional sign, then `0x`/`0X`
+    // for hex, a leading `0` for octal, decimal otherwise. The first character the base does not
+    // take is the one the error names.
     let text = &tokens[1].text;
-    let mut v: u32 = 0;
-    for c in text.chars() {
-        match c {
-            '0'..='9' => v = v.saturating_mul(10).saturating_add((c as u32) - ('0' as u32)),
-            _ => return Err(ConfigError::new(
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let neg = match bytes.first() {
+        Some(b'-') => { i = 1; true }
+        Some(b'+') => { i = 1; false }
+        _ => false,
+    };
+    let radix = if bytes.get(i) == Some(&b'0') && matches!(bytes.get(i + 1), Some(b'x' | b'X')) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        i += 2;
+        16
+    } else if bytes.get(i) == Some(&b'0') {
+        8
+    } else {
+        10
+    };
+    let mut v: u64 = 0;
+    for c in text[i..].chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return Err(ConfigError::new(
                 kw.line,
                 kw.col,
-                format!(
-                    "'{}' : unexpected character '{}' in integer value '{}'",
-                    kw.text, c, text
-                ),
-            )),
-        }
+                format!("'{}' : unexpected character '{}' in integer value '{}'", kw.text, c, text),
+            ));
+        };
+        v = v.saturating_mul(u64::from(radix)).saturating_add(u64::from(d));
     }
+    // `strtol` saturates at `LONG_MAX`; the store keeps the low 32 bits.
+    let v = v.min(i64::MAX as u64) as i64;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let v = (if neg { v.wrapping_neg() } else { v }) as u32;
     Ok(v)
 }
 

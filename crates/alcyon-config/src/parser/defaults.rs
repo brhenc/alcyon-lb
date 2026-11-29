@@ -287,6 +287,8 @@ pub(crate) fn parse_option_defaults(
         "tcp-check" => defaults.tcp_check = true,
         "clitcpka" => defaults.clitcpka = true,
         "srvtcpka" => defaults.srvtcpka = true,
+        // `option tcpka`: both sides, as this section has both capabilities.
+        "tcpka" => (defaults.clitcpka, defaults.srvtcpka) = (true, true),
         _ => {
             parse_proto_check_option(&mut defaults.proto_check, tokens, kw)?;
         }
@@ -325,6 +327,8 @@ pub(crate) fn parse_no_defaults(defaults: &mut DefaultsSection, tokens: &[Token]
         Some("accept-unsafe-violations-in-http-response") => defaults.stats.accept_unsafe_response = false,
         Some("log-health-checks") => defaults.log_health_checks = false,
         Some("forwarded") => defaults.forwarded = None,
+        Some("clitcpka") => defaults.clitcpka = false,
+        Some("srvtcpka") => defaults.srvtcpka = false,
         _ => {}
     }
     Ok(())
