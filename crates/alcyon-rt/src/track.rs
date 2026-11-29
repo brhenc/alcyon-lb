@@ -378,13 +378,28 @@ pub fn publish_agent_view(px: &Proxy, agent: &crate::agent_check::AgentCheckStat
 /// The check of server `s` of `px` for a stats page: its own state when this worker holds the
 /// checks, else the copy worker 0 published.
 pub fn check_view<'a>(px: &Proxy, checks: &'a [crate::check::ServerCheckState], p: usize, s: usize) -> Option<crate::check::CheckView<'a>> {
+    px.srv_set().checked(s).then_some(())?;
     if !checks.is_empty() {
         let i = checks.partition_point(|c| (c.proxy(), c.server()) < (p, s));
-        return checks.get(i).filter(|c| c.proxy() == p && c.server() == s).map(crate::check::ServerCheckState::view);
+        return checks
+            .get(i)
+            .filter(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED")
+            .map(crate::check::ServerCheckState::view);
     }
-    px.srv_set().checked(s).then_some(())?;
     let views = px.txn_counters().check_views.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     views.get(s).and_then(Clone::clone)
+}
+
+/// Clears cached check and agent views for server `s` (when deleted or reused).
+pub fn clear_server_views(px: &Proxy, s: usize) {
+    if let Some(tc) = px.ids.tc.get() {
+        if let Some(slot) = tc.check_views.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(s) {
+            *slot = None;
+        }
+        if let Some(slot) = tc.agent_views.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(s) {
+            *slot = None;
+        }
+    }
 }
 
 /// Publishes the state of `check` for [`check_view`]; after every change of it.

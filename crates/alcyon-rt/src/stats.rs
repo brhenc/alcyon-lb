@@ -1219,7 +1219,7 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     let scur: u32 = (0..proxy.srv_set().len()).map(|i| proxy.srv_set().at(i).map_or(0, |s| s.actconn())).sum();
     // `show_stats_line`: the backend is `DOWN` when it holds servers yet none is usable
     // (`lbprm.tot_weight == 0`), whatever the state change that got it there.
-    let be_down = !proxy.srv_set().is_empty() && act + bck == 0;
+    let be_down = proxy.srv_set().listing_len() > 0 && act + bck == 0;
     let mut r = StatRow::new();
     r.set("pxname", &proxy.name);
     r.set("svname", "BACKEND");
@@ -1488,17 +1488,17 @@ impl StatCursor {
                 }
                 ST_SERVERS => {
                     let p = &proxies[i];
-                    let s = self.s as usize;
-                    if !self.type_wanted(2) || s >= p.srv_set().len() {
+                    let pos = self.s as usize;
+                    let srv = if self.type_wanted(2) {
+                        p.srv_set().listing_slot(pos).filter(|&s| p.srv_set().at(s).is_some())
+                    } else {
+                        None
+                    };
+                    let Some(s) = srv else {
                         self.step = ST_BACKEND;
                         continue;
-                    }
+                    };
                     self.s += 1;
-                    // T637 S4: a deleted slot (its name is `""`) is no server: no row, as in
-                    // HAProxy, where `srv_unregister` took it out of the listings.
-                    if p.srv_set().at(s).is_none() {
-                        continue;
-                    }
                     let sid = p.server_puid(s);
                     if self.sid.is_some_and(|f| f != -1 && u32::try_from(f).ok() != Some(sid)) {
                         continue;

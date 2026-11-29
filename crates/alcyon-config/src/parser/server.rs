@@ -2088,3 +2088,520 @@ fn parse_check_count(token: &Token, keyword: &str) -> Result<u32, ConfigError> {
     }
     Ok(v)
 }
+
+/// Dynamic server keywords accepted by Alcyon (`add server help`).
+pub const DYNAMIC_SERVER_HELP_KEYWORDS: &[&str] = &[
+    "alpn",
+    "backup",
+    "ca-file",
+    "cookie",
+    "crl-file",
+    "crt",
+    "disabled",
+    "force-tlsv12",
+    "force-tlsv13",
+    "id",
+    "maxconn",
+    "maxqueue",
+    "no-backup",
+    "no-send-proxy",
+    "no-send-proxy-v2",
+    "no-sni-auto",
+    "no-ssl-reuse",
+    "no-sslv3",
+    "no-tfo",
+    "no-tlsv10",
+    "no-tlsv11",
+    "no-tlsv12",
+    "no-tlsv13",
+    "pool-low-conn",
+    "pool-max-conn",
+    "pool-purge-delay",
+    "proto",
+    "proxy-v2-options",
+    "send-proxy",
+    "send-proxy-v2",
+    "set-proxy-v2-tlv-fmt",
+    "sni",
+    "ssl",
+    "ssl-max-ver",
+    "ssl-min-ver",
+    "tfo",
+    "verify",
+    "verifyhost",
+    "weight",
+];
+
+/// Every `add server` keyword HAProxy 3.5-dev11 marks `dynamic_ok` (100 keywords), used for
+/// fuzzy `"did you mean ... maybe ?"` suggestions on unknown keywords.
+const HAPROXY_DYNAMIC_KEYWORDS: &[&str] = &[
+    "allow-0rtt", "alpn", "ca-file", "check-alpn", "check-sni", "check-ssl", "ciphers",
+    "ciphersuites", "client-sigalgs", "crl-file", "curves", "crt", "force-sslv3",
+    "force-tlsv10", "force-tlsv11", "force-tlsv12", "force-tlsv13", "ktls",
+    "no-check-sni-auto", "no-pha", "no-renegotiate", "no-sni-auto", "no-ssl-reuse",
+    "no-sslv3", "no-tlsv10", "no-tlsv11", "no-tlsv12", "no-tlsv13", "no-tls-tickets",
+    "npn", "pha", "renegotiate", "send-proxy-v2-ssl", "send-proxy-v2-ssl-cn", "sigalgs",
+    "sni", "ssl", "ssl-min-ver", "ssl-max-ver", "tls-tickets", "verify", "verifyhost",
+    "backup", "cookie", "disabled", "error-limit", "guid", "ws", "hash-key", "id",
+    "idle-ping", "init-state", "maxconn", "maxqueue", "minconn", "no-backup",
+    "http-hardening", "no-send-proxy", "no-send-proxy-v2", "no-tfo", "observe",
+    "on-error", "on-marked-down", "on-marked-up", "pool-conn-name", "pool-low-conn",
+    "pool-max-conn", "pool-purge-delay", "proto", "proxy-v2-options", "send-proxy",
+    "send-proxy-v2", "set-proxy-v2-tlv-fmt", "shard", "slowstart", "source",
+    "strict-maxconn", "tfo", "track", "usesrc", "weight", "healthcheck", "addr",
+    "agent-addr", "agent-check", "agent-inter", "agent-port", "agent-send", "check",
+    "check-pool-conn-name", "check-proto", "check-reuse-pool", "check-send-proxy",
+    "check-via-socks4", "rise", "fall", "inter", "fastinter", "downinter", "port",
+];
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn suggest_dynamic_keyword(word: &str) -> Option<&'static str> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for &cand in HAPROXY_DYNAMIC_KEYWORDS {
+        let d = edit_distance(word, cand);
+        if d <= 2 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, cand));
+        }
+    }
+    best.map(|(_, w)| w)
+}
+
+/// Parses `add server <be>/<srv> <addr>[:<port>] [params...]` without `default-server`
+/// inheritance (unless `from`, which is refused until T641).
+///
+/// `args` starts at `<srv>` (`args[0] = srv`, `args[1] = addr`, `args[2..] = keywords`).
+///
+/// # Errors
+/// Returns HAProxy-compatible CLI refusal messages on invalid arguments, refused options,
+/// or unknown keywords.
+#[allow(clippy::too_many_lines)]
+pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerExtras), String> {
+    if args.len() < 2 || args[0].is_empty() || args[1].is_empty() {
+        return Err("'server' expects <name> and <addr>[:<port>] as arguments.".to_string());
+    }
+    let srv_name = args[0];
+    if srv_name.contains('/') {
+        return Err(format!("character '/' is not permitted in server name '{srv_name}'."));
+    }
+    let tok = |text: &str| Token { text: text.to_string(), line: 1, col: 1 };
+    let addr_tok = tok(args[1]);
+    let (addr, is_quic, fqdn, port_ofst) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    if is_quic {
+        return Err("QUIC not supported for backend servers".to_string());
+    }
+    if let Some(name) = &fqdn {
+        if !address::dn_label_ok(name) {
+            return Err(format!("Can't create DNS resolution for server '{srv_name}'"));
+        }
+    }
+
+    let tokens: Vec<Token> = std::iter::once(tok("server"))
+        .chain(args.iter().map(|s| tok(s)))
+        .collect();
+    let kw_tok = tok("server");
+
+    let mut ssl = ServerSsl::default();
+    let mut ppv2_tlvs = Vec::new();
+    let mut maxconn = None;
+    let mut maxqueue = None;
+    let mut pool_max_conn = -1i32;
+    let mut pool_low_conn = 0u32;
+    let mut pool_purge_delay = 5000u32;
+    let mut proto_h2 = false;
+    let mut weight = None;
+    let mut backup = false;
+    let mut tfo = false;
+    let mut send_proxy = false;
+    let mut send_proxy_v2 = false;
+    let mut cookie = None;
+    let mut proxy_v2_options = 0u8;
+    let mut disabled = false;
+    let mut puid = 0u32;
+
+    let mut i = 3;
+    while i < tokens.len() {
+        let word = tokens[i].text.as_str();
+        // `from` is deferred until T641.
+        if word == "from" {
+            return Err("'from' is not yet supported for dynamic server (T641).".to_string());
+        }
+        // S5d keywords (check, agent-check, track and their parameters): refused in S5b.
+        if matches!(
+            word,
+            "track"
+                | "check"
+                | "addr"
+                | "port"
+                | "rise"
+                | "fall"
+                | "inter"
+                | "fastinter"
+                | "downinter"
+                | "check-proto"
+                | "check-ssl"
+                | "check-alpn"
+                | "check-sni"
+                | "no-check-sni-auto"
+                | "check-via-socks4"
+                | "check-send-proxy"
+                | "check-pool-conn-name"
+                | "check-reuse-pool"
+                | "agent-check"
+                | "agent-addr"
+                | "agent-inter"
+                | "agent-port"
+                | "agent-send"
+                | "observe"
+                | "error-limit"
+                | "on-error"
+                | "healthcheck"
+        ) {
+            return Err(format!("'{word}' is not yet supported for dynamic server"));
+        }
+        // HAProxy dynamic_ok keywords that Alcyon refuses (either unimplemented or cannot safely drop).
+        if matches!(
+            word,
+            "allow-0rtt"
+                | "ciphers"
+                | "ciphersuites"
+                | "client-sigalgs"
+                | "curves"
+                | "force-sslv3"
+                | "force-tlsv10"
+                | "force-tlsv11"
+                | "ktls"
+                | "no-pha"
+                | "no-renegotiate"
+                | "no-tls-tickets"
+                | "npn"
+                | "pha"
+                | "renegotiate"
+                | "send-proxy-v2-ssl"
+                | "send-proxy-v2-ssl-cn"
+                | "sigalgs"
+                | "tls-tickets"
+                | "guid"
+                | "ws"
+                | "hash-key"
+                | "idle-ping"
+                | "init-state"
+                | "minconn"
+                | "http-hardening"
+                | "on-marked-down"
+                | "on-marked-up"
+                | "pool-conn-name"
+                | "shard"
+                | "slowstart"
+                | "source"
+                | "strict-maxconn"
+                | "usesrc"
+        ) {
+            return Err(format!("'{word}' is not supported for dynamic server"));
+        }
+        // Non-dynamic HAProxy server keywords (not in `add server help`).
+        if matches!(
+            word,
+            "socks4"
+                | "resolvers"
+                | "enabled"
+                | "tcp-md5sig"
+                | "init-addr"
+                | "resolve-prefer"
+                | "resolve-net"
+                | "resolve-opts"
+                | "namespace"
+                | "non-stick"
+                | "redir"
+                | "cc"
+                | "tcp-ut"
+                | "log-bufsize"
+                | "log-proto"
+                | "max-reuse"
+                | "stick"
+                | "no-check"
+                | "no-ssl"
+                | "no-check-ssl"
+                | "no-check-reuse-pool"
+                | "no-check-send-proxy"
+                | "no-send-proxy-v2-ssl"
+                | "no-send-proxy-v2-ssl-cn"
+                | "sni-auto"
+                | "check-sni-auto"
+                | "no-agent-check"
+                | "ssl-reuse"
+        ) {
+            return Err(format!("'{word}' option is not accepted for dynamic server"));
+        }
+
+        if let Some(last) = parse_server_ssl_keyword(&mut ssl, &tokens, i, None).map_err(|e| e.message)? {
+            i = last + 1;
+            continue;
+        }
+
+        match word {
+            "send-proxy" => send_proxy = true,
+            "no-send-proxy" => send_proxy = false,
+            "send-proxy-v2" => send_proxy_v2 = true,
+            "no-send-proxy-v2" => send_proxy_v2 = false,
+            t if t.starts_with("set-proxy-v2-tlv-fmt") => {
+                let (id, fmt, consumed) = parse_ppv2_tlv_fmt(&tokens, i, None).map_err(|e| e.message)?;
+                ppv2_tlvs.push(ProxyV2Tlv { id, fmt });
+                if consumed {
+                    i += 1;
+                }
+            }
+            "weight" => {
+                let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
+                let w = server_keywords::atol(&arg.text);
+                if !(0..=256).contains(&w) {
+                    return Err(format!("weight of server {srv_name} is not within 0 and 256 ({w}).."));
+                }
+                weight = Some(u32::try_from(w).unwrap_or(256));
+                i += 1;
+            }
+            "maxconn" => {
+                if let Some(arg) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) {
+                    let mc = server_keywords::atol(&arg.text);
+                    maxconn = Some(if mc <= 0 { 0 } else { u32::try_from(mc).unwrap_or(u32::MAX) });
+                    i += 1;
+                } else {
+                    maxconn = Some(0);
+                }
+            }
+            "maxqueue" => {
+                let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
+                let mq = server_keywords::atol(&arg.text);
+                maxqueue = Some(if mq <= 0 { 0 } else { u32::try_from(mq).unwrap_or(u32::MAX) });
+                i += 1;
+            }
+            "pool-max-conn" => {
+                pool_max_conn = parse_pool_max_conn(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "pool-low-conn" => {
+                pool_low_conn = parse_pool_low_conn(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "pool-purge-delay" => {
+                pool_purge_delay = parse_pool_purge_delay(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "proto" => {
+                proto_h2 = parse_server_proto(&tokens, i, None).map_err(|e| e.message)? == "h2";
+                i += 1;
+            }
+            "cookie" => {
+                cookie = Some(server_kw_arg(&tokens, i, None, "expects <value> as argument..").map_err(|e| e.message)?.text.clone());
+                i += 1;
+            }
+            "proxy-v2-options" => {
+                i += 1;
+                proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), &kw_tok).map_err(|e| e.message)?;
+            }
+            "id" => {
+                let arg = server_kw_arg(&tokens, i, None, "expects an integer argument").map_err(|e| e.message)?;
+                let digits: String = arg.text.chars().take_while(char::is_ascii_digit).collect();
+                let value = digits.parse::<u64>().unwrap_or(0);
+                let Some(id) = u32::try_from(value).ok().filter(|&v| v >= 1) else {
+                    return Err("'id' : custom id has to be between 1 and 4294967295..".to_string());
+                };
+                puid = id;
+                i += 1;
+            }
+            "tfo" => tfo = true,
+            "no-tfo" => tfo = false,
+            "backup" => backup = true,
+            "no-backup" => backup = false,
+            "disabled" => disabled = true,
+            other => {
+                return Err(match suggest_dynamic_keyword(other) {
+                    Some(best) => format!("unknown keyword '{other}'; did you mean '{best}' maybe ?"),
+                    None => format!("unknown keyword '{other}'."),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    let mut extras = ServerExtras::default();
+    if let Some(prefix) = validate_server_ssl(&ssl, None, &kw_tok, None).map_err(|e| e.message)? {
+        extras.no_ca.push(crate::ast::NoCa {
+            line: 1,
+            col: 1,
+            prefix,
+            explicit: ssl.verify == Some(SslVerify::Required),
+        });
+    }
+    if let Some(mq) = maxqueue {
+        if mq > 0 {
+            extras.maxqueue.push((0, mq));
+        }
+    }
+    if puid != 0 {
+        extras.puid.push((0, puid));
+    }
+    if !ppv2_tlvs.is_empty() {
+        extras.ppv2_tlvs.push((0, ppv2_tlvs));
+    }
+    if let Some(name) = fqdn {
+        extras.names.push(crate::ast::ServerName {
+            index: 0,
+            line: 1,
+            fqdn: name.into_boxed_str(),
+            init_addr: crate::ast::InitAddr::default(),
+            unresolved: false,
+            resolvers: None,
+            resolve: crate::ast::ResolveOpts::default(),
+            last_addr: None,
+            fqdn_changed: false,
+            template: None,
+        });
+    }
+
+    let pool = crate::ast::server::ServerPool {
+        max_conn: pool_max_conn,
+        low_conn: pool_low_conn,
+        purge_delay: pool_purge_delay,
+        ..crate::ast::server::ServerPool::default()
+    };
+    let server = Server {
+        check_port: None,
+        check_proto: None,
+        proto_h2,
+        ssl: (ssl != ServerSsl::default()).then(|| Box::new(ssl)),
+        proxy_v2_options,
+        id: srv_name.to_string(),
+        addr,
+        check: false,
+        inter: None,
+        fall: None,
+        rise: None,
+        send_proxy,
+        send_proxy_v2,
+        weight,
+        maxconn,
+        pool: (pool != crate::ast::server::ServerPool::default()).then(|| Box::new(pool)),
+        backup,
+        tfo,
+        cookie: cookie.map(String::into_boxed_str),
+        disabled,
+        track: None,
+    };
+    if port_ofst != 0 {
+        extras.port_ofst.push((0, port_ofst));
+    }
+    Ok((server, extras))
+}
+
+#[cfg(test)]
+mod dynamic_server_tests {
+    use super::parse_dynamic_server;
+
+    #[test]
+    fn parse_dynamic_server_accepts_and_refuses_expected_keywords() {
+        let (srv, extras) = parse_dynamic_server(
+            "be",
+            &["s1", "127.0.0.1:8080", "weight", "10", "id", "42", "backup", "maxconn", "64"],
+        )
+        .expect("valid dynamic server");
+        assert_eq!(srv.id, "s1");
+        assert_eq!(srv.weight, Some(10));
+        assert_eq!(srv.maxconn, Some(64));
+        assert!(srv.backup);
+        assert_eq!(extras.puid, vec![(0, 42)]);
+
+        let (ssl_srv, _) =
+            parse_dynamic_server("be", &["s2", "127.0.0.1:8443", "ssl", "verify", "none"])
+                .expect("ssl verify none");
+        assert!(ssl_srv.ssl.is_some());
+
+        for bad in [
+            vec!["s3", "127.0.0.1:8080", "check"],
+            vec!["s3", "127.0.0.1:8080", "track", "be/s1"],
+            vec!["s3", "127.0.0.1:8080", "agent-check"],
+        ] {
+            let err = parse_dynamic_server("be", &bad).unwrap_err();
+            assert!(err.contains("is not yet supported for dynamic server"), "expected S5d deferral, got: {err}");
+        }
+
+        let err_from = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "from", "tmpl"]).unwrap_err();
+        assert!(err_from.contains("'from'"), "unexpected error: {err_from}");
+
+        let err_nodyn = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "init-addr", "none"]).unwrap_err();
+        assert!(err_nodyn.contains("option is not accepted for dynamic server"), "unexpected error: {err_nodyn}");
+
+        let err_unk = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "weigth", "5"]).unwrap_err();
+        assert!(err_unk.contains("did you mean 'weight' maybe ?"), "unexpected error: {err_unk}");
+
+        let err_w = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "weight", "257"]).unwrap_err();
+        assert!(err_w.contains("is not within 0 and 256"), "unexpected error: {err_w}");
+
+        let err_quic = parse_dynamic_server("be", &["s3", "quic4@127.0.0.1:443"]).unwrap_err();
+        assert!(err_quic.contains("QUIC"), "unexpected error: {err_quic}");
+
+        let err_fqdn = parse_dynamic_server("be", &["s3", "bad..host:8080"]).unwrap_err();
+        assert!(err_fqdn.contains("DNS resolution"), "unexpected error: {err_fqdn}");
+
+        let err_id0 = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "id", "0"]).unwrap_err();
+        assert!(err_id0.contains("custom id"), "unexpected error: {err_id0}");
+
+        let err_nomatch = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "zzzzzzzzzz"]).unwrap_err();
+        assert_eq!(err_nomatch, "unknown keyword 'zzzzzzzzzz'.");
+
+        let (full, full_ex) = parse_dynamic_server(
+            "be",
+            &[
+                "s_full",
+                "example.com:8080",
+                "send-proxy",
+                "no-send-proxy",
+                "send-proxy-v2",
+                "no-send-proxy-v2",
+                "set-proxy-v2-tlv-fmt(0x20)",
+                "%[src]",
+                "maxqueue",
+                "16",
+                "pool-max-conn",
+                "32",
+                "pool-low-conn",
+                "4",
+                "pool-purge-delay",
+                "10s",
+                "proto",
+                "h2",
+                "cookie",
+                "c1",
+                "proxy-v2-options",
+                "unique-id",
+                "tfo",
+                "no-tfo",
+                "backup",
+                "no-backup",
+                "disabled",
+                "maxconn",
+            ],
+        )
+        .expect("full dynamic server");
+        assert!(full.proto_h2 && full.proxy_v2_options & PPV2_UNIQUE_ID != 0 && full.disabled);
+        assert!(!full.send_proxy && !full.send_proxy_v2 && !full.tfo && !full.backup);
+        assert_eq!(full.maxconn, Some(0));
+        assert_eq!(full.cookie.as_deref(), Some("c1"));
+        assert_eq!(full_ex.maxqueue, vec![(0, 16)]);
+        assert_eq!(full_ex.ppv2_tlvs.len(), 1);
+        assert_eq!(full_ex.names[0].fqdn.as_ref(), "example.com");
+    }
+}

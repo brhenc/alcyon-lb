@@ -687,3 +687,76 @@ fn parked_h2_sessions_fall_back_when_idle_and_go_with_pool_gc() {
     drop(client);
     let _ = be.join();
 }
+
+#[test]
+fn added_server_idle_connection_reuse_takes_no_lock_and_hashes_nothing() {
+    let srv_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let srv_addr = srv_listener.local_addr().expect("addr");
+    let srv_dyn_listener = TcpListener::bind("127.0.0.1:0").expect("bind dyn");
+    let srv_dyn_addr = srv_dyn_listener.local_addr().expect("addr dyn");
+    let fe_addr = common::reserve_addr();
+    let running = Arc::new(AtomicBool::new(true));
+    let be1 = backend(srv_listener, Arc::clone(&running));
+    let be2 = backend(srv_dyn_listener, Arc::clone(&running));
+
+    let dir = std::env::temp_dir().join(format!("streamobj-addsrv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("cli.sock");
+
+    let cfg = format!(
+        "defaults\n  mode http\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend fe\n  bind {fe_addr}\n  default_backend be\n\
+         backend be\n  balance roundrobin\n  http-reuse always\n  server s1 {srv_addr}\n"
+    );
+    let mut engine = Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 64).expect("Engine::new");
+    engine.bind_cli_socket(&sock).expect("bind cli socket");
+
+    let send_cli = |engine: &mut Engine, cmd: &str| -> String {
+        use std::os::unix::net::UnixStream;
+        let mut s = UnixStream::connect(&sock).expect("cli connect");
+        s.set_nonblocking(true).unwrap();
+        s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let _ = engine.run_once();
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    // Warm up s1 first so IdlePool::ensure_sized fixes the configured DenseIdx BEFORE add server.
+    for _ in 0..2 {
+        one_request(&mut engine, fe_addr);
+    }
+    assert_eq!(send_cli(&mut engine, "disable server be/s1"), "\n");
+    assert_eq!(send_cli(&mut engine, &format!("add server be/s_dyn {srv_dyn_addr}")), "New server registered.\n\n");
+    assert_eq!(send_cli(&mut engine, "enable server be/s_dyn"), "\n");
+
+    for _ in 0..3 {
+        one_request(&mut engine, fe_addr);
+    }
+    let before = on_this_thread();
+    const N: u64 = 20;
+    for _ in 0..N {
+        one_request(&mut engine, fe_addr);
+    }
+    let after = on_this_thread();
+    let (locks, hashes) = (
+        after[Op::IdleLock as usize] - before[Op::IdleLock as usize],
+        after[Op::IdleHash as usize] - before[Op::IdleHash as usize],
+    );
+    println!("added server {N} idle-reuse requests: {locks} lock reads, {hashes} hashes");
+    assert_eq!((locks, hashes), (0, 0), "added server idle reuse must take 0 RwLock acquisitions and 0 hashes");
+
+    running.store(false, Ordering::Relaxed);
+    let _ = be1.join();
+    let _ = be2.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

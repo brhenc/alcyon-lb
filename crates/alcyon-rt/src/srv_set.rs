@@ -69,9 +69,23 @@ struct AddedCell {
     rmaint: AtomicU8,
     queue_max: AtomicU32,
     queue_len: AtomicU32,
-    name: OnceLock<crate::srv_rt::NameSlot>,
+    rename_gen: std::sync::atomic::AtomicU64,
+    rename: OnceLock<crate::srv_rt::NameSlot>,
     observe: OnceLock<Box<ObserveSlot>>,
     counters: OnceLock<Box<crate::statcnt::TxnCounters>>,
+    idle_count: crate::engine::SrvIdleCount,
+    per_thread: OnceLock<Box<[crate::statcnt::PerThreadHotRow]>>,
+    per_thread_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl AddedCell {
+    fn ensure_per_thread(&self, threads: usize) {
+        let _ = self.per_thread.get_or_init(|| {
+            (0..threads.max(1))
+                .map(|_| crate::statcnt::PerThreadHotRow::default())
+                .collect()
+        });
+    }
 }
 
 impl Default for AddedCell {
@@ -84,11 +98,21 @@ impl Default for AddedCell {
             rmaint: AtomicU8::new(0),
             queue_max: AtomicU32::new(0),
             queue_len: AtomicU32::new(0),
-            name: OnceLock::new(),
+            rename_gen: std::sync::atomic::AtomicU64::new(0),
+            rename: OnceLock::new(),
             observe: OnceLock::new(),
             counters: OnceLock::new(),
+            idle_count: crate::engine::SrvIdleCount::default(),
+            per_thread: OnceLock::new(),
+            per_thread_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct BaseRename {
+    gen: std::sync::atomic::AtomicU64,
+    name: OnceLock<crate::srv_rt::NameSlot>,
 }
 
 /// Doubling segments of [`AddedCell`]s, allocated lazily on first push and never freed while
@@ -134,7 +158,7 @@ impl Added {
 /// (`del backend` while it waits).
 #[derive(Debug, Default)]
 struct ServerQueueState {
-    max: Box<[u32]>,
+    max: Box<[AtomicU32]>,
     queue: Box<[AtomicU32]>,
 }
 
@@ -166,6 +190,8 @@ struct ServerCells {
     /// either, as `md5sig` is.
     marked: Option<Box<[u8]>>,
     queue_max: OnceLock<Box<ServerQueueState>>,
+    /// Per-base-slot rename cells, allocated lazily only when a re-used base slot is renamed.
+    base_renames: OnceLock<Box<[BaseRename]>>,
     /// Segments for servers added after startup (`idx >= base.len()`).
     more: OnceLock<Box<Added>>,
 }
@@ -181,6 +207,48 @@ impl ServerCells {
     fn added_or_init(&self, idx: usize) -> &AddedCell {
         let off = idx.checked_sub(self.base.len()).expect("added slot past base");
         self.more.get_or_init(Box::default).get_or_init(off)
+    }
+
+    #[cold]
+    fn current_rename_gen(&self, idx: usize) -> u64 {
+        if idx < self.base.len() {
+            self.base_renames
+                .get()
+                .and_then(|v| v.get(idx))
+                .map_or(0, |r| r.gen.load(Ordering::Acquire))
+        } else {
+            self.added(idx).map_or(0, |a| a.rename_gen.load(Ordering::Acquire))
+        }
+    }
+
+    #[cold]
+    fn renamed_if_newer(&self, idx: usize, since_gen: u64) -> Option<&'static str> {
+        if idx < self.base.len() {
+            let r = self.base_renames.get()?.get(idx)?;
+            (r.gen.load(Ordering::Acquire) > since_gen).then(|| r.name.get().map(crate::srv_rt::NameSlot::current))?
+        } else {
+            let a = self.added(idx)?;
+            (a.rename_gen.load(Ordering::Acquire) > since_gen).then(|| a.rename.get().map(crate::srv_rt::NameSlot::current))?
+        }
+    }
+
+    #[cold]
+    fn apply_rename(&self, idx: usize, new: &str) {
+        let (gen, cell) = if idx < self.base.len() {
+            let slice = self.base_renames.get_or_init(|| {
+                (0..self.base.len()).map(|_| BaseRename::default()).collect()
+            });
+            (&slice[idx].gen, &slice[idx].name)
+        } else {
+            let a = self.added(idx).expect("added slot in range");
+            (&a.rename_gen, &a.rename)
+        };
+        if let Some(first) = cell.get() {
+            first.append(new);
+        } else {
+            let _ = cell.set(crate::srv_rt::NameSlot::new(new.to_owned()));
+        }
+        gen.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -205,7 +273,7 @@ impl SrvQueue {
                 .queue_max
                 .get_or_init(|| {
                     Box::new(ServerQueueState {
-                        max: vec![0u32; n].into_boxed_slice(),
+                        max: (0..n).map(|_| AtomicU32::new(0)).collect(),
                         queue: (0..n).map(|_| AtomicU32::new(0)).collect(),
                     })
                 });
@@ -303,10 +371,21 @@ pub struct SrvPpv2Tlvs {
     pub tlvs: Vec<(u8, Option<Arc<crate::logfmt::LogFormat>>)>,
 }
 
+/// Name override for a slot when slots have been deleted or added at run time (P1).
+#[derive(Debug, Clone)]
+enum SlotName {
+    Base,
+    Custom { name: Box<str>, rename_gen: u64 },
+}
+
 /// The per-server arrays of a [`ProxyIdInfo`], private to this module for the same reason.
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Default)]
 pub struct ServerIdArrays {
+    /// Per-slot live name/presence override, empty at load (`Base` for `0..base_len`).
+    slot_names: Vec<Option<SlotName>>,
+    /// Live slots in listing order (newest/re-added last); `None` at load (`0..len`).
+    live_order: Option<Vec<u32>>,
     /// Each server's numeric id in this proxy (`puid`), what `srv_id`, the `sid` column of
     /// `show stat` and `show servers state` report, and where the server's points on a
     /// consistent-hash ring come from. Empty when no server has an `id` of its own: they are
@@ -419,14 +498,14 @@ impl ServerArrays {
             keys.into_boxed_slice()
         });
         let queue_max = extras.maxqueue.iter().any(|&(_, m)| m > 0).then(|| {
-            let mut max = vec![0u32; n];
+            let max: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
             for &(i, m) in &extras.maxqueue {
-                if let Some(slot) = max.get_mut(i as usize) {
-                    *slot = m;
+                if let Some(slot) = max.get(i as usize) {
+                    slot.store(m, Ordering::Relaxed);
                 }
             }
             Box::new(ServerQueueState {
-                max: max.into_boxed_slice(),
+                max,
                 queue: (0..n).map(|_| AtomicU32::new(0)).collect(),
             })
         });
@@ -467,6 +546,7 @@ impl ServerArrays {
                 redir,
                 marked,
                 queue_max: queue_max.map(OnceLock::from).unwrap_or_default(),
+                base_renames: OnceLock::new(),
                 more: OnceLock::new(),
             }),
             servers: servers.iter().map(|s| s.addr).collect(),
@@ -488,11 +568,12 @@ impl ServerArrays {
         }
     }
 
-    /// Appends one server's cold configuration and claims its shared [`AddedCell`], returning
-    /// its slot index.
+    /// Inserts or reuses a slot for a server's cold configuration and resets its shared cell,
+    /// returning `(slot, rename_gen)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn push(
+    pub(crate) fn insert_at(
         &mut self,
+        reuse_slot: Option<usize>,
         s: &alcyon_config::Server,
         maxqueue: u32,
         initial_status: u8,
@@ -501,50 +582,132 @@ impl ServerArrays {
         tls: Option<Arc<crate::srv_tls::ServerTls>>,
         check_tls: Option<Arc<crate::srv_tls::CheckTls>>,
         observe: Option<ObserveSlot>,
-    ) -> usize {
-        let slot = self.server_cookies.len();
-        let added = self.cells.added_or_init(slot);
-        added.cell.status.store(initial_status, Ordering::Relaxed);
-        added.addr.store(s.addr);
-        added.weight.store(crate::srv_rt::ServerWeights::pack(s.weight.unwrap_or(1)), Ordering::Relaxed);
-        added.maxconn.store(s.maxconn.unwrap_or(crate::srv_rt::ServerMaxconns::NONE), Ordering::Relaxed);
-        added.queue_max.store(maxqueue, Ordering::Relaxed);
-        if let Some(r) = rmaint {
-            added.rmaint.store(r, Ordering::Relaxed);
-        }
-        let _ = added.name.set(crate::srv_rt::NameSlot::new(s.id.clone()));
-        if let Some(obs) = observe {
-            let _ = added.observe.set(Box::new(obs));
+    ) -> (usize, u64) {
+        let len = self.server_cookies.len();
+        let slot = reuse_slot.unwrap_or(len);
+        let base_len = self.cells.base.len();
+        if slot < base_len {
+            let c = &self.cells.base[slot];
+            c.status.store(initial_status, Ordering::Relaxed);
+            c.actconn.store(0, Ordering::Relaxed);
+            c.rate.reset();
+            let _ = self.servers.set(slot, s.addr);
+            let _ = self.server_weights.reset(slot, s.weight.unwrap_or(1));
+            let _ = self.server_maxconn.set(slot, s.maxconn);
+            if let Some(st) = self.cells.queue_max.get() {
+                st.max[slot].store(maxqueue, Ordering::Relaxed);
+                st.queue[slot].store(0, Ordering::Relaxed);
+            } else if maxqueue > 0 {
+                let st = self.cells.queue_max.get_or_init(|| {
+                    Box::new(ServerQueueState {
+                        max: (0..base_len).map(|_| AtomicU32::new(0)).collect(),
+                        queue: (0..base_len).map(|_| AtomicU32::new(0)).collect(),
+                    })
+                });
+                st.max[slot].store(maxqueue, Ordering::Relaxed);
+                st.queue[slot].store(0, Ordering::Relaxed);
+            }
+        } else {
+            let added = self.cells.added_or_init(slot);
+            added.cell.status.store(initial_status, Ordering::Relaxed);
+            added.cell.actconn.store(0, Ordering::Relaxed);
+            added.cell.rate.reset();
+            added.addr.store(s.addr);
+            added.weight.store(crate::srv_rt::ServerWeights::pack(s.weight.unwrap_or(1)), Ordering::Relaxed);
+            added.maxconn.store(s.maxconn.unwrap_or(crate::srv_rt::ServerMaxconns::NONE), Ordering::Relaxed);
+            added.queue_max.store(maxqueue, Ordering::Relaxed);
+            added.queue_len.store(0, Ordering::Relaxed);
+            added.rmaint.store(rmaint.unwrap_or(0), Ordering::Relaxed);
+            added.idle_count.reset();
+            if let Some(c) = added.counters.get() {
+                c.clear_for_reuse();
+            }
+            let next_ep = added
+                .per_thread_epoch
+                .fetch_add(crate::statcnt::CLEAR_ALL, Ordering::Release)
+                .wrapping_add(crate::statcnt::CLEAR_ALL);
+            if let Some(rows) = added.per_thread.get() {
+                for pt in rows {
+                    pt.row.clear();
+                    pt.row.sess_rate.reset();
+                    pt.seen.store(next_ep, Ordering::Relaxed);
+                }
+            }
+            if let Some(obs) = observe {
+                if let Some(existing) = added.observe.get() {
+                    existing.consecutive_errors.store(0, Ordering::Relaxed);
+                    existing.failed_hana.store(0, Ordering::Relaxed);
+                } else {
+                    let _ = added.observe.set(Box::new(obs));
+                }
+            } else if let Some(existing) = added.observe.get() {
+                existing.consecutive_errors.store(0, Ordering::Relaxed);
+                existing.failed_hana.store(0, Ordering::Relaxed);
+            }
         }
 
-        self.server_cookies.push(s.cookie.as_deref().map(Box::from));
-        self.server_send_proxy.push(s.send_proxy);
-        self.server_tfo.push(s.tfo);
-        self.server_send_proxy_v2.push(s.send_proxy_v2);
-        self.server_pp_v2_options.push(s.proxy_v2_options);
-        self.server_backups.push(s.backup);
-        self.server_check_configs.push(check_cfg);
+        let rename_gen = self.cells.current_rename_gen(slot);
+        set_or_push(&mut self.server_cookies, slot, s.cookie.as_deref().map(Box::from));
+        if let Some(tracks) = self.server_track.as_mut() {
+            if tracks.get(slot).is_some_and(Option::is_some) {
+                let mut v: Vec<Option<Track>> = tracks
+                    .iter()
+                    .map(|opt| {
+                        opt.as_ref().map(|t| Track {
+                            target: t.target,
+                            label: t.label.clone(),
+                            own: AtomicU8::new(t.own.load(Ordering::Relaxed)),
+                        })
+                    })
+                    .collect();
+                v[slot] = None;
+                *tracks = Arc::new(v);
+            }
+        }
+        set_or_push(&mut self.server_send_proxy, slot, s.send_proxy);
+        set_or_push(&mut self.server_tfo, slot, s.tfo);
+        set_or_push(&mut self.server_send_proxy_v2, slot, s.send_proxy_v2);
+        set_or_push(&mut self.server_pp_v2_options, slot, s.proxy_v2_options);
+        set_or_push(&mut self.server_backups, slot, s.backup);
+        if slot < self.server_name_flags.len() {
+            self.server_name_flags[slot] = 0;
+        }
+        set_or_push(&mut self.server_check_configs, slot, check_cfg);
         let has_tls = tls.is_some();
-        push_sparse(&mut self.server_tls, slot, tls, None, has_tls);
+        set_or_push_sparse(&mut self.server_tls, slot, tls, None, has_tls);
         let has_check_tls = check_tls.is_some();
-        push_sparse(&mut self.server_check_tls, slot, check_tls, None, has_check_tls);
-        slot
+        set_or_push_sparse(&mut self.server_check_tls, slot, check_tls, None, has_check_tls);
+        (slot, rename_gen)
     }
 }
 
-fn push_sparse<T: Clone>(vec: &mut Vec<T>, slot: usize, val: T, default: T, keep: bool) {
-    if keep || !vec.is_empty() {
+fn set_or_push<T>(vec: &mut Vec<T>, slot: usize, val: T) {
+    if slot < vec.len() {
+        vec[slot] = val;
+    } else {
+        debug_assert_eq!(slot, vec.len());
+        vec.push(val);
+    }
+}
+
+fn set_or_push_sparse<T: Clone>(vec: &mut Vec<T>, slot: usize, val: T, default: T, keep: bool) {
+    if slot < vec.len() {
+        vec[slot] = val;
+    } else if keep || !vec.is_empty() {
         vec.resize(slot, default);
         vec.push(val);
     }
 }
 
 impl ServerIdArrays {
-    /// Appends one server's cold id/metadata configuration at `slot`.
+    /// Inserts or appends one server's cold id/metadata configuration at `slot`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn push(
+    pub(crate) fn insert_at(
         &mut self,
         slot: usize,
+        old_len: usize,
+        base_len: usize,
+        rename_gen: u64,
         s: &alcyon_config::Server,
         puid: Option<u32>,
         fqdn: Option<&str>,
@@ -552,39 +715,69 @@ impl ServerIdArrays {
         check_via_socks4: bool,
         agent_check: Option<alcyon_config::ast::AgentCheckConfig>,
         init_health: u32,
+        cmaint: bool,
+        ppv2_tlvs: Option<Arc<SrvPpv2Tlvs>>,
         mode_http: bool,
         port_ofst: i32,
     ) {
+        if self.slot_names.is_empty() {
+            self.slot_names = (0..old_len)
+                .map(|i| Some(if i < base_len { SlotName::Base } else { SlotName::Custom { name: Box::from(""), rename_gen: 0 } }))
+                .collect();
+        }
+        set_or_push(
+            &mut self.slot_names,
+            slot,
+            Some(SlotName::Custom { name: Box::from(s.id.as_str()), rename_gen }),
+        );
+        let order = self.live_order.get_or_insert_with(|| (0..u32::try_from(old_len).unwrap_or(u32::MAX)).collect());
+        let slot32 = u32::try_from(slot).unwrap_or(u32::MAX);
+        order.retain(|&x| x != slot32);
+        order.push(slot32);
+
         let default_puid = u32::try_from(slot + 1).unwrap_or(u32::MAX);
         let eff_puid = puid.unwrap_or(default_puid);
-        if !self.server_puids.is_empty() || eff_puid != default_puid {
+        if slot < self.server_puids.len() {
+            self.server_puids[slot] = eff_puid;
+        } else if !self.server_puids.is_empty() || eff_puid != default_puid {
             if self.server_puids.is_empty() {
-                self.server_puids = (1..=slot).map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect();
+                self.server_puids = (1..=old_len).map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect();
             }
-            debug_assert_eq!(self.server_puids.len(), slot);
+            self.server_puids.resize(slot, default_puid);
             self.server_puids.push(eff_puid);
         }
-        push_sparse(&mut self.server_forced_ids, slot, puid.is_some(), false, puid.is_some());
-        push_sparse(&mut self.server_init_health, slot, init_health, 0, init_health != 0);
-        push_sparse(&mut self.server_cmaint, slot, s.disabled, false, s.disabled);
-        push_sparse(&mut self.server_fqdns, slot, fqdn.map(Box::from), None, fqdn.is_some());
-        push_sparse(&mut self.server_fqdn_changed, slot, false, false, false);
-        push_sparse(&mut self.server_check_ports, slot, s.check_port.unwrap_or(0), 0, s.check_port.is_some());
-        push_sparse(&mut self.server_check_addrs, slot, s.check_addr(), None, s.check_addr().is_some());
-        push_sparse(&mut self.server_socks4, slot, socks4, None, socks4.is_some());
-        push_sparse(&mut self.server_check_via_socks4, slot, check_via_socks4, false, check_via_socks4);
+        set_or_push_sparse(&mut self.server_forced_ids, slot, puid.is_some(), false, puid.is_some());
+        set_or_push_sparse(&mut self.server_init_health, slot, init_health, 0, init_health != 0);
+        set_or_push_sparse(&mut self.server_cmaint, slot, cmaint, false, cmaint);
+        set_or_push_sparse(&mut self.server_fqdns, slot, fqdn.map(Box::from), None, fqdn.is_some());
+        set_or_push_sparse(&mut self.server_fqdn_changed, slot, false, false, false);
+        set_or_push_sparse(&mut self.server_check_ports, slot, s.check_port.unwrap_or(0), 0, s.check_port.is_some());
+        set_or_push_sparse(&mut self.server_check_addrs, slot, s.check_addr(), None, s.check_addr().is_some());
+        set_or_push_sparse(&mut self.server_socks4, slot, socks4, None, socks4.is_some());
+        set_or_push_sparse(&mut self.server_check_via_socks4, slot, check_via_socks4, false, check_via_socks4);
+        self.server_agent_checks.retain(|(i, _)| *i as usize != slot);
         if let Some(cfg) = agent_check {
-            self.server_agent_checks.push((u32::try_from(slot).unwrap_or(u32::MAX), cfg));
+            self.server_agent_checks.push((slot32, cfg));
         }
         let pool = pool_cfg(s, mode_http);
-        push_sparse(&mut self.server_pool, slot, pool, SrvPoolCfg::DEFAULT, pool != SrvPoolCfg::DEFAULT);
-        push_sparse(&mut self.server_restored, slot, None, None, false);
-        push_sparse(&mut self.server_port_ofst, slot, port_ofst, 0, port_ofst != 0);
+        set_or_push_sparse(&mut self.server_pool, slot, pool, SrvPoolCfg::DEFAULT, pool != SrvPoolCfg::DEFAULT);
+        set_or_push_sparse(&mut self.server_restored, slot, None, None, false);
+        set_or_push_sparse(&mut self.server_port_ofst, slot, port_ofst, 0, port_ofst != 0);
+        if ppv2_tlvs.is_some() || self.server_pp_tlv_fmts.is_some() {
+            let new_len = old_len.max(slot + 1);
+            let vec = Arc::make_mut(self.server_pp_tlv_fmts.get_or_insert_with(|| Arc::new(vec![None; new_len])));
+            if vec.len() < new_len {
+                vec.resize(new_len, None);
+            }
+            vec[slot] = ppv2_tlvs;
+        }
     }
 
-    /// The arrays of a section's `servers`.
+    /// The `ServerIdArrays` constructor fields.
     pub(crate) fn build(servers: &[alcyon_config::Server], extras: &alcyon_config::ast::ServerExtras, mode_http: bool) -> Self {
         Self {
+            slot_names: Vec::new(),
+            live_order: None,
             server_puids: server_puids(servers.len(), extras),
             server_forced_ids: server_forced_ids(servers.len(), extras),
             server_init_health: server_init_health(servers.len(), extras),
@@ -1131,15 +1324,22 @@ impl<'a> ServerSet<'a> {
     }
 
     #[cold]
-    fn added_name_at(self, i: usize) -> Option<&'static str> {
-        self.added_cell(i)?.name.get().map(crate::srv_rt::NameSlot::current)
+    fn added_name_at(self, i: usize) -> Option<&'a str> {
+        match self.0.ids.srv.slot_names.get(i)?.as_ref()? {
+            SlotName::Base => self.0.srv.server_ids.get(i),
+            SlotName::Custom { name, rename_gen } => {
+                if let Some(renamed) = self.0.srv.cells.renamed_if_newer(i, *rename_gen) {
+                    Some(renamed)
+                } else {
+                    Some(name.as_ref())
+                }
+            }
+        }
     }
 
     #[cold]
-    fn rename_added(self, i: usize, new: &str) {
-        if let Some(first) = self.added_cell(i).and_then(|a| a.name.get()) {
-            first.append(new);
-        }
+    fn rename_slot(self, i: usize, new: &str) {
+        self.0.srv.cells.apply_rename(i, new);
     }
 
     #[cold]
@@ -1181,6 +1381,7 @@ impl<'a> ServerSet<'a> {
                 if let Some(c) = a.counters.get() {
                     c.clear();
                 }
+                a.per_thread_epoch.fetch_add(crate::statcnt::CLEAR_ALL, Ordering::Release);
             }
         }
     }
@@ -1192,7 +1393,42 @@ impl<'a> ServerSet<'a> {
                 if let Some(c) = a.counters.get() {
                     c.clear_max();
                 }
+                a.per_thread_epoch.fetch_add(1, Ordering::Release);
             }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn added_idle_count(&self, i: usize) -> Option<&'a crate::engine::SrvIdleCount> {
+        self.added_cell(i).map(|a| &a.idle_count)
+    }
+
+    #[cold]
+    pub(crate) fn added_per_thread_row(
+        self,
+        i: usize,
+        wid: usize,
+    ) -> Option<(&'a crate::statcnt::PerThreadHotRow, &'a std::sync::atomic::AtomicU64)> {
+        let a = self.added_cell(i)?;
+        let pt = a.per_thread.get()?.get(wid)?;
+        Some((pt, &a.per_thread_epoch))
+    }
+
+    #[cold]
+    pub(crate) fn added_per_thread_rows(
+        self,
+        i: usize,
+    ) -> Option<(&'a [crate::statcnt::PerThreadHotRow], &'a std::sync::atomic::AtomicU64)> {
+        let a = self.added_cell(i)?;
+        let rows = a.per_thread.get()?;
+        Some((rows, &a.per_thread_epoch))
+    }
+
+    #[cold]
+    pub(crate) fn clear_added_per_thread_row(self, i: usize) {
+        if let Some(a) = self.added_cell(i) {
+            a.per_thread_epoch.fetch_add(crate::statcnt::CLEAR_ALL, Ordering::Release);
         }
     }
 
@@ -1276,7 +1512,7 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn maxqueue_at(&self, i: usize) -> u32 {
         if i < self.base_len() {
-            self.0.srv.cells.queue_max.get().and_then(|st| st.max.get(i)).copied().unwrap_or(0)
+            self.0.srv.cells.queue_max.get().and_then(|st| st.max.get(i)).map_or(0, |m| m.load(Ordering::Relaxed))
         } else {
             self.added_cell(i).map_or(0, |a| a.queue_max.load(Ordering::Relaxed))
         }
@@ -1323,9 +1559,9 @@ impl<'a> ServerSet<'a> {
     /// name the server a stream holds by its slot).
     #[inline]
     #[must_use]
-    pub fn name_at(&self, i: usize) -> Option<&'static str> {
-        if let Some(n) = self.0.srv.server_ids.get(i) {
-            return Some(n);
+    pub fn name_at(&self, i: usize) -> Option<&'a str> {
+        if self.0.ids.srv.slot_names.is_empty() {
+            return self.0.srv.server_ids.get(i);
         }
         self.added_name_at(i)
     }
@@ -1527,6 +1763,9 @@ impl<'a> ServerSet<'a> {
     /// and only the picked server's slot says which key is its own.
     #[must_use]
     pub fn md5sig_at(&self, i: usize) -> Option<&str> {
+        if matches!(self.0.ids.srv.slot_names.get(i), Some(Some(SlotName::Custom { .. }))) {
+            return None;
+        }
         self.0
             .srv
             .cells
@@ -1540,6 +1779,49 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn at(&self, i: usize) -> Option<Srv<'a>> {
         self.name_at(i).filter(|n| !n.is_empty()).map(|_| Srv { px: self.0, i })
+    }
+
+    /// Number of entries in listing order (`live_order` when materialized, else `len`).
+    #[inline]
+    #[must_use]
+    pub fn listing_len(&self) -> usize {
+        self.0.ids.srv.live_order.as_ref().map_or_else(|| self.len(), Vec::len)
+    }
+
+    /// Slot index at position `pos` in listing order.
+    #[inline]
+    #[must_use]
+    pub fn listing_slot(&self, pos: usize) -> Option<usize> {
+        match &self.0.ids.srv.live_order {
+            None => (pos < self.len()).then_some(pos),
+            Some(v) => v.get(pos).map(|&x| x as usize),
+        }
+    }
+
+    /// Lowest free server slot index, if any deleted slot exists.
+    #[must_use]
+    pub fn free_slot(&self) -> Option<usize> {
+        (0..self.len()).find(|&i| self.at(i).is_none())
+    }
+
+    /// Lowest unused numeric `puid` (`>= 1`).
+    #[must_use]
+    pub fn lowest_free_puid(&self) -> u32 {
+        let mut used: Vec<u32> = self.live().map(|s| s.puid()).collect();
+        used.sort_unstable();
+        used.dedup();
+        let mut next = 1u32;
+        for id in used {
+            if id < next {
+                continue;
+            }
+            if id == next {
+                next = next.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        next
     }
 
     /// The server called `name`.
@@ -1564,8 +1846,8 @@ impl<'a> ServerSet<'a> {
 
     /// The servers that exist, in the order they are listed.
     pub fn live(&self) -> impl Iterator<Item = Srv<'a>> + 'a {
-        let px = self.0;
-        (0..px.srv_set().len()).filter_map(move |i| px.srv_set().at(i))
+        let set = *self;
+        (0..set.listing_len()).filter_map(move |pos| set.listing_slot(pos).and_then(|i| set.at(i)))
     }
 
     /// Whether any server is up (`Up` itself: a draining server is not).
@@ -1633,16 +1915,18 @@ impl<'a> Srv<'a> {
 
     /// Its name.
     #[must_use]
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'a str {
         self.px.srv_set().name_at(self.i).unwrap_or("")
     }
 
     /// Renames it (the CLI; allocates).
     pub fn rename(&self, new: &str) {
-        if self.i < self.px.srv_set().base_len() {
+        let base_slot = self.px.ids.srv.slot_names.is_empty()
+            || matches!(self.px.ids.srv.slot_names.get(self.i), Some(Some(SlotName::Base)));
+        if base_slot && self.i < self.px.srv_set().base_len() {
             self.px.srv.server_ids.set(self.i, new);
         } else {
-            self.px.srv_set().rename_added(self.i, new);
+            self.px.srv_set().rename_slot(self.i, new);
         }
     }
 
@@ -1834,13 +2118,96 @@ impl ServerSetMut<'_> {
         tls: Option<Arc<crate::srv_tls::ServerTls>>,
         check_tls: Option<Arc<crate::srv_tls::CheckTls>>,
     ) -> usize {
+        self.insert_impl(None, s, extras, mode_http, check_timeout, puid, None, tls, check_tls, false)
+    }
+
+    /// Adds a runtime dynamic server in forced maintenance (`ServerStatus::Maint`), reusing
+    /// the lowest deleted slot when one exists or appending otherwise (P1).
+    pub fn insert_dynamic(
+        &mut self,
+        s: &alcyon_config::Server,
+        extras: &alcyon_config::ast::ServerExtras,
+        mode_http: bool,
+        puid: u32,
+        tls: Option<Arc<crate::srv_tls::ServerTls>>,
+    ) -> usize {
+        let reuse = self.0.srv_set().free_slot();
+        self.insert_impl(
+            reuse,
+            s,
+            extras,
+            mode_http,
+            None,
+            Some(puid),
+            Some(ServerStatus::Maint as u8),
+            tls,
+            None,
+            true,
+        )
+    }
+
+    /// Marks `slot` as deleted (absent from `slot_names` and `live_order`) and clears its
+    /// counters/views so it is ready for clean re-use (P1).
+    pub fn remove(&mut self, slot: usize) {
+        let len = self.0.srv_set().len();
+        let base_len = self.0.srv_set().base_len();
+        if self.0.ids.srv.slot_names.is_empty() {
+            self.0.ids.srv.slot_names = (0..len)
+                .map(|i| Some(if i < base_len { SlotName::Base } else { SlotName::Custom { name: Box::from(""), rename_gen: 0 } }))
+                .collect();
+        }
+        if let Some(entry) = self.0.ids.srv.slot_names.get_mut(slot) {
+            *entry = None;
+        }
+        let order = self
+            .0
+            .ids
+            .srv
+            .live_order
+            .get_or_insert_with(|| (0..u32::try_from(len).unwrap_or(u32::MAX)).collect());
+        let slot32 = u32::try_from(slot).unwrap_or(u32::MAX);
+        order.retain(|&x| x != slot32);
+        if let Some(ck) = self.0.srv.server_cookies.get_mut(slot) {
+            *ck = None;
+        }
+        self.0.srv_set().retr_remove(slot);
+        crate::track::clear_server_views(self.0, slot);
+        if let Some(c) = self.0.srv_counters_if_init(slot) {
+            c.clear_for_reuse();
+        }
+        if let Some(t) = self.0.ids.rows.as_deref() {
+            t.clear_row(self.0.id as usize, crate::statcnt::SRV + slot);
+        }
+        if slot >= base_len {
+            if let Some(a) = self.0.srv.cells.added(slot) {
+                a.per_thread_epoch.fetch_add(crate::statcnt::CLEAR_ALL, Ordering::Release);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_impl(
+        &mut self,
+        reuse_slot: Option<usize>,
+        s: &alcyon_config::Server,
+        extras: &alcyon_config::ast::ServerExtras,
+        mode_http: bool,
+        check_timeout: Option<Duration>,
+        puid: Option<u32>,
+        forced_status: Option<u8>,
+        tls: Option<Arc<crate::srv_tls::ServerTls>>,
+        check_tls: Option<Arc<crate::srv_tls::CheckTls>>,
+        dynamic: bool,
+    ) -> usize {
+        let old_len = self.0.srv_set().len();
+        let base_len = self.0.srv_set().base_len();
         // `redir` and `on-marked-*` live in `ServerCells`' load-time arrays, which an added
         // server has no slot in: the dynamic keyword table (S5b) must refuse them, as it must
         // refuse any keyword whose state `push` does not carry.
         debug_assert!(extras.redir.is_empty() && !s.on_marked_down_shutdown && !s.on_marked_up_shutdown_backup);
         let unresolved = extras.unresolved(0);
-        let init_status = initial_status(s, unresolved);
-        let rmaint = unresolved.then(|| {
+        let init_status = forced_status.unwrap_or_else(|| initial_status(s, unresolved));
+        let rmaint = (!dynamic && unresolved).then(|| {
             let kept = if s.disabled { ServerStatus::Maint } else { ServerStatus::Up };
             kept as u8 + 1
         });
@@ -1849,14 +2216,57 @@ impl ServerSetMut<'_> {
             self.0.has_observe = true;
         }
         let check_cfg = build_check_config(s, check_timeout).map(Arc::new);
-        let slot = self.0.srv.push(s, extras.maxqueue(0), init_status, rmaint, check_cfg, tls, check_tls, observe);
+        let (slot, rename_gen) = self.0.srv.insert_at(
+            reuse_slot,
+            s,
+            extras.maxqueue(0),
+            init_status,
+            rmaint,
+            check_cfg,
+            tls,
+            check_tls,
+            observe,
+        );
         let fqdn = extras.fqdn(0).filter(|f| !f.starts_with('_'));
         let socks4 = extras.socks4.first().map(|&(_, a)| a);
         let check_via_socks4 = !extras.check_via_socks4.is_empty();
         let agent_check = extras.agent_checks.first().map(|(_, a)| a.clone());
         let init_health = extras.init_health.first().map_or(0, |&(_, h)| h);
         let port_ofst = extras.port_ofst.first().map_or(0, |&(_, o)| o);
-        self.0.ids.srv.push(slot, s, puid, fqdn, socks4, check_via_socks4, agent_check, init_health, mode_http, port_ofst);
+        let ppv2 = pp_tlv_fmts(1, extras).and_then(|arc| arc.first().cloned().flatten());
+        let cmaint = if dynamic { false } else { s.disabled };
+        self.0.ids.srv.insert_at(
+            slot,
+            old_len,
+            base_len,
+            rename_gen,
+            s,
+            puid,
+            fqdn,
+            socks4,
+            check_via_socks4,
+            agent_check,
+            init_health,
+            cmaint,
+            ppv2,
+            mode_http,
+            port_ofst,
+        );
+        if slot >= base_len {
+            if let Some(t) = self.0.ids.rows.as_deref() {
+                self.0.srv.cells.added_or_init(slot).ensure_per_thread(t.threads());
+            }
+        }
+        if reuse_slot.is_some() {
+            self.0.srv_set().retr_remove(slot);
+            crate::track::clear_server_views(self.0, slot);
+            if let Some(c) = self.0.srv_counters_if_init(slot) {
+                c.clear_for_reuse();
+            }
+            if let Some(t) = self.0.ids.rows.as_deref() {
+                t.clear_row(self.0.id as usize, crate::statcnt::SRV + slot);
+            }
+        }
         slot
     }
 
@@ -2328,6 +2738,154 @@ mod tests {
         assert!(table[0].srv_set().maxconn_at(99).is_none());
         assert!(table[0].srv_set().name_at(99).is_none());
         assert!(table[0].srv_set().queue_ref(99).is_none());
+    }
+
+    #[test]
+    fn p1_slot_reuse_listing_order_counter_reset_and_1100_cycles_bounded() {
+        use crate::statcnt::{Rows as _, Write as _};
+
+        let c = "global\n    tune.alcyon.counters per-thread\ndefaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1001 weight 5 maxqueue 4\n    server s2 127.0.0.1:1002\n";
+        let config = alcyon_config::parse_str(c).expect("config");
+        let all = crate::engine::Engine::build_shared_state(&config).expect("proxies");
+        let mut p = backend(&all).clone();
+
+        // Populate counters on slot 0 (s1) before deleting it.
+        let (row, _) = crate::statcnt::SharedRows.obj(&p, crate::statcnt::SRV).expect("s1 row");
+        crate::statcnt::SharedRows.w().add(&row.stot, 9);
+        assert_eq!(crate::statcnt::snapshot(&p, crate::statcnt::SRV).stot, 9);
+
+        // Delete s1 (slot 0) and re-add s1_new -> reuses slot 0, listed AFTER s2, counters 0, queue_max reset.
+        p.srv_set_mut().remove(0);
+        assert_eq!(p.srv_set().live().map(|s| s.name()).collect::<Vec<_>>(), ["s2"]);
+        let mut s1_new = alcyon_config::Server::new("s1_new".to_string(), "127.0.0.1:2001".parse().expect("addr"));
+        s1_new.weight = Some(3);
+        let mut s1_ex = alcyon_config::ast::ServerExtras::default();
+        s1_ex.maxqueue.push((0, 8));
+        let slot = p.srv_set_mut().insert_dynamic(&s1_new, &s1_ex, true, 1, None);
+        assert_eq!(slot, 0, "reused freed slot 0");
+        assert_eq!(p.srv_set().maxqueue_at(0), 8);
+
+        // Exercise runtime rename on a dynamic server occupying a base slot (`base_renames`).
+        p.srv_set().at(0).expect("s1_new").rename("s1_renamed");
+        assert_eq!(p.srv_set().name_at(0), Some("s1_renamed"));
+        assert_eq!(p.srv_set().0.srv.cells.current_rename_gen(0), 1);
+        assert_eq!(p.srv_set().0.srv.cells.renamed_if_newer(0, 0), Some("s1_renamed"));
+        p.srv_set().at(0).expect("s1_new").rename("s1_new");
+        assert_eq!(p.srv_set().name_at(0), Some("s1_new"));
+        // Re-insert into base slot without existing queue_max init.
+        let mut p_nq = crate::engine::Engine::build_shared_state(
+            &alcyon_config::parse_str("defaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1001\n").unwrap(),
+        ).unwrap()[0].clone();
+        p_nq.srv_set_mut().remove(0);
+        let _ = p_nq.srv_set_mut().insert_dynamic(&s1_new, &s1_ex, true, 1, None);
+        assert_eq!(p_nq.srv_set().maxqueue_at(0), 8);
+        assert_eq!(p.srv_set().live().map(|s| s.name()).collect::<Vec<_>>(), ["s2", "s1_new"]);
+        assert_eq!(p.srv_set().at(0).expect("s1_new").raw_status(), Some(ServerStatus::Maint as u8));
+        assert_eq!(p.srv_set().at(0).expect("s1_new").weight(), Some(3));
+        assert_eq!(p.initial_weight(0), 3);
+        assert_eq!(crate::statcnt::snapshot(&p, crate::statcnt::SRV).stot, 0);
+
+        // Exercise push with observe + track + ppv2_tlvs + remove + insert_dynamic slot reuse.
+        let cfg_obs = "defaults\n    mode http\nbackend b\n    server base 127.0.0.1:1000 check\n    server obs 127.0.0.1:1010 check observe layer4 error-limit 1 on-error mark-down set-proxy-v2-tlv-fmt(0x20) %[src]\n    server trk 127.0.0.1:1011 track b/base\n";
+        let parsed_obs = alcyon_config::parse_str(cfg_obs).expect("parse obs");
+        let obs_be = &parsed_obs.backends[0];
+        let obs_s = &obs_be.servers[1];
+        let trk_s = &obs_be.servers[2];
+        let mut obs_ex = obs_be.server_extras.clone();
+        obs_ex.ppv2_tlvs.retain(|(i, _)| *i == 1);
+        for (i, _) in &mut obs_ex.ppv2_tlvs {
+            *i = 0;
+        }
+        let mut p_obs = crate::engine::Engine::build_shared_state(&alcyon_config::parse_str("defaults\n    mode http\nbackend b\n    server base 127.0.0.1:1000\n").unwrap()).unwrap()[0].clone();
+        let obs_slot = p_obs.srv_set_mut().push(obs_s, &obs_ex, true, None, Some(10), None, None);
+        p_obs.srv_set().at(obs_slot).expect("obs").set_weight(4);
+        assert_eq!(p_obs.srv_set().weight_at(obs_slot), Some(4));
+        p_obs.srv_set_mut().remove(obs_slot);
+        let reused_obs = p_obs.srv_set_mut().push(obs_s, &obs_ex, true, None, Some(10), None, None);
+        assert_eq!(reused_obs, 2);
+        p_obs.srv_set_mut().remove(reused_obs);
+        let trk_slot = p_obs.srv_set_mut().push(trk_s, &alcyon_config::ast::ServerExtras::default(), true, None, Some(11), None, None);
+        assert_eq!(trk_slot, 3);
+        p_obs.srv_set_mut().remove(trk_slot);
+        let plain = alcyon_config::Server::new("plain".to_string(), "127.0.0.1:1012".parse().unwrap());
+        assert_eq!(p_obs.srv_set_mut().insert_dynamic(&plain, &alcyon_config::ast::ServerExtras::default(), true, 10, None), obs_slot);
+        // Exercise slot-reuse on `insert_impl` with both observe and track state already populated.
+        p_obs.srv_set_mut().remove(obs_slot);
+        let re_obs = p_obs.srv_set_mut().insert_impl(Some(obs_slot), obs_s, &obs_ex, true, None, Some(12), None, None, None, false);
+        assert_eq!(re_obs, obs_slot);
+        let re_trk = p_obs.srv_set_mut().insert_impl(Some(trk_slot), trk_s, &alcyon_config::ast::ServerExtras::default(), true, None, Some(13), None, None, None, false);
+        assert_eq!(re_trk, trk_slot);
+        p_obs.srv_set_mut().remove(re_trk);
+        let re_plain = p_obs.srv_set_mut().insert_impl(Some(re_trk), &plain, &alcyon_config::ast::ServerExtras::default(), true, None, Some(14), None, None, None, true);
+        assert_eq!(re_plain, re_trk);
+        // Reusing a configured slot that had `server_track` clears its old tracking entry.
+        let mut p_trk = crate::engine::Engine::build_shared_state(&parsed_obs).expect("parsed_obs")[0].clone();
+        p_trk.srv_set_mut().remove(2);
+        let trk_reused = p_trk.srv_set_mut().insert_dynamic(&plain, &alcyon_config::ast::ServerExtras::default(), true, 15, None);
+        assert_eq!(trk_reused, 2);
+        assert_eq!(p.srv_set().lowest_free_puid(), 3);
+
+        // Exercise `lowest_free_puid` when a slot carries puid 0 (`id < next` continue branch).
+        let mut p_puid0 = p.clone();
+        p_puid0.ids.srv.server_puids = vec![0, 2];
+        assert_eq!(p_puid0.srv_set().lowest_free_puid(), 1);
+
+        // 1,100 add/remove cycles reuse slot 2 without growing `len()` past 3.
+        for i in 0..1_100u32 {
+            let dyn_s = alcyon_config::Server::new(format!("d{i}"), "127.0.0.1:3000".parse().expect("addr"));
+            let puid = p.srv_set().lowest_free_puid();
+            let s = p.srv_set_mut().insert_dynamic(&dyn_s, &alcyon_config::ast::ServerExtras::default(), true, puid, None);
+            assert_eq!(s, 2, "always reuses slot 2 on cycle {i}");
+            assert_eq!(p.srv_set().len(), 3);
+            p.srv_set_mut().remove(s);
+        }
+        assert_eq!(p.srv_set().len(), 3);
+        assert_eq!(p.srv_set().live().map(|s| s.name()).collect::<Vec<_>>(), ["s2", "s1_new"]);
+    }
+
+    #[test]
+    fn added_server_per_thread_counters_clear_maxima_and_leastconn_empty() {
+        use crate::statcnt::{Rows as _, Write as _};
+
+        // `leastconn` on an empty backend returns `None` cleanly.
+        let empty_cfg = alcyon_config::parse_str("defaults\n    mode http\nbackend empty\n    balance leastconn\n").expect("cfg");
+        let empty_px = crate::engine::Engine::build_shared_state(&empty_cfg).expect("px");
+        assert_eq!(crate::lb::leastconn(&empty_px[0]), None);
+
+        // `per-thread` mode added server row: write, snapshot, clear maxima, clear server, clear all.
+        let c = "global\n    tune.alcyon.counters per-thread\ndefaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1001\n";
+        let config = alcyon_config::parse_str(c).expect("cfg");
+        let shared = crate::engine::Engine::build_shared_state(&config).expect("shared");
+        let table_arc = shared[0].ids.rows.as_ref().expect("CounterTable").clone();
+        table_arc.start_worker(0).expect("worker 0 slab");
+
+        let mut p = shared[0].clone();
+        let s2 = alcyon_config::Server::new("s2".to_string(), "127.0.0.1:1002".parse().expect("addr"));
+        let slot = p.srv_set_mut().insert_dynamic(&s2, &alcyon_config::ast::ServerExtras::default(), true, 2, None);
+        assert_eq!(slot, 1);
+
+        let own = crate::statcnt::own_rows(&p).expect("own_rows");
+        let (row, _cold) = own.obj(&p, crate::statcnt::SRV + slot).expect("added per-thread row");
+        own.w().add(&row.stot, 4);
+        own.w().max(&row.rate_max, 9);
+        let snap = crate::statcnt::snapshot(&p, crate::statcnt::SRV + slot);
+        assert_eq!((snap.stot, snap.rate_max), (4, 9));
+
+        // Clear maxima only -> triggers `had >> 32 == want >> 32` branch on next `own_rows` write.
+        let tbl = crate::table::Table::new(vec![p.clone()]);
+        crate::engine::clear_proxy_maxima(&tbl);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).rate_max, 0);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 4);
+        let row2 = own.row(&tbl[0], crate::statcnt::SRV + slot).expect("row after maxima clear");
+        own.w().add(&row2.stot, 1);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 5);
+
+        // Clear single server counters -> triggers full `pt.row.clear()` branch on next write.
+        crate::engine::clear_server_counters(&tbl[0], slot);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 0);
+        let row3 = own.row(&tbl[0], crate::statcnt::SRV + slot).expect("row after server clear");
+        own.w().add(&row3.stot, 2);
+        assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 2);
     }
 
     #[test]
