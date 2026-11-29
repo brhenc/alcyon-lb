@@ -378,7 +378,7 @@ pub(crate) fn parse_listen_directive(
     proxy: &mut ListenSection,
     tokens: &[Token],
     kw: &Token,
-    backends: &[BackendSection],
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut proxy.mode, tokens, kw),
@@ -420,20 +420,22 @@ pub(crate) fn parse_listen_directive(
             &mut proxy.default_server,
             &mut proxy.named_default_servers,
             &proxy.servers,
-            backends,
+            &proxy.server_extras,
+            others,
             tokens,
             kw,
         ),
         "server" => {
-            let from = parse_server_from(
-                &proxy.servers,
-                &proxy.name,
-                &proxy.named_default_servers,
-                proxy.default_server.as_ref(),
-                backends,
-                tokens,
-                kw,
-            )?;
+            let scope = FromScope {
+                name: &proxy.name,
+                servers: &proxy.servers,
+                extras: &proxy.server_extras,
+                named: &proxy.named_default_servers,
+                default_server: proxy.default_server.as_ref(),
+                backends: others.0,
+                listens: others.1,
+            };
+            let from = parse_server_from(&scope, tokens, kw)?;
             parse_server(
                 &mut proxy.servers,
                 &mut proxy.server_extras,
@@ -720,7 +722,7 @@ pub(crate) fn parse_backend_directive(
     be: &mut BackendSection,
     tokens: &[Token],
     kw: &Token,
-    backends: &[BackendSection],
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut be.mode, tokens, kw),
@@ -777,20 +779,22 @@ pub(crate) fn parse_backend_directive(
             &mut be.default_server,
             &mut be.named_default_servers,
             &be.servers,
-            backends,
+            &be.server_extras,
+            others,
             tokens,
             kw,
         ),
         "server" => {
-            let from = parse_server_from(
-                &be.servers,
-                &be.name,
-                &be.named_default_servers,
-                be.default_server.as_ref(),
-                backends,
-                tokens,
-                kw,
-            )?;
+            let scope = FromScope {
+                name: &be.name,
+                servers: &be.servers,
+                extras: &be.server_extras,
+                named: &be.named_default_servers,
+                default_server: be.default_server.as_ref(),
+                backends: others.0,
+                listens: others.1,
+            };
+            let from = parse_server_from(&scope, tokens, kw)?;
             parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, tokens, kw)
         },
         "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),

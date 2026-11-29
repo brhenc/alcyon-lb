@@ -405,3 +405,45 @@ fn default_server_from_missing_value() {
 fn default_server_from_twice() {
     error_row("default-server name other from none from none", "'from' keyword can only be specified once.");
 }
+
+/// A real server as the origin (`from srv:<be>/<server>`) hands over every setting
+/// `srv_settings_cpy` copies, including the ones Alcyon keeps beside the server (the agent
+/// check, `redir`): measured on the oracle, `be/c` runs the agent check of `other/so`
+/// (`agent_status` `L4CON`, its agent port is closed) and answers `GET /` with the 302 of
+/// its `redir`.
+#[test]
+fn real_server_origin_copies_agent_and_redir() {
+    let closed = common::reserve_port();
+    let p = start(&format!(
+        "backend other\n  server so 127.0.0.1:{closed} redir http://r.example agent-check agent-port {closed} agent-inter 300ms\n\
+         backend be\n  server c 127.0.0.1:{closed} from srv:other/so\n"
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = col(&p, "be", "c", "agent_status");
+        if st == "L4CON" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "be/c agent_status is {st:?}, not L4CON: the agent check was not copied");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let mut s = TcpStream::connect(("127.0.0.1", p.fe)).expect("connect frontend");
+    s.write_all(b"GET /x HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").expect("write");
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 302"), "answer: {out:?}");
+    assert!(out.to_ascii_lowercase().contains("location: http://r.example/x"), "answer: {out:?}");
+}
+
+/// A `listen` section is a backend for `from` (`proxy_be_by_name` finds it): measured on the
+/// oracle, `from be:L` takes its `default-server` weight and `from srv:L/l1` its server's.
+#[test]
+fn listen_section_is_a_from_origin() {
+    let lp = common::reserve_port();
+    let p = start(&format!(
+        "listen L\n  bind 127.0.0.1:{lp}\n  default-server weight 6\n  server l1 127.0.0.1:31813 weight 3\n\
+         backend be\n  server a 127.0.0.1:31813 from be:L\n  server b 127.0.0.1:31813 from srv:L/l1\n"
+    ));
+    assert_eq!(weight(&p, "be", "a"), "6 (initial 6)", "be/a");
+    assert_eq!(weight(&p, "be", "b"), "3 (initial 3)", "be/b");
+}

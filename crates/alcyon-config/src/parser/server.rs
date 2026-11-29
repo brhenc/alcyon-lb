@@ -15,17 +15,63 @@ pub(crate) enum ServerFrom {
     Base(DefaultServerConfig),
 }
 
+/// What a `from` value can name: the section being parsed, and the `backend` and `listen`
+/// sections before it (`proxy_be_by_name` finds both kinds; a later one is unknown, as in
+/// `HAProxy`, which resolves `from` while it parses the line).
+pub(crate) struct FromScope<'a> {
+    pub name: &'a str,
+    pub servers: &'a [Server],
+    pub extras: &'a ServerExtras,
+    pub named: &'a std::collections::HashMap<String, DefaultServerConfig>,
+    pub default_server: Option<&'a DefaultServerConfig>,
+    pub backends: &'a [BackendSection],
+    pub listens: &'a [ListenSection],
+}
+
+/// One proxy a `from` resolves against: its name, unnamed and named default-servers, servers.
+struct Origin<'a> {
+    name: &'a str,
+    default_server: Option<&'a DefaultServerConfig>,
+    named: &'a std::collections::HashMap<String, DefaultServerConfig>,
+    servers: &'a [Server],
+    extras: &'a ServerExtras,
+}
+
+impl<'a> FromScope<'a> {
+    /// The proxy `name` names: the current section when empty or its own name, else an
+    /// earlier `backend` or `listen` section.
+    fn origin(&self, name: &str) -> Option<Origin<'a>> {
+        if name.is_empty() || name == self.name {
+            return Some(Origin {
+                name: self.name,
+                default_server: self.default_server,
+                named: self.named,
+                servers: self.servers,
+                extras: self.extras,
+            });
+        }
+        if let Some(b) = self.backends.iter().find(|b| b.name == name) {
+            return Some(Origin {
+                name: &b.name,
+                default_server: b.default_server.as_ref(),
+                named: &b.named_default_servers,
+                servers: &b.servers,
+                extras: &b.server_extras,
+            });
+        }
+        self.listens.iter().find(|l| l.name == name).map(|l| Origin {
+            name: &l.name,
+            default_server: l.default_server.as_ref(),
+            named: &l.named_default_servers,
+            servers: &l.servers,
+            extras: &l.server_extras,
+        })
+    }
+}
+
 /// Parses the `from` keyword (if present) of a `server` line and resolves it. `from` is
 /// positional: it must be the first server setting (position 3), before any other keyword.
-pub(crate) fn parse_server_from(
-    current_servers: &[Server],
-    current_name: &str,
-    current_named: &std::collections::HashMap<String, DefaultServerConfig>,
-    current_default_server: Option<&DefaultServerConfig>,
-    backends: &[BackendSection],
-    tokens: &[Token],
-    kw: &Token,
-) -> Result<ServerFrom, ConfigError> {
+pub(crate) fn parse_server_from(scope: &FromScope<'_>, tokens: &[Token], kw: &Token) -> Result<ServerFrom, ConfigError> {
     if tokens.get(3).is_none_or(|t| t.text != "from") {
         return Ok(ServerFrom::UnnamedDefault);
     }
@@ -33,15 +79,15 @@ pub(crate) fn parse_server_from(
         return Err(ConfigError::new(
             kw.line,
             kw.col,
-            format!("{}from: missing value.", server_prefix(Some(current_name))),
+            format!("{}from: missing value.", server_prefix(Some(scope.name))),
         ));
     };
-    let base = resolve_from_value(value, current_servers, current_name, current_named, current_default_server, backends, kw)?;
+    let base = resolve_from_value(value, scope, kw)?;
     if tokens.get(5).is_some_and(|t| t.text == "from") {
         return Err(ConfigError::new(
             kw.line,
             kw.col,
-            format!("{}'from' keyword can only be specified once.", server_prefix(Some(current_name))),
+            format!("{}'from' keyword can only be specified once.", server_prefix(Some(scope.name))),
         ));
     }
     Ok(match base {
@@ -52,27 +98,15 @@ pub(crate) fn parse_server_from(
 
 /// Resolves a `from` value into the settings the server (or a named default-server) starts
 /// from, or `None` for `from none` (the documented defaults).
-fn resolve_from_value(
-    value: &str,
-    current_servers: &[Server],
-    current_name: &str,
-    current_named: &std::collections::HashMap<String, DefaultServerConfig>,
-    current_default_server: Option<&DefaultServerConfig>,
-    backends: &[BackendSection],
-    kw: &Token,
-) -> Result<Option<DefaultServerConfig>, ConfigError> {
+fn resolve_from_value(value: &str, scope: &FromScope<'_>, kw: &Token) -> Result<Option<DefaultServerConfig>, ConfigError> {
     match value {
         "none" => Ok(None),
         v if v.starts_with("be:") => {
             let be_name = &v[3..];
-            let be = if be_name.is_empty() || be_name == current_name {
-                return Ok(current_default_server.cloned());
-            } else {
-                backends.iter().find(|b| b.name == be_name).ok_or_else(|| {
-                    ConfigError::new(kw.line, kw.col, format!("from: unknown backend instance '{be_name}'."))
-                })?
-            };
-            Ok(be.default_server.clone())
+            let be = scope.origin(be_name).ok_or_else(|| {
+                ConfigError::new(kw.line, kw.col, format!("from: unknown backend instance '{be_name}'."))
+            })?;
+            Ok(be.default_server.cloned())
         }
         v if v.starts_with("srv:") => {
             let rest = &v[4..];
@@ -86,23 +120,23 @@ fn resolve_from_value(
             if server_name.is_empty() {
                 return Err(ConfigError::new(kw.line, kw.col, "from: require <backend>/<server>."));
             }
-            let (servers, named, be_name_out) = if be_name.is_empty() || be_name == current_name {
-                (current_servers, current_named, current_name)
-            } else {
-                let be = backends.iter().find(|b| b.name == be_name).ok_or_else(|| {
-                    ConfigError::new(kw.line, kw.col, format!("from: unknown backend '{be_name}'."))
-                })?;
-                (be.servers.as_slice(), &be.named_default_servers, be.name.as_str())
-            };
+            let be = scope
+                .origin(be_name)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("from: unknown backend '{be_name}'.")))?;
             // `server_find_by_name2` (src/server.c): the regular server wins over the named
             // default-server of the same name.
-            let cfg = servers
+            let cfg = be
+                .servers
                 .iter()
-                .find(|s| s.id == server_name)
-                .map(|s| s.to_default_server_config())
-                .or_else(|| named.get(server_name).cloned())
+                .position(|s| s.id == server_name)
+                .map(|i| be.servers[i].to_default_server_config(be.extras, i))
+                .or_else(|| be.named.get(server_name).cloned())
                 .ok_or_else(|| {
-                    ConfigError::new(kw.line, kw.col, format!("from: unknown server '{server_name}' in backend '{be_name_out}'."))
+                    ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!("from: unknown server '{server_name}' in backend '{}'.", be.name),
+                    )
                 })?;
             Ok(Some(cfg))
         }
@@ -1497,12 +1531,14 @@ fn parse_default_server_settings(
 /// A `default-server` line in a `backend` or `listen` section: the unnamed defaults, or a named
 /// one (`default-server name <n>`), each optionally starting from a target given by a positional
 /// `from` (`from none`, `from be:<be>` or `from srv:[<be>/]<n>`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_default_server_in_section(
     section_name: &str,
     default_server: &mut Option<DefaultServerConfig>,
     named_default_servers: &mut std::collections::HashMap<String, DefaultServerConfig>,
     servers: &[Server],
-    backends: &[BackendSection],
+    extras: &ServerExtras,
+    others: (&[BackendSection], &[ListenSection]),
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
@@ -1520,7 +1556,16 @@ pub(crate) fn parse_default_server_in_section(
         let Some(value) = tokens.get(i + 1).map(|t| t.text.as_str()) else {
             return Err(ConfigError::new(kw.line, kw.col, "from: missing value."));
         };
-        let base = resolve_from_value(value, servers, section_name, named_default_servers, default_server.as_ref(), backends, kw)?;
+        let scope = FromScope {
+            name: section_name,
+            servers,
+            extras,
+            named: named_default_servers,
+            default_server: default_server.as_ref(),
+            backends: others.0,
+            listens: others.1,
+        };
+        let base = resolve_from_value(value, &scope, kw)?;
         i += 2;
         if tokens.get(i).is_some_and(|t| t.text == "from") {
             return Err(ConfigError::new(kw.line, kw.col, "'from' keyword can only be specified once."));
