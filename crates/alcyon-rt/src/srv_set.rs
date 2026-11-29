@@ -448,6 +448,8 @@ pub struct ServerIdArrays {
     /// beside it, here off `Proxy`'s inline size (`struct_sizes.rs`); read it with
     /// [`ServerSet::port_ofst_at`].
     server_port_ofst: Vec<i32>,
+    /// Sparse `(slot, guid)` for servers configured with `guid <val>` (Decision P3).
+    server_guids: Vec<(u32, Box<str>)>,
 }
 
 impl Default for ServerArrays {
@@ -819,7 +821,21 @@ impl ServerIdArrays {
                 }
                 ofst
             },
+            server_guids: extras.guid.clone(),
         }
+    }
+
+    /// The `guid` of server `slot`, if configured.
+    #[must_use]
+    pub fn server_guid(&self, slot: usize) -> Option<&str> {
+        let s32 = u32::try_from(slot).ok()?;
+        self.server_guids.iter().find(|(i, _)| *i == s32).map(|(_, g)| &**g)
+    }
+
+    /// All `(slot, guid)` pairs stored on this proxy's servers.
+    #[must_use]
+    pub fn guids(&self) -> &[(u32, Box<str>)] {
+        &self.server_guids
     }
 }
 
@@ -2204,6 +2220,7 @@ impl ServerSetMut<'_> {
         if let Some(ck) = self.0.srv.server_cookies.get_mut(slot) {
             *ck = None;
         }
+        self.0.ids.srv.server_guids.retain(|(i, _)| *i != slot32);
         set_track_slot(&mut self.0.srv.server_track, slot, None);
         self.0.srv_set().retr_remove(slot);
         crate::track::clear_server_views(self.0, slot);

@@ -516,6 +516,8 @@ pub struct ServerExtras {
     /// The servers whose health checks ride their `socks4` tunnel (`check-via-socks4`); a
     /// server without `socks4` is a no-op.
     pub check_via_socks4: Vec<u32>,
+    /// `guid <val>` on a `server` line, sparse so servers without a GUID pay zero heap bytes.
+    pub guid: Vec<(u32, Box<str>)>,
 }
 
 impl ServerExtras {

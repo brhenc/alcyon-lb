@@ -616,6 +616,7 @@ mod size_map;
 mod server_observe;
 mod del_server_gaps;
 mod cli_del_backend;
+mod cli_add_backend;
 mod cli_add_server;
 mod tcp_info_fetches;
 mod t653_dolog_followups;

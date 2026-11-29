@@ -196,11 +196,13 @@ impl DenseIdx {
         Some(e - b)
     }
 
-    /// Offset past the configured range for a dynamically added server on a known backend.
+    /// Offset past the configured range for a dynamically added server on a known backend,
+    /// or `srv.1` for a dynamically added backend (`srv.0 >= self.be_count()`).
     #[inline]
     fn added_offset(&self, srv: (usize, usize)) -> Option<usize> {
-        let len = self.be_len(srv.0)?;
-        srv.1.checked_sub(len)
+        (srv.0 < crate::table::MAX_PROXIES)
+            .then(|| self.be_len(srv.0).map_or(Some(srv.1), |len| srv.1.checked_sub(len)))
+            .flatten()
     }
 }
 
@@ -1955,6 +1957,10 @@ pub struct ProxyIdInfo {
     /// Backend/listen check rules (`option httpchk`, `http-check`, `tcp-check`, `option *chk`)
     /// retained so runtime `add server ... check` resolves the section's check definition.
     pub check_rules: Option<Arc<alcyon_config::ast::ProxyCheckTemplate>>,
+    /// Global unique identifier (`guid <val>`, Decision P3).
+    pub guid: Option<Box<str>>,
+    /// Per-worker backend counter rows for dynamically added backends under `per-thread`.
+    pub dyn_rows: Option<Arc<crate::statcnt::DynProxyRows>>,
 }
 
 /// The proxies, built once by [`Engine::build_shared_state`] and shared by every worker,
@@ -1981,6 +1987,12 @@ impl Proxies {
     #[must_use]
     pub fn new(proxies: Vec<Proxy>) -> Self {
         Self(Arc::new(crate::table::Table::new(proxies)))
+    }
+
+    /// Creates [`Proxies`] with the `dynpx_next_id` computed by `Config::proxy_ids`.
+    #[must_use]
+    pub fn with_next_dyn_id(proxies: Vec<Proxy>, next_dyn_id: u32) -> Self {
+        Self(Arc::new(crate::table::Table::new_with_dyn(proxies, next_dyn_id)))
     }
 
     /// The table these proxies are the view of: what [`crate::table::publish`] posts.
@@ -2971,6 +2983,8 @@ pub struct Engine {
     /// Every syslog target the config declared, global and per-proxy. Proxies reference
     /// these by index through `Proxy::log_target_idx`.
     log_targets: Vec<SyslogTarget>,
+    /// Named `defaults` sections retained on worker 0 (`show defaults`, `add backend`, T637 S6b).
+    defaults_sections: Arc<[alcyon_config::DefaultsSection]>,
     /// Value for the syslog TAG field. `HAProxy` uses the program name.
     log_tag: String,
     /// Global `tune.bufsize` value, stored per-engine to avoid races in tests that run
@@ -5526,6 +5540,11 @@ fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarg
         let idx = b.logs.iter().map(|c| intern(c, &mut targets)).collect();
         own.push((b.name.clone(), idx, b.log_global));
     }
+    for d in config.defaults_sections.iter().filter(|d| d.name.is_some()) {
+        for c in &d.logs {
+            let _ = intern(c, &mut targets);
+        }
+    }
 
     // First section of a name wins, as the linear `find` this replaces did: sorting by
     // (name, position) puts it first among equals.
@@ -6038,6 +6057,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
                 listen.tcp_check,
             )
             .map(Arc::new),
+            guid: listen.guid.clone(),
             ..ProxyIdInfo::default()
         }),
         name: listen.name.clone(),
@@ -6248,6 +6268,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             http_mode: fe.http_mode,
             retry_on: alcyon_config::RE_CONN_FAILED,
             first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path()).map(|p| p.display().to_string().into_boxed_str()),
+            guid: fe.guid.clone(),
             ..ProxyIdInfo::default()
         }),
         name: fe.name.clone(),
@@ -6346,7 +6367,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
     })
 }
 
-fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, be: &alcyon_config::BackendSection) -> io::Result<Proxy> {
+pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, be: &alcyon_config::BackendSection) -> io::Result<Proxy> {
     let mut http_req_rules = be.http_req_rules.clone();
     with_buffered_request(&mut http_req_rules, be.buffer_request);
     let timeouts = section_timeouts(&be.timeouts, None, be.srvtimeout, be.contimeout);
@@ -6426,6 +6447,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
                 be.tcp_check,
             )
             .map(Arc::new),
+            guid: be.guid.clone(),
             ..ProxyIdInfo::default()
         }),
         name: be.name.clone(),
@@ -6935,7 +6957,7 @@ impl Engine {
     link_declaration_order(&mut proxies);
     crate::logfwd::start(config)?;
     let _ = resolve_log_targets(config, &mut proxies);
-    Ok(Proxies::new(proxies))
+    Ok(Proxies::with_next_dyn_id(proxies, ids.next_dyn_id))
 }
 
 pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
@@ -7260,6 +7282,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             links_scratch: Vec::new(),
             h2_spawn_scratch: Vec::new(),
             log_targets,
+            defaults_sections: if worker_id == 0 {
+                Arc::from(config.defaults_sections.as_slice())
+            } else {
+                Arc::from([])
+            },
             log_tag: syslog_tag(config.global.as_ref().and_then(|g| g.log_tag.as_deref()).unwrap_or("haproxy")).to_string(),
             global_bufsize: bufsize,
             ssl_capture_size: config.global.as_ref().map_or(0, |g| g.tune_ssl_capture_buffer_size),
@@ -7447,8 +7474,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // publisher that no event of this worker reads an older one.
                 crate::mailbox::Msg::Table(t, g) => {
                     let epoch = t.epoch();
-                    self.has_observe = t.iter().any(|p| p.has_observe);
-                    self.any_set_nice = any_proxy_set_nice(&t);
+                    self.has_observe = t.has_observe();
+                    self.any_set_nice = t.any_set_nice();
+                    self.lb_snap.reserve_for_table(&t);
                     self.proxies = Proxies::from_table(t);
                     g.reply(wid, epoch);
                 }
@@ -8447,6 +8475,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             heavy: Vec::new(),
             h2_spawn: std::mem::take(&mut self.h2_spawn_scratch),
             log_targets: &self.log_targets,
+            defaults_sections: &self.defaults_sections,
             log_tag: &self.log_tag,
             step_emit,
             any_connect_log: self.any_connect_log,
@@ -11567,6 +11596,9 @@ fn clear_one(p: &Proxy) {
     if let Some(t) = p.ids.rows.as_deref() {
         t.clear(p.id as usize, true);
     }
+    if let Some(dr) = p.ids.dyn_rows.as_deref() {
+        dr.clear(true);
+    }
     p.srv_set().retr_clear();
 }
 
@@ -11599,6 +11631,9 @@ pub fn clear_proxy_maxima(proxies: &crate::table::Table) {
         p.srv_set().clear_added_counters_max();
         if let Some(t) = p.ids.rows.as_deref() {
             t.clear(p.id as usize, false);
+        }
+        if let Some(dr) = p.ids.dyn_rows.as_deref() {
+            dr.clear(false);
         }
     }
 }
@@ -11714,6 +11749,7 @@ struct EngineDispatcher<'a> {
     h2_spawn: Vec<(u32, TaskRef)>,
     /// Shared read-only: the sockets live on the `Engine`, proxies index into this.
     log_targets: &'a [SyslogTarget],
+    defaults_sections: &'a [alcyon_config::DefaultsSection],
     log_tag: &'a str,
     step_emit: Option<&'a LogEmit<'a>>,
     any_connect_log: bool,
@@ -19318,6 +19354,7 @@ impl EngineDispatcher<'_> {
             run_queue_len: self.run_queue_len,
             now,
             mailboxes: self.mailboxes,
+            defaults_sections: self.defaults_sections,
             worker_id: self.worker_id,
             task: applet.task,
         };

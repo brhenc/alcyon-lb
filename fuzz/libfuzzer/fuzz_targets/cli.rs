@@ -72,6 +72,7 @@ fuzz_target!(|data: &[u8]| {
         run_queue_len: 0,
         now: Tick(0),
         mailboxes,
+        defaults_sections: &[],
         worker_id: 0,
         task: TaskRef::NONE,
     };
