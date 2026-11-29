@@ -4,6 +4,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::default_path::DefaultPath;
 
 /// A set of HTTP status codes (100..=599), as `http-err-codes` and `http-fail-codes` build it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -144,6 +145,9 @@ pub struct StatsSocket {
     pub mode: Option<u32>,
     pub level: Option<String>,
     pub expose_fd: bool,
+    /// The line of the `stats socket` in the merged configuration text (0 for sockets
+    /// created in code, such as the master's worker socket).
+    pub line: usize,
 }
 
 /// What a `stats socket` listens on (`str2sa_range`, src/tools.c, with the forms Alcyon serves).
@@ -223,6 +227,10 @@ pub struct GlobalSection {
     pub node: Option<String>,
     /// `description <text>`: `show info`'s `description` and the stats page's `show-desc` text (`global.desc`).
     pub description: Option<String>,
+    /// `default-path { current | config | parent | origin <path> }`: where files named by a
+    /// relative path in the configuration are loaded from. `DefaultPath::default()` (`current`)
+    /// when unset.
+    pub default_path: DefaultPath,
     /// `h1-case-adjust` and `h1-case-adjust-file`: `(from, to)` pairs in the order given, `from`
     /// unique (`add_hdr_case_adjust`).
     pub h1_case_adjust: Vec<(String, String)>,
@@ -232,6 +240,11 @@ pub struct GlobalSection {
     /// `tune.resolvers.cache-size` (Alcyon-only, T489): the `do-resolve` answers each worker
     /// keeps (default 1024).
     pub resolvers_cache_size: Option<usize>,
+    /// `tune.stick-counters`: how many stick counters `track-sc*` and the `sc-inc-gpc*` /
+    /// `sc-add-gpc*` / `sc-set-gpt*` actions may use (0 disables them). Default 3,
+    /// `MAX_SESS_STKCTR`, the number of slots Alcyon implements (`Session::stick_counters`);
+    /// `None` is that default. `HAProxy` allows up to 100; Alcyon refuses 4 and up.
+    pub stick_counters: Option<u8>,
     /// `http-err-codes`: the statuses that count as an error (`http_err_cnt`), if set.
     pub http_err_codes: Option<StatusCodeSet>,
     /// `http-fail-codes`: the statuses that count as a failure (`http_fail_cnt`), if set.
@@ -242,6 +255,9 @@ pub struct GlobalSection {
     pub stats_socket: Option<String>,
     /// What the first `stats socket` listens on; set whenever `stats_socket` is.
     pub stats_socket_addr: Option<StatsAddr>,
+    /// The line of the first `stats socket` in the merged configuration text (0 when it
+    /// comes from the command line or from code).
+    pub stats_socket_line: usize,
     /// Permissions mode for admin socket.
     pub stats_socket_mode: Option<u32>,
     /// Privilege level for admin socket.

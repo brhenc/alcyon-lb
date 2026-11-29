@@ -248,6 +248,12 @@ pub struct StreamFacts {
     pub req_in: u64,
     /// The response's bytes in (`logs.res_in`), the same the log's `%B` reads.
     pub res_in: u64,
+    /// The request's bytes out (`logs.req_out`): the HTX size sent to a server, `0` when the
+    /// proxy answered the request itself. Zero during a rule pass (the oracle snapshots at close).
+    pub req_out: u64,
+    /// The response's bytes out (`logs.res_out`): the HTX size sent to the client, twice for a
+    /// reply the proxy made itself. Zero during a rule pass.
+    pub res_out: u64,
 }
 
 /// Why a client connection failed before a session began (`conn->err_code`): what
@@ -1077,11 +1083,7 @@ pub struct CtxConvDesc {
 /// missing. They are not registered, and the configuration is refused where they appear
 /// (`alcyon-rt`'s load-time checks), rather than evaluated to a constant: each of these used
 /// to load and return 0 or 1, which an ACL then compared as if it were the state.
-pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
-    // BYTESFETCH: registered, and a copy of `req.bytes_in`/`res.bytes_in`.
-    ("req.bytes_out", "Alcyon does not count the bytes it forwards after rewriting the message"),
-    ("res.bytes_out", "Alcyon does not count the bytes it forwards after rewriting the message"),
-];
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[];
 
 /// Why `name` -- a fetch or a converter -- is in [`NOT_IMPLEMENTED`].
 #[must_use]
@@ -3390,6 +3392,16 @@ impl Registry {
             name: "res.bytes_in",
             out_type: SampleType::Sint,
             func: |ctx, _args| ctx.stream.map(|s| Sample::Sint(i64::try_from(s.res_in).unwrap_or(i64::MAX))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "req.bytes_out",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.stream.map(|s| Sample::Sint(i64::try_from(s.req_out).unwrap_or(i64::MAX))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "res.bytes_out",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.stream.map(|s| Sample::Sint(i64::try_from(s.res_out).unwrap_or(i64::MAX))),
         });
 
         crate::rawpayload::register(self);

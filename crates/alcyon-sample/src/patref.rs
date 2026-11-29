@@ -579,8 +579,9 @@ fn find(kind: RefKind, ident: &str) -> Result<Arc<PatRef>, String> {
 
 /// Scans the configuration text for the files its ACLs and maps read, so that they are
 /// registered in the order they are written, with where they are used. `locate` turns a
-/// line of `text` into the file and line it came from.
-pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize)) {
+/// line of `text` into the file and line it came from; `resolve` turns a relative path named
+/// at `line` into the absolute path to read (the global `default-path` decides the base).
+pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolve: &dyn Fn(&str, usize) -> String) {
     for (n, raw) in text.lines().enumerate() {
         let line = raw.split(" #").next().unwrap_or(raw);
         let line = if line.trim_start().starts_with('#') { "" } else { line };
@@ -606,7 +607,7 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize)) {
             let Some(fetch) = group.first() else { continue };
             for w in group.windows(2) {
                 if w[0] == "-f" {
-                    if let Ok(r) = acl_file(w[1]) {
+                    if let Ok(r) = acl_file(&resolve(w[1], n + 1)) {
                         r.add_user(format!("acl at file '{file}' line {fline}"));
                     }
                 }
@@ -635,7 +636,7 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize)) {
             let end = args.find([',', ')']).unwrap_or(args.len());
             let path = args[..end].trim_matches(['"', '\'']);
             if !path.is_empty() {
-                let _ = map_file_typed(path, keys, vals, Some(format!("map at file '{file}' line {fline}")));
+                let _ = map_file_typed(&resolve(path, n + 1), keys, vals, Some(format!("map at file '{file}' line {fline}")));
             }
         }
     }
@@ -1029,7 +1030,7 @@ mod tests {
         let map = tmp("s.map", "k v\n");
         let (mi, mp, mr) = (tmp("s_i.map", "1 a\n"), tmp("s_p.map", "1.1.1.1 a\n"), tmp("s_r.map", "^a b\n"));
         let text = format!("frontend f\n  acl a path -f {acl}\n  http-request set-var(txn.x) path,map_beg({map},d)\n  use_backend b if {{ path -f {acl} }} # c\n  http-request set-var(txn.y) path,map_int({mi},0),map_ip({mp},0),map_reg({mr},0)\n");
-        scan_config(&text, &|l| ("c.cfg".to_string(), l));
+        scan_config(&text, &|l| ("c.cfg".to_string(), l), &|p, _| p.to_string());
         let shown = command("show", RefKind::Acl, &[], None);
         assert!(shown.contains("used by acl at file 'c.cfg' line 2, acl at file 'c.cfg' line 4"), "{shown}");
         assert!(shown.contains("acl 'path' file 'c.cfg' line 2."), "{shown}");

@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use crate::ast::{LogForwardSection, LogProfileSection, RingSection, ProxyKind, ServerExtras,
+use crate::ast::{LogForwardSection, LogProfileSection, RingSection, PersistRule, ProxyKind, ServerExtras,
     clear_http_errors_sections, clear_resolved_checks, clear_userlists,
     http_errors_section, http_errors_section_code,
     register_userlist, take_userlists, Userlist, UserlistUser,
@@ -21,7 +21,7 @@ use crate::ast::{LogForwardSection, LogProfileSection, RingSection, ProxyKind, S
     MysqlCheckVersion, ProtoCheckConfig, ResolvedCheckConfig, ResolvedHttpCheck,
     HdrPattern, ResolvedHttpExpectRule, ResolvedHttpSend, ResolvedHttpStep, ResolvedTcpStep, SampleRef, SectionKind, Server, ServerSsl,
     SslVerify, StatsConfig, TlsVersion,
-    StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern,
+    StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern, TcpCheckExpectStatus,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule,
     TcpReqSessionAction, TcpReqSessionRule, TimeoutConfig, UseBackendRule, UseServerRule,
 };
@@ -156,7 +156,14 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     clear_http_errors_sections();
     clear_userlists();
     warn::reset();
+    // Reset the `default-path` mode so a previous `parse_str` call in the same process cannot
+    // leak its mode into this one; the file starts and working directory are set by the binary
+    // before each parse.
+    crate::default_path::reset_path_ctx();
     acl_scope::begin();
+    // `tune.stick-counters` resets to the default for every config, as the process-wide
+    // `global.tune.nb_stk_ctr` starts at `MAX_SESS_STKCTR` for every load.
+    STICK_COUNTERS.with(|c| c.set(3));
     struct EndScope;
     impl Drop for EndScope {
         fn drop(&mut self) {
@@ -516,7 +523,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     CurrentSection::Backend(b) => warn::set_proxy(&b.name),
                     _ => warn::set_proxy(""),
                 }
-                parse_section_directive(section, tokens, kw)?;
+                parse_section_directive(section, tokens, kw, (backends.as_slice(), listens.as_slice()))?;
                 if kw.text == "id" {
                     for (kind, name, id) in section.explicit_id() {
                         if let Some((_, okind, oname, oline)) = explicit_ids.iter().find(|e| e.0 == id) {
@@ -583,6 +590,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     if let Some(g) = global.as_ref() {
         apply_ssl_bases(g, &mut listens, &mut frontends, &mut backends, &mut log_forwards);
     }
+    resolve_ssl_paths(&mut listens, &mut frontends, &mut backends, &mut log_forwards);
     check_bind_client_auth(&listens, &frontends, &log_forwards)?;
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
     if let Some(g) = global.as_ref() {
@@ -680,6 +688,56 @@ thread_local! {
     /// `-dr`: a server whose name does not resolve starts in maintenance instead of failing
     /// the load (`GTUNE_RESOLVE_DONTFAIL`).
     static RESOLVE_DONTFAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// `global.tune.nb_stk_ctr` as of the line being parsed: `tune.stick-counters`, or 3
+    /// (`MAX_SESS_STKCTR`) when the `global` section does not set it. The `track-sc*` and
+    /// `sc-inc-gpc*` / `sc-add-gpc*` / `sc-set-gpt*` rule parsers read it the way `HAProxy`
+    /// reads the global: at the point the rule line is parsed, so a `tune.stick-counters`
+    /// written in a `global` section only binds rules parsed after it. Alcyon implements
+    /// three slots, so only 0..=3 is accepted; `parse_str` resets it to 3.
+    static STICK_COUNTERS: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
+}
+
+/// The whole-word `strtol` the `tune.stick-counters` and `sc-*` parsers rely on, measured
+/// against the oracle: an optional sign, then as many digits as there are; overflow
+/// saturates at `i64::MIN`/`MAX` and then truncates to `i32` the way the `int` there does.
+/// `None` when the word holds no number at all, or when it ends before the word does
+/// (`*error != 0` in `stk_parse_stick_counters` and the action parsers).
+pub(crate) fn strtol_word(word: &str) -> Option<i32> {
+    let (neg, rest) = match word.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => match word.strip_prefix('+') {
+            Some(d) => (false, d),
+            None => (false, word),
+        },
+    };
+    if rest.is_empty() {
+        // No digit: `strtol` reads 0, but only the empty word consumes it (a bare
+        // `tune.stick-counters` is valid and means 0); a sign alone leaves `*error` on it.
+        return (!neg).then_some(0);
+    }
+    if !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `strtol` clamps at `LONG_MIN`/`LONG_MAX` on overflow, sign included.
+    let mut saturated: Option<i64> = None;
+    let mut value: i64 = 0;
+    for b in rest.bytes() {
+        if saturated.is_some() {
+            continue;
+        }
+        match value.checked_mul(10).and_then(|v| v.checked_add(i64::from(b - b'0'))) {
+            Some(v) => value = v,
+            None => saturated = Some(if neg { i64::MIN } else { i64::MAX }),
+        }
+    }
+    let signed = match saturated {
+        Some(clamped) => clamped,
+        None => if neg { -value } else { value },
+    };
+    Some(signed as i32)
 }
 
 /// `-dr` on the command line, for the next [`parse_str`] on this thread.
@@ -849,6 +907,64 @@ fn apply_ssl_bases(
     let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_mut()));
     for ds in defaults {
         rebase_server_ssl(&mut ds.ssl, crt_base, ca_base);
+    }
+}
+
+/// Resolve the TLS file paths (`crt`, `ca-file`, `ca-verify-file`, `crl-file`) against the current
+/// default-path base, after the crt-base/ca-base have been applied. HAProxy loads these files after
+/// the whole configuration is read, when the working directory points at the last configuration
+/// file, so a relative path is resolved against that file's directory; absolute paths and references
+/// that name no file (`@system-ca`) are left alone.
+fn resolve_ssl_paths(
+    listens: &mut [ListenSection],
+    frontends: &mut [FrontendSection],
+    backends: &mut [BackendSection],
+    log_forwards: &mut [LogForwardSection],
+) {
+    let lf_binds = log_forwards.iter_mut().flat_map(|lf| lf.binds.iter_mut()).filter_map(|b| {
+        if let crate::ast::LogForwardBind::Tcp(bind) = b { Some(bind) } else { None }
+    });
+    let binds = listens
+        .iter_mut()
+        .flat_map(|l| l.binds.iter_mut())
+        .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()))
+        .chain(lf_binds);
+    for bind in binds {
+        for crt in &mut bind.crt {
+            *crt = crate::default_path::resolve_path_last_file(crt);
+        }
+        if let Some(ca) = bind.client_auth.as_deref_mut() {
+            for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
+                if let Some(p) = slot.as_mut() {
+                    *p = crate::default_path::resolve_path_last_file(p);
+                }
+            }
+        }
+    }
+    let mut servers: Vec<&mut Server> = Vec::new();
+    servers.extend(listens.iter_mut().flat_map(|l| l.servers.iter_mut()));
+    servers.extend(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
+    for srv in servers {
+        if let Some(ssl) = srv.ssl.as_mut() {
+            resolve_server_ssl(ssl);
+        }
+    }
+    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_mut()));
+    for ds in defaults {
+        resolve_server_ssl(&mut ds.ssl);
+    }
+}
+
+/// Resolve one server's SSL file paths against the current default-path base.
+fn resolve_server_ssl(ssl: &mut ServerSsl) {
+    if let Some(p) = ssl.crt.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
+    }
+    if let Some(p) = ssl.ca_file.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
+    }
+    if let Some(p) = ssl.crl_file.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
     }
 }
 
@@ -1240,13 +1356,14 @@ pub(crate) fn parse_section_directive(
     section: &mut CurrentSection,
     tokens: &[Token],
     kw: &Token,
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match section {
         CurrentSection::Global(g) => parse_global_directive(g, tokens, kw),
         CurrentSection::Defaults(d) => parse_defaults_directive(d, tokens, kw),
-        CurrentSection::Listen(l) => parse_listen_directive(l, tokens, kw),
+        CurrentSection::Listen(l) => parse_listen_directive(l, tokens, kw, others),
         CurrentSection::Frontend(f) => parse_frontend_directive(f, tokens, kw),
-        CurrentSection::Backend(b) => parse_backend_directive(b, tokens, kw),
+        CurrentSection::Backend(b) => parse_backend_directive(b, tokens, kw, others),
         CurrentSection::Userlist(u) => parse_userlist_directive(u, tokens, kw),
         CurrentSection::Ring(r) => ring::parse_ring_directive(r, tokens, kw),
         CurrentSection::LogForward(l) => ring::parse_log_forward_directive(l, tokens, kw),
@@ -1298,7 +1415,6 @@ const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &[
 ///
 /// None of these appears in a reg-test that passed before T94.
 const OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[(&str, &str)] = &[
-    ("disable-h2-upgrade", "Alcyon would still accept HTTP/2 on this HTTP/1 listener"),
     (
         "allbackups",
         "Alcyon sends traffic to the first available backup server only, not to all of them",
@@ -1483,14 +1599,14 @@ pub(crate) fn parse_cookie(
     Ok(())
 }
 
-enum TimeErr {
+pub(crate) enum TimeErr {
     Over,
     Char(char),
 }
 
 /// A time in seconds as `parse_time_err(.., TIME_UNIT_S)` reads it: digits, then `us`,
 /// `ms`, `s`, `m`, `h` or `d` (none: seconds), rounded up to a whole second.
-fn parse_time_secs(text: &str) -> Result<u32, TimeErr> {
+pub(crate) fn parse_time_secs(text: &str) -> Result<u32, TimeErr> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
         return Err(TimeErr::Char(text.chars().next().unwrap_or('\0')));
@@ -1541,10 +1657,23 @@ pub(crate) fn parse_srvtimeout(kw: &Token) -> Result<(), ConfigError> {
     ))
 }
 
+/// Where a `timeout` keyword applies, for the capability warning (`proxy_parse_timeout`,
+/// `src/proxy.c`): `client-fin` needs the frontend capability, `server-fin` the backend one.
+/// A `defaults` or `listen` section has both, so neither is warned there.
+pub(crate) enum TimeoutCap<'a> {
+    /// Both capabilities (a `defaults` or `listen` section): no capability warning.
+    Both,
+    /// A frontend: no backend capability, so `server-fin` is kept but warned as ignored.
+    Frontend(&'a str),
+    /// A backend: no frontend capability, so `client-fin` is kept but warned as ignored.
+    Backend(&'a str),
+}
+
 pub(crate) fn parse_timeout_directive(
     timeouts: &mut TimeoutConfig,
     tokens: &[Token],
     kw: &Token,
+    cap: &TimeoutCap,
 ) -> Result<(), ConfigError> {
     // `proxy_parse_timeout` (src/proxy.c), measured on 3.5-dev8: the word first, then the
     // value. `handshake` is in HAProxy's list and refused by it all the same.
@@ -1559,8 +1688,12 @@ pub(crate) fn parse_timeout_directive(
         "queue" => &mut timeouts.queue,
         "tunnel" => &mut timeouts.tunnel,
         "tarpit" => &mut timeouts.tarpit,
+        // `mode tcp`: once a side has sent its FIN, this replaces that side's I/O timeout
+        // (`sc_set_hcto`, `src/stconn.c`).
+        "client-fin" => &mut timeouts.client_fin,
+        "server-fin" => &mut timeouts.server_fin,
         // HAProxy's, which Alcyon has no use for: refused rather than dropped (T240).
-        "client-fin" | "server-fin" | "client-hs" => &mut None,
+        "client-hs" => &mut None,
         _ => {
             return Err(ConfigError::new(
                 kw.line,
@@ -1592,8 +1725,21 @@ pub(crate) fn parse_timeout_directive(
             format!("'timeout {target}' : unexpected extra argument '{}' after value '{}'.", extra.text, value.text),
         ));
     }
-    if matches!(target, "client-fin" | "server-fin" | "client-hs") {
+    if target == "client-hs" {
         return Err(ConfigError::new(kw.line, kw.col, format!("'timeout {target}' is not implemented in Alcyon")));
+    }
+    // `proxy_parse_timeout`: a timeout that needs a capability the section lacks is kept but
+    // warned as ignored. `client-fin` needs the frontend capability, `server-fin` the backend
+    // one; a `defaults`/`listen` section has both, so neither is warned there.
+    if let TimeoutCap::Backend(name) = cap {
+        if target == "client-fin" {
+            warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &format!("'timeout client-fin' will be ignored because backend '{name}' has no frontend capability"));
+        }
+    }
+    if let TimeoutCap::Frontend(name) = cap {
+        if target == "server-fin" {
+            warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &format!("'timeout server-fin' will be ignored because frontend '{name}' has no backend capability"));
+        }
     }
     *slot = Some(dur);
     Ok(())
@@ -1787,14 +1933,8 @@ pub(crate) fn parse_use_server(
             "'use-server' requires either 'if' or 'unless' followed by a condition.",
         ));
     }
-    if tokens[1].text.contains("%[") || tokens[1].text.contains('%') {
-        return Err(ConfigError::new(
-            tokens[1].line,
-            tokens[1].col,
-            "'use-server' with a log-format server name is not implemented by Alcyon; \
-             the rule would pick no server",
-        ));
-    }
+    // A log-format server name (`%` / `%[`) is allowed: it is compiled at load and evaluated
+    // per request (`rule_compiled::use_server`), exactly like `use_backend`.
     // The check above leaves a condition to parse, so this never yields `None`.
     let server = tokens[1].text.clone();
     rules.extend(parse_acl_condition_from_tokens(&tokens[2..])?.map(|cond| UseServerRule { server, cond }));
@@ -1816,6 +1956,37 @@ pub(crate) fn parse_force_be_switch(
     }
     // The check above leaves a condition to parse, so this never yields `None`.
     rules.extend(parse_acl_condition_from_tokens(&tokens[1..])?);
+    Ok(())
+}
+
+pub(crate) fn parse_persist_rule(
+    rules: &mut Vec<PersistRule>,
+    is_force: bool,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    // A keyword followed by something that is not `if`/`unless` is refused; a bare keyword
+    // (no following keyword) is handled by the `None` below.
+    if let Some(t) = tokens.get(1) {
+        if !matches!(t.text.as_str(), "if" | "unless") {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'{}' requires either 'if' or 'unless' followed by a condition.", kw.text),
+            ));
+        }
+    }
+    let cond = match parse_acl_condition_from_tokens(&tokens[1..])? {
+        Some(c) => c,
+        None => {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'{}' requires either 'if' or 'unless' followed by a condition.", kw.text),
+            ));
+        }
+    };
+    rules.push(PersistRule { is_force, cond });
     Ok(())
 }
 
@@ -1894,6 +2065,11 @@ fn validate_tracking(listens: &[ListenSection], backends: &[BackendSection]) -> 
             if server.check {
                 return Err(err("unable to enable checks and tracking at the same time!".to_string()));
             }
+            // `_srv_parse_finalize` (src/server.c): `init-state` (even inherited from
+            // `default-server`) and `track` are refused together, before the target is sought.
+            if server.init_state != crate::InitState::None {
+                return Err(err("unable to set init-state and tracking at the same time!".to_string()));
+            }
             let (tpx, tsv) = tracked_target(px, spec);
             if !all.iter().any(|(n, _)| *n == tpx) {
                 return Err(err(format!("unable to find required proxy '{tpx}' for tracking.")));
@@ -1924,6 +2100,26 @@ pub(crate) fn validate_config(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
 ) -> Result<(), ConfigError> {
+    // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
+    // Alcyon does not implement; a mode-http proxy that sets or inherits either is refused.
+    for (mode, timeouts) in frontends
+        .iter()
+        .map(|f| (f.mode, &f.timeouts))
+        .chain(backends.iter().map(|b| (b.mode, &b.timeouts)))
+        .chain(listens.iter().map(|l| (l.mode, &l.timeouts)))
+    {
+        if mode != Mode::Http {
+            continue;
+        }
+        if timeouts.client_fin.is_some() || timeouts.server_fin.is_some() {
+            let which = if timeouts.client_fin.is_some() { "client-fin" } else { "server-fin" };
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("'timeout {which}' is implemented for 'mode tcp' only in Alcyon"),
+            ));
+        }
+    }
     // `quic` is a mux for HTTP: `src/cfgparse-listen.c` refuses it on a TCP-mode frontend.
     let mut quic_alerts = Vec::new();
     for f in frontends.iter().filter(|f| f.mode != Mode::Http) {
@@ -1967,6 +2163,27 @@ pub(crate) fn validate_config(
             ));
         }
     }
+    // `server ... redir <prefix>` is an HTTP-only feature (`src/proxy.c`): refuse it in any
+    // non-HTTP proxy. The proxy is named as `HAProxy` names it (`proxy` for a listen).
+    let check_redir = |type_str: &str, name: &str, servers: &[crate::ast::Server], extras: &ServerExtras| -> Result<(), ConfigError> {
+        for &(i, _) in &extras.redir {
+            if let Some(s) = servers.get(i as usize) {
+                let line = extras.name_lines.get(s.id.as_str()).copied().unwrap_or(1) as usize;
+                return Err(ConfigError::new(
+                    line,
+                    1,
+                    format!("{type_str} '{name}' : server cannot have cookie or redirect prefix in non-HTTP mode."),
+                ));
+            }
+        }
+        Ok(())
+    };
+    for l in listens.iter().filter(|l| l.mode != Mode::Http) {
+        check_redir("proxy", &l.name, &l.servers, &l.server_extras)?;
+    }
+    for b in backends.iter().filter(|b| b.mode != Mode::Http) {
+        check_redir("backend", &b.name, &b.servers, &b.server_extras)?;
+    }
     let bufsize = global.and_then(|g| g.bufsize).unwrap_or(16384);
     if bufsize < 16384 {
         // `src/proxy.c`: an HTTP proxy (frontend or listen) whose `bind` offers `h2` by ALPN
@@ -2006,8 +2223,13 @@ pub(crate) fn validate_config(
     }
 
     // `use-server` names are resolved when the configuration loads (`check_config_validity`).
+    // A log-format name (`%` / `%[`) is resolved per request, so only static names are looked
+    // up here.
     for l in listens {
         for r in &l.use_servers {
+            if r.server.contains('%') {
+                continue;
+            }
             if !l.servers.iter().any(|s| s.id == r.server) {
                 return Err(ConfigError::alerts(vec![(0, format!(
                     "proxy '{}' : unable to find server '{}' referenced in a 'use-server' rule.", l.name, r.server))]));
@@ -2016,11 +2238,66 @@ pub(crate) fn validate_config(
     }
     for b in backends {
         for r in &b.use_servers {
+            if r.server.contains('%') {
+                continue;
+            }
             if !b.servers.iter().any(|s| s.id == r.server) {
                 return Err(ConfigError::alerts(vec![(0, format!(
                     "backend '{}' : unable to find server '{}' referenced in a 'use-server' rule.", b.name, r.server))]));
             }
         }
+    }
+    // `init_srv_check` (`src/check.c`): a health check needs a port from somewhere —
+    // `check port`, the port of the address of `check addr`, or the server's own port.
+    // A server whose port is an offset (`+N`/`-N`) or absent is `SRV_F_MAPPORTS` and has
+    // none of those: refuse, unless a `tcp-check` `connect` step carries one. `HAProxy`
+    // prints one alert per such server, without file and line.
+    let mut check_port_alerts: Vec<(usize, String)> = Vec::new();
+    'proxies: for (ptype, name, servers, extras, tcp_check, tcp_checks) in listens
+        .iter()
+        .map(|l| ("proxy", &l.name, &l.servers, &l.server_extras, l.tcp_check, &l.tcp_checks))
+        .chain(backends.iter().map(|b| ("backend", &b.name, &b.servers, &b.server_extras, b.tcp_check, &b.tcp_checks)))
+    {
+        for s in servers {
+            if !s.check {
+                continue;
+            }
+            // The port the check connects to: `check port`, then the server's own port
+            // (`check addr` here carries an IP and never a port).
+            if s.check_port.is_some_and(|p| p > 0) || s.addr.port() > 0 {
+                continue;
+            }
+            // A server whose address is a name resolves at check time: `init_srv_check`
+            // skips the test for non-inet addresses, and so does this one.
+            let check_inet = s.pool.as_ref().and_then(|p| p.check_addr).is_some() || !s.addr.ip().is_unspecified();
+            if !check_inet {
+                continue;
+            }
+            // The `tcp-check` rules only count with `option tcp-check`; without it
+            // `HAProxy` warns and ignores them, so the rule set is empty.
+            let rules: &[crate::ast::TcpCheckAction] = if tcp_check { tcp_checks } else { &[] };
+            let line = extras.name_lines.get(s.id.as_str()).copied().unwrap_or(0) as usize;
+            let msg = if rules.is_empty() {
+                format!("config: {ptype} '{name}': server '{}' has neither service port nor check port.", s.id)
+            } else {
+                // `get_first_tcpcheck_rule`: the first rule after comments.
+                let first = rules.iter().find(|r| !matches!(r, crate::ast::TcpCheckAction::Comment(_)));
+                let first_has_port = matches!(first, Some(crate::ast::TcpCheckAction::Connect { port: Some(p), .. }) if *p > 0);
+                if !first_has_port {
+                    format!("config: {ptype} '{name}': server '{}' has neither service port nor check port nor tcp_check rule 'connect' with port information.", s.id)
+                } else if rules.iter().any(|r| matches!(r, crate::ast::TcpCheckAction::Connect { port: None, .. }) || matches!(r, crate::ast::TcpCheckAction::Connect { port: Some(0), .. })) {
+                    format!("config: {ptype} '{name}': server '{}' has neither service port nor check port, and a tcp_check rule 'connect' with no port information.", s.id)
+                } else {
+                    continue;
+                }
+            };
+            // `init_srv_check` returns `ERR_ABORT`: the check stops at the first one.
+            check_port_alerts.push((line, msg));
+            break 'proxies;
+        }
+    }
+    if !check_port_alerts.is_empty() {
+        return Err(ConfigError::alerts(check_port_alerts));
     }
     validate_tracking(listens, backends)?;
     stick::validate_stick_rules(listens, frontends, backends)?;

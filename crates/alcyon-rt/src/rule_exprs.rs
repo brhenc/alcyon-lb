@@ -418,8 +418,14 @@ fn res_set_var<'a>(name: &str, fmt: &'a str) -> Exprs<'a> {
 fn http_res(a: &HttpResAction) -> Exprs<'_> {
     match a {
         HttpResAction::SetHeader { name, fmt } => res_set_var(name, fmt),
+        HttpResAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
+        HttpResAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
+        HttpResAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
         HttpResAction::Capture { expr, .. } => vec![("capture".into(), expr, false)],
         HttpResAction::Pause { expr: Some(expr), .. } => vec![("pause".into(), expr, false)],
+        HttpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
+        HttpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
+        HttpResAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -485,8 +491,11 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
         TcpResAction::Accept
         | TcpResAction::Reject
         | TcpResAction::SilentDrop
+        | TcpResAction::Close
         | TcpResAction::SetVarFmt { .. }
         | TcpResAction::UnsetVar { .. }
+        | TcpResAction::SetLogLevel(_)
+        | TcpResAction::DoLog
         | TcpResAction::ScIncGpc0 { .. }
         | TcpResAction::ScIncGpc1 { .. }
         | TcpResAction::ScIncGpc { .. } => Vec::new(),
@@ -664,6 +673,83 @@ pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), S
     sections.iter().try_for_each(|s| s.check(config, registry))
 }
 
+/// What a `tcp-check expect status-code` expression cannot read: `parse_tcpcheck_expect`
+/// refuses a fetch whose sources do not carry `SMP_VAL_BE_CHK_RUL`, which (`fetch_cap`,
+/// `src/sample.c`) the backend, the constants, the internal samples, the response (a
+/// check's own), the client and server addresses, the server-side connection and the
+/// server do carry, and the request side and the client-side connection do not. Measured
+/// on 3.5-dev11: `req.hdr(host)` "HTTP request headers", `req.len` and `req.payload`
+/// "request buffer", `method`, `req.ver` and `req.proto_http` "HTTP request",
+/// `req.bytes_in()` "request buffer statistics", `fe_name` "frontend", `ssl_fc_cipher`
+/// "client-side connection"; `env(X)`, `be_name`, `srv_name`, `src` and
+/// `req.timer.queue` load.
+#[must_use]
+pub fn tcp_check_unavailable(fetch: &str) -> Option<&'static str> {
+    if let Some(part) = request_part(fetch, true).or_else(|| tcp_request_part(fetch)) {
+        return Some(part);
+    }
+    match fetch {
+        // The request line's persistent facts (`SMP_USE_HRQHP`).
+        "method" | "req.ver" | "req.proto_http" => Some("HTTP request"),
+        // `SMP_USE_RQFIN`.
+        "req.bytes_in" | "req.bytes_out" => Some("request buffer statistics"),
+        // `SMP_USE_FTEND`.
+        "fe_name" | "fe_id" | "fe_conn" | "fe_sess_rate" => Some("frontend"),
+        // `SMP_USE_L5CLI`.
+        "ssl_fc_alpn" | "ssl_fc_cipher" | "ssl_fc_cipherlist_bin" | "ssl_fc_cipherlist_hex"
+        | "ssl_fc_cipherlist_str" | "ssl_fc_cipherlist_xxh" | "ssl_fc_ecformats_bin"
+        | "ssl_fc_eclist_bin" | "ssl_fc_err" | "ssl_fc_err_str" | "ssl_fc_extlist_bin"
+        | "ssl_fc_is_resumed" | "ssl_fc_protocol" | "ssl_fc_protocol_hello_id"
+        | "ssl_fc_sigalgs_bin" | "ssl_fc_sni" | "ssl_fc_supported_versions_bin" => Some("client-side connection"),
+        _ => None,
+    }
+}
+
+/// The `status-code` expression of every `tcp-check expect` rule: `parse_tcpcheck_expect`
+/// refuses an unknown fetch or converter, an expression that does not parse, and a fetch
+/// whose sources do not carry `SMP_VAL_BE_CHK_RUL`.
+///
+/// # Errors
+/// The first refused expression, in `HAProxy`'s text ("error detected while parsing
+/// status-code expression : unknown fetch method 'bogus'."), with the line of the
+/// `tcp-check expect` directive.
+pub fn validate_tcp_check_status_codes(config: &Config, registry: &Registry) -> Result<(), String> {
+    use alcyon_config::ast::checks::TcpCheckAction;
+    let rules = config
+        .defaults
+        .iter()
+        .map(|d| &d.tcp_checks)
+        .chain(config.listens.iter().map(|l| &l.tcp_checks))
+        .chain(config.backends.iter().map(|b| &b.tcp_checks));
+    for rules in rules {
+        for rule in rules {
+            let (expr, line) = match rule {
+                TcpCheckAction::Expect { status_code: Some((expr, line)), .. } => (expr.as_str(), *line),
+                _ => continue,
+            };
+            let e = match check_sample_expr(expr, registry) {
+                Err(e) => e,
+                Ok(_) => match tcp_check_unavailable(leading_fetch(expr)) {
+                    Some(part) => format!(
+                        " fetch method '{expr}' extracts information from '{part}', none of \
+                         which is available here."
+                    ),
+                    None => continue,
+                },
+            };
+            let mut e = e;
+            if !e.ends_with('.') {
+                e.push_str(".");
+            }
+            return Err(format!(
+                "parsing [line {line}]: 'tcp-check expect' : error detected while parsing \
+                 status-code expression : {e}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Checks the pattern of every `stick on|match|store-request|store-response` rule: the fetch
 /// and converters exist ("'stick': unknown fetch method 'nosuch'", `parse_stick`).
 ///
@@ -702,6 +788,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
     crate::proxy_state::check_sample_refs(config, registry)?;
     validate_acls(config)?;
     validate_rule_exprs(config, registry)?;
+    validate_tcp_check_status_codes(config, registry)?;
     validate_stick_rules(config, registry)?;
     validate_formats(config, registry)
 }
@@ -857,6 +944,12 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
             if let alcyon_config::ast::HttpCheckAction::SetVar { var_name, expr } = act {
                 check_sample_expr(expr, registry)
                     .map_err(|e| format!("{what} '{name}': error detected while parsing http-check set-var({var_name}) : {e}"))?;
+            }
+            if let alcyon_config::ast::HttpCheckAction::Expect { status_code: Some(expr), .. } = act {
+                // `HAProxy` parses the `status-code` expression at load (`sample_parse_expr`):
+                // `'http-check expect' : error detected while parsing status-code expression : unknown fetch method 'bogus'.`
+                check_sample_expr(expr, registry)
+                    .map_err(|e| format!("{what} '{name}': error detected while parsing status-code expression : {e}"))?;
             }
             if let alcyon_config::ast::HttpCheckAction::Expect { pattern, .. } = act {
                 use alcyon_config::ast::HttpCheckExpectPattern as P;

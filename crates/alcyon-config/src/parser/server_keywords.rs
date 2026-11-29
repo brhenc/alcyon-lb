@@ -81,19 +81,15 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("hash-key", Arg::Word, ROUTE),
     not_for_default!("id", Arg::Word, Ignore("handled with the other server keywords in parse_server")),
     kw!("idle-ping", Arg::Delay, Ignore("idle connection pings")),
-    kw!("init-state", Arg::Word, Refuse("Alcyon does not implement it; the server would take traffic in a state it should not")),
     kw!("log-bufsize", Arg::Word, Ignore("log servers only")),
     kw!("log-proto", Arg::Word, Ignore("log servers only")),
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),
     kw!("minconn", Arg::Word, Ignore("the dynamic connection limit")),
     kw!("namespace", Arg::Word, ROUTE),
     kw!("non-stick", Arg::None, ROUTE),
-    kw!("on-marked-down", Arg::Word, Refuse("Alcyon does not implement it; sessions it should end would continue")),
-    kw!("on-marked-up", Arg::Word, Refuse("Alcyon does not implement it; sessions it should end would continue")),
     kw!("pool-conn-name", Arg::Word, Refuse(
         "Alcyon does not implement it; requests it should keep apart would share server connections",
     )),
-    kw!("redir", Arg::Word, ROUTE),
     kw!("shard", Arg::Word, Ignore("peers only")),
     kw!("slowstart", Arg::Delay, Ignore("the warm-up of a server coming back up")),
     kw!("source", Arg::Word, ROUTE),
@@ -107,7 +103,7 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("agent-send", Arg::Word, CHECK),
     kw!("check-pool-conn-name", Arg::Word, Ignore("health checks reusing idle connections")),
     kw!("check-reuse-pool", Arg::None, Ignore("health checks reusing idle connections")),
-    kw!("check-send-proxy", Arg::None, CHECK),
+    // `check-send-proxy` / `no-check-send-proxy` are read in `server.rs` (T305).
     // `fastinter` and `downinter` are read in `server.rs` (T207) and paced in `check.rs`.
     // `socks4` and `check-via-socks4` are read in `server.rs` (T281) and driven in
     // `socks4.rs`, `engine.rs` and `check.rs`.

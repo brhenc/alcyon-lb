@@ -673,15 +673,15 @@ fn test_unsupported_actions_refusal() {
         ),
         (
             "frontend fe\n    bind :8080\n    tcp-request content sc-inc-gpc0(99)\n",
-            "stick counter index must be 0, 1, or 2",
+            "invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)",
         ),
         (
             "frontend fe\n    bind :8080\n    tcp-request content sc-inc-gpc0(abc)\n",
-            "invalid stick counter index",
+            "invalid stick table track ID. Expects sc-inc-gpc0(abc)(<Track ID>)",
         ),
         (
             "frontend fe\n    bind :8080\n    tcp-request content sc-inc-gpc0(0\n",
-            "missing closing parenthesis",
+            "invalid stick table track ID. Expects sc-inc-gpc0(0(<Track ID>)",
         ),
         (
             "backend be\n    tcp-request connection accept\n",

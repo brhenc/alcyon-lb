@@ -266,8 +266,8 @@ mod tests {
             }),
             Box::new(|| (Page::Rows(StatCursor::csv()), crate::stats::format_show_stat(&proxies, &checks, 7))),
             Box::new(|| {
-                let json = crate::stats::format_show_stat_as(&proxies, &checks, 7, None, None, None, crate::stats::StatFormat::Json);
-                (Page::Rows(StatCursor::new(crate::stats::StatFormat::Json, None, None, None)), json)
+                let json = crate::stats::format_show_stat_as(&proxies, &checks, 7, None, None, None, crate::stats::StatFormat::Json, false);
+                (Page::Rows(StatCursor::new(crate::stats::StatFormat::Json, None, None, None, false)), json)
             }),
             Box::new(|| (Page::Json(JsonCursor::new()), crate::stats_html::render_stats_json(&proxies, &checks, 7))),
         ];
@@ -320,7 +320,7 @@ mod tests {
         let proxies = proxies(2, 5);
         let b1 = proxies.iter().find(|p| p.name == "b1").expect("b1");
         let iid = i32::try_from(b1.ids.iid).expect("iid");
-        let one = crate::stats::format_show_stat_as(&proxies, &[], 1, Some(iid), Some(4), Some(3), crate::stats::StatFormat::Csv);
+        let one = crate::stats::format_show_stat_as(&proxies, &[], 1, Some(iid), Some(4), Some(3), crate::stats::StatFormat::Csv, false);
         let rows: Vec<&str> = one.lines().skip(1).collect();
         assert_eq!(rows.len(), 1, "{one}");
         assert!(rows[0].starts_with("b1,s2,"), "{one}");
@@ -331,7 +331,7 @@ mod tests {
     fn json_rows_with_none_are_an_empty_array() {
         let proxies = proxies(0, 0);
         // Only server rows asked for, and there are none.
-        let mut cur = StatCursor::new(crate::stats::StatFormat::Json, None, Some(4), None);
+        let mut cur = StatCursor::new(crate::stats::StatFormat::Json, None, Some(4), None, false);
         let mut out = String::new();
         while cur.next_unit(&proxies, &[], 1, u32::MAX, &mut out) {}
         assert_eq!(out, "[]\n");
