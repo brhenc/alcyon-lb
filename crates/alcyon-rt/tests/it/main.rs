@@ -617,6 +617,7 @@ mod server_observe;
 mod del_server_gaps;
 mod cli_del_backend;
 mod tcp_info_fetches;
+mod t653_dolog_followups;
 mod tcp_response_first_eval;
 mod tcp_response_forward_first;
 mod stats_gaps_1128;
