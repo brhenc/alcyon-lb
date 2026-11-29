@@ -94,6 +94,7 @@ pub(crate) fn parse_listen_header(
         use_servers: Vec::new(),
         servers: Vec::new(),
         server_extras: ServerExtras::default(),
+        named_default_servers: std::collections::HashMap::new(),
         logs: defaults.map_or_else(Vec::new, |d| d.logs.clone()),
         log_tag: defaults.and_then(|d| d.log_tag.clone()),
         log_global: defaults.map_or(false, |d| d.log_global),
@@ -330,6 +331,7 @@ pub(crate) fn parse_backend_header(
         use_servers: Vec::new(),
         servers: Vec::new(),
         server_extras: ServerExtras::default(),
+        named_default_servers: std::collections::HashMap::new(),
         srvexp: Vec::new(),
         acls: Vec::new(),
         stick_table: None,
@@ -376,6 +378,7 @@ pub(crate) fn parse_listen_directive(
     proxy: &mut ListenSection,
     tokens: &[Token],
     kw: &Token,
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut proxy.mode, tokens, kw),
@@ -412,15 +415,37 @@ pub(crate) fn parse_listen_directive(
         "backlog" => super::parse_backlog(&mut proxy.backlog, tokens, kw),
         "grace" => parse_grace(kw),
         "dispatch" => parse_dispatch(kw),
-        "default-server" => parse_default_server(&mut proxy.default_server, tokens, kw),
-        "server" => parse_server(
-            &mut proxy.servers,
-            &mut proxy.server_extras,
-            proxy.default_server.as_ref(),
+        "default-server" => parse_default_server_in_section(
             &proxy.name,
+            &mut proxy.default_server,
+            &mut proxy.named_default_servers,
+            &proxy.servers,
+            &proxy.server_extras,
+            others,
             tokens,
             kw,
         ),
+        "server" => {
+            let scope = FromScope {
+                name: &proxy.name,
+                servers: &proxy.servers,
+                extras: &proxy.server_extras,
+                named: &proxy.named_default_servers,
+                default_server: proxy.default_server.as_ref(),
+                backends: others.0,
+                listens: others.1,
+            };
+            let from = parse_server_from(&scope, tokens, kw)?;
+            parse_server(
+                &mut proxy.servers,
+                &mut proxy.server_extras,
+                proxy.default_server.as_ref(),
+                &from,
+                &proxy.name,
+                tokens,
+                kw,
+            )
+        },
         "server-template" => parse_server_template(
             &mut proxy.servers,
             &mut proxy.server_extras,
@@ -697,6 +722,7 @@ pub(crate) fn parse_backend_directive(
     be: &mut BackendSection,
     tokens: &[Token],
     kw: &Token,
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut be.mode, tokens, kw),
@@ -748,8 +774,29 @@ pub(crate) fn parse_backend_directive(
         "retry-on" => super::parse_retry_on(&mut be.retry_on, tokens, kw),
         "redisp" => parse_redisp(kw),
         "dispatch" => parse_dispatch(kw),
-        "default-server" => parse_default_server(&mut be.default_server, tokens, kw),
-        "server" => parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),
+        "default-server" => parse_default_server_in_section(
+            &be.name,
+            &mut be.default_server,
+            &mut be.named_default_servers,
+            &be.servers,
+            &be.server_extras,
+            others,
+            tokens,
+            kw,
+        ),
+        "server" => {
+            let scope = FromScope {
+                name: &be.name,
+                servers: &be.servers,
+                extras: &be.server_extras,
+                named: &be.named_default_servers,
+                default_server: be.default_server.as_ref(),
+                backends: others.0,
+                listens: others.1,
+            };
+            let from = parse_server_from(&scope, tokens, kw)?;
+            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, tokens, kw)
+        },
         "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
         "http-request" => in_section(

@@ -691,6 +691,8 @@ pub struct ListenSection {
     pub originalto: Option<String>,
     /// Default server options applied to all servers in this listen section.
     pub default_server: Option<DefaultServerConfig>,
+    /// Named `default-server` settings (`default-server name <n>`), used only by `server ... from`.
+    pub named_default_servers: std::collections::HashMap<String, DefaultServerConfig>,
     /// `use-server <server> if|unless <cond>` rules, in order.
     pub use_servers: Vec<UseServerRule>,
     /// HTTP connection reuse strategy (`http-reuse`).
@@ -857,6 +859,7 @@ impl Default for ListenSection {
             backlog: 0,
             dispatch: None,
             default_server: None,
+            named_default_servers: std::collections::HashMap::new(),
             use_servers: Vec::new(),
             servers: Vec::new(),
             server_extras: ServerExtras::default(),
@@ -1203,6 +1206,10 @@ pub struct BackendSection {
     pub dispatch: Option<SocketAddr>,
     /// Default server options applied to all servers.
     pub default_server: Option<DefaultServerConfig>,
+    /// Named default-servers (`default-server name <n>`), keyed by name. Configuration-time
+    /// data only: nothing reads it at run time (an `add server` with `from` would, but that
+    /// is not implemented yet).
+    pub named_default_servers: std::collections::HashMap<String, DefaultServerConfig>,
     /// `use-server <server> if|unless <cond>` rules, in order.
     pub use_servers: Vec<UseServerRule>,
     /// Known backend servers.
@@ -1313,6 +1320,7 @@ impl Default for BackendSection {
             use_servers: Vec::new(),
             servers: Vec::new(),
             server_extras: ServerExtras::default(),
+            named_default_servers: std::collections::HashMap::new(),
             srvexp: Vec::new(),
             acls: Vec::new(),
             stick_table: None,
