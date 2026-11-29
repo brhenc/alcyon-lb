@@ -1834,6 +1834,11 @@ pub struct ProxyIdInfo {
     pub non_purgeable: bool,
     /// Each listener's numeric id (`luid`) by `bind` line, as `so_id` reads it.
     pub listener_ids: Vec<u32>,
+    /// Each `bind` line's `maxconn` count (same order as `listener_ids`), shared by the
+    /// listeners every worker opens for it: `HAProxy` counts a bind's connections on its
+    /// listener, and with one thread group (all Alcyon runs) that is one listener for all
+    /// threads (`l->nbconn` against `bind_conf->maxconn`). Unlimited when not set.
+    pub bind_maxconn: Vec<crate::srv_rt::ConnLimit>,
     /// `option socket-stats`: the per-listener counters, one row per `bind` line (same order
     /// as `listener_ids`), or `None` when the proxy does not set the option: no allocation and
     /// no cost to the rest of the frontend.
@@ -3352,7 +3357,7 @@ fn prebind_tcp_one(
     proxy_type: &'static str,
     proxy: &str,
 ) -> Option<BindFailure> {
-    let backlog = crate::listener::listener_backlog(sock.and_then(|s| s.backlog), p_backlog, p_maxconn);
+    let backlog = crate::listener::listener_backlog(sock.and_then(|s| s.backlog), p_backlog, sock.and_then(|s| s.maxconn).unwrap_or(0), p_maxconn);
     let err = crate::listener::Listener::bind_tuned(
         addr,
         backlog,
@@ -3419,6 +3424,7 @@ pub fn prebind_unix(config: &Config) -> io::Result<Vec<BindFailure>> {
             let backlog = crate::listener::listener_backlog(
                 b.sock.as_deref().and_then(|s| s.backlog),
                 p_backlog,
+                b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0),
                 p_maxconn,
             );
             let listener = match bind_or_adopt_unix(path, backlog, 0) {
@@ -5715,6 +5721,12 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
     all_binds
 }
 
+/// Each `bind` line's `maxconn` limit, one count per line shared by every worker's
+/// listener for it (see `bind_maxconn` in the proxy ids).
+fn bind_conn_limits(binds: &[alcyon_config::ast::BindConfig]) -> Vec<crate::srv_rt::ConnLimit> {
+    binds.iter().map(|b| b.sock.as_deref().and_then(|s| s.maxconn).map(crate::srv_rt::ConnLimit::from).unwrap_or_default()).collect()
+}
+
 /// `option socket-stats`: the per-listener rows of a section that sets the option, one per
 /// `bind` line in the same order as [`alcyon_config::ast::listener_ids`]; `None` when the
 /// option is not set, so a frontend that does not ask for it allocates nothing. An unnamed
@@ -5824,6 +5836,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: alcyon_config::ast::listener_ids(&listen.binds),
+            bind_maxconn: bind_conn_limits(&listen.binds),
             li_rows: socket_stats_rows(listen.socket_stats, &listen.binds),
             http_mode: listen.http_mode,
             persist: listen.persist,
@@ -6035,6 +6048,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             next_decl: 0,
             forced_id: ids.forced,
             listener_ids: alcyon_config::ast::listener_ids(&frontend_binds(fe)),
+            bind_maxconn: bind_conn_limits(&frontend_binds(fe)),
             li_rows: socket_stats_rows(fe.socket_stats, &frontend_binds(fe)),
             http_mode: fe.http_mode,
             retry_on: alcyon_config::RE_CONN_FAILED,
@@ -6203,6 +6217,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: Vec::new(),
+            bind_maxconn: Vec::new(),
             http_mode: be.http_mode,
             persist: be.persist,
             checkcache: be.checkcache,
@@ -6765,7 +6780,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     continue;
                 }
                 let tls = bind_tls_for(&listen.name, b)?;
-                let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), listen.backlog, listen.maxconn);
+                let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), listen.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), listen.maxconn);
                 let bound = if let Some(unix_path) = b.unix_path() {
                     vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
                 } else {
@@ -6774,6 +6789,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 for mut listener in bound {
                     listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                     listener.maxconn = proxies[proxy_idx].maxconn.clone();
+                    listener.bind_maxconn = proxies[proxy_idx].ids.bind_maxconn.get(bind_idx).cloned().unwrap_or_default();
                     listener.name = b.name.as_deref().map(Into::into).or_else(|| {
                         // `option socket-stats`: the unnamed `bind` is named `sock-<luid>`
                         // (`check_config_validity`, `HAProxy`), what `so_name` then reads.
@@ -6816,7 +6832,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
                     let tls = bind_tls_for(&frontend.name, b)?;
-                    let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, frontend.maxconn);
+                    let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), frontend.maxconn);
                     let bound = if let Some(unix_path) = b.unix_path() {
                         vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
                     } else {
@@ -6825,6 +6841,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     for mut listener in bound {
                         listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                         listener.maxconn = proxies[proxy_idx].maxconn.clone();
+                        listener.bind_maxconn = proxies[proxy_idx].ids.bind_maxconn.get(bind_idx).cloned().unwrap_or_default();
                         listener.name = b.name.as_deref().map(Into::into).or_else(|| {
                             // `option socket-stats`: the unnamed `bind` is named `sock-<luid>`
                             // (`check_config_validity`, `HAProxy`), what `so_name` then reads.
@@ -8435,10 +8452,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 None => {}
             }
         }
-        while left > 0 && self.listeners[l_idx].maxconn.try_inc() {
+        while left > 0 && self.listeners[l_idx].try_take() {
             left -= 1;
             if !crate::globalconn::try_acquire() {
-                self.listeners[l_idx].maxconn.dec();
+                self.listeners[l_idx].release();
                 break;
             }
             let accepted = if UNIX {
@@ -8451,13 +8468,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 Ok(None) => None,
                 Err(_) => {
                     crate::globalconn::release();
-                    self.listeners[l_idx].maxconn.dec();
+                    self.listeners[l_idx].release();
                     self.pause_listeners_for_accept_error();
                     return;
                 }
             }) else {
                 crate::globalconn::release();
-                self.listeners[l_idx].maxconn.dec();
+                self.listeners[l_idx].release();
                 // The backlog is drained: what is accepted next has not waited.
                 self.backlog_waits &= self.fe_paused || self.global_paused;
                 break;
@@ -8746,7 +8763,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     drop(cli_fd);
                     if let Some(l_idx) = l_idx {
                         crate::globalconn::release();
-                        self.listeners[l_idx].maxconn.dec();
+                        self.listeners[l_idx].release();
                     }
                     return;
                 }
@@ -8764,7 +8781,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     drop(cli_fd);
                     if let Some(l_idx) = l_idx {
                         crate::globalconn::release();
-                        self.listeners[l_idx].maxconn.dec();
+                        self.listeners[l_idx].release();
                     }
                     return;
                 }
@@ -12480,9 +12497,13 @@ fn cleanup_done(
         data.untrack();
     });
 
-    // An HTTP/3 request stream took no listener slot (`admit_connection`).
-    if let Some(l) = listeners.iter_mut().filter(|_| entry.sess.client_proto != ClientProto::H3).find(|l| l.proxy == usize_to_u32(proxy_idx)) {
+    // An HTTP/3 request stream took no listener slot (`admit_connection`). The bind's
+    // `maxconn` is counted per listener, so the slot is freed on the listener that accepted
+    // the connection (matched by its `luid`, recorded in the session's `so_id`), not on the
+    // first listener of the proxy (whose `maxconn` is shared, so either would do).
+    if let Some(l) = listeners.iter_mut().filter(|_| entry.sess.client_proto != ClientProto::H3).find(|l| l.proxy == usize_to_u32(proxy_idx) && l.luid == entry.sess.so_id) {
         l.maxconn.dec();
+        l.bind_maxconn.dec();
         let lfd = l.raw_fd();
         if !l.is_full() && fdtab.interest(lfd).is_none() {
             let _ = poller.modify(l.borrowed_fd(), raw_fd_to_u64(lfd), true, false);

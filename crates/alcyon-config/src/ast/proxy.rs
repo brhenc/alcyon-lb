@@ -242,6 +242,10 @@ pub struct TimeoutConfig {
 pub struct SocketTuning {
     /// `backlog <n>`: the `listen()` backlog; `None` keeps the runtime default.
     pub backlog: Option<u32>,
+    /// `maxconn <n>`: the per-listener concurrent-connection limit; `0` is unlimited. `None`
+    /// keeps the runtime default (unlimited). Used by `listener_backlog()` as the bind's
+    /// `maxconn` (between the bind's `backlog` and the proxy's `maxconn`).
+    pub maxconn: Option<u32>,
     /// `v6only` (`Some(true)`) / `v4v6` (`Some(false)`): `IPV6_V6ONLY` on an IPv6 address.
     pub v6only: Option<bool>,
     /// `tcp-ut <delay>`: `TCP_USER_TIMEOUT`.
