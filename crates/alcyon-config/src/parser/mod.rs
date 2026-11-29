@@ -156,6 +156,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     clear_http_errors_sections();
     clear_userlists();
     warn::reset();
+    // Reset the `default-path` mode so a previous `parse_str` call in the same process cannot
+    // leak its mode into this one; the file starts and working directory are set by the binary
+    // before each parse.
+    crate::default_path::reset_path_ctx();
     acl_scope::begin();
     // `tune.stick-counters` resets to the default for every config, as the process-wide
     // `global.tune.nb_stk_ctr` starts at `MAX_SESS_STKCTR` for every load.
@@ -586,6 +590,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     if let Some(g) = global.as_ref() {
         apply_ssl_bases(g, &mut listens, &mut frontends, &mut backends, &mut log_forwards);
     }
+    resolve_ssl_paths(&mut listens, &mut frontends, &mut backends, &mut log_forwards);
     check_bind_client_auth(&listens, &frontends, &log_forwards)?;
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
     if let Some(g) = global.as_ref() {
@@ -902,6 +907,64 @@ fn apply_ssl_bases(
     let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_mut()));
     for ds in defaults {
         rebase_server_ssl(&mut ds.ssl, crt_base, ca_base);
+    }
+}
+
+/// Resolve the TLS file paths (`crt`, `ca-file`, `ca-verify-file`, `crl-file`) against the current
+/// default-path base, after the crt-base/ca-base have been applied. HAProxy loads these files after
+/// the whole configuration is read, when the working directory points at the last configuration
+/// file, so a relative path is resolved against that file's directory; absolute paths and references
+/// that name no file (`@system-ca`) are left alone.
+fn resolve_ssl_paths(
+    listens: &mut [ListenSection],
+    frontends: &mut [FrontendSection],
+    backends: &mut [BackendSection],
+    log_forwards: &mut [LogForwardSection],
+) {
+    let lf_binds = log_forwards.iter_mut().flat_map(|lf| lf.binds.iter_mut()).filter_map(|b| {
+        if let crate::ast::LogForwardBind::Tcp(bind) = b { Some(bind) } else { None }
+    });
+    let binds = listens
+        .iter_mut()
+        .flat_map(|l| l.binds.iter_mut())
+        .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()))
+        .chain(lf_binds);
+    for bind in binds {
+        for crt in &mut bind.crt {
+            *crt = crate::default_path::resolve_path_last_file(crt);
+        }
+        if let Some(ca) = bind.client_auth.as_deref_mut() {
+            for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
+                if let Some(p) = slot.as_mut() {
+                    *p = crate::default_path::resolve_path_last_file(p);
+                }
+            }
+        }
+    }
+    let mut servers: Vec<&mut Server> = Vec::new();
+    servers.extend(listens.iter_mut().flat_map(|l| l.servers.iter_mut()));
+    servers.extend(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
+    for srv in servers {
+        if let Some(ssl) = srv.ssl.as_mut() {
+            resolve_server_ssl(ssl);
+        }
+    }
+    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_mut()));
+    for ds in defaults {
+        resolve_server_ssl(&mut ds.ssl);
+    }
+}
+
+/// Resolve one server's SSL file paths against the current default-path base.
+fn resolve_server_ssl(ssl: &mut ServerSsl) {
+    if let Some(p) = ssl.crt.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
+    }
+    if let Some(p) = ssl.ca_file.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
+    }
+    if let Some(p) = ssl.crl_file.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
     }
 }
 
