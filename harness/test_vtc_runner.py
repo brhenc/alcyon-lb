@@ -144,7 +144,8 @@ class ConfBad(unittest.TestCase):
     def test_the_second_block_is_the_config(self):
         res, fp = self.run_vtc('varnishtest "x"\nhaproxy h1 -conf-BAD {} {\n  BAD line\n}\n')
         self.assertEqual(res.status, "PASS", res.error_message)
-        self.assertIn("BAD line", open(fp.log + ".cfg").read())
+        with open(fp.log + ".cfg") as f:
+            self.assertIn("BAD line", f.read())
 
     def test_a_good_config_is_still_reported_as_unexpectedly_good(self):
         res, _ = self.run_vtc('varnishtest "x"\nhaproxy h1 -conf-BAD {} {\n  fine\n}\n')
@@ -173,8 +174,10 @@ class MasterCliVersusStatsSocket(unittest.TestCase):
         self.addCleanup(fp.tmp.cleanup)
         ex = executor('varnishtest "x"\nhaproxy h1 -conf {\n  defaults\n} -start\n', fp.path)
         asyncio.run(ex.execute())
-        self.assertNotIn("-S", open(fp.log + ".args").read().split())
-        cfg = open(fp.log + ".cfg").read().splitlines()
+        with open(fp.log + ".args") as f:
+            self.assertNotIn("-S", f.read().split())
+        with open(fp.log + ".cfg") as f:
+            cfg = f.read().splitlines()
         self.assertEqual(cfg[0], "global")
         self.assertRegex(cfg[1], r"^\s*stats socket \S+/h1\.sock level admin$")
 
@@ -183,8 +186,10 @@ class MasterCliVersusStatsSocket(unittest.TestCase):
         self.addCleanup(fp.tmp.cleanup)
         ex = executor('varnishtest "x"\nhaproxy h1 -conf {\n  defaults\n} -start\n', fp.path)
         asyncio.run(ex.execute())
-        self.assertNotIn("-S", open(fp.log + ".args").read().split())
-        cfg = open(fp.log + ".cfg").read().splitlines()
+        with open(fp.log + ".args") as f:
+            self.assertNotIn("-S", f.read().split())
+        with open(fp.log + ".cfg") as f:
+            cfg = f.read().splitlines()
         self.assertEqual(cfg[0], "global")
         self.assertRegex(cfg[1], r"^\s*stats socket \S+/h1\.sock level admin$")
 
@@ -771,10 +776,6 @@ class ServerBreakDirective(unittest.TestCase):
         asyncio.run(go())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NothingSurvivesTheRunner(unittest.TestCase):
     """The runner must not leave the proxy (or its children) or a /tmp/vtc_alcyon_* dir behind.
 
@@ -889,3 +890,323 @@ class NothingSurvivesTheRunner(unittest.TestCase):
         r.send_signal(signal.SIGINT)
         r.wait(timeout=30)
         self._assert_clean()
+
+
+class H2PrefaceAndSettings(unittest.TestCase):
+    """T654: `txpri`/`rxpri`, `stream 0 { txsettings; rxsettings; ... }`, `settings.ack`, `frame.type`."""
+
+    def test_client_server_h2_preface_and_settings_handshake(self):
+        vtc = (
+            'varnishtest "h2-settings"\n'
+            'server s1 {\n'
+            '  rxpri\n'
+            '  stream 0 {\n'
+            '    txsettings -maxstreams 42\n'
+            '    rxsettings\n'
+            '    expect frame.type == "SETTINGS"\n'
+            '    expect settings.ack == false\n'
+            '    txsettings -ack\n'
+            '    rxsettings\n'
+            '    expect settings.ack == true\n'
+            '  } -run\n'
+            '} -start\n'
+            'client c1 -connect ${s1_sock} {\n'
+            '  txpri\n'
+            '  stream 0 {\n'
+            '    txsettings -maxstreams 7\n'
+            '    rxsettings\n'
+            '    expect settings.ack == false\n'
+            '    txsettings -ack\n'
+            '    rxsettings\n'
+            '    expect settings.ack == true\n'
+            '  } -run\n'
+            '} -run\n'
+            'server s1 -wait\n'
+        )
+        res = asyncio.run(executor(vtc).execute())
+        self.assertEqual(res.status, "PASS", res.error_message)
+
+
+class H2ReqRespAndHeaders(unittest.TestCase):
+    """T654: `txreq`/`rxreq`/`txresp`/`rxresp`/`rxhdrs`, `-litHdr`, `-noadd`, `-nostrend`, trailers."""
+
+    def test_h2_req_resp_litHdr_and_trailers(self):
+        vtc = (
+            'varnishtest "h2-req-resp"\n'
+            'server s1 {\n'
+            '  rxpri\n'
+            '  stream 0 {\n'
+            '    txsettings\n'
+            '    rxsettings\n'
+            '    txsettings -ack\n'
+            '  } -run\n'
+            '  stream 1 {\n'
+            '    rxhdrs\n'
+            '    expect req.method == "POST"\n'
+            '    expect req.http.:authority == "example.com"\n'
+            '    expect stream.state == "open"\n'
+            '    rxdata -all\n'
+            '    expect req.body == "hello"\n'
+            '    txresp -status 103 -nostrend -hdr "link" "</a.css>"\n'
+            '    txresp -status 200 -nostrend -hdr "x-a" "1"\n'
+            '    txdata -data "ok" -nostrend\n'
+            '    txresp -noadd -hdr "t-a" "9"\n'
+            '    expect stream.state == "closed"\n'
+            '  } -run\n'
+            '} -start\n'
+            'client c1 -connect ${s1_sock} {\n'
+            '  txpri\n'
+            '  stream 0 {\n'
+            '    txsettings\n'
+            '    rxsettings\n'
+            '    txsettings -ack\n'
+            '    rxsettings\n'
+            '    expect settings.ack == true\n'
+            '  } -run\n'
+            '  stream 1 {\n'
+            '    txreq -noadd \\\n'
+            '      -litHdr inc plain ":method" plain "POST" \\\n'
+            '      -litHdr inc plain ":path" plain "/p" \\\n'
+            '      -litHdr inc plain ":scheme" plain "http" \\\n'
+            '      -litHdr inc plain ":authority" plain "example.com" \\\n'
+            '      -nostrend\n'
+            '    txdata -data "hello"\n'
+            '    rxhdrs\n'
+            '    expect resp.status == 103\n'
+            '    expect resp.http.link == "</a.css>"\n'
+            '    rxhdrs\n'
+            '    expect resp.status == 200\n'
+            '    expect resp.http.link == <undef>\n'
+            '    rxdata\n'
+            '    expect resp.body == "ok"\n'
+            '    rxhdrs\n'
+            '    expect resp.http.t-a == "9"\n'
+            '    expect stream.state == "closed"\n'
+            '  } -run\n'
+            '} -run\n'
+            'server s1 -wait\n'
+        )
+        res = asyncio.run(executor(vtc).execute())
+        self.assertEqual(res.status, "PASS", res.error_message)
+
+
+class H2DataAndWindowUpdate(unittest.TestCase):
+    """T654: `txdata`/`rxdata` (`-datalen`, `-all`), `txwinup`/`rxwinup`, `winup.size`, `stream.window`."""
+
+    def test_h2_txwinup_rxwinup_and_datalen(self):
+        vtc = (
+            'varnishtest "h2-winup-data"\n'
+            'server s1 {\n'
+            '  rxpri\n'
+            '  stream 0 {\n'
+            '    txsettings\n'
+            '    rxsettings\n'
+            '    txsettings -ack\n'
+            '  } -run\n'
+            '  stream 1 {\n'
+            '    rxhdrs\n'
+            '    txwinup -size 1024\n'
+            '    rxdata -all\n'
+            '    expect req.bodylen == 100\n'
+            '    txresp -status 200 -nostrend\n'
+            '    txdata -datalen 200\n'
+            '  } -run\n'
+            '} -start\n'
+            'client c1 -connect ${s1_sock} {\n'
+            '  txpri\n'
+            '  stream 0 {\n'
+            '    txsettings\n'
+            '    rxsettings\n'
+            '    txsettings -ack\n'
+            '    rxsettings\n'
+            '  } -run\n'
+            '  stream 1 {\n'
+            '    txreq -req POST -url / -nostrend\n'
+            '    rxwinup\n'
+            '    expect frame.type == "WINDOW_UPDATE"\n'
+            '    expect winup.size == 1024\n'
+            '    txdata -datalen 100\n'
+            '    expect stream.state == "half-closed (local)"\n'
+            '    rxresp\n'
+            '    expect resp.status == 200\n'
+            '    expect resp.bodylen == 200\n'
+            '    expect stream.state == "closed"\n'
+            '  } -run\n'
+            '} -run\n'
+            'server s1 -wait\n'
+        )
+        res = asyncio.run(executor(vtc).execute())
+        self.assertEqual(res.status, "PASS", res.error_message)
+
+
+class H2ResetAndGoaway(unittest.TestCase):
+    """T654: `txrst`/`rxrst` (`rst.err`) and `txgoaway`/`rxgoaway` (`goaway.*`)."""
+
+    def test_h2_rst_and_goaway(self):
+        vtc = (
+            'varnishtest "h2-rst-goaway"\n'
+            'server s1 {\n'
+            '  rxpri\n'
+            '  stream 0 {\n'
+            '    txsettings\n'
+            '    rxsettings\n'
+            '    txsettings -ack\n'
+            '  } -run\n'
+            '  stream 1 {\n'
+            '    rxhdrs\n'
+            '    txrst -err 1\n'
+            '    expect stream.state == "closed"\n'
+            '  } -run\n'
+            '  stream 0 {\n'
+            '    txgoaway -laststream 1 -err PROTOCOL_ERROR -debug "bad"\n'
+            '  } -run\n'
+            '} -start\n'
+            'client c1 -connect ${s1_sock} {\n'
+            '  txpri\n'
+            '  stream 0 {\n'
+            '    txsettings\n'
+            '    rxsettings\n'
+            '    txsettings -ack\n'
+            '    rxsettings\n'
+            '  } -run\n'
+            '  stream 1 {\n'
+            '    txreq\n'
+            '    rxrst\n'
+            '    expect frame.type == "RST_STREAM"\n'
+            '    expect rst.err == PROTOCOL_ERROR\n'
+            '    expect stream.state == "closed"\n'
+            '  } -run\n'
+            '  stream 0 {\n'
+            '    rxgoaway\n'
+            '    expect frame.type == "GOAWAY"\n'
+            '    expect goaway.laststream == 1\n'
+            '    expect goaway.err == PROTOCOL_ERROR\n'
+            '    expect goaway.debug == "bad"\n'
+            '  } -run\n'
+            '} -run\n'
+            'server s1 -wait\n'
+        )
+        res = asyncio.run(executor(vtc).execute())
+        self.assertEqual(res.status, "PASS", res.error_message)
+
+
+class ServerShutdownAndRxreqbody(unittest.TestCase):
+    """T654: `shutdown` half-closes write side, `expect_close` in server, `rxreqhdrs` + `rxreqbody`."""
+
+    def test_server_rxreqhdrs_sets_undef_bodylen_until_rxreqbody(self):
+        vtc = (
+            'varnishtest "rxreqbody"\n'
+            'server s1 {\n'
+            '  rxreqhdrs\n'
+            '  expect req.bodylen == "<undef>"\n'
+            '  txresp -status 100 -nolen\n'
+            '  rxreqbody\n'
+            '  expect req.bodylen == 5\n'
+            '  expect req.body == "hello"\n'
+            '  txresp -status 200 -body "done"\n'
+            '  shutdown\n'
+            '} -start\n'
+            'client c1 -connect ${s1_sock} {\n'
+            '  txreq -method POST -hdr "Content-Length: 5" -hdr "Expect: 100-continue" -nostrend\n'
+            '  rxresphdrs\n'
+            '  expect resp.status == 100\n'
+            '  send "hello"\n'
+            '  rxresp\n'
+            '  expect resp.status == 200\n'
+            '  expect resp.body == "done"\n'
+            '  expect_close\n'
+            '} -run\n'
+            'server s1 -wait\n'
+        )
+        res = asyncio.run(executor(vtc).execute())
+        self.assertEqual(res.status, "PASS", res.error_message)
+
+
+class ProcessDirectiveTests(unittest.TestCase):
+    """T654 §2: `process NAME "cmd" -start`, `-expect-text`, `-wait`, `-stop`."""
+
+    def test_process_start_expect_text_and_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "ready.py")
+            with open(script, "w") as f:
+                f.write("import sys, time\nprint('READY', flush=True)\ntime.sleep(0.05)\n")
+            vtc = (
+                'varnishtest "proc"\n'
+                f'process p1 "{sys.executable} {script}" -start\n'
+                'process p1 -expect-text 0 0 "READY"\n'
+                'process p1 -wait -expect-exit 0\n'
+            )
+            res = asyncio.run(executor(vtc).execute())
+            self.assertEqual(res.status, "PASS", res.error_message)
+
+
+class HaproxyWaitStopsProxy(unittest.TestCase):
+    """T654 §2: `haproxy h1 -wait` stops a running proxy cleanly as vtest does (`set_vars_from_map.vtc`)."""
+
+    def test_haproxy_wait_terminates_running_proxy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proxy = os.path.join(tmp, "longproxy")
+            with open(proxy, "w") as f:
+                f.write("#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n")
+            os.chmod(proxy, 0o755)
+            vtc = (
+                'varnishtest "wait-stop"\n'
+                'haproxy h1 -conf {\n  defaults\n} -start\n'
+                'shell {\n  true\n}\n'
+                'haproxy h1 -wait\n'
+            )
+            ex = executor(vtc, proxy)
+            ex.timeout = 2.0
+            res = asyncio.run(ex.execute())
+            # Should not hang or time out; note assertions_evaluated is 0 because no client/expect ran,
+            # so status is SKIP rather than FAIL timeout.
+            self.assertNotEqual(res.status, "FAIL", res.error_message)
+
+
+class ProxyVerboseOutputDoesNotDeadlockPipe(unittest.TestCase):
+    """T654: `haproxy -d` debug output > 64KB must not fill an unread stdout/stderr pipe
+    and deadlock the proxy (seen in http_hardening_h2.vtc and http_hardening_trailers.vtc)."""
+
+    def test_proxy_writing_over_128kb_stdout_serves_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proxy = os.path.join(tmp, "chatty_proxy")
+            with open(proxy, "w") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import re, socket, sys\n"
+                    "cfg_path = sys.argv[sys.argv.index('-f') + 1]\n"
+                    "cfg = open(cfg_path).read()\n"
+                    "host, port = re.search(r'bind (127\\.0\\.0\\.1):(\\d+)', cfg).groups()\n"
+                    "s = socket.socket()\n"
+                    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                    "s.bind((host, int(port)))\n"
+                    "s.listen(4)\n"
+                    "sys.stdout.write('D' * 131072)\n"
+                    "sys.stdout.flush()\n"
+                    "c, _ = s.accept()\n"
+                    "c.recv(4096)\n"
+                    "c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok')\n"
+                    "c.close()\n"
+                )
+            os.chmod(proxy, 0o755)
+            vtc = (
+                'varnishtest "chatty"\n'
+                'haproxy h1 -conf {\n'
+                '  frontend fe1\n'
+                '    bind "fd@${fe1}"\n'
+                '} -start\n'
+                'client c1 -connect ${h1_fe1_sock} {\n'
+                '  txreq\n'
+                '  rxresp\n'
+                '  expect resp.status == 200\n'
+                '  expect resp.body == "ok"\n'
+                '} -run\n'
+            )
+            ex = executor(vtc, proxy)
+            ex.timeout = 2.0
+            res = asyncio.run(ex.execute())
+            self.assertEqual(res.status, "PASS", res.error_message)
+
+
+if __name__ == "__main__":
+    unittest.main()
