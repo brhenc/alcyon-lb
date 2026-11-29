@@ -4329,9 +4329,9 @@ fn stream_out_diffs(s: &TcpSession, bin: u64) -> (u64, u64) {
     if l.request.is_none() {
         return (0, 0);
     }
-    let req = if l.connect.is_some() { t.req_adj as u64 } else { bin.wrapping_neg() };
+    let req = if l.connect.is_some() { t.req_adj.cast_unsigned() } else { bin.wrapping_neg() };
     let unrelayed = if l.bytes_from_server == 0 && t.rsp_htx != crate::txn::HTX_NONE { t.rsp_htx } else { 0 };
-    (req, (t.res_adj as u64).wrapping_add(unrelayed))
+    (req, t.res_adj.cast_unsigned().wrapping_add(unrelayed))
 }
 
 /// Adds a stream's [`stream_out_diffs`] to a row, each only when non-zero.
@@ -20177,7 +20177,7 @@ fn add_req_connection(sess: &mut TcpSession, tok: &str) {
         add_req_header(sess, "Connection", tok);
         // The mux's header, not the HTX's: it does not count (T664).
         if let Some(t) = sess.strm.txn.as_mut() {
-            t.req_adj -= (b"connection".len() + tok.len()) as i64;
+            t.req_adj = t.req_adj.wrapping_sub_unsigned((b"connection".len() + tok.len()) as u64);
         }
     }
 }

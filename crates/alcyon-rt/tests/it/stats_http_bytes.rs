@@ -28,6 +28,7 @@
 //! | `/a`, `/b` kept alive | 39 + 39 | 61 + 61 | 51 + 51 | 61 + 61 |
 //! | `GET /proxy HTTP/1.0` (sent with `connection: keep-alive`, not counted) | 43 | 65 | 51 | 61 |
 //! | `GARBAGE` (400 from the mux, no stream) | 0 | 0 | 0 | 0 |
+//! | `GET /conn`, a rule sets `Connection: close` (counted: 10 + 5) | 42 | 42 + 22 + 15 = 79 | 51 | 61 |
 //! | `GET /deny` (403) | 42 | 0 | 0 | 2 x 192 = 384 |
 //! | `GET /redir` (302) | 43 | 0 | 0 | 2 x 83 = 166 |
 //! | `GET /local` (`return`) | 43 | 0 | 0 | 2 x 73 = 146 |
@@ -124,6 +125,7 @@ fn start(global: &str) -> Proxy {
              \x20 http-request return status 200 content-type text/plain string ok if {{ path /local }}\n\
              \x20 http-request set-header x-add 1234567890\n\
              \x20 http-request del-header x-drop\n\
+             \x20 http-request set-header Connection close if {{ path /conn }}\n\
              \x20 http-request set-var(txn.p) path\n\
              \x20 http-response deny if {{ var(txn.p) -m str /rdeny }}\n\
              \x20 http-response set-header x-res 12345\n\
@@ -170,6 +172,7 @@ fn traffic(p: &Proxy) {
         ([b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n".to_vec(), get("/b", "")].concat(), "HTTP/1.1 200"),
         (b"GET /proxy HTTP/1.0\r\nHost: h\r\n\r\n".to_vec(), "HTTP/1.1 200"),
         (b"GARBAGE\r\n\r\n".to_vec(), "HTTP/1.1 400"),
+        (get("/conn", ""), "HTTP/1.1 200"),
         (get("/deny", ""), "HTTP/1.1 403"),
         (get("/redir", ""), "HTTP/1.1 302"),
         (get("/local", ""), "HTTP/1.1 200"),
@@ -210,10 +213,10 @@ const COLS: [&str; 6] = ["bin", "bout", "reqbin", "reqbout", "resbin", "resbout"
 
 /// The rows and their six byte columns, as the oracle printed them.
 const WANT: [(&str, &str, [u64; 6]); 9] = [
-    ("f_http", "FRONTEND", [496, 357, 496, 466, 357, 1914]),
-    ("f_http", "l1", [496, 357, 496, 466, 357, 1914]),
-    ("be_http", "s1", [326, 357, 326, 466, 357, 784]),
-    ("be_http", "BACKEND", [326, 357, 326, 466, 357, 784]),
+    ("f_http", "FRONTEND", [538, 408, 538, 545, 408, 1975]),
+    ("f_http", "l1", [538, 408, 538, 545, 408, 1975]),
+    ("be_http", "s1", [368, 408, 368, 545, 408, 845]),
+    ("be_http", "BACKEND", [368, 408, 368, 545, 408, 845]),
     ("be_dead", "sd", [42, 0, 42, 0, 0, 434]),
     ("be_dead", "BACKEND", [42, 0, 42, 0, 0, 434]),
     ("l_tcp", "FRONTEND", [49, 59, 49, 49, 59, 59]),
