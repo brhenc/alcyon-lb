@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use crate::ast::{LogForwardSection, LogProfileSection, RingSection, ProxyKind, ServerExtras,
+use crate::ast::{LogForwardSection, LogProfileSection, RingSection, PersistRule, ProxyKind, ServerExtras,
     clear_http_errors_sections, clear_resolved_checks, clear_userlists,
     http_errors_section, http_errors_section_code,
     register_userlist, take_userlists, Userlist, UserlistUser,
@@ -1893,6 +1893,37 @@ pub(crate) fn parse_force_be_switch(
     }
     // The check above leaves a condition to parse, so this never yields `None`.
     rules.extend(parse_acl_condition_from_tokens(&tokens[1..])?);
+    Ok(())
+}
+
+pub(crate) fn parse_persist_rule(
+    rules: &mut Vec<PersistRule>,
+    is_force: bool,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    // A keyword followed by something that is not `if`/`unless` is refused; a bare keyword
+    // (no following keyword) is handled by the `None` below.
+    if let Some(t) = tokens.get(1) {
+        if !matches!(t.text.as_str(), "if" | "unless") {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'{}' requires either 'if' or 'unless' followed by a condition.", kw.text),
+            ));
+        }
+    }
+    let cond = match parse_acl_condition_from_tokens(&tokens[1..])? {
+        Some(c) => c,
+        None => {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'{}' requires either 'if' or 'unless' followed by a condition.", kw.text),
+            ));
+        }
+    };
+    rules.push(PersistRule { is_force, cond });
     Ok(())
 }
 

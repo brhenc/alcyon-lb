@@ -279,6 +279,15 @@ pub fn reply_pages(pages: &std::collections::HashMap<u16, alcyon_config::ErrorPa
         .collect()
 }
 
+/// A `force-persist` / `ignore-persist` rule, compiled (its condition resolved against the
+/// proxy's ACLs). The two results are one bit each per request; which wins is the first rule
+/// whose condition matches (`src/stream.c`).
+#[derive(Debug, Clone)]
+pub struct CompiledPersistRule {
+    pub is_force: bool,
+    pub cond: Cond,
+}
+
 /// A proxy's rule lists, compiled ([`crate::engine::Proxy::rules`]): one entry per rule of
 /// each list, in its order.
 #[derive(Debug, Clone, Default)]
@@ -298,6 +307,8 @@ pub struct Rules {
     pub use_backend: Vec<Rule>,
     pub use_server: Vec<Rule>,
     pub force_be: Vec<Cond>,
+    /// `force-persist` / `ignore-persist` rules, in order (the first matching rule wins).
+    pub persist_rules: Vec<CompiledPersistRule>,
     /// The `http-error` / `errorfiles` templates of `Proxy::error_replies`, by status.
     pub reply_pages: std::collections::HashMap<u16, std::sync::Arc<Reply>>,
     /// Some response rule's format reads the stream's measures: the response context then
@@ -671,6 +682,12 @@ pub fn use_server(
 #[must_use]
 pub fn force_be(conds: &[AclCondition], acls: &Acls) -> Vec<Cond> {
     conds.iter().map(|c| Cond::compile(c, acls)).collect()
+}
+
+/// The `force-persist` / `ignore-persist` rules, in order.
+#[must_use]
+pub fn persist_rules(rules: &[alcyon_config::PersistRule], acls: &Acls) -> Vec<CompiledPersistRule> {
+    rules.iter().map(|r| CompiledPersistRule { is_force: r.is_force, cond: Cond::compile(&r.cond, acls) }).collect()
 }
 
 /// The `stick` rules', in their order: the condition, the key's expression.

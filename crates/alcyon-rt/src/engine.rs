@@ -5630,6 +5630,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         use_server: crate::rule_compiled::use_server(&listen.use_servers, &acls, &listen.servers, "proxy", &listen.name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         force_be: crate::rule_compiled::force_be(&listen.force_be_switch, &acls),
+        persist_rules: crate::rule_compiled::persist_rules(&listen.persist_rules, &acls),
         reply_pages: crate::rule_compiled::reply_pages(&listen.error_replies),
         res_stream: false,
         req_stream: false,
@@ -5831,6 +5832,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         use_server: Vec::new(),
         force_be: crate::rule_compiled::force_be(&fe.force_be_switch, &acls),
+        persist_rules: crate::rule_compiled::persist_rules(&[], &acls),
         reply_pages: crate::rule_compiled::reply_pages(&fe.error_replies),
         res_stream: false,
         req_stream: false,
@@ -5985,6 +5987,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         use_server: crate::rule_compiled::use_server(&be.use_servers, &acls, &be.servers, "backend", &be.name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         force_be: crate::rule_compiled::force_be(&[], &acls),
+        persist_rules: crate::rule_compiled::persist_rules(&be.persist_rules, &acls),
         reply_pages: crate::rule_compiled::reply_pages(&be.error_replies),
         res_stream: false,
         req_stream: false,
@@ -11900,7 +11903,10 @@ fn retry_server_connect(
             count_failed_attempt(proxies, entry.srv_backend_idx, i);
         }
     }
-    let redispatch = !resuming && be.redisp && {
+    // `force-persist` disables the final redispatch even with `option redispatch`: a
+    // request forced onto a down server fails rather than being sent elsewhere.
+    let force = entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0);
+    let redispatch = !resuming && be.redisp && !force && {
         let status_of = |i: usize| be.srv_set().status_cell(i).map(|s| s.load(Ordering::Relaxed));
         let running = old_idx.is_none_or(|i| {
             status_of(i).is_some_and(|s| s == ServerStatus::Up as u8 || s == ServerStatus::Drain as u8)
@@ -17766,6 +17772,40 @@ impl EngineDispatcher<'_> {
         }
         rewrite_request_connection(&mut entry.sess, server_close(proxies, proxy_idx, be_idx));
 
+        // `force-persist`/`ignore-persist`: the backend's rules, evaluated once per request,
+        // after the backend is known. The result is one bit each in the cookie transaction;
+        // the cookie scan uses it to pick (or skip) the server, the response uses it to skip
+        // the `Set-Cookie`, and the redispatch honors it. The first matching rule wins.
+        if !proxies[be_idx].rules.persist_rules.is_empty() {
+            let (force, ignore) = {
+                let view = ProxiesView(proxies);
+                let stick = StickView::new(proxies, &entry.sess.tracked_sc);
+                let ctx = Self::request_ctx(&entry.sess, &proxies[be_idx], &view, &stick);
+                let registry = sample_registry();
+                let mut force = false;
+                let mut ignore = false;
+                for rc in &proxies[be_idx].rules.persist_rules {
+                    if rc.cond.eval(&ctx.as_ctx(), &proxies[be_idx].acls, registry) {
+                        if rc.is_force {
+                            force = true;
+                        } else {
+                            ignore = true;
+                        }
+                        break;
+                    }
+                }
+                (force, ignore)
+            };
+            if let Some(txn) = entry.sess.strm.txn.as_mut() {
+                // The flags live in the upper bits of `sck` (its state only uses bits 0-2).
+                if force {
+                    txn.ck.sck |= crate::cookie::CK_FORCE_PERSIST;
+                }
+                if ignore {
+                    txn.ck.sck |= crate::cookie::CK_IGNORE_PERSIST;
+                }
+            }
+        }
         // The backend's `cookie` line (or the frontend's `capture cookie`): the client's
         // cookies are cut and may name the server.
         let cookie_server = manage_client_cookies(&mut entry.sess, &proxies[proxy_idx], &proxies[be_idx]);
@@ -17867,7 +17907,10 @@ impl EngineDispatcher<'_> {
                 let others = be.srv_set().queue_len(idx)
                     .saturating_sub(u32::from(entry.sess.queue.server() == Some(idx)));
                 if mq > 0 && others >= mq {
-                    if be.redisp {
+                    // `force-persist` disables the redispatch: the request stays on the
+                    // forced server, at its `maxconn`.
+                    let force = entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0);
+                    if be.redisp && !force {
                         let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
                         let mut tries = 0..3;
                         loop {
@@ -20064,6 +20107,15 @@ fn manage_client_cookies_scan(sess: &mut TcpSession, fe: &Proxy, be: &Proxy) -> 
     let n_servers = be.srv_set().len();
     let now = unix_now();
     let mut st = crate::cookie::CookieTxn::default();
+    // The `force-persist`/`ignore-persist` flags were set on the transaction before the scan
+    // (the rules are evaluated once per request, see `http_step`); carry them onto the
+    // transaction stored back so they survive the `touched` store and are read by the
+    // response and the redispatch.
+    if let Some(txn) = sess.strm.txn.as_ref() {
+        // The flags are in the upper bits of `sck`; the scan never writes `sck`, so they
+        // survive and are written back with the rest of the transaction.
+        st.sck = txn.ck.sck & (crate::cookie::CK_FORCE_PERSIST | crate::cookie::CK_IGNORE_PERSIST);
+    }
     let mut srv = None;
     // The `Cookie` headers are cut one in its own HTX block at a time, in the scratch the
     // thread keeps for that (COOKIEALLOC); the block indices stay valid while other blocks
