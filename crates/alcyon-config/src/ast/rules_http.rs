@@ -138,6 +138,16 @@ pub enum HttpReqAction {
     DelHeader {
         name: String,
     },
+    /// `early-hint <name> <fmt>`: while the request is still being processed, send a
+    /// `103 Early Hints` interim response to the client carrying the header `<name>:
+    /// <value>`, where `<value>` is the log-format string `fmt` evaluated on the request.
+    /// A run of unconditional `early-hint` rules shares one 103; the run ends (and the 103
+    /// is sent) with the next rule that is not an unconditional `early-hint` (e.g. the
+    /// `set-header`/`deny` between two hints, or any conditional rule).
+    EarlyHint {
+        name: String,
+        fmt: String,
+    },
     /// `add-headers-bin`, `set-headers-bin` and `del-headers-bin <sample> [prefix <p> | -m <m>]`:
     /// `expr` yields a varint-encoded header list, `prefix` (add/set) keeps the names that
     /// start with it.

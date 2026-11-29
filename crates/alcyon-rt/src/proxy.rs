@@ -3068,6 +3068,17 @@ impl TcpSession {
         }
     }
 
+    /// Send everything currently in `rep` to the client and drop it. For the `103 Early Hints`
+    /// interim over HTTP/1: it must reach the client at the end of a run of `early-hint` rules,
+    /// before a later `http-request` rule (such as `deny`) replaces `rep` with its own
+    /// response. HTTP/2 never flushes here; its 103 stays in `rep` for the owner pass.
+    pub fn flush_early_hint(&mut self) {
+        if let Some(fd) = self.cli.fd() {
+            let _ = self.cli_xprt.send(fd, self.rep.readable());
+        }
+        self.rep.clear();
+    }
+
     /// Answers the current request with `raw`, a complete response the proxy built
     /// itself. `HAProxy`'s `http_reply_message`: the rest of the request is dropped, the
     /// response replaces anything in `rep`, and the transaction ends when it has been
@@ -3102,6 +3113,9 @@ impl TcpSession {
         let head = String::from_utf8_lossy(&raw[..head_len]);
         txn.local = true;
         txn.srv_reusable = false;
+        // On HTTP/2, 103s an `early-hint` rule queued before this reply stay ahead of it in
+        // `rep` (`h2_bridge::queued_hint` sends them first); HTTP/1 sent its own already.
+        let keep_hints = h2 && txn.rsp_interim && self.rep.readable().starts_with(b"HTTP/1.1 103 Early Hints\r\n") && find_eoh(self.rep.readable()).is_some();
         txn.rsp_interim = false;
         txn.status = txn::status_of(&head);
         if raw.is_empty() || txn::head_wants_close(&head) {
@@ -3167,7 +3181,9 @@ impl TcpSession {
                 txn.res_adj = (2 * size) as i64 - txn.rsp_htx as i64;
             }
         }
-        self.rep.clear();
+        if !keep_hints {
+            self.rep.clear();
+        }
         if !self.rep.alloc_for(crate::buf_wait::Class::MuxTx) {
             // At `tune.buffers.limit` the reply waits for a buffer (S6b, `DB_MUX_TX`, the most
             // critical queue), kept whole until then (`process_cli_io` copies it in).
