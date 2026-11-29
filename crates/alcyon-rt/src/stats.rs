@@ -909,7 +909,12 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     r.set("dresp", proxy.stats.iter().map(|s| s.denied_resp.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("dcon", proxy.stats.iter().map(|s| s.denied_conn.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("ereq", n.ereq);
-    r.set("status", "OPEN");
+    // `disable frontend` (`PAUSED`) and `shutdown frontend` (`STOP`); a frontend starts open.
+    r.set("status", match proxy.frontend_state.state() {
+        crate::engine::FrontendState::PAUSED => "PAUSED",
+        crate::engine::FrontendState::STOPPED => "STOP",
+        _ => "OPEN",
+    });
     r.set("pid", PROCESS_NUM);
     r.set("iid", iid);
     r.set("sid", 0);
@@ -1475,6 +1480,7 @@ mod tests {
             name: "test_proxy".into(),
             has_frontend: true,
             has_backend: true,
+            frontend_state: crate::engine::FrontendState::default(),
             addr,
             mode: Mode::Tcp,
             timeouts: Timeouts::default(),

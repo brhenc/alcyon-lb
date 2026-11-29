@@ -1929,6 +1929,39 @@ impl Clone for SharedFlag {
     }
 }
 
+/// A frontend's (or `listen`'s) control state, shared through every `Arc<Proxy>` while
+/// [`Proxy`] stays `Clone`: the derived clone copies its value. Three states (measured on the
+/// 3.5-dev11 oracle): [`FrontendState::OPEN`], [`FrontendState::PAUSED`] (`disable frontend`
+/// pauses the listeners) and [`FrontendState::STOPPED`] (`shutdown frontend` closes them for
+/// good). The CLI worker writes it; `show stat` reads it into the `status` column.
+#[derive(Debug, Default)]
+pub struct FrontendState {
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl FrontendState {
+    pub const OPEN: u8 = 0;
+    pub const PAUSED: u8 = 1;
+    pub const STOPPED: u8 = 2;
+
+    /// The state: the one byte `show stat` and the CLI read.
+    #[must_use]
+    pub fn state(&self) -> u8 {
+        self.state.load(Ordering::Acquire)
+    }
+
+    /// Set the state directly (the CLI has already checked the transition).
+    pub fn set(&self, v: u8) {
+        self.state.store(v, Ordering::Release);
+    }
+}
+
+impl Clone for FrontendState {
+    fn clone(&self) -> Self {
+        Self { state: std::sync::atomic::AtomicU8::new(self.state.load(Ordering::Relaxed)) }
+    }
+}
+
 /// A configured proxy instance.
 #[derive(Debug, Clone)]
 // More than three bools, and they are genuinely independent switches rather than a state
@@ -1955,6 +1988,9 @@ pub struct Proxy {
     pub has_frontend: bool,
     /// A `backend` or a `listen`: what the server-state fetches' backend arguments name.
     pub has_backend: bool,
+    /// The frontend's control state (`disable`/`enable`/`shutdown frontend`): only a
+    /// frontend or a `listen` carries it; backends stay `OPEN` and are never reported.
+    pub frontend_state: FrontendState,
     pub addr: SocketAddr,
     pub mode: Mode,
     pub balance: BalanceAlgorithm,
@@ -2797,6 +2833,10 @@ impl Engine {
     fn pause_on_signal(&mut self) {
         let shared = crate::handover::handed_over();
         for l in &self.listeners {
+            // A stopped frontend's listener is gone already: nothing to pause.
+            if l.stopped {
+                continue;
+            }
             // One that cannot be disconnected (it cannot fail on a listening socket) is
             // still no longer polled, as a shared one. UNIX listeners are never disconnected
             // either (HAProxy `uxst_suspend_receiver` only stops polling).
@@ -2820,6 +2860,10 @@ impl Engine {
         self.sig_paused = false;
         let full = self.global_paused || self.accept_limited.is_some();
         for l in &self.listeners {
+            // A stopped frontend's listener is gone already: never re-arm it.
+            if l.stopped {
+                continue;
+            }
             if l.is_unix() {
                 has_unix = true;
             }
@@ -2847,6 +2891,66 @@ impl Engine {
         // refused is reported after them, as on `HAProxy` (measured).
         self.log_pause_or_resume("Resumed", false);
         self.resume_cli_again();
+    }
+
+    /// `disable frontend <name>`: pause the target proxy's listeners on this worker (`pause_proxy`),
+    /// as [`Self::pause_on_signal`] does for every listener. The proxy's state is set by the CLI
+    /// worker; each worker only pauses or re-arms its own `SO_REUSEPORT` listeners so they all
+    /// stop accepting together (T177).
+    fn pause_frontend_listeners(&mut self, proxy_idx: usize) {
+        let shared = crate::handover::handed_over();
+        for l in &self.listeners {
+            if l.proxy != proxy_idx as u32 || l.stopped {
+                continue;
+            }
+            // One that cannot be disconnected is still no longer polled, as a shared one; UNIX
+            // listeners are never disconnected.
+            if !shared && !l.is_unix() {
+                let _ = l.pause();
+            }
+            let lfd = l.raw_fd();
+            let _ = self.poller.modify(l.borrowed_fd(), raw_fd_to_u64(lfd), false, false);
+            self.fdtab.set_interest(lfd, Interest::NONE);
+        }
+    }
+
+    /// `enable frontend <name>`: resume the target proxy's listeners on this worker
+    /// (`resume_proxy`): like the signal resume, re-listen and poll each listener, never
+    /// re-arming a stopped one. The limits are not re-checked here, as `HAProxy` does not: a
+    /// listener that is past its limit only accepts again once `accept_from_listener` has paused
+    /// it, and the limit's own resume path re-arms it once the limit clears.
+    fn resume_frontend_listeners(&mut self, proxy_idx: usize) {
+        for l in &self.listeners {
+            if l.proxy != proxy_idx as u32 || l.stopped {
+                continue;
+            }
+            // One that cannot listen again is not polled: a socket that is not listening would be
+            // reported ready for ever.
+            if l.is_unix() || l.resume().is_ok() {
+                let lfd = l.raw_fd();
+                let _ = self.poller.modify(l.borrowed_fd(), raw_fd_to_u64(lfd), true, false);
+                self.fdtab.set_interest(lfd, Interest::READ);
+            }
+        }
+    }
+
+    /// `shutdown frontend <name>`: stop the target proxy's listeners on this worker for good
+    /// (`stop_proxy`). The socket is disconnected and taken out of the poller and the fdtab, and
+    /// marked `stopped` so no resume path ever re-arms it; already-accepted connections keep
+    /// serving or close, as on `HAProxy`.
+    fn stop_frontend_listeners(&mut self, proxy_idx: usize) {
+        for l in self.listeners.iter_mut() {
+            if l.proxy != proxy_idx as u32 {
+                continue;
+            }
+            l.stopped = true;
+            if !l.is_unix() {
+                let _ = l.pause();
+            }
+            let lfd = l.raw_fd();
+            let _ = self.poller.delete(l.borrowed_fd());
+            self.fdtab.remove(lfd);
+        }
     }
 
     /// The stats sockets' part of a `SIGTTIN`, and all of one after a resume an abstract
@@ -5342,6 +5446,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         name: listen.name.clone(),
         has_frontend: true,
         has_backend: true,
+        frontend_state: FrontendState::default(),
         log_target_idx: Vec::new(),
         log_health_checks: listen.log_health_checks,
         addr: listen.addr,
@@ -5523,6 +5628,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         name: fe.name.clone(),
         has_frontend: true,
         has_backend: false,
+        frontend_state: FrontendState::default(),
         log_target_idx: Vec::new(),
         log_health_checks: fe.log_health_checks,
         addr: fe.bind.unwrap_or(SocketAddr::new(
@@ -5673,6 +5779,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         name: be.name.clone(),
         has_frontend: false,
         has_backend: true,
+        frontend_state: FrontendState::default(),
         log_target_idx: Vec::new(),
         log_health_checks: be.log_health_checks,
         addr: SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -6594,6 +6701,20 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // T637 S4, `del server`: no event runs while this reply is made, so the count
                 // and the `Server deleted.` it settles see the same state.
                 crate::mailbox::Msg::Retire { be, srv, gather } => self.retire_server(be, srv, &gather),
+                // `disable`/`enable`/`shutdown frontend`: pause, resume, or stop this worker's
+                // listeners of the target proxy, then reply.
+                crate::mailbox::Msg::PauseFrontend(p_idx, g) => {
+                    self.pause_frontend_listeners(p_idx);
+                    g.reply(wid, ());
+                }
+                crate::mailbox::Msg::ResumeFrontend(p_idx, g) => {
+                    self.resume_frontend_listeners(p_idx);
+                    g.reply(wid, ());
+                }
+                crate::mailbox::Msg::StopFrontend(p_idx, g) => {
+                    self.stop_frontend_listeners(p_idx);
+                    g.reply(wid, ());
+                }
                 crate::mailbox::Msg::Wake(t) => {
                     if self.scheduler.is_live(t) {
                         self.scheduler.tasklet_wakeup(t, Class::Urgent, state::WOKEN_IO);
@@ -7945,7 +8066,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
         let mut any = false;
         for l in self.listeners.iter_mut() {
-            if !l.rate_paused {
+            if l.stopped || !l.rate_paused {
                 continue;
             }
             let lfd = l.raw_fd();
@@ -7990,6 +8111,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let mut still_full = false;
         for l in &self.listeners {
             let lfd = l.raw_fd();
+            // A stopped frontend's listener is gone already: never re-arm it.
+            if l.stopped {
+                continue;
+            }
             if !self.fdtab.interest(lfd).is_none() {
                 continue;
             }
@@ -8036,6 +8161,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         self.global_paused = false;
         for l in &self.listeners {
             let lfd = l.raw_fd();
+            // A stopped frontend's listener is gone already: never re-arm it.
+            if l.stopped {
+                continue;
+            }
             if self.fdtab.interest(lfd).is_none() {
                 if l.is_full() {
                     // Still stopped, by its frontend's limit now: `fe_paused` is what makes
@@ -21676,6 +21805,34 @@ mod accept_pause_tests {
         engine.listeners[0].maxconn.dec();
         engine.resume_paused_listeners();
         assert!(!engine.fdtab.interest(lfd).is_none(), "the listener must be polled again");
+    }
+
+    /// `shutdown frontend` is permanent: the limit-resume paths (the global's, the frontend's
+    /// and the rate's) never re-arm a listener whose frontend has been stopped.
+    #[test]
+    fn a_stopped_listener_is_never_rearmed_by_a_limit_resume() {
+        let mut fe = alcyon_config::ast::FrontendSection::default();
+        fe.bind = Some("127.0.0.1:0".parse().expect("addr"));
+        let config = Config { frontends: vec![fe], ..Default::default() };
+        let mut engine = Engine::new(&config, 64).expect("Engine::new");
+        let lfd = engine.listeners[0].raw_fd();
+        // `shutdown frontend`: the listener is closed and marked stopped.
+        engine.stop_frontend_listeners(0);
+        assert!(engine.listeners[0].stopped);
+        assert!(engine.fdtab.interest(lfd).is_none());
+        // The global limit clears: the stopped listener stays down.
+        engine.global_paused = true;
+        engine.resume_listeners_after_global();
+        assert!(engine.fdtab.interest(lfd).is_none(), "global resume re-armed a stopped listener");
+        // The frontend's limit clears: the stopped listener stays down.
+        engine.fe_paused = true;
+        engine.resume_listeners_after_frontend_limit();
+        assert!(engine.fdtab.interest(lfd).is_none(), "frontend resume re-armed a stopped listener");
+        // The rate limit clears: the stopped listener stays down.
+        engine.rate_paused = true;
+        engine.listeners[0].rate_paused = true;
+        engine.resume_rate_paused_listeners();
+        assert!(engine.fdtab.interest(lfd).is_none(), "rate resume re-armed a stopped listener");
     }
 }
 

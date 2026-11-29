@@ -92,6 +92,9 @@ pub struct Listener {
     /// `resume_rate_paused_listeners` re-arms the bind once the rate is back under its
     /// limits (src/listener.c, `limit_global`).
     pub rate_paused: bool,
+    /// Stopped by `shutdown frontend`: the listening socket is disconnected and never
+    /// re-armed, so `enable frontend` (and the signal/resume paths) can never open it again.
+    pub stopped: bool,
 }
 
 /// `tcp-ut` and `cc` of a `bind` line. A refusal by the kernel (an algorithm that is not
@@ -223,6 +226,7 @@ impl Listener {
             luid: 0,
             backlog,
             rate_paused: false,
+            stopped: false,
         })
     }
 
@@ -282,6 +286,7 @@ impl Listener {
             luid: 0,
             backlog: 1024,
             rate_paused: false,
+            stopped: false,
         })
     }
 
@@ -378,6 +383,7 @@ impl Listener {
             luid: 0,
             backlog,
             rate_paused: false,
+            stopped: false,
         })
     }
 
@@ -420,6 +426,7 @@ impl Listener {
             luid: 0,
             backlog,
             rate_paused: false,
+            stopped: false,
         })
     }
 
@@ -736,6 +743,7 @@ mod tests {
             luid: 0,
             backlog: 16,
             rate_paused: false,
+            stopped: false,
         };
         assert!(unlistening.accept_unix().is_err());
 

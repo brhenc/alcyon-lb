@@ -41,6 +41,12 @@ pub enum Msg {
     DoResolve(alcyon_alloc::PoolBox<Box<crate::resolvers::DrMsg>>),
     /// Back to the worker that asked: the answer, for its cache and the waiting stream.
     DoResolved(alcyon_alloc::PoolBox<Box<crate::resolvers::DrMsg>>),
+    /// `disable frontend <name>`: pause the target proxy's listeners (`pause_proxy`); reply when done.
+    PauseFrontend(usize, Arc<Gather<()>>),
+    /// `enable frontend <name>`: resume the target proxy's listeners (`resume_proxy`); reply when done.
+    ResumeFrontend(usize, Arc<Gather<()>>),
+    /// `shutdown frontend <name>`: stop the target proxy's listeners (`stop_proxy`); reply when done.
+    StopFrontend(usize, Arc<Gather<()>>),
 }
 
 impl Msg {
@@ -52,6 +58,9 @@ impl Msg {
             Msg::Shutdown(_, g) => g.reply(wid, 0),
             Msg::Table(t, g) => g.reply(wid, t.epoch()),
             Msg::Retire { gather, .. } => gather.reply(wid, 0),
+            Msg::PauseFrontend(_, g) => g.reply(wid, ()),
+            Msg::ResumeFrontend(_, g) => g.reply(wid, ()),
+            Msg::StopFrontend(_, g) => g.reply(wid, ()),
             // The stream that asked gives up at its deadline.
             Msg::Wake(_) | Msg::DoResolve(_) | Msg::DoResolved(_) => {}
         }
@@ -466,5 +475,19 @@ mod tests {
             }
         }
         assert_eq!(g.take(), Some(vec![0, 0]));
+    }
+
+    #[test]
+    fn frontend_control_posted_to_a_stopped_worker_is_answered_empty() {
+        let boxes = Mailboxes::new(2).expect("eventfd");
+        boxes.close(1);
+        let g = Gather::new(&boxes, 0, TaskRef::NONE);
+        // A stopped worker has no listeners of its own to act on: it answers empty.
+        boxes.post(1, Msg::PauseFrontend(0, Arc::clone(&g)));
+        boxes.post(1, Msg::ResumeFrontend(0, Arc::clone(&g)));
+        boxes.post(1, Msg::StopFrontend(0, Arc::clone(&g)));
+        assert!(g.take().is_none(), "worker 0 has not answered");
+        g.reply(0, ());
+        assert_eq!(g.take(), Some(vec![(), ()]));
     }
 }
