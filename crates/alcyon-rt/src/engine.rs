@@ -1322,6 +1322,33 @@ mod pool_tests {
 /// `proxies[be_idx].servers.at(s_idx)` asks for: plaintext, or TLS with the SNI its
 /// expression gives over this stream. This is where `server ... ssl` reaches the data
 /// path (T113). A TLS session that cannot be set up is a connect failure.
+/// Enable the TCP keepalive on a socket according to the proxy's `option clitcpka`
+/// (an accepted client socket) or `option srvtcpka` (a connection to a server), as
+/// `HAProxy` does in `session_accept_fd` (src/session.c) and `tcp_connect_server`
+/// (src/proto_tcp.c): `SO_KEEPALIVE` is turned on, and `TCP_KEEPCNT`, `TCP_KEEPIDLE`
+/// and `TCP_KEEPINTVL` are each set only when their setting is non-zero. A proxy
+/// without the option makes no `setsockopt` call at all.
+fn set_tcp_keepalive(proxy: &Proxy, fd: &impl AsFd, server: bool) {
+    let (on, cnt, idle, intvl) = if server {
+        (proxy.srvtcpka, proxy.srvtcpka_cnt, proxy.srvtcpka_idle, proxy.srvtcpka_intvl)
+    } else {
+        (proxy.clitcpka, proxy.clitcpka_cnt, proxy.clitcpka_idle, proxy.clitcpka_intvl)
+    };
+    if !on {
+        return;
+    }
+    let _ = rustix::net::sockopt::set_socket_keepalive(fd, true);
+    if cnt != 0 {
+        let _ = rustix::net::sockopt::set_tcp_keepcnt(fd, cnt);
+    }
+    if idle != 0 {
+        let _ = rustix::net::sockopt::set_tcp_keepidle(fd, Duration::from_secs(idle as u64));
+    }
+    if intvl != 0 {
+        let _ = rustix::net::sockopt::set_tcp_keepintvl(fd, Duration::from_secs(intvl as u64));
+    }
+}
+
 fn attach_server_to(
     sess: &mut TcpSession,
     proxies: &crate::table::Table,
@@ -1331,6 +1358,10 @@ fn attach_server_to(
     srv_fd: OwnedFd,
     now: Tick,
 ) {
+    // `option srvtcpka` (src/proto_tcp.c, `tcp_connect_server`): the keepalive options are
+    // set on the freshly connected socket, so a connection later reused from the idle pool
+    // keeps them.
+    set_tcp_keepalive(&proxies[be_idx], &srv_fd, true);
     let tls = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i)));
     // `proto h2`: h2 from the first byte, over TLS whatever ALPN selects (T540).
     let h2 = s_idx.is_some_and(|i| proxies.get(be_idx).is_some_and(|p| p.ids.server_pool(i).h2));
@@ -2111,6 +2142,20 @@ pub struct Proxy {
     pub chash: Arc<crate::lb::ChashRing>,
     /// `balance roundrobin`'s weighted order, shared by the workers.
     pub fwrr: Arc<crate::lb::Fwrr>,
+    /// `option clitcpka` (frontend/listen): `SO_KEEPALIVE` and the `clitcpka-*` settings on
+    /// every accepted client connection. Set once at load; read when the connection is
+    /// accepted. A frontend without the option makes no extra `setsockopt` call.
+    pub clitcpka: bool,
+    pub clitcpka_cnt: u32,
+    pub clitcpka_idle: u32,
+    pub clitcpka_intvl: u32,
+    /// `option srvtcpka` (backend/listen): `SO_KEEPALIVE` and the `srvtcpka-*` settings on
+    /// every connection to a server. Set once at load; read when the server connection is
+    /// opened. A backend without the option makes no extra `setsockopt` call.
+    pub srvtcpka: bool,
+    pub srvtcpka_cnt: u32,
+    pub srvtcpka_idle: u32,
+    pub srvtcpka_intvl: u32,
 }
 
 impl Proxy {
@@ -5749,6 +5794,14 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         hash_preserve_affinity: listen.hash_preserve_affinity.unwrap_or_default(),
         chash: Arc::new(crate::lb::ChashRing::new(listen.balance_uri)),
         fwrr: Arc::default(),
+        clitcpka: listen.clitcpka,
+        clitcpka_cnt: listen.clitcpka_cnt,
+        clitcpka_idle: listen.clitcpka_idle,
+        clitcpka_intvl: listen.clitcpka_intvl,
+        srvtcpka: listen.srvtcpka,
+        srvtcpka_cnt: listen.srvtcpka_cnt,
+        srvtcpka_idle: listen.srvtcpka_idle,
+        srvtcpka_intvl: listen.srvtcpka_intvl,
     })
 }
 
@@ -5948,6 +6001,16 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         hash_preserve_affinity: alcyon_config::HashPreserveAffinity::default(),
         chash: Arc::default(),
         fwrr: Arc::default(),
+        clitcpka: fe.clitcpka,
+        clitcpka_cnt: fe.clitcpka_cnt,
+        clitcpka_idle: fe.clitcpka_idle,
+        clitcpka_intvl: fe.clitcpka_intvl,
+        // A frontend makes no server connection: `srvtcpka` belongs to the backend it routes
+        // to, so the frontend's copy is always unset.
+        srvtcpka: false,
+        srvtcpka_cnt: 0,
+        srvtcpka_idle: 0,
+        srvtcpka_intvl: 0,
     })
 }
 
@@ -6102,6 +6165,16 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         hash_preserve_affinity: be.hash_preserve_affinity.unwrap_or_default(),
         chash: Arc::new(crate::lb::ChashRing::new(be.balance_uri)),
         fwrr: Arc::default(),
+        srvtcpka: be.srvtcpka,
+        srvtcpka_cnt: be.srvtcpka_cnt,
+        srvtcpka_idle: be.srvtcpka_idle,
+        srvtcpka_intvl: be.srvtcpka_intvl,
+        // A backend makes no accepted client connection: `clitcpka` belongs to the frontend
+        // that routes to it, so the backend's copy is always unset.
+        clitcpka: false,
+        clitcpka_cnt: 0,
+        clitcpka_idle: 0,
+        clitcpka_intvl: 0,
     })
 }
 
@@ -8250,6 +8323,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 break;
             };
             crate::globalconn::note_accept();
+            // `option clitcpka` (src/session.c, `session_accept_fd`): the keepalive options are
+            // set on the freshly accepted client socket; a frontend without the option makes no
+            // `setsockopt` call. UNIX sockets have no keepalive.
+            if !UNIX {
+                set_tcp_keepalive(&self.proxies[proxy_idx], &cli_fd, false);
+            }
             if UNIX {
                 self.admit_connection_impl::<true>(proxy_idx, Some(l_idx), cli_fd, None, None, None);
             } else {

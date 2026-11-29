@@ -63,6 +63,14 @@ pub(crate) fn parse_listen_header(
     Ok(ListenSection {
         httpchk: defaults.and_then(|d| d.httpchk.clone()),
         httpchk_own: false,
+        clitcpka: defaults.is_some_and(|d| d.clitcpka),
+        clitcpka_cnt: defaults.map_or(0, |d| d.clitcpka_cnt),
+        clitcpka_idle: defaults.map_or(0, |d| d.clitcpka_idle),
+        clitcpka_intvl: defaults.map_or(0, |d| d.clitcpka_intvl),
+        srvtcpka: defaults.is_some_and(|d| d.srvtcpka),
+        srvtcpka_cnt: defaults.map_or(0, |d| d.srvtcpka_cnt),
+        srvtcpka_idle: defaults.map_or(0, |d| d.srvtcpka_idle),
+        srvtcpka_intvl: defaults.map_or(0, |d| d.srvtcpka_intvl),
         proto_check: defaults.and_then(|d| d.proto_check.clone()),
         http_checks: defaults.map_or_else(Vec::new, |d| d.http_checks.clone()),
         http_check_own: false,
@@ -191,6 +199,10 @@ pub(crate) fn parse_frontend_header(
 
     Ok(FrontendSection {
         name: id,
+        clitcpka: defaults.is_some_and(|d| d.clitcpka),
+        clitcpka_cnt: defaults.map_or(0, |d| d.clitcpka_cnt),
+        clitcpka_idle: defaults.map_or(0, |d| d.clitcpka_idle),
+        clitcpka_intvl: defaults.map_or(0, |d| d.clitcpka_intvl),
         bind: None,
         binds: Vec::new(),
         mode,
@@ -285,6 +297,10 @@ pub(crate) fn parse_backend_header(
     Ok(BackendSection {
         httpchk: defaults.and_then(|d| d.httpchk.clone()),
         httpchk_own: false,
+        srvtcpka: defaults.is_some_and(|d| d.srvtcpka),
+        srvtcpka_cnt: defaults.map_or(0, |d| d.srvtcpka_cnt),
+        srvtcpka_idle: defaults.map_or(0, |d| d.srvtcpka_idle),
+        srvtcpka_intvl: defaults.map_or(0, |d| d.srvtcpka_intvl),
         proto_check: defaults.and_then(|d| d.proto_check.clone()),
         http_checks: defaults.map_or_else(Vec::new, |d| d.http_checks.clone()),
         http_check_own: false,
@@ -543,6 +559,13 @@ pub(crate) fn parse_listen_directive(
             let rule_slots = rule_capture_slots(&proxy.http_req_rules);
             parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, &mut proxy.cookie_capture, rule_slots, tokens, kw, "proxy")
         }
+        // A `listen` section has both capabilities, so all six settings are stored as-is.
+        "clitcpka-cnt" => parse_tcpka_cnt(Some(&mut proxy.clitcpka_cnt), tokens, kw, SectionCap::Both, TcpkaCap::Frontend, &proxy.name),
+        "clitcpka-idle" => parse_tcpka_time(Some(&mut proxy.clitcpka_idle), tokens, kw, SectionCap::Both, TcpkaCap::Frontend, &proxy.name),
+        "clitcpka-intvl" => parse_tcpka_time(Some(&mut proxy.clitcpka_intvl), tokens, kw, SectionCap::Both, TcpkaCap::Frontend, &proxy.name),
+        "srvtcpka-cnt" => parse_tcpka_cnt(Some(&mut proxy.srvtcpka_cnt), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
+        "srvtcpka-idle" => parse_tcpka_time(Some(&mut proxy.srvtcpka_idle), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
+        "srvtcpka-intvl" => parse_tcpka_time(Some(&mut proxy.srvtcpka_intvl), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -683,6 +706,15 @@ pub(crate) fn parse_frontend_directive(
             parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, &mut fe.cookie_capture, rule_slots, tokens, kw, "frontend")
         }
         "retry-on" => Err(ConfigError::new(kw.line, kw.col, "'retry-on' only available in backend or listen section")),
+        // `option clitcpka` applies to the accepted client connection (frontend capability); the
+        // `srvtcpka-*` settings need the backend capability, so in a frontend they are parsed but
+        // warned as ignored (same as `timeout client-fin`/`server-fin`).
+        "clitcpka-cnt" => parse_tcpka_cnt(Some(&mut fe.clitcpka_cnt), tokens, kw, SectionCap::Frontend, TcpkaCap::Frontend, &fe.name),
+        "clitcpka-idle" => parse_tcpka_time(Some(&mut fe.clitcpka_idle), tokens, kw, SectionCap::Frontend, TcpkaCap::Frontend, &fe.name),
+        "clitcpka-intvl" => parse_tcpka_time(Some(&mut fe.clitcpka_intvl), tokens, kw, SectionCap::Frontend, TcpkaCap::Frontend, &fe.name),
+        "srvtcpka-cnt" => parse_tcpka_cnt(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
+        "srvtcpka-idle" => parse_tcpka_time(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
+        "srvtcpka-intvl" => parse_tcpka_time(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -851,6 +883,15 @@ pub(crate) fn parse_backend_directive(
                 parse_monitor_uri(&mut None, tokens, kw)
             }
         }
+        // `option srvtcpka` applies to the connection to the server (backend capability); the
+        // `clitcpka-*` settings need the frontend capability, so in a backend they are parsed but
+        // warned as ignored (same as `timeout client-fin`/`server-fin`).
+        "srvtcpka-cnt" => parse_tcpka_cnt(Some(&mut be.srvtcpka_cnt), tokens, kw, SectionCap::Backend, TcpkaCap::Backend, &be.name),
+        "srvtcpka-idle" => parse_tcpka_time(Some(&mut be.srvtcpka_idle), tokens, kw, SectionCap::Backend, TcpkaCap::Backend, &be.name),
+        "srvtcpka-intvl" => parse_tcpka_time(Some(&mut be.srvtcpka_intvl), tokens, kw, SectionCap::Backend, TcpkaCap::Backend, &be.name),
+        "clitcpka-cnt" => parse_tcpka_cnt(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
+        "clitcpka-idle" => parse_tcpka_time(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
+        "clitcpka-intvl" => parse_tcpka_time(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -1327,6 +1368,8 @@ pub(crate) fn parse_option_listen(
             proxy.httpchk_own = true;
         }
         "tcp-check" => proxy.tcp_check = true,
+        "clitcpka" => proxy.clitcpka = true,
+        "srvtcpka" => proxy.srvtcpka = true,
         _ => {
             parse_proto_check_option(&mut proxy.proto_check, tokens, kw)?;
         }
@@ -1349,6 +1392,10 @@ pub(crate) fn parse_option_frontend(
         return Ok(());
     }
     if !check_option(OptSection::Frontend, tokens, kw)? {
+        return Ok(());
+    }
+    if tokens[1].text == "clitcpka" {
+        fe.clitcpka = true;
         return Ok(());
     }
     // The options a frontend implements are `forwardfor`, `originalto` and
@@ -1455,6 +1502,7 @@ pub(crate) fn parse_option_backend(
             be.httpchk_own = true;
         }
         "tcp-check" => be.tcp_check = true,
+        "srvtcpka" => be.srvtcpka = true,
         _ => {
             parse_proto_check_option(&mut be.proto_check, tokens, kw)?;
         }
@@ -1582,3 +1630,142 @@ fn parse_monitor_uri(
     *monitor_uri = Some(uri.text.clone());
     Ok(())
 }
+
+/// The capability a TCP-keepalive setting requires: `clitcpka-*` needs the frontend capability,
+/// `srvtcpka-*` the backend one (`proxy_parse_tcpka_*`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TcpkaCap {
+    Frontend,
+    Backend,
+}
+
+/// The capabilities a proxy section carries.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SectionCap {
+    Frontend, // frontend: no backend capability
+    Backend,  // backend: no frontend capability
+    Both,     // listen / defaults: both capabilities
+}
+
+/// `clitcpka-cnt`/`srvtcpka-cnt` (`proxy_parse_tcpka_cnt`): a decimal integer. `target` is
+/// `Some` when the section carries the value; when it is `None` the section lacks the needed
+/// capability, so the value is parsed (to reject a malformed argument) but only warned as
+/// ignored.
+pub(crate) fn parse_tcpka_cnt(
+    target: Option<&mut u32>,
+    tokens: &[Token],
+    kw: &Token,
+    section: SectionCap,
+    needed: TcpkaCap,
+    name: &str,
+) -> Result<(), ConfigError> {
+    let cnt = parse_tcpka_cnt_value(tokens, kw)?;
+    tcpka_cap_warning(kw, section, needed, name);
+    if let Some(t) = target {
+        *t = cnt;
+    }
+    Ok(())
+}
+
+/// `clitcpka-idle`/`clitcpka-intvl`/`srvtcpka-idle`/`srvtcpka-intvl`
+/// (`proxy_parse_tcpka_idle` / `proxy_parse_tcpka_intvl`): a time in seconds, rounded up, with
+/// the same capability handling as the count.
+pub(crate) fn parse_tcpka_time(
+    target: Option<&mut u32>,
+    tokens: &[Token],
+    kw: &Token,
+    section: SectionCap,
+    needed: TcpkaCap,
+    name: &str,
+) -> Result<(), ConfigError> {
+    let secs = parse_tcpka_time_value(tokens, kw)?;
+    tcpka_cap_warning(kw, section, needed, name);
+    if let Some(t) = target {
+        *t = secs;
+    }
+    Ok(())
+}
+
+/// `proxy_parse_tcpka_*`: a setting the section has no capability for is warned as ignored.
+fn tcpka_cap_warning(kw: &Token, section: SectionCap, needed: TcpkaCap, name: &str) {
+    match (section, needed) {
+        (SectionCap::Backend, TcpkaCap::Frontend) => {
+            warn::push(
+                kw.line,
+                WarnStyle::Spaced,
+                &format!(
+                    "{} will be ignored because backend '{}' has no frontend capability",
+                    kw.text, name
+                ),
+            );
+        }
+        (SectionCap::Frontend, TcpkaCap::Backend) => {
+            warn::push(
+                kw.line,
+                WarnStyle::Spaced,
+                &format!(
+                    "{} will be ignored because frontend '{}' has no backend capability",
+                    kw.text, name
+                ),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn parse_tcpka_cnt_value(tokens: &[Token], kw: &Token) -> Result<u32, ConfigError> {
+    if tokens.len() < 2 || tokens[1].text.is_empty() {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' expects an integer value", kw.text),
+        ));
+    }
+    // A keepalive count is written in decimal in every valid config. HAProxy reads it with
+    // `strtol(..., 0)` (also accepting hex/octal), but a non-decimal count is never a valid
+    // keepalive setting, so reject it with the same "unexpected character" message HAProxy
+    // emits for a trailing non-digit.
+    let text = &tokens[1].text;
+    let mut v: u32 = 0;
+    for c in text.chars() {
+        match c {
+            '0'..='9' => v = v.saturating_mul(10).saturating_add((c as u32) - ('0' as u32)),
+            _ => return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!(
+                    "'{}' : unexpected character '{}' in integer value '{}'",
+                    kw.text, c, text
+                ),
+            )),
+        }
+    }
+    Ok(v)
+}
+
+fn parse_tcpka_time_value(tokens: &[Token], kw: &Token) -> Result<u32, ConfigError> {
+    if tokens.len() < 2 || tokens[1].text.is_empty() {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' expects an integer value", kw.text),
+        ));
+    }
+    parse_time_secs(&tokens[1].text).map_err(|e| match e {
+        TimeErr::Char(c) => ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("unexpected character '{c}' in argument to <{}>.", kw.text),
+        ),
+        TimeErr::Over => ConfigError::new(
+            kw.line,
+            kw.col,
+            format!(
+                "timer overflow in argument '{}' to '{}' (maximum value is 2147483647 ms or ~24.8 days)",
+                tokens[1].text, kw.text
+            ),
+        ),
+    })
+}
+
+

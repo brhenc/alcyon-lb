@@ -199,6 +199,11 @@ const IMPLEMENTED: &[&str] = &[
     // Dropped where the H1 body is forwarded (`MsgState::canonical_chunk_lines`) and by the H2 bridge (T381).
     "http-drop-request-trailers",
     "http-drop-response-trailers",
+    // TCP keepalive on the accepted client connections (`option clitcpka`) and on the
+    // connections to the servers (`option srvtcpka`); the settings `clitcpka-*`/`srvtcpka-*`
+    // are parsed in the section directives.
+    "clitcpka",
+    "srvtcpka",
 ];
 
 fn find(name: &str) -> Option<&'static OptSpec> {

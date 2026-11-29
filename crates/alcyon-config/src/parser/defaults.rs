@@ -216,6 +216,13 @@ pub(crate) fn parse_defaults_directive(
             let what = tokens.get(1).map_or("", |t| t.text.as_str());
             Err(ConfigError::new(kw.line, kw.col, format!("'{} {}' not allowed in 'defaults' section.", kw.text, what)))
         }
+        // A `defaults` section has both capabilities, so all six settings are stored as-is.
+        "clitcpka-cnt" => super::proxy::parse_tcpka_cnt(Some(&mut defaults.clitcpka_cnt), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "clitcpka-idle" => super::proxy::parse_tcpka_time(Some(&mut defaults.clitcpka_idle), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "clitcpka-intvl" => super::proxy::parse_tcpka_time(Some(&mut defaults.clitcpka_intvl), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-cnt" => super::proxy::parse_tcpka_cnt(Some(&mut defaults.srvtcpka_cnt), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-idle" => super::proxy::parse_tcpka_time(Some(&mut defaults.srvtcpka_idle), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-intvl" => super::proxy::parse_tcpka_time(Some(&mut defaults.srvtcpka_intvl), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
         _ => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -277,6 +284,8 @@ pub(crate) fn parse_option_defaults(
             defaults.httpchk_own = true;
         }
         "tcp-check" => defaults.tcp_check = true,
+        "clitcpka" => defaults.clitcpka = true,
+        "srvtcpka" => defaults.srvtcpka = true,
         _ => {
             parse_proto_check_option(&mut defaults.proto_check, tokens, kw)?;
         }

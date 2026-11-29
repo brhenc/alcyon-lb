@@ -1536,14 +1536,14 @@ pub(crate) fn parse_cookie(
     Ok(())
 }
 
-enum TimeErr {
+pub(crate) enum TimeErr {
     Over,
     Char(char),
 }
 
 /// A time in seconds as `parse_time_err(.., TIME_UNIT_S)` reads it: digits, then `us`,
 /// `ms`, `s`, `m`, `h` or `d` (none: seconds), rounded up to a whole second.
-fn parse_time_secs(text: &str) -> Result<u32, TimeErr> {
+pub(crate) fn parse_time_secs(text: &str) -> Result<u32, TimeErr> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
         return Err(TimeErr::Char(text.chars().next().unwrap_or('\0')));
