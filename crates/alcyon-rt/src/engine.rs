@@ -1834,6 +1834,11 @@ pub struct ProxyIdInfo {
     pub non_purgeable: bool,
     /// Each listener's numeric id (`luid`) by `bind` line, as `so_id` reads it.
     pub listener_ids: Vec<u32>,
+    /// Each `bind` line's `maxconn` count (same order as `listener_ids`), shared by the
+    /// listeners every worker opens for it: `HAProxy` counts a bind's connections on its
+    /// listener, and with one thread group (all Alcyon runs) that is one listener for all
+    /// threads (`l->nbconn` against `bind_conf->maxconn`). Unlimited when not set.
+    pub bind_maxconn: Vec<crate::srv_rt::ConnLimit>,
     /// `option socket-stats`: the per-listener counters, one row per `bind` line (same order
     /// as `listener_ids`), or `None` when the proxy does not set the option: no allocation and
     /// no cost to the rest of the frontend.
@@ -5716,6 +5721,12 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
     all_binds
 }
 
+/// Each `bind` line's `maxconn` limit, one count per line shared by every worker's
+/// listener for it (see `bind_maxconn` in the proxy ids).
+fn bind_conn_limits(binds: &[alcyon_config::ast::BindConfig]) -> Vec<crate::srv_rt::ConnLimit> {
+    binds.iter().map(|b| b.sock.as_deref().and_then(|s| s.maxconn).map(crate::srv_rt::ConnLimit::from).unwrap_or_default()).collect()
+}
+
 /// `option socket-stats`: the per-listener rows of a section that sets the option, one per
 /// `bind` line in the same order as [`alcyon_config::ast::listener_ids`]; `None` when the
 /// option is not set, so a frontend that does not ask for it allocates nothing. An unnamed
@@ -5825,6 +5836,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: alcyon_config::ast::listener_ids(&listen.binds),
+            bind_maxconn: bind_conn_limits(&listen.binds),
             li_rows: socket_stats_rows(listen.socket_stats, &listen.binds),
             http_mode: listen.http_mode,
             persist: listen.persist,
@@ -6036,6 +6048,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             next_decl: 0,
             forced_id: ids.forced,
             listener_ids: alcyon_config::ast::listener_ids(&frontend_binds(fe)),
+            bind_maxconn: bind_conn_limits(&frontend_binds(fe)),
             li_rows: socket_stats_rows(fe.socket_stats, &frontend_binds(fe)),
             http_mode: fe.http_mode,
             retry_on: alcyon_config::RE_CONN_FAILED,
@@ -6204,6 +6217,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: Vec::new(),
+            bind_maxconn: Vec::new(),
             http_mode: be.http_mode,
             persist: be.persist,
             checkcache: be.checkcache,
@@ -6775,7 +6789,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 for mut listener in bound {
                     listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                     listener.maxconn = proxies[proxy_idx].maxconn.clone();
-                    listener.bind_maxconn = b.sock.as_deref().and_then(|s| s.maxconn).map(crate::srv_rt::ConnLimit::from).unwrap_or_default();
+                    listener.bind_maxconn = proxies[proxy_idx].ids.bind_maxconn.get(bind_idx).cloned().unwrap_or_default();
                     listener.name = b.name.as_deref().map(Into::into).or_else(|| {
                         // `option socket-stats`: the unnamed `bind` is named `sock-<luid>`
                         // (`check_config_validity`, `HAProxy`), what `so_name` then reads.
@@ -6827,7 +6841,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     for mut listener in bound {
                         listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                         listener.maxconn = proxies[proxy_idx].maxconn.clone();
-                        listener.bind_maxconn = b.sock.as_deref().and_then(|s| s.maxconn).map(crate::srv_rt::ConnLimit::from).unwrap_or_default();
+                        listener.bind_maxconn = proxies[proxy_idx].ids.bind_maxconn.get(bind_idx).cloned().unwrap_or_default();
                         listener.name = b.name.as_deref().map(Into::into).or_else(|| {
                             // `option socket-stats`: the unnamed `bind` is named `sock-<luid>`
                             // (`check_config_validity`, `HAProxy`), what `so_name` then reads.
