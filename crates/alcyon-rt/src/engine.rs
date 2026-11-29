@@ -14885,7 +14885,7 @@ impl EngineDispatcher<'_> {
                     }
                     outcome
                 };
-                let run = |vars: &mut VarStore, log: Option<&mut dyn FnMut()>| {
+                let run = |vars: &mut VarStore, tset: &mut Option<Box<crate::proxy::TimeoutsSet>>, t: &mut Timeouts, log: Option<&mut dyn FnMut()>| {
                     run_res_rules(
                         rules,
                         &proxies[px].acls,
@@ -14897,6 +14897,7 @@ impl EngineDispatcher<'_> {
                         vars,
                         Some(ResWait { start, check: &mut check }),
                         log,
+                        Some((tset, t)),
                     )
                 };
                 let flow = if let Some(points) = do_log.as_deref_mut() {
@@ -14905,9 +14906,9 @@ impl EngineDispatcher<'_> {
                     // stream held at this rule.
                     let log_level = entry.sess.strm.log.log_level;
                     let mut log = || points.push(DoLogPoint::here(alcyon_config::ast::logging::LogProfileStepKind::HttpRes, res_uses_log_level, log_level));
-                    run(&mut entry.sess.strm.vars, Some(&mut log))
+                    run(&mut entry.sess.strm.vars, &mut entry.sess.strm.timeouts_set, &mut entry.sess.timeouts, Some(&mut log))
                 } else {
-                    run(&mut entry.sess.strm.vars, None)
+                    run(&mut entry.sess.strm.vars, &mut entry.sess.strm.timeouts_set, &mut entry.sess.timeouts, None)
                 };
                 match flow {
                     Err(stop) => {
@@ -19328,6 +19329,10 @@ enum ResRule<'a> {
     SetLogLevel(i8),
     /// `set-nice <n>`: the caller sets the session task's nice when the list is done.
     SetNice(i16),
+    /// `set-timeout <type> <time|expr>`: the type's name, the value's text, the value as an
+    /// expression (`rc.expr`); `run_res_rules_in` applies it to the stream's timeouts when
+    /// it fires (`stream_set_timeout`).
+    SetTimeout(&'a str, &'a str, Option<&'a Expr>),
 }
 
 /// The `at_least` a [`ResWait`] check is called with for a `pause` rule: its `time_ms` is
@@ -19351,6 +19356,9 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
+            alcyon_config::HttpResAction::SetTimeout { timeout_type, timeout_val } => {
+                return ResRule::SetTimeout(timeout_type.as_str(), timeout_val.as_str(), rc.expr.as_ref())
+            }
             alcyon_config::HttpResAction::DoLog => return ResRule::DoLog,
         })
     }
@@ -19997,6 +20005,34 @@ fn res_add(h: &mut alcyon_proto::htx::HtxSlice<'_>, name: &str, value: &str) -> 
 /// The response capture slots a rule list writes, with their lengths ([`run_res_rules`]).
 type ResCaps<'x> = Option<(&'x mut Vec<Option<Vec<u8>>>, &'x [(String, usize)])>;
 
+/// `stream_set_timeout` (src/stream.c): what a fired `set-timeout` rule does to the stream --
+/// the same update the `http-request` rule makes to `sess`: the stream runs on the value from
+/// here (client, server and connect), `timeouts_set` records what the rule set for the next
+/// stream to start from, and `cur_*_timeout` reports it. The `Box` is built on the first
+/// `set-timeout` that fires on the stream, not on streams that have none.
+fn apply_stream_set_timeout(
+    timeouts_set: &mut Option<Box<crate::proxy::TimeoutsSet>>,
+    timeouts: &mut Timeouts,
+    kind: TimeoutKind,
+    ms: u32,
+) {
+    let before = *timeouts;
+    timeouts_set.get_or_insert_with(|| Box::new(crate::proxy::TimeoutsSet { ms: [0; 6], before })).ms[kind as usize] = ms;
+    match kind {
+        TimeoutKind::Client => timeouts.client = ms,
+        TimeoutKind::Server => timeouts.server = ms,
+        TimeoutKind::Connect => timeouts.connect = ms,
+        // Queue and tunnel are read from `timeouts_set` when the request is queued
+        // (`TcpSession::queue_ms`) and while it is a tunnel (`TcpSession::tunnel_ms`); so is
+        // the tarpit.
+        TimeoutKind::Queue | TimeoutKind::Tunnel | TimeoutKind::Tarpit => {}
+    }
+    if let Some(mut t) = CURRENT_TIMEOUTS.get() {
+        t.cur[kind as usize] = ms;
+        CURRENT_TIMEOUTS.set(Some(t));
+    }
+}
+
 /// Runs one rule list (`http_res_get_intercept_rule`): each rule whose condition holds,
 /// until `allow` ends the list or an action stops the response. Every list starts in
 /// strict mode, and a `strict-mode off` in it lasts to its end only.
@@ -20006,7 +20042,9 @@ type ResCaps<'x> = Option<(&'x mut Vec<Option<Vec<u8>>>, &'x [(String, usize)])>
 /// caller, once the list is done) read what it wrote.
 ///
 /// The rules see the proxy's ACLs (`when(acl,<name>)`) in `ctx`, which is the caller's again
-/// when they are done.
+/// when they are done. `timeouts` is the stream's `timeouts_set` and its session timeouts,
+/// for a fired `set-timeout` (`stream_set_timeout`, src/stream.c): `None` for the
+/// `http-after-response` lists, which carry no `set-timeout`.
 #[allow(clippy::too_many_arguments)]
 fn run_res_rules<'a, 'c>(
     rules: impl Iterator<Item = (ResRule<'a>, Option<&'a crate::rule_compiled::Cond>, u32)>,
@@ -20019,10 +20057,11 @@ fn run_res_rules<'a, 'c>(
     vars: &mut VarStore,
     wait: Option<ResWait<'_>>,
     do_log: Option<&mut dyn FnMut()>,
+    timeouts: Option<(&mut Option<Box<crate::proxy::TimeoutsSet>>, &mut Timeouts)>,
 ) -> Result<Option<usize>, ResStop> {
     // In place, not a copy of the context per rule (S7).
     let prev = ctx.acls.replace(acls);
-    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, vars, wait, do_log);
+    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, vars, wait, do_log, timeouts);
     ctx.acls = prev;
     flow
 }
@@ -20039,6 +20078,7 @@ fn run_res_rules_in<'a>(
     vars: &mut VarStore,
     mut wait: Option<ResWait<'_>>,
     mut do_log: Option<&mut dyn FnMut()>,
+    mut timeouts: Option<(&mut Option<Box<crate::proxy::TimeoutsSet>>, &mut Timeouts)>,
 ) -> Result<Option<usize>, ResStop> {
     let (status, status_msg) = head;
     STRICT_MODE.set(true);
@@ -20083,6 +20123,27 @@ fn run_res_rules_in<'a>(
                 // The caller sets the task's nice once the list is done; nothing in the
                 // list reads it, so the order does not show.
                 PENDING_NICE.set(Some(n));
+                continue;
+            }
+            ResRule::SetTimeout(timeout_type, timeout_val, expr) => {
+                let Some((timeouts_set, timeouts)) = timeouts.as_mut() else { continue };
+                // `http_action_set_timeout` (src/http_act.c): the value is the expression
+                // if one, cast to an integer of milliseconds and truncated to 32 bits, else
+                // the time as written; `stream_set_timeout` then runs the stream on it from
+                // here -- a `server` one governs reading the rest of the body now.
+                let ms = match expr.and_then(|e| e.eval_sample(registry, ctx)) {
+                    Some(Sample::Sint(n)) => n as u32,
+                    Some(Sample::Str(ref s)) => str_to_sint(s) as u32,
+                    _ => parse_timeout_val(timeout_val),
+                };
+                // 0 is applied too (no timeout) for client, server and connect; for queue,
+                // tunnel and tarpit `timeouts_set` holds 0 for "not set", so 0 leaves those
+                // as they were.
+                if let Some(kind) = TimeoutKind::from_name(timeout_type)
+                    .filter(|k| ms != 0 || matches!(k, TimeoutKind::Client | TimeoutKind::Server | TimeoutKind::Connect))
+                {
+                    apply_stream_set_timeout(*timeouts_set, *timeouts, kind, ms);
+                }
                 continue;
             }
             ResRule::Capture(expr, id) => {
@@ -20170,7 +20231,8 @@ fn eval_after_res_rules<'c>(
         // `http-after-response capture` writes the frontend's slots, whichever proxy the rule is in.
         let fe_slots = &proxies[fe_idx].res_capture_slots;
         let caps = res_caps.as_deref_mut().filter(|_| !fe_slots.is_empty()).map(|c| (c, &fe_slots[..]));
-        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, vars, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()))?;
+        // `http-after-response` carries no `set-timeout`, so no stream timeouts.
+        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, vars, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()), None)?;
     }
     Ok(())
 }

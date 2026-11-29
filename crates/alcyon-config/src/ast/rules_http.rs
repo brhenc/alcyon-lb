@@ -378,6 +378,12 @@ pub enum HttpResAction {
     SetLogLevel(i8),
     /// `set-nice <n>`, as [`HttpReqAction::SetNice`].
     SetNice(i16),
+    /// `http-response set-timeout <timeout-type> <delay>`: as [`HttpReqAction::SetTimeout`],
+    /// once the response head is in; a `server` one then governs reading the rest of the body.
+    SetTimeout {
+        timeout_type: String,
+        timeout_val: String,
+    },
 }
 
 /// The three kinds of `http-request redirect`.

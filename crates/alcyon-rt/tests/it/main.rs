@@ -23,6 +23,7 @@ mod common_helpers;
 mod abortonclose;
 mod h1_lowercase_headers;
 mod http_check_order;
+mod http_response_set_timeout;
 mod smax_beconn;
 mod client_timeout_connect;
 mod idle_h2c_preface;

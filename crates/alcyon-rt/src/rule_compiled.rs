@@ -558,6 +558,8 @@ pub fn http_res(rules: &[alcyon_config::HttpResRule], acls: &Acls) -> Vec<Rule> 
         .map(|r| match &r.action {
             HttpResAction::SetHeader { name, fmt } | HttpResAction::AddHeader { name, fmt } => res_header(r.cond.as_ref(), acls, name, fmt),
             HttpResAction::Capture { expr, .. } | HttpResAction::Pause { expr: Some(expr), .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            // `set-timeout`: the rule's expression is the timeout value, evaluated at fire.
+            HttpResAction::SetTimeout { timeout_val, .. } => Rule::new(r.cond.as_ref(), acls, Some(timeout_val), None),
             HttpResAction::Return { lf_string, error_page, .. } => Rule::new(r.cond.as_ref(), acls, None, None).with_reply(lf_string.as_deref(), error_page.as_ref()),
             HttpResAction::Redirect { location, cookie, .. } => {
                 let cookie = match cookie {
