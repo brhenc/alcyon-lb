@@ -13,6 +13,7 @@
 
 pub mod ast;
 pub mod cond;
+pub mod default_path;
 pub mod env;
 pub mod error;
 pub mod lexer;
@@ -55,6 +56,7 @@ pub use ast::{
     TimeoutConfig, UseBackendRule, UseServerRule, Userlist, UserlistUser,
 };
 pub use error::ConfigError;
+pub use default_path::{DefaultPath, DefaultPathMode, PathCtx, reset_path_ctx, resolve_path, set_path_ctx};
 pub use parser::parse_str;
 pub use parser::set_resolve_dontfail;
 pub use parser::resolvers::{parse_resolv_conf, RESOLV_CONF};

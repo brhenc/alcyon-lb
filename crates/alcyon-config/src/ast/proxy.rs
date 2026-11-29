@@ -105,6 +105,8 @@ pub struct DefaultsSection {
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -640,6 +642,8 @@ pub struct ListenSection {
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -703,6 +707,8 @@ pub struct ListenSection {
     pub originalto: Option<String>,
     /// Default server options applied to all servers in this listen section.
     pub default_server: Option<DefaultServerConfig>,
+    /// Named `default-server` settings (`default-server name <n>`), used only by `server ... from`.
+    pub named_default_servers: std::collections::HashMap<String, DefaultServerConfig>,
     /// `use-server <server> if|unless <cond>` rules, in order.
     pub use_servers: Vec<UseServerRule>,
     /// HTTP connection reuse strategy (`http-reuse`).
@@ -885,6 +891,7 @@ impl Default for ListenSection {
             backlog: 0,
             dispatch: None,
             default_server: None,
+            named_default_servers: std::collections::HashMap::new(),
             use_servers: Vec::new(),
             servers: Vec::new(),
             server_extras: ServerExtras::default(),
@@ -909,6 +916,7 @@ impl Default for ListenSection {
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,
+            disable_h2_upgrade: false,
             log_opts: 0,
             cliexp: Vec::new(),
             srvexp: Vec::new(),
@@ -1050,6 +1058,8 @@ pub struct FrontendSection {
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option h1-case-adjust-bogus-client` ([`H1_ADJ_CLIENT`]).
     pub h1_adjust: u8,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
@@ -1139,6 +1149,7 @@ impl Default for FrontendSection {
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,
+            disable_h2_upgrade: false,
             h1_adjust: 0,
             log_opts: 0,
             stick_table: None,
@@ -1247,6 +1258,10 @@ pub struct BackendSection {
     pub dispatch: Option<SocketAddr>,
     /// Default server options applied to all servers.
     pub default_server: Option<DefaultServerConfig>,
+    /// Named default-servers (`default-server name <n>`), keyed by name. Configuration-time
+    /// data only: nothing reads it at run time (an `add server` with `from` would, but that
+    /// is not implemented yet).
+    pub named_default_servers: std::collections::HashMap<String, DefaultServerConfig>,
     /// `use-server <server> if|unless <cond>` rules, in order.
     pub use_servers: Vec<UseServerRule>,
     /// Known backend servers.
@@ -1365,6 +1380,7 @@ impl Default for BackendSection {
             use_servers: Vec::new(),
             servers: Vec::new(),
             server_extras: ServerExtras::default(),
+            named_default_servers: std::collections::HashMap::new(),
             srvexp: Vec::new(),
             acls: Vec::new(),
             stick_table: None,

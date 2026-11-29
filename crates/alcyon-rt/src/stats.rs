@@ -1109,8 +1109,7 @@ pub(crate) fn write_server_row(
     let mut r = StatRow::new();
     r.set("pxname", &proxy.name);
     r.set("svname", srv_name);
-    let pc = proxy.ids.tc.get();
-    let c = pc.and_then(|p| p.srv.get(s_idx)).unwrap_or(&EMPTY);
+    let c = proxy.srv_counters_if_init(s_idx).unwrap_or(&EMPTY);
     let n = crate::statcnt::snapshot(proxy, crate::statcnt::SRV + s_idx);
     r.set("qcur", 0);
     r.set("qmax", 0);
@@ -1143,7 +1142,7 @@ pub(crate) fn write_server_row(
         r.set("chkdown", chkdown);
         r.set("downtime", c.downtime_secs());
     }
-    if let Some(slot) = proxy.ids.srv.observe_slot(s_idx) {
+    if let Some(slot) = proxy.srv_set().observe_slot(s_idx) {
         r.set("hanafail", slot.failed_hana.load(std::sync::atomic::Ordering::Relaxed));
     }
     r.set("pid", PROCESS_NUM);
@@ -1672,6 +1671,7 @@ mod tests {
             extra_log: None,
             dont_log_null: false,
             ignore_probes: false,
+            disable_h2_upgrade: false,
             log_opts: 0,
             log_steps: None,
             any_log_profile: false,
