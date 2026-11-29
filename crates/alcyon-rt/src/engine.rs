@@ -17270,20 +17270,15 @@ impl EngineDispatcher<'_> {
                         // 103; the run ends (and the 103 goes out) at the next rule that is not
                         // an unconditional `early-hint`.
                         let is_h2 = sess.is_h2();
-                        // Start the 103 for this run (the status line goes out once); `started`
-                        // marks whether we opened it with this rule. The fallthrough is taken
-                        // for HTTP/1.0 (and for a session without a request yet): no 103.
+                        // Start the 103 for this run (the status line goes out once). As in
+                        // `HAProxy`'s `http_early_hint_start`, the transaction's status is 103
+                        // while a run is open, and goes back to 0 when the run ends. HTTP/1.0
+                        // (and a session without a request yet) gets no 103.
                         let started = match sess.strm.txn.as_mut() {
                             Some(txn) if is_h2 || txn.req_http11 => {
-                                if !txn.rsp_interim {
-                                    if is_h2 {
-                                        txn.rsp = MsgState::head(crate::txn::Framing::None);
-                                    }
-                                    txn.rsp_interim = true;
-                                    true
-                                } else {
-                                    false
-                                }
+                                let started = txn.status != 103;
+                                txn.status = 103;
+                                started
                             }
                             _ => continue,
                         };
@@ -17306,17 +17301,21 @@ impl EngineDispatcher<'_> {
                         if !continues {
                             // Terminate the 103 head (the empty line) so the client can parse it.
                             sess.rep.put(b"\r\n");
-                            if is_h2 {
-                                // The 103 stays in `rep`; the owner pass forwards it
-                                // (rsp_interim set, rsp = Head), and the final response
-                                // follows after it.
-                            } else {
+                            if let Some(txn) = sess.strm.txn.as_mut() {
+                                // The run is over: rules after it set their own status (a deny).
+                                txn.status = 0;
+                                if is_h2 && txn.rsp == MsgState::Waiting {
+                                    // HTTP/2: the 103 stays in `rep` and the owner pass forwards
+                                    // it as an interim HEADERS (`forward_response`); a later 103
+                                    // and the final response follow it in `rep`.
+                                    txn.rsp = MsgState::head(crate::txn::Framing::None);
+                                    txn.rsp_interim = true;
+                                }
+                            }
+                            if !is_h2 {
                                 // HTTP/1: send the 103 to the client now, before any later
                                 // rule (e.g. `deny`) clears `rep`.
                                 sess.flush_early_hint();
-                                if let Some(txn) = sess.strm.txn.as_mut() {
-                                    txn.rsp_interim = false;
-                                }
                             }
                         }
                     }

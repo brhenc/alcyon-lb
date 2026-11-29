@@ -3113,6 +3113,9 @@ impl TcpSession {
         let head = String::from_utf8_lossy(&raw[..head_len]);
         txn.local = true;
         txn.srv_reusable = false;
+        // On HTTP/2, 103s an `early-hint` rule queued before this reply stay ahead of it in
+        // `rep` (`h2_bridge::queued_hint` sends them first); HTTP/1 sent its own already.
+        let keep_hints = h2 && txn.rsp_interim && self.rep.readable().starts_with(b"HTTP/1.1 103 Early Hints\r\n") && find_eoh(self.rep.readable()).is_some();
         txn.rsp_interim = false;
         txn.status = txn::status_of(&head);
         if raw.is_empty() || txn::head_wants_close(&head) {
@@ -3178,7 +3181,9 @@ impl TcpSession {
                 txn.res_adj = (2 * size) as i64 - txn.rsp_htx as i64;
             }
         }
-        self.rep.clear();
+        if !keep_hints {
+            self.rep.clear();
+        }
         if !self.rep.alloc_for(crate::buf_wait::Class::MuxTx) {
             // At `tune.buffers.limit` the reply waits for a buffer (S6b, `DB_MUX_TX`, the most
             // critical queue), kept whole until then (`process_cli_io` copies it in).
