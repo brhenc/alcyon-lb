@@ -271,3 +271,40 @@ fn stopped_frontend_survives_signal_pause_and_resume() {
 }
 
 
+
+/// Review row: the replies carry `HAProxy`'s severities under `set severity-output number`:
+/// `cli_err` (3) for a missing or unknown frontend and for `enable` after a shutdown, and
+/// `cli_msg(LOG_NOTICE)` (5) for the "already" notices (measured on 3.5-dev11-ce79f339c,
+/// 2026-11-29).
+#[test]
+fn replies_carry_haproxys_severities() {
+    let p = start(1);
+    let sev = |cmd: &str| cli(&p, &format!("set severity-output number; {cmd}"));
+    assert_eq!(sev("disable frontend"), "\n[3]: A frontend name is expected.\n\n");
+    assert_eq!(sev("disable frontend nope"), "\n[3]: No such frontend.\n\n");
+    assert_eq!(sev("disable frontend f"), "\n\n");
+    assert_eq!(sev("disable frontend f"), "\n[5]: All sockets are already disabled.\n\n");
+    assert_eq!(sev("enable frontend f"), "\n\n");
+    assert_eq!(sev("enable frontend f"), "\n[5]: All sockets are already enabled.\n\n");
+    assert_eq!(sev("shutdown frontend f"), "\n\n");
+    assert_eq!(sev("enable frontend f"), "\n[3]: Frontend was previously shut down, cannot enable.\n\n");
+    assert_eq!(sev("disable frontend f"), "\n[5]: Frontend was previously shut down, cannot disable.\n\n");
+    assert_eq!(sev("shutdown frontend f"), "\n[5]: Frontend was already shut down.\n\n");
+}
+
+/// Review row: `SIGTTOU` then `SIGTTIN` resumes every proxy, a frontend `disable frontend`
+/// paused too: it serves, `show stat` says `OPEN`, and `enable frontend` finds it already
+/// enabled (measured on 3.5-dev11-ce79f339c, 2026-11-29).
+#[test]
+fn a_signal_resume_reopens_a_disabled_frontend() {
+    let p = start(2);
+    assert_eq!(cli(&p, "disable frontend f"), "\n");
+    wait_accepts(&p, &[(p.fe, false)]);
+    signal(&p, rustix::process::Signal::Ttou);
+    thread::sleep(Duration::from_millis(300));
+    signal(&p, rustix::process::Signal::Ttin);
+    wait_accepts(&p, &[(p.fe, true)]);
+    request(&p, p.fe);
+    assert_eq!(status(&p, "f"), "OPEN");
+    assert_eq!(cli(&p, "enable frontend f"), "All sockets are already enabled.\n\n");
+}
