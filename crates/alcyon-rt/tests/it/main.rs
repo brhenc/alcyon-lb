@@ -28,6 +28,7 @@ mod smax_beconn;
 mod socket_stats;
 mod client_timeout_connect;
 mod idle_h2c_preface;
+mod disable_h2_upgrade;
 mod idle_wakeups;
 mod post_during_connect;
 mod stalled_upload_linger;

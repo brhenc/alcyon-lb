@@ -2067,6 +2067,9 @@ pub struct Proxy {
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing and neither logged nor counted (T272).
     pub ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on a plain HTTP/1
+    /// listener; a preface is answered with `405` instead. Set at load; read only.
+    pub disable_h2_upgrade: bool,
     /// `option dontlog-normal`, `option log-separate-errors`, `option logasap`: the
     /// `alcyon_config::LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -5733,6 +5736,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         log_format: compile_log_format(listen.log_format.as_ref(), listen.mode == Mode::Http),
         dont_log_null: listen.dontlognull,
         ignore_probes: listen.http_ignore_probes,
+        disable_h2_upgrade: listen.disable_h2_upgrade,
         log_opts: listen.log_opts,
         log_steps: listen.log_steps,
         any_log_profile: false,
@@ -5932,6 +5936,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         log_format: compile_log_format(fe.log_format.as_ref(), fe.mode == Mode::Http),
         dont_log_null: fe.dontlognull,
         ignore_probes: fe.http_ignore_probes,
+        disable_h2_upgrade: fe.disable_h2_upgrade,
         log_opts: fe.log_opts,
         log_steps: fe.log_steps,
         any_log_profile: false,
@@ -6087,6 +6092,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         extra_log: None,
         dont_log_null: false,
         ignore_probes: false,
+        disable_h2_upgrade: false,
         log_opts: 0,
         log_steps: be.log_steps,
         any_log_profile: false,
@@ -10699,6 +10705,7 @@ fn init_client_session(
     sess.h2_flood_config = global_h2_flood_config;
     let fe = &proxies[proxy_idx];
     sess.accept_unsafe_request = fe.stats_config.accept_unsafe_request;
+    sess.flags.set_to(sess_flags::H2_UPGRADE_DISABLED, fe.disable_h2_upgrade);
     sess.http_request_ms = fe.stats_config.raw_timeouts.http_request.map_or(0, millis_to_u32);
     sess.keep_alive_ms = fe.stats_config.raw_timeouts.http_keep_alive.map_or(0, millis_to_u32);
     sess.flags.set_to(sess_flags::CLOSE_CLIENT, client_close(proxies, proxy_idx));

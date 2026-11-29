@@ -116,6 +116,7 @@ pub(crate) fn parse_listen_header(
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
+        disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         cliexp: Vec::new(),
         srvexp: Vec::new(),
@@ -226,6 +227,7 @@ pub(crate) fn parse_frontend_header(
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
+        disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         stick_table: None,
@@ -1311,6 +1313,7 @@ pub(crate) fn parse_option_listen(
         "dontlognull" => proxy.dontlognull = true,
         "socket-stats" => proxy.socket_stats = true,
         "http-ignore-probes" => proxy.http_ignore_probes = true,
+        "disable-h2-upgrade" => proxy.disable_h2_upgrade = true,
         "h1-case-adjust-bogus-client" => proxy.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => proxy.h1_adjust |= crate::ast::H1_ADJ_SERVER,
         "http-drop-request-trailers" => proxy.h1_adjust |= crate::ast::H1_DROP_REQ_TRAILERS,
@@ -1386,6 +1389,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "http-ignore-probes" {
         fe.http_ignore_probes = true;
+        return Ok(());
+    }
+    if tokens[1].text == "disable-h2-upgrade" {
+        fe.disable_h2_upgrade = true;
         return Ok(());
     }
     if tokens[1].text == "h1-case-adjust-bogus-client" {
@@ -1483,6 +1490,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("dontlognull") => proxy.dontlognull = false,
         Some("socket-stats") => proxy.socket_stats = false,
         Some("http-ignore-probes") => proxy.http_ignore_probes = false,
+        Some("disable-h2-upgrade") => proxy.disable_h2_upgrade = false,
         Some("h1-case-adjust-bogus-client") => proxy.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => proxy.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
         Some("http-drop-request-trailers") => proxy.h1_adjust &= !crate::ast::H1_DROP_REQ_TRAILERS,
@@ -1514,6 +1522,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("dontlognull") => fe.dontlognull = false,
         Some("socket-stats") => fe.socket_stats = false,
         Some("http-ignore-probes") => fe.http_ignore_probes = false,
+        Some("disable-h2-upgrade") => fe.disable_h2_upgrade = false,
         Some("h1-case-adjust-bogus-client") => fe.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("http-drop-response-trailers") => fe.h1_adjust &= !crate::ast::H1_DROP_RES_TRAILERS,
         Some(n @ ("dontlog-normal" | "log-separate-errors" | "logasap")) => fe.log_opts &= !crate::ast::log_opt_bit(n),
