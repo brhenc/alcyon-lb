@@ -2205,7 +2205,7 @@ mod tests {
         s1.disabled = true;
         s1.pool = Some(Box::new(alcyon_config::ast::ServerPool {
             max_conn: 12,
-            check_addr: Some("127.0.0.2".parse().expect("ip")),
+            check_addr: Some("127.0.0.2:0".parse().expect("ip")),
             observe: alcyon_config::ObserveMode::Layer7,
             error_limit: 3,
             on_error: alcyon_config::OnErrorMode::FastInter,
@@ -2238,7 +2238,7 @@ mod tests {
         assert!(p.server_cmaint(slot));
         assert_eq!(p.server_fqdn(slot), Some("dyn.example.test"));
         assert_eq!(p.server_check_port(slot), 2001);
-        assert_eq!(p.server_check_addr(slot), Some("127.0.0.2".parse().expect("ip")));
+        assert_eq!(p.server_check_addr(slot), Some("127.0.0.2:0".parse().expect("addr")));
         assert_eq!(p.srv_set().socks4_at(slot), Some("127.0.0.1:9050".parse().expect("socks4")));
         assert!(p.srv_set().check_via_socks4_at(slot));
         assert!(p.server_agent_config(slot).is_some());
