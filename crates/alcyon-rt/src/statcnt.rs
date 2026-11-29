@@ -98,6 +98,9 @@ pub struct HotRow {
     /// Response failures (`eresp`). Connection failures (`econ`) are in
     /// `ProxyStats::failed_conn` (backend) and `Proxy::server_retr` (server).
     pub eresp: AtomicU64,
+    /// Responses a `http-response deny` refused (`dresp`). The frontend's and the backend's
+    /// rows count in `ProxyStats::denied_resp`; this is the server's.
+    pub dresp: AtomicU64,
     /// Requests the frontend could not parse (`ereq`).
     pub ereq: AtomicU64,
     /// Internal errors (`eint`): streams a panic ended (T447).
@@ -149,6 +152,7 @@ impl HotRow {
             &self.cli_abrt,
             &self.srv_abrt,
             &self.eresp,
+            &self.dresp,
             &self.ereq,
             &self.eint,
         ]) {
@@ -216,7 +220,13 @@ fn cold(p: &crate::engine::Proxy, k: usize) -> Option<&TxnCounters> {
     match k {
         FE => Some(&c.fe),
         BE => Some(&c.be),
-        i => c.srv.get(i - SRV),
+        i => {
+            let s = i - SRV;
+            if let Some(tc) = c.srv.get(s) {
+                return Some(tc);
+            }
+            p.srv_set().added_counters(s)
+        }
     }
 }
 
@@ -310,6 +320,10 @@ pub struct TxnCounters {
     pub smax: AtomicU32,
     /// Times a check took it down (`chkdown`), for a server.
     pub chkdown: AtomicU64,
+    /// A `tcp-response content reject` on a stream it served (`dresp`), and a
+    /// `tcp-response content silent-drop` (`dreq`): `HAProxy`'s `sv_tgcounters`.
+    pub denied_req: AtomicU64,
+    pub denied_resp: AtomicU64,
     /// A server's last state change in [`now_ms`] (0: none since the start), when it went
     /// down (0: it is not) and the time it has been down before that, in milliseconds.
     pub last_chg: AtomicU64,
@@ -367,6 +381,8 @@ impl TxnCounters {
         for t in &self.tmax {
             t.store(0, Ordering::Relaxed);
         }
+        self.denied_req.store(0, Ordering::Relaxed);
+        self.denied_resp.store(0, Ordering::Relaxed);
         self.clear_max();
     }
 }
@@ -411,6 +427,50 @@ impl ProxyCounters {
     pub fn new(servers: usize) -> Self {
         ProxyCounters { fe: TxnCounters::default(), be: TxnCounters::default(), srv: (0..servers).map(|_| TxnCounters::default()).collect(), srv_events: crate::srvlog::Queue::default(), check_ops: crate::track::CheckOps::default(), check_views: crate::track::CheckViews::default(), agent_views: crate::track::AgentViews::default() }
     }
+}
+
+/// `option socket-stats`: the counters of one listener of a proxy that sets the option, the
+/// frontend's counters split by the listener the connection came in on (`l->counters`,
+/// `HAProxy`): incremented at the same places as the frontend's, through the session's
+/// listener. Kept the way the frontend's `ProxyStats` is: one set per proxy, written by every
+/// worker into the shared table. Absent (a `None` slot in the proxy's list) on proxies without
+/// the option.
+#[derive(Debug, Default)]
+pub struct LiCounters {
+    /// Connections the listener has seen (`conn_tot`; `stot` subtracts the failed handshakes).
+    pub cum_conn: AtomicU64,
+    /// Client handshakes that failed on it (`ssl_failed_handshake`).
+    pub ssl_failed_hs: AtomicU64,
+    /// Connections open on it now (`scur`).
+    pub act_conn: AtomicU32,
+    /// The most connections open on it at once (`smax`).
+    pub max_conn: AtomicU32,
+    /// Connections refused on it by `tcp-request connection` rules (`dcon`).
+    pub denied_conn: AtomicU64,
+    /// Requests refused on it (`dreq`).
+    pub denied_req: AtomicU64,
+    /// Responses refused on it (`dresp`).
+    pub denied_resp: AtomicU64,
+    /// Requests the proxy failed on it (`ereq`).
+    pub failed_req: AtomicU64,
+    /// Internal errors on it (`eint`).
+    pub internal_errors: AtomicU64,
+    /// Request bytes read on it (`bin`).
+    pub req_in: AtomicU64,
+    /// Response bytes written on it (`bout`).
+    pub res_in: AtomicU64,
+}
+
+/// One listener row of `show stat`: the listener's name, address and protocol (the `svname`,
+/// `addr` and `proto` columns) and its [`LiCounters`].
+#[derive(Debug)]
+pub struct LiRow {
+    /// The listener's luid (the `sid` column, and the `show stat` id filter).
+    pub luid: u32,
+    pub name: String,
+    pub addr: String,
+    pub proto: String,
+    pub counters: LiCounters,
 }
 
 /// Rows of every worker's [`Slab`], for `show pools` (pool `counters`): allocated is the rows
@@ -665,6 +725,7 @@ pub struct Snapshot {
     pub cli_abrt: u64,
     pub srv_abrt: u64,
     pub eresp: u64,
+    pub dresp: u64,
     pub ereq: u64,
     pub eint: u64,
     /// The latest of the rows'.
@@ -701,6 +762,7 @@ impl Snapshot {
             (&mut self.cli_abrt, &r.cli_abrt),
             (&mut self.srv_abrt, &r.srv_abrt),
             (&mut self.eresp, &r.eresp),
+            (&mut self.dresp, &r.dresp),
             (&mut self.ereq, &r.ereq),
             (&mut self.eint, &r.eint),
         ] {
@@ -724,15 +786,13 @@ pub fn snapshot(p: &crate::engine::Proxy, k: usize) -> Snapshot {
     let http = p.mode == alcyon_config::Mode::Http;
     let mut s = Snapshot::default();
     let mut avg = ([0u64; 4], 0u64);
-    if let Some(c) = p.ids.tc.get() {
-        let shared = match k {
-            FE => Some(&c.fe.hot),
-            BE => Some(&c.be.hot),
-            i => c.srv.get(i - SRV).map(|s| &s.hot),
-        };
-        if let Some(r) = shared {
-            s.add(r, true, true, http, &mut avg);
-        }
+    let shared = match k {
+        FE => p.ids.tc.get().map(|c| &c.fe.hot),
+        BE => p.ids.tc.get().map(|c| &c.be.hot),
+        i => p.srv_counters_if_init(i - SRV).map(|s| &s.hot),
+    };
+    if let Some(r) = shared {
+        s.add(r, true, true, http, &mut avg);
     }
     if let Some(t) = p.ids.rows.as_deref() {
         t.each(p.id as usize, k, |r, totals, maxima| s.add(r, totals, maxima, http, &mut avg));

@@ -184,19 +184,19 @@ impl Config {
         };
         let mut out = Vec::new();
         for (kind, i) in order {
-            // (type word, name, disabled, mode, has frontend cap, has servers, timeouts, unused tcp-check rules)
-            let (word, name, disabled, mode, fe, servers, t, unused_rules) = match kind {
+            // (type word, name, disabled, mode, has frontend cap, has servers, timeouts, unused tcp-check rules, has a cookie capture)
+            let (word, name, disabled, mode, fe, servers, t, unused_rules, cookie_capture) = match kind {
                 ProxyKind::Listen => {
                     let l = &self.listens[i];
-                    ("proxy", &l.name, l.disabled, l.mode, !l.binds.is_empty(), !l.servers.is_empty(), l.timeouts, !l.tcp_checks.is_empty() && !l.tcp_check)
+                    ("proxy", &l.name, l.disabled, l.mode, !l.binds.is_empty(), !l.servers.is_empty(), l.timeouts, !l.tcp_checks.is_empty() && !l.tcp_check, l.cookie_capture.is_some())
                 }
                 ProxyKind::Frontend => {
                     let f = &self.frontends[i];
-                    ("frontend", &f.name, f.disabled, f.mode, !f.binds.is_empty(), false, f.timeouts, false)
+                    ("frontend", &f.name, f.disabled, f.mode, !f.binds.is_empty(), false, f.timeouts, false, f.cookie_capture.is_some())
                 }
                 ProxyKind::Backend => {
                     let b = &self.backends[i];
-                    ("backend", &b.name, b.disabled, b.mode, false, !b.servers.is_empty(), b.timeouts, !b.tcp_checks.is_empty() && !b.tcp_check)
+                    ("backend", &b.name, b.disabled, b.mode, false, !b.servers.is_empty(), b.timeouts, !b.tcp_checks.is_empty() && !b.tcp_check, false)
                 }
             };
             if disabled {
@@ -218,6 +218,11 @@ impl Config {
             }
             if unused_rules {
                 out.push(format!("{word} '{name}' uses tcp-check rules without 'option tcp-check', so the rules are ignored."));
+            }
+            // A `capture cookie` only runs the HTTP cookie scan, which a non-HTTP proxy never
+            // does (`proxy_finalize`, `src/proxy.c`): the capture is kept but warned of.
+            if has_fe_cap && cookie_capture && !matches!(mode, Mode::Http) {
+                out.push(format!("'capture' statement ignored for {word} '{name}' as it requires HTTP mode."));
             }
         }
         out

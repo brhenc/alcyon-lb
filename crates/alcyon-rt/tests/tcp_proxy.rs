@@ -888,10 +888,14 @@ fn test_tcp_request_session_reject_and_silent_drop() {
     let mut engine = Engine::new(&config_reject, 64).expect("Engine::new");
     let client = TcpStream::connect(fe_addr1).expect("connect");
     drop(client);
-    common::drive_until(&mut engine, |e| e.proxies[0].stats[0].denied_req.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    common::drive_until(&mut engine, |e| e.proxies[0].stats[0].denied_sess.load(std::sync::atomic::Ordering::Relaxed) >= 1);
     assert_eq!(
-        engine.proxies[0].stats[0].denied_req.load(std::sync::atomic::Ordering::Relaxed), 1,
-        "tcp-request session reject must increment denied_req"
+        engine.proxies[0].stats[0].denied_sess.load(std::sync::atomic::Ordering::Relaxed), 1,
+        "tcp-request session reject must increment denied_sess (the dses column), as HAProxy's tcp_exec_l5_rules does"
+    );
+    assert_eq!(
+        engine.proxies[0].stats[0].denied_req.load(std::sync::atomic::Ordering::Relaxed), 0,
+        "a refused session is not a refused request: denied_req stays zero"
     );
 
     // 2. Session silent-drop

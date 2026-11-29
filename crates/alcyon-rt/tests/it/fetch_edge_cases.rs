@@ -445,16 +445,16 @@ frontend fe
     assert_eq!(header(&r, "x-z").as_deref(), Some("f=[0] g=[] h=[] i=[0]"), "{r}");
 }
 
-/// BYTESFETCH: Alcyon has no count of the bytes it forwards after rewriting, so `req.bytes_out`
-/// and `res.bytes_out` were registered and copied `req.bytes_in`/`res.bytes_in` (the oracle
-/// answers 198/228 where those give 92/122 once a header is added). Refused with a reason.
+/// BYTESFETCH: `req.bytes_out`/`res.bytes_out` read what went out on each side -- the request's
+/// and response's HTX size after the rules' rewrites, twice for a reply the proxy made itself --
+/// as the oracle counts it at stream close. They load; the oracle's rows are in
+/// `bytes_out_fetches.rs` (`0` during a rule pass, the finished count in the log's context).
 #[test]
-fn bytes_out_fetches_are_refused_with_a_reason() {
+fn bytes_out_fetches_load() {
     for f in ["req.bytes_out", "res.bytes_out"] {
         for rule in [format!("http-request set-header x \"%[{f}]\""), format!("log-format \"%[{f}]\"")] {
             let (code, out) = load(&rule);
-            assert_ne!(code, Some(0), "{rule} loaded: {out}");
-            assert!(out.contains(&format!("'{f}' : not implemented in Alcyon")), "{rule}: {out}");
+            assert_eq!(code, Some(0), "{rule} refused: {out}");
         }
     }
 }

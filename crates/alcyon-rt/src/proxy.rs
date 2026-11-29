@@ -430,6 +430,24 @@ thread_local! {
     static QUEUED: std::cell::RefCell<Vec<(alcyon_sched::TaskRef, usize, Option<usize>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The port offset of the server whose `socks4` handshake the next pass drives (a
+    /// `server` address written `:+N` or `:-N`; `0` for every other server): the request is
+    /// rebuilt from the destination plus it, as the connect computed it. The engine sets it
+    /// right before the pass of a session whose handshake is open
+    /// ([`set_socks4_port_ofst`], only then: only the engine opens a handshake, never a pass),
+    /// and only `process_srv_io`'s handshake step reads it. Not a per-pass argument: PORTOFS
+    /// carried it through every `advance` (~90 instructions per request on keepalive with the
+    /// slot lookup), for the few passes of a `socks4` connect.
+    static SOCKS4_PORT_OFST: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets the port offset the next pass rebuilds the `socks4` request with
+/// ([`TcpSession::advance`]); see `SOCKS4_PORT_OFST`.
+pub fn set_socks4_port_ofst(ofst: i32) {
+    SOCKS4_PORT_OFST.set(ofst);
+}
+
 /// The requests this thread queued for server `srv` of backend `be` (T637 S4: one worker's
 /// part of `del server`'s `srv_in_use`).
 #[must_use]
@@ -1074,6 +1092,21 @@ pub mod sess_flags {
     pub const SOCKS4_ALL: u32 = SOCKS4_SEND | SOCKS4_RECV | SOCKS4_FAILED | SOCKS4_SENT_MASK;
     /// Client connection was accepted on an `AF_UNIX` stream bind (`bind unix@` or `/path`).
     pub const CLI_UNIX: u32 = 1 << 27;
+    /// A backend's `tcp-request content reject` ended the stream: the backend had been chosen,
+    /// so it counts the stream although its termination state is `PR`.
+    pub const BE_REJECTED: u32 = 1 << 28;
+    /// The client's timer was armed this pass while its write side is shut (`ScState::ShutW`),
+    /// on `timeout client`: the engine applies the frontend's `timeout client-fin` over it
+    /// right after the pass ([`super::TcpSession::apply_fin_timeouts`]). The common pass
+    /// never sets it, so it reads no fin timeout.
+    pub const CLI_FIN_ARMED: u32 = 1 << 29;
+    /// The server's, as [`CLI_FIN_ARMED`], for the backend's `timeout server-fin`.
+    pub const SRV_FIN_ARMED: u32 = 1 << 30;
+    /// Both `*_FIN_ARMED` bits.
+    pub const FIN_ARMED: u32 = CLI_FIN_ARMED | SRV_FIN_ARMED;
+    /// `option disable-h2-upgrade`: the implicit h2c upgrade (a plain-HTTP/1 listener meeting
+    /// an HTTP/2 connection preface) is refused with 405 instead.
+    pub const H2_UPGRADE_DISABLED: u32 = 1 << 31;
 }
 
 /// Packed boolean flags on [`TcpSession`].
@@ -1589,16 +1622,22 @@ impl TcpSession {
 
     /// `bc_dst`: where the server connection was made, or is being made, to -- the
     /// server's address with the destination filling in what it leaves unset
-    /// (`connect_addr`, as the connect computed it). Derived rather than stored, which
-    /// would cost a `SessionEntry` 32 bytes or a box per connect. It reads `server_addr`
-    /// as it is now, which is the value the connect used: `set-dst` runs before the
-    /// connect, and a server that takes the destination's address or port is never
-    /// reused for a later request (its kept connection is replaced, `set_target` again).
-    /// Only that later request's own rules, before its connect, could see the old
-    /// connection with the new destination.
+    /// (`connect_addr`, as the connect computed it), plus the server's port offset:
+    /// a `server` address written `:+N` or `:-N` has `ofst` = the offset (its stored
+    /// port is 0) and connects to the destination port plus it. `ofst` is 0 for every
+    /// other server, so the result is the connect's for them. Derived rather than
+    /// stored, which would cost a `SessionEntry` 32 bytes or a box per connect. It
+    /// reads `server_addr` as it is now, which is the value the connect used:
+    /// `set-dst` runs before the connect, and a server that takes the destination's
+    /// address or port is never reused for a later request (its kept connection is
+    /// replaced, `set_target` again). Only that later request's own rules, before its
+    /// connect, could see the old connection with the new destination.
     #[must_use]
-    pub fn bc_dst(&self) -> Option<SocketAddr> {
-        self.target_addr.filter(|_| !self.bc_idle).map(|t| crate::engine::connect_addr(t, self.server_addr))
+    /// `ofst` is called only for a server with no port of its own and a destination
+    /// (the only case the offset is added in), so the slot lookup stays off every
+    /// `SampleContext` and log line of an ordinary server.
+    pub fn bc_dst(&self, ofst: impl FnOnce() -> i32) -> Option<SocketAddr> {
+        self.target_addr.filter(|_| !self.bc_idle).map(|t| crate::engine::connect_addr_with(t, self.server_addr, ofst))
     }
 
     /// Whether the session is a stream of an HTTP/2 connection (T280).
@@ -1713,6 +1752,26 @@ impl TcpSession {
     pub fn abort_client(&mut self) {
         match self.cli.fd() {
             Some(fd) => raw::abort_with_rst(fd),
+            None => {
+                if let Some(c) = self.h2_child_mut() {
+                    c.end_conn(ConnEnd::Abort);
+                }
+            }
+        }
+    }
+
+    /// Refuses the session's client in a `tcp-request` `reject`: the client sees an EOF,
+    /// not a reset -- `HAProxy`'s deny ends in `stream_abort`, and the client side closes
+    /// with a FIN. A mux stream's connection ends the way its aborts already do (its
+    /// per-stream close is T300 stage 4).
+    pub fn reject_client(&mut self) {
+        match self.cli.fd() {
+            Some(fd) => {
+                if matches!(&self.cli_xprt, ClientXprt::Tls(t) if t.handshake_done()) {
+                    self.cli_xprt.send_close_notify(fd);
+                }
+                raw::shutdown_write(fd);
+            }
             None => {
                 if let Some(c) = self.h2_child_mut() {
                     c.end_conn(ConnEnd::Abort);
@@ -2310,6 +2369,7 @@ impl TcpSession {
             h2_role: None,
             h2_flood_config: alcyon_proto::H2FloodConfig::default(),
         };
+        // The client is not half-closed at the accept, so no `timeout client-fin` yet.
         s.arm_client(now);
         s
     }
@@ -2492,15 +2552,55 @@ impl TcpSession {
         self.cli_cant_recv = true;
     }
 
+    /// The client's I/O timer. A side Alcyon no longer reads (it received the client's FIN,
+    /// `ScState::ShutR`) waits nothing -- the client no longer sends, so its timer is
+    /// disabled; a side whose write Alcyon has shut (it sent the client its FIN,
+    /// `ScState::ShutW`) runs the frontend's `timeout client-fin` where it is set, else
+    /// `timeout client`; `timeout tunnel` still replaces the base timeout (T267). The fin
+    /// timeout is the engine's to apply ([`Self::apply_fin_timeouts`]): this arms the base one
+    /// and marks the side, so the common pass is one state compare.
     pub(crate) fn arm_client(&mut self, now: Tick) {
         if self.h2_ctx.is_some() {
             self.arm_h2_connection(now);
             return;
         }
+        if matches!(self.cli_state, ScState::ShutR | ScState::ShutW) {
+            self.arm_client_half_closed(now);
+            return;
+        }
         // A stream of an HTTP/2 connection has a timer of its own, as `HAProxy`'s streams
-        // have, its connection none while streams are attached (`h2c_may_expire`, T300).
+        // have, its connection none while streams are attached (T300).
         let ms = self.tunnel_ms().unwrap_or(self.timeouts.client);
         self.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+    }
+
+    /// [`Self::arm_client`] for a half-closed client, off the common pass.
+    #[cold]
+    #[inline(never)]
+    fn arm_client_half_closed(&mut self, now: Tick) {
+        if self.cli_state == ScState::ShutR {
+            self.cli_exp = Tick::ETERNITY;
+            return;
+        }
+        let ms = self.tunnel_ms().unwrap_or(self.timeouts.client);
+        self.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        self.flags.set(sess_flags::CLI_FIN_ARMED);
+    }
+
+    /// `timeout client-fin` (the frontend's, `cli_fin`) and `timeout server-fin` (the
+    /// backend's, `srv_fin`), in ms, 0 unset, over the timer of each side the pass just armed
+    /// while its write direction was shut (`sess_flags::FIN_ARMED`). The engine calls it
+    /// after [`Self::advance`] when one of those bits is set.
+    #[cold]
+    #[inline(never)]
+    pub fn apply_fin_timeouts(&mut self, now: Tick, cli_fin: u32, srv_fin: u32) {
+        if self.flags.has(sess_flags::CLI_FIN_ARMED) && cli_fin != 0 {
+            self.cli_exp = now.add(cli_fin);
+        }
+        if self.flags.has(sess_flags::SRV_FIN_ARMED) && srv_fin != 0 {
+            self.srv_exp = now.add(srv_fin);
+        }
+        self.flags.clear(sess_flags::FIN_ARMED);
     }
 
     /// The deadline of an HTTP/2 connection (`h2c_update_timeout`, `src/mux_h2.c`). With a
@@ -2615,9 +2715,30 @@ impl TcpSession {
         }
     }
 
+    /// The server's I/O timer, as [`Self::arm_client`]'s: a side Alcyon no longer reads
+    /// (`ScState::ShutR`) waits nothing, a side whose write Alcyon has shut (`ScState::ShutW`)
+    /// runs the backend's `timeout server-fin` where it is set, else `timeout server` (applied
+    /// by [`Self::apply_fin_timeouts`], as the client's).
     fn arm_server(&mut self, now: Tick) {
+        if matches!(self.srv_state, ScState::ShutR | ScState::ShutW) {
+            self.arm_server_half_closed(now);
+            return;
+        }
         let ms = self.tunnel_ms().unwrap_or(self.timeouts.server);
         self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+    }
+
+    /// [`Self::arm_server`] for a half-closed server, off the common pass.
+    #[cold]
+    #[inline(never)]
+    fn arm_server_half_closed(&mut self, now: Tick) {
+        if self.srv_state == ScState::ShutR {
+            self.srv_exp = Tick::ETERNITY;
+            return;
+        }
+        let ms = self.tunnel_ms().unwrap_or(self.timeouts.server);
+        self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        self.flags.set(sess_flags::SRV_FIN_ARMED);
     }
 
     /// Attaches a server-side connection that is still connecting.
@@ -2666,6 +2787,7 @@ impl TcpSession {
                 self.conn_exp = Tick::ETERNITY;
             }
         }
+        // The server just connected: not half-closed, so no `timeout server-fin` yet.
         self.arm_server(now);
         // A TCP stream is a tunnel from here: the client's timer, armed at accept, restarts.
         if self.mode == Mode::Tcp && self.tunnel_ms().is_some() {
@@ -2946,6 +3068,17 @@ impl TcpSession {
         }
     }
 
+    /// Send everything currently in `rep` to the client and drop it. For the `103 Early Hints`
+    /// interim over HTTP/1: it must reach the client at the end of a run of `early-hint` rules,
+    /// before a later `http-request` rule (such as `deny`) replaces `rep` with its own
+    /// response. HTTP/2 never flushes here; its 103 stays in `rep` for the owner pass.
+    pub fn flush_early_hint(&mut self) {
+        if let Some(fd) = self.cli.fd() {
+            let _ = self.cli_xprt.send(fd, self.rep.readable());
+        }
+        self.rep.clear();
+    }
+
     /// Answers the current request with `raw`, a complete response the proxy built
     /// itself. `HAProxy`'s `http_reply_message`: the rest of the request is dropped, the
     /// response replaces anything in `rep`, and the transaction ends when it has been
@@ -2980,6 +3113,9 @@ impl TcpSession {
         let head = String::from_utf8_lossy(&raw[..head_len]);
         txn.local = true;
         txn.srv_reusable = false;
+        // On HTTP/2, 103s an `early-hint` rule queued before this reply stay ahead of it in
+        // `rep` (`h2_bridge::queued_hint` sends them first); HTTP/1 sent its own already.
+        let keep_hints = h2 && txn.rsp_interim && self.rep.readable().starts_with(b"HTTP/1.1 103 Early Hints\r\n") && find_eoh(self.rep.readable()).is_some();
         txn.rsp_interim = false;
         txn.status = txn::status_of(&head);
         if raw.is_empty() || txn::head_wants_close(&head) {
@@ -3031,16 +3167,23 @@ impl TcpSession {
         };
         // `res.bytes_out` of a reply the proxy made in place of the server's is twice what a
         // relay of the same bytes would count as `%B` (measured on the oracle): the head as
-        // `HAProxy` counts a server's (`HeadFacts`), plus the body it carries. Only when no
-        // server's response was counted already: an `http-response` rule that replaces one
-        // leaves `%B` the server's message, and `rsp_htx` still holds it.
-        if txn.rsp_htx.is_none() && !raw.is_empty() {
+        // `HAProxy` counts a server's (`HeadFacts`), plus the body it carries. `%B` itself
+        // stays the server's message when one was counted already (an `http-response` rule
+        // that replaces it); the reply's own size is then `rsp_htx`'s only when nothing was.
+        if !raw.is_empty() {
             let hl = find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
             if let Some(f) = crate::txn::HeadFacts::scan(&raw[..hl], false) {
-                txn.rsp_htx = Some(f.size + (raw.len() - hl) as u64);
+                let size = f.size + (raw.len() - hl) as u64;
+                if txn.rsp_htx == crate::txn::HTX_NONE {
+                    txn.rsp_htx = size;
+                }
+                // `res_out` is `rsp_htx + res_adj`: the adjustment makes it twice the reply.
+                txn.res_adj = (2 * size) as i64 - txn.rsp_htx as i64;
             }
         }
-        self.rep.clear();
+        if !keep_hints {
+            self.rep.clear();
+        }
         if !self.rep.alloc_for(crate::buf_wait::Class::MuxTx) {
             // At `tune.buffers.limit` the reply waits for a buffer (S6b, `DB_MUX_TX`, the most
             // critical queue), kept whole until then (`process_cli_io` copies it in).
@@ -3936,26 +4079,40 @@ impl TcpSession {
 
             // Check for cleartext H2 preface in self.req
             if self.req.readable().starts_with(H2_CONN_PREFACE) {
-                // The preface is the first request byte of the connection (t_idle, %Ti,
-                // runs from it, as the TLS owner read does); stamp it before the streams
-                // are created from it and clone the owner log.
-                self.strm.log.first_byte_now();
-                let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
-                h2.flood_config = self.h2_flood_config;
-                h2.relaxed_path = self.accept_unsafe_request;
-                // The request heads go into the buffers their streams adopt (CP2a).
-                h2.take_rx_head = Buf::take_rx_head;
-                // An extended CONNECT to a websocket gets the key an HTTP/2 client does not send.
-                h2.ws_key = crate::websocket::fresh_key;
-                if let Some(m) = self.h2_flood_config.max_concurrent_streams {
-                    h2.max_concurrent_streams = m;
+                // `option disable-h2-upgrade` on an HTTP/1 listener (not a `proto h2` bind,
+                // not an ALPN `h2` connection) forbids the implicit h2c upgrade: the
+                // preface is not an HTTP/1 request, so it is refused with the 405 page and
+                // the connection closes (3.5-dev11 sends the page and closes).
+                if self.flags.has(sess_flags::H2_UPGRADE_DISABLED)
+                    && !(self.client_proto == ClientProto::H2 || self.cli_xprt.alpn() == Some(b"h2".as_slice()))
+                {
+                    // Refused as a bad request is, so that it is logged as HAProxy logs it
+                    // (`405`, `PR--`, `<BADREQ>`): the engine answers with the 405 page.
+                    self.strm.log.first_byte_now();
+                    self.fail_request(405);
+                    changed = true;
+                } else {
+                    // The preface is the first request byte of the connection (t_idle, %Ti,
+                    // runs from it, as the TLS owner read does); stamp it before the
+                    // streams are created from it and clone the owner log.
+                    self.strm.log.first_byte_now();
+                    let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
+                    h2.flood_config = self.h2_flood_config;
+                    h2.relaxed_path = self.accept_unsafe_request;
+                    // The request heads go into the buffers their streams adopt (CP2a).
+                    h2.take_rx_head = Buf::take_rx_head;
+                    // An extended CONNECT to a websocket gets the key an HTTP/2 client does not send.
+                    h2.ws_key = crate::websocket::fresh_key;
+                    if let Some(m) = self.h2_flood_config.max_concurrent_streams {
+                        h2.max_concurrent_streams = m;
+                    }
+                    let to_parse = self.req.readable().to_vec();
+                    let _ = MuxH2.parse(&mut h2, &to_parse).map_err(|_| h2.ensure_goaway());
+                    self.req.clear();
+                    self.h2_ctx = Some(Box::new(h2));
+                    self.flags.clear(sess_flags::H2_IDLE_GOAWAY);
+                    changed = true;
                 }
-                let to_parse = self.req.readable().to_vec();
-                let _ = MuxH2.parse(&mut h2, &to_parse).map_err(|_| h2.ensure_goaway());
-                self.req.clear();
-                self.h2_ctx = Some(Box::new(h2));
-                self.flags.clear(sess_flags::H2_IDLE_GOAWAY);
-                changed = true;
             } else if self.h2_preface_pending() && !self.req.is_empty() && !H2_CONN_PREFACE.starts_with(self.req.readable()) {
                 // ALPN `h2` and not the preface: `HAProxy`'s h2 mux fails the connection
                 // ("invalid preface received"), logs it and closes, sending nothing (the
@@ -4303,7 +4460,8 @@ impl TcpSession {
                 let chunked10 = framing == txn::Framing::Chunked && !alcyon_proto::h1::version_is_11(ver);
                 let mut txn = HttpTxn::new(framing, close || self.flags.has(sess_flags::CLOSE_CLIENT) || chunked10);
                 txn.close_opt = self.flags.has(sess_flags::CLOSE_CLIENT) && !self.flags.has(sess_flags::STOPPING) && !close && !chunked10;
-                txn.req_htx = parsed_size.unwrap_or(req_htx);
+                let req_head = parsed_size.unwrap_or(req_htx);
+                txn.req_htx = req_head.unwrap_or(crate::txn::HTX_NONE);
                 txn.req_len_hdrs = Some(len_hdrs);
                 txn.req_http11 = alcyon_proto::h1::version_is_11(ver);
                 txn.req_version = txn::version_digits(ver).unwrap_or(txn.req_version);
@@ -4425,12 +4583,6 @@ impl TcpSession {
                 if srv_done_sending && self.rep.is_empty() && self.pending_resp.is_none() && !self.res_inspect_pending() {
                     self.shutw_cli();
                     self.cli_state = ScState::ShutW;
-                    self.ending
-                        .get_or_insert(if self.srv_state == ScState::Error {
-                            Ending::ServerAbort
-                        } else {
-                            Ending::Complete
-                        });
                     changed = true;
                 } else {
                     let srv_done_receiving = matches!(
@@ -4469,6 +4621,12 @@ impl TcpSession {
                 );
                 if srv_done_receiving {
                     self.cli_state = ScState::Closed;
+                    self.ending
+                        .get_or_insert(if self.srv_state == ScState::Error {
+                            Ending::ServerAbort
+                        } else {
+                            Ending::Complete
+                        });
                     changed = true;
                 }
             }
@@ -4574,6 +4732,62 @@ impl TcpSession {
         Ok(changed_io || changed_trans)
     }
 
+    /// Writes the held request bytes to the server (the send half of [`Self::process_srv_io`]).
+    /// `Ok(true)` when the request buffer or the server state moved.
+    fn send_req_to_server(&mut self, window: usize) -> io::Result<bool> {
+        let mut changed = false;
+        let mut head_gone = false;
+        if self.srv_state.can_write() && ((window > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()) {
+            let r = {
+                let sfd = self.srv.as_ref().map(AsFd::as_fd).ok_or(io::ErrorKind::NotConnected)?;
+                match self.srv_xprt.send(sfd, &self.req.readable()[..window]) {
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,
+                    r => r?,
+                }
+            };
+            match r {
+                Io::Done(n) if n > 0 => {
+                    if self.mode == Mode::Http {
+                        if let Some(t) = self.strm.txn.as_mut() {
+                            t.request_consumed(self.req.readable(), n);
+                            head_gone = !matches!(t.req, txn::MsgState::Head { .. });
+                        }
+                    }
+                    self.req.consume(n);
+                    if head_gone {
+                        self.release_forwarded_head();
+                        self.drain_request();
+                    }
+                    changed = true;
+                }
+                Io::Closed => {
+                    self.srv_state = ScState::Closed;
+                    self.ending.get_or_insert(Ending::ServerAbort);
+                    if self.server_close_ends_stream() {
+                        // The write to the closed server failed: the stream ends at it, `SL`.
+                        self.strm.log.term = Some(*b"SL");
+                    }
+                    changed = true;
+                }
+                Io::Done(_) | Io::WouldBlock | Io::Eof => {}
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Sends the request bytes the client already gave to a TCP-mode server that has just
+    /// connected, before the first `tcp-response content` pass: `HAProxy` writes the request
+    /// channel to the server in the pass that finds the connect (`sc_conn_send` in
+    /// src/stconn.c, run from `process_stream`/`back_establish` in src/stream.c) and the
+    /// `AN_RES_INSPECT` verdict only follows, so a connect-time `reject` still delivers them.
+    /// An error ends nothing here: the next `advance` meets it again.
+    pub fn flush_request_on_connect(&mut self) {
+        if self.mode == Mode::Tcp && !self.socks4_active() && self.srv_xprt.is_ready() {
+            let window = self.req_window();
+            let _ = self.send_req_to_server(window);
+        }
+    }
+
     fn process_srv_io(&mut self) -> io::Result<bool> {
         let mut changed = false;
 
@@ -4592,10 +4806,11 @@ impl TcpSession {
                 .ok_or(io::ErrorKind::NotConnected)?;
             // The address the socket dials is the proxy; the address it must dial, what the
             // 16-byte request carries, is the server's, as the connect computed it
-            // (`connect_addr`, the `target_addr` the connect stored).
+            // (`connect_addr`, the `target_addr` the connect stored): destination port
+            // plus the server's offset, cut to 16 bits.
             let target = self
                 .target_addr
-                .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |t| crate::engine::connect_addr(t, self.server_addr));
+                .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |t| crate::engine::connect_addr(t, self.server_addr, SOCKS4_PORT_OFST.get()));
             let mut hs = crate::socks4::Hs {
                 sent: ((self.flags.0 & sess_flags::SOCKS4_SENT_MASK) >> sess_flags::SOCKS4_SENT_SHIFT) as u8,
                 receiving: self.flags.has(sess_flags::SOCKS4_RECV),
@@ -4689,44 +4904,8 @@ impl TcpSession {
         // session without HTX, a head not whole in the window or no h2 layer, none of which a
         // deferred head on a writable h2 layer (not blocked, else written above) can be.
         debug_assert!(self.req_head_deferred.is_none() || window == 0 || !self.srv_state.can_write(), "a deferred head the h2 layer did not take");
-        if self.srv_state.can_write() && ((window > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()) {
-            let r = {
-                let sfd = self
-                    .srv
-                    .as_ref()
-                    .map(AsFd::as_fd)
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
-                match self.srv_xprt.send(sfd, &self.req.readable()[..window]) {
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,
-                    r => r?,
-                }
-            };
-            match r {
-                Io::Done(n) if n > 0 => {
-                    if self.mode == Mode::Http {
-                        if let Some(t) = self.strm.txn.as_mut() {
-                            t.request_consumed(self.req.readable(), n);
-                            head_gone = !matches!(t.req, txn::MsgState::Head { .. });
-                        }
-                    }
-                    self.req.consume(n);
-                    if head_gone {
-                        self.release_forwarded_head();
-                        self.drain_request();
-                    }
-                    changed = true;
-                }
-                Io::Closed => {
-                    self.srv_state = ScState::Closed;
-                    self.ending.get_or_insert(Ending::ServerAbort);
-                    if self.server_close_ends_stream() {
-                        // The write to the closed server failed: the stream ends at it, `SL`.
-                        self.strm.log.term = Some(*b"SL");
-                    }
-                    changed = true;
-                }
-                Io::Done(_) | Io::WouldBlock | Io::Eof => {}
-            }
+        if self.send_req_to_server(window)? {
+            changed = true;
         }
 
         if self.srv_state.can_read() && !self.rep.is_full() && self.reads_server() && !self.srv_cant_recv && self.alloc_or_wait_rep()? {
@@ -4867,6 +5046,11 @@ impl TcpSession {
     /// engine's close paths to act on in the same pass: nothing is returned for a caller to
     /// drop. The engine dropped every error `process` returned, and an error ended nothing
     /// until a timeout fired (T261).
+    /// One pass of the state machine and its re-arms. A side re-armed while its write
+    /// direction is shut (`ScState::ShutW`) is left marked (`sess_flags::FIN_ARMED`) for the
+    /// engine to apply `timeout client-fin`/`server-fin` over ([`Self::apply_fin_timeouts`]).
+    /// A pass that drives a `socks4` handshake rebuilds its request with the port offset the
+    /// engine set for it ([`set_socks4_port_ofst`]).
     pub fn advance(&mut self, now: Tick) {
         self.passes_ran_out = false;
         for pass in 0..16 {
@@ -4910,6 +5094,10 @@ impl TcpSession {
     /// # Errors
     /// None: an error ends its side of the session instead (T261).
     pub fn process(&mut self, now: Tick) -> io::Result<()> {
+        // A test-only entry: it has no frontend/backend to read the fin timeouts from and no server slot
+        // (no port offset), so
+        // it applies none (the runtime does, after [`Self::advance`]).
+        SOCKS4_PORT_OFST.set(0);
         self.advance(now);
         Ok(())
     }
