@@ -756,7 +756,10 @@ pub fn process_response(
     while i < hdrs.len() {
         if hdrs[i].0.eq_ignore_ascii_case("set-cookie") {
             let mut v = hdrs[i].1.clone().into_bytes();
-            let seen = server_value(Some(cfg), None, &mut slot, tgt, txn.direct, &mut v);
+            // `ignore-persist`: the server's cookie is not matched against the name, so it
+            // reaches the client as the server wrote it.
+            let ignore = txn.sck & CK_IGNORE_PERSIST != 0;
+            let seen = server_value((!ignore).then_some(cfg), None, &mut slot, tgt, txn.direct, &mut v);
             found |= seen != Seen::No;
             sck = match seen {
                 Seen::No => sck,
@@ -865,7 +868,10 @@ pub fn process_response_htx(
             if k.eq_ignore_ascii_case(b"set-cookie") {
                 scratch.clear();
                 scratch.extend_from_slice(v);
-                let seen = server_value(cfg, capture, capture_slot, tgt, txn.direct, scratch);
+                // `ignore-persist`: the server's cookie is not matched against the name (it
+                // may still be captured), so it reaches the client as the server wrote it.
+                let ignore = txn.sck & CK_IGNORE_PERSIST != 0;
+                let seen = server_value(cfg.filter(|_| !ignore), capture, capture_slot, tgt, txn.direct, scratch);
                 found |= seen != Seen::No;
                 sck = match seen {
                     Seen::No => sck,
