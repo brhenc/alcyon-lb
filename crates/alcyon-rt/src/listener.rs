@@ -58,6 +58,11 @@ pub struct Listener {
     /// `maxconn`, so `set maxconn frontend` reaches every worker's listeners (T177), as
     /// `cli_parse_set_maxconn_frontend` sets every listener's.
     pub maxconn: crate::srv_rt::ConnLimit,
+    /// The bind's `maxconn <n>`: the concurrent connections accepted on *this* listener,
+    /// separate from the proxy's `maxconn` (a full bind stops only this listener, not the
+    /// other binds of the same frontend). Zero means unlimited. Set once at load from the
+    /// bind line, then counted atomically across workers (src/listener.c, `bind_conf->maxconn`).
+    pub bind_maxconn: crate::srv_rt::ConnLimit,
     /// Server-side TLS for this bind, from `bind ... ssl crt <file>`.
     ///
     /// Per listener rather than per proxy because that is how `HAProxy` scopes it: one
@@ -121,13 +126,13 @@ fn warn_if_refused<E: std::fmt::Display>(what: &str, r: Result<(), E>) {
 }
 
 /// The `listen()` backlog of a bind, `listener_backlog()` of `HAProxy` (src/listener.c): the
-/// bind's `backlog`, else the proxy's `backlog`, else the bind's `maxconn` (the `bind`
-/// keyword is refused here), else the proxy's `maxconn` -- the global one when the proxy sets
-/// none, measured -- else 1024. 0 is unset. The kernel caps it at `net.core.somaxconn`.
+/// bind's `backlog`, else the proxy's `backlog`, else the bind's `maxconn` (the `bind ...
+/// maxconn` keyword), else the proxy's `maxconn` -- the global one when the proxy sets none,
+/// measured -- else 1024. 0 is unset. The kernel caps it at `net.core.somaxconn`.
 #[must_use]
-pub fn listener_backlog(bind_backlog: Option<u32>, proxy_backlog: u32, proxy_maxconn: u32) -> i32 {
+pub fn listener_backlog(bind_backlog: Option<u32>, proxy_backlog: u32, bind_maxconn: u32, proxy_maxconn: u32) -> i32 {
     let proxy_maxconn = if proxy_maxconn == 0 { crate::globalconn::hard() } else { proxy_maxconn };
-    let v = [bind_backlog.unwrap_or(0), proxy_backlog, proxy_maxconn].into_iter().find(|&v| v != 0).unwrap_or(1024);
+    let v = [bind_backlog.unwrap_or(0), proxy_backlog, bind_maxconn, proxy_maxconn].into_iter().find(|&v| v != 0).unwrap_or(1024);
     i32::try_from(v).unwrap_or(i32::MAX)
 }
 
@@ -213,6 +218,7 @@ impl Listener {
             unix_path: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -272,6 +278,7 @@ impl Listener {
             unix_path: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -368,6 +375,7 @@ impl Listener {
             unix_path: Some(Box::new(path.to_path_buf())),
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -410,6 +418,7 @@ impl Listener {
             unix_path: Some(Box::new(path.to_path_buf())),
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -473,10 +482,35 @@ impl Listener {
 
     /// True when this listener has reached its connection cap and should stop
     /// accepting. `HAProxy` stops polling the listener rather than accepting and closing,
-    /// so the backlog applies backpressure instead of the proxy burning syscalls.
+    /// so the backlog applies backpressure instead of the proxy burning syscalls. A listener
+    /// is full when either the proxy's `maxconn` or the bind's `maxconn` is reached.
     #[must_use]
     pub fn is_full(&self) -> bool {
-        self.maxconn.is_full()
+        self.maxconn.is_full() || self.bind_maxconn.is_full()
+    }
+
+    /// Atomically take one connection slot from this listener: increments both the proxy's
+    /// `maxconn` and the bind's `maxconn`, and rolls the proxy's back off if the bind's cap
+    /// is already reached. Returns false when either limit forbids a new connection (in
+    /// which case neither counter is changed).
+    #[must_use]
+    pub fn try_take(&self) -> bool {
+        if self.maxconn.try_inc() {
+            if self.bind_maxconn.try_inc() {
+                return true;
+            }
+            // The bind cap was reached after taking the proxy slot: free the proxy slot so
+            // the proxy's count is not over-claimed by a listener that will not accept.
+            self.maxconn.dec();
+        }
+        false
+    }
+
+    /// Free one connection slot from this listener: decrement both the proxy's `maxconn`
+    /// and the bind's `maxconn` (saturating, so a slot is never under-counted).
+    pub fn release(&self) {
+        self.maxconn.dec();
+        self.bind_maxconn.dec();
     }
 
     /// Accepts one connection.
@@ -726,6 +760,7 @@ mod tests {
             unix_path: Some(Box::new(sock.clone())),
             proxy: 0,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,

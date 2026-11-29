@@ -1075,6 +1075,23 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                 })?);
                 i += 1;
             }
+            // `bind_parse_maxconn`: `int val = atol(...)`; a negative value is refused. `0`
+            // (and "abc", which `atol` reads as 0) is unlimited. The value is stored on the
+            // socket tuning; the runtime enforces it per listener and uses it in
+            // `listener_backlog`.
+            "maxconn" => {
+                let a = arg(i, "missing value")?;
+                let val = super::server_keywords::atol(&a.text) as i32;
+                if val < 0 {
+                    return Err(ConfigError::new(
+                        a.line,
+                        a.col,
+                        format!("{prefix} : 'maxconn' : invalid value {val}, must be >= 0"),
+                    ));
+                }
+                bind.sock.get_or_insert_with(Default::default).maxconn = Some(val as u32);
+                i += 1;
+            }
             // `bind_parse_quic_force_retry`: a flag, on any bind; the QUIC listener reads it.
             "quic-force-retry" => bind.sock.get_or_insert_with(Default::default).quic_force_retry = true,
             "v6only" => bind.sock.get_or_insert_with(Default::default).v6only = Some(true),

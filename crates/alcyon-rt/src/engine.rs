@@ -3093,6 +3093,7 @@ pub fn prebind_unix(config: &Config) -> io::Result<()> {
             let backlog = crate::listener::listener_backlog(
                 b.sock.as_deref().and_then(|s| s.backlog),
                 p_backlog,
+                b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0),
                 p_maxconn,
             );
             let listener = bind_or_adopt_unix(path, backlog, 0).map_err(|e| {
@@ -6214,7 +6215,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     continue;
                 }
                 let tls = bind_tls_for(&listen.name, b)?;
-                let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), listen.backlog, listen.maxconn);
+                let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), listen.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), listen.maxconn);
                 let bound = if let Some(unix_path) = b.unix_path() {
                     vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
                 } else {
@@ -6223,6 +6224,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 for mut listener in bound {
                     listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                     listener.maxconn = proxies[proxy_idx].maxconn.clone();
+                    listener.bind_maxconn = b.sock.as_deref().and_then(|s| s.maxconn).map(crate::srv_rt::ConnLimit::from).unwrap_or_default();
                     listener.name = b.name.as_deref().map(Into::into);
                     listener.accept_proxy = b.accept_proxy || b.accept_proxy_v2;
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
@@ -6261,7 +6263,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
                     let tls = bind_tls_for(&frontend.name, b)?;
-                    let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, frontend.maxconn);
+                    let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), frontend.maxconn);
                     let bound = if let Some(unix_path) = b.unix_path() {
                         vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
                     } else {
@@ -6270,6 +6272,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     for mut listener in bound {
                         listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                         listener.maxconn = proxies[proxy_idx].maxconn.clone();
+                        listener.bind_maxconn = b.sock.as_deref().and_then(|s| s.maxconn).map(crate::srv_rt::ConnLimit::from).unwrap_or_default();
                         listener.name = b.name.as_deref().map(Into::into);
                         listener.accept_proxy = b.accept_proxy || b.accept_proxy_v2;
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
@@ -7856,10 +7859,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 None => {}
             }
         }
-        while left > 0 && self.listeners[l_idx].maxconn.try_inc() {
+        while left > 0 && self.listeners[l_idx].try_take() {
             left -= 1;
             if !crate::globalconn::try_acquire() {
-                self.listeners[l_idx].maxconn.dec();
+                self.listeners[l_idx].release();
                 break;
             }
             let accepted = if UNIX {
@@ -7872,13 +7875,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 Ok(None) => None,
                 Err(_) => {
                     crate::globalconn::release();
-                    self.listeners[l_idx].maxconn.dec();
+                    self.listeners[l_idx].release();
                     self.pause_listeners_for_accept_error();
                     return;
                 }
             }) else {
                 crate::globalconn::release();
-                self.listeners[l_idx].maxconn.dec();
+                self.listeners[l_idx].release();
                 // The backlog is drained: what is accepted next has not waited.
                 self.backlog_waits &= self.fe_paused || self.global_paused;
                 break;
@@ -8144,7 +8147,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     drop(cli_fd);
                     if let Some(l_idx) = l_idx {
                         crate::globalconn::release();
-                        self.listeners[l_idx].maxconn.dec();
+                        self.listeners[l_idx].release();
                     }
                     return;
                 }
@@ -8161,7 +8164,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     drop(cli_fd);
                     if let Some(l_idx) = l_idx {
                         crate::globalconn::release();
-                        self.listeners[l_idx].maxconn.dec();
+                        self.listeners[l_idx].release();
                     }
                     return;
                 }
@@ -11576,9 +11579,13 @@ fn cleanup_done(
         data.untrack();
     });
 
-    // An HTTP/3 request stream took no listener slot (`admit_connection`).
-    if let Some(l) = listeners.iter_mut().filter(|_| entry.sess.client_proto != ClientProto::H3).find(|l| l.proxy == usize_to_u32(proxy_idx)) {
+    // An HTTP/3 request stream took no listener slot (`admit_connection`). The bind's
+    // `maxconn` is counted per listener, so the slot is freed on the listener that accepted
+    // the connection (matched by its `luid`, recorded in the session's `so_id`), not on the
+    // first listener of the proxy (whose `maxconn` is shared, so either would do).
+    if let Some(l) = listeners.iter_mut().filter(|_| entry.sess.client_proto != ClientProto::H3).find(|l| l.proxy == usize_to_u32(proxy_idx) && l.luid == entry.sess.so_id) {
         l.maxconn.dec();
+        l.bind_maxconn.dec();
         let lfd = l.raw_fd();
         if !l.is_full() && fdtab.interest(lfd).is_none() {
             let _ = poller.modify(l.borrowed_fd(), raw_fd_to_u64(lfd), true, false);

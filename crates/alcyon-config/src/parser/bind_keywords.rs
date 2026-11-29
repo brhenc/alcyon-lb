@@ -45,7 +45,6 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("interface", 1),
     refuse!("label", 1),
     refuse!("level", 1),
-    refuse!("maxconn", 1),
     refuse!("mode", 1),
     refuse!("namespace", 1),
     refuse!("nbconn", 1),

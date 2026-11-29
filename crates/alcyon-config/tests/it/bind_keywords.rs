@@ -131,7 +131,6 @@ fn unimplemented_security_keywords_are_refused_in_both_sections() {
         "ssl crt /tmp/c.pem strict-sni",
         "ssl crt /tmp/c.pem ciphers HIGH",
         "ssl crt-list /tmp/l",
-        "maxconn 5",
         "transparent",
         "user nobody",
     ];
