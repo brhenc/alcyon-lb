@@ -1605,6 +1605,10 @@ pub struct RateCtr {
     head: AtomicU64,
     /// The events of the window before.
     prev: AtomicU32,
+    /// The greatest rate seen, for an owner that keeps one (a counter row's `rate_max`). It
+    /// sits in the padding after `prev`, so it costs no byte (T664); the counter itself never
+    /// reads or writes it.
+    pub peak: AtomicU32,
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -1614,13 +1618,14 @@ impl RateCtr {
     /// A zeroed counter, for a `static`.
     #[must_use]
     pub const fn new() -> Self {
-        Self { head: AtomicU64::new(0), prev: AtomicU32::new(0) }
+        Self { head: AtomicU64::new(0), prev: AtomicU32::new(0), peak: AtomicU32::new(0) }
     }
 
     /// Resets the rate counter (slot re-use).
     pub fn reset(&self) {
         self.head.store(0, Ordering::Relaxed);
         self.prev.store(0, Ordering::Relaxed);
+        self.peak.store(0, Ordering::Relaxed);
     }
 
     /// Milliseconds since the first call; never 0, which marks a counter nothing was counted in.
@@ -4303,6 +4308,31 @@ fn stream_bytes_out(s: &TcpSession) -> u64 {
     }
 }
 
+/// What the stream sent each way less what it received ([`stream_bytes_in`] `bin`,
+/// [`stream_bytes_out`] `bout`), wrapping: the `reqbout` and `resbout` of `show stat` are
+/// `bin` and `bout` plus these (`stream_process_counters`: `scb->bytes_out` and
+/// `scf->bytes_out`, T664). The request went out once its server connection was made, with
+/// the rules' edits ([`HttpTxn::req_out`](crate::txn::HttpTxn::req_out)); the response
+/// went out with the rules' edits, a reply the proxy made twice (`res_out`). Zero for both
+/// in `mode tcp` (wire bytes on both sides) and where no HTX size was measured (an HTTP/2
+/// client's request) or no request parsed, and for a plain relayed request, which adds
+/// nothing to the rows.
+#[inline]
+fn stream_out_diffs(s: &TcpSession, bin: u64, bout: u64) -> (u64, u64) {
+    // A request that never parsed had no stream in `HAProxy`: its mux answers the 400 or
+    // the 408 itself, and no connector counts it.
+    let Some(t) = s.strm.txn.as_ref().filter(|_| s.strm.log.request.is_some()) else { return (0, 0) };
+    let req = if t.req_htx == crate::txn::HTX_NONE {
+        0
+    } else if s.strm.log.connect.is_some() {
+        t.req_out().wrapping_sub(bin)
+    } else {
+        bin.wrapping_neg()
+    };
+    let res = if t.rsp_htx == crate::txn::HTX_NONE { 0 } else { t.res_out().wrapping_sub(bout) };
+    (req, res)
+}
+
 /// A request that never parsed counts nothing (`HAProxy`: `U=0` with `<BADREQ>`).
 fn stream_bytes_in(s: &TcpSession) -> u64 {
     let l = &s.strm.log;
@@ -4425,6 +4455,7 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
     let keepalive_lost = s.strm.txn.as_ref().is_some_and(|t| t.keepalive_lost);
     let client_reset = s.ending == Some(crate::proxy::Ending::ClientAbort);
     let (bin, bout) = (stream_bytes_in(s), stream_bytes_out(s));
+    let (out_req, out_res) = stream_out_diffs(s, bin, bout);
     let (t_queue, t_connect, t_data) = (l.ms(l.queue), l.ms(l.connect), l.ms(l.data));
     let t_request = l.ms(l.request).max(0);
     let tw = if t_queue >= 0 { t_queue - t_request } else { -1 };
@@ -4453,6 +4484,13 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
         if bout != 0 {
             w.add(&fe.bout, bout);
         }
+        // `reqbout`/`resbout` (T664): only what the stream changed on the way out.
+        if out_req != 0 {
+            w.add(&fe.req_out_d, out_req);
+        }
+        if out_res != 0 {
+            w.add(&fe.res_out_d, out_res);
+        }
     }
     // `option socket-stats`: the listener the session came in on carries the same
     // increments, so its rows add up to the frontend's. No listener, or a proxy
@@ -4466,6 +4504,12 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
         }
         if bout != 0 {
             li.res_in.fetch_add(bout, Ordering::Relaxed);
+        }
+        if out_req != 0 {
+            li.req_out_d.fetch_add(out_req, Ordering::Relaxed);
+        }
+        if out_res != 0 {
+            li.res_out_d.fetch_add(out_res, Ordering::Relaxed);
         }
     }
 
@@ -4485,6 +4529,12 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
         }
         if bout != 0 {
             w.add(&c.bout, bout);
+        }
+        if out_req != 0 {
+            w.add(&c.req_out_d, out_req);
+        }
+        if out_res != 0 {
+            w.add(&c.res_out_d, out_res);
         }
         if http && (!server || answered) && !keepalive_lost {
             w.add(&c.req_tot, 1);
@@ -4539,7 +4589,7 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
         c.last_sess.store(now_ms, Ordering::Relaxed);
         c.sess_rate.tick_at(now);
         let rate = u32::try_from(c.sess_rate.rate_at(now)).unwrap_or(u32::MAX);
-        w.max(&c.rate_max, rate);
+        w.max(&c.sess_rate.peak, rate);
     };
     let be = &proxies[be_idx];
     let picked = srv_idx.is_some() && entry.sess.flags.has(sess_flags::LB_PICKED);
@@ -11416,6 +11466,7 @@ pub fn shutdown_matching_sessions<'a>(
 
 fn clear_one(p: &Proxy) {
     p.stats.iter().for_each(|s| s.clear());
+    p.ids.li_rows.iter().flat_map(|r| r.iter()).for_each(|r| r.counters.clear());
     if let Some(c) = p.ids.tc.get() {
         c.fe.clear();
         c.be.clear();
@@ -14388,7 +14439,7 @@ impl EngineDispatcher<'_> {
             if entry.sess.flags.has(sess_flags::RARE_ARMED) && entry.rate_max_due && entry.sess.cli_xprt.is_ready() {
                 entry.rate_max_due = false;
                 let rate = self.proxies[entry.proxy_idx].counters().fe_sess_rate.rate();
-                self.proxies[entry.proxy_idx].txn_counters().fe.hot.rate_max.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                self.proxies[entry.proxy_idx].txn_counters().fe.hot.sess_rate.peak.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
             }
 
             // Step 1: Server connect check if connecting
@@ -15003,14 +15054,14 @@ impl EngineDispatcher<'_> {
             let in_request = entry.sess.mode == Mode::Http && entry.target_server_idx.is_none() && entry.srv_raw_fd.is_none();
             entry.sess.strm.log.term = in_request.then_some(*b"IR");
             let fe = &self.proxies[entry.proxy_idx];
-            fe.txn_counters().fe.hot.eint.fetch_add(1, Ordering::Relaxed);
+            fe.txn_counters().fe.eint.fetch_add(1, Ordering::Relaxed);
             fe.li_counters(entry.sess.so_id_opt()).map(|li| li.internal_errors.fetch_add(1, Ordering::Relaxed));
             // The backend once the stream has one (`SF_BE_ASSIGNED`), as `HAProxy` counts.
             if let Some(be) = counted_backend(entry).and_then(|i| self.proxies.get(i)) {
-                be.txn_counters().be.hot.eint.fetch_add(1, Ordering::Relaxed);
+                be.txn_counters().be.eint.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(srv) = entry.target_server_idx.and_then(|i| self.proxies.get(entry.srv_backend_idx)?.srv_counters(i)) {
-                srv.hot.eint.fetch_add(1, Ordering::Relaxed);
+                srv.eint.fetch_add(1, Ordering::Relaxed);
             }
             let client = entry.sess.client_addr.map_or_else(String::new, |a| format!(", client {a}"));
             crate::stderr_line!("[ALERT] alcyon: a stream of frontend '{}'{client} panicked; it was closed, the process serves on", fe.name);
@@ -19907,7 +19958,20 @@ fn client_close(proxies: &crate::table::Table, fe_idx: usize) -> bool {
 /// `opt_close` is the option's (`server_close`): a `keep-alive` a rule wrote, without a
 /// `close`, cancels it, and the server connection is kept (`h1_set_srv_conn_mode`: no
 /// `H1_MF_CONN_KAL`, T442; [`crate::txn::HttpTxn::srv_kal_rule`]).
+///
+/// None of it changes `req.bytes_out` or `reqbout` (T664): `HAProxy`'s mux makes these
+/// edits as it writes the head, outside the HTX the stream counts (measured: an HTTP/1.0
+/// request sent with `connection: keep-alive` counts as one sent without).
 fn rewrite_request_connection(sess: &mut TcpSession, opt_close: bool) {
+    let adj = sess.strm.txn.as_ref().map(|t| t.req_adj);
+    rewrite_request_connection_htx(sess, opt_close);
+    if let (Some(adj), Some(t)) = (adj, sess.strm.txn.as_mut()) {
+        t.req_adj = adj;
+    }
+}
+
+/// [`rewrite_request_connection`]'s edits, counted as rule edits are.
+fn rewrite_request_connection_htx(sess: &mut TcpSession, opt_close: bool) {
     let http11 = sess.strm.txn.as_ref().is_none_or(|t| t.req_http11);
     // An HTTP/1.0 request with a chunked body is sent without a `Connection` token at all:
     // `keep-alive` would be wrong for a message that ends with its connection (T430 row 2).

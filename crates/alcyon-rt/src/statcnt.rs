@@ -90,9 +90,16 @@ pub struct HotRow {
     /// attempts that used one that already existed (`reuse`).
     pub connect: AtomicU64,
     pub reuse: AtomicU64,
-    /// Request bytes as parsed, response bytes as the server sent them (`bin`, `bout`).
+    /// Request bytes as parsed, response bytes as the server sent them (`bin`, `bout`, which
+    /// are also `reqbin` and `resbin`).
     pub bin: AtomicU64,
     pub bout: AtomicU64,
+    /// What went out less what came in, request and response, wrapping (T664): `reqbout` is
+    /// `bin + req_out_d`, `resbout` `bout + res_out_d`. A relayed message the rules left alone
+    /// goes out as it came, so a plain request adds nothing here; a header edit, a request
+    /// that reached no server (`-bin`) or a reply the proxy made (twice its size) does.
+    pub req_out_d: AtomicU64,
+    pub res_out_d: AtomicU64,
     pub cli_abrt: AtomicU64,
     pub srv_abrt: AtomicU64,
     /// Response failures (`eresp`). Connection failures (`econ`) are in
@@ -103,19 +110,17 @@ pub struct HotRow {
     pub dresp: AtomicU64,
     /// Requests the frontend could not parse (`ereq`).
     pub ereq: AtomicU64,
-    /// Internal errors (`eint`): streams a panic ended (T447).
-    pub eint: AtomicU64,
     /// The running sums of the timings ([`QTIME`] ... [`TTIME`], [`swrate_add`]).
     pub tsum: [AtomicU64; 4],
     /// When a stream last ended on it, in [`now_ms`] (0: never).
     pub last_sess: AtomicU64,
-    /// Streams ending per second on it (`rate`), for a backend or a server.
+    /// Streams ending per second on it (`rate`), for a backend or a server, and in its
+    /// [`RateCtr::peak`](crate::engine::RateCtr::peak) the greatest sessions per second seen
+    /// (`rate_max`), held in the counter's padding so the row keeps its 216 bytes (T664). For a
+    /// frontend the peak follows the proxy's session rate and stays in [`TxnCounters::hot`];
+    /// for a backend or a server, per thread, the reader sums the threads' peaks (Q3: an upper
+    /// bound when they were not simultaneous, exact with one thread, as `MaxConnRate`).
     pub sess_rate: crate::engine::RateCtr,
-    /// The greatest sessions per second seen (`rate_max`). For a frontend it follows the
-    /// proxy's session rate and stays in [`TxnCounters::hot`]; for a backend or a server, per
-    /// thread, the reader sums the threads' peaks (Q3: an upper bound when they were not
-    /// simultaneous, exact with one thread, as `MaxConnRate`).
-    pub rate_max: AtomicU32,
 }
 
 /// The [`HotRow::hrsp`] class of a response status: 1xx to 5xx, then anything else.
@@ -149,16 +154,17 @@ impl HotRow {
             &self.reuse,
             &self.bin,
             &self.bout,
+            &self.req_out_d,
+            &self.res_out_d,
             &self.cli_abrt,
             &self.srv_abrt,
             &self.eresp,
             &self.dresp,
             &self.ereq,
-            &self.eint,
         ]) {
             c.store(0, Ordering::Relaxed);
         }
-        self.rate_max.store(0, Ordering::Relaxed);
+        self.sess_rate.peak.store(0, Ordering::Relaxed);
     }
 }
 
@@ -283,7 +289,7 @@ impl<'a> OwnRows<'a> {
         let had = pt.seen.load(Ordering::Relaxed);
         if want != had {
             if had >> 32 == want >> 32 {
-                pt.row.rate_max.store(0, Ordering::Relaxed);
+                pt.row.sess_rate.peak.store(0, Ordering::Relaxed);
             } else {
                 pt.row.clear();
             }
@@ -353,6 +359,9 @@ pub struct TxnCounters {
     /// `tcp-response content silent-drop` (`dreq`): `HAProxy`'s `sv_tgcounters`.
     pub denied_req: AtomicU64,
     pub denied_resp: AtomicU64,
+    /// Internal errors (`eint`): streams a panic ended (T447). Written on the shared set in
+    /// every mode (a panic is no fast path), so it is not in the per-thread [`HotRow`] (T664).
+    pub eint: AtomicU64,
     /// A server's last state change in [`now_ms`] (0: none since the start), when it went
     /// down (0: it is not) and the time it has been down before that, in milliseconds.
     pub last_chg: AtomicU64,
@@ -398,7 +407,7 @@ impl TxnCounters {
     /// Zeroes the maxima only (`clear counters` without `all`); `smax` shows at least the
     /// current sessions again. The per-thread rows' `rate_max` go with [`CounterTable::clear`].
     pub fn clear_max(&self) {
-        self.hot.rate_max.store(0, Ordering::Relaxed);
+        self.hot.sess_rate.peak.store(0, Ordering::Relaxed);
         self.smax.store(0, Ordering::Relaxed);
         self.req_rate_max.store(0, Ordering::Relaxed);
         self.conn_rate_max.store(0, Ordering::Relaxed);
@@ -412,6 +421,7 @@ impl TxnCounters {
         }
         self.denied_req.store(0, Ordering::Relaxed);
         self.denied_resp.store(0, Ordering::Relaxed);
+        self.eint.store(0, Ordering::Relaxed);
         self.clear_max();
     }
 
@@ -499,6 +509,32 @@ pub struct LiCounters {
     pub req_in: AtomicU64,
     /// Response bytes written on it (`bout`).
     pub res_in: AtomicU64,
+    /// What went out less what came in, as [`HotRow::req_out_d`] and [`HotRow::res_out_d`]
+    /// (`reqbout`, `resbout`).
+    pub req_out_d: AtomicU64,
+    pub res_out_d: AtomicU64,
+}
+
+impl LiCounters {
+    /// Zeroes the cumulated counters (`clear counters all`); `scur` is a gauge and stays.
+    pub fn clear(&self) {
+        for c in [
+            &self.cum_conn,
+            &self.ssl_failed_hs,
+            &self.denied_conn,
+            &self.denied_req,
+            &self.denied_resp,
+            &self.failed_req,
+            &self.internal_errors,
+            &self.req_in,
+            &self.res_in,
+            &self.req_out_d,
+            &self.res_out_d,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+        self.max_conn.store(0, Ordering::Relaxed);
+    }
 }
 
 /// One listener row of `show stat`: the listener's name, address and protocol (the `svname`,
@@ -707,7 +743,7 @@ impl Slab {
             if want != had {
                 for r in self.rows.get(span.clone()).unwrap_or(&[]) {
                     if had >> 32 == want >> 32 {
-                        r.rate_max.store(0, Ordering::Relaxed);
+                        r.sess_rate.peak.store(0, Ordering::Relaxed);
                     } else {
                         r.clear();
                     }
@@ -761,6 +797,9 @@ pub struct Snapshot {
     pub reuse: u64,
     pub bin: u64,
     pub bout: u64,
+    /// The rows' [`HotRow::req_out_d`] and [`HotRow::res_out_d`], summed wrapping.
+    pub req_out_d: u64,
+    pub res_out_d: u64,
     pub cli_abrt: u64,
     pub srv_abrt: u64,
     pub eresp: u64,
@@ -782,7 +821,7 @@ impl Snapshot {
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         self.rate += r.sess_rate.rate();
         if maxima {
-            self.rate_max += u64::from(r.rate_max.load(Ordering::Relaxed));
+            self.rate_max += u64::from(r.sess_rate.peak.load(Ordering::Relaxed));
         }
         if !totals {
             return;
@@ -803,10 +842,13 @@ impl Snapshot {
             (&mut self.eresp, &r.eresp),
             (&mut self.dresp, &r.dresp),
             (&mut self.ereq, &r.ereq),
-            (&mut self.eint, &r.eint),
         ] {
             *s += ld(a);
         }
+        // A difference is negative on a row that answered more than it relayed: the sum
+        // wraps, and the reader's `bin + req_out_d` with it.
+        self.req_out_d = self.req_out_d.wrapping_add(ld(&r.req_out_d));
+        self.res_out_d = self.res_out_d.wrapping_add(ld(&r.res_out_d));
         self.last_sess = self.last_sess.max(ld(&r.last_sess));
         let counted = if http { ld(&r.req_tot) } else { ld(&r.lbtot) };
         let sums = r.tsum.each_ref().map(ld);
@@ -826,12 +868,13 @@ pub fn snapshot(p: &crate::engine::Proxy, k: usize) -> Snapshot {
     let mut s = Snapshot::default();
     let mut avg = ([0u64; 4], 0u64);
     let shared = match k {
-        FE => p.ids.tc.get().map(|c| &c.fe.hot),
-        BE => p.ids.tc.get().map(|c| &c.be.hot),
-        i => p.srv_counters_if_init(i - SRV).map(|s| &s.hot),
+        FE => p.ids.tc.get().map(|c| &c.fe),
+        BE => p.ids.tc.get().map(|c| &c.be),
+        i => p.srv_counters_if_init(i - SRV),
     };
-    if let Some(r) = shared {
-        s.add(r, true, true, http, &mut avg);
+    if let Some(c) = shared {
+        s.add(&c.hot, true, true, http, &mut avg);
+        s.eint = c.eint.load(Ordering::Relaxed);
     }
     if let Some(t) = p.ids.rows.as_deref() {
         t.each(p.id as usize, k, |r, totals, maxima| s.add(r, totals, maxima, http, &mut avg));
