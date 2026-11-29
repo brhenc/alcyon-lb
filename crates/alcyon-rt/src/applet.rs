@@ -2386,17 +2386,17 @@ impl CliApplet {
         // `cli_find_frontend`: a missing `<name>` is its own error, before the lookup.
         let name = rest.trim();
         if name.is_empty() {
-            return self.finish_msg("A frontend name is expected.");
+            return self.finish_err("A frontend name is expected.");
         }
         // Only frontends and `listen`s: `GLOBAL` and pure backends are not frontends.
         let Some(p_idx) = ctx.proxies.iter().position(|p| p.has_frontend && p.name == name) else {
-            return self.finish_msg("No such frontend.");
+            return self.finish_err("No such frontend.");
         };
         let state = ctx.proxies[p_idx].frontend_state.state();
         // `shutdown` is not blocked by the current state: it only reports when already stopped.
         if verb == "shutdown" {
             if state == crate::engine::FrontendState::STOPPED {
-                self.finish_msg("Frontend was already shut down.");
+                self.finish_notice("Frontend was already shut down.");
                 return;
             }
             self.frontend_stop(p_idx, ctx);
@@ -2404,11 +2404,11 @@ impl CliApplet {
         }
         if verb == "disable" {
             if state == crate::engine::FrontendState::STOPPED {
-                self.finish_msg("Frontend was previously shut down, cannot disable.");
+                self.finish_notice("Frontend was previously shut down, cannot disable.");
                 return;
             }
             if state == crate::engine::FrontendState::PAUSED {
-                self.finish_msg("All sockets are already disabled.");
+                self.finish_notice("All sockets are already disabled.");
                 return;
             }
             // OPEN
@@ -2417,7 +2417,7 @@ impl CliApplet {
         }
         // `enable`
         if state == crate::engine::FrontendState::STOPPED {
-            self.finish_msg("Frontend was previously shut down, cannot enable.");
+            self.finish_err("Frontend was previously shut down, cannot enable.");
             return;
         }
         if state == crate::engine::FrontendState::PAUSED {
@@ -2425,7 +2425,7 @@ impl CliApplet {
             return;
         }
         // OPEN
-        self.finish_msg("All sockets are already enabled.");
+        self.finish_notice("All sockets are already enabled.");
     }
 
     /// `disable frontend`: mark the proxy paused and ask every worker to pause its listeners.
@@ -2607,6 +2607,13 @@ impl CliApplet {
     /// connection's severity tag when armed.
     fn finish_msg(&mut self, msg: &str) {
         self.output_msg(msg, LogLevel::Info);
+        self.close_command();
+    }
+
+    /// A notice (`cli_msg(appctx, LOG_NOTICE, ...)`, e.g. `All sockets are already
+    /// disabled.`): the message with the connection's severity tag when armed.
+    fn finish_notice(&mut self, msg: &str) {
+        self.output_msg(msg, LogLevel::Notice);
         self.close_command();
     }
 

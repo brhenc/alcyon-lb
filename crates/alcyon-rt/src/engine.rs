@@ -1994,6 +1994,12 @@ impl FrontendState {
         self.state.load(Ordering::Acquire)
     }
 
+    /// `SIGTTIN` (`resume_proxies`): a frontend `disable frontend` paused is open again; a
+    /// stopped one stays stopped.
+    pub fn resume_if_paused(&self) {
+        let _ = self.state.compare_exchange(Self::PAUSED, Self::OPEN, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Set the state directly (the CLI has already checked the transition).
     pub fn set(&self, v: u8) {
         self.state.store(v, Ordering::Release);
@@ -2986,6 +2992,10 @@ impl Engine {
             let lfd = l.raw_fd();
             let _ = self.poller.modify(l.borrowed_fd(), raw_fd_to_u64(lfd), true, false);
             self.fdtab.set_interest(lfd, Interest::READ);
+        }
+        // `resume_proxies` resumes a frontend `disable frontend` paused too (measured).
+        for p in self.proxies.iter() {
+            p.frontend_state.resume_if_paused();
         }
         // Shared or UNIX, they were only no longer polled: connections waited in their queues.
         self.backlog_waits |= shared || has_unix;
