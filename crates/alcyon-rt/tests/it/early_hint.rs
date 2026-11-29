@@ -529,3 +529,114 @@ fn load_rejects_early_hint_in_http_response() {
     assert!(code.is_none() || code.unwrap() != 0, "expected a load failure, got {code:?}");
     assert!(text.contains("early-hint"), "got: {text}");
 }
+
+// --------------------------------------------------------------------------- review rows
+
+/// Configuration A's rules on an HTTP/2 (`proto h2`) frontend.
+fn h2_start_a(srv: SocketAddr) -> Proxy {
+    let fe = common::reserve_addr();
+    let cfg = format!(
+        "global\n  thread-groups 1\n\
+         defaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend f\n  bind {fe} proto h2\n{FE_A}\n  default_backend be\n\
+         backend be\n  server s1 {srv}\n",
+    );
+    let mut f = NamedTempFile::new().expect("tmp");
+    f.write_all(cfg.as_bytes()).expect("write cfg");
+    let child = Command::new(bin()).arg("-f").arg(f.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
+    assert!(common::wait_listening(fe), "never listened on {fe} with:\n{cfg}");
+    Proxy { child, fe, _cfg: f }
+}
+
+/// The `:status` of each HEADERS frame of stream 1, and the first one's other fields.
+fn h2_statuses(sh: &[String]) -> Vec<String> {
+    sh.iter().filter(|l| l.starts_with("H ")).map(|l| l.split(", ").next().unwrap_or("").to_string()).collect()
+}
+
+/// Review: a hint before a `deny` reaches an HTTP/2 client too (row 5 over h2): the 103
+/// HEADERS, then the 403. Measured on the oracle.
+#[test]
+fn h2_a_hint_before_a_deny_is_still_sent() {
+    let p = h2_start_a(server());
+    let mut s = connect(p.fe);
+    s.write_all(&get("/deny")).expect("request");
+    let sh = shape(&read_stream_1(&mut s));
+    assert_eq!(h2_statuses(&sh), ["H end=0 :status: 103", "H end=0 :status: 403"], "{sh:?}");
+    assert_eq!(sh[0], "H end=0 :status: 103, link: </e.js>", "{sh:?}");
+}
+
+/// Review: two conditional hints are two 103 HEADERS on HTTP/2 (row 2 over h2).
+#[test]
+fn h2_two_conditional_hints_send_two_103s() {
+    let p = h2_start_a(server());
+    let mut s = connect(p.fe);
+    s.write_all(&get("/two")).expect("request");
+    let sh = shape(&read_stream_1(&mut s));
+    assert_eq!(
+        sh.iter().filter(|l| l.starts_with("H ")).cloned().collect::<Vec<_>>(),
+        [
+            "H end=0 :status: 103, link: </a.js>; rel=preload",
+            "H end=0 :status: 103, link: </b.js>; rel=preload",
+            "H end=0 :status: 200, content-length: 2",
+        ],
+        "{sh:?}"
+    );
+}
+
+const BIG: usize = 32 << 20;
+
+/// A keep-alive origin: `/big` answers a 32 MiB body, anything else `200 ok`.
+fn big_server() -> SocketAddr {
+    let ls = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    thread::spawn(move || {
+        for c in ls.incoming().flatten() {
+            thread::spawn(move || {
+                let mut c = c;
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match c.read(&mut chunk) {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let big = buf.starts_with(b"GET /big ");
+                    buf.drain(..end);
+                    let ok = if big {
+                        let body = vec![b'x'; BIG];
+                        c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG}\r\n\r\n").as_bytes()).is_ok() && c.write_all(&body).is_ok()
+                    } else {
+                        c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").is_ok()
+                    };
+                    if !ok {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Review: a hint for a pipelined request does not cut the response still going out
+/// before it. The client sends `GET /big` and `GET /one` together and reads nothing for a
+/// while: it must then receive the whole 32 MiB `200`, the 103, and the second `200`.
+#[test]
+fn a_pipelined_hint_waits_for_the_response_before_it() {
+    let p = start(FE_A, big_server());
+    let mut s = TcpStream::connect(p.fe).expect("connect");
+    s.write_all(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET /one HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").expect("write");
+    thread::sleep(Duration::from_millis(1500));
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a first head") + 4;
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let rest = &raw[(head_end + BIG).min(raw.len())..];
+    let rest = String::from_utf8_lossy(rest);
+    let r = parse_responses(&rest);
+    assert_eq!(r.iter().map(|x| x.status).collect::<Vec<_>>(), [103, 200], "{} bytes in all; after the big body: {:?}", raw.len(), &rest[..rest.len().min(300)]);
+}
