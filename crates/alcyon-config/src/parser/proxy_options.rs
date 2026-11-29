@@ -172,6 +172,8 @@ const IMPLEMENTED: &[&str] = &[
     "dontlognull",
     // A connection that sends nothing is sent nothing and not logged (T272).
     "http-ignore-probes",
+    // Forbid the implicit h2c upgrade on a plain HTTP/1 listener (T281).
+    "disable-h2-upgrade",
     // Which streams are logged, and at which level (T131).
     "dontlog-normal",
     "log-separate-errors",

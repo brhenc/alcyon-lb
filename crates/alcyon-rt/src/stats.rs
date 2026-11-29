@@ -1530,6 +1530,7 @@ mod tests {
             extra_log: None,
             dont_log_null: false,
             ignore_probes: false,
+            disable_h2_upgrade: false,
             log_opts: 0,
             log_steps: None,
             any_log_profile: false,

@@ -102,6 +102,8 @@ pub struct DefaultsSection {
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -613,6 +615,8 @@ pub struct ListenSection {
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -861,6 +865,7 @@ impl Default for ListenSection {
             checkcache: false,
             dontlognull: false,
             http_ignore_probes: false,
+            disable_h2_upgrade: false,
             log_opts: 0,
             cliexp: Vec::new(),
             srvexp: Vec::new(),
@@ -988,6 +993,8 @@ pub struct FrontendSection {
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option h1-case-adjust-bogus-client` ([`H1_ADJ_CLIENT`]).
     pub h1_adjust: u8,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
@@ -1067,6 +1074,7 @@ impl Default for FrontendSection {
             http_mode: HttpMode::KeepAlive,
             dontlognull: false,
             http_ignore_probes: false,
+            disable_h2_upgrade: false,
             h1_adjust: 0,
             log_opts: 0,
             stick_table: None,
