@@ -17254,6 +17254,63 @@ impl EngineDispatcher<'_> {
                             return Err(500);
                         }
                     }
+                    alcyon_config::HttpReqAction::EarlyHint { name, .. } => {
+                        // A `103 Early Hints` interim response, sent to the client while the
+                        // request is still being processed. HTTP/1.0 never gets one (HTTP/1.1
+                        // and HTTP/2 do). A run of unconditional `early-hint` rules shares one
+                        // 103; the run ends (and the 103 goes out) at the next rule that is not
+                        // an unconditional `early-hint`.
+                        let is_h2 = sess.is_h2();
+                        // Start the 103 for this run (the status line goes out once); `started`
+                        // marks whether we opened it with this rule. The fallthrough is taken
+                        // for HTTP/1.0 (and for a session without a request yet): no 103.
+                        let started = match sess.strm.txn.as_mut() {
+                            Some(txn) if is_h2 || txn.req_http11 => {
+                                if !txn.rsp_interim {
+                                    if is_h2 {
+                                        txn.rsp = MsgState::head(crate::txn::Framing::None);
+                                    }
+                                    txn.rsp_interim = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => continue,
+                        };
+                        if started {
+                            sess.rep.put(b"HTTP/1.1 103 Early Hints\r\n");
+                        }
+                        // Add this rule's header to the 103.
+                        crate::reuse::with_string(|val| {
+                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(sess), registry, sess, proxies));
+                            sess.rep.put(name.as_bytes());
+                            sess.rep.put(b": ");
+                            sess.rep.put(val.as_bytes());
+                            sess.rep.put(b"\r\n");
+                        });
+                        // Does the run continue? (the next rule is an unconditional
+                        // `early-hint` in the same rule list)
+                        let continues = rules.get(rule_idx + 1).is_some_and(|next| {
+                            matches!(&next.action, alcyon_config::HttpReqAction::EarlyHint { .. }) && next.cond.is_none()
+                        });
+                        if !continues {
+                            // Terminate the 103 head (the empty line) so the client can parse it.
+                            sess.rep.put(b"\r\n");
+                            if is_h2 {
+                                // The 103 stays in `rep`; the owner pass forwards it
+                                // (rsp_interim set, rsp = Head), and the final response
+                                // follows after it.
+                            } else {
+                                // HTTP/1: send the 103 to the client now, before any later
+                                // rule (e.g. `deny`) clears `rep`.
+                                sess.flush_early_hint();
+                                if let Some(txn) = sess.strm.txn.as_mut() {
+                                    txn.rsp_interim = false;
+                                }
+                            }
+                        }
+                    }
                     alcyon_config::HttpReqAction::DelHeader { name } => {
                         let freed = req_hdr_bytes(sess, name);
                         del_req_header(sess, name);

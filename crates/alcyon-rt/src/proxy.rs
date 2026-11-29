@@ -3065,6 +3065,17 @@ impl TcpSession {
         }
     }
 
+    /// Send everything currently in `rep` to the client and drop it. For the `103 Early Hints`
+    /// interim over HTTP/1: it must reach the client at the end of a run of `early-hint` rules,
+    /// before a later `http-request` rule (such as `deny`) replaces `rep` with its own
+    /// response. HTTP/2 never flushes here; its 103 stays in `rep` for the owner pass.
+    pub fn flush_early_hint(&mut self) {
+        if let Some(fd) = self.cli.fd() {
+            let _ = self.cli_xprt.send(fd, self.rep.readable());
+        }
+        self.rep.clear();
+    }
+
     /// Answers the current request with `raw`, a complete response the proxy built
     /// itself. `HAProxy`'s `http_reply_message`: the rest of the request is dropped, the
     /// response replaces anything in `rep`, and the transaction ends when it has been

@@ -124,6 +124,7 @@ mod bytes_fetches;
 mod bytes_out_fetches;
 mod chunked_body_errors;
 mod chunked_resp_to_http10;
+mod early_hint;
 mod entity_fetches;
 mod cli_answer_delivery;
 mod cli_batch_coverage;
