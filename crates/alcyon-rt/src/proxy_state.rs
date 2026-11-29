@@ -742,7 +742,7 @@ fn resolve(config: &Config, at: Where<'_>, spec: ArgSpec, arg: Option<&str>, wha
 pub fn check_expr(config: &Config, registry: &Registry, at: Where<'_>, expr: &str, acl: bool) -> Result<(), String> {
     // The expression is the first word: an ACL's pattern follows it.
     let word = expr.split_whitespace().next().unwrap_or("");
-    let Ok(e) = Expr::parse(word) else { return Ok(()) };
+    let Ok(e) = Expr::parse_syntax(word) else { return Ok(()) };
     let in_proxy = at.proxy.map(|p| format!(" in proxy '{p}'")).unwrap_or_default();
     if let Some(msg) = not_implemented_message(&e.fetch_name) {
         return Err(msg);
@@ -822,7 +822,7 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
         // The `on-success` / `on-error` formats of an `expect` rule, refused in `HAProxy`'s own
         // words (src/tcpcheck.c `parse_tcpcheck_expect`).
         if r.whole_format && matches!(r.directive.as_str(), "tcp-check" | "http-check") && r.action.as_str() == "expect" {
-            if let Err(e) = crate::logfmt::LogFormat::compile(&r.expr, registry) {
+            if let Err(e) = crate::logfmt::LogFormat::check(&r.expr, registry) {
                 // `HAProxy`'s `parse_logformat_string` error names the sample with a stray
                 // closing bracket (`<...]>`) of its own.
                 let inner = e
@@ -841,7 +841,7 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
             // T455: a rule's format is compiled at load, as `parse_logformat_string` does: an
             // alias that does not exist, or that Alcyon cannot render, is refused here and not
             // printed as text per request. (Its expressions were checked by their own refs.)
-            if let Err(e) = crate::logfmt::LogFormat::compile(&r.expr, registry) {
+            if let Err(e) = crate::logfmt::LogFormat::check(&r.expr, registry) {
                 if r.directive == "tcp-check" {
                     // `parse_tcpcheck_send` reports the format's error in its own words, and
                     // the failed expression named with its closing `]` (the log-format parser
@@ -901,7 +901,7 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
             }
         }
         if let (true, Some(full)) = (r.acl, r.full.as_deref()) {
-            if let Err(e) = Expr::parse(full) {
+            if let Err(e) = Expr::parse_syntax(full) {
                 return Err(in_line(format!("error detected while parsing {} : {e}.", condition())));
             }
         }
