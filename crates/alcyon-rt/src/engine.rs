@@ -5678,6 +5678,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         use_server: crate::rule_compiled::use_server(&listen.use_servers, &acls, &listen.servers, "proxy", &listen.name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         force_be: crate::rule_compiled::force_be(&listen.force_be_switch, &acls),
+        persist_rules: crate::rule_compiled::persist_rules(&listen.persist_rules, &acls),
         reply_pages: crate::rule_compiled::reply_pages(&listen.error_replies),
         res_stream: false,
         req_stream: false,
@@ -5888,6 +5889,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         use_server: Vec::new(),
         force_be: crate::rule_compiled::force_be(&fe.force_be_switch, &acls),
+        persist_rules: crate::rule_compiled::persist_rules(&[], &acls),
         reply_pages: crate::rule_compiled::reply_pages(&fe.error_replies),
         res_stream: false,
         req_stream: false,
@@ -6053,6 +6055,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         use_server: crate::rule_compiled::use_server(&be.use_servers, &acls, &be.servers, "backend", &be.name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         force_be: crate::rule_compiled::force_be(&[], &acls),
+        persist_rules: crate::rule_compiled::persist_rules(&be.persist_rules, &acls),
         reply_pages: crate::rule_compiled::reply_pages(&be.error_replies),
         res_stream: false,
         req_stream: false,
@@ -10858,7 +10861,8 @@ fn init_client_session(
     }
 
     // `use-server` of a proxy that serves directly (a TCP `listen`).
-    let use_server = EngineDispatcher::use_server(&sess, proxy_idx, proxies);
+    let (force, _) = EngineDispatcher::persist_flags(&sess, proxy_idx, proxies);
+    let use_server = EngineDispatcher::use_server(&sess, proxy_idx, proxies, force);
     // `stick match` of a TCP `listen` that connects right here (`stick` rules wait for the
     // inspection of the request otherwise: `connect_tcp_backend`).
     let use_server = use_server.or_else(|| {
@@ -10869,7 +10873,7 @@ fn init_client_session(
             && p.tcp_req_content_rules.is_empty()
             && p.use_backends.is_empty()
             && p.default_backend.is_none();
-        direct.then(|| EngineDispatcher::sticking_rules(&mut sess, proxy_idx, proxies, false)).flatten()
+        direct.then(|| EngineDispatcher::sticking_rules(&mut sess, proxy_idx, proxies, false, force)).flatten()
     });
     let proxy = &proxies[proxy_idx];
 
@@ -11988,7 +11992,10 @@ fn retry_server_connect(
             count_failed_attempt(proxies, entry.srv_backend_idx, i);
         }
     }
-    let redispatch = !resuming && be.redisp && {
+    // `force-persist` disables the final redispatch even with `option redispatch`: a
+    // request forced onto a down server fails rather than being sent elsewhere.
+    let force = entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0);
+    let redispatch = !resuming && be.redisp && !force && {
         let status_of = |i: usize| be.srv_set().status_cell(i).map(|s| s.load(Ordering::Relaxed));
         let running = old_idx.is_none_or(|i| {
             status_of(i).is_some_and(|s| s == ServerStatus::Up as u8 || s == ServerStatus::Drain as u8)
@@ -12528,7 +12535,28 @@ impl EngineDispatcher<'_> {
     /// `be_idx` picks for this request, bypassing the balance algorithm. The first rule
     /// whose condition holds and whose server is not stopped (down or in maintenance; a
     /// draining one is still picked) wins; a stopped server's rule is skipped for the next.
-    fn use_server(sess: &TcpSession, be_idx: usize, proxies: &crate::table::Table) -> Option<usize> {
+    /// `force-persist` / `ignore-persist` (`process_switching_rules`, `src/stream.c`): the
+    /// backend's rules in order, the first whose condition matches sets its flag. A backend
+    /// without the keywords evaluates nothing.
+    fn persist_flags(sess: &TcpSession, be_idx: usize, proxies: &crate::table::Table) -> (bool, bool) {
+        let be = &proxies[be_idx];
+        if be.rules.persist_rules.is_empty() {
+            return (false, false);
+        }
+        let view = ProxiesView(proxies);
+        let stick = StickView::new(proxies, &sess.tracked_sc);
+        let ctx = Self::request_ctx(sess, be, &view, &stick);
+        let registry = sample_registry();
+        be.rules
+            .persist_rules
+            .iter()
+            .find(|rc| rc.cond.eval(&ctx.as_ctx(), &be.acls, registry))
+            .map_or((false, false), |rc| (rc.is_force, !rc.is_force))
+    }
+
+    /// `use-server`; `force` (`SF_FORCE_PRST`) lets a rule pick a server that is down or in
+    /// maintenance, as `process_server_rules` does.
+    fn use_server(sess: &TcpSession, be_idx: usize, proxies: &crate::table::Table, force: bool) -> Option<usize> {
         let be = &proxies[be_idx];
         if be.rules.use_server.is_empty() {
             return None;
@@ -12563,7 +12591,7 @@ impl EngineDispatcher<'_> {
                 None => rc.server.expect("a static use-server rule resolves its server at load"),
             };
             let st = be.srv_set().status_cell(i).map_or(ServerStatus::Down, |s| ServerStatus::from(s.load(Ordering::Relaxed)));
-            if !matches!(st, ServerStatus::Down | ServerStatus::Maint) {
+            if force || !matches!(st, ServerStatus::Down | ServerStatus::Maint) {
                 return Some(i);
             }
         }
@@ -12576,7 +12604,7 @@ impl EngineDispatcher<'_> {
     /// `stick store-request` are queued to be stored with the server that answers
     /// ([`commit_stick_stores`]); the first of them for a table wins, and a rule that stores
     /// for a table that has one is skipped whole, its match included.
-    fn sticking_rules(sess: &mut TcpSession, be_idx: usize, proxies: &crate::table::Table, mut assigned: bool) -> Option<usize> {
+    fn sticking_rules(sess: &mut TcpSession, be_idx: usize, proxies: &crate::table::Table, mut assigned: bool, force: bool) -> Option<usize> {
         use alcyon_config::StickRuleType::{StickMatch, StickOn, StickStoreRequest};
         let be = &proxies[be_idx];
         if be.stick_rules.is_empty() {
@@ -12623,7 +12651,9 @@ impl EngineDispatcher<'_> {
                                 && be.srv_set().status_at(i) != Some(crate::check::RETIRING)
                         }));
                         let up = |i: usize| be.srv_set().status_cell(i).is_none_or(|s| !matches!(ServerStatus::from(s.load(Ordering::Relaxed)), ServerStatus::Down | ServerStatus::Maint));
-                        if let Some(i) = i.filter(|&i| be.ids.persist || up(i)) {
+                        // `force-persist` keeps a server that is down or in maintenance
+                        // (`sticking_rule_find_target`).
+                        if let Some(i) = i.filter(|&i| be.ids.persist || force || up(i)) {
                             found = Some(i);
                             assigned = true;
                         }
@@ -17910,15 +17940,31 @@ impl EngineDispatcher<'_> {
         }
         rewrite_request_connection(&mut entry.sess, server_close(proxies, proxy_idx, be_idx));
 
+        // `force-persist`/`ignore-persist`: the backend's rules, evaluated once per request,
+        // after the backend is known. The result is one bit each in the cookie transaction;
+        // the cookie scan uses it to pick (or skip) the server, the response uses it to skip
+        // the `Set-Cookie`, and the redispatch honors it. The first matching rule wins.
+        let (force, ignore) = Self::persist_flags(&entry.sess, be_idx, proxies);
+        if force || ignore {
+            if let Some(txn) = entry.sess.strm.txn.as_mut() {
+                // The flags live in the upper bits of `sck` (its state only uses bits 0-2).
+                if force {
+                    txn.ck.sck |= crate::cookie::CK_FORCE_PERSIST;
+                }
+                if ignore {
+                    txn.ck.sck |= crate::cookie::CK_IGNORE_PERSIST;
+                }
+            }
+        }
         // The backend's `cookie` line (or the frontend's `capture cookie`): the client's
         // cookies are cut and may name the server.
         let cookie_server = manage_client_cookies(&mut entry.sess, &proxies[proxy_idx], &proxies[be_idx]);
         // `use-server` comes first: a server it picked (SF_ASSIGNED) is not overridden by
         // the cookie, which is still cut as above.
-        let cookie_server = Self::use_server(&entry.sess, be_idx, proxies).or(cookie_server);
+        let cookie_server = Self::use_server(&entry.sess, be_idx, proxies, force).or(cookie_server);
         // `stick match` after those (`SF_ASSIGNED`); the keys to store are queued either way.
         let assigned = cookie_server.is_some();
-        let cookie_server = cookie_server.or(Self::sticking_rules(&mut entry.sess, be_idx, proxies, assigned));
+        let cookie_server = cookie_server.or(Self::sticking_rules(&mut entry.sess, be_idx, proxies, assigned, force));
         // Its header names go to the server in lower case, as `HAProxy` writes them (HTX). The
         // request line and the values are the client's.
         let srv_table = (proxies[be_idx].h1_adjust & alcyon_config::H1_ADJ_SERVER != 0).then(|| &*proxies[be_idx].h1_case);
@@ -18011,7 +18057,10 @@ impl EngineDispatcher<'_> {
                 let others = be.srv_set().queue_len(idx)
                     .saturating_sub(u32::from(entry.sess.queue.server() == Some(idx)));
                 if mq > 0 && others >= mq {
-                    if be.redisp {
+                    // `force-persist` disables the redispatch: the request stays on the
+                    // forced server, at its `maxconn`.
+                    let force = entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0);
+                    if be.redisp && !force {
                         let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
                         let mut tries = 0..3;
                         loop {
@@ -18427,9 +18476,12 @@ impl EngineDispatcher<'_> {
         }
 
         let source_ip = entry.sess.client_addr.map(|a| a.ip());
-        let chosen = Self::use_server(&entry.sess, be_idx, proxies);
+        // `force-persist` in `mode tcp`: the rules are evaluated here, once, for the two
+        // picks they change (`ignore-persist` only acts on the HTTP cookie).
+        let (force, _) = Self::persist_flags(&entry.sess, be_idx, proxies);
+        let chosen = Self::use_server(&entry.sess, be_idx, proxies, force);
         let assigned = chosen.is_some();
-        let direct = chosen.or(Self::sticking_rules(&mut entry.sess, be_idx, proxies, assigned));
+        let direct = chosen.or(Self::sticking_rules(&mut entry.sess, be_idx, proxies, assigned, force));
         entry.sess.flags.set_to(sess_flags::LB_PICKED, direct.is_none());
         // The slot is taken with the pick (T590); a server persistence names is counted
         // whether or not it is full, as before.
@@ -20208,6 +20260,15 @@ fn manage_client_cookies_scan(sess: &mut TcpSession, fe: &Proxy, be: &Proxy) -> 
     let n_servers = be.srv_set().len();
     let now = unix_now();
     let mut st = crate::cookie::CookieTxn::default();
+    // The `force-persist`/`ignore-persist` flags were set on the transaction before the scan
+    // (the rules are evaluated once per request, see `http_step`); carry them onto the
+    // transaction stored back so they survive the `touched` store and are read by the
+    // response and the redispatch.
+    if let Some(txn) = sess.strm.txn.as_ref() {
+        // The flags are in the upper bits of `sck`; the scan never writes `sck`, so they
+        // survive and are written back with the rest of the transaction.
+        st.sck = txn.ck.sck & (crate::cookie::CK_FORCE_PERSIST | crate::cookie::CK_IGNORE_PERSIST);
+    }
     let mut srv = None;
     // The `Cookie` headers are cut one in its own HTX block at a time, in the scratch the
     // thread keeps for that (COOKIEALLOC); the block indices stay valid while other blocks

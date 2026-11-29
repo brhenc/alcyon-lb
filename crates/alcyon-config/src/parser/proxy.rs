@@ -85,6 +85,7 @@ pub(crate) fn parse_listen_header(
         id: None,
         description: None,
         cookie: defaults.and_then(|d| d.cookie.clone()),
+        persist_rules: Vec::new(),
         contimeout: timeouts.connect,
         clitimeout: timeouts.client,
         srvtimeout: timeouts.server,
@@ -333,6 +334,7 @@ pub(crate) fn parse_backend_header(
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
         balance_set: defaults.is_some_and(|d| d.balance.is_some()),
         cookie: defaults.and_then(|d| d.cookie.clone()),
+        persist_rules: Vec::new(),
         contimeout: timeouts.connect,
         srvtimeout: timeouts.server,
         timeouts,
@@ -412,6 +414,8 @@ pub(crate) fn parse_listen_directive(
         }
         "id" => parse_proxy_id(&mut proxy.id, tokens, kw),
         "cookie" => parse_cookie(&mut proxy.cookie, tokens, kw),
+        "force-persist" => parse_persist_rule(&mut proxy.persist_rules, true, tokens, kw),
+        "ignore-persist" => parse_persist_rule(&mut proxy.persist_rules, false, tokens, kw),
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -615,6 +619,13 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'cookie' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
+        // `HAProxy` checks the line, warns, and runs without it: persistence is the
+        // backend's (`warnifnotcap(curproxy, PR_CAP_BE, ...)`).
+        "force-persist" | "ignore-persist" => {
+            parse_persist_rule(&mut Vec::new(), kw.text == "force-persist", tokens, kw)?;
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'{}' ignored because frontend '{}' has no backend capability.", kw.text, fe.name));
+            Ok(())
+        }
         "tcp-request" => parse_frontend_tcp_request(fe, tokens, kw),
         "load-server-state-from-file" | "server-state-file-name" => super::server_state::in_frontend(tokens, kw, &fe.name),
         // `stream_parse_set_retries`: a retry budget belongs to a backend.
@@ -790,6 +801,8 @@ pub(crate) fn parse_backend_directive(
             Ok(())
         }
         "cookie" => parse_cookie(&mut be.cookie, tokens, kw),
+        "force-persist" => parse_persist_rule(&mut be.persist_rules, true, tokens, kw),
+        "ignore-persist" => parse_persist_rule(&mut be.persist_rules, false, tokens, kw),
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),

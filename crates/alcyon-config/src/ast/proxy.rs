@@ -209,6 +209,18 @@ pub struct CookieConfig {
     pub maxlife: u32,
 }
 
+/// A `force-persist` / `ignore-persist` rule (backend and listen only), in the order given:
+/// the first matching condition wins (`src/stream.c`, the `persist_rules` list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistRule {
+    /// True for `force-persist` (keep a down server named by the cookie, and disable the
+    /// final redispatch), false for `ignore-persist` (treat the request as if it had no
+    /// cookie, and do not insert the cookie in the response).
+    pub is_force: bool,
+    /// The condition (`if` or `unless`).
+    pub cond: AclCondition,
+}
+
 /// Unified timeouts configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TimeoutConfig {
@@ -557,6 +569,8 @@ pub struct ListenSection {
     pub id: Option<u32>,
     /// The `cookie` line: HTTP session persistence.
     pub cookie: Option<CookieConfig>,
+    /// `force-persist` / `ignore-persist` rules, in order.
+    pub persist_rules: Vec<PersistRule>,
     /// Connect timeout in milliseconds / Duration.
     pub contimeout: Option<Duration>,
     /// Client timeout in milliseconds / Duration.
@@ -877,6 +891,7 @@ impl Default for ListenSection {
             id: None,
             description: None,
             cookie: None,
+            persist_rules: Vec::new(),
             contimeout: None,
             clitimeout: None,
             srvtimeout: None,
@@ -1234,6 +1249,8 @@ pub struct BackendSection {
     pub balance_set: bool,
     /// The `cookie` line: HTTP session persistence.
     pub cookie: Option<CookieConfig>,
+    /// `force-persist` / `ignore-persist` rules, in order.
+    pub persist_rules: Vec<PersistRule>,
     /// Connect timeout in milliseconds / Duration.
     pub contimeout: Option<Duration>,
     /// Server timeout in milliseconds / Duration.
@@ -1366,6 +1383,7 @@ impl Default for BackendSection {
             balance_uri: UriHash::default(),
             balance_set: false,
             cookie: None,
+            persist_rules: Vec::new(),
             contimeout: None,
             srvtimeout: None,
             timeouts: TimeoutConfig::default(),
