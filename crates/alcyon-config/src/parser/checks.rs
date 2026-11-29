@@ -1472,6 +1472,68 @@ pub(crate) fn register_checks_from_config(config: &Config) {
     }
 }
 
+/// Resolves the health-check ruleset for a single server given the section's check template.
+#[must_use]
+pub fn resolve_check_for_server(
+    tmpl: Option<&crate::ast::ProxyCheckTemplate>,
+    server: &Server,
+) -> ResolvedCheckConfig {
+    // Only `add server` calls this. HAProxy ORs the server's `send-proxy` into its checks for
+    // static servers only (`init_srv_check`, src/check.c: `if (!(srv->flags & SRV_F_DYNAMIC))`):
+    // a dynamic server's checks send the PROXY header for `check-send-proxy` alone
+    // (reg-test server/cli_add_check_server.vtc, s4 fails, s5 succeeds).
+    let mut dynamic = server.clone();
+    dynamic.send_proxy = false;
+    dynamic.send_proxy_v2 = false;
+    let server = &dynamic;
+    match tmpl {
+        Some(t) => resolve_section_check_parts(
+            t.httpchk.as_ref(),
+            t.proto_check.as_ref(),
+            &t.http_checks,
+            &t.tcp_checks,
+            t.tcp_check,
+            server,
+        ),
+        None => resolve_section_check_parts(None, None, &[], &[], false, server),
+    }
+}
+
+fn resolve_section_check_parts(
+    httpchk: Option<&HttpChkConfig>,
+    proto_check: Option<&ProtoCheckConfig>,
+    http_checks: &[HttpCheckAction],
+    tcp_checks: &[TcpCheckAction],
+    tcp_check: bool,
+    server: &Server,
+) -> ResolvedCheckConfig {
+    if let Some(proto) = proto_check {
+        match proto {
+            ProtoCheckConfig::Redis => ResolvedCheckConfig::Redis,
+            ProtoCheckConfig::Smtp { cmd } => ResolvedCheckConfig::Smtp(cmd.clone()),
+            ProtoCheckConfig::Ldap => ResolvedCheckConfig::Ldap,
+            ProtoCheckConfig::Mysql { user, version } => ResolvedCheckConfig::Mysql {
+                user: user.clone(),
+                version: *version,
+            },
+            ProtoCheckConfig::Pgsql { user } => ResolvedCheckConfig::Pgsql {
+                user: user.clone(),
+            },
+            ProtoCheckConfig::SslHello => ResolvedCheckConfig::SslHello,
+        }
+    } else if tcp_check || !tcp_checks.is_empty() {
+        let steps = build_resolved_tcp_steps(tcp_checks, server);
+        ResolvedCheckConfig::TcpSteps(steps)
+    } else if httpchk.is_some() {
+        let chk = build_resolved_http_check(httpchk, http_checks, server);
+        ResolvedCheckConfig::Http(Box::new(chk))
+    } else {
+        // A plain check: the PROXY protocol is sent only for `check-send-proxy`
+        // (the server's `send-proxy`/`send-proxy-v2` behavior is left untouched).
+        ResolvedCheckConfig::TcpConnect { send_proxy: server.check_send_proxy }
+    }
+}
+
 pub(crate) fn register_section_checks(
     proxy_idx: usize,
     httpchk: Option<&HttpChkConfig>,
@@ -1488,31 +1550,14 @@ pub(crate) fn register_section_checks(
         if !server.check {
             continue;
         }
-        let resolved = if let Some(proto) = proto_check {
-            match proto {
-                ProtoCheckConfig::Redis => ResolvedCheckConfig::Redis,
-                ProtoCheckConfig::Smtp { cmd } => ResolvedCheckConfig::Smtp(cmd.clone()),
-                ProtoCheckConfig::Ldap => ResolvedCheckConfig::Ldap,
-                ProtoCheckConfig::Mysql { user, version } => ResolvedCheckConfig::Mysql {
-                    user: user.clone(),
-                    version: *version,
-                },
-                ProtoCheckConfig::Pgsql { user } => ResolvedCheckConfig::Pgsql {
-                    user: user.clone(),
-                },
-                ProtoCheckConfig::SslHello => ResolvedCheckConfig::SslHello,
-            }
-        } else if tcp_check || !tcp_checks.is_empty() {
-            let steps = build_resolved_tcp_steps(tcp_checks, server);
-            ResolvedCheckConfig::TcpSteps(steps)
-        } else if httpchk.is_some() {
-            let chk = build_resolved_http_check(httpchk, http_checks, server);
-            ResolvedCheckConfig::Http(Box::new(chk))
-        } else {
-            // A plain check: the PROXY protocol is sent only for `check-send-proxy`
-            // (the server's `send-proxy`/`send-proxy-v2` behavior is left untouched).
-            ResolvedCheckConfig::TcpConnect { send_proxy: server.check_send_proxy }
-        };
+        let resolved = resolve_section_check_parts(
+            httpchk,
+            proto_check,
+            http_checks,
+            tcp_checks,
+            tcp_check,
+            server,
+        );
 
         let resolved = match shared.take() {
             Some(prev) if *prev == resolved => prev,

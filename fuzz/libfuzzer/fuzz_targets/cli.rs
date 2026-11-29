@@ -52,9 +52,18 @@ fuzz_target!(|data: &[u8]| {
     }
     applet.in_buf.extend_from_slice(input);
     applet.in_buf.push(b'\n');
+    let mut checks = Vec::new();
+    let mut agent_checks = Vec::new();
+    let mut check_index = alcyon_rt::track::CheckIndex::default();
+    let mut agent_index = alcyon_rt::track::CheckIndex::default();
     let mut ctx = AppletContext {
         proxies: &mut proxies,
-        checks: &mut [],
+        checks: &mut checks,
+        agent_checks: &mut agent_checks,
+        check_index: &mut check_index,
+        agent_index: &mut agent_index,
+        timer_updates: None,
+        pending_check_ops: None,
         sessions: None,
         wake_queue: None,
         start_time: Instant::now(),
@@ -63,6 +72,7 @@ fuzz_target!(|data: &[u8]| {
         run_queue_len: 0,
         now: Tick(0),
         mailboxes,
+        defaults_sections: &[],
         worker_id: 0,
         task: TaskRef::NONE,
     };

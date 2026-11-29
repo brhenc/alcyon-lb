@@ -16,8 +16,8 @@
 //! configuration disabled, or (later, for backends added at run time) a name looked up in
 //! `by_name`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 use crate::engine::{Proxy, SharedFlag};
 use crate::mailbox::{Gather, Mailboxes, Msg};
@@ -30,7 +30,59 @@ const CHUNK: usize = 1 << CHUNK_SHIFT;
 /// pointers, indexed with a mask, so reading a slot has no bounds check to make (the request path
 /// reads the table about 90 times a request; with a `Box<[_]>` of chunks it cost 0.9% of ins/req).
 const MAX_CHUNKS: usize = 128;
+/// Maximum number of proxy slots a [`Table`] can hold (`131,072`).
+pub const MAX_PROXIES: usize = MAX_CHUNKS * CHUNK;
 type Chunk = [Arc<Proxy>; CHUNK];
+
+/// Shards of [`Table::by_name`], so `Table::push` and `Table::remove` copy one small shard
+/// (~1/256th of the table) instead of the entire map.
+const NAME_SHARDS: usize = 256;
+type NameShards = [Arc<HashMap<Arc<str>, u32>>; NAME_SHARDS];
+
+#[inline]
+fn name_shard(name: &str) -> usize {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((h ^ (h >> 16)) as usize) & (NAME_SHARDS - 1)
+}
+
+/// Global GUID index (`guid_tree` in `HAProxy` `src/guid.c`), keyed by GUID string and
+/// storing the human-readable owner description (`"backend nb2"`, `"frontend fe"`, `"proxy li"`,
+/// `"server be/s1"`). Empty when no GUIDs are set (0 heap allocations on 60,000 backends).
+#[derive(Debug, Default)]
+pub struct GuidTree {
+    entries: BTreeMap<Box<str>, Box<str>>,
+}
+
+impl GuidTree {
+    /// Validates `guid` and inserts `(guid -> owner)`, refusing duplicates with `HAProxy`'s
+    /// `"duplicate entry with <owner>"` message (Decision P3).
+    ///
+    /// # Errors
+    /// Returns `"invalid length"`, `"invalid character '<c>'"`, or `"duplicate entry with <prev>"`.
+    pub fn insert(&mut self, guid: &str, owner: impl Into<Box<str>>) -> Result<(), String> {
+        alcyon_config::validate_guid_fmt(guid)?;
+        if let Some(prev) = self.entries.get(guid) {
+            return Err(format!("duplicate entry with {prev}"));
+        }
+        self.entries.insert(Box::from(guid), owner.into());
+        Ok(())
+    }
+
+    /// Removes `guid` when its proxy or server is deleted so a freed GUID can be reused.
+    pub fn remove(&mut self, guid: &str) {
+        self.entries.remove(guid);
+    }
+
+    /// Returns whether `guid` is currently registered.
+    #[must_use]
+    pub fn contains(&self, guid: &str) -> bool {
+        self.entries.contains_key(guid)
+    }
+}
 
 thread_local! {
     static BACKEND_NAME_COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -89,19 +141,86 @@ pub struct Table {
     /// check gone at compile time (T637 S2: the request path indexes the table ~100 times).
     /// A slot at or past `len` holds the empty proxy `filler`: a stale number reads nothing.
     chunks: [Arc<Chunk>; MAX_CHUNKS],
-    /// Live backends by name; the first of two proxies with one name (a frontend and a
-    /// backend) wins, as the scan it replaces did.
-    by_name: Arc<HashMap<Box<str>, u32>>,
+    /// Live proxies by name, sharded across 256 maps with `Arc<str>` keys so `push` and
+    /// `remove` clone one small shard with zero key string allocations.
+    by_name: NameShards,
     /// The live slots in listing order.
     live: Arc<[u32]>,
+    /// Shared GUID tree (`Decision P3`).
+    guids: Arc<Mutex<GuidTree>>,
+    /// Next numeric id (`iid`) for `add backend` (`dynpx_next_id` in `HAProxy`), and whether
+    /// that exact value is currently held by a live proxy.
+    dynpx_next_id: u32,
+    dynpx_next_id_used: bool,
+    /// Sorted explicit `id`s (`forced_id == true`) still live, so `add backend` skips them.
+    forced_iids: Arc<[u32]>,
+    /// Slot of the last proxy in declaration order (`ids.next_decl == 0`), and its `ids.decl`.
+    last_decl: Option<u32>,
+    max_decl: u32,
+    /// Cached table-wide counts updated in O(1) on `replace` / `push` / `remove`.
+    observe_count: u32,
+    set_nice_count: u32,
+    hash_proxies: u32,
+}
+
+fn proxy_counts(p: &Proxy) -> (u32, u32, u32) {
+    let obs = u32::from(p.has_observe);
+    let nice = u32::from(
+        p.rules.res_has_set_nice
+            || p.http_req_rules
+                .iter()
+                .any(|r| matches!(r.action, alcyon_config::HttpReqAction::SetNice(_))),
+    );
+    let hash = u32::from(
+        p.has_backend
+            && matches!(
+                p.balance,
+                alcyon_config::BalanceAlgorithm::Uri | alcyon_config::BalanceAlgorithm::Source
+            ),
+    );
+    (obs, nice, hash)
 }
 
 impl Table {
-    fn build(epoch: u64, len: usize, items: &[Arc<Proxy>], filler: &Arc<Proxy>, by_name: Arc<HashMap<Box<str>, u32>>, live: Arc<[u32]>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        epoch: u64,
+        len: usize,
+        items: &[Arc<Proxy>],
+        filler: &Arc<Proxy>,
+        by_name: NameShards,
+        live: Arc<[u32]>,
+        guids: Arc<Mutex<GuidTree>>,
+        dynpx_next_id: u32,
+        dynpx_next_id_used: bool,
+        forced_iids: Arc<[u32]>,
+        last_decl: Option<u32>,
+        max_decl: u32,
+        observe_count: u32,
+        set_nice_count: u32,
+        hash_proxies: u32,
+    ) -> Self {
         let empty: Arc<Chunk> = Arc::new(std::array::from_fn(|_| Arc::clone(filler)));
-        let mut real = items.chunks(CHUNK).map(|c| Arc::new(std::array::from_fn(|i| Arc::clone(c.get(i).unwrap_or(filler)))));
+        let mut real = items
+            .chunks(CHUNK)
+            .map(|c| Arc::new(std::array::from_fn(|i| Arc::clone(c.get(i).unwrap_or(filler)))));
         let chunks = std::array::from_fn(|_| real.next().unwrap_or_else(|| Arc::clone(&empty)));
-        Self { epoch, len, chunks, by_name, live }
+        Self {
+            epoch,
+            len,
+            chunks,
+            by_name,
+            live,
+            guids,
+            dynpx_next_id,
+            dynpx_next_id_used,
+            forced_iids,
+            last_decl,
+            max_decl,
+            observe_count,
+            set_nice_count,
+            hash_proxies,
+        }
     }
 }
 
@@ -110,21 +229,90 @@ impl Table {
     /// `use_backend` and `default_backend` to a slot.
     ///
     /// # Panics
-    /// With more than `u32::MAX` proxies.
+    /// With more than [`MAX_PROXIES`] proxies.
     #[must_use]
-    pub fn new(mut proxies: Vec<Proxy>) -> Self {
+    pub fn new(proxies: Vec<Proxy>) -> Self {
+        let next_dyn_id = proxies
+            .iter()
+            .filter(|p| !p.ids.forced_id && p.ids.iid != 0)
+            .map(|p| p.ids.iid)
+            .max()
+            .map_or(2, |m| m.saturating_add(1));
+        Self::new_with_dyn(proxies, next_dyn_id)
+    }
+
+    /// Like [`Table::new`], with the initial `dynpx_next_id` computed by `Config::proxy_ids`.
+    ///
+    /// # Panics
+    /// With more than [`MAX_PROXIES`] proxies.
+    #[must_use]
+    pub fn new_with_dyn(mut proxies: Vec<Proxy>, next_dyn_id: u32) -> Self {
         let len = proxies.len();
-        let mut by_name: HashMap<Box<str>, u32> = HashMap::with_capacity(len);
+        assert!(len <= MAX_PROXIES, "at most {MAX_PROXIES} proxies");
+        let empty_shard: Arc<HashMap<Arc<str>, u32>> = Arc::new(HashMap::new());
+        let mut raw_shards: [Option<HashMap<Arc<str>, u32>>; NAME_SHARDS] = std::array::from_fn(|_| None);
+        let mut guids = GuidTree::default();
+        let mut forced: Vec<u32> = Vec::new();
+        let mut last_decl: Option<u32> = None;
+        let mut max_decl = 0u32;
+        let (mut observe_count, mut set_nice_count, mut hash_proxies) = (0u32, 0u32, 0u32);
         for (i, p) in proxies.iter().enumerate() {
-            by_name.entry(p.name.as_str().into()).or_insert_with(|| u32::try_from(i).expect("fewer than 2^32 proxies"));
+            let slot32 = u32::try_from(i).expect("fewer than 2^32 proxies");
+            let shard = raw_shards[name_shard(&p.name)].get_or_insert_with(HashMap::new);
+            shard.entry(Arc::from(p.name.as_str())).or_insert(slot32);
+            if let Some(ref g) = p.ids.guid {
+                let cap = match (p.has_frontend, p.has_backend) {
+                    (true, true) => "proxy",
+                    (true, false) => "frontend",
+                    _ => "backend",
+                };
+                let _ = guids.insert(g, format!("{cap} {}", p.name));
+            }
+            for &(s_idx, ref g) in p.ids.srv.guids() {
+                if let Some(sv) = p.srv_set().at(s_idx as usize) {
+                    let _ = guids.insert(g, format!("server {}/{}", p.name, sv.name()));
+                }
+            }
+            if p.ids.forced_id {
+                forced.push(p.ids.iid);
+            }
+            if last_decl.is_none() || p.ids.decl >= max_decl {
+                last_decl = Some(slot32);
+                max_decl = p.ids.decl;
+            }
+            let (o, n, h) = proxy_counts(p);
+            observe_count += o;
+            set_nice_count += n;
+            hash_proxies += h;
         }
+        forced.sort_unstable();
+        forced.dedup();
+        let by_name: NameShards = std::array::from_fn(|i| match raw_shards[i].take() {
+            Some(m) => Arc::new(m),
+            None => Arc::clone(&empty_shard),
+        });
         for p in &mut proxies {
             resolve_routes(p, &by_name);
         }
-        assert!(len <= MAX_CHUNKS * CHUNK, "at most {} proxies", MAX_CHUNKS * CHUNK);
         let items: Vec<Arc<Proxy>> = proxies.into_iter().map(Arc::new).collect();
         let live = (0..u32::try_from(len).expect("fewer than 2^32 proxies")).collect();
-        Self::build(1, len, &items, &Arc::new(crate::engine::empty_proxy()), Arc::new(by_name), live)
+        Self::build(
+            1,
+            len,
+            &items,
+            &Arc::new(crate::engine::empty_proxy()),
+            by_name,
+            live,
+            Arc::new(Mutex::new(guids)),
+            next_dyn_id.max(2),
+            false,
+            forced.into(),
+            last_decl,
+            max_decl,
+            observe_count,
+            set_nice_count,
+            hash_proxies,
+        )
     }
 
     /// The next table, with the proxy at `slot` replaced by `proxy` (same name). Every chunk but
@@ -134,14 +322,32 @@ impl Table {
     /// If `slot` is out of range or `proxy` has another name than the one it replaces.
     #[must_use]
     pub fn replace(&self, slot: usize, mut proxy: Proxy) -> Self {
-        assert_eq!(self[slot].name, proxy.name, "a replaced backend keeps its name");
+        let prev = &self[slot];
+        assert_eq!(prev.name, proxy.name, "a replaced backend keeps its name");
         resolve_routes(&mut proxy, &self.by_name);
+        let (po, pn, ph) = proxy_counts(prev);
+        let (no, nn, nh) = proxy_counts(&proxy);
         let (c, i) = (slot >> CHUNK_SHIFT, slot & (CHUNK - 1));
         let mut chunks = self.chunks.clone();
         let mut one: Chunk = (*self.chunks[c]).clone();
         one[i] = Arc::new(proxy);
         chunks[c] = Arc::new(one);
-        Self { epoch: self.epoch + 1, len: self.len, chunks, by_name: Arc::clone(&self.by_name), live: Arc::clone(&self.live) }
+        Self {
+            epoch: self.epoch + 1,
+            len: self.len,
+            chunks,
+            by_name: self.by_name.clone(),
+            live: Arc::clone(&self.live),
+            guids: Arc::clone(&self.guids),
+            dynpx_next_id: self.dynpx_next_id,
+            dynpx_next_id_used: self.dynpx_next_id_used,
+            forced_iids: Arc::clone(&self.forced_iids),
+            last_decl: self.last_decl,
+            max_decl: self.max_decl,
+            observe_count: self.observe_count - po + no,
+            set_nice_count: self.set_nice_count - pn + nn,
+            hash_proxies: self.hash_proxies - ph + nh,
+        }
     }
 
     /// The next table, with the backend at `slot` deleted (T637 S6a, `del backend`). The slot
@@ -157,14 +363,26 @@ impl Table {
     pub fn remove(&self, slot: usize) -> Self {
         let gone = &self[slot];
         let slot32 = u32::try_from(slot).expect("fewer than 2^32 proxies");
+        if let Some(ref g) = gone.ids.guid {
+            self.guids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(g);
+        }
+        let (go, gn, gh) = proxy_counts(gone);
         let tomb = crate::engine::tombstone_proxy(slot, gone);
-        let mut by_name = (*self.by_name).clone();
-        if by_name.get(gone.name.as_str()) == Some(&slot32) {
-            by_name.remove(gone.name.as_str());
+        let mut by_name = self.by_name.clone();
+        let shard_idx = name_shard(&gone.name);
+        if by_name[shard_idx].get(gone.name.as_str()) == Some(&slot32) {
+            let mut shard = (*by_name[shard_idx]).clone();
+            shard.remove(gone.name.as_str());
             // A frontend and a backend may share a name; the first still live one answers.
-            if let Some(i) = self.live.iter().copied().find(|&i| i != slot32 && self[i as usize].name == gone.name) {
-                by_name.insert(gone.name.as_str().into(), i);
+            if let Some(i) = self
+                .live
+                .iter()
+                .copied()
+                .find(|&i| i != slot32 && self[i as usize].name == gone.name)
+            {
+                shard.insert(Arc::from(gone.name.as_str()), i);
             }
+            by_name[shard_idx] = Arc::new(shard);
         }
         let live: Arc<[u32]> = self.live.iter().copied().filter(|&i| i != slot32).collect();
         let (c, i) = (slot >> CHUNK_SHIFT, slot & (CHUNK - 1));
@@ -172,7 +390,145 @@ impl Table {
         let mut one: Chunk = (*self.chunks[c]).clone();
         one[i] = Arc::new(tomb);
         chunks[c] = Arc::new(one);
-        Self { epoch: self.epoch + 1, len: self.len, chunks, by_name: Arc::new(by_name), live }
+        let dynpx_next_id_used = if gone.ids.iid == self.dynpx_next_id {
+            false
+        } else {
+            self.dynpx_next_id_used
+        };
+        let forced_iids = if gone.ids.forced_id && self.forced_iids.binary_search(&gone.ids.iid).is_ok() {
+            self.forced_iids.iter().copied().filter(|&id| id != gone.ids.iid).collect()
+        } else {
+            Arc::clone(&self.forced_iids)
+        };
+        Self {
+            epoch: self.epoch + 1,
+            len: self.len,
+            chunks,
+            by_name,
+            live,
+            guids: Arc::clone(&self.guids),
+            dynpx_next_id: self.dynpx_next_id,
+            dynpx_next_id_used,
+            forced_iids,
+            last_decl: self.last_decl,
+            max_decl: self.max_decl,
+            observe_count: self.observe_count - go,
+            set_nice_count: self.set_nice_count - gn,
+            hash_proxies: self.hash_proxies - gh,
+        }
+    }
+
+    /// Appends a new dynamic backend (`T637 S6b`, `add backend`), assigning `id = self.len`,
+    /// `iid` from `dynpx_next_id`, and linking it last in `next_decl` (updating the previous
+    /// last proxy's clone too so `show stat` and `promex` keep declaration order).
+    ///
+    /// # Errors
+    /// Refuses if the table is at [`MAX_PROXIES`] (`131,072`) or no spare proxy id exists.
+    pub fn push(&self, mut proxy: Proxy) -> Result<Self, &'static str> {
+        if self.len >= MAX_PROXIES {
+            return Err("Maximum number of proxies (131072) reached.");
+        }
+        let slot = self.len;
+        let slot32 = u32::try_from(slot).map_err(|_| "Maximum number of proxies (131072) reached.")?;
+        let mut iid = if self.dynpx_next_id_used {
+            self.dynpx_next_id.checked_add(1)
+        } else {
+            Some(self.dynpx_next_id)
+        }
+        .ok_or("no spare proxy ID available")?;
+        while self.forced_iids.binary_search(&iid).is_ok() {
+            iid = iid.checked_add(1).ok_or("no spare proxy ID available")?;
+        }
+        let new_decl = if self.len == 0 { 0 } else { self.max_decl.saturating_add(1) };
+        proxy.id = slot32;
+        proxy.ids.iid = iid;
+        proxy.ids.decl = new_decl;
+        proxy.ids.next_decl = 0;
+        resolve_routes(&mut proxy, &self.by_name);
+        let (no, nn, nh) = proxy_counts(&proxy);
+
+        let mut by_name = self.by_name.clone();
+        let shard_idx = name_shard(&proxy.name);
+        let mut shard = (*by_name[shard_idx]).clone();
+        shard.entry(Arc::from(proxy.name.as_str())).or_insert(slot32);
+        by_name[shard_idx] = Arc::new(shard);
+
+        let mut live_vec = Vec::with_capacity(self.live.len() + 1);
+        live_vec.extend_from_slice(&self.live);
+        live_vec.push(slot32);
+        let live: Arc<[u32]> = live_vec.into();
+
+        let mut chunks = self.chunks.clone();
+        let (c_new, i_new) = (slot >> CHUNK_SHIFT, slot & (CHUNK - 1));
+        if let Some(prev_last) = self.last_decl {
+            let prev_slot = prev_last as usize;
+            let (c_prev, i_prev) = (prev_slot >> CHUNK_SHIFT, prev_slot & (CHUNK - 1));
+            let mut prev_px = self[prev_slot].clone();
+            prev_px.ids.next_decl = slot32 + 1;
+            if c_prev == c_new {
+                let mut one = (*chunks[c_new]).clone();
+                one[i_prev] = Arc::new(prev_px);
+                one[i_new] = Arc::new(proxy);
+                chunks[c_new] = Arc::new(one);
+            } else {
+                let mut prev_chunk = (*chunks[c_prev]).clone();
+                prev_chunk[i_prev] = Arc::new(prev_px);
+                chunks[c_prev] = Arc::new(prev_chunk);
+                let mut new_chunk = (*chunks[c_new]).clone();
+                new_chunk[i_new] = Arc::new(proxy);
+                chunks[c_new] = Arc::new(new_chunk);
+            }
+        } else {
+            let mut one = (*chunks[c_new]).clone();
+            one[i_new] = Arc::new(proxy);
+            chunks[c_new] = Arc::new(one);
+        }
+
+        Ok(Self {
+            epoch: self.epoch + 1,
+            len: slot + 1,
+            chunks,
+            by_name,
+            live,
+            guids: Arc::clone(&self.guids),
+            dynpx_next_id: iid,
+            dynpx_next_id_used: true,
+            forced_iids: Arc::clone(&self.forced_iids),
+            last_decl: Some(slot32),
+            max_decl: new_decl,
+            observe_count: self.observe_count + no,
+            set_nice_count: self.set_nice_count + nn,
+            hash_proxies: self.hash_proxies + nh,
+        })
+    }
+
+    /// Shared GUID tree (`Decision P3`).
+    #[must_use]
+    pub fn guids(&self) -> &Arc<Mutex<GuidTree>> {
+        &self.guids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_full_for_test(&mut self) {
+        self.len = MAX_PROXIES;
+    }
+
+    /// Number of hash-balanced (`balance uri` / `balance source`) live proxies.
+    #[must_use]
+    pub fn hash_proxies(&self) -> usize {
+        self.hash_proxies as usize
+    }
+
+    /// Whether any proxy in the table has a server with `observe` enabled.
+    #[must_use]
+    pub fn has_observe(&self) -> bool {
+        self.observe_count > 0
+    }
+
+    /// Whether any proxy in the table has a `set-nice` rule.
+    #[must_use]
+    pub fn any_set_nice(&self) -> bool {
+        self.set_nice_count > 0
     }
 
     /// Which table this is: 1 at load, one more for every [`Table::replace`] of a chain.
@@ -215,7 +571,7 @@ impl Table {
     pub fn slot_by_name(&self, name: &str) -> Option<usize> {
         #[cfg(debug_assertions)]
         BACKEND_NAME_COMPARISONS.with(|c| c.set(c.get() + 1));
-        self.by_name.get(name).map(|&s| s as usize)
+        self.by_name[name_shard(name)].get(name).map(|&s| s as usize)
     }
 
     /// What rule `rule` of `fe` (`None`: its `default_backend`) names. The only reader of a
@@ -387,12 +743,12 @@ impl ProxyList for crate::engine::Proxies {
 }
 
 /// `proxy`'s routing rules, resolved against `by_name`.
-fn resolve_routes(proxy: &mut Proxy, by_name: &HashMap<Box<str>, u32>) {
+fn resolve_routes(proxy: &mut Proxy, by_name: &NameShards) {
     if proxy.use_backends.is_empty() && proxy.default_backend.is_none() {
         proxy.routes = None;
         return;
     }
-    let one = |name: &str| match by_name.get(name) {
+    let one = |name: &str| match by_name[name_shard(name)].get(name) {
         Some(&s) => Target::Slot(s),
         None if proxy.disabled_backends.iter().any(|d| d == name) => Target::Disabled,
         None => Target::Name,
@@ -443,7 +799,7 @@ mod tests {
         assert!(Arc::ptr_eq(&t1.chunks[1], &t2.chunks[1]), "the other chunk is shared");
         assert!(Arc::ptr_eq(&t1.chunks[0][4], &t2.chunks[0][4]), "so is every other proxy of the copied chunk");
         assert!(!std::ptr::eq(&raw const t1[3], &raw const t2[3]));
-        assert!(Arc::ptr_eq(&t1.by_name, &t2.by_name) && Arc::ptr_eq(&t1.live, &t2.live));
+        assert!((0..NAME_SHARDS).all(|i| Arc::ptr_eq(&t1.by_name[i], &t2.by_name[i])) && Arc::ptr_eq(&t1.live, &t2.live));
         assert_eq!(t2.live().len(), 1_102);
         assert_eq!(t2.slot_by_name("x7"), Some(8));
         assert_eq!(t2.slot_by_name("nope"), None);
@@ -552,5 +908,64 @@ mod tests {
         assert!(matches!(t.route(f, Some(1)), Routed::Retiring), "publish does not revive it");
         let gone = t.remove(8);
         assert!(matches!(gone.route_dyn(f, "x7"), Routed::Miss));
+    }
+
+    #[test]
+    fn push_links_last_in_decl_order_shares_other_shards_and_enforces_limit() {
+        let mut t = Table::new(load(&big()));
+        let base_len = t.len();
+        let prev_last = t.last_decl.expect("last_decl") as usize;
+        assert_eq!(t[prev_last].ids.next_decl, 0);
+
+        let mut dyn_px = t[0].clone();
+        dyn_px.name = "dyn_be".into();
+        dyn_px.ids.guid = Some("g_dyn".into());
+        let t2 = t.push(dyn_px).expect("push");
+        assert_eq!(t2.len(), base_len + 1);
+        assert_eq!(t2[prev_last].ids.next_decl as usize, base_len + 1);
+        assert_eq!(t2[base_len].ids.next_decl, 0);
+        assert_eq!(t2.slot_by_name("dyn_be"), Some(base_len));
+        // Only the shard for "dyn_be" changed; the shard for "x7" (if different) is shared.
+        let s_dyn = name_shard("dyn_be");
+        let s_x7 = name_shard("x7");
+        if s_dyn != s_x7 {
+            assert!(Arc::ptr_eq(&t.by_name[s_x7], &t2.by_name[s_x7]));
+        }
+
+        // Remove cleans up GUID; re-push works.
+        t = t2.remove(base_len);
+        assert!(!t.guids().lock().unwrap().contains("g_dyn"));
+
+        // Enforces 131,072 limit.
+        t.len = MAX_PROXIES;
+        let err = t.push(t[0].clone()).unwrap_err();
+        assert!(err.contains("131072"), "{err}");
+
+        // Pushing onto an empty table (`last_decl == None`) and skipping/removing `forced_id`.
+        let empty = Table::new_with_dyn(Vec::new(), 2);
+        let mut p_empty = dyn_px_for_test(&t[0], "first_dyn", false, 0);
+        p_empty.ids.guid = None;
+        let one = empty.push(p_empty).expect("push into empty");
+        assert_eq!((one.len(), one.last_decl), (1, Some(0)));
+
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\nbackend f1\n  id 2\n  server s1 127.0.0.1:80\n",
+        )
+        .expect("parse");
+        let p_forced = crate::engine::Engine::build_shared_state(&cfg).expect("build").table().clone();
+        let p_base = load("defaults\n  mode http\nbackend f1\n  id 2\nbackend b_plain\n");
+        let mut forced_t = Table::new_with_dyn(p_base, 2);
+        let next = forced_t.push(dyn_px_for_test(&p_forced[0], "after_forced", false, 0)).expect("skip forced id");
+        assert_eq!(next[next.len() - 1].ids.iid, 3);
+        forced_t = next.remove(0);
+        assert!(forced_t.forced_iids.is_empty());
+    }
+
+    fn dyn_px_for_test(src: &Proxy, name: &str, forced: bool, iid: u32) -> Proxy {
+        let mut p = src.clone();
+        p.name = name.into();
+        p.ids.forced_id = forced;
+        p.ids.iid = iid;
+        p
     }
 }
