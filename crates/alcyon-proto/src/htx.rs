@@ -2208,15 +2208,19 @@ impl<'a> HtxSlice<'a> {
         }
     }
 
-    pub fn set_header(&mut self, name: &str, value: &str) -> Result<(), HtxError> {
+    /// The set, reporting the message bytes (name and value, no descriptor) the replaced
+    /// headers took, so a caller that tracks the forwarded size needs no second scan.
+    pub fn set_header(&mut self, name: &str, value: &str) -> Result<u64, HtxError> {
         let mut first_match = None;
         let mut subsequent_matches = Vec::new();
+        let mut removed = 0u64;
 
         for i in 0..self.num_blocks {
             let desc = read_desc_at(self.buf, self.num_blocks, i);
             if desc.blk_type == HtxBlockType::Header {
                 if let Ok(hdr_name) = utf8(&self.buf[desc.name_range()]) {
                     if hdr_name.eq_ignore_ascii_case(name) {
+                        removed += desc.payload_len() as u64;
                         if first_match.is_none() {
                             first_match = Some(i);
                         } else {
@@ -2232,9 +2236,10 @@ impl<'a> HtxSlice<'a> {
             for sub_idx in subsequent_matches {
                 self.remove_block(sub_idx);
             }
-            Ok(())
+            Ok(removed)
         } else {
-            self.add_header(name, value)
+            self.add_header(name, value)?;
+            Ok(0)
         }
     }
 
@@ -2358,8 +2363,10 @@ impl<'a> HtxSlice<'a> {
         self.maybe_defrag_threshold(HTX_DEFRAG_THRESHOLD_BYTES)
     }
 
-    pub fn remove_header(&mut self, name: &str) -> usize {
-        let mut count = 0;
+    /// The headers named `name` tombstoned, reporting the message bytes (name and value, no
+    /// descriptor) they took, so a caller that tracks the forwarded size needs no second scan.
+    pub fn remove_header(&mut self, name: &str) -> u64 {
+        let mut removed = 0u64;
         for i in 0..self.num_blocks {
             let mut desc = read_desc_at(self.buf, self.num_blocks, i);
             if desc.blk_type == HtxBlockType::Header {
@@ -2368,13 +2375,13 @@ impl<'a> HtxSlice<'a> {
                 // Compared as bytes: a name equal to `name` but for the case of its ASCII
                 // letters is as valid UTF-8 as `name` is (S7: it was read as UTF-8 first).
                 if self.buf[s..s + nl].eq_ignore_ascii_case(name.as_bytes()) {
+                    removed += desc.payload_len() as u64;
                     desc.blk_type = HtxBlockType::Unused;
                     write_desc_at(self.buf, self.num_blocks, i, &desc);
-                    count += 1;
                 }
             }
         }
-        count
+        removed
     }
 
     /// Packs the payload of the blocks that are not removed and drops their descriptors' holes.
@@ -2718,11 +2725,11 @@ impl HtxBuffer {
         self.with_slice_mut(|s| s.add_header(name, value))
     }
 
-    pub fn set_header(&mut self, name: &str, value: &str) -> Result<(), HtxError> {
+    pub fn set_header(&mut self, name: &str, value: &str) -> Result<u64, HtxError> {
         self.with_slice_mut(|s| s.set_header(name, value))
     }
 
-    pub fn remove_header(&mut self, name: &str) -> usize {
+    pub fn remove_header(&mut self, name: &str) -> u64 {
         self.with_slice_mut(|s| s.remove_header(name))
     }
 

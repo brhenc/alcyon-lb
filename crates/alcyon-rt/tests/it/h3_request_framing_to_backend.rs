@@ -85,9 +85,13 @@ fn backend() -> (SocketAddr, Recorded) {
                         Err(_) => return,
                     }
                 }
-                let chunked = rec.lock().unwrap().starts_with(b"GET /chunked ");
-                let resp: &[u8] = if chunked {
+                let got = rec.lock().unwrap();
+                let resp: &[u8] = if got.starts_with(b"GET /chunked ") {
                     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                } else if got.starts_with(b"POST /trailers ") {
+                    // A chunked body with a trailer section: the mux re-frames the trailer
+                    // as a HEADERS frame (`h2_bridge::forward_response_mux`'s trailer block).
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nx-t: 1\r\n\r\n"
                 } else {
                     b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
                 };
@@ -406,6 +410,15 @@ fn a_head_without_htx_gets_its_length_in_digits() {
     crate::common::on_h3_path("mux", || {
         assert_all(&[case("cl-leading-zero-caf\u{e9}", "POST", &[("content-length", "005")], &[b"hello"], Forwarded { framing: "content-length: 5", body: b"hello" })]);
     });
+}
+
+/// A chunked response carrying a trailer section is re-framed: the body goes out as DATA and
+/// the trailer as a HEADERS frame. On the mux path this exercises `forward_response_mux`'s
+/// trailer block, where the trailer's name and value count toward `%B` / `res.bytes_out`.
+crate::h3_both_paths! {
+fn a_chunked_response_trailer_is_reframed() {
+    assert_all(&[case("trailers", "POST", &[], &[b"hello"], Forwarded { framing: "transfer-encoding: chunked", body: b"5\r\nhello\r\n0\r\n\r\n" })]);
+}
 }
 
 crate::h3_both_paths! {

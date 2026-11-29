@@ -78,37 +78,44 @@ fn what_haproxy_refuses_is_refused() {
     // `option httpslog` is the HTTP log with the TLS fields (T165), and takes no argument.
     assert_eq!(fe("  option httpslog\n").expect("loads").frontends[0].log_format, Some(LogFormatSpec::Https));
     assert_eq!(fe("  option httpslog extra\n").expect("loads").frontends[0].log_format, Some(LogFormatSpec::Https));
-    // Not implemented in Alcyon: refused rather than accepted and dropped.
-    for (body, why) in [
-        ("  capture cookie c len 5\n", "capture cookie"),
-    ] {
-        let err = fe(body).expect_err(body);
-        assert!(err.message.contains(why) && err.message.contains("not implemented"), "{body}: {}", err.message);
-    }
 }
 
-/// `proxy-v2-options`, measured with `haproxy -c` 2026-10-03: `unique-id` and the other
-/// documented options load; anything else is "'bogus' : proxy v2 option not implemented",
-/// on `server` and `default-server` alike, and so is an empty list.
+/// `proxy-v2-options`, measured with `haproxy -c` 2026-10-03 (crc32c/authority re-measured
+/// for this change): `unique-id`, `crc32c` and `authority` load and set their bits, on
+/// `server` and `default-server` alike (the line's own options join the inherited ones);
+/// anything else is "'bogus' : proxy v2 option not implemented", and so is an empty list.
+/// The SSL options are refused with Alcyon's own message.
 #[test]
 fn proxy_v2_options_unique_id_is_kept_and_the_rest_refused() {
+    use alcyon_config::ast::server::{PPV2_AUTHORITY, PPV2_CRC32C, PPV2_UNIQUE_ID};
     let be = |line: &str| parse_str(&format!("backend b\n  mode http\n{line}\n"));
     let cfg = be("  server s 127.0.0.1:1 send-proxy-v2 proxy-v2-options unique-id").expect("loads");
-    assert!(cfg.backends[0].servers[0].proxy_v2_unique_id);
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, PPV2_UNIQUE_ID);
+    let cfg = be("  server s 127.0.0.1:1 send-proxy-v2 proxy-v2-options unique-id,crc32c,authority").expect("loads");
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, PPV2_UNIQUE_ID | PPV2_CRC32C | PPV2_AUTHORITY);
+    let cfg = be("  server s 127.0.0.1:1 send-proxy-v2 proxy-v2-options crc32c,crc32c").expect("loads");
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, PPV2_CRC32C);
     let cfg = be("  default-server proxy-v2-options unique-id\n  server s 127.0.0.1:1 send-proxy-v2").expect("loads");
-    assert!(cfg.backends[0].servers[0].proxy_v2_unique_id, "inherited from default-server");
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, PPV2_UNIQUE_ID, "inherited from default-server");
+    let cfg = be("  default-server proxy-v2-options crc32c\n  server s 127.0.0.1:1 send-proxy-v2 proxy-v2-options authority").expect("loads");
+    assert_eq!(
+        cfg.backends[0].servers[0].proxy_v2_options,
+        PPV2_CRC32C | PPV2_AUTHORITY,
+        "the line's options join the inherited ones"
+    );
     let cfg = be("  server s 127.0.0.1:1 send-proxy-v2").expect("loads");
-    assert!(!cfg.backends[0].servers[0].proxy_v2_unique_id);
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, 0);
     for (line, why) in [
         ("  server s 127.0.0.1:1 proxy-v2-options bogus", "'bogus' : proxy v2 option not implemented"),
         ("  server s 127.0.0.1:1 proxy-v2-options unique-id,bogus", "'bogus' : proxy v2 option not implemented"),
         ("  server s 127.0.0.1:1 proxy-v2-options", "'' : proxy v2 option not implemented"),
+        ("  server s 127.0.0.1:1 proxy-v2-options crc32c,foo", "'foo' : proxy v2 option not implemented"),
+        ("  server s 127.0.0.1:1 proxy-v2-options crc32c,", "'' : proxy v2 option not implemented"),
+        ("  server s 127.0.0.1:1 proxy-v2-options CRC32C", "'CRC32C' : proxy v2 option not implemented"),
         ("  default-server proxy-v2-options bogus", "'bogus' : proxy v2 option not implemented"),
-        // HAProxy has these; Alcyon does not send them, so it refuses them rather than
-        // sending a header without them.
-        ("  server s 127.0.0.1:1 proxy-v2-options unique-id,crc32c", "'crc32c'"),
+        // HAProxy has the SSL options too; Alcyon does not send them, so it refuses them
+        // rather than sending a header without them (its own message).
         ("  server s 127.0.0.1:1 proxy-v2-options ssl", "'ssl'"),
-        ("  server s 127.0.0.1:1 proxy-v2-options authority", "'authority'"),
     ] {
         let err = be(line).expect_err(line);
         assert!(err.message.contains(why), "{line}: {}", err.message);
