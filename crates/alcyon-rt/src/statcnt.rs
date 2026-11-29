@@ -516,6 +516,17 @@ pub struct LiCounters {
 }
 
 impl LiCounters {
+    /// Adds a stream's out-less-in differences (`reqbout`, `resbout`), each only when non-zero.
+    #[inline]
+    pub fn add_out_diffs(&self, (req, res): (u64, u64)) {
+        if req != 0 {
+            self.req_out_d.fetch_add(req, Ordering::Relaxed);
+        }
+        if res != 0 {
+            self.res_out_d.fetch_add(res, Ordering::Relaxed);
+        }
+    }
+
     /// Zeroes the cumulated counters (`clear counters all`); `scur` is a gauge and stays.
     pub fn clear(&self) {
         for c in [
