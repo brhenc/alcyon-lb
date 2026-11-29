@@ -251,30 +251,30 @@ impl PatTable {
     }
 
     /// The first walk hit, in file order.
-    fn walk(&self, mut pred: impl FnMut(&Entry) -> bool) -> Option<(String, String)> {
-        self.entries.values().find(|e| pred(e)).map(|e| (e.val.to_string(), e.key.to_string()))
+    fn walk(&self, mut pred: impl FnMut(&Entry) -> bool) -> Option<&Entry> {
+        self.entries.values().find(|e| pred(e))
     }
 
-    /// `str`: the first entry whose key is `input`. Answers `(value, key)`.
+    /// Borrowed `str` lookup: the first entry whose key is `input`.
     #[must_use]
-    pub fn match_str(&self, input: &str) -> Option<(String, String)> {
-        self.hit(self.first_of(input)?)
+    pub fn lookup_str(&self, input: &str) -> Option<&Entry> {
+        self.entries.get(&self.first_of(input)?)
     }
 
-    /// `beg`: the entry with the longest key that `input` starts with.
+    /// Borrowed `beg` lookup: the entry with the longest key that `input` starts with.
     #[must_use]
-    pub fn match_beg(&self, input: &str) -> Option<(String, String)> {
+    pub fn lookup_beg(&self, input: &str) -> Option<&Entry> {
         let id = self
             .key_lens
             .range(..=input.len())
             .rev()
             .find_map(|(&len, _)| input.is_char_boundary(len).then(|| self.first_of(&input[..len])).flatten())?;
-        self.hit(id)
+        self.entries.get(&id)
     }
 
-    /// `end`: the first entry, in file order, whose key `input` ends with.
+    /// Borrowed `end` lookup: the first entry, in file order, whose key `input` ends with.
     #[must_use]
-    pub fn match_end(&self, input: &str) -> Option<(String, String)> {
+    pub fn lookup_end(&self, input: &str) -> Option<&Entry> {
         let id = self
             .key_lens
             .range(..=input.len())
@@ -283,39 +283,37 @@ impl PatTable {
                 input.is_char_boundary(at).then(|| self.first_of(&input[at..])).flatten()
             })
             .min()?;
-        self.hit(id)
+        self.entries.get(&id)
     }
 
-    /// `sub`: the first entry whose key `input` contains.
+    /// Borrowed `sub` lookup: the first entry whose key `input` contains.
     #[must_use]
-    pub fn match_sub(&self, input: &str) -> Option<(String, String)> {
+    pub fn lookup_sub(&self, input: &str) -> Option<&Entry> {
         self.walk(|e| input.contains(&*e.key))
     }
 
-    /// `dir`: the first entry whose key, its own leading and trailing `/` left out, is a
-    /// whole `/`-delimited word of `input`, anywhere in it (`HAProxy` `pat_match_dir`).
+    /// Borrowed `dir` lookup on raw bytes.
     #[must_use]
-    pub fn match_dir(&self, input: &str) -> Option<(String, String)> {
-        self.walk(|e| crate::matcher::match_word(input.as_bytes(), e.key.as_bytes(), b"/", false))
+    pub fn lookup_dir(&self, input: &[u8]) -> Option<&Entry> {
+        self.walk(|e| crate::matcher::match_word(input, e.key.as_bytes(), b"/", false))
     }
 
-    /// `dom`: the same with `.` as the delimiter (`HAProxy` `pat_match_dom`).
+    /// Borrowed `dom` lookup on raw bytes.
     #[must_use]
-    pub fn match_dom(&self, input: &str) -> Option<(String, String)> {
-        self.walk(|e| crate::matcher::match_word(input.as_bytes(), e.key.as_bytes(), b".", false))
+    pub fn lookup_dom(&self, input: &[u8]) -> Option<&Entry> {
+        self.walk(|e| crate::matcher::match_word(input, e.key.as_bytes(), b".", false))
     }
 
-    /// `int`: the first entry whose integer or range holds `input`.
+    /// Borrowed `int` lookup on a parsed integer.
     #[must_use]
-    pub fn match_int(&self, input: &str) -> Option<(String, String)> {
-        let n = input.parse::<i64>().ok()?;
+    pub fn lookup_int_val(&self, n: i64) -> Option<&Entry> {
         self.walk(|e| e.int.is_some_and(|(lo, hi)| lo <= n && n <= hi))
     }
 
-    /// `ip`: the entry with the longest network holding `input`.
+    /// Borrowed `ip` lookup on a parsed address (longest prefix).
     #[must_use]
-    pub fn match_ip(&self, input: &str) -> Option<(String, String)> {
-        let id = match input.parse::<IpAddr>().ok()? {
+    pub fn lookup_ip_addr(&self, addr: IpAddr) -> Option<&Entry> {
+        let id = match addr {
             IpAddr::V4(a) => {
                 let a = u32::from(a);
                 self.v4_lens.keys().rev().find_map(|&l| self.by_ip.get(&IpKey::V4(l, mask4(a, l))).and_then(|v| v.first().copied()))
@@ -325,26 +323,110 @@ impl PatTable {
                 self.v6_lens.keys().rev().find_map(|&l| self.by_ip.get(&IpKey::V6(l, mask6(a, l))).and_then(|v| v.first().copied()))
             }
         }?;
-        self.hit(id)
+        self.entries.get(&id)
+    }
+
+    /// Borrowed `reg` lookup.
+    #[must_use]
+    pub fn lookup_reg(&self, input: &str) -> Option<&Entry> {
+        self.walk(|e| e.regex().is_some_and(|re| re.is_match(input)))
+    }
+
+    /// `regm` lookup writing the substituted value into `out` and returning the matched entry.
+    pub fn lookup_regm_into(&self, input: &str, out: &mut String) -> Option<&Entry> {
+        self.entries.values().find_map(|e| {
+            let caps = e.regex_groups()?.captures(input)?;
+            out.clear();
+            if caps.len() <= 10 {
+                let val = e.val.as_bytes();
+                let mut i = 0;
+                while i < val.len() {
+                    if val[i] == b'\\' && i + 1 < val.len() && val[i + 1].is_ascii_digit() {
+                        let idx = usize::from(val[i + 1] - b'0');
+                        if idx >= 1 && idx < caps.len() {
+                            out.push_str(caps.get(idx).unwrap_or(""));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    let ch = e.val[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else {
+                let mut result = e.val.to_string();
+                for i in 1..caps.len() {
+                    result = result.replace(&format!("\\{i}"), caps.get(i).unwrap_or(""));
+                }
+                out.push_str(&result);
+            }
+            Some(e)
+        })
+    }
+
+    /// `str`: the first entry whose key is `input`. Answers `(value, key)`.
+    #[must_use]
+    pub fn match_str(&self, input: &str) -> Option<(String, String)> {
+        self.lookup_str(input).map(|e| (e.val.to_string(), e.key.to_string()))
+    }
+
+    /// `beg`: the entry with the longest key that `input` starts with.
+    #[must_use]
+    pub fn match_beg(&self, input: &str) -> Option<(String, String)> {
+        self.lookup_beg(input).map(|e| (e.val.to_string(), e.key.to_string()))
+    }
+
+    /// `end`: the first entry, in file order, whose key `input` ends with.
+    #[must_use]
+    pub fn match_end(&self, input: &str) -> Option<(String, String)> {
+        self.lookup_end(input).map(|e| (e.val.to_string(), e.key.to_string()))
+    }
+
+    /// `sub`: the first entry whose key `input` contains.
+    #[must_use]
+    pub fn match_sub(&self, input: &str) -> Option<(String, String)> {
+        self.lookup_sub(input).map(|e| (e.val.to_string(), e.key.to_string()))
+    }
+
+    /// `dir`: the first entry whose key, its own leading and trailing `/` left out, is a
+    /// whole `/`-delimited word of `input`, anywhere in it (`HAProxy` `pat_match_dir`).
+    #[must_use]
+    pub fn match_dir(&self, input: &str) -> Option<(String, String)> {
+        self.lookup_dir(input.as_bytes()).map(|e| (e.val.to_string(), e.key.to_string()))
+    }
+
+    /// `dom`: the same with `.` as the delimiter (`HAProxy` `pat_match_dom`).
+    #[must_use]
+    pub fn match_dom(&self, input: &str) -> Option<(String, String)> {
+        self.lookup_dom(input.as_bytes()).map(|e| (e.val.to_string(), e.key.to_string()))
+    }
+
+    /// `int`: the first entry whose integer or range holds `input`.
+    #[must_use]
+    pub fn match_int(&self, input: &str) -> Option<(String, String)> {
+        let n = input.parse::<i64>().ok()?;
+        self.lookup_int_val(n).map(|e| (e.val.to_string(), e.key.to_string()))
+    }
+
+    /// `ip`: the entry with the longest network holding `input`.
+    #[must_use]
+    pub fn match_ip(&self, input: &str) -> Option<(String, String)> {
+        let addr = input.parse::<IpAddr>().ok()?;
+        self.lookup_ip_addr(addr).map(|e| (e.val.to_string(), e.key.to_string()))
     }
 
     /// `reg`: the first entry whose regex matches `input`.
     #[must_use]
     pub fn match_reg(&self, input: &str) -> Option<(String, String)> {
-        self.walk(|e| e.regex().is_some_and(|re| re.is_match(input)))
+        self.lookup_reg(input).map(|e| (e.val.to_string(), e.key.to_string()))
     }
 
     /// `regm`: as `reg`, the value with `\<n>` replaced by the regex's groups.
     #[must_use]
     pub fn match_regm(&self, input: &str) -> Option<(String, String)> {
-        self.entries.values().find_map(|e| {
-            let caps = e.regex_groups()?.captures(input)?;
-            let mut result = e.val.to_string();
-            for i in 1..caps.len() {
-                result = result.replace(&format!("\\{i}"), caps.get(i).unwrap_or(""));
-            }
-            Some((result, e.key.to_string()))
-        })
+        let mut out = String::new();
+        let e = self.lookup_regm_into(input, &mut out)?;
+        Some((out, e.key.to_string()))
     }
 
     /// The index of the ACL reader `(method, case_insensitive)`, registered (and its
@@ -368,6 +450,30 @@ impl PatTable {
     #[must_use]
     pub fn reader_methods(&self) -> Vec<(String, bool)> {
         self.readers.iter().map(|r| (r.method.clone(), r.case_insensitive)).collect()
+    }
+
+    /// A new table with the same readers, in the same order, as `src`, and no entries:
+    /// a version being prepared for `commit` (the stats socket's `prepare`).
+    #[must_use]
+    pub fn with_readers_of(src: &Self) -> Self {
+        let mut t = Self::new();
+        for (method, ci) in src.reader_methods() {
+            // The table is empty, so `reader` compiles no pattern and cannot fail.
+            let _ = t.reader(&method, ci);
+        }
+        t
+    }
+
+    /// The key of the first entry of reader `i`, in file order, that matches `sample`.
+    #[must_use]
+    pub fn reader_match(&self, i: usize, sample: &crate::sample::Sample) -> Option<&str> {
+        let id = self
+            .readers
+            .get(i)?
+            .compiled
+            .iter()
+            .find_map(|(&id, m)| m.matches(sample).then_some(id))?;
+        self.entries.get(&id).map(|e| e.key.as_ref())
     }
 
     /// The compiled patterns of reader `i`, in file order.

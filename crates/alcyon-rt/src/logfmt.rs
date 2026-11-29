@@ -577,7 +577,23 @@ impl LogFormat {
     /// a digit or blank, an unknown fetch or converter) and the aliases and options Alcyon
     /// does not render.
     pub fn compile(fmt: &str, registry: &Registry) -> Result<Self, String> {
-        Self::compile_with(fmt, registry, true)
+        Self::compile_with(fmt, registry, true, true)
+    }
+
+    /// Validates `fmt` without registering map references before `patref::scan_config`.
+    ///
+    /// # Errors
+    /// As [`LogFormat::compile`].
+    pub fn check(fmt: &str, registry: &Registry) -> Result<(), String> {
+        Self::compile_with(fmt, registry, true, false).map(|_| ())
+    }
+
+    /// Validates a `set-proxy-v2-tlv-fmt` format without registering map references.
+    ///
+    /// # Errors
+    /// As [`LogFormat::compile_tlv`].
+    pub fn check_tlv(fmt: &str, registry: &Registry) -> Result<(), String> {
+        Self::compile_tlv_with(fmt, registry, false).map(|_| ())
     }
 
     /// Compiles a `unique-id-format`: like [`LogFormat::compile`], but an absent value
@@ -588,7 +604,7 @@ impl LogFormat {
     /// # Errors
     /// As [`LogFormat::compile`].
     pub fn compile_unique_id(fmt: &str, registry: &Registry) -> Result<Self, String> {
-        Self::compile_with(fmt, registry, false).map(|f| LogFormat { http: true, ..f })
+        Self::compile_with(fmt, registry, false, true).map(|f| LogFormat { http: true, ..f })
     }
 
     /// Compiles a rule's format (`set-header`, `set-var-fmt`, `redirect`, `lf-string`, ...): as
@@ -598,7 +614,11 @@ impl LogFormat {
     /// # Errors
     /// As [`LogFormat::compile`] (T455).
     pub fn compile_rule(fmt: &str, registry: &Registry, http: bool) -> Result<Self, String> {
-        let mut f = Self::compile_with(fmt, registry, false)?;
+        Self::compile_rule_with(fmt, registry, http, true)
+    }
+
+    fn compile_rule_with(fmt: &str, registry: &Registry, http: bool, resolve_maps: bool) -> Result<Self, String> {
+        let mut f = Self::compile_with(fmt, registry, false, resolve_maps)?;
         f.http = http;
         f.dash_m = !http;
         if http {
@@ -619,7 +639,11 @@ impl LogFormat {
     /// reliably used here because it needs '<part>' which is not available here" for a
     /// fetch the location cannot read.
     pub fn compile_tlv(fmt: &str, registry: &Registry) -> Result<Self, String> {
-        let f = Self::compile_rule(fmt, registry, false)?;
+        Self::compile_tlv_with(fmt, registry, true)
+    }
+
+    fn compile_tlv_with(fmt: &str, registry: &Registry, resolve_maps: bool) -> Result<Self, String> {
+        let f = Self::compile_rule_with(fmt, registry, false, resolve_maps)?;
         for n in &f.nodes {
             if let Node::Expr(e, ..) = n {
                 if let Some(part) = crate::rule_exprs::srv_connect_part(&e.fetch_name) {
@@ -828,7 +852,7 @@ impl LogFormat {
         Ok((Named { name: Some(name.into()), cast }, i + close + 2))
     }
 
-    fn compile_with(fmt: &str, registry: &Registry, mandatory: bool) -> Result<Self, String> {
+    fn compile_with(fmt: &str, registry: &Registry, mandatory: bool, resolve_maps: bool) -> Result<Self, String> {
         let b = fmt.as_bytes();
         let mut nodes = Vec::new();
         let mut text = String::new();
@@ -899,7 +923,8 @@ impl LogFormat {
                 if src.ends_with(',') {
                     return Err(format!("failed to parse sample expression <{src}> : unknown converter ''"));
                 }
-                let expr = Expr::parse(src).map_err(|e| format!("failed to parse sample expression <{src}> : {e}"))?;
+                let parsed = if resolve_maps { Expr::parse(src) } else { Expr::parse_syntax(src) };
+                let expr = parsed.map_err(|e| format!("failed to parse sample expression <{src}> : {e}"))?;
                 if registry.get_fetch(&expr.fetch_name).is_none() {
                     return Err(format!("failed to parse sample expression <{src}> : unknown fetch method '{}'", expr.fetch_name));
                 }

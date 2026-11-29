@@ -43,6 +43,7 @@ pub fn register_pools() {
     crate::stats::register_pools();
     crate::proxy::register_pools();
     crate::txn::L7Retry::register_pools();
+    crate::engine::register_pools();
 }
 
 /// A [`string`] that is given back when it is dropped.

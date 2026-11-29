@@ -1,0 +1,273 @@
+# file	function	kind	count	when	why -- harness/request_path_census.py; when: request pick conn change load cold test, - (a declaration), or ? (not yet classified)
+crates/alcyon-alloc/src/arena.rs	failed	rmw	1	?	
+crates/alcyon-alloc/src/arena.rs	publish_slow	rmw	2	?	
+crates/alcyon-alloc/src/arena.rs	skipped	rmw	1	?	
+crates/alcyon-alloc/src/lib.rs	<types>	decl	1	?	
+crates/alcyon-alloc/src/lib.rs	alloc	rmw	4	test	the counting allocator of the allocation tests
+crates/alcyon-alloc/src/lib.rs	clear	lock	1	?	
+crates/alcyon-alloc/src/lib.rs	dealloc	rmw	4	test	the counting allocator of the allocation tests
+crates/alcyon-alloc/src/lib.rs	for_each	lock	1	?	
+crates/alcyon-alloc/src/lib.rs	realloc	rmw	6	test	the counting allocator of the allocation tests
+crates/alcyon-alloc/src/lib.rs	refused	rmw	2	?	
+crates/alcyon-alloc/src/lib.rs	register_provider	lock	1	?	
+crates/alcyon-alloc/src/lib.rs	show_pools	lock	1	?	
+crates/alcyon-alloc/src/lib.rs	unregister_provider	lock	1	?	
+crates/alcyon-alloc/src/pool.rs	<types>	decl	1	?	
+crates/alcyon-alloc/src/pool.rs	drain_local	rmw	1	?	
+crates/alcyon-alloc/src/pool.rs	drop	rmw	3	?	
+crates/alcyon-alloc/src/pool.rs	evict_n	rmw	1	?	
+crates/alcyon-alloc/src/pool.rs	free_given	rmw	1	?	
+crates/alcyon-alloc/src/pool.rs	into_inner	rmw	1	?	
+crates/alcyon-alloc/src/pool.rs	lock	lock	1	?	
+crates/alcyon-alloc/src/pool.rs	miss	rmw	3	?	
+crates/alcyon-alloc/src/pool.rs	prealloc	lock	1	?	
+crates/alcyon-alloc/src/pool.rs	prealloc	rmw	3	?	
+crates/alcyon-alloc/src/pool.rs	prefill	rmw	1	?	
+crates/alcyon-alloc/src/pool.rs	publish_local	rmw	3	?	
+crates/alcyon-alloc/src/pool.rs	register	rmw	2	?	
+crates/alcyon-alloc/src/pool.rs	reserve_shelf	lock	1	?	
+crates/alcyon-alloc/src/pool.rs	settings_changed	rmw	1	?	
+crates/alcyon-alloc/src/pool.rs	shelve	lock	1	?	
+crates/alcyon-alloc/src/pool.rs	shelve	rmw	2	?	
+crates/alcyon-alloc/src/pool.rs	shelve_local	lock	1	?	
+crates/alcyon-alloc/src/pool.rs	shelve_local	rmw	2	?	
+crates/alcyon-alloc/src/pool.rs	thread_slot	rmw	2	?	
+crates/alcyon-alloc/src/pool.rs	unshelve	lock	1	?	
+crates/alcyon-alloc/src/pool.rs	unshelve	rmw	2	?	
+crates/alcyon-alloc/src/zero_on_free.rs	drop	rmw	1	?	
+crates/alcyon-config/src/ast/checks.rs	<types>	decl	1	?	
+crates/alcyon-config/src/ast/checks.rs	clear_resolved_checks	lock	2	?	
+crates/alcyon-config/src/ast/checks.rs	get_resolved_check_config	lock	2	?	
+crates/alcyon-config/src/ast/checks.rs	register_resolved_check	lock	1	?	
+crates/alcyon-config/src/ast/checks.rs	register_resolved_check_for_addr	lock	1	?	
+crates/alcyon-dns/src/resolver.rs	default_random_id	rmw	1	?	
+crates/alcyon-quic/src/endpoint.rs	accept_incoming	rmw	1	?	
+crates/alcyon-quic/src/endpoint.rs	drive_connection	rmw	1	?	
+crates/alcyon-quic/src/endpoint.rs	drop	rmw	1	?	
+crates/alcyon-quic/src/endpoint.rs	half_open_done	rmw	1	?	
+crates/alcyon-quic/src/endpoint.rs	handle_datagram	rmw	1	?	
+crates/alcyon-quic/src/endpoint.rs	remove_slot	rmw	6	?	
+crates/alcyon-quic/src/endpoint.rs	share_half_open	rmw	2	?	
+crates/alcyon-rt/src/bin/alcyon.rs	main	lock	3	?	
+crates/alcyon-rt/src/bin/alcyon.rs	start	rmw	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	<types>	decl	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	check_load_timeout	lock	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	check_loaded	lock	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	command	lock	2	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	lock	lock	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	prompt	lock	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	read_worker_stderr	lock	2	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	reap	lock	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	reload	lock	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	run	lock	4	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	show_proc	lock	1	?	
+crates/alcyon-rt/src/bin/alcyon/master.rs	start_worker	lock	1	?	
+crates/alcyon-rt/src/buf.rs	<types>	decl	1	?	
+crates/alcyon-rt/src/buf.rs	trim_idle	lock	1	?	
+crates/alcyon-rt/src/buf.rs	trim_idle	rmw	1	?	
+crates/alcyon-rt/src/buf.rs	try_new	rmw	1	?	
+crates/alcyon-rt/src/buf_wait.rs	<types>	decl	1	?	
+crates/alcyon-rt/src/buf_wait.rs	boxes	lock	1	?	
+crates/alcyon-rt/src/buf_wait.rs	join	lock	1	?	
+crates/alcyon-rt/src/buf_wait.rs	set_map	rmw	4	?	
+crates/alcyon-rt/src/cpu.rs	<types>	decl	1	?	
+crates/alcyon-rt/src/cpu.rs	get_idle_pct	lock	1	?	
+crates/alcyon-rt/src/cpu.rs	get_usage_pct	lock	1	?	
+crates/alcyon-rt/src/crash.rs	<types>	decl	1	?	
+crates/alcyon-rt/src/crash.rs	fault_point	lock	2	?	
+crates/alcyon-rt/src/crash.rs	set_fault	lock	1	?	
+crates/alcyon-rt/src/engine.rs	<file>	lock	1	?	
+crates/alcyon-rt/src/engine.rs	<types>	decl	4	?	
+crates/alcyon-rt/src/engine.rs	admit_connection	rmw	5	conn	cum_conn, act_conn, conn_rate_max; two are deny paths
+crates/alcyon-rt/src/engine.rs	admit_quic_connections	rmw	8	conn	as admit_connection, and SSL_CURR/SSL_CUM
+crates/alcyon-rt/src/engine.rs	adopt_quic_owners	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	apply_http_response_rules_in	rmw	2	?	
+crates/alcyon-rt/src/engine.rs	begin_soft_stop	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	cleanup_done	rmw	5	conn	act_conn, bytes, server_actconn at session end
+crates/alcyon-rt/src/engine.rs	clear_one	lock	1	?	
+crates/alcyon-rt/src/engine.rs	clear_rate_maxima	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	clear_server_counters	lock	1	?	
+crates/alcyon-rt/src/engine.rs	close_one_over_high	lock	1	?	
+crates/alcyon-rt/src/engine.rs	connect_http_backend	rmw	6	?	
+crates/alcyon-rt/src/engine.rs	connect_tcp_backend	rmw	3	conn	server_actconn; two are deny paths
+crates/alcyon-rt/src/engine.rs	count_idle	rmw	2	request	server idle count, on keep and take
+crates/alcyon-rt/src/engine.rs	end_stream	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	enter_backend	rmw	1	request	be_streams
+crates/alcyon-rt/src/engine.rs	init_client_session	lock	1	?	
+crates/alcyon-rt/src/engine.rs	init_client_session	rmw	3	?	
+crates/alcyon-rt/src/engine.rs	leave_backend	rmw	1	request	be_streams
+crates/alcyon-rt/src/engine.rs	lock	lock	1	request	own idle slot Mutex: keep and take of a reused server connection; HAProxy idle_conns_lock
+crates/alcyon-rt/src/engine.rs	proxy_header_error_line	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	register_new_session	rmw	3	conn	server_actconn (tcp)
+crates/alcyon-rt/src/engine.rs	release_server_actconn	rmw	1	request	server_actconn
+crates/alcyon-rt/src/engine.rs	retry_server_connect	lock	1	?	
+crates/alcyon-rt/src/engine.rs	retry_server_connect	rmw	3	?	
+crates/alcyon-rt/src/engine.rs	route_to_server	rmw	3	?	
+crates/alcyon-rt/src/engine.rs	run_deferred_session_rules	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	select_server_idx	rmw	1	pick	next_server_idx (fallback rotation)
+crates/alcyon-rt/src/engine.rs	select_server_with_key_idx	rmw	1	pick	next_server_idx (no key)
+crates/alcyon-rt/src/engine.rs	server_actconn_add	rmw	2	request	server_actconn
+crates/alcyon-rt/src/engine.rs	server_connect_failed	lock	1	?	
+crates/alcyon-rt/src/engine.rs	server_connect_failed	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	shutdown_session_entry	rmw	2	conn	act_conn, server_actconn
+crates/alcyon-rt/src/engine.rs	srv_need	rmw	2	request	server peak/need, on keep
+crates/alcyon-rt/src/engine.rs	stats_rules_reply	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	step_stream_run	rmw	5	?	
+crates/alcyon-rt/src/engine.rs	stream_log_line	rmw	1	request	log_count, per logged stream
+crates/alcyon-rt/src/engine.rs	stream_panicked	rmw	3	?	
+crates/alcyon-rt/src/engine.rs	sum_rates	lock	1	?	
+crates/alcyon-rt/src/engine.rs	take_server_slot	rmw	2	request	server_actconn against maxconn (T590)
+crates/alcyon-rt/src/engine.rs	untick	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	wait_in_queue	rmw	1	?	
+crates/alcyon-rt/src/engine.rs	with_count	lock	2	cold	only for a server outside the dense table; work::Op::IdleLock counts it
+crates/alcyon-rt/src/fdtab.rs	drop	rmw	1	?	
+crates/alcyon-rt/src/fdtab.rs	insert	rmw	1	?	
+crates/alcyon-rt/src/fdtab.rs	remove	rmw	1	?	
+crates/alcyon-rt/src/fdtab.rs	set_idle	rmw	1	?	
+crates/alcyon-rt/src/globalconn.rs	acquire	rmw	1	conn	global maxconn count
+crates/alcyon-rt/src/globalconn.rs	note_accept	rmw	1	conn	global maxconn count
+crates/alcyon-rt/src/globalconn.rs	release	rmw	1	conn	global maxconn count
+crates/alcyon-rt/src/globalconn.rs	try_acquire	rmw	1	conn	global maxconn count
+crates/alcyon-rt/src/handover.rs	<types>	decl	2	?	
+crates/alcyon-rt/src/handover.rs	distribute	lock	1	?	
+crates/alcyon-rt/src/handover.rs	drop_unused_inherited	lock	1	?	
+crates/alcyon-rt/src/handover.rs	expose_kind	lock	1	?	
+crates/alcyon-rt/src/handover.rs	serve_getsocks	lock	1	?	
+crates/alcyon-rt/src/handover.rs	take_inherited	lock	1	?	
+crates/alcyon-rt/src/handover.rs	take_inherited_all	lock	1	?	
+crates/alcyon-rt/src/handover.rs	withdraw_all	lock	1	?	
+crates/alcyon-rt/src/lb.rs	<types>	decl	3	-	Fwrr, ChashRing ring, ChashRing weighted map
+crates/alcyon-rt/src/lb.rs	changed	rmw	1	change	server state or weight changed
+crates/alcyon-rt/src/lb.rs	map_pick	lock	2	pick	balance uri weighted map, added by 53ee9aba; HAProxy rdlock lb_map.c:266
+crates/alcyon-rt/src/lb.rs	next_random_u64	rmw	1	pick	balance random: one process-wide generator state
+crates/alcyon-rt/src/lb.rs	ring	lock	3	pick	chash ring: two read locks per pick (lines 890 and 925); HAProxy takes one rdlock
+crates/alcyon-rt/src/lb.rs	round_robin	lock	1	pick	Fwrr trees, one Mutex per backend; HAProxy locks per thread group (lb_fwrr.c:569)
+crates/alcyon-rt/src/lb.rs	static_rr	rmw	1	pick	static-rr position
+crates/alcyon-rt/src/lifecycle.rs	pause_requested	rmw	2	?	
+crates/alcyon-rt/src/lifecycle.rs	take_flush_request	rmw	1	?	
+crates/alcyon-rt/src/lifecycle.rs	take_pause_signals	rmw	2	?	
+crates/alcyon-rt/src/lifecycle.rs	take_reload_request	rmw	1	?	
+crates/alcyon-rt/src/lifecycle.rs	take_resume	rmw	1	?	
+crates/alcyon-rt/src/lifecycle.rs	take_soft_stop_request	rmw	1	?	
+crates/alcyon-rt/src/logfwd.rs	admit	rmw	2	?	
+crates/alcyon-rt/src/logfwd.rs	drop	rmw	1	?	
+crates/alcyon-rt/src/logfwd.rs	start	lock	1	?	
+crates/alcyon-rt/src/mailbox.rs	<types>	decl	2	?	
+crates/alcyon-rt/src/mailbox.rs	close	lock	1	?	
+crates/alcyon-rt/src/mailbox.rs	post	lock	1	?	
+crates/alcyon-rt/src/mailbox.rs	reply	lock	1	?	
+crates/alcyon-rt/src/mailbox.rs	signal	rmw	1	?	
+crates/alcyon-rt/src/mailbox.rs	take	lock	2	?	
+crates/alcyon-rt/src/mailbox.rs	take_signals	rmw	1	?	
+crates/alcyon-rt/src/pool_gc.rs	drain_thread_caches	rmw	1	?	
+crates/alcyon-rt/src/pool_gc.rs	request	rmw	1	?	
+crates/alcyon-rt/src/proxy.rs	enter	rmw	2	?	
+crates/alcyon-rt/src/proxy.rs	reset	rmw	1	?	
+crates/alcyon-rt/src/quic_listener.rs	<types>	decl	2	?	
+crates/alcyon-rt/src/quic_listener.rs	prebind	lock	1	?	
+crates/alcyon-rt/src/quic_listener.rs	shared_half_open	lock	1	?	
+crates/alcyon-rt/src/quic_listener.rs	take_prebound	lock	1	?	
+crates/alcyon-rt/src/raw.rs	<file>	rmw	1	?	
+crates/alcyon-rt/src/raw.rs	count_out	rmw	1	request	bytes out, in this thread's shard of 64
+crates/alcyon-rt/src/resolvers.rs	<types>	decl	3	?	
+crates/alcyon-rt/src/resolvers.rs	build	lock	1	?	
+crates/alcyon-rt/src/resolvers.rs	fqdn	lock	1	?	
+crates/alcyon-rt/src/resolvers.rs	publish	lock	1	?	
+crates/alcyon-rt/src/resolvers.rs	request_fqdn	lock	1	?	
+crates/alcyon-rt/src/resolvers.rs	set_name	lock	1	?	
+crates/alcyon-rt/src/resolvers.rs	take_fqdn_requests	lock	1	?	
+crates/alcyon-rt/src/resolvers.rs	with_stats	lock	1	?	
+crates/alcyon-rt/src/ring.rs	<types>	decl	2	?	
+crates/alcyon-rt/src/ring.rs	all	lock	1	?	
+crates/alcyon-rt/src/ring.rs	dump	lock	1	?	
+crates/alcyon-rt/src/ring.rs	find	lock	1	?	
+crates/alcyon-rt/src/ring.rs	poisoned	lock	1	?	
+crates/alcyon-rt/src/ring.rs	push	lock	1	request	per log line sent to a ring
+crates/alcyon-rt/src/ring.rs	start	lock	1	?	
+crates/alcyon-rt/src/ring.rs	wait_next	lock	1	?	
+crates/alcyon-rt/src/server_state.rs	apply_server	rmw	1	?	
+crates/alcyon-rt/src/srv_rt.rs	dec	rmw	1	?	
+crates/alcyon-rt/src/srv_rt.rs	inc	rmw	1	?	
+crates/alcyon-rt/src/srv_rt.rs	set	rmw	1	?	
+crates/alcyon-rt/src/srv_rt.rs	store	rmw	1	?	
+crates/alcyon-rt/src/srv_rt.rs	try_inc	rmw	1	?	
+crates/alcyon-rt/src/srvlog.rs	<types>	decl	1	?	
+crates/alcyon-rt/src/srvlog.rs	drain	lock	1	?	
+crates/alcyon-rt/src/srvlog.rs	drain	rmw	1	?	
+crates/alcyon-rt/src/srvlog.rs	push	lock	1	change	server event
+crates/alcyon-rt/src/srvlog.rs	push	rmw	2	change	server event
+crates/alcyon-rt/src/statcnt.rs	add	rmw	1	request	every shared counter add: 20 per request measured (engine_pass); 0 with tune.alcyon.counters per-thread
+crates/alcyon-rt/src/statcnt.rs	clear	rmw	2	cold	clear counters
+crates/alcyon-rt/src/statcnt.rs	max	rmw	1	request	a maximum beaten; counted with add
+crates/alcyon-rt/src/statcnt.rs	state_changed	rmw	3	change	server went up or down
+crates/alcyon-rt/src/stats.rs	<types>	decl	3	?	
+crates/alcyon-rt/src/stats.rs	description	lock	1	?	
+crates/alcyon-rt/src/stats.rs	drop	rmw	1	?	
+crates/alcyon-rt/src/stats.rs	fe_ack_totals	lock	1	?	
+crates/alcyon-rt/src/stats.rs	fe_ack_totals_all	lock	1	?	
+crates/alcyon-rt/src/stats.rs	fill_info_pairs	lock	1	?	
+crates/alcyon-rt/src/stats.rs	new	rmw	2	?	
+crates/alcyon-rt/src/stats.rs	node_name	lock	1	?	
+crates/alcyon-rt/src/stats.rs	set_identity	lock	1	?	
+crates/alcyon-rt/src/stats.rs	ssl_conn_accepted	lock	1	?	
+crates/alcyon-rt/src/stats.rs	ssl_conn_accepted	rmw	1	?	
+crates/alcyon-rt/src/stats.rs	with_description	lock	1	?	
+crates/alcyon-rt/src/stats.rs	with_node	lock	1	?	
+crates/alcyon-rt/src/stats.rs	write_server_row	lock	1	?	
+crates/alcyon-rt/src/syslog.rs	eprint_line	rmw	1	?	
+crates/alcyon-rt/src/syslog.rs	sample_admits	rmw	1	request	log sampling cursor, per log line with `sample`
+crates/alcyon-rt/src/syslog.rs	write_fd_nonblocking	rmw	2	?	
+crates/alcyon-rt/src/systemd.rs	notify_stopping_once	rmw	1	?	
+crates/alcyon-rt/src/track.rs	<types>	decl	2	?	
+crates/alcyon-rt/src/track.rs	adopt	rmw	1	?	
+crates/alcyon-rt/src/track.rs	adopt_pending	rmw	1	?	
+crates/alcyon-rt/src/track.rs	check_view	lock	1	?	
+crates/alcyon-rt/src/track.rs	lock_ops	lock	1	?	
+crates/alcyon-rt/src/track.rs	publish_view	lock	1	?	
+crates/alcyon-rt/src/track.rs	queue	rmw	1	?	
+crates/alcyon-rt/src/txnlog.rs	reset	rmw	1	request	STREAM_COUNTER, per stream
+crates/alcyon-rt/src/txnlog.rs	start	rmw	1	request	STREAM_COUNTER: one process-wide line, per stream (uniq_id)
+crates/alcyon-rt/src/watchdog.rs	warn	rmw	1	?	
+crates/alcyon-sample/src/auth.rs	<types>	decl	1	?	
+crates/alcyon-sample/src/auth.rs	authenticated	lock	1	request	http_auth only: USERLISTS read lock
+crates/alcyon-sample/src/auth.rs	set_userlists	lock	1	load	
+crates/alcyon-sample/src/expr.rs	new_generation	rmw	1	?	
+crates/alcyon-sample/src/patref.rs	<types>	decl	6	?	
+crates/alcyon-sample/src/patref.rs	changed	rmw	1	?	
+crates/alcyon-sample/src/patref.rs	lock	lock	1	?	
+crates/alcyon-sample/src/patref.rs	next_entry_id	rmw	1	?	
+crates/alcyon-sample/src/patref.rs	read	lock	1	?	
+crates/alcyon-sample/src/patref.rs	write	lock	1	?	
+crates/alcyon-sample/src/registry.rs	<types>	decl	1	?	
+crates/alcyon-sample/src/registry.rs	map_ref	lock	2	?	
+crates/alcyon-sample/src/vars.rs	<types>	decl	2	?	
+crates/alcyon-sample/src/vars.rs	entries	lock	1	?	
+crates/alcyon-sample/src/vars.rs	get_proc	lock	1	request	proc.* variables only: one process-wide RwLock
+crates/alcyon-sample/src/vars.rs	intern	lock	1	load	
+crates/alcyon-sample/src/vars.rs	is_set	lock	1	request	proc.* variables only: one process-wide RwLock
+crates/alcyon-sample/src/vars.rs	lookup	lock	1	cold	name not resolved at load; T595 pins 0 per request for configured names
+crates/alcyon-sample/src/vars.rs	proc_size	lock	1	?	
+crates/alcyon-sample/src/vars.rs	proc_snapshot	lock	1	?	
+crates/alcyon-sample/src/vars.rs	set_cond	lock	1	request	proc.* variables only: one process-wide RwLock
+crates/alcyon-sample/src/vars.rs	set_proc_in	lock	1	request	proc.* variables only: one process-wide RwLock
+crates/alcyon-sample/src/vars.rs	unset	lock	1	request	proc.* variables only: one process-wide RwLock
+crates/alcyon-stick-table/src/table.rs	<types>	decl	1	?	
+crates/alcyon-stick-table/src/table.rs	clear	lock	1	?	
+crates/alcyon-stick-table/src/table.rs	delete_entry	lock	1	?	
+crates/alcyon-stick-table/src/table.rs	dump_entries	lock	1	?	
+crates/alcyon-stick-table/src/table.rs	dump_from	lock	1	?	
+crates/alcyon-stick-table/src/table.rs	get_entry	lock	1	request	table lookups: read lock
+crates/alcyon-stick-table/src/table.rs	len	lock	1	?	
+crates/alcyon-stick-table/src/table.rs	purge_expired	lock	1	?	
+crates/alcyon-stick-table/src/table.rs	remove_unused	lock	1	?	
+crates/alcyon-stick-table/src/table.rs	update_entry	lock	1	request	track-sc / table writes: one RwLock per table, write-locked; HAProxy shards the table lock
+crates/alcyon-tls/src/provider.rs	<types>	decl	1	?	
+crates/alcyon-tls/src/provider.rs	count_handshake	rmw	1	conn	per handshake
+crates/alcyon-tls/src/provider.rs	register	lock	1	?	
+crates/alcyon-tls/src/provider.rs	swap	lock	1	?	
+crates/alcyon-tls/src/tcp.rs	<types>	decl	1	?	
+crates/alcyon-tls/src/tcp.rs	from_bind_config_with	lock	1	?	
+crates/alcyon-tls/src/tcp.rs	get	lock	1	?	
+crates/alcyon-tls/src/tcp.rs	lock	lock	1	conn	TLS session cache, per handshake
+crates/alcyon-tls/src/tcp.rs	put	lock	1	?	
+crates/alcyon-tls/src/tcp.rs	take	lock	1	?	

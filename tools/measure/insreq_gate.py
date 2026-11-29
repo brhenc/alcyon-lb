@@ -28,7 +28,7 @@ cached like the reference). In the gate, checkin.sh builds it in the background 
 runs and passes --cand-bin.
 
 Judged: the minimum over rounds of instructions:u per request, as the measuring gate judges.
-FAIL (exit 1) when either scenario is over +budget% (default 0.5). Exit 2: could not measure.
+FAIL (exit 1) when either scenario is over +budget% (default $ALCYON_INSREQ_BUDGET, else 0.5). Exit 2: could not measure.
 If the game (wwm.exe) runs, one line says so; the verdict is the same (user, 11-21).
 """
 
@@ -194,6 +194,22 @@ def measure_side(label: str, binary: Path, n: int, rounds: int, out: str) -> Dic
     return res
 
 
+def default_budget(env) -> float:
+    """The allowed rise: $ALCYON_INSREQ_BUDGET, else the tree's +0.5%.
+
+    +0.5% is the budget of the whole tree against the last measured main. A change measured
+    against its own base gets a share of it: the local-model queue sets the case's allowance
+    here (0.1 by default, 11-28), because cases that each spend +0.2-0.3% against their own
+    base pass one by one and add up past the tree's budget once merged."""
+    raw = env.get("ALCYON_INSREQ_BUDGET")
+    if raw is None:
+        return DEFAULT_BUDGET_PCT
+    try:
+        return float(raw)
+    except ValueError:
+        sys.exit(f"insreq-quick: ALCYON_INSREQ_BUDGET={raw!r} is not a percentage")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ref")
@@ -204,7 +220,8 @@ def main() -> int:
     ap.add_argument("-n", type=int, default=int(os.environ.get("ALCYON_INSREQ_N", DEFAULT_N)))
     ap.add_argument("--rounds", type=int,
                     default=int(os.environ.get("ALCYON_INSREQ_ROUNDS", DEFAULT_ROUNDS)))
-    ap.add_argument("--budget", type=float, default=DEFAULT_BUDGET_PCT)
+    ap.add_argument("--budget", type=float, default=default_budget(os.environ),
+                    help="allowed rise in percent (default: $ALCYON_INSREQ_BUDGET, else 0.5)")
     ap.add_argument("--lock-wait", type=int, default=1800,
                     help="seconds to wait for slot B before giving up (exit 2)")
     a = ap.parse_args()
