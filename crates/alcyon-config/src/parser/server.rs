@@ -2500,6 +2500,11 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         cookie: cookie.map(String::into_boxed_str),
         disabled,
         track: None,
+        // Not in the dynamic keyword table: an added server never has them.
+        check_send_proxy: false,
+        on_marked_down_shutdown: false,
+        on_marked_up_shutdown_backup: false,
+        init_state: crate::ast::server::InitState::None,
     };
     if port_ofst != 0 {
         extras.port_ofst.push((0, port_ofst));
@@ -2596,7 +2601,7 @@ mod dynamic_server_tests {
             ],
         )
         .expect("full dynamic server");
-        assert!(full.proto_h2 && full.proxy_v2_options & PPV2_UNIQUE_ID != 0 && full.disabled);
+        assert!(full.proto_h2 && full.proxy_v2_options & crate::ast::server::PPV2_UNIQUE_ID != 0 && full.disabled);
         assert!(!full.send_proxy && !full.send_proxy_v2 && !full.tfo && !full.backup);
         assert_eq!(full.maxconn, Some(0));
         assert_eq!(full.cookie.as_deref(), Some("c1"));
