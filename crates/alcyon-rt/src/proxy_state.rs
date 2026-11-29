@@ -819,11 +819,50 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
     }
     for r in &config.sample_refs {
         let in_line = |e: String| format!("parsing [line {}]: {e}", r.line);
+        // The `on-success` / `on-error` formats of an `expect` rule, refused in `HAProxy`'s own
+        // words (src/tcpcheck.c `parse_tcpcheck_expect`).
+        if r.whole_format && matches!(r.directive.as_str(), "tcp-check" | "http-check") && r.action.as_str() == "expect" {
+            if let Err(e) = crate::logfmt::LogFormat::compile(&r.expr, registry) {
+                // `HAProxy`'s `parse_logformat_string` error names the sample with a stray
+                // closing bracket (`<...]>`) of its own.
+                let inner = e
+                    .strip_prefix("failed to parse sample expression <")
+                    .and_then(|rest| rest.split_once("> :"))
+                    .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
+                    .unwrap_or(e);
+                return Err(in_line(format!(
+                    "'{} expect' : '{}' invalid log-format string ({inner}).",
+                    r.directive, r.expr
+                )));
+            }
+            continue;
+        }
         if r.whole_format {
             // T455: a rule's format is compiled at load, as `parse_logformat_string` does: an
             // alias that does not exist, or that Alcyon cannot render, is refused here and not
             // printed as text per request. (Its expressions were checked by their own refs.)
             if let Err(e) = crate::logfmt::LogFormat::compile(&r.expr, registry) {
+                if r.directive == "tcp-check" {
+                    // `parse_tcpcheck_send` reports the format's error in its own words, and
+                    // the failed expression named with its closing `]` (the log-format parser
+                    // passes the expression text through it).
+                    let inner = e.strip_prefix("failed to parse sample expression <").map_or_else(
+                        || e.clone(),
+                        |p| {
+                            let at = p.find('>').unwrap_or(p.len());
+                            let mut inner = String::from("failed to parse sample expression <");
+                            inner.push_str(&p[..at]);
+                            inner.push(']');
+                            inner.push_str(&p[at..]);
+                            inner
+                        },
+                    );
+                    let msg = format!(
+                        "'{} {}' : '{}' invalid log-format string ({}).",
+                        r.directive, r.action, r.expr, inner
+                    );
+                    return Err(in_line(msg));
+                }
                 if e.starts_with("failed to parse sample expression") {
                     continue;
                 }

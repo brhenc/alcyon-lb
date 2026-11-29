@@ -18,7 +18,7 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "default_backend" => parse_default_backend(&mut defaults.default_backend, tokens, kw),
-        "timeout" => parse_timeout_directive(&mut defaults.timeouts, tokens, kw),
+        "timeout" => parse_timeout_directive(&mut defaults.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => {
             let mut r = defaults.retries.unwrap_or(0);
             parse_retries(&mut r, tokens, kw)?;
@@ -210,6 +210,12 @@ pub(crate) fn parse_defaults_directive(
         },
         "description" => Err(ConfigError::new(kw.line, kw.col, "'description' not allowed in 'defaults' section.")),
         "monitor" => Err(ConfigError::new(kw.line, kw.col, "'monitor' not allowed in 'defaults' section.")),
+        // `HAProxy` (`proxy_parse_capture`): a `capture` in `defaults` is refused, naming the
+        // direction (`cookie`, `request` or `response`) it was given.
+        "capture" => {
+            let what = tokens.get(1).map_or("", |t| t.text.as_str());
+            Err(ConfigError::new(kw.line, kw.col, format!("'{} {}' not allowed in 'defaults' section.", kw.text, what)))
+        }
         _ => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -253,6 +259,7 @@ pub(crate) fn parse_option_defaults(
         "checkcache" => defaults.checkcache = true,
         "http-keep-alive" => defaults.http_mode = HttpMode::KeepAlive,
         "dontlognull" => defaults.dontlognull = true,
+        "socket-stats" => defaults.socket_stats = true,
         "http-ignore-probes" => defaults.http_ignore_probes = true,
         "h1-case-adjust-bogus-client" => defaults.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => defaults.h1_adjust |= crate::ast::H1_ADJ_SERVER,
@@ -296,6 +303,7 @@ pub(crate) fn parse_no_defaults(defaults: &mut DefaultsSection, tokens: &[Token]
         Some("persist") => defaults.persist = false,
         Some("checkcache") => defaults.checkcache = false,
         Some("dontlognull") => defaults.dontlognull = false,
+        Some("socket-stats") => defaults.socket_stats = false,
         Some("http-ignore-probes") => defaults.http_ignore_probes = false,
         Some("h1-case-adjust-bogus-client") => defaults.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => defaults.h1_adjust &= !crate::ast::H1_ADJ_SERVER,

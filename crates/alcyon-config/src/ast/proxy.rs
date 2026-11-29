@@ -99,6 +99,9 @@ pub struct DefaultsSection {
     pub checkcache: bool,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
@@ -193,7 +196,9 @@ pub struct CookieConfig {
 pub struct TimeoutConfig {
     pub connect: Option<Duration>,
     pub client: Option<Duration>,
+    pub client_fin: Option<Duration>,
     pub server: Option<Duration>,
+    pub server_fin: Option<Duration>,
     pub http_request: Option<Duration>,
     pub http_keep_alive: Option<Duration>,
     pub check: Option<Duration>,
@@ -593,6 +598,9 @@ pub struct ListenSection {
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
     pub res_header_captures: Vec<HeaderCapture>,
+    /// `capture cookie <name> len <n>`: the cookie the frontend captures (`%CC`/`%CS`); a
+    /// second line replaces the first.
+    pub cookie_capture: Option<CookieCapture>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -610,6 +618,9 @@ pub struct ListenSection {
     pub checkcache: bool,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
@@ -731,7 +742,10 @@ pub struct StatsConfig {
     /// `stats auth`, `realm`, `show-version`, `http-request` and `scope`; boxed, as almost no
     /// proxy has any of them.
     pub auth: Option<Box<StatsAuth>>,
-    pub raw_timeouts: TimeoutConfig,
+    /// The proxy's own timeouts before `defaults` inherited into them (`%Tt` and the stats
+    /// socket report them). Boxed: it is a `TimeoutConfig`, which `Proxy` holds through this
+    /// `StatsConfig` by value, so a new timeout keyword must not grow every `Proxy`.
+    pub raw_timeouts: Box<TimeoutConfig>,
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).
     pub forwardfor_if_none: bool,
@@ -852,6 +866,7 @@ impl Default for ListenSection {
             unique_id_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
+            cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
             abortonclose: None,
@@ -860,6 +875,7 @@ impl Default for ListenSection {
             persist: false,
             checkcache: false,
             dontlognull: false,
+            socket_stats: false,
             http_ignore_probes: false,
             log_opts: 0,
             cliexp: Vec::new(),
@@ -977,6 +993,9 @@ pub struct FrontendSection {
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
     pub res_header_captures: Vec<HeaderCapture>,
+    /// `capture cookie <name> len <n>`: the cookie the frontend captures (`%CC`/`%CS`); a
+    /// second line replaces the first.
+    pub cookie_capture: Option<CookieCapture>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -985,6 +1004,9 @@ pub struct FrontendSection {
     pub http_mode: HttpMode,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
@@ -1062,10 +1084,12 @@ impl Default for FrontendSection {
             unique_id_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
+            cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
             http_mode: HttpMode::KeepAlive,
             dontlognull: false,
+            socket_stats: false,
             http_ignore_probes: false,
             h1_adjust: 0,
             log_opts: 0,

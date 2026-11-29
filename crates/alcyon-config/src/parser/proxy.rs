@@ -105,6 +105,7 @@ pub(crate) fn parse_listen_header(
         unique_id_header: defaults.and_then(|d| d.unique_id_header.clone()),
         req_header_captures: Vec::new(),
         res_header_captures: Vec::new(),
+        cookie_capture: None,
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         abortonclose: defaults.and_then(|d| d.abortonclose),
@@ -113,6 +114,7 @@ pub(crate) fn parse_listen_header(
         persist: defaults.is_some_and(|d| d.persist),
         checkcache: defaults.is_some_and(|d| d.checkcache),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
+        socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         cliexp: Vec::new(),
@@ -217,10 +219,12 @@ pub(crate) fn parse_frontend_header(
         unique_id_header: defaults.and_then(|d| d.unique_id_header.clone()),
         req_header_captures: Vec::new(),
         res_header_captures: Vec::new(),
+        cookie_capture: None,
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
+        socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
         log_opts: defaults.map_or(0, |d| d.log_opts),
@@ -390,7 +394,7 @@ pub(crate) fn parse_listen_directive(
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
-        "timeout" => parse_timeout_directive(&mut proxy.timeouts, tokens, kw),
+        "timeout" => parse_timeout_directive(&mut proxy.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => parse_retries(&mut proxy.retries, tokens, kw),
         "load-server-state-from-file" => {
             proxy.load_server_state = super::server_state::parse_load(tokens, kw)?;
@@ -537,7 +541,7 @@ pub(crate) fn parse_listen_directive(
         },
         "capture" => {
             let rule_slots = rule_capture_slots(&proxy.http_req_rules);
-            parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, rule_slots, tokens, kw)
+            parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, &mut proxy.cookie_capture, rule_slots, tokens, kw, "proxy")
         }
         other => Err(ConfigError::new(
             kw.line,
@@ -608,7 +612,7 @@ pub(crate) fn parse_frontend_directive(
         "grace" => parse_grace(kw),
         "cliexp" => parse_cliexp(kw),
         "srvexp" => parse_srvexp(kw),
-        "timeout" => parse_timeout_directive(&mut fe.timeouts, tokens, kw),
+        "timeout" => parse_timeout_directive(&mut fe.timeouts, tokens, kw, &TimeoutCap::Frontend(&fe.name)),
         "maxconn" => parse_maxconn(&mut fe.maxconn, tokens, kw),
         "backlog" => super::parse_backlog(&mut fe.backlog, tokens, kw),
         "log" => parse_log(&mut fe.logs, tokens, kw).map(|g| fe.log_global |= g),
@@ -676,7 +680,7 @@ pub(crate) fn parse_frontend_directive(
         },
         "capture" => {
             let rule_slots = rule_capture_slots(&fe.http_req_rules);
-            parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, rule_slots, tokens, kw)
+            parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, &mut fe.cookie_capture, rule_slots, tokens, kw, "frontend")
         }
         "retry-on" => Err(ConfigError::new(kw.line, kw.col, "'retry-on' only available in backend or listen section")),
         other => Err(ConfigError::new(
@@ -729,7 +733,7 @@ pub(crate) fn parse_backend_directive(
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
-        "timeout" => parse_timeout_directive(&mut be.timeouts, tokens, kw),
+        "timeout" => parse_timeout_directive(&mut be.timeouts, tokens, kw, &TimeoutCap::Backend(&be.name)),
         "retries" => parse_retries(&mut be.retries, tokens, kw),
         "load-server-state-from-file" => {
             be.load_server_state = super::server_state::parse_load(tokens, kw)?;
@@ -829,8 +833,14 @@ pub(crate) fn parse_backend_directive(
             }
             None => Err(ConfigError::new(kw.line, kw.col, "unique-id-header expects an argument.".to_string())),
         },
-        // `HAProxy`: "'capture' ignored because backend has no frontend capability".
-        "capture" => parse_capture(&mut Vec::new(), &mut Vec::new(), 0, tokens, kw),
+        // `HAProxy`: "'capture' ignored because backend has no frontend capability"; the line
+        // is still checked (a `capture cookie` whose length is too long warns of the
+        // truncation), then dropped.
+        "capture" => {
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'{}' ignored because backend '{}' has no frontend capability.", kw.text, be.name));
+            let mut cookie = None;
+            parse_capture(&mut Vec::new(), &mut Vec::new(), &mut cookie, 0, tokens, kw, "backend")
+        }
         // `HAProxy`: "'monitor' ignored because backend has no frontend capability" (a warning);
         // the line is checked, then dropped.
         "monitor" | "monitor-uri" => {
@@ -913,7 +923,13 @@ fn client_auth_mut<'a>(bind: &'a mut BindConfig, bind_arg: &str) -> &'a mut crat
 /// A keyword Alcyon handles is read here; every other one goes to
 /// `bind_keywords::unimplemented_bind_keyword`, which refuses it (or an unknown one, as
 /// `HAProxy` does): a keyword that is accepted must reach the data path.
-pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<BindConfig, ConfigError> {
+///
+/// The address may be a comma **list** with `<port>-<end>` ranges (`str2listener`): the
+/// result is one `BindConfig` per listener — per element of the list, per port of a range in
+/// increasing order — in the order they must be numbered, all carrying the line's keywords.
+/// Each listener then behaves exactly as if the line had been written as several `bind`
+/// lines with one address each.
+pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<Vec<BindConfig>, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
             kw.line,
@@ -921,14 +937,18 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
             "<bind> expects <addr:port> as argument.",
         ));
     }
-    let parsed = parse_bind_addr(&tokens[1])?;
+    let elements = parse_bind_addr(&tokens[1])?;
+    // The listeners this line makes: `bind_parse_id` refuses `id` on more than one
+    // (`conf->listeners.n != conf->listeners.p`).
+    let listeners = elements.iter().map(bind_listener_count).sum::<usize>();
+    let first = &elements[0];
     let mut bind = BindConfig {
         sock: None,
         client_auth: None,
         line: kw.line,
-        addr: parsed.addr,
-        unix: parsed.unix.map(Box::new),
-        quic: parsed.quic,
+        addr: first.addr,
+        unix: first.unix.as_ref().map(|p| Box::new(p.clone())),
+        quic: first.quic,
         ssl: false,
         crt: Vec::new(),
         alpn: Vec::new(),
@@ -1036,6 +1056,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                     return Err(ConfigError::new(a.line, a.col, format!("{prefix} : 'id' : custom id has to be > 0")));
                 }
                 bind.id = u32::try_from(value).ok();
+                if listeners > 1 {
+                    return Err(ConfigError::new(a.line, a.col, format!("{prefix} : 'id' can only be used with a single socket")));
+                }
                 i += 1;
             }
             "accept-proxy" => bind.accept_proxy = true,
@@ -1158,7 +1181,31 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
     }
     bind.min_ver = versions.min;
     bind.max_ver = versions.max;
-    Ok(bind)
+    // `str2listener`'s one listener per address and per port, in the order of the list: one
+    // `BindConfig` per element, a range's ports in increasing order. They are pushed onto the
+    // proxy's `binds` by the caller, so `listener_ids` (`alcyon_config::ast`) numbers them one
+    // after the other and the next `bind` line goes on from the last of these.
+    let mut binds = Vec::new();
+    for el in &elements {
+        let mut b = bind.clone();
+        b.addr = el.addr;
+        b.quic = el.quic;
+        b.unix = el.unix.as_ref().map(|p| Box::new(p.clone()));
+        match el.port_end {
+            None => binds.push(b),
+            Some(end) => {
+                let start = el.addr.port();
+                binds.push(b);
+                let first = binds.len() - 1;
+                for port in (start + 1)..=end {
+                    let mut one = binds[first].clone();
+                    one.addr.set_port(port);
+                    binds.push(one);
+                }
+            }
+        }
+    }
+    Ok(binds)
 }
 
 /// `bind_parse_id`: a listener id may be given once in a proxy.
@@ -1183,22 +1230,23 @@ pub(crate) fn parse_listen_bind(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let bind = parse_bind(tokens, kw, "listen")?;
-    let mut bind = bind;
-    // As a frontend's (`parse_frontend_bind`): `src/cfgparse.c` treats both alike.
-    if bind.quic && !bind.ssl {
-        return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+    let binds = parse_bind(tokens, kw, "listen")?;
+    for mut bind in binds {
+        // As a frontend's (`parse_frontend_bind`): `src/cfgparse.c` treats both alike.
+        if bind.quic && !bind.ssl {
+            return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        }
+        if bind.quic && bind.alpn.is_empty() {
+            bind.alpn.push("h3".to_string());
+        }
+        if !bind.is_unix() && proxy.binds.iter().all(BindConfig::is_unix) {
+            proxy.addr = bind.addr;
+        }
+        check_bind_id(&proxy.binds, &bind, kw, "listen")?;
+        proxy.accept_proxy |= bind.accept_proxy;
+        proxy.accept_proxy_v2 |= bind.accept_proxy_v2;
+        proxy.binds.push(bind);
     }
-    if bind.quic && bind.alpn.is_empty() {
-        bind.alpn.push("h3".to_string());
-    }
-    if !bind.is_unix() && proxy.binds.iter().all(BindConfig::is_unix) {
-        proxy.addr = bind.addr;
-    }
-    check_bind_id(&proxy.binds, &bind, kw, "listen")?;
-    proxy.accept_proxy |= bind.accept_proxy;
-    proxy.accept_proxy_v2 |= bind.accept_proxy_v2;
-    proxy.binds.push(bind);
     Ok(())
 }
 
@@ -1207,21 +1255,23 @@ pub(crate) fn parse_frontend_bind(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let mut bind = parse_bind(tokens, kw, "frontend")?;
-    if !bind.is_unix() && fe.bind.is_none() {
-        fe.bind = Some(bind.addr);
-    }
-    fe.accept_proxy |= bind.accept_proxy;
-    fe.accept_proxy_v2 |= bind.accept_proxy_v2;
+    let binds = parse_bind(tokens, kw, "frontend")?;
+    for mut bind in binds {
+        if !bind.is_unix() && fe.bind.is_none() {
+            fe.bind = Some(bind.addr);
+        }
+        fe.accept_proxy |= bind.accept_proxy;
+        fe.accept_proxy_v2 |= bind.accept_proxy_v2;
 
-    if bind.quic && !bind.ssl {
-        return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        if bind.quic && !bind.ssl {
+            return Err(ConfigError::new(kw.line, kw.col, "QUIC protocol detected, enabling ssl. Use 'ssl' to shut this warning. Proxy no SSL certificate specified for bind (use 'crt')".to_string()));
+        }
+        if bind.quic && bind.alpn.is_empty() {
+            bind.alpn.push("h3".to_string());
+        }
+        check_bind_id(&fe.binds, &bind, kw, "frontend")?;
+        fe.binds.push(bind);
     }
-    if bind.quic && bind.alpn.is_empty() {
-        bind.alpn.push("h3".to_string());
-    }
-    check_bind_id(&fe.binds, &bind, kw, "frontend")?;
-    fe.binds.push(bind);
     Ok(())
 }
 
@@ -1259,6 +1309,7 @@ pub(crate) fn parse_option_listen(
         "checkcache" => proxy.checkcache = true,
         "http-keep-alive" => proxy.http_mode = HttpMode::KeepAlive,
         "dontlognull" => proxy.dontlognull = true,
+        "socket-stats" => proxy.socket_stats = true,
         "http-ignore-probes" => proxy.http_ignore_probes = true,
         "h1-case-adjust-bogus-client" => proxy.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => proxy.h1_adjust |= crate::ast::H1_ADJ_SERVER,
@@ -1327,6 +1378,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "dontlognull" {
         fe.dontlognull = true;
+        return Ok(());
+    }
+    if tokens[1].text == "socket-stats" {
+        fe.socket_stats = true;
         return Ok(());
     }
     if tokens[1].text == "http-ignore-probes" {
@@ -1426,6 +1481,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("persist") => proxy.persist = false,
         Some("checkcache") => proxy.checkcache = false,
         Some("dontlognull") => proxy.dontlognull = false,
+        Some("socket-stats") => proxy.socket_stats = false,
         Some("http-ignore-probes") => proxy.http_ignore_probes = false,
         Some("h1-case-adjust-bogus-client") => proxy.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => proxy.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
@@ -1456,6 +1512,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("http-server-close") if fe.http_mode == HttpMode::ServerClose => fe.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if fe.http_mode == HttpMode::Close => fe.http_mode = HttpMode::KeepAlive,
         Some("dontlognull") => fe.dontlognull = false,
+        Some("socket-stats") => fe.socket_stats = false,
         Some("http-ignore-probes") => fe.http_ignore_probes = false,
         Some("h1-case-adjust-bogus-client") => fe.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("http-drop-response-trailers") => fe.h1_adjust &= !crate::ast::H1_DROP_RES_TRAILERS,

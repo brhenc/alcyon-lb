@@ -6,8 +6,8 @@
 //! message) not the wire framing: `bytes_in`/`req.bytes_in` count the request the
 //! client sent, `bytes_out`/`res.bytes_in` the response the server sent. A chunked
 //! body is counted decoded, not as its chunk framing, and a request the proxy answers
-//! itself receives nothing from a server. `req.bytes_out`/`res.bytes_out` are refused
-//! at load (`fetch_edge_cases::bytes_out_fetches_are_refused_with_a_reason`).
+//! itself receives nothing from a server. `req.bytes_out`/`res.bytes_out` -- what went
+//! out on each side after rewriting -- are covered by `bytes_out_fetches.rs`.
 //!
 //! Scenarios, one connection each (`Connection: close`, one log line per request):
 //! an HTTP/1.1 GET with no body, a POST with a 1000-byte body answered by a 5000-byte
@@ -307,8 +307,8 @@ fn the_four_byte_fetches_match_the_oracle() {
 
     // GET, no body. The request is counted as the HTX the proxy parsed of it,
     // `41` bytes; the response as `49`. In an unedited relay the proxy sends the
-    // same logical message on the server hop. (`req.bytes_out`/`res.bytes_out` are refused:
-    // `fetch_edge_cases::bytes_out_fetches_are_refused_with_a_reason`.)
+    // same logical message on the server hop. (`req.bytes_out`/`res.bytes_out` are covered by
+    // `bytes_out_fetches.rs`.)
     check(
         "h1 get",
         p.line_for(p.fe, "/get", "/get"),

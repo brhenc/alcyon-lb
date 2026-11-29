@@ -365,6 +365,49 @@ fn the_traffic_goes_through_the_tunnel() {
     drop(p);
 }
 
+/// A `server` address written with a port offset (`127.0.0.1:+7`) connects to the client's
+/// destination port plus the offset, and behind `socks4` that address is what the 16-byte
+/// request names (`conn->dst`, built by `alloc_dst_address` before
+/// `conn_send_socks4_proxy_request` reads it). The engine hands the offset to the session's
+/// pass only while the handshake is open (`advance_socks4`), so this is the one test that
+/// sees the offset reach the request.
+#[test]
+fn a_port_offset_server_names_the_offset_port_in_the_request() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let be = backend(seen.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let socks = socks4_proxy(be, SOCKS4_OK, None, events.clone());
+    let fe = common::reserve_addr();
+    let mut cfg = NamedTempFile::new().expect("tmp");
+    writeln!(
+        cfg,
+        "defaults\n  mode http\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\nfrontend f\n  bind {fe}\n  default_backend b\nbackend b\n  server s 127.0.0.1:+7 socks4 {socks}\n"
+    )
+    .expect("write the config");
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let child = Command::new(&bin).arg("-f").arg(cfg.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
+    assert!(common::wait_listening(fe), "the proxy never listened");
+    let p = Proxy { child, fe, _cfg: cfg };
+    let body = get(fe);
+    assert!(body.starts_with("HTTP/1.1 200"), "the server's answer came back through the tunnel: {body:?}");
+    let req = loop {
+        let v = events.lock().unwrap();
+        match v.iter().find(|e| e.to_target.windows(5).any(|w| w == b"GET /")) {
+            Some(e) => break e.request.clone(),
+            None => {
+                if v.len() > 3 {
+                    panic!("the tunnel carried no request to the server: {:?}", *v);
+                }
+                drop(v);
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    let want = SocketAddr::from(([127, 0, 0, 1], fe.port().wrapping_add(7)));
+    assert_eq!(req, socks4_request(want), "the request names the destination port plus the offset");
+    drop(p);
+}
+
 /// A refusal (0x5B) fails the connection as a connect failure: retried, 503 `SC`, and
 /// `bc_err` reports `41 SOCKS4_DENY`.
 #[test]
