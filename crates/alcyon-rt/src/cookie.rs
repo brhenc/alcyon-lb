@@ -26,9 +26,18 @@ pub struct CookieTxn {
     /// What the client's cookie was (`TX_CK_*`), as an index into [`CK_STATES`].
     pub ck: u8,
     /// What became of the persistence cookie in the response (`TX_SCK_*`), as an index
-    /// into [`SCK_STATES`].
+    /// into [`SCK_STATES`]. The upper bits (3-4) carry the `force-persist` / `ignore-persist`
+    /// flags (the state only uses bits 0-2, so a backend without the keywords pays nothing).
     pub sck: u8,
 }
+
+/// `force-persist` (`SF_FORCE_PRST`): the cookie names a server that is down or in
+/// maintenance, and the backend forced the request to it, disabling the final redispatch.
+/// Kept in the upper bits of [`CookieTxn::sck`], which only use bits 0-2.
+pub const CK_FORCE_PERSIST: u8 = 1 << 3;
+/// `ignore-persist` (`SF_IGNORE_PRST`): the cookie is ignored and the response does not
+/// insert one. Kept in the upper bits of [`CookieTxn::sck`].
+pub const CK_IGNORE_PERSIST: u8 = 1 << 4;
 
 /// The first of the two cookie characters of the termination state (`%tsc`), by
 /// `TX_CK_*`: none, invalid, down server, valid, expired, old, unused.
@@ -201,6 +210,12 @@ fn client_value<'a>(
     st: &mut CookieTxn,
     srv: &mut Option<usize>,
 ) {
+    // `force-persist` / `ignore-persist` (set on the transaction in `http_step`): one bit
+    // each, in the upper bits of `sck`. Read into locals here, before the scan's state
+    // assignments: the flags are needed again for every cookie of the request, and `sck`
+    // is not written by the scan.
+    let force = st.sck & CK_FORCE_PERSIST != 0;
+    let ignore = st.sck & CK_IGNORE_PERSIST != 0;
     let mut is_first = true;
     let mut del_from: Option<usize> = None;
     let mut preserve_hdr = false;
@@ -338,12 +353,15 @@ fn client_value<'a>(
             // and once a server is assigned the later cookies are not looked up.
             let assigned = srv.is_some();
             let mut found = false;
-            if delim != val_beg && !assigned {
+            // `ignore-persist`: the cookie is not looked up at all, the request is
+            // load-balanced as if it had no cookie.
+            if delim != val_beg && !assigned && !ignore {
                 let wanted = &h[val_beg..delim];
                 for i in 0..n_servers {
                     let s = servers(i);
                     if s.value == Some(wanted) {
-                        if s.usable || s.persistent {
+                        // `force-persist`: a down or in-maintenance server is still chosen.
+                        if s.usable || s.persistent || force {
                             *srv = Some(i);
                             st.direct = true;
                             st.ck = if s.usable { 3 } else { 2 };
@@ -359,7 +377,7 @@ fn client_value<'a>(
             // or one set aside because a server was already chosen. (HAProxy tests the
             // bits of `TX_CK_*`, which is why every state past "invalid" counts as a reason.)
             if !found && st.ck & 6 == 0 {
-                st.ck = if assigned { 6 } else { 1 };
+                st.ck = if assigned || ignore { 6 } else { 1 };
             }
 
             // Prefix mode: the server id comes off, and the cookie is the application's.
@@ -738,7 +756,10 @@ pub fn process_response(
     while i < hdrs.len() {
         if hdrs[i].0.eq_ignore_ascii_case("set-cookie") {
             let mut v = hdrs[i].1.clone().into_bytes();
-            let seen = server_value(Some(cfg), None, &mut slot, tgt, txn.direct, &mut v);
+            // `ignore-persist`: the server's cookie is not matched against the name, so it
+            // reaches the client as the server wrote it.
+            let ignore = txn.sck & CK_IGNORE_PERSIST != 0;
+            let seen = server_value((!ignore).then_some(cfg), None, &mut slot, tgt, txn.direct, &mut v);
             found |= seen != Seen::No;
             sck = match seen {
                 Seen::No => sck,
@@ -765,10 +786,11 @@ pub fn process_response(
     let last_in_past = i64::from(txn.last_date) < now;
     let insert = cfg.insert
         && !(found && cfg.preserve)
-        && (!txn.direct
-            || ((cfg.maxidle != 0 || txn.last_date != 0) && (txn.last_date == 0 || last_in_past))
-            || (cfg.maxlife != 0 && txn.first_date == 0)
-            || (cfg.maxlife == 0 && txn.first_date != 0))
+        && (!(txn.sck & CK_IGNORE_PERSIST != 0)
+            && (!txn.direct
+                || ((cfg.maxidle != 0 || txn.last_date != 0) && (txn.last_date == 0 || last_in_past))
+                || (cfg.maxlife != 0 && txn.first_date == 0)
+                || (cfg.maxlife == 0 && txn.first_date != 0)))
         && (!cfg.postonly || req.post);
     if !insert {
         return sck;
@@ -846,7 +868,10 @@ pub fn process_response_htx(
             if k.eq_ignore_ascii_case(b"set-cookie") {
                 scratch.clear();
                 scratch.extend_from_slice(v);
-                let seen = server_value(cfg, capture, capture_slot, tgt, txn.direct, scratch);
+                // `ignore-persist`: the server's cookie is not matched against the name (it
+                // may still be captured), so it reaches the client as the server wrote it.
+                let ignore = txn.sck & CK_IGNORE_PERSIST != 0;
+                let seen = server_value(cfg.filter(|_| !ignore), capture, capture_slot, tgt, txn.direct, scratch);
                 found |= seen != Seen::No;
                 sck = match seen {
                     Seen::No => sck,
@@ -882,10 +907,11 @@ pub fn process_response_htx(
     let last_in_past = i64::from(txn.last_date) < now;
     let insert = cfg.insert
         && !(found && cfg.preserve)
-        && (!txn.direct
-            || ((cfg.maxidle != 0 || txn.last_date != 0) && (txn.last_date == 0 || last_in_past))
-            || (cfg.maxlife != 0 && txn.first_date == 0)
-            || (cfg.maxlife == 0 && txn.first_date != 0))
+        && (!(txn.sck & CK_IGNORE_PERSIST != 0)
+            && (!txn.direct
+                || ((cfg.maxidle != 0 || txn.last_date != 0) && (txn.last_date == 0 || last_in_past))
+                || (cfg.maxlife != 0 && txn.first_date == 0)
+                || (cfg.maxlife == 0 && txn.first_date != 0)))
         && (!cfg.postonly || req.post);
     if !insert {
         return sck;

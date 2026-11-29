@@ -173,7 +173,7 @@ pub fn check_sample_expr(expr: &str, registry: &Registry) -> Result<(), String> 
     alcyon_sample::check_typed_expr(word, false).map_err(|e| format!("{e}."))?;
     // An expression that does not parse would answer nothing on every request (T341:
     // `hmac(sha256,var(txn.k))`, an unclosed argument, text after one).
-    let parsed = alcyon_sample::Expr::parse(word)?;
+    let parsed = alcyon_sample::Expr::parse_syntax(word)?;
     if let Some(msg) = registry.check_converters(&parsed.converters) {
         return Err(msg);
     }
@@ -838,7 +838,7 @@ pub fn validate_acls(config: &Config) -> Result<(), String> {
     let backends = config.backends.iter().map(|b| ("backend", &b.name, &b.acls));
     for (kind, name, acls) in listens.chain(frontends).chain(backends) {
         for rule in acls {
-            alcyon_sample::Expr::parse(&rule.expr).map_err(|e| {
+            alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| {
                 format!("error detected in {kind} '{name}' while parsing ACL '{}' : {e}", rule.name)
             })?;
         }
@@ -857,7 +857,7 @@ pub fn validate_acls(config: &Config) -> Result<(), String> {
 pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), String> {
     use crate::logfmt::{format_string, LogFormat};
     let check = |what: &str, name: &str, kind: &str, fmt: &str| {
-        LogFormat::compile(fmt, registry).map(|_| ()).map_err(|e| format!("{what} '{name}': failed to parse {kind} : {e}"))
+        LogFormat::check(fmt, registry).map_err(|e| format!("{what} '{name}': failed to parse {kind} : {e}"))
     };
     let sections = config
         .frontends
@@ -885,7 +885,7 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
     }
     for lp in &config.log_profiles {
         for (line, fmt) in &lp.format_strings {
-            LogFormat::compile(fmt, registry).map(|_| ()).map_err(|e| {
+            LogFormat::check(fmt, registry).map_err(|e| {
                 format!("parsing [line {line}]: log-profile '{}': failed to parse logformat: {e}", lp.name)
             })?;
         }
@@ -906,8 +906,7 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
                 if tlv.fmt.is_empty() {
                     continue;
                 }
-                LogFormat::compile_tlv(&tlv.fmt, registry)
-                    .map(|_| ())
+                LogFormat::check_tlv(&tlv.fmt, registry)
                     .map_err(|e| format!("'server {name}/{srv}' : {e}"))?;
             }
         }

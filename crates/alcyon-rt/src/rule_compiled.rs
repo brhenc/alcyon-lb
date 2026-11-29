@@ -162,6 +162,7 @@ impl Format {
                     Part::Sample(e) => {
                         if let Some(smp) = e.eval_smp(registry, ctx) {
                             crate::engine::push_smp(out, &smp, &push);
+                            alcyon_sample::spare::give_smp(smp);
                         }
                     }
                 }
@@ -279,6 +280,15 @@ pub fn reply_pages(pages: &std::collections::HashMap<u16, alcyon_config::ErrorPa
         .collect()
 }
 
+/// A `force-persist` / `ignore-persist` rule, compiled (its condition resolved against the
+/// proxy's ACLs). The two results are one bit each per request; which wins is the first rule
+/// whose condition matches (`src/stream.c`).
+#[derive(Debug, Clone)]
+pub struct CompiledPersistRule {
+    pub is_force: bool,
+    pub cond: Cond,
+}
+
 /// A proxy's rule lists, compiled ([`crate::engine::Proxy::rules`]): one entry per rule of
 /// each list, in its order.
 #[derive(Debug, Clone, Default)]
@@ -298,6 +308,8 @@ pub struct Rules {
     pub use_backend: Vec<Rule>,
     pub use_server: Vec<Rule>,
     pub force_be: Vec<Cond>,
+    /// `force-persist` / `ignore-persist` rules, in order (the first matching rule wins).
+    pub persist_rules: Vec<CompiledPersistRule>,
     /// The `http-error` / `errorfiles` templates of `Proxy::error_replies`, by status.
     pub reply_pages: std::collections::HashMap<u16, std::sync::Arc<Reply>>,
     /// Some response rule's format reads the stream's measures: the response context then
@@ -499,6 +511,7 @@ pub fn http_req(rules: &[alcyon_config::HttpReqRule], acls: &Acls) -> Vec<Rule> 
                 | HttpReqAction::ReplaceUri { repl, .. } => (None, Some((repl.as_str(), true))),
                 HttpReqAction::SetHeader { fmt, .. }
                 | HttpReqAction::AddHeader { fmt, .. }
+                | HttpReqAction::EarlyHint { fmt, .. }
                 | HttpReqAction::SetPath { fmt }
                 | HttpReqAction::SetPathq { fmt }
                 | HttpReqAction::SetQuery { fmt }
@@ -562,6 +575,8 @@ pub fn http_res(rules: &[alcyon_config::HttpResRule], acls: &Acls) -> Vec<Rule> 
                 Rule::new(r.cond.as_ref(), acls, Some(expr), None)
             }
             HttpResAction::Capture { expr, .. } | HttpResAction::Pause { expr: Some(expr), .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            // `set-timeout`: the rule's expression is the timeout value, evaluated at fire.
+            HttpResAction::SetTimeout { timeout_val, .. } => Rule::new(r.cond.as_ref(), acls, Some(timeout_val), None),
             HttpResAction::Return { lf_string, error_page, .. }
             | HttpResAction::Deny { lf_string, error_page, .. } => Rule::new(r.cond.as_ref(), acls, None, None).with_reply(lf_string.as_deref(), error_page.as_ref()),
             HttpResAction::Redirect { location, cookie, .. } => {
@@ -671,6 +686,12 @@ pub fn use_server(
 #[must_use]
 pub fn force_be(conds: &[AclCondition], acls: &Acls) -> Vec<Cond> {
     conds.iter().map(|c| Cond::compile(c, acls)).collect()
+}
+
+/// The `force-persist` / `ignore-persist` rules, in order.
+#[must_use]
+pub fn persist_rules(rules: &[alcyon_config::PersistRule], acls: &Acls) -> Vec<CompiledPersistRule> {
+    rules.iter().map(|r| CompiledPersistRule { is_force: r.is_force, cond: Cond::compile(&r.cond, acls) }).collect()
 }
 
 /// The `stick` rules', in their order: the condition, the key's expression.

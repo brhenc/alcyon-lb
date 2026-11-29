@@ -131,30 +131,55 @@ impl FromIterator<u32> for ServerU32s {
 pub struct ServerWeights(ServerU32s);
 
 impl ServerWeights {
+    #[must_use]
+    pub(crate) fn pack(w: u32) -> u32 {
+        let w = w.min(0xffff);
+        w << 16 | w
+    }
+
+    #[must_use]
+    pub(crate) fn unpack_current(v: u32) -> u32 {
+        v & 0xffff
+    }
+
+    #[must_use]
+    pub(crate) fn unpack_initial(v: u32) -> u32 {
+        v >> 16
+    }
+
+    pub(crate) fn store_current(a: &AtomicU32, w: u32) {
+        let w = w.min(0xffff);
+        let _ = a.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old & 0xffff_0000 | w));
+    }
+
     /// Server `idx`'s current weight.
     #[must_use]
     pub fn get(&self, idx: usize) -> Option<u32> {
-        self.0.get(idx).map(|w| w & 0xffff)
+        self.0.get(idx).map(Self::unpack_current)
     }
 
     /// Server `idx`'s configured weight.
     #[must_use]
     pub fn initial(&self, idx: usize) -> Option<u32> {
-        self.0.get(idx).map(|w| w >> 16)
+        self.0.get(idx).map(Self::unpack_initial)
     }
 
     /// Changes server `idx`'s current weight; false when there is no such server.
     pub fn set(&self, idx: usize, w: u32) -> bool {
         let Some(a) = self.0 .0.get(idx) else { return false };
-        let w = w.min(0xffff);
-        let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old & 0xffff_0000 | w));
+        Self::store_current(a, w);
         true
+    }
+
+    /// Resets both initial and current weight of server `idx` (slot re-use).
+    pub fn reset(&self, idx: usize, w: u32) -> bool {
+        self.0.set(idx, Self::pack(w))
     }
 }
 
 impl FromIterator<u32> for ServerWeights {
     fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
-        Self(iter.into_iter().map(|w| w.min(0xffff) << 16 | w.min(0xffff)).collect())
+        Self(iter.into_iter().map(Self::pack).collect())
     }
 }
 
@@ -164,7 +189,14 @@ impl FromIterator<u32> for ServerWeights {
 pub struct ServerMaxconns(ServerU32s);
 
 impl ServerMaxconns {
-    const NONE: u32 = u32::MAX;
+    pub(crate) const NONE: u32 = u32::MAX;
+
+    /// Server `idx`'s raw stored word (`NONE` when unlimited), `None` when out of range.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get_raw(&self, idx: usize) -> Option<u32> {
+        self.0.get(idx)
+    }
 
     /// Server `idx`'s limit, `None` when it has none (or there is no such server).
     #[must_use]
@@ -189,7 +221,7 @@ impl FromIterator<Option<u32>> for ServerMaxconns {
 /// sees half of an old address and half of a new one; writes are rare (`set server
 /// addr`), reads are one per connection.
 #[derive(Debug)]
-struct SeqAddr {
+pub(crate) struct SeqAddr {
     seq: AtomicU32,
     w: [AtomicU64; 4],
 }
@@ -221,11 +253,11 @@ fn decode(w: [u64; 4]) -> SocketAddr {
 }
 
 impl SeqAddr {
-    fn new(a: SocketAddr) -> Self {
+    pub(crate) fn new(a: SocketAddr) -> Self {
         Self { seq: AtomicU32::new(0), w: encode(a).map(AtomicU64::new) }
     }
 
-    fn load(&self) -> SocketAddr {
+    pub(crate) fn load(&self) -> SocketAddr {
         loop {
             let s1 = self.seq.load(Ordering::Acquire);
             if s1 & 1 == 0 {
@@ -239,7 +271,7 @@ impl SeqAddr {
         }
     }
 
-    fn store(&self, a: SocketAddr) {
+    pub(crate) fn store(&self, a: SocketAddr) {
         // Writers take the sequence to odd one at a time.
         let mut s = self.seq.load(Ordering::Relaxed);
         loop {
@@ -401,13 +433,13 @@ mod tests {
 /// One name of a server. `next` is empty while this is the server's current name; a rename
 /// fills it, once, with the slot that holds the name after this one.
 #[derive(Debug)]
-struct NameSlot {
+pub(crate) struct NameSlot {
     name: &'static str,
     next: OnceLock<&'static NameSlot>,
 }
 
 impl NameSlot {
-    fn new(name: String) -> Self {
+    pub(crate) fn new(name: String) -> Self {
         Self { name: Box::leak(name.into_boxed_str()), next: OnceLock::new() }
     }
 
@@ -421,6 +453,19 @@ impl NameSlot {
             slot = next;
         }
         slot
+    }
+
+    pub(crate) fn current(&self) -> &'static str {
+        self.tail().name
+    }
+
+    pub(crate) fn append(&self, name: &str) {
+        let new: &'static NameSlot = Box::leak(Box::new(NameSlot::new(name.to_owned())));
+        let mut tail = self.tail();
+        // Another rename of the same server got there first: ours goes after it.
+        while tail.next.set(new).is_err() {
+            tail = tail.tail();
+        }
     }
 }
 
@@ -454,12 +499,7 @@ impl ServerNames {
     /// for a request.
     pub fn set(&self, i: usize, name: &str) {
         let Some(first) = self.0.get(i) else { return };
-        let new: &'static NameSlot = Box::leak(Box::new(NameSlot::new(name.to_owned())));
-        let mut tail = first.tail();
-        // Another rename of the same server got there first: ours goes after it.
-        while tail.next.set(new).is_err() {
-            tail = tail.tail();
-        }
+        first.append(name);
     }
 }
 

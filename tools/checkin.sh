@@ -15,7 +15,7 @@
 # kept per tree by harness/gatestate.py: the commit, a clean worktree (data/measurements.jsonl
 # apart) and the env that changes a verdict (COVERCHECK, ALCYON_GATE_SKIP_MEASURE, the
 # covercheck base, and when set ALCYON_GATE_SKIP_INSREQ=1, which skips insreq-quick, and
-# ALCYON_MEASURE_REF, its reference). A result from another tree is never reused, and a dirty tree keeps
+# ALCYON_MEASURE_REF, its reference, and ALCYON_INSREQ_BUDGET, its budget). A result from another tree is never reused, and a dirty tree keeps
 # nothing. The verdict is every stage's last attempt on this tree -- PASS only when each one
 # passed -- with every failed attempt before it listed: a stage that passed on a rerun is
 # reported as such, not hidden.

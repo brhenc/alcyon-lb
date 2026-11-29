@@ -28,7 +28,7 @@ cached like the reference). In the gate, checkin.sh builds it in the background 
 runs and passes --cand-bin.
 
 Judged: the minimum over rounds of instructions:u per request, as the measuring gate judges.
-FAIL (exit 1) when either scenario is over +budget% (default 0.5). Exit 2: could not measure.
+FAIL (exit 1) when either scenario is over +budget% (default $ALCYON_INSREQ_BUDGET, else 0.5). Exit 2: could not measure.
 If the game (wwm.exe) runs, one line says so; the verdict is the same (user, 11-21).
 """
 
@@ -57,6 +57,18 @@ DEFAULT_ROUNDS = 3
 DEFAULT_BUDGET_PCT = 0.5
 SLOT_B_LOCK = "/tmp/alcyon-load-n1.lock"
 SLOT_B_CPUS = "12,13,14"
+
+
+def slot_b_cpus(env) -> str:
+    """Slot B's proxy,client,backend CPUs: 12-14 (node 1 here), or ALCYON_SLOT_B_CPUS on a host
+    without them (beatrice has 0-11)."""
+    v = env.get("ALCYON_SLOT_B_CPUS")
+    if v is None:
+        return SLOT_B_CPUS
+    parts = v.split(",")
+    if len(parts) != 3 or not all(p.strip().isdigit() for p in parts):
+        raise SystemExit(f"insreq-quick: ALCYON_SLOT_B_CPUS={v!r}: want three CPU numbers, e.g. 9,10,11")
+    return v
 
 
 def pick_ref(records: List[Dict], is_ancestor: Callable[[str], bool],
@@ -178,7 +190,7 @@ def tree_binary() -> Path:
 def measure_side(label: str, binary: Path, n: int, rounds: int, out: str) -> Dict[str, int]:
     res = {}
     insreq = REPO / "tools" / "measure" / "insreq.sh"
-    env = dict(os.environ, ALCYON_MEASURE_CPUS=SLOT_B_CPUS)
+    env = dict(os.environ, ALCYON_MEASURE_CPUS=slot_b_cpus(os.environ))
     for sc in SCENARIOS:
         body = REPO / "tools" / "measure" / "scenarios" / f"{sc}.body"
         p = subprocess.run(["bash", str(insreq), f"{sc}-{label}", str(binary), str(body), CLIENT,
@@ -194,6 +206,22 @@ def measure_side(label: str, binary: Path, n: int, rounds: int, out: str) -> Dic
     return res
 
 
+def default_budget(env) -> float:
+    """The allowed rise: $ALCYON_INSREQ_BUDGET, else the tree's +0.5%.
+
+    +0.5% is the budget of the whole tree against the last measured main. A change measured
+    against its own base gets a share of it: the local-model queue sets the case's allowance
+    here (0.1 by default, 11-28), because cases that each spend +0.2-0.3% against their own
+    base pass one by one and add up past the tree's budget once merged."""
+    raw = env.get("ALCYON_INSREQ_BUDGET")
+    if raw is None:
+        return DEFAULT_BUDGET_PCT
+    try:
+        return float(raw)
+    except ValueError:
+        sys.exit(f"insreq-quick: ALCYON_INSREQ_BUDGET={raw!r} is not a percentage")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ref")
@@ -204,7 +232,8 @@ def main() -> int:
     ap.add_argument("-n", type=int, default=int(os.environ.get("ALCYON_INSREQ_N", DEFAULT_N)))
     ap.add_argument("--rounds", type=int,
                     default=int(os.environ.get("ALCYON_INSREQ_ROUNDS", DEFAULT_ROUNDS)))
-    ap.add_argument("--budget", type=float, default=DEFAULT_BUDGET_PCT)
+    ap.add_argument("--budget", type=float, default=default_budget(os.environ),
+                    help="allowed rise in percent (default: $ALCYON_INSREQ_BUDGET, else 0.5)")
     ap.add_argument("--lock-wait", type=int, default=1800,
                     help="seconds to wait for slot B before giving up (exit 2)")
     a = ap.parse_args()
@@ -216,7 +245,7 @@ def main() -> int:
             print("insreq-quick: note: wwm.exe (the game) is running; measured anyway, "
                   "counts are not timing")
         print(f"insreq-quick: ref {ref_sha[:12]}, ab1 N={a.n} x {a.rounds} rounds, budget "
-              f"+{a.budget}%, slot B CPUs {SLOT_B_CPUS}", flush=True)
+              f"+{a.budget}%, slot B CPUs {slot_b_cpus(os.environ)}", flush=True)
         if a.cand_bin:
             cand_bin, cand_label = Path(a.cand_bin), a.cand_label or a.cand_bin
         elif a.cand_sha:

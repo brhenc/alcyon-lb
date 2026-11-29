@@ -5,11 +5,151 @@ use super::*;
 use crate::ast::AgentCheckConfig;
 use crate::{ObserveMode, OnErrorMode};
 
+/// The settings a `server` line starts from, and where its keyword loop begins.
+pub(crate) enum ServerFrom {
+    /// No `from` keyword: the backend's unnamed default-server; keywords start at 3.
+    UnnamedDefault,
+    /// `from none`: the documented defaults; keywords start at 5.
+    None,
+    /// `from be:` / `from srv:`: the resolved settings; keywords start at 5.
+    Base(DefaultServerConfig),
+}
+
+/// What a `from` value can name: the section being parsed, and the `backend` and `listen`
+/// sections before it (`proxy_be_by_name` finds both kinds; a later one is unknown, as in
+/// `HAProxy`, which resolves `from` while it parses the line).
+pub(crate) struct FromScope<'a> {
+    pub name: &'a str,
+    pub servers: &'a [Server],
+    pub extras: &'a ServerExtras,
+    pub named: &'a std::collections::HashMap<String, DefaultServerConfig>,
+    pub default_server: Option<&'a DefaultServerConfig>,
+    pub backends: &'a [BackendSection],
+    pub listens: &'a [ListenSection],
+}
+
+/// One proxy a `from` resolves against: its name, unnamed and named default-servers, servers.
+struct Origin<'a> {
+    name: &'a str,
+    default_server: Option<&'a DefaultServerConfig>,
+    named: &'a std::collections::HashMap<String, DefaultServerConfig>,
+    servers: &'a [Server],
+    extras: &'a ServerExtras,
+}
+
+impl<'a> FromScope<'a> {
+    /// The proxy `name` names: the current section when empty or its own name, else an
+    /// earlier `backend` or `listen` section.
+    fn origin(&self, name: &str) -> Option<Origin<'a>> {
+        if name.is_empty() || name == self.name {
+            return Some(Origin {
+                name: self.name,
+                default_server: self.default_server,
+                named: self.named,
+                servers: self.servers,
+                extras: self.extras,
+            });
+        }
+        if let Some(b) = self.backends.iter().find(|b| b.name == name) {
+            return Some(Origin {
+                name: &b.name,
+                default_server: b.default_server.as_ref(),
+                named: &b.named_default_servers,
+                servers: &b.servers,
+                extras: &b.server_extras,
+            });
+        }
+        self.listens.iter().find(|l| l.name == name).map(|l| Origin {
+            name: &l.name,
+            default_server: l.default_server.as_ref(),
+            named: &l.named_default_servers,
+            servers: &l.servers,
+            extras: &l.server_extras,
+        })
+    }
+}
+
+/// Parses the `from` keyword (if present) of a `server` line and resolves it. `from` is
+/// positional: it must be the first server setting (position 3), before any other keyword.
+pub(crate) fn parse_server_from(scope: &FromScope<'_>, tokens: &[Token], kw: &Token) -> Result<ServerFrom, ConfigError> {
+    if tokens.get(3).is_none_or(|t| t.text != "from") {
+        return Ok(ServerFrom::UnnamedDefault);
+    }
+    let Some(value) = tokens.get(4).map(|t| t.text.as_str()) else {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("{}from: missing value.", server_prefix(Some(scope.name))),
+        ));
+    };
+    let base = resolve_from_value(value, scope, kw)?;
+    if tokens.get(5).is_some_and(|t| t.text == "from") {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("{}'from' keyword can only be specified once.", server_prefix(Some(scope.name))),
+        ));
+    }
+    Ok(match base {
+        None => ServerFrom::None,
+        Some(cfg) => ServerFrom::Base(cfg),
+    })
+}
+
+/// Resolves a `from` value into the settings the server (or a named default-server) starts
+/// from, or `None` for `from none` (the documented defaults).
+fn resolve_from_value(value: &str, scope: &FromScope<'_>, kw: &Token) -> Result<Option<DefaultServerConfig>, ConfigError> {
+    match value {
+        "none" => Ok(None),
+        v if v.starts_with("be:") => {
+            let be_name = &v[3..];
+            let be = scope.origin(be_name).ok_or_else(|| {
+                ConfigError::new(kw.line, kw.col, format!("from: unknown backend instance '{be_name}'."))
+            })?;
+            Ok(be.default_server.cloned())
+        }
+        v if v.starts_with("srv:") => {
+            let rest = &v[4..];
+            if rest.is_empty() {
+                return Err(ConfigError::new(kw.line, kw.col, "from: require <backend>/<server>."));
+            }
+            let (be_name, server_name) = match rest.split_once('/') {
+                Some((b, n)) => (b, n),
+                None => ("", rest),
+            };
+            if server_name.is_empty() {
+                return Err(ConfigError::new(kw.line, kw.col, "from: require <backend>/<server>."));
+            }
+            let be = scope
+                .origin(be_name)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("from: unknown backend '{be_name}'.")))?;
+            // `server_find_by_name2` (src/server.c): the regular server wins over the named
+            // default-server of the same name.
+            let cfg = be
+                .servers
+                .iter()
+                .position(|s| s.id == server_name)
+                .map(|i| be.servers[i].to_default_server_config(be.extras, i))
+                .or_else(|| be.named.get(server_name).cloned())
+                .ok_or_else(|| {
+                    ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!("from: unknown server '{server_name}' in backend '{}'.", be.name),
+                    )
+                })?;
+            Ok(Some(cfg))
+        }
+        other => Err(ConfigError::new(kw.line, kw.col, format!("invalid '{other}' value for 'from' keyword."))),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_server(
     servers: &mut Vec<Server>,
     extras: &mut ServerExtras,
     default_server: Option<&DefaultServerConfig>,
+    from: &ServerFrom,
     proxy: &str,
     tokens: &[Token],
     kw: &Token,
@@ -45,64 +185,74 @@ pub(crate) fn parse_server(
             return Err(ConfigError::new(tokens[2].line, tokens[2].col, format!("{prefix}Can't create DNS resolution for server '{}'", tokens[1].text)));
         }
     }
-    let mut init_addr = default_server.and_then(|d| d.init_addr).unwrap_or_default();
-    let mut resolvers = default_server.and_then(|d| d.resolvers.clone());
-    let mut resolve = default_server.map(|d| d.resolve.clone()).unwrap_or_default();
-    let mut check = default_server.is_some_and(|d| d.check);
-    let mut inter = default_server.and_then(|d| d.inter);
-    let mut fastinter = default_server.and_then(|d| d.fastinter);
-    let mut downinter = default_server.and_then(|d| d.downinter);
-    let mut fall = default_server.and_then(|d| d.fall);
-    let mut rise = default_server.and_then(|d| d.rise);
-    let mut send_proxy = default_server.is_some_and(|d| d.send_proxy);
-    let mut send_proxy_v2 = default_server.is_some_and(|d| d.send_proxy_v2);
-    let mut check_send_proxy = default_server.is_some_and(|d| d.check_send_proxy);
+    // The settings the server starts from: the backend's unnamed default-server, or the
+    // resolved `from` target.
+    let base: Option<&DefaultServerConfig> = match from {
+        ServerFrom::UnnamedDefault => default_server,
+        ServerFrom::None => None,
+        ServerFrom::Base(cfg) => Some(cfg),
+    };
+    let mut init_addr = base.and_then(|d| d.init_addr).unwrap_or_default();
+    let mut resolvers = base.and_then(|d| d.resolvers.clone());
+    let mut resolve = base.map(|d| d.resolve.clone()).unwrap_or_default();
+    let mut check = base.is_some_and(|d| d.check);
+    let mut inter = base.and_then(|d| d.inter);
+    let mut fastinter = base.and_then(|d| d.fastinter);
+    let mut downinter = base.and_then(|d| d.downinter);
+    let mut fall = base.and_then(|d| d.fall);
+    let mut rise = base.and_then(|d| d.rise);
+    let mut send_proxy = base.is_some_and(|d| d.send_proxy);
+    let mut send_proxy_v2 = base.is_some_and(|d| d.send_proxy_v2);
+    let mut check_send_proxy = base.is_some_and(|d| d.check_send_proxy);
     // `srv_settings_cpy` copies `default-server`'s TLVs first; the server's own
     // `set-proxy-v2-tlv-fmt` entries are appended, so the inherited ones are sent first.
-    let mut ppv2_tlvs = default_server.map(|d| d.ppv2_tlvs.clone()).unwrap_or_default();
-    let mut maxconn = default_server.and_then(|d| d.maxconn);
-    let mut maxqueue = default_server.and_then(|d| d.maxqueue);
-    let mut pool_max_conn = default_server.and_then(|d| d.pool_max_conn).unwrap_or(-1);
-    let mut max_reuse = default_server.and_then(|d| d.max_reuse).unwrap_or(-1);
-    let mut pool_low_conn = default_server.and_then(|d| d.pool_low_conn).unwrap_or(0);
-    let mut pool_purge_delay = default_server.and_then(|d| d.pool_purge_delay).unwrap_or(5000);
-    let mut check_port = default_server.and_then(|d| d.check_port);
-    let mut check_addr = default_server.and_then(|d| d.check_addr);
-    let mut observe = default_server.map(|d| d.observe).unwrap_or_default();
-    let mut error_limit = default_server.and_then(|d| d.error_limit).unwrap_or(10);
-    let mut on_error = default_server.map(|d| d.on_error).unwrap_or_default();
-    let mut check_proto = default_server.and_then(|d| d.check_proto);
-    let mut proto_h2 = default_server.is_some_and(|d| d.proto_h2);
-    let mut weight = default_server.and_then(|d| d.weight);
-    let mut backup = default_server.is_some_and(|d| d.backup);
-    let mut tfo = default_server.is_some_and(|d| d.tfo);
-    let mut cookie = default_server.and_then(|d| d.cookie.clone());
-    let mut redir = default_server.and_then(|d| d.redir.clone());
-    let mut proxy_v2_options = default_server.map_or(0, |d| d.proxy_v2_options);
-    let mut ssl = default_server.map(|d| d.ssl.clone()).unwrap_or_default();
-    let mut disabled = default_server.is_some_and(|d| d.disabled);
-    let mut on_marked_down_shutdown = default_server.is_some_and(|d| d.on_marked_down_shutdown);
-    let mut on_marked_up_shutdown_backup = default_server.is_some_and(|d| d.on_marked_up_shutdown_backup);
-    let mut track = default_server.and_then(|d| d.track.clone());
-    let mut init_state = default_server.map(|d| d.init_state).unwrap_or_default();
+    let mut ppv2_tlvs = base.map(|d| d.ppv2_tlvs.clone()).unwrap_or_default();
+    let mut maxconn = base.and_then(|d| d.maxconn);
+    let mut maxqueue = base.and_then(|d| d.maxqueue);
+    let mut pool_max_conn = base.and_then(|d| d.pool_max_conn).unwrap_or(-1);
+    let mut max_reuse = base.and_then(|d| d.max_reuse).unwrap_or(-1);
+    let mut pool_low_conn = base.and_then(|d| d.pool_low_conn).unwrap_or(0);
+    let mut pool_purge_delay = base.and_then(|d| d.pool_purge_delay).unwrap_or(5000);
+    let mut check_port = base.and_then(|d| d.check_port);
+    let mut check_addr = base.and_then(|d| d.check_addr);
+    let mut observe = base.map(|d| d.observe).unwrap_or_default();
+    let mut error_limit = base.and_then(|d| d.error_limit).unwrap_or(10);
+    let mut on_error = base.map(|d| d.on_error).unwrap_or_default();
+    let mut check_proto = base.and_then(|d| d.check_proto);
+    let mut proto_h2 = base.is_some_and(|d| d.proto_h2);
+    let mut weight = base.and_then(|d| d.weight);
+    let mut backup = base.is_some_and(|d| d.backup);
+    let mut tfo = base.is_some_and(|d| d.tfo);
+    let mut cookie = base.and_then(|d| d.cookie.clone());
+    let mut redir = base.and_then(|d| d.redir.clone());
+    let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
+    let mut ssl = base.map(|d| d.ssl.clone()).unwrap_or_default();
+    let mut disabled = base.is_some_and(|d| d.disabled);
+    let mut on_marked_down_shutdown = base.is_some_and(|d| d.on_marked_down_shutdown);
+    let mut on_marked_up_shutdown_backup = base.is_some_and(|d| d.on_marked_up_shutdown_backup);
+    let mut track = base.and_then(|d| d.track.clone());
+    let mut init_state = base.map(|d| d.init_state).unwrap_or_default();
     // `srv_settings_cpy` copies `default-server`'s proxy and check mode (src/server.c).
-    let mut socks4 = default_server.and_then(|d| d.socks4);
-    let mut check_via_socks4 = default_server.is_some_and(|d| d.check_via_socks4);
+    let mut socks4 = base.and_then(|d| d.socks4);
+    let mut check_via_socks4 = base.is_some_and(|d| d.check_via_socks4);
     // `default-server` carries no address, so `HAProxy`'s `srv_parse_tcp_md5sig` stores
     // no key in the default-server (and nothing inherits one); a server's key comes
     // only from its own `tcp-md5sig`.
     let mut md5sig = None;
-    let mut agent = default_server.map(|d| d.agent.clone()).unwrap_or_default();
+    let mut agent = base.map(|d| d.agent.clone()).unwrap_or_default();
     let mut puid = 0u32;
     let index = u32::try_from(servers.len()).unwrap_or(u32::MAX);
     // `srv_check_health` of a server nothing checks: the last `rise` given (`srv_settings_cpy`
     // copies the one of `default-server`, `srv_parse_check_rise` sets it again), 0 when there
     // is none, and for a server `disabled` after it.
-    let mut health = if disabled { 0 } else { default_server.and_then(|d| d.rise).unwrap_or(0) };
+    let mut health = if disabled { 0 } else { base.and_then(|d| d.rise).unwrap_or(0) };
 
     // Every keyword HAProxy knows is either implemented here or listed, with what Alcyon
     // does about it, in `server_keywords.rs`. A keyword's argument is consumed with it.
-    let mut i = 3;
+    let mut i = match from {
+        ServerFrom::UnnamedDefault => 3,
+        ServerFrom::None | ServerFrom::Base(_) => 5,
+    };
     while i < tokens.len() {
         if let Some(last) = parse_server_ssl_keyword(&mut ssl, tokens, i, who)? {
             i = last + 1;
@@ -695,7 +845,9 @@ pub(crate) fn parse_server_template(
         line.push(tokens[3].clone());
         line.extend_from_slice(&tokens[rest.min(tokens.len())..]);
         let before = servers.len();
-        parse_server(servers, extras, default_server, proxy, &line, kw)?;
+        // The template stripped its own `from` (see above) and already reduced `default_server`
+        // to `None` for `from none`, so the per-server line starts at the usual keyword position.
+        parse_server(servers, extras, default_server, &ServerFrom::UnnamedDefault, proxy, &line, kw)?;
         if n == low && extras.names.last().is_some_and(|e| e.index as usize == before) {
             if let Some(e) = extras.names.last_mut() {
                 e.template = Some(prefix.as_str().into());
@@ -1159,7 +1311,18 @@ pub(crate) fn parse_default_server(
     kw: &Token,
 ) -> Result<(), ConfigError> {
     let mut cfg = def.take().unwrap_or_default();
-    let mut i = 1;
+    parse_default_server_settings(&mut cfg, tokens, 1, kw)?;
+    *def = Some(cfg);
+    Ok(())
+}
+
+/// The `default-server` settings, starting at `tokens[i]`.
+fn parse_default_server_settings(
+    cfg: &mut DefaultServerConfig,
+    tokens: &[Token],
+    mut i: usize,
+    kw: &Token,
+) -> Result<(), ConfigError> {
     while i < tokens.len() {
         if let Some(last) = parse_server_ssl_keyword(&mut cfg.ssl, tokens, i, None)? {
             i = last + 1;
@@ -1362,7 +1525,67 @@ pub(crate) fn parse_default_server(
         }
         i += 1;
     }
-    *def = Some(cfg);
+    Ok(())
+}
+
+/// A `default-server` line in a `backend` or `listen` section: the unnamed defaults, or a named
+/// one (`default-server name <n>`), each optionally starting from a target given by a positional
+/// `from` (`from none`, `from be:<be>` or `from srv:[<be>/]<n>`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_default_server_in_section(
+    section_name: &str,
+    default_server: &mut Option<DefaultServerConfig>,
+    named_default_servers: &mut std::collections::HashMap<String, DefaultServerConfig>,
+    servers: &[Server],
+    extras: &ServerExtras,
+    others: (&[BackendSection], &[ListenSection]),
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    let mut i = 1;
+    let named = if tokens.get(1).is_some_and(|t| t.text == "name") {
+        let name = server_kw_arg(tokens, 1, None, "expects a name as argument.")?.text.as_str().to_string();
+        i = 3;
+        Some(name)
+    } else {
+        None
+    };
+
+    // A positional `from` resets or copies the target before the settings are applied.
+    let from_base: Option<Option<DefaultServerConfig>> = if tokens.get(i).is_some_and(|t| t.text == "from") {
+        let Some(value) = tokens.get(i + 1).map(|t| t.text.as_str()) else {
+            return Err(ConfigError::new(kw.line, kw.col, "from: missing value."));
+        };
+        let scope = FromScope {
+            name: section_name,
+            servers,
+            extras,
+            named: named_default_servers,
+            default_server: default_server.as_ref(),
+            backends: others.0,
+            listens: others.1,
+        };
+        let base = resolve_from_value(value, &scope, kw)?;
+        i += 2;
+        if tokens.get(i).is_some_and(|t| t.text == "from") {
+            return Err(ConfigError::new(kw.line, kw.col, "'from' keyword can only be specified once."));
+        }
+        Some(base)
+    } else {
+        None
+    };
+
+    let target = match &named {
+        Some(name) => named_default_servers.entry(name.clone()).or_insert_with(DefaultServerConfig::default),
+        None => default_server.get_or_insert_with(DefaultServerConfig::default),
+    };
+    if let Some(base) = from_base {
+        *target = match base {
+            None => DefaultServerConfig::default(),
+            Some(cfg) => cfg,
+        };
+    }
+    parse_default_server_settings(target, tokens, i, kw)?;
     Ok(())
 }
 
@@ -1864,4 +2087,526 @@ fn parse_check_count(token: &Token, keyword: &str) -> Result<u32, ConfigError> {
         return Err(ConfigError::new(token.line, token.col, format!("'{keyword}' has to be > 0.")));
     }
     Ok(v)
+}
+
+/// Dynamic server keywords accepted by Alcyon (`add server help`).
+pub const DYNAMIC_SERVER_HELP_KEYWORDS: &[&str] = &[
+    "alpn",
+    "backup",
+    "ca-file",
+    "cookie",
+    "crl-file",
+    "crt",
+    "disabled",
+    "force-tlsv12",
+    "force-tlsv13",
+    "id",
+    "maxconn",
+    "maxqueue",
+    "no-backup",
+    "no-send-proxy",
+    "no-send-proxy-v2",
+    "no-sni-auto",
+    "no-ssl-reuse",
+    "no-sslv3",
+    "no-tfo",
+    "no-tlsv10",
+    "no-tlsv11",
+    "no-tlsv12",
+    "no-tlsv13",
+    "pool-low-conn",
+    "pool-max-conn",
+    "pool-purge-delay",
+    "proto",
+    "proxy-v2-options",
+    "send-proxy",
+    "send-proxy-v2",
+    "set-proxy-v2-tlv-fmt",
+    "sni",
+    "ssl",
+    "ssl-max-ver",
+    "ssl-min-ver",
+    "tfo",
+    "verify",
+    "verifyhost",
+    "weight",
+];
+
+/// Every `add server` keyword HAProxy 3.5-dev11 marks `dynamic_ok` (100 keywords), used for
+/// fuzzy `"did you mean ... maybe ?"` suggestions on unknown keywords.
+const HAPROXY_DYNAMIC_KEYWORDS: &[&str] = &[
+    "allow-0rtt", "alpn", "ca-file", "check-alpn", "check-sni", "check-ssl", "ciphers",
+    "ciphersuites", "client-sigalgs", "crl-file", "curves", "crt", "force-sslv3",
+    "force-tlsv10", "force-tlsv11", "force-tlsv12", "force-tlsv13", "ktls",
+    "no-check-sni-auto", "no-pha", "no-renegotiate", "no-sni-auto", "no-ssl-reuse",
+    "no-sslv3", "no-tlsv10", "no-tlsv11", "no-tlsv12", "no-tlsv13", "no-tls-tickets",
+    "npn", "pha", "renegotiate", "send-proxy-v2-ssl", "send-proxy-v2-ssl-cn", "sigalgs",
+    "sni", "ssl", "ssl-min-ver", "ssl-max-ver", "tls-tickets", "verify", "verifyhost",
+    "backup", "cookie", "disabled", "error-limit", "guid", "ws", "hash-key", "id",
+    "idle-ping", "init-state", "maxconn", "maxqueue", "minconn", "no-backup",
+    "http-hardening", "no-send-proxy", "no-send-proxy-v2", "no-tfo", "observe",
+    "on-error", "on-marked-down", "on-marked-up", "pool-conn-name", "pool-low-conn",
+    "pool-max-conn", "pool-purge-delay", "proto", "proxy-v2-options", "send-proxy",
+    "send-proxy-v2", "set-proxy-v2-tlv-fmt", "shard", "slowstart", "source",
+    "strict-maxconn", "tfo", "track", "usesrc", "weight", "healthcheck", "addr",
+    "agent-addr", "agent-check", "agent-inter", "agent-port", "agent-send", "check",
+    "check-pool-conn-name", "check-proto", "check-reuse-pool", "check-send-proxy",
+    "check-via-socks4", "rise", "fall", "inter", "fastinter", "downinter", "port",
+];
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn suggest_dynamic_keyword(word: &str) -> Option<&'static str> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for &cand in HAPROXY_DYNAMIC_KEYWORDS {
+        let d = edit_distance(word, cand);
+        if d <= 2 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, cand));
+        }
+    }
+    best.map(|(_, w)| w)
+}
+
+/// Parses `add server <be>/<srv> <addr>[:<port>] [params...]` without `default-server`
+/// inheritance (unless `from`, which is refused until T641).
+///
+/// `args` starts at `<srv>` (`args[0] = srv`, `args[1] = addr`, `args[2..] = keywords`).
+///
+/// # Errors
+/// Returns HAProxy-compatible CLI refusal messages on invalid arguments, refused options,
+/// or unknown keywords.
+#[allow(clippy::too_many_lines)]
+pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerExtras), String> {
+    if args.len() < 2 || args[0].is_empty() || args[1].is_empty() {
+        return Err("'server' expects <name> and <addr>[:<port>] as arguments.".to_string());
+    }
+    let srv_name = args[0];
+    if srv_name.contains('/') {
+        return Err(format!("character '/' is not permitted in server name '{srv_name}'."));
+    }
+    let tok = |text: &str| Token { text: text.to_string(), line: 1, col: 1 };
+    let addr_tok = tok(args[1]);
+    let (addr, is_quic, fqdn, port_ofst) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    if is_quic {
+        return Err("QUIC not supported for backend servers".to_string());
+    }
+    if let Some(name) = &fqdn {
+        if !address::dn_label_ok(name) {
+            return Err(format!("Can't create DNS resolution for server '{srv_name}'"));
+        }
+    }
+
+    let tokens: Vec<Token> = std::iter::once(tok("server"))
+        .chain(args.iter().map(|s| tok(s)))
+        .collect();
+    let kw_tok = tok("server");
+
+    let mut ssl = ServerSsl::default();
+    let mut ppv2_tlvs = Vec::new();
+    let mut maxconn = None;
+    let mut maxqueue = None;
+    let mut pool_max_conn = -1i32;
+    let mut pool_low_conn = 0u32;
+    let mut pool_purge_delay = 5000u32;
+    let mut proto_h2 = false;
+    let mut weight = None;
+    let mut backup = false;
+    let mut tfo = false;
+    let mut send_proxy = false;
+    let mut send_proxy_v2 = false;
+    let mut cookie = None;
+    let mut proxy_v2_options = 0u8;
+    let mut disabled = false;
+    let mut puid = 0u32;
+
+    let mut i = 3;
+    while i < tokens.len() {
+        let word = tokens[i].text.as_str();
+        // `from` is deferred until T641.
+        if word == "from" {
+            return Err("'from' is not yet supported for dynamic server (T641).".to_string());
+        }
+        // S5d keywords (check, agent-check, track and their parameters): refused in S5b.
+        if matches!(
+            word,
+            "track"
+                | "check"
+                | "addr"
+                | "port"
+                | "rise"
+                | "fall"
+                | "inter"
+                | "fastinter"
+                | "downinter"
+                | "check-proto"
+                | "check-ssl"
+                | "check-alpn"
+                | "check-sni"
+                | "no-check-sni-auto"
+                | "check-via-socks4"
+                | "check-send-proxy"
+                | "check-pool-conn-name"
+                | "check-reuse-pool"
+                | "agent-check"
+                | "agent-addr"
+                | "agent-inter"
+                | "agent-port"
+                | "agent-send"
+                | "observe"
+                | "error-limit"
+                | "on-error"
+                | "healthcheck"
+        ) {
+            return Err(format!("'{word}' is not yet supported for dynamic server"));
+        }
+        // HAProxy dynamic_ok keywords that Alcyon refuses (either unimplemented or cannot safely drop).
+        if matches!(
+            word,
+            "allow-0rtt"
+                | "ciphers"
+                | "ciphersuites"
+                | "client-sigalgs"
+                | "curves"
+                | "force-sslv3"
+                | "force-tlsv10"
+                | "force-tlsv11"
+                | "ktls"
+                | "no-pha"
+                | "no-renegotiate"
+                | "no-tls-tickets"
+                | "npn"
+                | "pha"
+                | "renegotiate"
+                | "send-proxy-v2-ssl"
+                | "send-proxy-v2-ssl-cn"
+                | "sigalgs"
+                | "tls-tickets"
+                | "guid"
+                | "ws"
+                | "hash-key"
+                | "idle-ping"
+                | "init-state"
+                | "minconn"
+                | "http-hardening"
+                | "on-marked-down"
+                | "on-marked-up"
+                | "pool-conn-name"
+                | "shard"
+                | "slowstart"
+                | "source"
+                | "strict-maxconn"
+                | "usesrc"
+        ) {
+            return Err(format!("'{word}' is not supported for dynamic server"));
+        }
+        // Non-dynamic HAProxy server keywords (not in `add server help`).
+        if matches!(
+            word,
+            "socks4"
+                | "resolvers"
+                | "enabled"
+                | "tcp-md5sig"
+                | "init-addr"
+                | "resolve-prefer"
+                | "resolve-net"
+                | "resolve-opts"
+                | "namespace"
+                | "non-stick"
+                | "redir"
+                | "cc"
+                | "tcp-ut"
+                | "log-bufsize"
+                | "log-proto"
+                | "max-reuse"
+                | "stick"
+                | "no-check"
+                | "no-ssl"
+                | "no-check-ssl"
+                | "no-check-reuse-pool"
+                | "no-check-send-proxy"
+                | "no-send-proxy-v2-ssl"
+                | "no-send-proxy-v2-ssl-cn"
+                | "sni-auto"
+                | "check-sni-auto"
+                | "no-agent-check"
+                | "ssl-reuse"
+        ) {
+            return Err(format!("'{word}' option is not accepted for dynamic server"));
+        }
+
+        if let Some(last) = parse_server_ssl_keyword(&mut ssl, &tokens, i, None).map_err(|e| e.message)? {
+            i = last + 1;
+            continue;
+        }
+
+        match word {
+            "send-proxy" => send_proxy = true,
+            "no-send-proxy" => send_proxy = false,
+            "send-proxy-v2" => send_proxy_v2 = true,
+            "no-send-proxy-v2" => send_proxy_v2 = false,
+            t if t.starts_with("set-proxy-v2-tlv-fmt") => {
+                let (id, fmt, consumed) = parse_ppv2_tlv_fmt(&tokens, i, None).map_err(|e| e.message)?;
+                ppv2_tlvs.push(ProxyV2Tlv { id, fmt });
+                if consumed {
+                    i += 1;
+                }
+            }
+            "weight" => {
+                let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
+                let w = server_keywords::atol(&arg.text);
+                if !(0..=256).contains(&w) {
+                    return Err(format!("weight of server {srv_name} is not within 0 and 256 ({w}).."));
+                }
+                weight = Some(u32::try_from(w).unwrap_or(256));
+                i += 1;
+            }
+            "maxconn" => {
+                if let Some(arg) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) {
+                    let mc = server_keywords::atol(&arg.text);
+                    maxconn = Some(if mc <= 0 { 0 } else { u32::try_from(mc).unwrap_or(u32::MAX) });
+                    i += 1;
+                } else {
+                    maxconn = Some(0);
+                }
+            }
+            "maxqueue" => {
+                let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
+                let mq = server_keywords::atol(&arg.text);
+                maxqueue = Some(if mq <= 0 { 0 } else { u32::try_from(mq).unwrap_or(u32::MAX) });
+                i += 1;
+            }
+            "pool-max-conn" => {
+                pool_max_conn = parse_pool_max_conn(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "pool-low-conn" => {
+                pool_low_conn = parse_pool_low_conn(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "pool-purge-delay" => {
+                pool_purge_delay = parse_pool_purge_delay(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
+            "proto" => {
+                proto_h2 = parse_server_proto(&tokens, i, None).map_err(|e| e.message)? == "h2";
+                i += 1;
+            }
+            "cookie" => {
+                cookie = Some(server_kw_arg(&tokens, i, None, "expects <value> as argument..").map_err(|e| e.message)?.text.clone());
+                i += 1;
+            }
+            "proxy-v2-options" => {
+                i += 1;
+                proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), &kw_tok).map_err(|e| e.message)?;
+            }
+            "id" => {
+                let arg = server_kw_arg(&tokens, i, None, "expects an integer argument").map_err(|e| e.message)?;
+                let digits: String = arg.text.chars().take_while(char::is_ascii_digit).collect();
+                let value = digits.parse::<u64>().unwrap_or(0);
+                let Some(id) = u32::try_from(value).ok().filter(|&v| v >= 1) else {
+                    return Err("'id' : custom id has to be between 1 and 4294967295..".to_string());
+                };
+                puid = id;
+                i += 1;
+            }
+            "tfo" => tfo = true,
+            "no-tfo" => tfo = false,
+            "backup" => backup = true,
+            "no-backup" => backup = false,
+            "disabled" => disabled = true,
+            other => {
+                return Err(match suggest_dynamic_keyword(other) {
+                    Some(best) => format!("unknown keyword '{other}'; did you mean '{best}' maybe ?"),
+                    None => format!("unknown keyword '{other}'."),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    let mut extras = ServerExtras::default();
+    if let Some(prefix) = validate_server_ssl(&ssl, None, &kw_tok, None).map_err(|e| e.message)? {
+        extras.no_ca.push(crate::ast::NoCa {
+            line: 1,
+            col: 1,
+            prefix,
+            explicit: ssl.verify == Some(SslVerify::Required),
+        });
+    }
+    if let Some(mq) = maxqueue {
+        if mq > 0 {
+            extras.maxqueue.push((0, mq));
+        }
+    }
+    if puid != 0 {
+        extras.puid.push((0, puid));
+    }
+    if !ppv2_tlvs.is_empty() {
+        extras.ppv2_tlvs.push((0, ppv2_tlvs));
+    }
+    if let Some(name) = fqdn {
+        extras.names.push(crate::ast::ServerName {
+            index: 0,
+            line: 1,
+            fqdn: name.into_boxed_str(),
+            init_addr: crate::ast::InitAddr::default(),
+            unresolved: false,
+            resolvers: None,
+            resolve: crate::ast::ResolveOpts::default(),
+            last_addr: None,
+            fqdn_changed: false,
+            template: None,
+        });
+    }
+
+    let pool = crate::ast::server::ServerPool {
+        max_conn: pool_max_conn,
+        low_conn: pool_low_conn,
+        purge_delay: pool_purge_delay,
+        ..crate::ast::server::ServerPool::default()
+    };
+    let server = Server {
+        check_port: None,
+        check_proto: None,
+        proto_h2,
+        ssl: (ssl != ServerSsl::default()).then(|| Box::new(ssl)),
+        proxy_v2_options,
+        id: srv_name.to_string(),
+        addr,
+        check: false,
+        inter: None,
+        fall: None,
+        rise: None,
+        send_proxy,
+        send_proxy_v2,
+        weight,
+        maxconn,
+        pool: (pool != crate::ast::server::ServerPool::default()).then(|| Box::new(pool)),
+        backup,
+        tfo,
+        cookie: cookie.map(String::into_boxed_str),
+        disabled,
+        track: None,
+        // Not in the dynamic keyword table: an added server never has them.
+        check_send_proxy: false,
+        on_marked_down_shutdown: false,
+        on_marked_up_shutdown_backup: false,
+        init_state: crate::ast::server::InitState::None,
+    };
+    if port_ofst != 0 {
+        extras.port_ofst.push((0, port_ofst));
+    }
+    Ok((server, extras))
+}
+
+#[cfg(test)]
+mod dynamic_server_tests {
+    use super::parse_dynamic_server;
+
+    #[test]
+    fn parse_dynamic_server_accepts_and_refuses_expected_keywords() {
+        let (srv, extras) = parse_dynamic_server(
+            "be",
+            &["s1", "127.0.0.1:8080", "weight", "10", "id", "42", "backup", "maxconn", "64"],
+        )
+        .expect("valid dynamic server");
+        assert_eq!(srv.id, "s1");
+        assert_eq!(srv.weight, Some(10));
+        assert_eq!(srv.maxconn, Some(64));
+        assert!(srv.backup);
+        assert_eq!(extras.puid, vec![(0, 42)]);
+
+        let (ssl_srv, _) =
+            parse_dynamic_server("be", &["s2", "127.0.0.1:8443", "ssl", "verify", "none"])
+                .expect("ssl verify none");
+        assert!(ssl_srv.ssl.is_some());
+
+        for bad in [
+            vec!["s3", "127.0.0.1:8080", "check"],
+            vec!["s3", "127.0.0.1:8080", "track", "be/s1"],
+            vec!["s3", "127.0.0.1:8080", "agent-check"],
+        ] {
+            let err = parse_dynamic_server("be", &bad).unwrap_err();
+            assert!(err.contains("is not yet supported for dynamic server"), "expected S5d deferral, got: {err}");
+        }
+
+        let err_from = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "from", "tmpl"]).unwrap_err();
+        assert!(err_from.contains("'from'"), "unexpected error: {err_from}");
+
+        let err_nodyn = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "init-addr", "none"]).unwrap_err();
+        assert!(err_nodyn.contains("option is not accepted for dynamic server"), "unexpected error: {err_nodyn}");
+
+        let err_unk = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "weigth", "5"]).unwrap_err();
+        assert!(err_unk.contains("did you mean 'weight' maybe ?"), "unexpected error: {err_unk}");
+
+        let err_w = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "weight", "257"]).unwrap_err();
+        assert!(err_w.contains("is not within 0 and 256"), "unexpected error: {err_w}");
+
+        let err_quic = parse_dynamic_server("be", &["s3", "quic4@127.0.0.1:443"]).unwrap_err();
+        assert!(err_quic.contains("QUIC"), "unexpected error: {err_quic}");
+
+        let err_fqdn = parse_dynamic_server("be", &["s3", "bad..host:8080"]).unwrap_err();
+        assert!(err_fqdn.contains("DNS resolution"), "unexpected error: {err_fqdn}");
+
+        let err_id0 = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "id", "0"]).unwrap_err();
+        assert!(err_id0.contains("custom id"), "unexpected error: {err_id0}");
+
+        let err_nomatch = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "zzzzzzzzzz"]).unwrap_err();
+        assert_eq!(err_nomatch, "unknown keyword 'zzzzzzzzzz'.");
+
+        let (full, full_ex) = parse_dynamic_server(
+            "be",
+            &[
+                "s_full",
+                "example.com:8080",
+                "send-proxy",
+                "no-send-proxy",
+                "send-proxy-v2",
+                "no-send-proxy-v2",
+                "set-proxy-v2-tlv-fmt(0x20)",
+                "%[src]",
+                "maxqueue",
+                "16",
+                "pool-max-conn",
+                "32",
+                "pool-low-conn",
+                "4",
+                "pool-purge-delay",
+                "10s",
+                "proto",
+                "h2",
+                "cookie",
+                "c1",
+                "proxy-v2-options",
+                "unique-id",
+                "tfo",
+                "no-tfo",
+                "backup",
+                "no-backup",
+                "disabled",
+                "maxconn",
+            ],
+        )
+        .expect("full dynamic server");
+        assert!(full.proto_h2 && full.proxy_v2_options & crate::ast::server::PPV2_UNIQUE_ID != 0 && full.disabled);
+        assert!(!full.send_proxy && !full.send_proxy_v2 && !full.tfo && !full.backup);
+        assert_eq!(full.maxconn, Some(0));
+        assert_eq!(full.cookie.as_deref(), Some("c1"));
+        assert_eq!(full_ex.maxqueue, vec![(0, 16)]);
+        assert_eq!(full_ex.ppv2_tlvs.len(), 1);
+        assert_eq!(full_ex.names[0].fqdn.as_ref(), "example.com");
+    }
 }

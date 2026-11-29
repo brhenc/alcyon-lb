@@ -65,9 +65,9 @@ echo "perfbase: binary $BIN"
   flock -x 8
   if [ ! -s "$JSON" ]; then
     if [ -n "${ALCYON_PERFBASE_MEASURE_CMD:-}" ]; then
-      "$HERE/slot.sh" --wait -- bash -c "$ALCYON_PERFBASE_MEASURE_CMD" _ "$BIN" "$SHA" "$JSON.tmp" || exit 1
+      "$HERE/slot.sh" --wait -- bash -c "$ALCYON_PERFBASE_MEASURE_CMD" _ "$BIN" "$SHA" "$JSON.tmp" || { rm -f "$JSON.tmp"; exit 1; }
     else
-      "$HERE/slot.sh" --wait -- bash "$HERE/perfbase_measure.sh" "$BIN" "$SHA" "$JSON.tmp" || exit 1
+      "$HERE/slot.sh" --wait -- bash "$HERE/perfbase_measure.sh" "$BIN" "$SHA" "$JSON.tmp" || { rm -f "$JSON.tmp"; exit 1; }
     fi
     mv "$JSON.tmp" "$JSON"
   fi
@@ -76,7 +76,10 @@ echo "perfbase: $JSON"
 python3 - "$JSON" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-print(f"{'scenario':<16}{'user':>10}{'kernel':>10}{'total':>10}  ins/req (min total of {d.get('rounds','?')})")
+mode = "min of" if any(r.get("kernel") is None for r in d["rows"]) else "min total of"
+print(f"{'scenario':<16}{'user':>10}{'kernel':>10}{'total':>10}  ins/req ({mode} {d.get('rounds','?')})")
 for r in d["rows"]:
-    print(f"{r['scenario']:<16}{r['user']:>10}{r['kernel']:>10}{r['total']:>10}")
+    k = "n/a" if r.get("kernel") is None else r["kernel"]
+    tot = "n/a" if r.get("total") is None else r["total"]
+    print(f"{r['scenario']:<16}{r['user']:>10}{k:>10}{tot:>10}")
 PY

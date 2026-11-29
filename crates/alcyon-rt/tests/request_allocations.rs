@@ -1746,3 +1746,235 @@ fn cookie_persistence_allocates_nothing_per_request() {
         assert_eq!(*n, baseline, "row {name} allocated {n} times on a keep-alive request, {baseline} without a cookie line");
     }
 }
+
+/// T637 S5b: 100 requests vs 1,100 requests to a dynamically added and enabled server allocate
+/// the same per request (zero unbounded growth on added server slots).
+#[test]
+fn added_enabled_server_100_vs_1100_requests_allocation_parity() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let (srv_listener, srv_addr) = loopback0();
+    let fe_addr = common::reserve_addr();
+    let running = Arc::new(AtomicBool::new(true));
+    let be = start_keepalive_backend(srv_listener, Arc::clone(&running), PLAIN_RSP);
+
+    let dir = std::env::temp_dir().join(format!("reqalloc-addsrv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("cli.sock");
+    let cfg_str = format!(
+        "defaults\n  mode http\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend fe_http\n  bind {fe_addr}\n  default_backend be_http\n\
+         backend be_http\n  balance roundrobin\n  server s1 127.0.0.1:1 disabled\n"
+    );
+    let config = alcyon_config::parse_str(&cfg_str).expect("parse");
+    let mut engine = Engine::new(&config, 64).expect("Engine::new");
+    engine.bind_cli_socket(&sock).expect("bind cli socket");
+
+    let send_cli = |engine: &mut Engine, cmd: &str| -> String {
+        use std::os::unix::net::UnixStream;
+        let mut s = UnixStream::connect(&sock).expect("cli connect");
+        s.set_nonblocking(true).unwrap();
+        s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let _ = engine.run_once();
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    assert_eq!(send_cli(&mut engine, &format!("add server be_http/s_dyn {srv_addr}")), "New server registered.\n\n");
+    assert_eq!(send_cli(&mut engine, "enable server be_http/s_dyn"), "\n");
+
+    let mut client = TcpStream::connect(fe_addr).expect("connect to frontend");
+    client.set_nonblocking(true).expect("set_nonblocking");
+    for _ in 0..3 {
+        drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+    }
+
+    let b100 = alcyon_alloc::alloc_counters();
+    for _ in 0..100 {
+        drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+    }
+    let a100 = b100.diff(&alcyon_alloc::alloc_counters());
+
+    let b1100 = alcyon_alloc::alloc_counters();
+    for _ in 0..1100 {
+        drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+    }
+    let a1100 = b1100.diff(&alcyon_alloc::alloc_counters());
+
+    println!(
+        "[MEASUREMENT T637 S5b] added+enabled server keep-alive allocations: 100 requests {}, 1100 requests {}",
+        a100.alloc_count, a1100.alloc_count
+    );
+    assert_eq!(
+        a1100.alloc_count, a100.alloc_count,
+        "1000 more requests through added+enabled server made {} more allocations",
+        a1100.alloc_count as i64 - a100.alloc_count as i64
+    );
+
+    drop(client);
+    for _ in 0..5 {
+        let _ = engine.run_once();
+    }
+    running.store(false, Ordering::Relaxed);
+    let _ = be.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T637 S5c: `hash_pick_locks_on_this_thread` stays at 1 per generation change (`enable`,
+/// `set weight`, `disable`), and 0 on steady-state requests or `add` in maintenance, for
+/// `balance uri` + `hash-type consistent` and `balance source` + `hash-type consistent`.
+#[cfg(debug_assertions)]
+#[test]
+fn hash_picks_on_added_server_take_one_lock_per_generation_change() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    for (name, bal) in [
+        ("balance uri consistent", "  balance uri\n  hash-type consistent\n"),
+        ("balance source consistent", "  balance source\n  hash-type consistent\n"),
+    ] {
+        let (srv_listener, srv_addr) = loopback0();
+        let (dyn_listener, dyn_addr) = loopback0();
+        let fe_addr = common::reserve_addr();
+        let running = Arc::new(AtomicBool::new(true));
+        let be1 = start_keepalive_backend(srv_listener, Arc::clone(&running), PLAIN_RSP);
+        let be2 = start_keepalive_backend(dyn_listener, Arc::clone(&running), PLAIN_RSP);
+
+        let dir = std::env::temp_dir().join(format!("reqalloc-hashgen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("cli.sock");
+        let cfg_str = format!(
+            "defaults\n  mode http\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+             frontend fe_http\n  bind {fe_addr}\n  default_backend be_http\n\
+             backend be_http\n{bal}  server s1 {srv_addr}\n"
+        );
+        let config = alcyon_config::parse_str(&cfg_str).expect("parse");
+        let mut engine = Engine::new(&config, 64).expect("Engine::new");
+        engine.bind_cli_socket(&sock).expect("bind cli socket");
+
+        let send_cli = |engine: &mut Engine, cmd: &str| -> String {
+            use std::os::unix::net::UnixStream;
+            let mut s = UnixStream::connect(&sock).expect("cli connect");
+            s.set_nonblocking(true).unwrap();
+            s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+            let mut out = Vec::new();
+            let mut buf = [0u8; 512];
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                let _ = engine.run_once();
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(_) => thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        let mut client = TcpStream::connect(fe_addr).expect("connect to frontend");
+        client.set_nonblocking(true).expect("set_nonblocking");
+        // Initial warm-up builds generation 0 (1 lock).
+        for _ in 0..5 {
+            drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+        }
+
+        // `add server` starts in Maint -> 0 generation bumps -> 0 locks over 20 requests.
+        assert_eq!(send_cli(&mut engine, &format!("add server be_http/s_dyn {dyn_addr}")), "New server registered.\n\n");
+        let l0 = alcyon_rt::lb::hash_pick_locks_on_this_thread();
+        for _ in 0..20 {
+            drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+        }
+        assert_eq!(alcyon_rt::lb::hash_pick_locks_on_this_thread() - l0, 0, "{name}: add in maint must take 0 locks");
+
+        // Each generation change (enable, set weight, disable) takes exactly 1 lock across 20 requests.
+        for (step, cmd) in [
+            ("enable", "enable server be_http/s_dyn"),
+            ("weight", "set server be_http/s_dyn weight 3"),
+            ("disable", "disable server be_http/s_dyn"),
+        ] {
+            assert_eq!(send_cli(&mut engine, cmd), "\n");
+            let before = alcyon_rt::lb::hash_pick_locks_on_this_thread();
+            for _ in 0..20 {
+                drive_request_expecting(&mut client, &mut engine, b"HTTP/1.1 200", b"\r\n\r\nok");
+            }
+            let got = alcyon_rt::lb::hash_pick_locks_on_this_thread() - before;
+            assert_eq!(got, 1, "{name} ({step}): expected exactly 1 lock per generation change, got {got}");
+        }
+
+        drop(client);
+        for _ in 0..5 {
+            let _ = engine.run_once();
+        }
+        running.store(false, Ordering::Relaxed);
+        let _ = be1.join();
+        let _ = be2.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// T662: map lookups (`map_ip`, `map_str`, with and without a hit) allocate nothing on a
+/// steady-state keep-alive request.
+#[test]
+fn map_lookup_allocates_nothing_per_request() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let write_map = |name: &str, body: &str| {
+        let p = dir.join(format!("alcyon-t662-{pid}-{name}"));
+        std::fs::write(&p, body).expect("write map");
+        p.display().to_string()
+    };
+    let ip_hit = write_map("ip_hit.map", "127.0.0.0/8 local\n10.0.0.0/8 ten\n");
+    let ip_miss = write_map("ip_miss.map", "10.0.0.0/8 ten\n");
+    let str_hit = write_map("str_hit.map", "/api/test api\n/other other\n");
+    let str_miss = write_map("str_miss.map", "/other other\n");
+
+    let run = |rules: &str| keepalive_run(rules, PLAIN_RSP, 100, b"HTTP/1.1 200", b"\r\n\r\nok");
+    let (none, none_realloc, _) = run("");
+    let rows = [
+        ("map_ip", format!("  http-request set-header X %[src,map_ip({ip_hit})]\n  http-request deny status 403 unless {{ req.hdr(X) -m str local }}\n")),
+        ("map_str", format!("  http-request set-header X %[path,map_str({str_hit})]\n  http-request deny status 403 unless {{ req.hdr(X) -m str api }}\n")),
+        ("map_ip_default", format!("  http-request set-header X %[src,map_ip({ip_miss},fallback)]\n  http-request deny status 403 unless {{ req.hdr(X) -m str fallback }}\n")),
+        ("map_str_default", format!("  http-request set-header X %[path,map_str({str_miss},fallback)]\n  http-request deny status 403 unless {{ req.hdr(X) -m str fallback }}\n")),
+    ];
+    let mut got = Vec::new();
+    for (name, rules) in &rows {
+        let (allocs, reallocs, _) = run(rules);
+        got.push((*name, allocs, reallocs));
+    }
+    println!("[MEASUREMENT T662] 100 keep-alive requests: baseline ({none}, {none_realloc}), {got:?}");
+    for (name, allocs, reallocs) in got {
+        assert_eq!(
+            (allocs, reallocs),
+            (none, none_realloc),
+            "{name} allocated ({allocs}, {reallocs}) over 100 requests, baseline ({none}, {none_realloc})"
+        );
+    }
+}
+
+/// T653 item 1: a frontend with `http-response do-log` and `http-after-response do-log`
+/// allocates nothing per steady-state keep-alive request (`DO_LOG_POINTS` pool).
+#[test]
+fn a_request_with_response_do_log_allocates_nothing() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fe = "  log-format \"%ST %[var(txn.x)]\"\n  \
+              http-response do-log\n  \
+              http-response set-var(txn.x) int(42)\n  \
+              http-after-response do-log\n";
+    let (few, lines) = logged_proxied_allocations(100, fe);
+    let (many, _) = logged_proxied_allocations(1100, fe);
+    println!("[MEASUREMENT T653 1] response do-log allocations: 100 requests {few}, 1100 requests {many}");
+    assert!(lines > 0, "no log line arrived");
+    assert_eq!(many, few, "1000 more response do-log requests made {} more allocations", many.abs_diff(few));
+}
+

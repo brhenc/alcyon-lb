@@ -922,7 +922,12 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     r.set("dresp", proxy.stats.iter().map(|s| s.denied_resp.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("dcon", proxy.stats.iter().map(|s| s.denied_conn.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("ereq", n.ereq);
-    r.set("status", "OPEN");
+    // `disable frontend` (`PAUSED`) and `shutdown frontend` (`STOP`); a frontend starts open.
+    r.set("status", match proxy.frontend_state.state() {
+        crate::engine::FrontendState::PAUSED => "PAUSED",
+        crate::engine::FrontendState::STOPPED => "STOP",
+        _ => "OPEN",
+    });
     r.set("pid", PROCESS_NUM);
     r.set("iid", iid);
     r.set("sid", 0);
@@ -1109,8 +1114,7 @@ pub(crate) fn write_server_row(
     let mut r = StatRow::new();
     r.set("pxname", &proxy.name);
     r.set("svname", srv_name);
-    let pc = proxy.ids.tc.get();
-    let c = pc.and_then(|p| p.srv.get(s_idx)).unwrap_or(&EMPTY);
+    let c = proxy.srv_counters_if_init(s_idx).unwrap_or(&EMPTY);
     let n = crate::statcnt::snapshot(proxy, crate::statcnt::SRV + s_idx);
     r.set("qcur", 0);
     r.set("qmax", 0);
@@ -1143,7 +1147,7 @@ pub(crate) fn write_server_row(
         r.set("chkdown", chkdown);
         r.set("downtime", c.downtime_secs());
     }
-    if let Some(slot) = proxy.ids.srv.observe_slot(s_idx) {
+    if let Some(slot) = proxy.srv_set().observe_slot(s_idx) {
         r.set("hanafail", slot.failed_hana.load(std::sync::atomic::Ordering::Relaxed));
     }
     r.set("pid", PROCESS_NUM);
@@ -1215,7 +1219,7 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     let scur: u32 = (0..proxy.srv_set().len()).map(|i| proxy.srv_set().at(i).map_or(0, |s| s.actconn())).sum();
     // `show_stats_line`: the backend is `DOWN` when it holds servers yet none is usable
     // (`lbprm.tot_weight == 0`), whatever the state change that got it there.
-    let be_down = !proxy.srv_set().is_empty() && act + bck == 0;
+    let be_down = proxy.srv_set().listing_len() > 0 && act + bck == 0;
     let mut r = StatRow::new();
     r.set("pxname", &proxy.name);
     r.set("svname", "BACKEND");
@@ -1484,17 +1488,17 @@ impl StatCursor {
                 }
                 ST_SERVERS => {
                     let p = &proxies[i];
-                    let s = self.s as usize;
-                    if !self.type_wanted(2) || s >= p.srv_set().len() {
+                    let pos = self.s as usize;
+                    let srv = if self.type_wanted(2) {
+                        p.srv_set().listing_slot(pos).filter(|&s| p.srv_set().at(s).is_some())
+                    } else {
+                        None
+                    };
+                    let Some(s) = srv else {
                         self.step = ST_BACKEND;
                         continue;
-                    }
+                    };
                     self.s += 1;
-                    // T637 S4: a deleted slot (its name is `""`) is no server: no row, as in
-                    // HAProxy, where `srv_unregister` took it out of the listings.
-                    if p.srv_set().at(s).is_none() {
-                        continue;
-                    }
                     let sid = p.server_puid(s);
                     if self.sid.is_some_and(|f| f != -1 && u32::try_from(f).ok() != Some(sid)) {
                         continue;
@@ -1609,6 +1613,7 @@ mod tests {
             name: "test_proxy".into(),
             has_frontend: true,
             has_backend: true,
+            frontend_state: crate::engine::FrontendState::default(),
             addr,
             mode: Mode::Tcp,
             timeouts: Timeouts::default(),
@@ -1660,10 +1665,19 @@ mod tests {
             hash_preserve_affinity: alcyon_config::HashPreserveAffinity::default(),
             chash: std::sync::Arc::default(),
             fwrr: std::sync::Arc::default(),
+            clitcpka: false,
+            clitcpka_cnt: 0,
+            clitcpka_idle: 0,
+            clitcpka_intvl: 0,
+            srvtcpka: false,
+            srvtcpka_cnt: 0,
+            srvtcpka_idle: 0,
+            srvtcpka_intvl: 0,
             log_format: None,
             extra_log: None,
             dont_log_null: false,
             ignore_probes: false,
+            disable_h2_upgrade: false,
             log_opts: 0,
             log_steps: None,
             any_log_profile: false,

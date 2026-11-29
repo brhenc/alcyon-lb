@@ -417,14 +417,15 @@ only its own option, with HAProxy's message for any other word. An unknown norma
 refused, as HAProxy does. Alcyon does not yet require `expose-experimental-directives` for
 `normalize-uri` (HAProxy 3.5 does).
 
-## `listen()` backlog: the `bind` option `maxconn` is refused (T360)
+## `listen()` backlog: the `bind` option `maxconn` (T360)
 
 The backlog of a bind follows HAProxy's `listener_backlog()`: the bind's `backlog`, else the
-proxy's `backlog` (frontend, listen or defaults), else the proxy's `maxconn` (the global one
-when the proxy sets none), else 1024, capped by `net.core.somaxconn`. The one step Alcyon does
-not have is the `bind` option `maxconn` (between the proxy's `backlog` and its `maxconn`
-in HAProxy): `bind ... maxconn N` is refused at load, as before. A socket handed over by a
-reload keeps the backlog it was bound with, as in HAProxy.
+proxy's `backlog` (frontend, listen or defaults), else the bind's `maxconn` (the `bind ... maxconn`
+keyword, between the proxy's `backlog` and its `maxconn`), else the proxy's `maxconn` (the global
+one when the proxy sets none), else 1024, capped by `net.core.somaxconn`. `bind ... maxconn N` is
+the listener's concurrent-connection cap (`0` is unlimited); a listener at its cap stops accepting
+until an active connection on that bind closes, without pausing the other binds of the same
+frontend. A socket handed over by a reload keeps the backlog it was bound with, as in HAProxy.
 
 ## `tune.alcyon.zero-buffers on|off`: an Alcyon-only global keyword (T437 5b)
 
@@ -937,8 +938,38 @@ appendix A.3.
 `del backend` (T637 S6a) runs `be_check_for_deletion`'s refusals in HAProxy's order, except
 "Only TCP or HTTP proxies can be removed at runtime.": HAProxy 3.5 has no other backend mode
 that loads (`mode health` is refused at load, `mode log` is refused by Alcyon), so there is no
-backend that would get that answer. A second `del server` or `del backend` issued while one is
-in flight waits for it, as in HAProxy, where a change runs with the other threads isolated.
+backend that would get that answer. A second `del server`, `add server`, or `del backend` issued
+while one is in flight waits for it, as in HAProxy, where a change runs with the other threads
+isolated.
+
+## `add server` dynamic keywords (T637 S5b)
+
+`add server <be>/<srv> <addr>[:<port>] [params...]` accepts the subset of HAProxy's `add server`
+keywords (`dynamic_ok`) that Alcyon implements in S5b (39 keywords: `alpn`, `backup`, `ca-file`,
+`cookie`, `crl-file`, `crt`, `disabled`, `force-tlsv12`, `force-tlsv13`, `id`, `maxconn`,
+`maxqueue`, `no-backup`, `no-send-proxy`, `no-send-proxy-v2`, `no-sni-auto`, `no-ssl-reuse`,
+`no-sslv3`, `no-tfo`, `no-tlsv10`, `no-tlsv11`, `no-tlsv12`, `no-tlsv13`, `pool-low-conn`,
+`pool-max-conn`, `pool-purge-delay`, `proto`, `proxy-v2-options`, `send-proxy`, `send-proxy-v2`,
+`set-proxy-v2-tlv-fmt`, `sni`, `ssl`, `ssl-max-ver`, `ssl-min-ver`, `tfo`, `verify`, `verifyhost`,
+`weight`), and refuses every other HAProxy `add server` keyword rather than parsing and silently
+dropping it:
+
+* **Deferred to S5d (`check`, `agent-check`, `track`, and parameters)**: `addr`, `agent-addr`,
+  `agent-check`, `agent-inter`, `agent-port`, `agent-send`, `check`, `check-alpn`,
+  `check-pool-conn-name`, `check-proto`, `check-reuse-pool`, `check-send-proxy`, `check-sni`,
+  `check-ssl`, `check-via-socks4`, `downinter`, `error-limit`, `fall`, `fastinter`, `healthcheck`,
+  `inter`, `no-check-sni-auto`, `observe`, `on-error`, `port`, `rise`, `track`.
+* **Deferred to T641**: `from`.
+* **Refused (not implemented or no rustls equivalent)**: `allow-0rtt`, `ciphers`, `ciphersuites`,
+  `client-sigalgs`, `curves`, `force-sslv3`, `force-tlsv10`, `force-tlsv11`, `guid`, `hash-key`,
+  `http-hardening`, `idle-ping`, `init-state`, `ktls`, `minconn`, `no-pha`, `no-renegotiate`,
+  `no-tls-tickets`, `npn`, `on-marked-down`, `on-marked-up`, `pha`, `pool-conn-name`,
+  `renegotiate`, `send-proxy-v2-ssl`, `send-proxy-v2-ssl-cn`, `shard`, `sigalgs`, `slowstart`,
+  `source`, `strict-maxconn`, `tls-tickets`, `usesrc`, `ws`.
+* **Non-dynamic server options** (not in HAProxy's `add server help`, e.g. `socks4`, `resolvers`,
+  `enabled`, `tcp-md5sig`, `init-addr`, `resolve-*`, `namespace`, `non-stick`, `redir`, `cc`,
+  `tcp-ut`, `log-*`, `max-reuse`, `stick`, `no-check*`, `no-ssl`, `sni-auto`, `ssl-reuse`,
+  `no-agent-check`) are refused with `'<kw>' option is not accepted for dynamic server`.
 
 ## `maxcomprate` and `set rate-limit http-compression`: refused, no HTTP compression
 

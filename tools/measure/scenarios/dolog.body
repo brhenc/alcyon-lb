@@ -1,0 +1,17 @@
+global
+    nbthread 1
+defaults
+    mode http
+    timeout client 10s
+    timeout server 10s
+    timeout connect 5s
+frontend fe
+    bind 127.0.0.1:@FE@
+    log 127.0.0.1:@TP@ local0
+    log-format "%ST %[var(txn.x)]"
+    http-response do-log
+    http-response set-var(txn.x) str(b)
+    http-after-response do-log
+    default_backend be
+backend be
+    server s1 127.0.0.1:@BE@

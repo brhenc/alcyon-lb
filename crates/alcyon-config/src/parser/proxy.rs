@@ -63,6 +63,14 @@ pub(crate) fn parse_listen_header(
     Ok(ListenSection {
         httpchk: defaults.and_then(|d| d.httpchk.clone()),
         httpchk_own: false,
+        clitcpka: defaults.is_some_and(|d| d.clitcpka),
+        clitcpka_cnt: defaults.map_or(0, |d| d.clitcpka_cnt),
+        clitcpka_idle: defaults.map_or(0, |d| d.clitcpka_idle),
+        clitcpka_intvl: defaults.map_or(0, |d| d.clitcpka_intvl),
+        srvtcpka: defaults.is_some_and(|d| d.srvtcpka),
+        srvtcpka_cnt: defaults.map_or(0, |d| d.srvtcpka_cnt),
+        srvtcpka_idle: defaults.map_or(0, |d| d.srvtcpka_idle),
+        srvtcpka_intvl: defaults.map_or(0, |d| d.srvtcpka_intvl),
         proto_check: defaults.and_then(|d| d.proto_check.clone()),
         http_checks: defaults.map_or_else(Vec::new, |d| d.http_checks.clone()),
         http_check_own: false,
@@ -77,6 +85,7 @@ pub(crate) fn parse_listen_header(
         id: None,
         description: None,
         cookie: defaults.and_then(|d| d.cookie.clone()),
+        persist_rules: Vec::new(),
         contimeout: timeouts.connect,
         clitimeout: timeouts.client,
         srvtimeout: timeouts.server,
@@ -94,6 +103,7 @@ pub(crate) fn parse_listen_header(
         use_servers: Vec::new(),
         servers: Vec::new(),
         server_extras: ServerExtras::default(),
+        named_default_servers: std::collections::HashMap::new(),
         logs: defaults.map_or_else(Vec::new, |d| d.logs.clone()),
         log_tag: defaults.and_then(|d| d.log_tag.clone()),
         log_global: defaults.map_or(false, |d| d.log_global),
@@ -116,6 +126,7 @@ pub(crate) fn parse_listen_header(
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
+        disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         cliexp: Vec::new(),
         srvexp: Vec::new(),
@@ -191,6 +202,10 @@ pub(crate) fn parse_frontend_header(
 
     Ok(FrontendSection {
         name: id,
+        clitcpka: defaults.is_some_and(|d| d.clitcpka),
+        clitcpka_cnt: defaults.map_or(0, |d| d.clitcpka_cnt),
+        clitcpka_idle: defaults.map_or(0, |d| d.clitcpka_idle),
+        clitcpka_intvl: defaults.map_or(0, |d| d.clitcpka_intvl),
         bind: None,
         binds: Vec::new(),
         mode,
@@ -226,6 +241,7 @@ pub(crate) fn parse_frontend_header(
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
+        disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         stick_table: None,
@@ -285,6 +301,10 @@ pub(crate) fn parse_backend_header(
     Ok(BackendSection {
         httpchk: defaults.and_then(|d| d.httpchk.clone()),
         httpchk_own: false,
+        srvtcpka: defaults.is_some_and(|d| d.srvtcpka),
+        srvtcpka_cnt: defaults.map_or(0, |d| d.srvtcpka_cnt),
+        srvtcpka_idle: defaults.map_or(0, |d| d.srvtcpka_idle),
+        srvtcpka_intvl: defaults.map_or(0, |d| d.srvtcpka_intvl),
         proto_check: defaults.and_then(|d| d.proto_check.clone()),
         http_checks: defaults.map_or_else(Vec::new, |d| d.http_checks.clone()),
         http_check_own: false,
@@ -314,6 +334,7 @@ pub(crate) fn parse_backend_header(
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
         balance_set: defaults.is_some_and(|d| d.balance.is_some()),
         cookie: defaults.and_then(|d| d.cookie.clone()),
+        persist_rules: Vec::new(),
         contimeout: timeouts.connect,
         srvtimeout: timeouts.server,
         timeouts,
@@ -328,6 +349,7 @@ pub(crate) fn parse_backend_header(
         use_servers: Vec::new(),
         servers: Vec::new(),
         server_extras: ServerExtras::default(),
+        named_default_servers: std::collections::HashMap::new(),
         srvexp: Vec::new(),
         acls: Vec::new(),
         stick_table: None,
@@ -374,6 +396,7 @@ pub(crate) fn parse_listen_directive(
     proxy: &mut ListenSection,
     tokens: &[Token],
     kw: &Token,
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut proxy.mode, tokens, kw),
@@ -391,6 +414,8 @@ pub(crate) fn parse_listen_directive(
         }
         "id" => parse_proxy_id(&mut proxy.id, tokens, kw),
         "cookie" => parse_cookie(&mut proxy.cookie, tokens, kw),
+        "force-persist" => parse_persist_rule(&mut proxy.persist_rules, true, tokens, kw),
+        "ignore-persist" => parse_persist_rule(&mut proxy.persist_rules, false, tokens, kw),
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -410,15 +435,37 @@ pub(crate) fn parse_listen_directive(
         "backlog" => super::parse_backlog(&mut proxy.backlog, tokens, kw),
         "grace" => parse_grace(kw),
         "dispatch" => parse_dispatch(kw),
-        "default-server" => parse_default_server(&mut proxy.default_server, tokens, kw),
-        "server" => parse_server(
-            &mut proxy.servers,
-            &mut proxy.server_extras,
-            proxy.default_server.as_ref(),
+        "default-server" => parse_default_server_in_section(
             &proxy.name,
+            &mut proxy.default_server,
+            &mut proxy.named_default_servers,
+            &proxy.servers,
+            &proxy.server_extras,
+            others,
             tokens,
             kw,
         ),
+        "server" => {
+            let scope = FromScope {
+                name: &proxy.name,
+                servers: &proxy.servers,
+                extras: &proxy.server_extras,
+                named: &proxy.named_default_servers,
+                default_server: proxy.default_server.as_ref(),
+                backends: others.0,
+                listens: others.1,
+            };
+            let from = parse_server_from(&scope, tokens, kw)?;
+            parse_server(
+                &mut proxy.servers,
+                &mut proxy.server_extras,
+                proxy.default_server.as_ref(),
+                &from,
+                &proxy.name,
+                tokens,
+                kw,
+            )
+        },
         "server-template" => parse_server_template(
             &mut proxy.servers,
             &mut proxy.server_extras,
@@ -543,6 +590,13 @@ pub(crate) fn parse_listen_directive(
             let rule_slots = rule_capture_slots(&proxy.http_req_rules);
             parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, &mut proxy.cookie_capture, rule_slots, tokens, kw, "proxy")
         }
+        // A `listen` section has both capabilities, so all six settings are stored as-is.
+        "clitcpka-cnt" => parse_tcpka_cnt(Some(&mut proxy.clitcpka_cnt), tokens, kw, SectionCap::Both, TcpkaCap::Frontend, &proxy.name),
+        "clitcpka-idle" => parse_tcpka_time(Some(&mut proxy.clitcpka_idle), tokens, kw, SectionCap::Both, TcpkaCap::Frontend, &proxy.name),
+        "clitcpka-intvl" => parse_tcpka_time(Some(&mut proxy.clitcpka_intvl), tokens, kw, SectionCap::Both, TcpkaCap::Frontend, &proxy.name),
+        "srvtcpka-cnt" => parse_tcpka_cnt(Some(&mut proxy.srvtcpka_cnt), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
+        "srvtcpka-idle" => parse_tcpka_time(Some(&mut proxy.srvtcpka_idle), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
+        "srvtcpka-intvl" => parse_tcpka_time(Some(&mut proxy.srvtcpka_intvl), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -565,6 +619,13 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'cookie' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
+        // `HAProxy` checks the line, warns, and runs without it: persistence is the
+        // backend's (`warnifnotcap(curproxy, PR_CAP_BE, ...)`).
+        "force-persist" | "ignore-persist" => {
+            parse_persist_rule(&mut Vec::new(), kw.text == "force-persist", tokens, kw)?;
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'{}' ignored because frontend '{}' has no backend capability.", kw.text, fe.name));
+            Ok(())
+        }
         "tcp-request" => parse_frontend_tcp_request(fe, tokens, kw),
         "load-server-state-from-file" | "server-state-file-name" => super::server_state::in_frontend(tokens, kw, &fe.name),
         // `stream_parse_set_retries`: a retry budget belongs to a backend.
@@ -579,7 +640,12 @@ pub(crate) fn parse_frontend_directive(
             "frontend",
             &fe.name,
         ),
-        "http-response" => in_section(parse_http_res_rule(&mut fe.http_res_rules, tokens, kw), "frontend", &fe.name),
+        "http-response" => in_section(
+            parse_http_res_rule(&mut fe.http_res_rules, tokens, kw)
+                .and_then(|()| set_timeout_sides_res(&fe.http_res_rules, kw, &fe.name, true, false)),
+            "frontend",
+            &fe.name,
+        ),
         "http-after-response" => {
             in_section(parse_http_after_res_rule(&mut fe.http_after_res_rules, tokens, kw), "frontend", &fe.name)
         }
@@ -683,6 +749,15 @@ pub(crate) fn parse_frontend_directive(
             parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, &mut fe.cookie_capture, rule_slots, tokens, kw, "frontend")
         }
         "retry-on" => Err(ConfigError::new(kw.line, kw.col, "'retry-on' only available in backend or listen section")),
+        // `option clitcpka` applies to the accepted client connection (frontend capability); the
+        // `srvtcpka-*` settings need the backend capability, so in a frontend they are parsed but
+        // warned as ignored (same as `timeout client-fin`/`server-fin`).
+        "clitcpka-cnt" => parse_tcpka_cnt(Some(&mut fe.clitcpka_cnt), tokens, kw, SectionCap::Frontend, TcpkaCap::Frontend, &fe.name),
+        "clitcpka-idle" => parse_tcpka_time(Some(&mut fe.clitcpka_idle), tokens, kw, SectionCap::Frontend, TcpkaCap::Frontend, &fe.name),
+        "clitcpka-intvl" => parse_tcpka_time(Some(&mut fe.clitcpka_intvl), tokens, kw, SectionCap::Frontend, TcpkaCap::Frontend, &fe.name),
+        "srvtcpka-cnt" => parse_tcpka_cnt(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
+        "srvtcpka-idle" => parse_tcpka_time(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
+        "srvtcpka-intvl" => parse_tcpka_time(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -695,6 +770,7 @@ pub(crate) fn parse_backend_directive(
     be: &mut BackendSection,
     tokens: &[Token],
     kw: &Token,
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut be.mode, tokens, kw),
@@ -730,6 +806,8 @@ pub(crate) fn parse_backend_directive(
             Ok(())
         }
         "cookie" => parse_cookie(&mut be.cookie, tokens, kw),
+        "force-persist" => parse_persist_rule(&mut be.persist_rules, true, tokens, kw),
+        "ignore-persist" => parse_persist_rule(&mut be.persist_rules, false, tokens, kw),
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -746,8 +824,29 @@ pub(crate) fn parse_backend_directive(
         "retry-on" => super::parse_retry_on(&mut be.retry_on, tokens, kw),
         "redisp" => parse_redisp(kw),
         "dispatch" => parse_dispatch(kw),
-        "default-server" => parse_default_server(&mut be.default_server, tokens, kw),
-        "server" => parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),
+        "default-server" => parse_default_server_in_section(
+            &be.name,
+            &mut be.default_server,
+            &mut be.named_default_servers,
+            &be.servers,
+            &be.server_extras,
+            others,
+            tokens,
+            kw,
+        ),
+        "server" => {
+            let scope = FromScope {
+                name: &be.name,
+                servers: &be.servers,
+                extras: &be.server_extras,
+                named: &be.named_default_servers,
+                default_server: be.default_server.as_ref(),
+                backends: others.0,
+                listens: others.1,
+            };
+            let from = parse_server_from(&scope, tokens, kw)?;
+            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, tokens, kw)
+        },
         "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
         "http-request" => in_section(
@@ -756,7 +855,12 @@ pub(crate) fn parse_backend_directive(
             "backend",
             &be.name,
         ),
-        "http-response" => in_section(parse_http_res_rule(&mut be.http_res_rules, tokens, kw), "backend", &be.name),
+        "http-response" => in_section(
+            parse_http_res_rule(&mut be.http_res_rules, tokens, kw)
+                .and_then(|()| set_timeout_sides_res(&be.http_res_rules, kw, &be.name, false, true)),
+            "backend",
+            &be.name,
+        ),
         "http-after-response" => {
             in_section(parse_http_after_res_rule(&mut be.http_after_res_rules, tokens, kw), "backend", &be.name)
         }
@@ -851,6 +955,15 @@ pub(crate) fn parse_backend_directive(
                 parse_monitor_uri(&mut None, tokens, kw)
             }
         }
+        // `option srvtcpka` applies to the connection to the server (backend capability); the
+        // `clitcpka-*` settings need the frontend capability, so in a backend they are parsed but
+        // warned as ignored (same as `timeout client-fin`/`server-fin`).
+        "srvtcpka-cnt" => parse_tcpka_cnt(Some(&mut be.srvtcpka_cnt), tokens, kw, SectionCap::Backend, TcpkaCap::Backend, &be.name),
+        "srvtcpka-idle" => parse_tcpka_time(Some(&mut be.srvtcpka_idle), tokens, kw, SectionCap::Backend, TcpkaCap::Backend, &be.name),
+        "srvtcpka-intvl" => parse_tcpka_time(Some(&mut be.srvtcpka_intvl), tokens, kw, SectionCap::Backend, TcpkaCap::Backend, &be.name),
+        "clitcpka-cnt" => parse_tcpka_cnt(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
+        "clitcpka-idle" => parse_tcpka_time(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
+        "clitcpka-intvl" => parse_tcpka_time(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -1098,6 +1211,23 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                 })?);
                 i += 1;
             }
+            // `bind_parse_maxconn`: `int val = atol(...)`; a negative value is refused. `0`
+            // (and "abc", which `atol` reads as 0) is unlimited. The value is stored on the
+            // socket tuning; the runtime enforces it per listener and uses it in
+            // `listener_backlog`.
+            "maxconn" => {
+                let a = arg(i, "missing value")?;
+                let val = super::server_keywords::atol(&a.text) as i32;
+                if val < 0 {
+                    return Err(ConfigError::new(
+                        a.line,
+                        a.col,
+                        format!("{prefix} : 'maxconn' : invalid value {val}, must be >= 0"),
+                    ));
+                }
+                bind.sock.get_or_insert_with(Default::default).maxconn = Some(val as u32);
+                i += 1;
+            }
             // `bind_parse_quic_force_retry`: a flag, on any bind; the QUIC listener reads it.
             "quic-force-retry" => bind.sock.get_or_insert_with(Default::default).quic_force_retry = true,
             "v6only" => bind.sock.get_or_insert_with(Default::default).v6only = Some(true),
@@ -1311,6 +1441,7 @@ pub(crate) fn parse_option_listen(
         "dontlognull" => proxy.dontlognull = true,
         "socket-stats" => proxy.socket_stats = true,
         "http-ignore-probes" => proxy.http_ignore_probes = true,
+        "disable-h2-upgrade" => proxy.disable_h2_upgrade = true,
         "h1-case-adjust-bogus-client" => proxy.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => proxy.h1_adjust |= crate::ast::H1_ADJ_SERVER,
         "http-drop-request-trailers" => proxy.h1_adjust |= crate::ast::H1_DROP_REQ_TRAILERS,
@@ -1327,6 +1458,10 @@ pub(crate) fn parse_option_listen(
             proxy.httpchk_own = true;
         }
         "tcp-check" => proxy.tcp_check = true,
+        "clitcpka" => proxy.clitcpka = true,
+        "srvtcpka" => proxy.srvtcpka = true,
+        // `option tcpka`: both sides, as this section has both capabilities.
+        "tcpka" => (proxy.clitcpka, proxy.srvtcpka) = (true, true),
         _ => {
             parse_proto_check_option(&mut proxy.proto_check, tokens, kw)?;
         }
@@ -1349,6 +1484,11 @@ pub(crate) fn parse_option_frontend(
         return Ok(());
     }
     if !check_option(OptSection::Frontend, tokens, kw)? {
+        return Ok(());
+    }
+    // `option tcpka` in a frontend: the client side only (`PR_CAP_FE`).
+    if tokens[1].text == "clitcpka" || tokens[1].text == "tcpka" {
+        fe.clitcpka = true;
         return Ok(());
     }
     // The options a frontend implements are `forwardfor`, `originalto` and
@@ -1386,6 +1526,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "http-ignore-probes" {
         fe.http_ignore_probes = true;
+        return Ok(());
+    }
+    if tokens[1].text == "disable-h2-upgrade" {
+        fe.disable_h2_upgrade = true;
         return Ok(());
     }
     if tokens[1].text == "h1-case-adjust-bogus-client" {
@@ -1455,6 +1599,9 @@ pub(crate) fn parse_option_backend(
             be.httpchk_own = true;
         }
         "tcp-check" => be.tcp_check = true,
+        "srvtcpka" => be.srvtcpka = true,
+        // `option tcpka` in a backend: the server side only (`PR_CAP_BE`).
+        "tcpka" => be.srvtcpka = true,
         _ => {
             parse_proto_check_option(&mut be.proto_check, tokens, kw)?;
         }
@@ -1483,6 +1630,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("dontlognull") => proxy.dontlognull = false,
         Some("socket-stats") => proxy.socket_stats = false,
         Some("http-ignore-probes") => proxy.http_ignore_probes = false,
+        Some("disable-h2-upgrade") => proxy.disable_h2_upgrade = false,
         Some("h1-case-adjust-bogus-client") => proxy.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => proxy.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
         Some("http-drop-request-trailers") => proxy.h1_adjust &= !crate::ast::H1_DROP_REQ_TRAILERS,
@@ -1492,6 +1640,8 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("accept-unsafe-violations-in-http-response") => proxy.stats.accept_unsafe_response = false,
         Some("log-health-checks") => proxy.log_health_checks = false,
         Some("forwarded") => proxy.forwarded = None,
+        Some("clitcpka") => proxy.clitcpka = false,
+        Some("srvtcpka") => proxy.srvtcpka = false,
         _ => {}
     }
     Ok(())
@@ -1514,9 +1664,11 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("dontlognull") => fe.dontlognull = false,
         Some("socket-stats") => fe.socket_stats = false,
         Some("http-ignore-probes") => fe.http_ignore_probes = false,
+        Some("disable-h2-upgrade") => fe.disable_h2_upgrade = false,
         Some("h1-case-adjust-bogus-client") => fe.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("http-drop-response-trailers") => fe.h1_adjust &= !crate::ast::H1_DROP_RES_TRAILERS,
         Some(n @ ("dontlog-normal" | "log-separate-errors" | "logasap")) => fe.log_opts &= !crate::ast::log_opt_bit(n),
+        Some("clitcpka") => fe.clitcpka = false,
         _ => {}
     }
     Ok(())
@@ -1544,6 +1696,7 @@ pub(crate) fn parse_no_backend(be: &mut BackendSection, tokens: &[Token], kw: &T
         Some("log-health-checks") => be.log_health_checks = false,
         Some("forwarded") => be.forwarded = None,
         Some("accept-unsafe-violations-in-http-response") => be.stats.accept_unsafe_response = false,
+        Some("srvtcpka") => be.srvtcpka = false,
         _ => {}
     }
     Ok(())
@@ -1582,3 +1735,157 @@ fn parse_monitor_uri(
     *monitor_uri = Some(uri.text.clone());
     Ok(())
 }
+
+/// The capability a TCP-keepalive setting requires: `clitcpka-*` needs the frontend capability,
+/// `srvtcpka-*` the backend one (`proxy_parse_tcpka_*`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TcpkaCap {
+    Frontend,
+    Backend,
+}
+
+/// The capabilities a proxy section carries.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SectionCap {
+    Frontend, // frontend: no backend capability
+    Backend,  // backend: no frontend capability
+    Both,     // listen / defaults: both capabilities
+}
+
+/// `clitcpka-cnt`/`srvtcpka-cnt` (`proxy_parse_tcpka_cnt`): a decimal integer. `target` is
+/// `Some` when the section carries the value; when it is `None` the section lacks the needed
+/// capability, so the value is parsed (to reject a malformed argument) but only warned as
+/// ignored.
+pub(crate) fn parse_tcpka_cnt(
+    target: Option<&mut u32>,
+    tokens: &[Token],
+    kw: &Token,
+    section: SectionCap,
+    needed: TcpkaCap,
+    name: &str,
+) -> Result<(), ConfigError> {
+    let cnt = parse_tcpka_cnt_value(tokens, kw)?;
+    tcpka_cap_warning(kw, section, needed, name);
+    if let Some(t) = target {
+        *t = cnt;
+    }
+    Ok(())
+}
+
+/// `clitcpka-idle`/`clitcpka-intvl`/`srvtcpka-idle`/`srvtcpka-intvl`
+/// (`proxy_parse_tcpka_idle` / `proxy_parse_tcpka_intvl`): a time in seconds, rounded up, with
+/// the same capability handling as the count.
+pub(crate) fn parse_tcpka_time(
+    target: Option<&mut u32>,
+    tokens: &[Token],
+    kw: &Token,
+    section: SectionCap,
+    needed: TcpkaCap,
+    name: &str,
+) -> Result<(), ConfigError> {
+    let secs = parse_tcpka_time_value(tokens, kw)?;
+    tcpka_cap_warning(kw, section, needed, name);
+    if let Some(t) = target {
+        *t = secs;
+    }
+    Ok(())
+}
+
+/// `proxy_parse_tcpka_*`: a setting the section has no capability for is warned as ignored.
+fn tcpka_cap_warning(kw: &Token, section: SectionCap, needed: TcpkaCap, name: &str) {
+    match (section, needed) {
+        (SectionCap::Backend, TcpkaCap::Frontend) => {
+            warn::push(
+                kw.line,
+                WarnStyle::Spaced,
+                &format!(
+                    "{} will be ignored because backend '{}' has no frontend capability",
+                    kw.text, name
+                ),
+            );
+        }
+        (SectionCap::Frontend, TcpkaCap::Backend) => {
+            warn::push(
+                kw.line,
+                WarnStyle::Spaced,
+                &format!(
+                    "{} will be ignored because frontend '{}' has no backend capability",
+                    kw.text, name
+                ),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn parse_tcpka_cnt_value(tokens: &[Token], kw: &Token) -> Result<u32, ConfigError> {
+    if tokens.len() < 2 || tokens[1].text.is_empty() {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' expects an integer value", kw.text),
+        ));
+    }
+    // `strtol(args[1], &res, 0)` stored in an `unsigned int`: an optional sign, then `0x`/`0X`
+    // for hex, a leading `0` for octal, decimal otherwise. The first character the base does not
+    // take is the one the error names.
+    let text = &tokens[1].text;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let neg = match bytes.first() {
+        Some(b'-') => { i = 1; true }
+        Some(b'+') => { i = 1; false }
+        _ => false,
+    };
+    let radix = if bytes.get(i) == Some(&b'0') && matches!(bytes.get(i + 1), Some(b'x' | b'X')) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        i += 2;
+        16
+    } else if bytes.get(i) == Some(&b'0') {
+        8
+    } else {
+        10
+    };
+    let mut v: u64 = 0;
+    for c in text[i..].chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'{}' : unexpected character '{}' in integer value '{}'", kw.text, c, text),
+            ));
+        };
+        v = v.saturating_mul(u64::from(radix)).saturating_add(u64::from(d));
+    }
+    // `strtol` saturates at `LONG_MAX`; the store keeps the low 32 bits.
+    let v = v.min(i64::MAX as u64) as i64;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let v = (if neg { v.wrapping_neg() } else { v }) as u32;
+    Ok(v)
+}
+
+fn parse_tcpka_time_value(tokens: &[Token], kw: &Token) -> Result<u32, ConfigError> {
+    if tokens.len() < 2 || tokens[1].text.is_empty() {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' expects an integer value", kw.text),
+        ));
+    }
+    parse_time_secs(&tokens[1].text).map_err(|e| match e {
+        TimeErr::Char(c) => ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("unexpected character '{c}' in argument to <{}>.", kw.text),
+        ),
+        TimeErr::Over => ConfigError::new(
+            kw.line,
+            kw.col,
+            format!(
+                "timer overflow in argument '{}' to '{}' (maximum value is 2147483647 ms or ~24.8 days)",
+                tokens[1].text, kw.text
+            ),
+        ),
+    })
+}
+
+

@@ -63,6 +63,11 @@ pub(crate) fn parse_defaults_directive(
         }
         "id" => Err(ConfigError::new(kw.line, kw.col, "'id' not allowed in 'defaults' section.")),
         "be-unpublished" => Err(ConfigError::new(kw.line, kw.col, "'be-unpublished' not allowed in 'defaults' section.")),
+        "force-persist" | "ignore-persist" => Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' not allowed in 'defaults' section.", kw.text),
+        )),
         "default-server" => parse_default_server(&mut defaults.default_server, tokens, kw),
         "stats" => parse_stats_directive(&mut defaults.stats, tokens, kw, true),
         "errorfile" | "errorfiles" | "http-error" | "errorloc" | "errorloc302" | "errorloc303" => {
@@ -216,6 +221,13 @@ pub(crate) fn parse_defaults_directive(
             let what = tokens.get(1).map_or("", |t| t.text.as_str());
             Err(ConfigError::new(kw.line, kw.col, format!("'{} {}' not allowed in 'defaults' section.", kw.text, what)))
         }
+        // A `defaults` section has both capabilities, so all six settings are stored as-is.
+        "clitcpka-cnt" => super::proxy::parse_tcpka_cnt(Some(&mut defaults.clitcpka_cnt), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "clitcpka-idle" => super::proxy::parse_tcpka_time(Some(&mut defaults.clitcpka_idle), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "clitcpka-intvl" => super::proxy::parse_tcpka_time(Some(&mut defaults.clitcpka_intvl), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-cnt" => super::proxy::parse_tcpka_cnt(Some(&mut defaults.srvtcpka_cnt), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-idle" => super::proxy::parse_tcpka_time(Some(&mut defaults.srvtcpka_idle), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-intvl" => super::proxy::parse_tcpka_time(Some(&mut defaults.srvtcpka_intvl), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
         _ => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -261,6 +273,7 @@ pub(crate) fn parse_option_defaults(
         "dontlognull" => defaults.dontlognull = true,
         "socket-stats" => defaults.socket_stats = true,
         "http-ignore-probes" => defaults.http_ignore_probes = true,
+        "disable-h2-upgrade" => defaults.disable_h2_upgrade = true,
         "h1-case-adjust-bogus-client" => defaults.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => defaults.h1_adjust |= crate::ast::H1_ADJ_SERVER,
         "http-drop-request-trailers" => defaults.h1_adjust |= crate::ast::H1_DROP_REQ_TRAILERS,
@@ -277,6 +290,10 @@ pub(crate) fn parse_option_defaults(
             defaults.httpchk_own = true;
         }
         "tcp-check" => defaults.tcp_check = true,
+        "clitcpka" => defaults.clitcpka = true,
+        "srvtcpka" => defaults.srvtcpka = true,
+        // `option tcpka`: both sides, as this section has both capabilities.
+        "tcpka" => (defaults.clitcpka, defaults.srvtcpka) = (true, true),
         _ => {
             parse_proto_check_option(&mut defaults.proto_check, tokens, kw)?;
         }
@@ -305,6 +322,7 @@ pub(crate) fn parse_no_defaults(defaults: &mut DefaultsSection, tokens: &[Token]
         Some("dontlognull") => defaults.dontlognull = false,
         Some("socket-stats") => defaults.socket_stats = false,
         Some("http-ignore-probes") => defaults.http_ignore_probes = false,
+        Some("disable-h2-upgrade") => defaults.disable_h2_upgrade = false,
         Some("h1-case-adjust-bogus-client") => defaults.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => defaults.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
         Some("http-drop-request-trailers") => defaults.h1_adjust &= !crate::ast::H1_DROP_REQ_TRAILERS,
@@ -314,6 +332,8 @@ pub(crate) fn parse_no_defaults(defaults: &mut DefaultsSection, tokens: &[Token]
         Some("accept-unsafe-violations-in-http-response") => defaults.stats.accept_unsafe_response = false,
         Some("log-health-checks") => defaults.log_health_checks = false,
         Some("forwarded") => defaults.forwarded = None,
+        Some("clitcpka") => defaults.clitcpka = false,
+        Some("srvtcpka") => defaults.srvtcpka = false,
         _ => {}
     }
     Ok(())
