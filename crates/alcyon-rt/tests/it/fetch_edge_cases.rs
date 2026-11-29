@@ -332,21 +332,10 @@ fn srv_id_and_srv_name_in_http_response() {
     assert_eq!((header(&r2, "srv-id").as_deref(), header(&r2, "srv-name").as_deref()), (Some("2"), Some("srv2")), "{r2}");
 }
 
-/// The TCP_INFO counters need `getsockopt(TCP_INFO)`, which the memory-safe crates cannot call.
-/// They are refused with a reason, rather than loaded and left empty on every request.
-#[test]
-fn tcp_info_counters_are_refused_with_a_reason() {
-    // T351: `fc_rtt`, `fc_rttvar`, `bc_rtt` and `bc_rttvar` read TCP_INFO as well; they were
-    // registered and always answered 0.
-    for f in [
-        "fc_unacked", "fc_sacked", "fc_lost", "fc_retrans", "fc_fackets", "fc_reordering", "fc_rtt", "fc_rttvar", "bc_rtt",
-        "bc_rttvar",
-    ] {
-        let (code, out) = load(&format!("http-request set-header x \"%[{f}]\""));
-        assert_ne!(code, Some(0), "{f} loaded: {out}");
-        assert!(out.contains("not implemented in Alcyon"), "{f}: {out}");
-    }
-}
+/// The TCP_INFO fetches (`fc_rtt`, `fc_rttvar`, `bc_rtt`, `bc_rttvar`, `fc_unacked`,
+/// `fc_sacked`, `fc_lost`, `fc_retrans`, `fc_fackets`, `fc_reordering`) read
+/// `getsockopt(TCP_INFO)` at the fetch: `tcp_info_fetches.rs` checks their values and
+/// sample/no-sample matrix against the oracle.
 
 /// `tcp-request content` runs for every request of a kept-alive connection, so a `req.` variable
 /// it sets is there in each request's `http-request` rules (HAProxy 3.5-dev8: the same three
@@ -456,16 +445,16 @@ frontend fe
     assert_eq!(header(&r, "x-z").as_deref(), Some("f=[0] g=[] h=[] i=[0]"), "{r}");
 }
 
-/// BYTESFETCH: Alcyon has no count of the bytes it forwards after rewriting, so `req.bytes_out`
-/// and `res.bytes_out` were registered and copied `req.bytes_in`/`res.bytes_in` (the oracle
-/// answers 198/228 where those give 92/122 once a header is added). Refused with a reason.
+/// BYTESFETCH: `req.bytes_out`/`res.bytes_out` read what went out on each side -- the request's
+/// and response's HTX size after the rules' rewrites, twice for a reply the proxy made itself --
+/// as the oracle counts it at stream close. They load; the oracle's rows are in
+/// `bytes_out_fetches.rs` (`0` during a rule pass, the finished count in the log's context).
 #[test]
-fn bytes_out_fetches_are_refused_with_a_reason() {
+fn bytes_out_fetches_load() {
     for f in ["req.bytes_out", "res.bytes_out"] {
         for rule in [format!("http-request set-header x \"%[{f}]\""), format!("log-format \"%[{f}]\"")] {
             let (code, out) = load(&rule);
-            assert_ne!(code, Some(0), "{rule} loaded: {out}");
-            assert!(out.contains(&format!("'{f}' : not implemented in Alcyon")), "{rule}: {out}");
+            assert_eq!(code, Some(0), "{rule} refused: {out}");
         }
     }
 }

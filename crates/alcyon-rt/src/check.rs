@@ -22,7 +22,7 @@ use std::sync::Arc;
 use alcyon_config::ast::{
     get_resolved_check_config, HttpCheckExpectPattern, MatchType, MysqlCheckVersion, ResolvedCheckConfig,
     ResolvedHttpCheck, ResolvedHttpExpectRule, ResolvedHttpSend, ResolvedHttpStep, ResolvedTcpExpectPattern,
-    ResolvedTcpStep,
+    ResolvedTcpStep, TcpCheckExpectStatus,
 };
 use alcyon_sched::task::TaskRef;
 use alcyon_sched::Tick;
@@ -126,12 +126,17 @@ pub struct ServerCheckConfig {
     pub rise: u32,
     /// Consecutive failed checks required to transition from `Up` to `Down`.
     pub fall: u32,
+    /// `init-state`: the health the first check starts from, and the status before it ran
+    /// (`srv_set_init_state`).
+    pub init_state: alcyon_config::InitState,
     /// Timeout for an individual health check connection attempt.
     pub timeout: Duration,
     /// `check port` / `port`: the port the checks connect to instead of the traffic port.
     pub check_port: Option<u16>,
-    /// `check addr` / `addr`: the IP address the checks connect to instead of the server's.
-    pub check_addr: Option<std::net::IpAddr>,
+    /// `check addr` / `addr`: the address the checks connect to instead of the server's,
+    /// with the port the argument carried (it is 0 when the argument had no port, and the
+    /// check then uses the server's port).
+    pub check_addr: Option<std::net::SocketAddr>,
     /// An HTTP check goes as an h2 stream: `check-proto h2`, or the server's `proto h2`
     /// without a `check-proto` (T540; over TLS, `h2` selected in ALPN does it too).
     pub h2: bool,
@@ -145,6 +150,7 @@ impl Default for ServerCheckConfig {
             downinter_ms: 0,
             rise: 2,
             fall: 3,
+            init_state: alcyon_config::InitState::None,
             timeout: Duration::from_millis(2000),
             check_port: None,
             check_addr: None,
@@ -258,14 +264,19 @@ pub struct ServerCheckState {
     pub next_check: Tick,
     pub last_status_desc: &'static str,
     pub last_status_code: &'static str,
-    pub http_code: Option<u16>,
+    /// `check->code` is a `short` (src/check-t.h): signed, and an `http-check expect
+    /// status-code` expression's value is truncated into it the way the C assignment
+    /// wraps (`int(70000)` reports `4464`, `int(-5)` reports `-5`).
+    pub http_code: Option<i16>,
     /// Boxed, not a `String`: one is held per checked server (T304).
     pub last_status_info: Option<Box<str>>,
     /// The backend's resolved check, shared by its servers (T304).
     pub resolved_config: Option<Arc<ResolvedCheckConfig>>,
-    /// The `http-check send` log-formats, compiled once from `resolved_config` and shared
-    /// with the servers that share it.
-    pub http_send: Option<Arc<HttpSendFormats>>,
+    /// The check's compiled log-formats, built once from `resolved_config` and shared with
+    /// the servers that share it: the `http-check send` formats for an HTTP check, the
+    /// `on-success` / `on-error` formats of its `tcp-check expect` rules for a tcp-check
+    /// (the two are mutually exclusive).
+    pub formats: Option<Arc<CheckFormats>>,
     pub check_duration_ms: u32,
     pub total_checks: u64,
     pub failed_checks: u64,
@@ -292,6 +303,16 @@ pub struct CheckRun {
     pub recv_buf: Vec<u8>,
     /// Reusable scratch string for `http-check` log-format rendering.
     pub scratch: String,
+    /// Reusable buffer for a `tcp-check expect binary-lf`: the rendered log-format is
+    /// parsed as hex digits here for the rule, one check at a time.
+    pub lf_needle: Vec<u8>,
+    /// The rendered (and, for `send-binary-lf`, hex-decoded) bytes of the `SendLf` step in
+    /// progress, rendered once when the step is reached (`HAProxy`'s `check->bo` for
+    /// `TCPCHK_ACT_SEND` with a log-format). Empty until the step is fully sent.
+    pub tcp_lf_buf: Vec<u8>,
+    /// The `SendLf` step index `tcp_lf_buf` was rendered for; `usize::MAX` when it holds
+    /// nothing.
+    pub tcp_lf_step: usize,
     /// Target address of the current `http-check connect` step (for `send-proxy`).
     pub http_target_addr: SocketAddr,
     /// Whether the current `http-check connect` step must prepend a `PROXY` line.
@@ -312,6 +333,9 @@ impl CheckRun {
             req_buf: Vec::new(),
             recv_buf: Vec::new(),
             scratch: String::new(),
+            lf_needle: Vec::new(),
+            tcp_lf_buf: Vec::new(),
+            tcp_lf_step: usize::MAX,
             http_target_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             pending_send_proxy: false,
             socks4: None,
@@ -348,6 +372,9 @@ impl alcyon_alloc::Poolable for Box<CheckRun> {
         self.req_buf.clear();
         self.recv_buf.clear();
         self.scratch.clear();
+        self.lf_needle.clear();
+        self.tcp_lf_buf.clear();
+        self.tcp_lf_step = usize::MAX;
         self.sub_state = CheckSubState::Idle;
         self.tcp_connect_step = None;
         self.check_fd = None;
@@ -428,21 +455,39 @@ impl ServerCheckState {
         config: impl Into<Arc<ServerCheckConfig>>,
         now: Tick,
     ) -> Self {
+        let config = config.into();
+        // `srv_set_init_state` (include/haproxy/server.h), evaluated before the state is
+        // stored so the `Arc` below is moved in whole. `MAINT` is handled where the engine
+        // builds the state for a `disabled` server (it pauses the check and shows `MAINT`);
+        // `none` keeps the historical counter (health 0, status decided by the check loop).
+        let init_state = config.init_state;
+        let (init_status, init_health) = match init_state {
+            alcyon_config::InitState::None => (None, 0),
+            alcyon_config::InitState::FullyUp => (Some(ServerStatus::Up), config.rise + config.fall - 1),
+            alcyon_config::InitState::Up => (Some(ServerStatus::Up), config.rise),
+            alcyon_config::InitState::Down => (Some(ServerStatus::Down), config.rise - 1),
+            alcyon_config::InitState::FullyDown => (Some(ServerStatus::Down), 0),
+        };
         let resolved_config = get_resolved_check_config(proxy_idx, server_idx, addr);
-        let http_send = HttpSendFormats::shared_for(resolved_config.as_ref());
+        let formats = CheckFormats::shared_for(resolved_config.as_ref());
         ServerCheckState {
             proxy_idx: crate::engine::usize_to_u32(proxy_idx),
             server_idx: crate::engine::usize_to_u32(server_idx),
             addr,
-            config: config.into(),
-            status: ServerStatus::Up,
+            config,
+            // `srv_set_init_state` (include/haproxy/server.h): `init-state` sets both the
+            // status and the counter the first check starts from -- `up` takes traffic with
+            // `rise` health, `fully-up` with `rise + fall - 1`, `down` refuses with
+            // `rise - 1`, `fully-down` with zero. A `disabled` server overrides this: the
+            // engine puts it in maintenance right after (`set_admin_status(Maint)`).
+            status: init_status.unwrap_or(ServerStatus::Up),
             admin: ServerStatus::Up,
             enabled: true,
             rise_count: 0,
             fall_count: 0,
-            // A new server runs with its counter at zero, as `HAProxy` allocates it: the
-            // first successes climb to `rise` and a failure before that takes it down.
-            health: 0,
+            // `None` runs with the counter at zero, as `HAProxy` allocates it: the first
+            // successes climb to `rise` and a failure before that takes it down.
+            health: init_health,
             in_progress: false,
             sock: None,
             xprt: ServerXprt::Plain,
@@ -461,7 +506,7 @@ impl ServerCheckState {
             http_code: None,
             last_status_info: None,
             resolved_config,
-            http_send,
+            formats,
             check_duration_ms: 0,
             total_checks: 0,
             failed_checks: 0,
@@ -510,7 +555,7 @@ impl ServerCheckState {
         code: &'static str,
         desc: &'static str,
         duration_ms: u32,
-        http_code: Option<u16>,
+        http_code: Option<i16>,
         info: Option<String>,
     ) -> Option<CheckEvent> {
         self.total_checks += 1;
@@ -556,11 +601,10 @@ impl ServerCheckState {
         code: &'static str,
         desc: &'static str,
         duration_ms: u32,
-        http_code: Option<u16>,
+        http_code: Option<i16>,
         info: Option<String>,
     ) -> Option<CheckEvent> {
         self.total_checks += 1;
-        self.failed_checks += 1;
         self.rise_count = 0;
         self.fall_count += 1;
         // See on_success_full: the status-code change is HAProxy's first reporting term.
@@ -573,7 +617,9 @@ impl ServerCheckState {
 
         if self.health == 0 {
             // `check_notify_failure`: a running server whose counter is already at zero (a
-            // new one) goes down on its first failure.
+            // new one) goes down on its first failure -- but the failure is not counted
+            // (`set_server_check_status` increments `failed_checks` only for `health > 0`),
+            // which is why a fresh server's first failed check shows `chkdown=1, chkfail=0`.
             if matches!(self.status, ServerStatus::Up | ServerStatus::Drain) {
                 self.status = ServerStatus::Down;
                 self.down_transitions += 1;
@@ -585,6 +631,10 @@ impl ServerCheckState {
                 None
             };
         }
+        // `set_server_check_status` (src/check.c): a failed check costs one health unit
+        // and is counted in `failed_checks`; below `rise` the counter goes straight to
+        // zero and a running server is marked down.
+        self.failed_checks += 1;
         self.health -= 1;
         if self.health < self.config.rise {
             self.health = 0;
@@ -707,10 +757,11 @@ impl ServerCheckState {
 
     /// `check_append_info` (src/check.c): `, reason: <desc>[, code: N][, info: "..."], check
     /// duration: Nms`, the part of a state-change message that says what the check found.
+    /// The code is the `short` promoted to `int`, so it prints signed (`code: -5`).
     pub fn append_info(&self, out: &mut String) {
         let _ = write!(out, ", reason: {}", self.last_status_desc);
         if self.carries_code() {
-            let _ = write!(out, ", code: {}", self.http_code.unwrap_or(0));
+            let _ = write!(out, ", code: {}", self.http_code.unwrap_or(0) as i16 as i32);
         }
         if let Some(ref info) = self.last_status_info {
             let _ = write!(out, ", info: \"{info}\"");
@@ -816,11 +867,118 @@ pub struct HttpSendFormats {
 }
 
 impl HttpSendFormats {
+    fn for_config(chk: &ResolvedHttpCheck) -> Self {
+        let reg = crate::engine::sample_registry();
+        let compile = |f: &str| LogFormat::compile(f, reg).ok();
+        let steps = chk
+            .steps
+            .iter()
+            .map(|step| match step {
+                ResolvedHttpStep::Send(send) => Some(HttpSendStepFormats {
+                    uri: send.uri_lf.then(|| compile(&send.uri)).flatten(),
+                    body: send.body.as_deref().filter(|_| send.body_lf).and_then(compile),
+                    hdrs: send.headers.iter().map(|(_, v)| compile(v)).collect(),
+                }),
+                _ => None,
+            })
+            .collect();
+        HttpSendFormats { steps }
+    }
+}
+
+/// The compiled `on-success` / `on-error` log-formats of one `tcp-check expect` step.
+#[derive(Debug, Clone)]
+pub struct TcpExpectStepFormats {
+    on_success: Option<LogFormat>,
+    on_error: Option<LogFormat>,
+}
+
+/// The log-formats of every step of a resolved tcp-check, indexed by step index in
+/// `ResolvedCheckConfig::TcpSteps`.
+#[derive(Debug, Clone)]
+pub struct TcpExpectMsgFormats {
+    steps: Vec<Option<TcpExpectStepFormats>>,
+}
+
+impl TcpExpectMsgFormats {
+    fn for_config(steps: &[ResolvedTcpStep]) -> Self {
+        let reg = crate::engine::sample_registry();
+        // The formats are compiled and refused at load (`check_sample_refs`); a failure here
+        // falls back to the generic info, as `HttpSendFormats` does.
+        let compile = |f: &str| LogFormat::compile(f, reg).ok();
+        let steps = steps
+            .iter()
+            .map(|step| match step {
+                ResolvedTcpStep::Expect { on_success, on_error, .. } => Some(TcpExpectStepFormats {
+                    on_success: on_success.as_deref().and_then(compile),
+                    on_error: on_error.as_deref().and_then(compile),
+                }),
+                _ => None,
+            })
+            .collect();
+        TcpExpectMsgFormats { steps }
+    }
+}
+
+/// The log-formats compiled once per resolved check config: the `http-check send` formats
+/// for a resolved HTTP check, or the `tcp-check expect` `on-success`/`on-error` formats
+/// for a resolved tcp-check -- the two never coexist, as the resolved config is one or the
+/// other. Shared by every server that shares the resolved check.
+#[derive(Debug, Clone)]
+pub struct CheckFormats {
+    pub http_send: Option<HttpSendFormats>,
+    pub tcp_expect: Option<TcpExpectMsgFormats>,
+}
+
+impl CheckFormats {
     /// The formats of `cfg`, compiled once per resolved check: the servers that share a
-    /// resolved check share its formats too.
+    /// resolved check share their formats too.
     fn shared_for(cfg: Option<&Arc<ResolvedCheckConfig>>) -> Option<Arc<Self>> {
         thread_local! {
-            static LAST: std::cell::RefCell<Option<(Arc<ResolvedCheckConfig>, Option<Arc<HttpSendFormats>>)>> =
+            static LAST: std::cell::RefCell<Option<(Arc<ResolvedCheckConfig>, Option<Arc<CheckFormats>>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let cfg = cfg?;
+        LAST.with(|last| {
+            let mut last = last.borrow_mut();
+            if let Some((_, fmts)) = last.as_ref().filter(|(prev, _)| Arc::ptr_eq(prev, cfg)) {
+                return fmts.clone();
+            }
+            let fmts = Self::for_config(cfg).map(Arc::new);
+            *last = Some((Arc::clone(cfg), fmts.clone()));
+            fmts
+        })
+    }
+
+    fn for_config(cfg: &ResolvedCheckConfig) -> Option<Self> {
+        Some(match cfg {
+            ResolvedCheckConfig::Http(chk) => CheckFormats {
+                http_send: Some(HttpSendFormats::for_config(chk)),
+                tcp_expect: None,
+            },
+            ResolvedCheckConfig::TcpSteps(steps) => CheckFormats {
+                http_send: None,
+                tcp_expect: Some(TcpExpectMsgFormats::for_config(steps)),
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// The log-formats of every `[!]string-lf` / `[!]binary-lf` expect of a resolved TCP check,
+/// indexed by step in its `steps` (`None` for a step without one).
+#[derive(Debug, Clone)]
+pub struct TcpExpectFormats {
+    steps: Vec<Option<LogFormat>>,
+}
+
+impl TcpExpectFormats {
+    /// The formats of `cfg`, compiled once per resolved check: the servers that share a
+    /// resolved check share its formats too, and a check evaluation renders instead of
+    /// re-parsing the format.
+    fn shared_for(cfg: Option<&Arc<ResolvedCheckConfig>>) -> Option<Arc<Self>> {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(Arc<ResolvedCheckConfig>, Option<Arc<TcpExpectFormats>>)>> =
                 const { std::cell::RefCell::new(None) };
         }
         let cfg = cfg?;
@@ -836,22 +994,60 @@ impl HttpSendFormats {
     }
 
     fn for_config(cfg: Option<&ResolvedCheckConfig>) -> Option<Self> {
-        let Some(ResolvedCheckConfig::Http(chk)) = cfg else { return None };
+        let Some(ResolvedCheckConfig::TcpSteps(steps)) = cfg else { return None };
         let reg = crate::engine::sample_registry();
-        let compile = |f: &str| LogFormat::compile(f, reg).ok();
-        let steps = chk
-            .steps
+        let steps = steps
             .iter()
             .map(|step| match step {
-                ResolvedHttpStep::Send(send) => Some(HttpSendStepFormats {
-                    uri: send.uri_lf.then(|| compile(&send.uri)).flatten(),
-                    body: send.body.as_deref().filter(|_| send.body_lf).and_then(compile),
-                    hdrs: send.headers.iter().map(|(_, v)| compile(v)).collect(),
-                }),
+                ResolvedTcpStep::Expect {
+                    pattern: ResolvedTcpExpectPattern::StringLf(f) | ResolvedTcpExpectPattern::BinaryLf(f),
+                    ..
+                } => LogFormat::compile(f, reg).ok(),
                 _ => None,
             })
             .collect();
-        Some(HttpSendFormats { steps })
+        Some(Self { steps })
+    }
+}
+
+/// The log-format of every `tcp-check send-lf` / `send-binary-lf` step in a resolved TCP
+/// check, indexed by step index in `ResolvedTcpSteps::steps`.
+#[derive(Debug, Clone)]
+pub struct TcpSendFormats {
+    steps: Vec<Option<LogFormat>>,
+}
+
+impl TcpSendFormats {
+    /// The formats of `cfg`, compiled once per resolved check: the servers that share a
+    /// resolved check share its formats too.
+    fn shared_for(cfg: Option<&Arc<ResolvedCheckConfig>>) -> Option<Arc<Self>> {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(Arc<ResolvedCheckConfig>, Option<Arc<TcpSendFormats>>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let cfg = cfg?;
+        LAST.with(|last| {
+            let mut last = last.borrow_mut();
+            if let Some((_, fmts)) = last.as_ref().filter(|(prev, _)| Arc::ptr_eq(prev, cfg)) {
+                return fmts.clone();
+            }
+            let fmts = Self::for_config(Some(cfg)).map(Arc::new);
+            *last = Some((Arc::clone(cfg), fmts.clone()));
+            fmts
+        })
+    }
+
+    fn for_config(cfg: Option<&ResolvedCheckConfig>) -> Option<Self> {
+        let Some(ResolvedCheckConfig::TcpSteps(steps)) = cfg else { return None };
+        let reg = crate::engine::sample_registry();
+        let steps = steps
+            .iter()
+            .map(|step| match step {
+                ResolvedTcpStep::SendLf { fmt, .. } => LogFormat::compile(fmt, reg).ok(),
+                _ => None,
+            })
+            .collect();
+        Some(TcpSendFormats { steps })
     }
 }
 
@@ -901,6 +1097,26 @@ fn with_check_ctx<R>(
     f(&data, &ctx.as_ctx())
 }
 
+/// Renders the compiled log-format of a `tcp-check expect` `[!]string-lf` / `[!]binary-lf`
+/// step the way the check's session would (`sess_build_logline`): the backend as frontend
+/// and backend, the server, the check's variables. `None` when there is nothing to render
+/// (the proxy is gone, or the format did not compile): the caller reports an empty
+/// log-format string, the way `HAProxy` does when `sess_build_logline` yields nothing.
+fn render_tcp_check_format<'a>(
+    check: &ServerCheckState,
+    proxies: &crate::table::Table,
+    lf: Option<&LogFormat>,
+    scratch: &'a mut String,
+) -> Option<&'a str> {
+    let lf = lf?;
+    let px = proxies.get(check.proxy())?;
+    scratch.clear();
+    with_check_ctx(check, px, proxies, &check.run.vars, None, |data, ctx| {
+        lf.render_value_into(scratch, data, crate::engine::sample_registry(), ctx);
+    });
+    Some(scratch.as_str())
+}
+
 /// Evaluates one `set-var` / `unset-var` step on `vars`; a `set-var` sees `resp` when there is one.
 fn run_var_step(
     check: &ServerCheckState,
@@ -923,6 +1139,42 @@ fn run_var_step(
         }
     } else if let ResolvedHttpStep::UnsetVar { var_name } = step {
         vars.remove(var_name);
+    }
+}
+
+/// The `status-code <expr>` of an `http-check expect` rule, evaluated against the
+/// response. `HAProxy`'s `tcpcheck_expect_on{success,error}_message` fetch it with
+/// `sample_fetch_as_type(..., SMP_T_STR)` and then cast the (now always text) sample to a
+/// `sint`: a `bin` sample is read from its bytes (`bin(41)` is `"A"`, which is `0`), a
+/// non-numeric text is `0` (`read_int64`). `None` when the expression gives no sample or
+/// its result cannot be cast to a string (nothing to read); the value wraps into `i16`
+/// like the C assignment into the `short check->code` (`int(70000)` reports `4464`,
+/// `int(-5)` reports `-5`).
+fn status_code_expr(
+    expr: &str,
+    check: &ServerCheckState,
+    px: &Proxy,
+    proxies: &crate::table::Table,
+    vars: &alcyon_sample::VarStore,
+    resp: &HttpResp,
+) -> Option<i16> {
+    let reg = crate::engine::sample_registry();
+    let smp = with_check_ctx(check, px, proxies, vars, Some(resp), |_, ctx| {
+        alcyon_sample::Expr::cached(expr).ok().and_then(|e| e.eval_sample(reg, ctx))
+    });
+    smp
+        .and_then(|s| alcyon_sample::cast(s, alcyon_sample::SampleType::Str))
+        .and_then(|s| alcyon_sample::cast(s, alcyon_sample::SampleType::Sint))
+        .and_then(|s| sint_of(s))
+        .map(|v| v as i16)
+}
+
+/// The integer of a sample `HAProxy` just cast to `SMP_T_SINT`, whose only outcome is a
+/// `sint` (or nothing at all).
+fn sint_of(smp: alcyon_sample::Sample) -> Option<i64> {
+    match smp {
+        alcyon_sample::Sample::Sint(v) => Some(v),
+        _ => None,
     }
 }
 
@@ -1051,7 +1303,7 @@ pub fn health_adjust(
     if !px.has_observe {
         return;
     }
-    let Some(slot) = px.ids.srv.observe_slot(s) else { return };
+    let Some(slot) = px.srv_set().observe_slot(s) else { return };
     let kind = status.classify(slot.observe);
     if kind == 0 {
         return;
@@ -1131,12 +1383,13 @@ fn build_http_request_payload_into(
     payload.clear();
 
     if send_proxy {
-        let _ = write!(payload, "PROXY TCP4 {} {} 0 {}\r\n", target_addr.ip(), target_addr.ip(), target_addr.port());
+        write_check_proxy_v1(payload, check.sock.as_ref(), target_addr);
     }
 
     let step_fmts = check
-        .http_send
+        .formats
         .as_ref()
+        .and_then(|f| f.http_send.as_ref())
         .and_then(|f| f.steps.get(step_idx))
         .and_then(Option::as_ref);
     let px = proxies.get(check.proxy());
@@ -1368,7 +1621,7 @@ fn reply_content_length(headers: &[(String, String)]) -> Result<Option<u64>, ()>
 
 /// What the first `expect` says of a reply `HAProxy` could not parse into a message: the
 /// generic message of its kind and step (`tcpcheck_expect_onerror_message`).
-fn unparsed_reply_failure(rule: &ResolvedHttpExpectRule, resp: &HttpResp) -> HttpVerdict {
+fn unparsed_reply_failure(rule: &ResolvedHttpExpectRule, resp: &HttpResp, render: &dyn Fn(&str) -> String) -> HttpVerdict {
     let kind = match &rule.pattern {
         HttpCheckExpectPattern::Status(_) => "(status codes)".to_string(),
         HttpCheckExpectPattern::String(t) => format!(" '{t}'"),
@@ -1377,9 +1630,9 @@ fn unparsed_reply_failure(rule: &ResolvedHttpExpectRule, resp: &HttpResp) -> Htt
         HttpCheckExpectPattern::Hdr { .. } => " (header pattern)".to_string(),
     };
     // `HAProxy` reaches this through its `error:` label, which always words it as a miss,
-    // negated rule or not.
-    let info = format!("TCPCHK did not match content{kind} at step {}", rule.step);
-    fail_with(("L7RSP", "Layer7 invalid response"), resp, info, rule.comment.as_deref())
+    // negated rule or not; its `on-error` log-format, like the other rule failures', takes
+    // its place when it gives one.
+    fail_expect(("L7RSP", "Layer7 invalid response"), resp, &format!("TCPCHK did not match content{kind} at step {}", rule.step), rule, render)
 }
 
 /// The data of the chunks in `raw` and whether the last one is there.
@@ -1412,8 +1665,33 @@ fn decode_chunked(raw: &[u8]) -> (Vec<u8>, bool) {
 enum HttpVerdict {
     /// More data is needed.
     Wait,
-    Pass { status: u16 },
-    Fail { code: &'static str, desc: &'static str, status: Option<u16>, info: Option<String> },
+    Pass { status: i16 },
+    Fail { code: &'static str, desc: &'static str, status: Option<i16>, info: Option<String> },
+}
+
+impl HttpVerdict {
+    /// Replaces the status of a failure with `code` when it is `Some`; a `Wait` is
+    /// untouched.
+    fn override_fail_status(self, code: Option<i16>) -> Self {
+        match self {
+            HttpVerdict::Fail { code: c, desc, status, info } => {
+                HttpVerdict::Fail { code: c, desc, status: code.or(status), info }
+            }
+            other => other,
+        }
+    }
+}
+
+/// The description of a check status code (`check_statuses`); `""` for a code it does
+/// not know.
+fn status_desc(code: &str) -> &'static str {
+    CHECK_STATUSES.iter().find_map(|&(c, d)| (c == code).then_some(d)).unwrap_or("")
+}
+
+/// The status a rule's failure is reported with: the `error-status` written in the rule,
+/// and its description, or the default `code` and description.
+fn err_status_of(rule: &ResolvedHttpExpectRule, code: &'static str, desc: &'static str) -> (&'static str, &'static str) {
+    rule.err_status.map_or((code, desc), |s| (s, status_desc(s)))
 }
 
 fn fail_with(status: (&'static str, &'static str), resp: &HttpResp, info: String, comment: Option<&str>) -> HttpVerdict {
@@ -1422,8 +1700,37 @@ fn fail_with(status: (&'static str, &'static str), resp: &HttpResp, info: String
         None => info,
     };
     // The status is logged with a wrong status, not with an invalid response.
-    let status_code = (status.0 == "L7STS").then_some(resp.status);
+    let status_code = (status.0 == "L7STS").then_some(resp.status as i16);
     HttpVerdict::Fail { code: status.0, desc: status.1, status: status_code, info: Some(info) }
+}
+
+/// `fail_with` for an `expect` rule failure, with the rule's `on-error` log-format in
+/// place of the default `info` when it gives one (`tcpcheck_expect_onerror_message`): the
+/// format is evaluated at check time; the comment rides along in either case; an empty
+/// rendering leaves no message but the comment, if any.
+fn fail_expect(
+    status: (&'static str, &'static str),
+    resp: &HttpResp,
+    default: &str,
+    rule: &ResolvedHttpExpectRule,
+    render: &dyn Fn(&str) -> String,
+) -> HttpVerdict {
+    match rule.on_error.as_deref() {
+        Some(fmt) => {
+            let rendered = render(fmt);
+            let info = match rule.comment.as_deref() {
+                Some(c) if rendered.is_empty() => format!(" comment: {c}"),
+                Some(c) => format!("{rendered} comment: {c}"),
+                None => rendered,
+            };
+            // An empty message leaves no `info` at all, as in `HAProxy`, whose log and
+            // `last_chk` carry the description only when it is non-empty.
+            let info = if info.is_empty() { None } else { Some(info) };
+            let status_code = (status.0 == "L7STS").then_some(resp.status as i16);
+            HttpVerdict::Fail { code: status.0, desc: status.1, status: status_code, info }
+        }
+        None => fail_with(status, resp, default.to_string(), rule.comment.as_deref()),
+    }
 }
 
 /// Compiles a regular expression written in the configuration (checked when it was read).
@@ -1504,7 +1811,7 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
                 if !last_read {
                     return HttpVerdict::Wait;
                 }
-                return fail_with(rsp, resp, "HTTP content check could not find a response body".to_string(), comment);
+                return fail_expect(err_status_of(rule, rsp.0, rsp.1), resp, "HTTP content check could not find a response body", rule, render);
             }
             let needle = match &rule.pattern {
                 HttpCheckExpectPattern::String(t) => Some(t.clone()),
@@ -1532,16 +1839,16 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
                 return HttpVerdict::Wait;
             }
             if m != rule.negate {
-                return HttpVerdict::Pass { status: resp.status };
+                return HttpVerdict::Pass { status: resp.status as i16 };
             }
             let info = if rule.negate { "HTTP check matched unwanted content" } else { "HTTP content check did not match" };
-            return fail_with(rsp, resp, info.to_string(), comment);
+            return fail_expect(err_status_of(rule, rsp.0, rsp.1), resp, info, rule, render);
         }
     };
     if matched != rule.negate {
-        HttpVerdict::Pass { status: resp.status }
+        HttpVerdict::Pass { status: resp.status as i16 }
     } else {
-        fail_with(("L7STS", "Layer7 wrong status"), resp, resp.reason.clone(), comment)
+        fail_expect(err_status_of(rule, "L7STS", "Layer7 wrong status"), resp, &resp.reason, rule, render)
     }
 }
 
@@ -1568,7 +1875,21 @@ fn http_verdict_slice(
         }
     };
     if let Some(ResolvedHttpStep::Expect(rule)) = steps.first().filter(|_| resp.parse_error) {
-        return (unparsed_reply_failure(rule, &resp), 0, None);
+        // `HAProxy` reaches this through the rule's `error:` label, which evaluates the
+        // rule's `status-code` before reporting.
+        let px = &proxies[check.proxy()];
+        let reg = crate::engine::sample_registry();
+        let render = |fmt: &str| {
+            LogFormat::compile(fmt, reg)
+                .map(|f| with_check_ctx(check, px, proxies, &check.run.vars, Some(&resp), |data, ctx| f.render_value(data, reg, ctx)))
+                .unwrap_or_default()
+        };
+        let verdict = unparsed_reply_failure(rule, &resp, &render).override_fail_status(
+            rule.status_code
+                .as_deref()
+                .and_then(|expr| status_code_expr(expr, check, px, proxies, &check.run.vars, &resp)),
+        );
+        return (verdict, 0, None);
     }
 
     let group_len = steps.iter().take_while(|s| matches!(s, ResolvedHttpStep::Expect(_) | ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. })).count();
@@ -1595,13 +1916,75 @@ fn http_verdict_slice(
             };
             match http_expect(e, &resp, last_read, &render) {
                 HttpVerdict::Pass { .. } => {}
-                other => return (other, 0, None),
+                // A `Wait` needs more data and is reported without a status; `HAProxy`
+                // evaluates the failing rule's `status-code` only when the rule finally
+                // fails (its `error:` label).
+                other if matches!(other, HttpVerdict::Wait) => return (other, 0, None),
+                other => {
+                    let other = other.override_fail_status(
+                        e.status_code
+                            .as_deref()
+                            .and_then(|expr| status_code_expr(expr, check, px, proxies, vars_ref, &resp)),
+                    );
+                    return (other, 0, None);
+                }
             }
         } else if let Some(ref mut vars) = local_vars {
             run_var_step(check, proxies, step, vars, Some(&resp));
         }
     }
-    (HttpVerdict::Pass { status: resp.status }, group_len, local_vars)
+    // `HAProxy` reports a passed check through `tcpcheck_expect_onsuccess_message` on
+    // `check->current_step`: the last step that advanced the check. `set-var` and
+    // `unset-var` do not advance it, so the `status-code` that applies is the one of the
+    // group's last `expect` when the group ends the check; the reported status is then the
+    // expression's value, not the response's.
+    let status = (group_len == steps.len())
+        .then(|| {
+            last_expect_status_code(group)
+                .and_then(|expr| {
+                    status_code_expr(expr, check, px, proxies, local_vars.as_ref().unwrap_or(&check.run.vars), &resp)
+                })
+                .unwrap_or(resp.status as i16)
+        })
+        .unwrap_or(resp.status as i16);
+    (HttpVerdict::Pass { status }, group_len, local_vars)
+}
+
+/// The `status-code` expression of a group's last `expect` rule, if it has one: the rule
+/// `HAProxy`'s `tcpcheck_main` passes to `tcpcheck_expect_onsuccess_message`, since
+/// `set-var` / `unset-var` steps do not move `check->current_step`.
+fn last_expect_status_code(group: &[ResolvedHttpStep]) -> Option<&str> {
+    let mut last: Option<&ResolvedHttpExpectRule> = None;
+    for step in group {
+        if let ResolvedHttpStep::Expect(rule) = step {
+            last = Some(rule);
+        }
+    }
+    last.and_then(|rule| rule.status_code.as_deref())
+}
+
+/// The `info` a passing check reports (`tcpcheck_expect_onsuccess_message`): the
+/// `on-success` log-format of the last `expect` rule, evaluated with the response the check
+/// ended on. `HAProxy` clears the description then, so an empty rendering reports no
+/// `info`; a check with no `expect` rule, or one whose rule has no `on-success`, reports
+/// none.
+fn on_success_info(check: &ServerCheckState, chk: &ResolvedHttpCheck, proxies: &crate::table::Table) -> Option<String> {
+    let rule = chk.steps.iter().rev().find_map(|s| match s {
+        ResolvedHttpStep::Expect(e) => Some(e),
+        _ => None,
+    })?;
+    let fmt = rule.on_success.as_deref()?;
+    let resp = parse_http_response(&check.run.recv_buf).ok()?;
+    let px = &proxies[check.proxy()];
+    let reg = crate::engine::sample_registry();
+    let rendered = LogFormat::compile(fmt, reg)
+        .map(|f| with_check_ctx(check, px, proxies, &check.run.vars, resp.as_ref(), |data, ctx| f.render_value(data, reg, ctx)))
+        .unwrap_or_default();
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(rendered)
+    }
 }
 
 /// The bare `strerror(errno)` text, without the `" (os error N)"` that Rust's
@@ -1667,7 +2050,7 @@ pub fn step_check(
 
     if check.resolved_config.is_none() {
         check.resolved_config = get_resolved_check_config(check.proxy(), check.server(), check.addr);
-        check.http_send = HttpSendFormats::shared_for(check.resolved_config.as_ref());
+        check.formats = CheckFormats::shared_for(check.resolved_config.as_ref());
     }
 
     if check.in_progress {
@@ -1682,8 +2065,10 @@ pub fn step_check(
                 | CheckSubState::HttpRunning { phase: HttpStepPhase::Connecting, .. }
                 | CheckSubState::ProtoConnecting { .. }
                 | CheckSubState::Idle => ("L4TOUT", "Layer4 timeout", None),
-                CheckSubState::HttpRunning { .. }
-                | CheckSubState::RedisRunning { .. }
+                CheckSubState::HttpRunning { step_idx, .. } => {
+                    http_timeout_status(http_steps_of(check), *step_idx)
+                }
+                CheckSubState::RedisRunning { .. }
                 | CheckSubState::SmtpRunning { .. }
                 | CheckSubState::LdapRunning { .. }
                 | CheckSubState::MysqlRunning { .. }
@@ -1729,6 +2114,25 @@ pub fn step_check(
                     Ok(Some(io::Error::from(io::ErrorKind::NotConnected)))
                 };
                 if let Ok(None) = connect_res {
+                    // `check-send-proxy`: the PROXY protocol v1 header goes on the raw
+                    // connection, before the (TLS) handshake. If it cannot be sent in full
+                    // the check fails.
+                    if check.resolved_config
+                        .as_deref()
+                        .is_some_and(|r| matches!(r, ResolvedCheckConfig::TcpConnect { send_proxy: true }))
+                    {
+                        let target = check_target(check);
+                        if !send_check_proxy_header(check, target) {
+                            cleanup_check_socket(check, fdtab, poller);
+                            let event = check.on_failure_full("L7RSP", "Connection closed by server", duration, None, None);
+                            let next = check.schedule_next(now);
+                            check.next_check = next;
+                            return Ok(CheckStep {
+                                next: Some(next),
+                                event,
+                            });
+                        }
+                    }
                     if let Some(step) = check_handshake_step(check, fdtab, poller, raw_fd, now, duration) {
                         return Ok(step);
                     }
@@ -1911,7 +2315,7 @@ pub fn step_check(
         // A reference to the backend's shared check (it was a deep copy per run).
         let resolved = check.resolved_config.clone();
 
-        match resolved.as_deref().unwrap_or(&ResolvedCheckConfig::TcpConnect) {
+        match resolved.as_deref().unwrap_or(&ResolvedCheckConfig::TcpConnect { send_proxy: false }) {
             ResolvedCheckConfig::Http(_) => {
                 check.run.vars.clear();
                 check.run.req_buf.clear();
@@ -1973,11 +2377,14 @@ pub fn step_check(
                     }
                 }
             }
-            ResolvedCheckConfig::TcpConnect => {
+            ResolvedCheckConfig::TcpConnect { send_proxy } => {
                 check.run.sub_state = CheckSubState::TcpConnecting;
                 match connect_check(proxies, check, None, true) {
                     Ok((sock, immediate)) => {
-                        if immediate {
+                        // `check-send-proxy`: the PROXY protocol v1 header goes right after
+                        // the connect (the `TcpConnecting` step sends it), so an immediate
+                        // connect is not finished yet.
+                        if immediate && !*send_proxy {
                             let event = check.on_success(0);
                             let next = check.schedule_next(now);
                             check.next_check = next;
@@ -2043,7 +2450,7 @@ fn fail_http_step(
     duration: u32,
     code: &'static str,
     desc: &'static str,
-    status: Option<u16>,
+    status: Option<i16>,
     info: Option<String>,
 ) -> CheckStep {
     cleanup_check_socket(check, fdtab, poller);
@@ -2115,8 +2522,20 @@ fn progress_http_check(
                 check.run.req_buf.clear();
                 send_offset = 0;
 
-                let base = addr.map_or_else(|| check.config.check_addr.unwrap_or(check.addr.ip()), |a| a.ip());
-                let target_addr = SocketAddr::new(base, port.unwrap_or(check.addr.port()));
+                // `tcpcheck_eval_connect`: the rule's address, else the `addr` address,
+                // else the server's; the port is the rule's (already the `port` keyword
+                // when the rule gave none; a rule port of 0 is unset, so the keyword is
+                // named again), else the one the `addr` address carries, else the
+                // server's.
+                let base = addr.map_or_else(
+                    || match check.config.check_addr {
+                        Some(ca) => ca.ip(),
+                        None => check.addr.ip(),
+                    },
+                    |a| a.ip(),
+                );
+                let target_addr =
+                    SocketAddr::new(base, check_port_chain(check, &[*port, check.config.check_port]));
                 check.run.http_target_addr = target_addr;
 
                 match connect_check(proxies, check, Some(target_addr), true) {
@@ -2247,11 +2666,38 @@ fn progress_http_check(
     }
 
     let status = check.http_code;
+    // The success `info` reads the response the check ended on, before `cleanup_check_socket`
+    // releases the run state back to the pool.
+    let info = on_success_info(check, chk, proxies);
     cleanup_check_socket(check, fdtab, poller);
-    let event = check.on_success_full("L7OK", "Layer7 check passed", duration, status, None);
+    // The check passes through the rule the `ok-status` is written on; only the default
+    // layer 7 (and `L7OK` itself) carries the response code.
+    let (code, desc, http_code) = match chk.ok_status {
+        Some("L4OK") => ("L4OK", "Layer4 check passed", None),
+        Some("L6OK") => ("L6OK", "Layer6 check passed", None),
+        _ => ("L7OK", "Layer7 check passed", status),
+    };
+    let event = check.on_success_full(code, desc, duration, http_code, info);
     let next = check.schedule_next(now);
     check.next_check = next;
     Ok(CheckStep { next: Some(next), event })
+}
+
+/// The status of a timeout while the HTTP check was waiting on rule `idx`: that rule's
+/// `tout-status`, otherwise layer 7 (`chk_report_conn_err`).
+fn http_timeout_status(steps: &[ResolvedHttpStep], idx: usize) -> (&'static str, &'static str, Option<String>) {
+    match steps.get(idx) {
+        Some(ResolvedHttpStep::Expect(r)) => match r.tout_status {
+            Some(s) => (s, status_desc(s), None),
+            None => ("L7TOUT", "Layer7 timeout", None),
+        },
+        _ => ("L7TOUT", "Layer7 timeout", None),
+    }
+}
+
+/// The steps of a check that is running an HTTP one.
+fn http_steps_of(check: &ServerCheckState) -> &[ResolvedHttpStep] {
+    if let Some(ResolvedCheckConfig::Http(chk)) = check.resolved_config.as_deref() { &chk.steps } else { &[] }
 }
 
 /// The status of a timeout while rule `idx` of a script was running: while it was
@@ -2260,8 +2706,39 @@ fn tcp_timeout_status(steps: &[ResolvedTcpStep], idx: usize) -> (&'static str, &
     let info = Some(tcp_step_suffix(steps, idx));
     match steps.get(idx) {
         Some(ResolvedTcpStep::Connect { .. }) => ("L4TOUT", "Layer4 timeout", info),
+        // A timeout while an `expect` waits reads the head's `tout-status`, if it names one.
+        Some(ResolvedTcpStep::Expect {
+            tout_status, ..
+        }) if *tout_status != TcpCheckExpectStatus::Unknown => {
+            let (c, d) = named_expect_status(*tout_status);
+            (c, d, info)
+        }
         _ => ("L7TOUT", "Layer7 timeout", info),
     }
+}
+
+/// The `HCHK_STATUS_*` code of a named `tcp-check expect` status and its description,
+/// taken from the `CHECK_STATUSES` table.
+fn named_expect_status(st: TcpCheckExpectStatus) -> (&'static str, &'static str) {
+    let code = match st {
+        TcpCheckExpectStatus::L4Ok => "L4OK",
+        TcpCheckExpectStatus::L6Ok => "L6OK",
+        TcpCheckExpectStatus::L7Ok => "L7OK",
+        TcpCheckExpectStatus::L4Con => "L4CON",
+        TcpCheckExpectStatus::L6Rsp => "L6RSP",
+        TcpCheckExpectStatus::L7Rsp => "L7RSP",
+        TcpCheckExpectStatus::L7Sts => "L7STS",
+        TcpCheckExpectStatus::L4Tout => "L4TOUT",
+        TcpCheckExpectStatus::L6Tout => "L6TOUT",
+        TcpCheckExpectStatus::L7Tout => "L7TOUT",
+        TcpCheckExpectStatus::Unknown => return ("UNK", "Unknown"),
+    };
+    let desc = CHECK_STATUSES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, d)| *d)
+        .unwrap_or("Unknown");
+    (code, desc)
 }
 
 /// The script of a check that is running one.
@@ -2272,6 +2749,22 @@ fn tcp_steps_of(check: &ServerCheckState) -> &[ResolvedTcpStep] {
 /// The step number `HAProxy` gives rule `idx` of a `tcp-check` script: rules count from 1,
 /// and the connect it adds itself, when the script does not start with one, is step 0 (so
 /// the first rule after it is step 1). Comment rules take an index too.
+/// Decodes the rendered log-format of a `send-binary-lf` step into `out`, the way
+/// `parse_binary` does: an even number of characters, each pair an ASCII hex digit.
+/// Spaces and a `0x` prefix are not accepted. `out` is left untouched on failure.
+fn parse_binary_into(src: &str, out: &mut Vec<u8>) -> bool {
+    if src.len() % 2 != 0 {
+        return false;
+    }
+    for pair in src.as_bytes().chunks_exact(2) {
+        let (Some(h), Some(l)) = ((pair[0] as char).to_digit(16), (pair[1] as char).to_digit(16)) else {
+            return false;
+        };
+        out.push((h << 4 | l) as u8);
+    }
+    true
+}
+
 fn tcp_step_id(steps: &[ResolvedTcpStep], idx: usize) -> usize {
     if matches!(steps.first(), Some(ResolvedTcpStep::Connect { implicit: true, .. })) {
         idx
@@ -2282,8 +2775,11 @@ fn tcp_step_id(steps: &[ResolvedTcpStep], idx: usize) -> usize {
 
 /// The comment of a rule: its own, or that of the `tcp-check comment` just before it.
 fn tcp_step_comment(steps: &[ResolvedTcpStep], idx: usize) -> Option<&str> {
-    if let Some(ResolvedTcpStep::Expect { comment: Some(c), .. } | ResolvedTcpStep::Connect { comment: Some(c), .. }) =
-        steps.get(idx)
+    if let Some(
+        ResolvedTcpStep::Expect { comment: Some(c), .. }
+        | ResolvedTcpStep::Connect { comment: Some(c), .. }
+        | ResolvedTcpStep::SendLf { comment: Some(c), .. },
+    ) = steps.get(idx)
     {
         return Some(c);
     }
@@ -2320,6 +2816,8 @@ fn tcp_step_suffix(steps: &[ResolvedTcpStep], idx: usize) -> String {
         Some(ResolvedTcpStep::Connect { rule_port: Some(p), .. }) => s.push_str(&format!(" (connect port {p})")),
         Some(ResolvedTcpStep::Connect { .. }) => s.push_str(" (connect)"),
         Some(ResolvedTcpStep::Send(_)) => s.push_str(" (send)"),
+        // `HAProxy` names the step by its action, not by which kind of data it sends.
+        Some(ResolvedTcpStep::SendLf { .. }) => s.push_str(" (send)"),
         Some(ResolvedTcpStep::Expect { pattern, .. }) => match pattern {
             ResolvedTcpExpectPattern::String(t) => s.push_str(&format!(" (expect string '{t}')")),
             ResolvedTcpExpectPattern::Binary(b) => {
@@ -2327,6 +2825,8 @@ fn tcp_step_suffix(steps: &[ResolvedTcpStep], idx: usize) -> String {
                 s.push_str(&format!(" (expect binary '{hex}')"));
             }
             ResolvedTcpExpectPattern::RString(_) => s.push_str(" (expect regex)"),
+            ResolvedTcpExpectPattern::StringLf(_) => s.push_str(" (expect log-format string)"),
+            ResolvedTcpExpectPattern::BinaryLf(_) => s.push_str(" (expect log-format binary)"),
         },
         _ => {}
     }
@@ -2349,6 +2849,12 @@ fn tcp_expect_failure_info(steps: &[ResolvedTcpStep], idx: usize, empty: bool, m
             }
             Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::Binary(_), .. }) => {
                 format!("{what} (binary) at step {id}")
+            }
+            Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::StringLf(_), .. }) => {
+                format!("{what} (log-format string) at step {id}")
+            }
+            Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::BinaryLf(_), .. }) => {
+                format!("{what} (log-format binary) at step {id}")
             }
             _ => format!("{what} (regex) at step {id}"),
         }
@@ -2375,6 +2881,35 @@ fn tcp_connect_failure_info(steps: &[ResolvedTcpStep], idx: usize, err: Option<&
 
 /// `tune.bufsize`: an input buffer this full ends the wait for more data.
 const TCP_CHECK_BUFSIZE: usize = 16384;
+
+/// `tcpcheck_expect_onerror_message` / `tcpcheck_expect_onsuccess_message`: evaluate the
+/// rule's `status-code` expression in the check context, cast the sample through a
+/// string to a signed int and keep the low 16 bits -- `check->code` is a `short` in the
+/// oracle, so `int(70000)` stores 4464 and `int(-5)` stores -5 (printed `code: -5` in
+/// the log, `4294967291` in `show stat`). A missing sample or a cast that fails leaves
+/// the code where it was.
+fn tcp_status_code(check: &ServerCheckState, proxies: &crate::table::Table, expr: &str) -> Option<i16> {
+    let Some(px) = proxies.get(check.proxy()) else { return None };
+    let smp = with_check_ctx(check, px, proxies, &check.run.vars, None, |_, ctx| {
+        alcyon_sample::Expr::cached(expr)
+            .ok()
+            .and_then(|e| e.eval_sample(crate::engine::sample_registry(), ctx))
+    })?;
+    // A sample that is already a signed int is used as is; anything else goes through
+    // the oracle's two-step cast (to a string, then to a signed int).
+    let i = match smp {
+        alcyon_sample::Sample::Sint(i) => i,
+        other => match alcyon_sample::cast::cast(other, alcyon_sample::SampleType::Str)
+            .and_then(|s| alcyon_sample::cast::cast(s, alcyon_sample::SampleType::Sint))
+        {
+            // A cast to a signed int, once it succeeds, gives a signed-int sample; the
+            // other outcomes (no string, no integer in it) leave the code where it was.
+            Some(alcyon_sample::Sample::Sint(i)) => i,
+            _ => return None,
+        },
+    };
+    Some(i as i16)
+}
 
 /// Starts execution of TCP multi-step check.
 fn progress_tcp_steps_start(
@@ -2424,10 +2959,15 @@ fn progress_tcp_check(
 
     while step_idx < steps.len() {
         match &steps[step_idx] {
-            ResolvedTcpStep::Connect { port, implicit, .. } => {
+            ResolvedTcpStep::Connect { port, implicit, send_proxy, .. } => {
                 let allow_socks4 = *implicit;
-                let target_addr =
-                    SocketAddr::new(check.config.check_addr.unwrap_or(check.addr.ip()), port.unwrap_or(check.addr.port()));
+                // `tcpcheck_eval_connect`: the `addr` address if there is one, else the
+                // server's; the port is the rule's, then `port`, then the one the `addr`
+                // address carries, then the server's.
+                let target_addr = SocketAddr::new(
+                    check.config.check_addr.map_or_else(|| check.addr.ip(), |a| a.ip()),
+                    check_port_chain(check, &[*port, check.config.check_port]),
+                );
                 // The socket in hand is this step's own connection only for the first
                 // step (opened by `progress_tcp_steps_start`) or when this step's connect
                 // is the one in flight. Otherwise it is the previous step's, and a
@@ -2457,10 +2997,15 @@ fn progress_tcp_check(
                             return Ok(step);
                         }
                         check.run.tcp_connect_step = None;
+                        if let Some(step) = finish_tcp_connect_step(
+                            check, fdtab, poller, now, duration, target_addr, *send_proxy,
+                        ) {
+                            return Ok(step);
+                        }
                         step_idx += 1;
                         continue;
                     }
-                    
+
                     let connect_err = connect_res.as_ref().ok().and_then(Option::as_ref);
                     let info = tcp_connect_failure_info(&steps, step_idx, connect_err);
                     cleanup_check_socket(check, fdtab, poller);
@@ -2483,7 +3028,7 @@ fn progress_tcp_check(
                 send_offset = 0;
 
                 let connected = connect_check(proxies, check, Some(target_addr), allow_socks4);
-                if let Ok((sock, immediate)) = connected {
+                if let Ok((sock, _)) = connected {
                         let raw_fd = sock.as_raw_fd();
                         check.run.check_fd = Some(raw_fd);
                         check.run.tcp_connect_step = Some(step_idx);
@@ -2502,11 +3047,6 @@ fn progress_tcp_check(
                             true,
                         );
                         check.sock = Some(sock);
-
-                        if immediate {
-                            step_idx += 1;
-                            continue;
-                        }
                         check.run.sub_state = CheckSubState::TcpRunning {
                             step_idx,
                             send_offset,
@@ -2569,11 +3109,124 @@ fn progress_tcp_check(
                 send_offset = 0;
                 step_idx += 1;
             }
+            ResolvedTcpStep::SendLf {
+                fmt: _,
+                binary,
+                comment: _,
+            } => {
+                // A connect that passed left its socket in place.
+                let sock = check.sock.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+
+                let raw_fd = sock.as_raw_fd();
+                if send_offset == 0 {
+                    // The input buffer is released when a `send` is evaluated.
+                    recv_buf.clear();
+                }
+                // The log-format is rendered once per step, into the pooled run buffer,
+                // and the partial send resumes against it (`HAProxy` keeps it in
+                // `check->bo` until the step is fully sent).
+                if check.run.tcp_lf_step != step_idx {
+                    check.run.tcp_lf_buf.clear();
+                    // The formats are compiled once per resolved check and shared through
+                    // the thread's last one (the same cache `http-check` uses); a step
+                    // that reached this point owns its format: load refuses a script whose
+                    // `send-lf` would not compile.
+                    let fmts = resolved
+                        .as_ref()
+                        .and_then(|cfg| TcpSendFormats::shared_for(Some(cfg)))
+                        .expect("the tcp check ran from its resolved config");
+                    let lf = fmts
+                        .steps
+                        .get(step_idx)
+                        .and_then(Option::as_ref)
+                        .expect("the send-lf format is compiled with the check config; load refuses it otherwise");
+                    let px = proxies
+                        .get(check.proxy())
+                        .expect("the proxy owns its check");
+                    // The pooled scratch renders the log-format (`HAProxy` builds it into a
+                    // transient buffer); it is taken and restored around the render, so no
+                    // String is allocated per check.
+                    let mut rendered = std::mem::take(&mut check.run.scratch);
+                    rendered.clear();
+                    let reg = crate::engine::sample_registry();
+                    with_check_ctx(&*check, px, proxies, &check.run.vars, None, |data, ctx| {
+                        lf.render_value_into(&mut rendered, data, reg, ctx);
+                    });
+                    let built = if *binary {
+                        parse_binary_into(&rendered, &mut check.run.tcp_lf_buf)
+                    } else {
+                        check.run.tcp_lf_buf.extend_from_slice(rendered.as_bytes());
+                        true
+                    };
+                    check.run.scratch = rendered;
+                    if !built {
+                        // `parse_binary` rejected the rendered hex: the step fails at the
+                        // step's own id (`tcpcheck_get_step_id`).
+                        cleanup_check_socket(check, fdtab, poller);
+                        let info = format!(
+                            "tcp-check send : failed to build log-format string at step {}",
+                            tcp_step_id(&steps, step_idx)
+                        );
+                        let event = check.on_failure_full(
+                            "L7RSP",
+                            "Layer7 invalid response",
+                            duration,
+                            None,
+                            Some(info),
+                        );
+                        let next = check.schedule_next(now);
+                        check.next_check = next;
+                        return Ok(CheckStep {
+                            next: Some(next),
+                            event,
+                        });
+                    }
+                    check.run.tcp_lf_step = step_idx;
+                }
+                let data = &check.run.tcp_lf_buf;
+                while send_offset < data.len() {
+                    match check.xprt.send(sock.as_fd(), &data[send_offset..]) {
+                        Ok(Io::Done(n)) => {
+                            send_offset += n;
+                        }
+                        Ok(Io::WouldBlock) => {
+                            fdtab.clear_ready(raw_fd, false, true);
+                            check.run.sub_state = CheckSubState::TcpRunning {
+                                step_idx,
+                                send_offset,
+                                recv_buf,
+                            };
+                            return Ok(CheckStep::pending(Some(check.exp)));
+                        }
+                        Ok(Io::Closed | Io::Eof) | Err(_) => {
+                            cleanup_check_socket(check, fdtab, poller);
+                            let event = check.on_failure_full(
+                                "L7RSP",
+                                "Layer7 invalid response",
+                                duration,
+                                None,
+                                Some(format!("at step {} of tcp-check", step_idx + 1)),
+                            );
+                            let next = check.schedule_next(now);
+                            check.next_check = next;
+                            return Ok(CheckStep {
+                                next: Some(next),
+                                event,
+                            });
+                        }
+                    }
+                }
+                send_offset = 0;
+                step_idx += 1;
+            }
             ResolvedTcpStep::Expect {
                 pattern,
                 negate,
                 min_recv,
-                comment: _,
+                comment,
+                err_status,
+                status_code,
+                ..
             } => {
                 let sock = check.sock.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
 
@@ -2606,7 +3259,66 @@ fn progress_tcp_check(
                 // resumes from the head of its run of `expect` rules (which is also the step
                 // a timeout then names). Matched data is not consumed; a `send` or a new
                 // `connect` drops it.
-                let decided = check_reply::tcp_expect(pattern, *min_recv, &recv_buf, last_read);
+                let mut lf_error: Option<&'static str> = None;
+                // `[!]string-lf` / `[!]binary-lf`: the format is compiled once per resolved
+                // check (`TcpExpectFormats`) and rendered here in the check's session; an
+                // empty render, or a hex string `parse_binary` refuses, fails the step with
+                // HAProxy's words, without the step suffix.
+                let lf_fmts: Option<Arc<TcpExpectFormats>> = match pattern {
+                    ResolvedTcpExpectPattern::StringLf(_) | ResolvedTcpExpectPattern::BinaryLf(_) => {
+                        TcpExpectFormats::shared_for(check.resolved_config.as_ref())
+                    }
+                    _ => None,
+                };
+                let lf = lf_fmts.as_deref().and_then(|f| f.steps.get(step_idx).and_then(Option::as_ref));
+                let decided: Option<bool> = match pattern {
+                    ResolvedTcpExpectPattern::StringLf(_) => {
+                        let mut scratch = std::mem::take(&mut check.run.scratch);
+                        let d = match render_tcp_check_format(check, proxies, lf, &mut scratch) {
+                            Some(needle) if !needle.is_empty() => {
+                                check_reply::tcp_expect_lf(needle.as_bytes(), *min_recv, &recv_buf, last_read)
+                            }
+                            _ => {
+                                lf_error = Some("log-format string evaluated to an empty string");
+                                None
+                            }
+                        };
+                        check.run.scratch = scratch;
+                        d
+                    }
+                    ResolvedTcpExpectPattern::BinaryLf(_) => {
+                        let mut scratch = std::mem::take(&mut check.run.scratch);
+                        let d = match render_tcp_check_format(check, proxies, lf, &mut scratch) {
+                            Some(needle) if !needle.is_empty() => {
+                                if check_reply::parse_binary_hex(needle, &mut check.run.lf_needle).is_err() {
+                                    lf_error =
+                                        Some("Failed to parse hexastring resulting of eval of a log-format string");
+                                    None
+                                } else {
+                                    check_reply::tcp_expect_lf(&check.run.lf_needle, *min_recv, &recv_buf, last_read)
+                                }
+                            }
+                            _ => {
+                                lf_error = Some("log-format string evaluated to an empty string");
+                                None
+                            }
+                        };
+                        check.run.scratch = scratch;
+                        d
+                    }
+                    _ => check_reply::tcp_expect(pattern, *min_recv, &recv_buf, last_read),
+                };
+                if let Some(info) = lf_error {
+                    cleanup_check_socket(check, fdtab, poller);
+                    let event =
+                        check.on_failure_full("L7RSP", "Layer7 invalid response", duration, None, Some(info.to_string()));
+                    let next = check.schedule_next(now);
+                    check.next_check = next;
+                    return Ok(CheckStep {
+                        next: Some(next),
+                        event,
+                    });
+                }
                 let wait = decided.is_none();
                 let matched = decided.unwrap_or(false);
                 if wait {
@@ -2621,9 +3333,42 @@ fn progress_tcp_check(
                 if matched != *negate {
                     step_idx += 1;
                 } else {
-                    let info = tcp_expect_failure_info(&steps, step_idx, recv_buf.is_empty(), matched);
+                    // `tcpcheck_expect_onerror_message`: the failing rule's `status-code`
+                    // expression sets the check's code.
+                    let status_code_val = status_code.as_deref().and_then(|e| tcp_status_code(check, proxies, e));
+                    // The rule's `on-error` log-format,
+                    // when it has one, replaces the generic message; the rule's comment is
+                    // concatenated to the result.
+                    let mut info = tcp_expect_failure_info(&steps, step_idx, recv_buf.is_empty(), matched);
+                    if let Some(fmt) = check
+                        .formats
+                        .as_ref()
+                        .and_then(|f| f.tcp_expect.as_ref())
+                        .and_then(|f| f.steps.get(step_idx))
+                        .and_then(|s| s.as_ref())
+                        .and_then(|s| s.on_error.as_ref())
+                    {
+                        if let Some(px) = proxies.get(check.proxy()) {
+                            info.clear();
+                            let reg = crate::engine::sample_registry();
+                            with_check_ctx(check, px, proxies, &check.run.vars, None, |data, ctx| {
+                                fmt.render_value_into(&mut info, data, reg, ctx);
+                            });
+                            if let Some(c) = comment {
+                                info.push_str(" comment: ");
+                                info.push_str(c);
+                            }
+                        }
+                    }
+                    let info = if info.is_empty() { None } else { Some(info) };
                     cleanup_check_socket(check, fdtab, poller);
-                    let event = check.on_failure_full("L7RSP", "Layer7 invalid response", duration, None, Some(info));
+                    // The rule's `error-status`, `L7RSP` when it names none.
+                    let (code, desc) = if *err_status != TcpCheckExpectStatus::Unknown {
+                        named_expect_status(*err_status)
+                    } else {
+                        ("L7RSP", "Layer7 invalid response")
+                    };
+                    let event = check.on_failure_full(code, desc, duration, status_code_val, info);
                     let next = check.schedule_next(now);
                     check.next_check = next;
                     return Ok(CheckStep {
@@ -2639,18 +3384,68 @@ fn progress_tcp_check(
     }
 
     // All steps completed successfully!
-    cleanup_check_socket(check, fdtab, poller);
-    let code = if steps.len() == 1 && matches!(steps[0], ResolvedTcpStep::Connect { .. }) {
-        "L4OK"
-    } else {
-        "L7OK"
+    // `tcpcheck_expect_onsuccess_message`: the last rule's `status-code` expression sets
+    // the check's code; a last rule without one (or a cast that fails) leaves the zero.
+    // Evaluated before the socket cleanup, which returns the run (and its variables)
+    // to the pool.
+    // The status of a success is the status of the last rule evaluated: a `connect` reports
+    // `L4OK`, a `send` reports `L7OK`, and an `expect` reports its `ok-status` (`L7OK`
+    // without one). A `comment` is not evaluated in this sense, so the last rule evaluated
+    // is the last step that is not a `comment`. The parser always adds the implicit
+    // `connect` when the script does not start with one, so the walk stops on a rule.
+    let last = steps
+        .iter()
+        .rev()
+        .find(|s| !matches!(s, ResolvedTcpStep::Comment(_)))
+        .expect("the parser always holds the implicit connect");
+    let last_code = match last {
+        ResolvedTcpStep::Expect { status_code: Some(e), .. } => tcp_status_code(check, proxies, e),
+        _ => None,
     };
-    // HAProxy's tcp-check success carries `info: "(tcp-check)"` (measured: a two-connect
-    // script logs `Layer7 check passed, code: 0, info: "(tcp-check)"`).
-    let (desc, http_code, info) = if code == "L4OK" {
-        ("Layer4 check passed", None, Some("(tcp-check)".to_string()))
+    // `tcpcheck_expect_onsuccess_message`, on the rule the check ends on: its `on-success`
+    // log-format when it has one -- an empty result carries no `info` at all -- else
+    // `info: "(tcp-check)"`. Rendered before the socket cleanup, which returns the run
+    // (and its variables) to the pool.
+    let mut on_success_info: Option<String> = None;
+    if let ResolvedTcpStep::Expect { .. } = last {
+        let idx = steps.iter().position(|s| std::ptr::eq(s, last)).unwrap_or(0);
+        if let Some(fmt) = check
+            .formats
+            .as_ref()
+            .and_then(|f| f.tcp_expect.as_ref())
+            .and_then(|f| f.steps.get(idx))
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.on_success.as_ref())
+        {
+            if let Some(px) = proxies.get(check.proxy()) {
+                let mut rendered = String::new();
+                let reg = crate::engine::sample_registry();
+                with_check_ctx(check, px, proxies, &check.run.vars, None, |data, ctx| {
+                    fmt.render_value_into(&mut rendered, data, reg, ctx);
+                });
+                on_success_info = Some(rendered);
+            }
+        }
+    }
+    cleanup_check_socket(check, fdtab, poller);
+    let (code, desc, http_code, info) = if let ResolvedTcpStep::Connect { implicit, .. } = last {
+        // The connect `HAProxy` adds itself carries no `info`.
+        ("L4OK", "Layer4 check passed", None, if *implicit { None } else { Some("(tcp-check)".to_string()) })
+    } else if let ResolvedTcpStep::Expect { ok_status, .. } = last {
+        let (code, desc) = if *ok_status != TcpCheckExpectStatus::Unknown {
+            named_expect_status(*ok_status)
+        } else {
+            ("L7OK", "Layer7 check passed")
+        };
+        let info = match on_success_info {
+            Some(s) if !s.is_empty() => Some(s),
+            Some(_) => None,
+            None => Some("(tcp-check)".to_string()),
+        };
+        (code, desc, last_code.or(Some(0)), info)
     } else {
-        ("Layer7 check passed", Some(0), Some("(tcp-check)".to_string()))
+        // A `send`: it always reports `L7OK`.
+        ("L7OK", "Layer7 check passed", Some(0), Some("(tcp-check)".to_string()))
     };
     let event = check.on_success_full(code, desc, duration, http_code, info);
     let next = check.schedule_next(now);
@@ -2672,22 +3467,38 @@ fn finish_reply(
     v: check_reply::Verdict,
 ) -> CheckStep {
     cleanup_check_socket(check, fdtab, poller);
+    let code = v.code.map(|c| c as i16);
     let event = if v.ok {
-        check.on_success_full(v.status, v.desc, duration, v.code, v.info)
+        check.on_success_full(v.status, v.desc, duration, code, v.info)
     } else {
-        check.on_failure_full(v.status, v.desc, duration, v.code, v.info)
+        check.on_failure_full(v.status, v.desc, duration, code, v.info)
     };
     let next = check.schedule_next(now);
     check.next_check = next;
     CheckStep { next: Some(next), event }
 }
 
-/// Where the plain TCP and protocol checks connect: the server's address, on `check port`
-/// when it has one (T495).
+/// The port of the `tcpcheck_eval_connect` chain (`src/tcpcheck.c`): the first non-zero
+/// port among `ports` (a `port` option parsed to 0 is not one, as in `if (connect->port)`),
+/// then the port the `addr` address carries, then the server's.
+fn check_port_chain(check: &ServerCheckState, ports: &[Option<u16>]) -> u16 {
+    for p in ports.iter().flatten().filter(|&&p| p != 0) {
+        return *p;
+    }
+    let addr_port = check.config.check_addr.map_or(0, |a| a.port());
+    if addr_port != 0 {
+        return addr_port;
+    }
+    check.addr.port()
+}
+
+/// Where the plain TCP and protocol checks connect: the `addr` address if there is one,
+/// else the server's; the port is `port` (the keyword), else the one the `addr` address
+/// carries, else the server's.
 fn check_target(check: &ServerCheckState) -> SocketAddr {
     SocketAddr::new(
-        check.config.check_addr.unwrap_or(check.addr.ip()),
-        check.config.check_port.unwrap_or(check.addr.port()),
+        check.config.check_addr.map_or_else(|| check.addr.ip(), |a| a.ip()),
+        check_port_chain(check, &[check.config.check_port]),
     )
 }
 
@@ -2738,6 +3549,77 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
         check.xprt = std::mem::replace(&mut check.xprt, ServerXprt::Plain).into_h2()?;
     }
     Ok((sock, false))
+}
+
+/// The PROXY protocol v1 line a check sends (`conn_send_proxy` -> `make_proxy_line_v1`):
+/// the check connection's own address and port as the source, the address it connected to
+/// as the destination, `TCP4` or `TCP6` by family, and `UNKNOWN` when the two differ or the
+/// local address cannot be read. Built on the stack, appended to `out`.
+fn write_check_proxy_v1(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAddr) {
+    let local = match sock.map(rustix::net::getsockname) {
+        Some(Ok(rustix::net::SocketAddrAny::V4(v4))) => Some(SocketAddr::V4(std::net::SocketAddrV4::new(*v4.ip(), v4.port()))),
+        Some(Ok(rustix::net::SocketAddrAny::V6(v6))) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*v6.ip(), v6.port(), 0, 0))),
+        _ => None,
+    };
+    let hdr = match (local, dst) {
+        (Some(SocketAddr::V4(s)), SocketAddr::V4(d)) => {
+            alcyon_proto::proxy_protocol::ProxyHeader::new_v1_ipv4(*s.ip(), *d.ip(), s.port(), d.port())
+        }
+        (Some(SocketAddr::V6(s)), SocketAddr::V6(d)) => {
+            alcyon_proto::proxy_protocol::ProxyHeader::new_v1_ipv6(*s.ip(), *d.ip(), s.port(), d.port())
+        }
+        _ => alcyon_proto::proxy_protocol::ProxyHeader::new_v1_unknown(),
+    };
+    let mut buf = [0u8; alcyon_proto::proxy_protocol::PP1_MAX_LINE_LEN];
+    if let Ok(n) = hdr.encode(&mut buf) {
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// Sends the `PROXY` protocol v1 header a check must send first (the `check-send-proxy`
+/// header, or the one of an explicit `tcp-check connect send-proxy`), built into the
+/// pooled request buffer. Returns `false` when the header cannot be sent in full (the
+/// socket is dead or the send would block).
+fn send_check_proxy_header(check: &mut ServerCheckState, target_addr: SocketAddr) -> bool {
+    check.run.req_buf.clear();
+    let Some(sock) = check.sock.as_ref() else {
+        return false;
+    };
+    write_check_proxy_v1(&mut check.run.req_buf, Some(sock), target_addr);
+    let mut off = 0;
+    while off < check.run.req_buf.len() {
+        match check.xprt.send(sock.as_fd(), &check.run.req_buf[off..]) {
+            Ok(Io::Done(n)) => off += n,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Completes a `tcp-check connect` step: when the step sends the PROXY protocol, the
+/// header goes out before the check moves on. Returns `None` when the step is complete
+/// and the caller advances, or the step that ends the check.
+fn finish_tcp_connect_step(
+    check: &mut ServerCheckState,
+    fdtab: &mut FdTab,
+    poller: &mut Poller,
+    now: Tick,
+    duration: u32,
+    target_addr: SocketAddr,
+    send_proxy: bool,
+) -> Option<CheckStep> {
+    if !send_proxy {
+        return None;
+    }
+    if !send_check_proxy_header(check, target_addr) {
+        cleanup_check_socket(check, fdtab, poller);
+        let event = check.on_failure_full("L7RSP", "Connection closed by server", duration, None, None);
+        let next = check.schedule_next(now);
+        check.next_check = next;
+        Some(CheckStep { next: Some(next), event })
+    } else {
+        None
+    }
 }
 
 /// The Host header an HTTP check sends, the automatic SNI of a TLS check
@@ -3024,7 +3906,7 @@ fn progress_smtp_check(
             }
             check_reply::SmtpGreeting::Failed(code, info) => {
                 cleanup_check_socket(check, fdtab, poller);
-                let event = check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code), info);
+                let event = check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code as i16), info);
                 let next = check.schedule_next(now);
                 check.next_check = next;
                 return Ok(CheckStep { next: Some(next), event });
@@ -3114,7 +3996,7 @@ fn progress_smtp_check(
             }
             check_reply::SmtpEhlo::Failed(code, info) => {
                 cleanup_check_socket(check, fdtab, poller);
-                let event = check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code), info);
+                let event = check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code as i16), info);
                 let next = check.schedule_next(now);
                 check.next_check = next;
                 return Ok(CheckStep {
@@ -3192,8 +4074,8 @@ fn progress_smtp_check(
 
         cleanup_check_socket(check, fdtab, poller);
         let event = match answer {
-            Ok((code, info)) => check.on_success_full("L7OK", "Layer7 check passed", duration, Some(code), info),
-            Err((code, info)) => check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code), info),
+            Ok((code, info)) => check.on_success_full("L7OK", "Layer7 check passed", duration, Some(code as i16), info),
+            Err((code, info)) => check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code as i16), info),
         };
         let next = check.schedule_next(now);
         check.next_check = next;
@@ -3366,7 +4248,7 @@ fn end_proto_check(
         ProtoReply::Passed(info) => check.on_success_full("L7OK", "Layer7 check passed", duration, Some(0), info),
         ProtoReply::Invalid(info) => check.on_failure_full("L7RSP", "Layer7 invalid response", duration, None, info),
         ProtoReply::WrongStatus(code, info) => {
-            check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code), info)
+            check.on_failure_full("L7STS", "Layer7 wrong status", duration, Some(code as i16), info)
         }
     };
     let next = check.schedule_next(now);
@@ -3923,6 +4805,25 @@ mod tests {
         assert_eq!([r("L7OKC"), r("L7OKCD")], [4; 2]);
     }
 
+    /// A named `ok-status`/`error-status`/`tout-status` reads its description from
+    /// [`CHECK_STATUSES`], so the reason text a check logs for it is the table's, word for
+    /// word.
+    #[test]
+    fn a_named_expect_status_reads_the_check_statuses_table() {
+        let s = |e| named_expect_status(e);
+        assert_eq!(s(TcpCheckExpectStatus::L4Ok), ("L4OK", "Layer4 check passed"));
+        assert_eq!(s(TcpCheckExpectStatus::L6Ok), ("L6OK", "Layer6 check passed"));
+        assert_eq!(s(TcpCheckExpectStatus::L7Ok), ("L7OK", "Layer7 check passed"));
+        assert_eq!(s(TcpCheckExpectStatus::L4Con), ("L4CON", "Layer4 connection problem"));
+        assert_eq!(s(TcpCheckExpectStatus::L6Rsp), ("L6RSP", "Layer6 invalid response"));
+        assert_eq!(s(TcpCheckExpectStatus::L7Rsp), ("L7RSP", "Layer7 invalid response"));
+        assert_eq!(s(TcpCheckExpectStatus::L7Sts), ("L7STS", "Layer7 wrong status"));
+        assert_eq!(s(TcpCheckExpectStatus::L4Tout), ("L4TOUT", "Layer4 timeout"));
+        assert_eq!(s(TcpCheckExpectStatus::L6Tout), ("L6TOUT", "Layer6 timeout"));
+        assert_eq!(s(TcpCheckExpectStatus::L7Tout), ("L7TOUT", "Layer7 timeout"));
+        assert_eq!(s(TcpCheckExpectStatus::Unknown), ("UNK", "Unknown"));
+    }
+
     /// The state word of `X-Haproxy-Server-State` (`httpchk_build_status_header`) across
     /// the health counter, `rise 2 fall 2`. `HAProxy` 3.5-dev8-885761-29, 2026-10-03, sent
     /// `UP 0/2` with health 1 while running, `UP` at full health, `DOWN` at 0; `DOWN 1/2`
@@ -3950,7 +4851,18 @@ mod tests {
     }
 
     fn expect(pattern: ResolvedTcpExpectPattern, negate: bool, comment: Option<&str>) -> ResolvedTcpStep {
-        ResolvedTcpStep::Expect { pattern, negate, min_recv: -1, comment: comment.map(String::from) }
+        ResolvedTcpStep::Expect {
+            pattern,
+            negate,
+            min_recv: -1,
+            comment: comment.map(String::from),
+            ok_status: TcpCheckExpectStatus::Unknown,
+            err_status: TcpCheckExpectStatus::Unknown,
+            tout_status: TcpCheckExpectStatus::Unknown,
+            status_code: None,
+            on_success: None,
+            on_error: None,
+        }
     }
 
     /// The words `HAProxy` puts after a failing tcp-check step: the step, what it did, its
@@ -3964,12 +4876,17 @@ mod tests {
             expect(ResolvedTcpExpectPattern::Binary(vec![0x61, 0x0A]), false, None),
             expect(ResolvedTcpExpectPattern::RString("a".into()), true, Some("own")),
             expect(ResolvedTcpExpectPattern::String("s".into()), false, None),
+            ResolvedTcpStep::SendLf { fmt: "f".into(), binary: false, comment: None },
+            ResolvedTcpStep::SendLf { fmt: "g".into(), binary: true, comment: Some("c2".into()) },
         ];
         assert_eq!(tcp_step_suffix(&steps, 0), " at initial connection step of tcp-check");
         assert_eq!(tcp_step_suffix(&steps, 1), " at step 1 of tcp-check");
         assert_eq!(tcp_step_suffix(&steps, 2), " at step 2 of tcp-check (send) comment: 'c1'");
         assert_eq!(tcp_step_suffix(&steps, 3), " at step 3 of tcp-check (expect binary '610A')");
         assert_eq!(tcp_step_suffix(&steps, 4), " at step 4 of tcp-check (expect regex) comment: 'own'");
+        // `HAProxy` names a `send-lf` / `send-binary-lf` step by its action: `(send)`.
+        assert_eq!(tcp_step_suffix(&steps, 6), " at step 6 of tcp-check (send)");
+        assert_eq!(tcp_step_suffix(&steps, 7), " at step 7 of tcp-check (send) comment: 'c2'");
         assert_eq!(tcp_step_suffix(&steps, 9), " at step 9 of tcp-check");
         let own = vec![connect(false, Some(7), Some("cc")), connect(false, None, None)];
         assert_eq!(tcp_step_suffix(&own, 0), " at step 1 of tcp-check (connect port 7) comment: 'cc'");
@@ -4297,6 +5214,7 @@ mod tests {
                 body: None,
                 body_lf: false,
             })],
+            ok_status: None,
         }))));
         let mut fdtab = FdTab::with_capacity(16);
         let mut poller = Poller::new(4).unwrap();
@@ -4345,9 +5263,16 @@ mod tests {
                     negate: false,
                     min_recv: -1,
                     comment: None,
+                    on_success: None,
+                    on_error: None,
+                    status_code: None,
                     step: 1,
+                    ok_status: None,
+                    err_status: None,
+                    tout_status: None,
                 }),
             ],
+            ok_status: None,
         };
         let proxies = crate::table::Table::new(Vec::new());
         let mut payload = Vec::new();
@@ -4364,7 +5289,8 @@ mod tests {
             &mut scratch,
         );
         let text = String::from_utf8_lossy(&payload);
-        assert!(text.starts_with("PROXY TCP4 127.0.0.1 127.0.0.1 0 8080\r\n"));
+        // No check socket: the source is unknown, so the line is `PROXY UNKNOWN`.
+        assert!(text.starts_with("PROXY UNKNOWN\r\n"), "{text}");
         assert!(text.contains("x-lit: 1\r\n"));
         assert!(text.contains("host: example.com\r\n"));
 
@@ -4518,6 +5444,279 @@ mod tests {
             cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
         }
     }
+
+    /// Grading (2026-11-28, measured on the 3.5-dev11 oracle): the header a check sends
+    /// names the check connection's own source address and port, and the family of the
+    /// addresses: `PROXY TCP4 127.0.0.1 127.0.0.1 <sport> <port>` and
+    /// `PROXY TCP6 ::1 ::1 <sport> <port>`.
+    #[test]
+    fn check_send_proxy_header_names_the_source_port_and_the_family() {
+        use std::io::Read as _;
+        for host in ["127.0.0.1", "::1"] {
+            let listener = std::net::TcpListener::bind((host, 0)).unwrap();
+            let dst = listener.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(dst).unwrap();
+            let src = client.local_addr().unwrap();
+            let mut s = ServerCheckState::new(0, 0, dst, ServerCheckConfig::default(), Tick(0));
+            s.sock = Some(OwnedFd::from(client));
+            assert!(send_check_proxy_header(&mut s, dst));
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut got = vec![0u8; 128];
+            let n = peer.read(&mut got).unwrap();
+            let fam = if dst.is_ipv4() { "TCP4" } else { "TCP6" };
+            let want = format!("PROXY {fam} {} {} {} {}\r\n", src.ip(), dst.ip(), src.port(), dst.port());
+            assert_eq!(String::from_utf8_lossy(&got[..n]), want);
+        }
+    }
+
+    /// `check-send-proxy`: the PROXY protocol v1 header is written to the check's request
+    /// buffer and sent on the check socket; a missing or unconnected socket fails the send,
+    /// and a failed send fails the `tcp-check connect` step with L7RSP.
+    #[test]
+    fn check_send_proxy_header_sends_and_finishes_connect_step() {
+        let target = "127.0.0.1:8080".parse().unwrap();
+
+        // No socket: the header cannot be sent.
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
+        assert!(!send_check_proxy_header(&mut s, target));
+
+        // Unconnected socket: the send fails, but the header was still built.
+        let sock = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            None,
+        ).unwrap();
+        s.sock = Some(sock);
+        assert!(!send_check_proxy_header(&mut s, target));
+        // An unbound socket reads as 0.0.0.0:0 for its own address.
+        assert_eq!(s.run.req_buf, b"PROXY TCP4 0.0.0.0 127.0.0.1 0 8080\r\n");
+
+        // Connected socket: the header is written and sent.
+        let (_listener, fd) = stalled_socket();
+        s.sock = Some(fd);
+        assert!(send_check_proxy_header(&mut s, target));
+
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+
+        // `finish_tcp_connect_step` with no send-proxy is a no-op.
+        assert!(finish_tcp_connect_step(&mut s, &mut fdtab, &mut poller, Tick(0), 0, target, false).is_none());
+
+        // send-proxy on a connected socket: the header goes out, the step continues.
+        assert!(finish_tcp_connect_step(&mut s, &mut fdtab, &mut poller, Tick(0), 0, target, true).is_none());
+
+        // send-proxy on an unconnected socket: the check fails with L7RSP.
+        let bad = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            None,
+        ).unwrap();
+        s.sock = Some(bad);
+        let step = finish_tcp_connect_step(&mut s, &mut fdtab, &mut poller, Tick(0), 0, target, true).unwrap();
+        assert!(step.event.is_some());
+        assert_eq!(s.last_status_code, "L7RSP");
+    }
+
+    /// A plain `check` with `check-send-proxy`: when the connection reports as ready but the
+    /// PROXY header cannot be sent, `step_check` fails the check with L7RSP.
+    #[test]
+    fn a_tcp_connect_check_with_check_send_proxy_fails_when_the_header_cannot_be_sent() {
+        let sock = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            None,
+        ).unwrap();
+        let bad_fd = sock.as_raw_fd();
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
+        s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpConnect { send_proxy: true }));
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+        fdtab.insert(bad_fd, FdState::Conn { task: TaskRef::NONE, conn: 0 }, Interest::WRITE);
+        fdtab.set_ready(bad_fd, true, true);
+        s.run.check_fd = Some(bad_fd);
+        s.sock = Some(sock);
+        s.in_progress = true;
+        s.exp = Tick(10_000);
+        s.run.start_tick = Tick(0);
+        s.run.sub_state = CheckSubState::TcpConnecting;
+        let step = step_check(&mut s, &mut fdtab, &mut poller, Tick(1), &crate::table::Table::new(Vec::new())).unwrap();
+        assert!(step.event.is_some());
+        assert_eq!(s.last_status_code, "L7RSP");
+    }
+
+    /// `check-send-proxy` on a plain `check`: the fresh `TcpConnect` dispatch opens the
+    /// connection, and an immediate connect that still owes the PROXY header is not finished
+    /// until the header is sent (it waits in `TcpConnecting`).
+    #[test]
+    fn a_plain_check_with_check_send_proxy_connects_and_waits_for_the_header() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut s = ServerCheckState::new(0, 0, addr, ServerCheckConfig::default(), Tick(0));
+        s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpConnect { send_proxy: true }));
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+        let step = step_check(&mut s, &mut fdtab, &mut poller, Tick(1), &crate::table::Table::new(Vec::new())).unwrap();
+        assert!(s.in_progress);
+        assert!(s.sock.is_some());
+        assert!(matches!(s.run.sub_state, CheckSubState::TcpConnecting));
+        assert!(step.next.is_some());
+        cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
+    }
+
+    /// `tcp-check connect` with `check-send-proxy`: when the connect completes on a ready
+    /// socket, the PROXY header is sent and the step advances (`finish_tcp_connect_step`).
+    #[test]
+    fn a_tcp_check_connect_step_sends_the_proxy_header_when_connect_completes() {
+        let (_listener, fd) = stalled_socket();
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
+        s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            port: None,
+            send_proxy: true,
+            implicit: true,
+            rule_port: None,
+            comment: None,
+        }])));
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+        let raw_fd = fd.as_raw_fd();
+        fdtab.insert(raw_fd, FdState::Conn { task: TaskRef::NONE, conn: 0 }, Interest::WRITE);
+        fdtab.set_ready(raw_fd, true, true);
+        s.run.check_fd = Some(raw_fd);
+        s.sock = Some(fd);
+        s.in_progress = true;
+        s.exp = Tick(10_000);
+        s.run.sub_state = CheckSubState::TcpRunning { step_idx: 0, send_offset: 0, recv_buf: Vec::new() };
+        let step = progress_tcp_check(&mut s, &mut fdtab, &mut poller, Tick(1), 0, &crate::table::Table::new(Vec::new())).unwrap();
+        assert!(step.event.is_some());
+        assert!(step.next.is_some());
+        cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
+    }
+
+    /// `tcp-check connect` with `check-send-proxy`: when the PROXY header cannot be sent in
+    /// full (the socket's send buffer is full), the check fails with L7RSP.
+    #[test]
+    fn a_tcp_check_connect_step_fails_when_the_proxy_header_cannot_be_sent() {
+        let (_listener, fd) = stalled_socket();
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
+        s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            port: None,
+            send_proxy: true,
+            implicit: true,
+            rule_port: None,
+            comment: None,
+        }])));
+        let mut fdtab = FdTab::with_capacity(16);
+        let mut poller = Poller::new(4).unwrap();
+        let raw_fd = fd.as_raw_fd();
+        fdtab.insert(raw_fd, FdState::Conn { task: TaskRef::NONE, conn: 0 }, Interest::WRITE);
+        fdtab.set_ready(raw_fd, true, true);
+        s.run.check_fd = Some(raw_fd);
+        s.sock = Some(fd);
+        s.in_progress = true;
+        s.exp = Tick(10_000);
+        s.run.sub_state = CheckSubState::TcpRunning { step_idx: 0, send_offset: 0, recv_buf: Vec::new() };
+        // Fill the socket's send buffer so the PROXY header send cannot complete in one go.
+        let payload = vec![b'x'; 1 << 20];
+        {
+            let sock = s.sock.as_ref().unwrap();
+            loop {
+                match s.xprt.send(sock.as_fd(), &payload) {
+                    Ok(Io::Done(_)) => continue,
+                    _ => break,
+                }
+            }
+        }
+        let step = progress_tcp_check(&mut s, &mut fdtab, &mut poller, Tick(1), 0, &crate::table::Table::new(Vec::new())).unwrap();
+        assert!(step.event.is_some());
+        assert_eq!(s.last_status_code, "L7RSP");
+        cleanup_check_socket(&mut s, &mut fdtab, &mut poller);
+    }
+
+    fn expect_rule(pattern: &str, status_code: Option<&str>) -> ResolvedHttpStep {
+        use alcyon_config::ast::HttpCheckExpectPattern;
+        ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
+            pattern: HttpCheckExpectPattern::String(pattern.to_string()),
+            negate: false,
+            min_recv: -1,
+            comment: None,
+            on_success: None,
+            on_error: None,
+            ok_status: None,
+            err_status: None,
+            tout_status: None,
+            status_code: status_code.map(str::to_string),
+            step: 1,
+        })
+    }
+
+    fn set_var(var: &str) -> ResolvedHttpStep {
+        ResolvedHttpStep::SetVar {
+            var_name: var.to_string(),
+            expr: "str(x)".to_string(),
+        }
+    }
+
+    /// `tcpcheck_main` hands `tcpcheck_expect_onsuccess_message` `check->current_step`,
+    /// which `set-var` / `unset-var` steps never advance: the `status-code` of the group's
+    /// last `expect` wins even when a `set-var` follows it.
+    #[test]
+    fn the_last_expects_status_code_is_the_onsuccess_one() {
+        let group = vec![
+            expect_rule("200", Some("int(77)")),
+            set_var("check.v"),
+            expect_rule("ok", None),
+        ];
+        assert_eq!(last_expect_status_code(&group), None, "the last expect has no status-code");
+
+        let group = vec![expect_rule("200", Some("int(77)")), set_var("check.v")];
+        assert_eq!(last_expect_status_code(&group), Some("int(77)"), "set-var does not move current_step");
+
+        assert_eq!(last_expect_status_code(&[expect_rule("200", None)]), None);
+    }
+
+    /// HAProxy casts the fetched sample to text first (`sample_fetch_as_type` with
+    /// `SMP_T_STR`) and only then to a `sint`; the `sint` outcome is the only thing
+    /// `sint_of` accepts.
+    #[test]
+    fn a_casted_status_sample_is_read_as_sint_only() {
+        use alcyon_sample::{Sample, SampleType, cast};
+        assert_eq!(sint_of(Sample::Sint(-5)), Some(-5));
+        assert_eq!(sint_of(Sample::Str("0".to_string())), None);
+
+        // The two hops: BIN "A" -> STR "A" -> SINT 0 (`read_int64` of a non-number).
+        let bin = cast(Sample::Bin([0x41u8].to_vec()), SampleType::Str).unwrap();
+        let as_sint = cast(bin, SampleType::Sint).unwrap();
+        assert_eq!(sint_of(as_sint), Some(0));
+    }
+
+    /// The `status-code` replaces a failure's own `code:` when it is set, keeps it when
+    /// the expression yields nothing, and never touches a `Wait` verdict.
+    #[test]
+    fn the_status_code_override_only_applies_to_failures() {
+        fn fail() -> HttpVerdict {
+            HttpVerdict::Fail {
+                code: "L7STS",
+                desc: "Layer7 wrong status",
+                status: Some(503),
+                info: Some("HTTP/1.1 503 Err".to_string()),
+            }
+        }
+        fn fail_status(v: &HttpVerdict) -> Option<i16> {
+            match v {
+                HttpVerdict::Fail { status, .. } => *status,
+                _ => None,
+            }
+        }
+        let v = fail().override_fail_status(Some(88));
+        assert_eq!(fail_status(&v), Some(88), "the expression's value wins");
+
+        let v = fail().override_fail_status(None);
+        assert_eq!(fail_status(&v), Some(503), "an expression with no value keeps the status");
+
+        let v = HttpVerdict::Wait.override_fail_status(Some(88));
+        assert_eq!(fail_status(&v), None, "Wait is untouched and carries no status");
+    }
 }
 
 /// What the stats pages read of a server's check: its own state on the worker that runs the
@@ -4533,7 +5732,7 @@ pub struct CheckView<'a> {
     pub in_progress: bool,
     pub last_status_code: &'static str,
     pub last_status_desc: &'static str,
-    pub http_code: Option<u16>,
+    pub http_code: Option<i16>,
     pub last_status_info: Option<std::borrow::Cow<'a, str>>,
     pub check_duration_ms: u32,
     pub failed_checks: u64,
@@ -4616,5 +5815,23 @@ mod hana_tests {
         assert!(s.on_health_adjust(alcyon_config::OnErrorMode::FastInter, HanaStatus::L4Err, 1).is_none());
         assert_eq!(s.on_health_adjust(alcyon_config::OnErrorMode::FailCheck, HanaStatus::L4Err, 1), Some(CheckEvent::WentDown));
         assert_eq!(s.on_health_adjust(alcyon_config::OnErrorMode::FailCheck, HanaStatus::L4Err, 1), Some(CheckEvent::Failed));
+    }
+
+    /// A timeout while a step that is not an expect was running (the request still
+    /// going out) is reported at layer 7: only an expect step carries a `tout-status`.
+    #[test]
+    fn a_timeout_while_a_step_that_is_not_an_expect_is_layer_seven() {
+        let send = ResolvedHttpSend {
+            method: "GET".into(),
+            uri: "/".into(),
+            uri_lf: false,
+            version: "HTTP/1.0".into(),
+            host: None,
+            headers: Vec::new(),
+            body: None,
+            body_lf: false,
+        };
+        let steps = vec![ResolvedHttpStep::Send(send)];
+        assert_eq!(http_timeout_status(&steps, 0), ("L7TOUT", "Layer7 timeout", None));
     }
 }

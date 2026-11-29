@@ -682,6 +682,14 @@ fn main() {
         alcyon_config::env::set_file(&config_files[0].display().to_string());
     }
     alcyon_config::set_resolve_dontfail(opts.ignore_resolve_fail);
+    // Set up the `default-path` context: the file starts of the merged configuration and the
+    // working directory (after any `-C`), so the relative paths named in the configuration are
+    // resolved against the right base when they are read. Alcyon does not `chdir()`, so every
+    // read site resolves the path itself.
+    alcyon_config::set_path_ctx(
+        Some(config_starts.iter().map(|(l, p)| (*l as usize, p.clone())).collect()),
+        std::env::current_dir().ok(),
+    );
     let parsed = alcyon_config::parse_str(&combined_config);
     for name in ["HAPROXY_HTTP_LOG_FMT", "HAPROXY_HTTP_CLF_LOG_FMT", "HAPROXY_HTTPS_LOG_FMT", "HAPROXY_TCP_LOG_FMT", "HAPROXY_TCP_CLF_LOG_FMT"] {
         std::env::remove_var(name);
@@ -937,6 +945,15 @@ fn main() {
     alcyon_sample::patref::scan_config(&combined_config, &|line| {
         let (file, l) = locate(&config_starts, line);
         (file.to_string(), l)
+    }, &|path, line| {
+        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
+        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
+        // sees the resolved path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let (file, _) = locate(&config_starts, line);
+        config.global.as_ref()
+            .map(|g| g.default_path.resolve(path, &file, &cwd))
+            .unwrap_or_else(|| path.to_string())
     });
 
     // 10. Enforce memory limits if requested (-m <megabytes>): a budget for `maxconn`
@@ -1024,6 +1041,8 @@ fn main() {
         mode: None,
         level: Some("admin".into()),
         expose_fd: true,
+        // A socket made in code, not from a configuration file: no line to point at.
+        line: 0,
     }));
     let stats_socket_mode = config.global.as_ref().and_then(|g| g.stats_socket_mode);
     let stats_timeout = config.global.as_ref().and_then(|g| g.stats_timeout);
@@ -1055,9 +1074,13 @@ fn main() {
             match alcyon_rt::handover::fetch(old) {
                 Ok(socks) => {
                     if !opts.quiet {
-                        alcyon_rt::stderr_line!("[NOTICE] took over {} listening socket(s) from {}", socks.len(), old.display());
+                        alcyon_rt::stderr_line!(
+                            "[NOTICE] took over {} listening socket(s) from {}",
+                            socks.inet.len() + socks.unix.len(),
+                            old.display()
+                        );
                     }
-                    alcyon_rt::handover::distribute(socks, nbthread);
+                    alcyon_rt::handover::distribute_fetched(socks, nbthread);
                 }
                 Err(e) => {
                     // HAProxy's behaviour exactly (src/haproxy.c:2069): refuse to start. The
@@ -1088,6 +1111,23 @@ fn main() {
         alcyon_rt::stderr_line!("[ALERT] [haproxy.main()] Some protocols failed to start their listeners! Exiting.");
         process::exit(1);
     }
+    // 12c2. Every TCP bind (IPv4 and IPv6) is checked here too, with the workers' own
+    //      options (`Listener::bind_tuned`), so a failure is reported the way
+    //      `protocol_bind_all` reports it -- every failure, before the last line --
+    //      instead of surfacing late in a worker. `HAProxy` binds every listener before
+    //      it starts its threads; the check sockets are closed again, and the workers
+    //      open the real ones.
+    let tcp_failures = alcyon_rt::engine::prebind_tcp(&config);
+    // Every UNIX bind as well: all the failures are collected (not just the first). An
+    // `expose`/`dup` failure (a poisoned lock, not a bind) keeps the old single-alert.
+    let unix_failures = match alcyon_rt::engine::prebind_unix(&config) {
+        Ok(failures) => failures,
+        Err(err) => {
+            alcyon_rt::stderr_line!("[ALERT] {err}");
+            alcyon_rt::stderr_line!("[ALERT] [haproxy.main()] Some protocols failed to start their listeners! Exiting.");
+            process::exit(1);
+        }
+    };
 
     // 12d. Every stats socket is bound here too (T220), so the file exists before any worker
     //      accepts a client and an unbindable path stops the start before any port listens
@@ -1113,20 +1153,29 @@ fn main() {
         for t in threads {
             let _ = t.join();
         }
+        alcyon_rt::engine::finish_prebind_unix();
         send_signals_to_pids(&replaced, Signal::Ttin, true);
         process::exit(1);
     };
-    let bind_cli = |addr: &alcyon_config::StatsAddr, mode: Option<u32>| -> Result<(alcyon_rt::cli_listener::CliListener, String, Option<PathBuf>), ()> {
+    let bind_cli = |addr: &alcyon_config::StatsAddr,
+                    mode: Option<u32>,
+                    line: usize| -> Result<(alcyon_rt::cli_listener::CliListener, String, Option<PathBuf>), alcyon_rt::engine::BindFailure> {
         use alcyon_config::StatsAddr;
         use alcyon_rt::cli_listener::CliListener;
         let name = addr.name();
         let old_pids = &replaced;
-        let fail = |proto: &str, what: &str, err: std::io::Error, at: &str| -> Result<(CliListener, String, Option<PathBuf>), ()> {
+        // A failed stats socket is not printed yet: it is collected and printed with
+        // every other failed bind, in `protocol_bind_all`'s order.
+        let fail = |proto: &'static str, errmsg: String| alcyon_rt::engine::BindFailure {
+            line,
+            proxy_type: "frontend",
+            proxy: "GLOBAL".to_string(),
+            proto,
+            errmsg,
+        };
+        let why = |err: &std::io::Error| -> String {
             let why = err.to_string();
-            let why = why.split(" (os error").next().unwrap_or(&why).to_string();
-            alcyon_rt::stderr_line!("[ALERT] Binding for frontend GLOBAL: protocol {proto}: {what} ({why}) [{at}].");
-            alcyon_rt::stderr_line!("[ALERT] [haproxy.main()] Some protocols failed to start their listeners! Exiting.");
-            Err(())
+            why.split(" (os error").next().unwrap_or(&why).to_string()
         };
         match addr {
             StatsAddr::Unix(p) => {
@@ -1139,7 +1188,7 @@ fn main() {
                         }
                         Ok((l.into(), name, Some(path)))
                     }
-                    Err(err) => fail("unix_stream", "cannot bind UNIX socket", err, p),
+                    Err(err) => Err(fail("unix_stream", format!("cannot bind UNIX socket ({}) [{p}]", why(&err)))),
                 }
             }
             StatsAddr::Abstract { name: n, padded } => {
@@ -1162,13 +1211,16 @@ fn main() {
                             }
                             std::thread::sleep(std::time::Duration::from_millis(20));
                         }
-                        Err(err) => break fail("abns", "cannot bind UNIX socket", err, &name),
+                        Err(err) => break Err(fail("abns", format!("cannot bind UNIX socket ({}) [{name}]", why(&err)))),
                     }
                 }
             }
             StatsAddr::Tcp(a) => match CliListener::bind_tcp(*a) {
                 Ok(l) => Ok((l, name, None)),
-                Err(err) => fail(if a.is_ipv4() { "tcpv4" } else { "tcpv6" }, "cannot bind socket", err, &a.to_string()),
+                Err(err) => Err(fail(
+                    if a.is_ipv4() { "tcpv4" } else { "tcpv6" },
+                    format!("cannot bind socket ({}) for [{}:{}]", why(&err), a.ip(), a.port()),
+                )),
             },
         }
     };
@@ -1176,26 +1228,52 @@ fn main() {
     // own (in the spawn loop). `-sf` and READY=1 wait for all of them. And then it waits for `go` before it accepts anything: the process changes root, group
     // and user in between (see identity.rs), and nothing is served before it has.
     let go = std::sync::Arc::new((std::sync::Mutex::new(Start::Wait), std::sync::Condvar::new()));
-    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode)).transpose() {
-        Ok(pre) => pre,
-        Err(()) => abort_start(&go, Vec::new()),
+    // The line of the first `stats socket` (0 when it comes from the command line, or is
+    // not from a configuration file at all).
+    let cli_socket_line = if opts.stats_socket.is_some() {
+        0
+    } else {
+        config.global.as_ref().map_or(0, |g| g.stats_socket_line)
     };
-    let extra_bound: Result<Vec<_>, ()> = extra_sockets
-        .iter()
-        .map(|x| {
-            let level = x.level.as_deref().and_then(alcyon_rt::applet::CliLevel::parse).unwrap_or(alcyon_rt::applet::CliLevel::Operator);
-            let (l, name, file) = bind_cli(&x.addr, x.mode)?;
-            Ok((l, name, file, level))
-        })
-        .collect();
-    let mut extra_pre: Option<Vec<_>> = match extra_bound {
-        Ok(v) => Some(v),
-        Err(()) => {
-            // The sockets bound so far are dropped with the partial list and `cli_pre`.
-            drop(cli_pre);
-            abort_start(&go, Vec::new())
+    // A failed stats socket is not reported yet: `protocol_bind_all` reports every failed
+    // receiver (of every protocol) before the last line, so it is collected with the
+    // proxy binds' failures and printed with them.
+    let mut cli_failures: Vec<alcyon_rt::engine::BindFailure> = Vec::new();
+    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode, cli_socket_line)).transpose() {
+        Ok(pre) => pre,
+        Err(f) => {
+            cli_failures.push(f);
+            None
         }
     };
+    let mut extra_pre: Vec<_> = Vec::new();
+    for x in &extra_sockets {
+        let level = x.level.as_deref().and_then(alcyon_rt::applet::CliLevel::parse).unwrap_or(alcyon_rt::applet::CliLevel::Operator);
+        match bind_cli(&x.addr, x.mode, x.line) {
+            Ok((l, name, file)) => extra_pre.push((l, name, file, level)),
+            Err(f) => cli_failures.push(f),
+        }
+    }
+    if !tcp_failures.is_empty() || !unix_failures.is_empty() || !cli_failures.is_empty() {
+        // `protocol_bind_all` reports by protocol -- `tcpv6`, then `tcpv4`, then
+        // `unix_stream` -- and, within one protocol, in configuration order. The sort is
+        // stable, so the order in which the binds were checked (stats sockets first, then
+        // the proxies in file order) is kept inside each protocol.
+        let mut failures: Vec<alcyon_rt::engine::BindFailure> = Vec::new();
+        failures.extend(cli_failures);
+        failures.extend(tcp_failures);
+        failures.extend(unix_failures);
+        failures.sort_by_key(|f| match f.proto { "tcpv6" => 0, "tcpv4" => 1, _ => 2 });
+        for f in &failures {
+            let (file, line) = locate(&config_starts, f.line);
+            config_alert_plain(&f.sentence(file, line));
+        }
+        config_alert_plain("[haproxy.main()] Some protocols failed to start their listeners! Exiting.");
+        // The sockets this run bound are closed on exit; the socket files it created
+        // stay behind, as on the oracle.
+        drop(cli_pre);
+        abort_start(&go, Vec::new());
+    }
 
     let mut threads = Vec::new();
     // The idle server connections, one slot per worker, taken across workers unless
@@ -1220,7 +1298,8 @@ fn main() {
         let proxies_clone = shared_proxies.clone();
         let idle_pools = std::sync::Arc::clone(&idle_pools);
         let mailboxes = mailboxes.clone();
-        let (cli_pre, extra_pre) = if worker_id == 0 { (cli_pre.take(), extra_pre.take()) } else { (None, None) };
+        let (cli_pre, extra_pre) =
+            if worker_id == 0 { (cli_pre.take(), Some(std::mem::replace(&mut extra_pre, Vec::new()))) } else { (None, None) };
         let lifecycle_clone = lifecycle.clone();
         // A channel per worker, its only sender moved into it: a worker that panics in its
         // setup closes it, and the wait for it below ends.
@@ -1336,6 +1415,7 @@ fn main() {
     if !started {
         abort_start(&go, threads);
     }
+    alcyon_rt::engine::finish_prebind_unix();
     let unused = alcyon_rt::handover::drop_unused_inherited();
     if unused > 0 && !opts.quiet {
         alcyon_rt::stderr_line!("[NOTICE] closed {unused} inherited socket(s) that no bind in this configuration uses");

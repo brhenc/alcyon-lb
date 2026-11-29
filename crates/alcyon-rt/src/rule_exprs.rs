@@ -99,6 +99,42 @@ pub fn check_fc_glitches(config: &Config, section: SectionKind, proxy: Option<&s
     }
 }
 
+/// The `fc_*` TCP_INFO fetches on a QUIC frontend. `HAProxy` answers `fc_rtt`,
+/// `fc_rttvar`, `fc_lost` and `fc_reordering` from the QUIC connection's own statistics
+/// there (`quic_get_info`, `src/proto_quic.c`: `srtt`, `rtt_var`, `nb_lost_pkt`,
+/// `nb_reordered_pkt`), which Alcyon does not read. On a frontend or `listen` section
+/// with a QUIC bind those four fetches are refused at load, rather than answered from a
+/// socket that is not the client's (or left empty where `HAProxy` would give a value).
+/// The `fc_*` counters `HAProxy` never answers on QUIC (`quic_get_info` has no value for
+/// them) stay accepted: they give no sample there, as here, where the client socket has
+/// no TCP fd. `bc_*` are answered from the server connection's TCP socket in both, and
+/// stay accepted.
+pub fn check_tcp_info_quic(config: &Config, section: SectionKind, proxy: Option<&str>, fetch: &str) -> Result<(), String> {
+    if !matches!(fetch, "fc_rtt" | "fc_rttvar" | "fc_lost" | "fc_reordering") {
+        return Ok(());
+    }
+    let quic = match (section, proxy) {
+        (SectionKind::Frontend, Some(name)) => config
+            .frontends
+            .iter()
+            .find(|f| f.name == name)
+            .is_some_and(|f| f.binds.iter().any(|b| b.quic)),
+        (SectionKind::Listen, Some(name)) => config
+            .listens
+            .iter()
+            .find(|l| l.name == name)
+            .is_some_and(|l| l.binds.iter().any(|b| b.quic)),
+        _ => false,
+    };
+    if quic {
+        Err(format!(
+            "'{fetch}' : not implemented in Alcyon (Alcyon reads no QUIC RTT; on a QUIC bind HAProxy answers it from the QUIC connection's own statistics, and Alcyon would answer from a socket that is not the client's)"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Checks the fetch and every converter `expr` names, as `sample_parse_expr` resolves
 /// them: the fetch is the leading run of name characters, exactly as written (`hdr_beg`
 /// and `path_beg` are ACL keywords, not fetches, and names are case-sensitive), and
@@ -202,6 +238,29 @@ pub fn server_part(fetch: &str) -> Option<&'static str> {
         | "ssl_bc_use_keysize" => Some("server-side connection"),
         _ => None,
     }
+}
+
+/// What a `set-proxy-v2-tlv-fmt(<id>) <fmt>` format cannot read, in `HAProxy`'s words: it is
+/// rendered when the server connection opens, before any response, and `HAProxy` compiles it
+/// against that location (`parse_logformat_string(..., SMP_VAL_BE_SRV_CON, ...)` in
+/// `src/server.c`), which refuses a fetch whose sources are not in the location's
+/// capabilities (`fetch_cap`, `src/sample.c`): the response's sources (`SMP_USE_HRSHV` =
+/// "HTTP response headers", `SMP_USE_HRSHP` = "HTTP response", `SMP_USE_L6RES` = "response
+/// buffer", `SMP_USE_HRSBO` = "HTTP response body") and the server's own address and
+/// connection (`SMP_USE_L4SRV`, `SMP_USE_L5SRV`) are not in. The request's sources, the
+/// server itself (`SMP_USE_SERVR` = "server") and the final statistics (`SMP_USE_RSFIN`,
+/// `SMP_USE_RQFIN`, ...) are. Measured on 3.5-dev11: `%[status]` refuses "HTTP response",
+/// `%[res.hdr(y)]` "HTTP response headers", `%[res.len]` "response buffer",
+/// `%[bc.timer.connect]` "server address", `%[ssl_bc_sni]` "server-side connection", while
+/// `%[req.hdr(host)]`, `%[srv_name]` and `%[res.timer.data]` load.
+#[must_use]
+pub fn srv_connect_part(fetch: &str) -> Option<&'static str> {
+    // `SMP_USE_L4SRV` and `SMP_USE_L5SRV` are `server_part`'s "server address" and
+    // "server-side connection"; its "server" (`SMP_USE_SERVR`) is in.
+    server_part(fetch)
+        .filter(|part| *part != "server")
+        // The response's sources, minus `SMP_USE_RSFIN` (`res.timer.data`), which is in.
+        .or_else(|| response_part(fetch).filter(|part| *part != "response buffer statistics"))
 }
 
 const REQUEST_HEADER_FETCHES: &[&str] = &[
@@ -359,8 +418,14 @@ fn res_set_var<'a>(name: &str, fmt: &'a str) -> Exprs<'a> {
 fn http_res(a: &HttpResAction) -> Exprs<'_> {
     match a {
         HttpResAction::SetHeader { name, fmt } => res_set_var(name, fmt),
+        HttpResAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
+        HttpResAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
+        HttpResAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
         HttpResAction::Capture { expr, .. } => vec![("capture".into(), expr, false)],
         HttpResAction::Pause { expr: Some(expr), .. } => vec![("pause".into(), expr, false)],
+        HttpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
+        HttpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
+        HttpResAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -419,11 +484,21 @@ fn tcp_content(a: &TcpReqContentAction) -> Exprs<'_> {
 fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
     match a {
         TcpResAction::SetVar { var_name, expr } => vec![(format!("set-var({var_name})"), expr, false)],
+        // The value is an integer, `SMP_T_SINT` like the request side (`action_set_gpt`).
+        TcpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
+        TcpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
+        TcpResAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
         TcpResAction::Accept
         | TcpResAction::Reject
         | TcpResAction::SilentDrop
+        | TcpResAction::Close
         | TcpResAction::SetVarFmt { .. }
-        | TcpResAction::UnsetVar { .. } => Vec::new(),
+        | TcpResAction::UnsetVar { .. }
+        | TcpResAction::SetLogLevel(_)
+        | TcpResAction::DoLog
+        | TcpResAction::ScIncGpc0 { .. }
+        | TcpResAction::ScIncGpc1 { .. }
+        | TcpResAction::ScIncGpc { .. } => Vec::new(),
     }
 }
 
@@ -598,6 +673,83 @@ pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), S
     sections.iter().try_for_each(|s| s.check(config, registry))
 }
 
+/// What a `tcp-check expect status-code` expression cannot read: `parse_tcpcheck_expect`
+/// refuses a fetch whose sources do not carry `SMP_VAL_BE_CHK_RUL`, which (`fetch_cap`,
+/// `src/sample.c`) the backend, the constants, the internal samples, the response (a
+/// check's own), the client and server addresses, the server-side connection and the
+/// server do carry, and the request side and the client-side connection do not. Measured
+/// on 3.5-dev11: `req.hdr(host)` "HTTP request headers", `req.len` and `req.payload`
+/// "request buffer", `method`, `req.ver` and `req.proto_http` "HTTP request",
+/// `req.bytes_in()` "request buffer statistics", `fe_name` "frontend", `ssl_fc_cipher`
+/// "client-side connection"; `env(X)`, `be_name`, `srv_name`, `src` and
+/// `req.timer.queue` load.
+#[must_use]
+pub fn tcp_check_unavailable(fetch: &str) -> Option<&'static str> {
+    if let Some(part) = request_part(fetch, true).or_else(|| tcp_request_part(fetch)) {
+        return Some(part);
+    }
+    match fetch {
+        // The request line's persistent facts (`SMP_USE_HRQHP`).
+        "method" | "req.ver" | "req.proto_http" => Some("HTTP request"),
+        // `SMP_USE_RQFIN`.
+        "req.bytes_in" | "req.bytes_out" => Some("request buffer statistics"),
+        // `SMP_USE_FTEND`.
+        "fe_name" | "fe_id" | "fe_conn" | "fe_sess_rate" => Some("frontend"),
+        // `SMP_USE_L5CLI`.
+        "ssl_fc_alpn" | "ssl_fc_cipher" | "ssl_fc_cipherlist_bin" | "ssl_fc_cipherlist_hex"
+        | "ssl_fc_cipherlist_str" | "ssl_fc_cipherlist_xxh" | "ssl_fc_ecformats_bin"
+        | "ssl_fc_eclist_bin" | "ssl_fc_err" | "ssl_fc_err_str" | "ssl_fc_extlist_bin"
+        | "ssl_fc_is_resumed" | "ssl_fc_protocol" | "ssl_fc_protocol_hello_id"
+        | "ssl_fc_sigalgs_bin" | "ssl_fc_sni" | "ssl_fc_supported_versions_bin" => Some("client-side connection"),
+        _ => None,
+    }
+}
+
+/// The `status-code` expression of every `tcp-check expect` rule: `parse_tcpcheck_expect`
+/// refuses an unknown fetch or converter, an expression that does not parse, and a fetch
+/// whose sources do not carry `SMP_VAL_BE_CHK_RUL`.
+///
+/// # Errors
+/// The first refused expression, in `HAProxy`'s text ("error detected while parsing
+/// status-code expression : unknown fetch method 'bogus'."), with the line of the
+/// `tcp-check expect` directive.
+pub fn validate_tcp_check_status_codes(config: &Config, registry: &Registry) -> Result<(), String> {
+    use alcyon_config::ast::checks::TcpCheckAction;
+    let rules = config
+        .defaults
+        .iter()
+        .map(|d| &d.tcp_checks)
+        .chain(config.listens.iter().map(|l| &l.tcp_checks))
+        .chain(config.backends.iter().map(|b| &b.tcp_checks));
+    for rules in rules {
+        for rule in rules {
+            let (expr, line) = match rule {
+                TcpCheckAction::Expect { status_code: Some((expr, line)), .. } => (expr.as_str(), *line),
+                _ => continue,
+            };
+            let e = match check_sample_expr(expr, registry) {
+                Err(e) => e,
+                Ok(_) => match tcp_check_unavailable(leading_fetch(expr)) {
+                    Some(part) => format!(
+                        " fetch method '{expr}' extracts information from '{part}', none of \
+                         which is available here."
+                    ),
+                    None => continue,
+                },
+            };
+            let mut e = e;
+            if !e.ends_with('.') {
+                e.push_str(".");
+            }
+            return Err(format!(
+                "parsing [line {line}]: 'tcp-check expect' : error detected while parsing \
+                 status-code expression : {e}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Checks the pattern of every `stick on|match|store-request|store-response` rule: the fetch
 /// and converters exist ("'stick': unknown fetch method 'nosuch'", `parse_stick`).
 ///
@@ -636,6 +788,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
     crate::proxy_state::check_sample_refs(config, registry)?;
     validate_acls(config)?;
     validate_rule_exprs(config, registry)?;
+    validate_tcp_check_status_codes(config, registry)?;
     validate_stick_rules(config, registry)?;
     validate_formats(config, registry)
 }
@@ -721,7 +874,7 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
                 if tlv.fmt.is_empty() {
                     continue;
                 }
-                LogFormat::compile_rule(&tlv.fmt, registry, false)
+                LogFormat::compile_tlv(&tlv.fmt, registry)
                     .map(|_| ())
                     .map_err(|e| format!("'server {name}/{srv}' : {e}"))?;
             }
@@ -792,6 +945,12 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
             if let alcyon_config::ast::HttpCheckAction::SetVar { var_name, expr } = act {
                 check_sample_expr(expr, registry)
                     .map_err(|e| format!("{what} '{name}': error detected while parsing http-check set-var({var_name}) : {e}"))?;
+            }
+            if let alcyon_config::ast::HttpCheckAction::Expect { status_code: Some(expr), .. } = act {
+                // `HAProxy` parses the `status-code` expression at load (`sample_parse_expr`):
+                // `'http-check expect' : error detected while parsing status-code expression : unknown fetch method 'bogus'.`
+                check_sample_expr(expr, registry)
+                    .map_err(|e| format!("{what} '{name}': error detected while parsing status-code expression : {e}"))?;
             }
             if let alcyon_config::ast::HttpCheckAction::Expect { pattern, .. } = act {
                 use alcyon_config::ast::HttpCheckExpectPattern as P;

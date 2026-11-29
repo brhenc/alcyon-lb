@@ -99,9 +99,14 @@ pub struct DefaultsSection {
     pub checkcache: bool,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -123,6 +128,14 @@ pub struct DefaultsSection {
     pub hash_preserve_affinity: Option<HashPreserveAffinity>,
     /// Default HTTP check configuration (`option httpchk`).
     pub httpchk: Option<HttpChkConfig>,
+    /// This section has an `option httpchk` line of its own (so far): that is what
+    /// plants the implicit `http-check send` in its ruleset; an inherited
+    /// `option httpchk` does not (`HAProxy` keys the http-check ruleset per section).
+    pub httpchk_own: bool,
+    /// This section has an `http-check` line of its own (so far). The first one drops
+    /// the rules cloned from a `defaults ... from` parent, as the first own line does
+    /// in a backend or listen section.
+    pub http_check_own: bool,
     /// Protocol-specific check configuration (`option redis-check`, `option smtpchk`, etc.).
     pub proto_check: Option<ProtoCheckConfig>,
     /// Optional name for named defaults sections (`defaults <name>`).
@@ -155,6 +168,22 @@ pub struct DefaultsSection {
     pub error_replies: HashMap<u16, ErrorPageSource>,
     /// Default log tag (`log-tag`).
     pub log_tag: Option<std::sync::Arc<str>>,
+    /// `option clitcpka`: enable TCP keepalive on accepted client connections.
+    pub clitcpka: bool,
+    /// `clitcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub clitcpka_cnt: u32,
+    /// `clitcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub clitcpka_idle: u32,
+    /// `clitcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub clitcpka_intvl: u32,
+    /// `option srvtcpka`: enable TCP keepalive on the connections to the servers.
+    pub srvtcpka: bool,
+    /// `srvtcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub srvtcpka_cnt: u32,
+    /// `srvtcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub srvtcpka_idle: u32,
+    /// `srvtcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub srvtcpka_intvl: u32,
 }
 
 /// A backend's `cookie <name> [options]` line (`ck_opts`, `cookie_*` in HAProxy's
@@ -180,12 +209,26 @@ pub struct CookieConfig {
     pub maxlife: u32,
 }
 
+/// A `force-persist` / `ignore-persist` rule (backend and listen only), in the order given:
+/// the first matching condition wins (`src/stream.c`, the `persist_rules` list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistRule {
+    /// True for `force-persist` (keep a down server named by the cookie, and disable the
+    /// final redispatch), false for `ignore-persist` (treat the request as if it had no
+    /// cookie, and do not insert the cookie in the response).
+    pub is_force: bool,
+    /// The condition (`if` or `unless`).
+    pub cond: AclCondition,
+}
+
 /// Unified timeouts configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TimeoutConfig {
     pub connect: Option<Duration>,
     pub client: Option<Duration>,
+    pub client_fin: Option<Duration>,
     pub server: Option<Duration>,
+    pub server_fin: Option<Duration>,
     pub http_request: Option<Duration>,
     pub http_keep_alive: Option<Duration>,
     pub check: Option<Duration>,
@@ -199,6 +242,10 @@ pub struct TimeoutConfig {
 pub struct SocketTuning {
     /// `backlog <n>`: the `listen()` backlog; `None` keeps the runtime default.
     pub backlog: Option<u32>,
+    /// `maxconn <n>`: the per-listener concurrent-connection limit; `0` is unlimited. `None`
+    /// keeps the runtime default (unlimited). Used by `listener_backlog()` as the bind's
+    /// `maxconn` (between the bind's `backlog` and the proxy's `maxconn`).
+    pub maxconn: Option<u32>,
     /// `v6only` (`Some(true)`) / `v4v6` (`Some(false)`): `IPV6_V6ONLY` on an IPv6 address.
     pub v6only: Option<bool>,
     /// `tcp-ut <delay>`: `TCP_USER_TIMEOUT`.
@@ -221,16 +268,200 @@ pub struct SocketTuning {
     pub quic_force_retry: bool,
 }
 
+/// Maximum OpenSSL `X509_V_ERR_*` code accepted by `HAProxy`'s `crt-ignore-err` and
+/// `ca-ignore-err` (`SSL_MAX_VFY_ERROR_CODE` in `include/haproxy/listener-t.h`).
+pub const X509_V_ERR_MAX: i32 = 94;
+
+/// OpenSSL `X509_V_ERR_*` constant names indexed by code `0..=94` (`src/ssl_utils.c`).
+const X509_V_ERR_NAMES: [&str; 95] = [
+    "X509_V_OK",
+    "X509_V_ERR_UNSPECIFIED",
+    "X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT",
+    "X509_V_ERR_UNABLE_TO_GET_CRL",
+    "X509_V_ERR_UNABLE_TO_DECRYPT_CERT_SIGNATURE",
+    "X509_V_ERR_UNABLE_TO_DECRYPT_CRL_SIGNATURE",
+    "X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY",
+    "X509_V_ERR_CERT_SIGNATURE_FAILURE",
+    "X509_V_ERR_CRL_SIGNATURE_FAILURE",
+    "X509_V_ERR_CERT_NOT_YET_VALID",
+    "X509_V_ERR_CERT_HAS_EXPIRED",
+    "X509_V_ERR_CRL_NOT_YET_VALID",
+    "X509_V_ERR_CRL_HAS_EXPIRED",
+    "X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD",
+    "X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD",
+    "X509_V_ERR_ERROR_IN_CRL_LAST_UPDATE_FIELD",
+    "X509_V_ERR_ERROR_IN_CRL_NEXT_UPDATE_FIELD",
+    "X509_V_ERR_OUT_OF_MEM",
+    "X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT",
+    "X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN",
+    "X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+    "X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "X509_V_ERR_CERT_CHAIN_TOO_LONG",
+    "X509_V_ERR_CERT_REVOKED",
+    "X509_V_ERR_NO_ISSUER_PUBLIC_KEY",
+    "X509_V_ERR_PATH_LENGTH_EXCEEDED",
+    "X509_V_ERR_INVALID_PURPOSE",
+    "X509_V_ERR_CERT_UNTRUSTED",
+    "X509_V_ERR_CERT_REJECTED",
+    "X509_V_ERR_SUBJECT_ISSUER_MISMATCH",
+    "X509_V_ERR_AKID_SKID_MISMATCH",
+    "X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH",
+    "X509_V_ERR_KEYUSAGE_NO_CERTSIGN",
+    "X509_V_ERR_UNABLE_TO_GET_CRL_ISSUER",
+    "X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION",
+    "X509_V_ERR_KEYUSAGE_NO_CRL_SIGN",
+    "X509_V_ERR_UNHANDLED_CRITICAL_CRL_EXTENSION",
+    "X509_V_ERR_INVALID_NON_CA",
+    "X509_V_ERR_PROXY_PATH_LENGTH_EXCEEDED",
+    "X509_V_ERR_KEYUSAGE_NO_DIGITAL_SIGNATURE",
+    "X509_V_ERR_PROXY_CERTIFICATES_NOT_ALLOWED",
+    "X509_V_ERR_INVALID_EXTENSION",
+    "X509_V_ERR_INVALID_POLICY_EXTENSION",
+    "X509_V_ERR_NO_EXPLICIT_POLICY",
+    "X509_V_ERR_DIFFERENT_CRL_SCOPE",
+    "X509_V_ERR_UNSUPPORTED_EXTENSION_FEATURE",
+    "X509_V_ERR_UNNESTED_RESOURCE",
+    "X509_V_ERR_PERMITTED_VIOLATION",
+    "X509_V_ERR_EXCLUDED_VIOLATION",
+    "X509_V_ERR_SUBTREE_MINMAX",
+    "X509_V_ERR_APPLICATION_VERIFICATION",
+    "X509_V_ERR_UNSUPPORTED_CONSTRAINT_TYPE",
+    "X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX",
+    "X509_V_ERR_UNSUPPORTED_NAME_SYNTAX",
+    "X509_V_ERR_CRL_PATH_VALIDATION_ERROR",
+    "X509_V_ERR_PATH_LOOP",
+    "X509_V_ERR_SUITE_B_INVALID_VERSION",
+    "X509_V_ERR_SUITE_B_INVALID_ALGORITHM",
+    "X509_V_ERR_SUITE_B_INVALID_CURVE",
+    "X509_V_ERR_SUITE_B_INVALID_SIGNATURE_ALGORITHM",
+    "X509_V_ERR_SUITE_B_LOS_NOT_ALLOWED",
+    "X509_V_ERR_SUITE_B_CANNOT_SIGN_P_384_WITH_P_256",
+    "X509_V_ERR_HOSTNAME_MISMATCH",
+    "X509_V_ERR_EMAIL_MISMATCH",
+    "X509_V_ERR_IP_ADDRESS_MISMATCH",
+    "X509_V_ERR_DANE_NO_MATCH",
+    "X509_V_ERR_EE_KEY_TOO_SMALL",
+    "X509_V_ERR_CA_KEY_TOO_SMALL",
+    "X509_V_ERR_CA_MD_TOO_WEAK",
+    "X509_V_ERR_INVALID_CALL",
+    "X509_V_ERR_STORE_LOOKUP",
+    "X509_V_ERR_NO_VALID_SCTS",
+    "X509_V_ERR_PROXY_SUBJECT_NAME_VIOLATION",
+    "X509_V_ERR_OCSP_VERIFY_NEEDED",
+    "X509_V_ERR_OCSP_VERIFY_FAILED",
+    "X509_V_ERR_OCSP_CERT_UNKNOWN",
+    "X509_V_ERR_UNSUPPORTED_SIGNATURE_ALGORITHM",
+    "X509_V_ERR_SIGNATURE_ALGORITHM_MISMATCH",
+    "X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY",
+    "X509_V_ERR_INVALID_CA",
+    "X509_V_ERR_PATHLEN_INVALID_FOR_NON_CA",
+    "X509_V_ERR_PATHLEN_WITHOUT_KU_KEY_CERT_SIGN",
+    "X509_V_ERR_KU_KEY_CERT_SIGN_INVALID_FOR_NON_CA",
+    "X509_V_ERR_ISSUER_NAME_EMPTY",
+    "X509_V_ERR_SUBJECT_NAME_EMPTY",
+    "X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER",
+    "X509_V_ERR_MISSING_SUBJECT_KEY_IDENTIFIER",
+    "X509_V_ERR_EMPTY_SUBJECT_ALT_NAME",
+    "X509_V_ERR_EMPTY_SUBJECT_SAN_NOT_CRITICAL",
+    "X509_V_ERR_CA_BCONS_NOT_CRITICAL",
+    "X509_V_ERR_AUTHORITY_KEY_IDENTIFIER_CRITICAL",
+    "X509_V_ERR_SUBJECT_KEY_IDENTIFIER_CRITICAL",
+    "X509_V_ERR_CA_CERT_MISSING_KEY_USAGE",
+    "X509_V_ERR_EXTENSIONS_REQUIRE_VERSION_3",
+    "X509_V_ERR_EC_KEY_EXPLICIT_PARAMS",
+];
+
+/// Resolves an OpenSSL `X509_V_ERR_*` (or `X509_V_OK`) constant name to its numeric code
+/// (`x509_v_err_str_to_int` in `HAProxy` `src/ssl_utils.c`).
+#[must_use]
+pub fn x509_v_err_code(name: &str) -> Option<i32> {
+    X509_V_ERR_NAMES.iter().position(|&n| n == name).and_then(|i| i32::try_from(i).ok())
+}
+
+/// Bitmask of ignored OpenSSL `X509_V_ERR_*` codes `1..=94` (`crt-ignore-err` / `ca-ignore-err`),
+/// matching `HAProxy`'s `cert_ignerr_bitfield`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct X509ErrMask(pub u128);
+
+impl X509ErrMask {
+    /// No errors ignored.
+    pub const EMPTY: Self = Self(0);
+    /// Every error `1..=94` ignored (`all`).
+    pub const ALL: Self = Self((1u128 << 95) - 2);
+
+    /// Whether no error code is marked ignored.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Marks error `code` (`1..=94`) as ignored.
+    pub fn insert(&mut self, code: u8) {
+        if i32::from(code) >= 1 && i32::from(code) <= X509_V_ERR_MAX {
+            self.0 |= 1u128 << code;
+        }
+    }
+
+    /// Combines another mask into `self` (repeated `crt-ignore-err`/`ca-ignore-err` keywords).
+    pub fn union_with(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Whether OpenSSL error `code` (`1..=94`) is ignored by this mask.
+    #[must_use]
+    pub const fn contains(self, code: i32) -> bool {
+        code >= 1 && code <= X509_V_ERR_MAX && (self.0 & (1u128 << code.cast_unsigned())) != 0
+    }
+}
+
+/// Client certificate verification mode on a `bind ... ssl` line (`verify none|optional|required`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BindVerify {
+    #[default]
+    None,
+    Optional,
+    Required,
+}
+
+/// Client certificate authentication settings of a `bind` line (`verify`, `ca-file`,
+/// `ca-verify-file`, `crl-file`, `crt-ignore-err`, `ca-ignore-err`, `no-ca-names`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BindClientAuth {
+    /// `verify none|optional|required` (`None` when omitted).
+    pub verify: BindVerify,
+    /// `ca-file <path>`: trust anchors for client verification and `CertificateRequest` CA hints.
+    pub ca_file: Option<String>,
+    /// `ca-verify-file <path>`: trust anchors for verification only (not advertised in CA hints).
+    pub ca_verify_file: Option<String>,
+    /// `crl-file <path>`: PEM-encoded certificate revocation lists checked across the whole chain.
+    pub crl_file: Option<String>,
+    /// `crt-ignore-err all|<list>`: ignored `X509_V_ERR_*` codes on the client leaf (depth 0).
+    pub crt_ignore_err: X509ErrMask,
+    /// `ca-ignore-err all|<list>`: ignored `X509_V_ERR_*` codes in the CA chain (depth > 0).
+    pub ca_ignore_err: X509ErrMask,
+    /// `no-ca-names`: omit CA subject hints from the `CertificateRequest`.
+    pub no_ca_names: bool,
+    /// Raw bind address token as written (`:443`, `127.0.0.1:8443`), for `HAProxy`'s alert text.
+    pub bind_arg: String,
+}
+
 /// Bind configuration for frontend listeners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindConfig {
     /// Socket options from the `bind` line; `None` when it sets none (boxed: a frontend
     /// and a bind are paid for 60,000 times over in `request_allocations`).
     pub sock: Option<Box<SocketTuning>>,
+    /// Client certificate verification settings (`verify`, `ca-file`), `None` when the bind
+    /// sets neither (boxed for the same reason as `sock`).
+    pub client_auth: Option<Box<BindClientAuth>>,
     /// The configuration line of the `bind` (0 for one made in code), for the messages that
     /// name it.
     pub line: usize,
     pub addr: SocketAddr,
+    /// `AF_UNIX` stream socket path (`unix@<path>` or bare `/<path>`); `None` for inet binds
+    /// (boxed so inet binds pay one pointer and zero heap allocation, keeping `addr` plain
+    /// `SocketAddr` all the way to inet `accept`).
+    pub unix: Option<Box<std::path::PathBuf>>,
     pub quic: bool,
     pub ssl: bool,
     pub crt: Vec<String>,
@@ -251,6 +482,71 @@ pub struct BindConfig {
     pub min_ver: Option<TlsVersion>,
     /// `ssl-max-ver`, likewise.
     pub max_ver: Option<TlsVersion>,
+}
+
+impl BindConfig {
+    /// Effective client verification mode (`BindVerify::None` when unset).
+    #[must_use]
+    pub fn verify(&self) -> BindVerify {
+        self.client_auth.as_deref().map_or(BindVerify::None, |c| c.verify)
+    }
+
+    /// Configured `ca-file` path, if any.
+    #[must_use]
+    pub fn ca_file(&self) -> Option<&str> {
+        self.client_auth.as_deref().and_then(|c| c.ca_file.as_deref())
+    }
+
+    /// Configured `ca-verify-file` path, if any.
+    #[must_use]
+    pub fn ca_verify_file(&self) -> Option<&str> {
+        self.client_auth.as_deref().and_then(|c| c.ca_verify_file.as_deref())
+    }
+
+    /// Configured `crl-file` path, if any.
+    #[must_use]
+    pub fn crl_file(&self) -> Option<&str> {
+        self.client_auth.as_deref().and_then(|c| c.crl_file.as_deref())
+    }
+
+    /// Ignored client-leaf verification error mask (`crt-ignore-err`).
+    #[must_use]
+    pub fn crt_ignore_err(&self) -> X509ErrMask {
+        self.client_auth.as_deref().map_or(X509ErrMask::EMPTY, |c| c.crt_ignore_err)
+    }
+
+    /// Ignored CA-chain verification error mask (`ca-ignore-err`).
+    #[must_use]
+    pub fn ca_ignore_err(&self) -> X509ErrMask {
+        self.client_auth.as_deref().map_or(X509ErrMask::EMPTY, |c| c.ca_ignore_err)
+    }
+
+    /// Whether `no-ca-names` suppresses CA hints in the `CertificateRequest`.
+    #[must_use]
+    pub fn no_ca_names(&self) -> bool {
+        self.client_auth.as_deref().is_some_and(|c| c.no_ca_names)
+    }
+
+    /// Configured `AF_UNIX` socket path, if this is a unix bind.
+    #[must_use]
+    pub fn unix_path(&self) -> Option<&std::path::Path> {
+        self.unix.as_deref().map(std::path::PathBuf::as_path)
+    }
+
+    /// Whether this bind listens on an `AF_UNIX` stream socket rather than an inet address.
+    #[must_use]
+    pub const fn is_unix(&self) -> bool {
+        self.unix.is_some()
+    }
+
+    /// Human-readable bind address for diagnostic messages (the unix path, or `ip:port`).
+    #[must_use]
+    pub fn display_addr(&self) -> String {
+        match self.unix.as_deref() {
+            Some(p) => p.display().to_string(),
+            None => self.addr.to_string(),
+        }
+    }
 }
 
 /// A `listen` proxy section combining frontend and backend.
@@ -277,6 +573,8 @@ pub struct ListenSection {
     pub id: Option<u32>,
     /// The `cookie` line: HTTP session persistence.
     pub cookie: Option<CookieConfig>,
+    /// `force-persist` / `ignore-persist` rules, in order.
+    pub persist_rules: Vec<PersistRule>,
     /// Connect timeout in milliseconds / Duration.
     pub contimeout: Option<Duration>,
     /// Client timeout in milliseconds / Duration.
@@ -336,6 +634,9 @@ pub struct ListenSection {
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
     pub res_header_captures: Vec<HeaderCapture>,
+    /// `capture cookie <name> len <n>`: the cookie the frontend captures (`%CC`/`%CS`); a
+    /// second line replaces the first.
+    pub cookie_capture: Option<CookieCapture>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -353,9 +654,14 @@ pub struct ListenSection {
     pub checkcache: bool,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -419,6 +725,8 @@ pub struct ListenSection {
     pub originalto: Option<String>,
     /// Default server options applied to all servers in this listen section.
     pub default_server: Option<DefaultServerConfig>,
+    /// Named `default-server` settings (`default-server name <n>`), used only by `server ... from`.
+    pub named_default_servers: std::collections::HashMap<String, DefaultServerConfig>,
     /// `use-server <server> if|unless <cond>` rules, in order.
     pub use_servers: Vec<UseServerRule>,
     /// HTTP connection reuse strategy (`http-reuse`).
@@ -449,6 +757,26 @@ pub struct ListenSection {
     pub error_replies: HashMap<u16, ErrorPageSource>,
     /// Log tag (`log-tag`).
     pub log_tag: Option<std::sync::Arc<str>>,
+    /// This section has an `option httpchk` line of its own (so far): that is what
+    /// plants the implicit `http-check send` in its ruleset; an inherited
+    /// `option httpchk` does not (`HAProxy` keys the http-check ruleset per section).
+    pub httpchk_own: bool,
+    /// `option clitcpka`: enable TCP keepalive on the accepted client connections.
+    pub clitcpka: bool,
+    /// `clitcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub clitcpka_cnt: u32,
+    /// `clitcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub clitcpka_idle: u32,
+    /// `clitcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub clitcpka_intvl: u32,
+    /// `option srvtcpka`: enable TCP keepalive on the connections to the servers.
+    pub srvtcpka: bool,
+    /// `srvtcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub srvtcpka_cnt: u32,
+    /// `srvtcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub srvtcpka_idle: u32,
+    /// `srvtcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub srvtcpka_intvl: u32,
 }
 
 /// Stats configuration options for a proxy.
@@ -467,9 +795,13 @@ pub struct StatsConfig {
     pub show_node: Option<Box<str>>,
     /// A `stats` line of the proxy's own has dropped what `defaults` set (see `detach`).
     pub detached: bool,
-    /// `stats auth`, `realm`, `show-version` and `http-request`; boxed, as almost no proxy has them.
+    /// `stats auth`, `realm`, `show-version`, `http-request` and `scope`; boxed, as almost no
+    /// proxy has any of them.
     pub auth: Option<Box<StatsAuth>>,
-    pub raw_timeouts: TimeoutConfig,
+    /// The proxy's own timeouts before `defaults` inherited into them (`%Tt` and the stats
+    /// socket report them). Boxed: it is a `TimeoutConfig`, which `Proxy` holds through this
+    /// `StatsConfig` by value, so a new timeout keyword must not grow every `Proxy`.
+    pub raw_timeouts: Box<TimeoutConfig>,
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).
     pub forwardfor_if_none: bool,
@@ -486,7 +818,8 @@ pub struct StatsConfig {
     pub accept_unsafe_response: bool,
 }
 
-/// What `stats auth`, `stats realm`, `stats show-version` and `stats http-request` set.
+/// What `stats auth`, `stats realm`, `stats show-version`, `stats http-request` and
+/// `stats scope` set.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatsAuth {
     /// `stats auth <user>:<password>`, in the order written (a repeated user is ignored).
@@ -497,6 +830,10 @@ pub struct StatsAuth {
     pub show_version: bool,
     /// `stats http-request`, then the rule `stats auth` becomes (see `finish_stats_auth`).
     pub http_req_rules: Vec<HttpReqRule>,
+    /// `stats scope <proxy>`, in the order written (a repeated name is ignored, as in
+    /// HAProxy's `stats_add_scope`). `.` names the proxy serving the page. The stats page
+    /// shows a proxy only when its name is here, or when the list is empty (no scope line).
+    pub scopes: Vec<Box<str>>,
 }
 
 impl StatsConfig {
@@ -530,6 +867,13 @@ impl StatsConfig {
         self.auth.as_deref().is_some_and(|a| a.show_version)
     }
 
+    /// The `stats scope` names, in the order written (HAProxy's `uri_auth->scope`); `None`
+    /// when no scope line was written, in which case every proxy is in scope.
+    #[must_use]
+    pub fn scope_names(&self) -> Option<&[Box<str>]> {
+        self.auth.as_deref().filter(|a| !a.scopes.is_empty()).map(|a| &*a.scopes)
+    }
+
     /// What a proxy takes from the `defaults` it follows. HAProxy shares the defaults' whole
     /// stats page setup (uri, auth, realm, ...) with a proxy that has no `stats` line, and a
     /// proxy with one starts from nothing (`detach`); measured on 3.5-dev8.
@@ -551,6 +895,7 @@ impl Default for ListenSection {
             id: None,
             description: None,
             cookie: None,
+            persist_rules: Vec::new(),
             contimeout: None,
             clitimeout: None,
             srvtimeout: None,
@@ -565,6 +910,7 @@ impl Default for ListenSection {
             backlog: 0,
             dispatch: None,
             default_server: None,
+            named_default_servers: std::collections::HashMap::new(),
             use_servers: Vec::new(),
             servers: Vec::new(),
             server_extras: ServerExtras::default(),
@@ -578,6 +924,7 @@ impl Default for ListenSection {
             unique_id_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
+            cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
             abortonclose: None,
@@ -586,7 +933,9 @@ impl Default for ListenSection {
             persist: false,
             checkcache: false,
             dontlognull: false,
+            socket_stats: false,
             http_ignore_probes: false,
+            disable_h2_upgrade: false,
             log_opts: 0,
             cliexp: Vec::new(),
             srvexp: Vec::new(),
@@ -629,6 +978,15 @@ impl Default for ListenSection {
             error_files: HashMap::new(),
             error_replies: HashMap::new(),
             log_tag: None,
+            httpchk_own: false,
+            clitcpka: false,
+            clitcpka_cnt: 0,
+            clitcpka_idle: 0,
+            clitcpka_intvl: 0,
+            srvtcpka: false,
+            srvtcpka_cnt: 0,
+            srvtcpka_idle: 0,
+            srvtcpka_intvl: 0,
         }
     }
 }
@@ -702,6 +1060,9 @@ pub struct FrontendSection {
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
     pub res_header_captures: Vec<HeaderCapture>,
+    /// `capture cookie <name> len <n>`: the cookie the frontend captures (`%CC`/`%CS`); a
+    /// second line replaces the first.
+    pub cookie_capture: Option<CookieCapture>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -710,9 +1071,14 @@ pub struct FrontendSection {
     pub http_mode: HttpMode,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
+    /// `option socket-stats`: the listeners of the section that sets it count for themselves
+    /// (one `show stat` row per `bind`).
+    pub socket_stats: bool,
     /// `option http-ignore-probes`: a connection that sends nothing before it closes or
     /// times out is sent nothing, not logged and not counted.
     pub http_ignore_probes: bool,
+    /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on this HTTP/1 listener.
+    pub disable_h2_upgrade: bool,
     /// `option h1-case-adjust-bogus-client` ([`H1_ADJ_CLIENT`]).
     pub h1_adjust: u8,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
@@ -754,6 +1120,14 @@ pub struct FrontendSection {
     pub error_replies: HashMap<u16, ErrorPageSource>,
     /// Log tag (`log-tag`).
     pub log_tag: Option<std::sync::Arc<str>>,
+    /// `option clitcpka`: enable TCP keepalive on the accepted client connections.
+    pub clitcpka: bool,
+    /// `clitcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub clitcpka_cnt: u32,
+    /// `clitcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub clitcpka_idle: u32,
+    /// `clitcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub clitcpka_intvl: u32,
 }
 
 impl Default for FrontendSection {
@@ -787,11 +1161,14 @@ impl Default for FrontendSection {
             unique_id_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
+            cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
             http_mode: HttpMode::KeepAlive,
             dontlognull: false,
+            socket_stats: false,
             http_ignore_probes: false,
+            disable_h2_upgrade: false,
             h1_adjust: 0,
             log_opts: 0,
             stick_table: None,
@@ -812,6 +1189,10 @@ impl Default for FrontendSection {
             error_files: HashMap::new(),
             error_replies: HashMap::new(),
             log_tag: None,
+            clitcpka: false,
+            clitcpka_cnt: 0,
+            clitcpka_idle: 0,
+            clitcpka_intvl: 0,
         }
     }
 }
@@ -872,6 +1253,8 @@ pub struct BackendSection {
     pub balance_set: bool,
     /// The `cookie` line: HTTP session persistence.
     pub cookie: Option<CookieConfig>,
+    /// `force-persist` / `ignore-persist` rules, in order.
+    pub persist_rules: Vec<PersistRule>,
     /// Connect timeout in milliseconds / Duration.
     pub contimeout: Option<Duration>,
     /// Server timeout in milliseconds / Duration.
@@ -896,6 +1279,10 @@ pub struct BackendSection {
     pub dispatch: Option<SocketAddr>,
     /// Default server options applied to all servers.
     pub default_server: Option<DefaultServerConfig>,
+    /// Named default-servers (`default-server name <n>`), keyed by name. Configuration-time
+    /// data only: nothing reads it at run time (an `add server` with `from` would, but that
+    /// is not implemented yet).
+    pub named_default_servers: std::collections::HashMap<String, DefaultServerConfig>,
     /// `use-server <server> if|unless <cond>` rules, in order.
     pub use_servers: Vec<UseServerRule>,
     /// Known backend servers.
@@ -960,6 +1347,18 @@ pub struct BackendSection {
     pub error_replies: HashMap<u16, ErrorPageSource>,
     /// Log tag (`log-tag`).
     pub log_tag: Option<std::sync::Arc<str>>,
+    /// This section has an `option httpchk` line of its own (so far): that is what
+    /// plants the implicit `http-check send` in its ruleset; an inherited
+    /// `option httpchk` does not (`HAProxy` keys the http-check ruleset per section).
+    pub httpchk_own: bool,
+    /// `option srvtcpka`: enable TCP keepalive on the connections to the servers.
+    pub srvtcpka: bool,
+    /// `srvtcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub srvtcpka_cnt: u32,
+    /// `srvtcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub srvtcpka_idle: u32,
+    /// `srvtcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub srvtcpka_intvl: u32,
 }
 
 impl Default for BackendSection {
@@ -988,6 +1387,7 @@ impl Default for BackendSection {
             balance_uri: UriHash::default(),
             balance_set: false,
             cookie: None,
+            persist_rules: Vec::new(),
             contimeout: None,
             srvtimeout: None,
             timeouts: TimeoutConfig::default(),
@@ -1002,6 +1402,7 @@ impl Default for BackendSection {
             use_servers: Vec::new(),
             servers: Vec::new(),
             server_extras: ServerExtras::default(),
+            named_default_servers: std::collections::HashMap::new(),
             srvexp: Vec::new(),
             acls: Vec::new(),
             stick_table: None,
@@ -1030,6 +1431,11 @@ impl Default for BackendSection {
             error_files: HashMap::new(),
             error_replies: HashMap::new(),
             log_tag: None,
+            httpchk_own: false,
+            srvtcpka: false,
+            srvtcpka_cnt: 0,
+            srvtcpka_idle: 0,
+            srvtcpka_intvl: 0,
         }
     }
 }

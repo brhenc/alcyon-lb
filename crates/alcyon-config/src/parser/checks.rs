@@ -197,6 +197,51 @@ fn check_err(kw: &Token, msg: impl Into<String>) -> ConfigError {
     ConfigError::new(kw.line, kw.col, msg.into())
 }
 
+/// The named status of a `tcp-check expect` rule, as `HAProxy`'s parser accepts it: the
+/// values are compared in any letter case, and a value outside the list is refused with
+/// `HAProxy`'s own message (minus the final `.` its config printer adds).
+fn parse_expect_status(kw: &Token, name: &str, val: &str) -> Result<TcpCheckExpectStatus, ConfigError> {
+    let lower = val.to_ascii_lowercase();
+    if let Some(st) = match (name, lower.as_str()) {
+        ("ok-status", "l4ok") => Some(TcpCheckExpectStatus::L4Ok),
+        ("ok-status", "l6ok") => Some(TcpCheckExpectStatus::L6Ok),
+        ("ok-status", "l7ok") => Some(TcpCheckExpectStatus::L7Ok),
+        ("error-status", "l4con") => Some(TcpCheckExpectStatus::L4Con),
+        ("error-status", "l6rsp") => Some(TcpCheckExpectStatus::L6Rsp),
+        ("error-status", "l7rsp") => Some(TcpCheckExpectStatus::L7Rsp),
+        ("error-status", "l7sts") => Some(TcpCheckExpectStatus::L7Sts),
+        ("tout-status", "l4tout") => Some(TcpCheckExpectStatus::L4Tout),
+        ("tout-status", "l6tout") => Some(TcpCheckExpectStatus::L6Tout),
+        ("tout-status", "l7tout") => Some(TcpCheckExpectStatus::L7Tout),
+        _ => None,
+    } {
+        return Ok(st);
+    }
+    // `L7OKC` ("conditionally passed") puts the server in `HAProxy`'s stopping (NOLB) state,
+    // which Alcyon has no notion of: refuse it, in `ok-status` and in `error-status`, in any
+    // letter case.
+    if (name == "ok-status" || name == "error-status") && lower == "l7okc" {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!(
+                "'tcp-check expect {name} L7OKC' is not implemented in Alcyon: the server has \
+                 no stopping (NOLB) state"
+            ),
+        ));
+    }
+    let supported = match name {
+        "ok-status" => "'L4OK', 'L6OK', 'L7OK' or 'L7OKC'",
+        "error-status" => "'L4CON', 'L6RSP', 'L7RSP' or 'L7STS'",
+        _ => "'L4TOUT', 'L6TOUT' or 'L7TOUT'",
+    };
+    Err(ConfigError::new(
+        kw.line,
+        kw.col,
+        format!("'{name}' only supports {supported} status (got '{val}')."),
+    ))
+}
+
 /// `-m <str|beg|end|sub|reg>` after a header `name` or `value` keyword of `expect hdr`.
 /// Returns the pattern text and where parsing resumes.
 fn parse_hdr_pattern(
@@ -264,16 +309,141 @@ fn parse_status_ranges(text: &str, kw: &Token) -> Result<Vec<(u16, u16)>, Config
     Ok(out)
 }
 
+/// The three kinds of `http-check` rules that order one another; a `comment`, a
+/// variable rule or `send-state` is a step no order check refers to.
+#[derive(Clone, Copy, PartialEq)]
+enum HttpCheckRuleKind {
+    Connect,
+    Send,
+    Expect,
+}
+
+fn http_check_rule_kind(rule: &HttpCheckAction) -> Option<HttpCheckRuleKind> {
+    match rule {
+        HttpCheckAction::Connect { .. } => Some(HttpCheckRuleKind::Connect),
+        HttpCheckAction::Send { .. } => Some(HttpCheckRuleKind::Send),
+        HttpCheckAction::Expect { .. } => Some(HttpCheckRuleKind::Expect),
+        HttpCheckAction::Comment(_)
+        | HttpCheckAction::SendState
+        | HttpCheckAction::SetVar { .. }
+        | HttpCheckAction::UnsetVar { .. } => None,
+    }
+}
+
+/// The index that `HAProxy` (`do_parse_httpcheck`) would give to the
+/// `http-check` rule appended after `rules`: the previous rule's index plus
+/// one, or 0 when the ruleset is empty or still holds only the implicit send
+/// of `option httpchk`. The implicit send is rule 0 and the first explicit
+/// `send` merges into it, keeping index 0; `comment` and variable rules take
+/// an index; `send-state` does not (it is a ruleset flag, not a rule).
+/// `implicit_send` says whether this section's ruleset already holds the
+/// implicit send (its own `option httpchk` line was parsed before `rules`);
+/// an inherited `option httpchk` puts it in another section's ruleset. The
+/// index a refused rule is reported at is the one computed before any merge.
+fn http_check_next_step(rules: &[HttpCheckAction], implicit_send: bool) -> usize {
+    let mut implicit = implicit_send;
+    let mut last: Option<usize> = None;
+    for rule in rules {
+        match http_check_rule_kind(rule) {
+            None if matches!(rule, HttpCheckAction::SendState) => {}
+            Some(HttpCheckRuleKind::Send) if implicit => {
+                implicit = false;
+                last = Some(0);
+            }
+            _ => last = Some(last.map_or(0, |step| step + 1)),
+        }
+    }
+    last.map_or(0, |step| step + 1)
+}
+
+/// The `tcpcheck_add_http_rule` checks, run on the section's rules only when
+/// `option httpchk` is already enabled (inherited or of the section's own):
+/// a `send` must follow a `connect`, an `expect` a `send` or an `expect`, and
+/// a `connect` an `expect`; the implicit send of `option httpchk` is never
+/// refused. `HAProxy` names the keyword and the 1-based step the rule would
+/// have been, and the message ends with two dots because its caller appends
+/// its own to the already-dotted one.
+fn http_check_add_check(
+    rules: &[HttpCheckAction],
+    httpchk: bool,
+    httpchk_own: bool,
+    kind: HttpCheckRuleKind,
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    if !httpchk {
+        // Until `option httpchk` enables the http check, `HAProxy` appends the
+        // rule to an unused ruleset without checking its order
+        // (`do_parse_httpcheck` calls `tcpcheck_add_http_rule` only once the
+        // proxy already has http-check enabled).
+        return Ok(());
+    }
+    let step = http_check_next_step(rules, httpchk_own);
+    let Some(last) = rules.iter().rev().find_map(http_check_rule_kind) else {
+        // Only comments/variable rules, or the implicit send alone: nothing
+        // to refuse against.
+        return Ok(());
+    };
+    match (last, kind) {
+        (HttpCheckRuleKind::Connect, HttpCheckRuleKind::Send)
+        | (HttpCheckRuleKind::Send, HttpCheckRuleKind::Expect)
+        | (HttpCheckRuleKind::Expect, HttpCheckRuleKind::Expect | HttpCheckRuleKind::Connect) => Ok(()),
+        (_, HttpCheckRuleKind::Send) => Err(check_err(
+            kw,
+            format!(
+                "'http-check send' : unable to add http-check send rule at step {} (missing connect rule)..",
+                step + 1
+            ),
+        )),
+        (_, HttpCheckRuleKind::Expect) => Err(check_err(
+            kw,
+            format!(
+                "'http-check expect' : unable to add http-check expect rule at step {} (missing send rule)..",
+                step + 1
+            ),
+        )),
+        (_, HttpCheckRuleKind::Connect) => Err(check_err(
+            kw,
+            format!(
+                "'http-check connect' : unable to add http-check connect rule at step {} (missing expect rule)..",
+                step + 1
+            ),
+        )),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_http_check_directive(
     rules: &mut Vec<HttpCheckAction>,
     tokens: &[Token],
     kw: &Token,
+    httpchk: bool,
+    httpchk_own: bool,
 ) -> Result<(), ConfigError> {
     if tokens.len() < 2 {
         return Err(check_err(kw, "http-check requires a subcommand"));
     }
     let sub = tokens[1].text.as_str();
+
+    // The `http-check connect` parser refuses a `connect` when the first rule
+    // that is not a `comment`, a variable rule or the implicit send of
+    // `option httpchk` is not a `connect`; it runs before the arguments are
+    // parsed.
+    if sub == "connect" {
+        for rule in rules.iter() {
+            match http_check_rule_kind(rule) {
+                Some(HttpCheckRuleKind::Connect) => break,
+                None => continue,
+                Some(_) => {
+                    return Err(check_err(
+                        kw,
+                        "'http-check connect' : first step MUST also be a 'connect', optionally \
+                         preceded by a 'set-var', an 'unset-var' or a 'comment', when there is a \
+                         'connect' step in the tcp-check ruleset.",
+                    ));
+                }
+            }
+        }
+    }
 
     match sub {
         "send" => {
@@ -348,6 +518,7 @@ pub(crate) fn parse_http_check_directive(
                 i += 1;
             }
 
+            http_check_add_check(rules, httpchk, httpchk_own, HttpCheckRuleKind::Send, kw)?;
             rules.push(HttpCheckAction::Send {
                 method,
                 uri,
@@ -363,7 +534,15 @@ pub(crate) fn parse_http_check_directive(
             let mut negate = false;
             let mut min_recv: i64 = -1;
             let mut comment = None;
+            let mut on_success = None;
+            let mut on_error = None;
+            let mut ok_status = None;
+            let mut err_status = None;
+            let mut tout_status = None;
             let mut pattern = None;
+            // A second `status-code` replaces the first (`HAProxy` releases the previous
+            // expression), so the last one written is the one evaluated.
+            let mut status_code = None;
             let mut i = 2;
             let one_pattern = |pattern: &Option<HttpCheckExpectPattern>| {
                 if pattern.is_some() {
@@ -445,14 +624,93 @@ pub(crate) fn parse_http_check_directive(
                         // `i` is already past the pattern.
                         continue;
                     }
-                    "on-success" | "on-error" | "ok-status" | "error-status" | "tout-status" | "status-code"
-                    | "custom" => {
+                    "on-success" | "on-error" => {
+                        // `HAProxy` (`parse_tcpcheck_expect`): a log-format string, evaluated
+                        // at check time (`SMP_VAL_BE_CHK_RUL`), that overrides the `info` the
+                        // check reports -- `on-success` when the rule passes it, `on-error`
+                        // when it fails (in place of the reason phrase or the content
+                        // messages). The sample expressions in it are load-checked from the
+                        // line's tokens, like the other check log-formats.
+                        // `HAProxy`'s words (`parse_tcpcheck_expect`), prefix included.
+                        if in_pattern {
+                            return Err(check_err(kw, format!("'http-check expect' : [!] not supported with '{key}'.")));
+                        }
+                        let v = tokens
+                            .get(i + 1)
+                            .ok_or_else(|| check_err(kw, format!("'http-check expect' : '{key}' expects a string as argument.")))?;
+                        if key == "on-success" {
+                            on_success = Some(v.text.clone());
+                        } else {
+                            on_error = Some(v.text.clone());
+                        }
+                        i += 1;
+                    }
+                    
+                    "status-code" if !in_pattern => {
+                        let v = arg(1, "an expression")?;
+                        status_code = Some(v.text.clone());
+                        i += 1;
+                    }
+                    "status-code" => {
+                        return Err(check_err(kw, "[!] not supported with 'status-code'."));
+                    }
+                    "custom" => {
                         return Err(check_err(
                             kw,
                             format!(
                                 "'http-check expect {key}' is not supported: Alcyon does not implement it, and the rule would be evaluated without it"
                             ),
                         ));
+                    }
+                    // The status the rule makes the check report on success, on failure, or
+                    // when `timeout check` expires on it. `L7OKC` would stop the server
+                    // (`NOLB`), which Alcyon has no state for.
+                    "ok-status" | "error-status" | "tout-status" => {
+                        if in_pattern {
+                            return Err(check_err(kw, format!("[!] not supported with '{key}'.")));
+                        }
+                        let v = arg(1, "a string")?;
+                        let value = v.text.to_ascii_uppercase();
+                        let status = match (key, value.as_str()) {
+                            ("ok-status", "L4OK" | "L6OK" | "L7OK") => Some(match value.as_str() {
+                                "L4OK" => "L4OK",
+                                "L6OK" => "L6OK",
+                                _ => "L7OK",
+                            }),
+                            ("error-status", "L4CON" | "L6RSP" | "L7RSP" | "L7STS") => Some(match value.as_str() {
+                                "L4CON" => "L4CON",
+                                "L6RSP" => "L6RSP",
+                                "L7RSP" => "L7RSP",
+                                _ => "L7STS",
+                            }),
+                            ("tout-status", "L4TOUT" | "L6TOUT" | "L7TOUT") => Some(match value.as_str() {
+                                "L4TOUT" => "L4TOUT",
+                                "L6TOUT" => "L6TOUT",
+                                _ => "L7TOUT",
+                            }),
+                            ("ok-status" | "error-status", "L7OKC") => {
+                                return Err(check_err(
+                                    kw,
+                                    format!(
+                                        "'http-check expect {key} L7OKC' is not implemented in Alcyon: the server has no stopping (NOLB) state"
+                                    ),
+                                ));
+                            }
+                            _ => {
+                                let list = match key {
+                                    "ok-status" => "'L4OK', 'L6OK', 'L7OK' or 'L7OKC'",
+                                    "error-status" => "'L4CON', 'L6RSP', 'L7RSP' or 'L7STS'",
+                                    _ => "'L4TOUT', 'L6TOUT' or 'L7TOUT'",
+                                };
+                                return Err(check_err(kw, format!("'{key}' only supports {list} status (got '{v}').", v = v.text)));
+                            }
+                        };
+                        match key {
+                            "ok-status" => ok_status = status,
+                            "error-status" => err_status = status,
+                            _ => tout_status = status,
+                        }
+                        i += 1;
                     }
                     other => {
                         return Err(check_err(
@@ -468,7 +726,8 @@ pub(crate) fn parse_http_check_directive(
             let Some(pattern) = pattern else {
                 return Err(check_err(kw, "http-check expect requires pattern"));
             };
-            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment });
+            http_check_add_check(rules, httpchk, httpchk_own, HttpCheckRuleKind::Expect, kw)?;
+            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment, on_success, on_error, ok_status, err_status, tout_status, status_code });
             Ok(())
         }
         "connect" => {
@@ -519,6 +778,7 @@ pub(crate) fn parse_http_check_directive(
                 i += 1;
             }
 
+            http_check_add_check(rules, httpchk, httpchk_own, HttpCheckRuleKind::Connect, kw)?;
             rules.push(HttpCheckAction::Connect {
                 addr,
                 port,
@@ -620,13 +880,38 @@ pub(crate) fn parse_tcp_check_directive(
             rules.push(TcpCheckAction::Connect { port, send_proxy, comment });
             Ok(())
         }
-        "send-lf" | "send-binary-lf" => Err(check_err(
-            kw,
-            format!(
-                "'tcp-check {}' is not supported: Alcyon does not implement log-format data, which would be sent as written",
-                tokens[1].text
-            ),
-        )),
+        // `send-lf` and `send-binary-lf` render their log-format string at check time;
+        // `parse_logformat_string` (with `SMP_VAL_BE_CHK_RUL`) compiles it here, so a bad
+        // fetch or converter is refused at load, not sent as written.
+        "send-lf" | "send-binary-lf" => {
+            let action = tokens[1].text.as_str();
+            let Some(fmt) = tokens.get(2) else {
+                return Err(check_err(kw, format!("'{0} {action}' : 'string' expects a {action} as argument.", kw.text)));
+            };
+            let mut comment = None;
+            let mut i = 3;
+            while i < tokens.len() {
+                if tokens[i].text == "comment" {
+                    i += 1;
+                    let Some(t) = tokens.get(i) else {
+                        return Err(check_err(kw, format!("'{0} {action}' : 'comment' expects a string as argument..", kw.text)));
+                    };
+                    comment = Some(t.text.clone());
+                } else {
+                    return Err(check_err(
+                        kw,
+                        format!("'{0} {action}' : expects 'comment' but got '{1}' as argument..", kw.text, tokens[i].text),
+                    ));
+                }
+                i += 1;
+            }
+            rules.push(if action == "send-lf" {
+                TcpCheckAction::SendLf { fmt: fmt.text.clone(), comment }
+            } else {
+                TcpCheckAction::SendBinaryLf { fmt: fmt.text.clone(), comment }
+            });
+            Ok(())
+        }
         "send" => {
             if tokens.len() < 3 {
                 return Err(ConfigError::new(
@@ -666,16 +951,50 @@ pub(crate) fn parse_tcp_check_directive(
             let mut min_recv = None;
             let mut comment = None;
             let mut pattern = None;
+            let mut ok_status = TcpCheckExpectStatus::Unknown;
+            let mut err_status = TcpCheckExpectStatus::Unknown;
+            let mut tout_status = TcpCheckExpectStatus::Unknown;
+            let mut status_code = None;
+            let mut on_success = None;
+            let mut on_error = None;
 
             let mut i = 2;
             while i < tokens.len() {
-                let token_text = &tokens[i].text;
-                if token_text == "!" {
-                    negate = true;
+                // HAProxy (`parse_tcpcheck_expect`) resets `in_pattern` at the start of each
+                // iteration and sets it when leading `!` characters are stripped; a bare `!`
+                // token then rescans the following token *in the same iteration*
+                // (`cur_arg++; goto rescan;`), so a `status-code` after any `!` is refused.
+                let mut ptext = "";
+                let mut in_pattern = false;
+                'rescan: loop {
+                    let mut t = tokens[i].text.as_str();
+                    while t.starts_with('!') {
+                        negate = true;
+                        in_pattern = true;
+                        t = &t[1..];
+                    }
+                    if !t.is_empty() {
+                        ptext = t;
+                        break 'rescan;
+                    }
                     i += 1;
-                    continue;
+                    if i >= tokens.len() {
+                        break 'rescan;
+                    }
                 }
-                if token_text == "min-recv" {
+                if ptext.is_empty() {
+                    // A trailing bare `!`: HAProxy rescans the (now empty) argument
+                    // terminator with `in_pattern` still set and reports it in the
+                    // unknown-keyword error, whose text already ends in a period; the
+                    // `'tcp-check expect' : %s.` wrapper adds the last one (hence `..`).
+                    return Err(check_err(
+                        kw,
+                        "'tcp-check expect' : 'only supports min-recv, '[!]binary', '[!]string', \
+                         '[!]rstring', '[!]string-lf''[!]rbinary', '[!]binary-lf' or comment \
+                         but got '' as argument..",
+                    ));
+                }
+                if ptext == "min-recv" {
                     i += 1;
                     if i < tokens.len() {
                         min_recv = Some(parse_min_recv(&tokens[i].text, kw)?);
@@ -683,7 +1002,7 @@ pub(crate) fn parse_tcp_check_directive(
                     i += 1;
                     continue;
                 }
-                if token_text == "comment" {
+                if ptext == "comment" {
                     i += 1;
                     if i < tokens.len() {
                         comment = Some(tokens[i].text.clone());
@@ -692,20 +1011,52 @@ pub(crate) fn parse_tcp_check_directive(
                     continue;
                 }
 
-                let mut ptext = token_text.as_str();
-                if ptext.starts_with('!') {
-                    negate = true;
-                    ptext = &ptext[1..];
-                }
-
-                if matches!(ptext, "string" | "binary" | "rstring") && pattern.is_some() {
+                if matches!(ptext, "string" | "binary" | "rstring" | "string-lf" | "binary-lf") && pattern.is_some() {
                     return Err(check_err(kw, "only one pattern expected"));
                 }
                 match ptext {
+                    "on-success" | "on-error" => {
+                        if in_pattern {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("'tcp-check expect' : [!] not supported with '{ptext}'."),
+                            ));
+                        }
+                        i += 1;
+                        let Some(t) = tokens.get(i) else {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("'tcp-check expect' : '{ptext}' expects a string as argument."),
+                            ));
+                        };
+                        if ptext == "on-success" {
+                            on_success = Some(t.text.clone());
+                        } else {
+                            on_error = Some(t.text.clone());
+                        }
+                        i += 1;
+                        continue;
+                    }
                     "string" => {
                         i += 1;
                         if i < tokens.len() {
                             pattern = Some(TcpCheckExpectPattern::String(tokens[i].text.clone()));
+                        }
+                    }
+                    // `string-lf` / `binary-lf`: the argument is a log-format, compiled at
+                    // check time from the check's session (`parse_tcpcheck_expect`).
+                    "string-lf" => {
+                        i += 1;
+                        if i < tokens.len() {
+                            pattern = Some(TcpCheckExpectPattern::StringLf(tokens[i].text.clone()));
+                        }
+                    }
+                    "binary-lf" => {
+                        i += 1;
+                        if i < tokens.len() {
+                            pattern = Some(TcpCheckExpectPattern::BinaryLf(tokens[i].text.clone()));
                         }
                     }
                     "binary" => {
@@ -724,8 +1075,42 @@ pub(crate) fn parse_tcp_check_directive(
                             pattern = Some(TcpCheckExpectPattern::RString(tokens[i].text.clone()));
                         }
                     }
-                    "error-status" | "on-error" | "on-success" | "ok-status" | "status-code" | "tout-status"
-                    | "string-lf" | "binary-lf" | "rstring-lf" => {
+                    "ok-status" | "error-status" | "tout-status" => {
+                        if in_pattern {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("[!] not supported with '{ptext}'"),
+                            ));
+                        }
+                        i += 1;
+                        let Some(val) = tokens.get(i) else {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                format!("'{ptext}' expects a string as argument"),
+                            ));
+                        };
+                        let st = parse_expect_status(kw, ptext, &val.text)?;
+                        match ptext {
+                            "ok-status" => ok_status = st,
+                            "error-status" => err_status = st,
+                            _ => tout_status = st,
+                        }
+                    }
+                    "status-code" => {
+                        // The directive error is framed by the parser as `'tcp-check expect' : %s.`,
+                        // so the message as logged carries the frame and the trailing period.
+                        if in_pattern {
+                            return Err(check_err(kw, "'tcp-check expect' : [!] not supported with 'status-code'."));
+                        }
+                        i += 1;
+                        let Some(arg) = tokens.get(i) else {
+                            return Err(check_err(kw, "'tcp-check expect' : 'status-code' expects an expression as argument."));
+                        };
+                        status_code = Some((arg.text.clone(), kw.line));
+                    }
+                    "rstring-lf" => {
                         return Err(ConfigError::new(
                             kw.line,
                             kw.col,
@@ -759,6 +1144,12 @@ pub(crate) fn parse_tcp_check_directive(
                 negate,
                 min_recv,
                 comment,
+                ok_status,
+                err_status,
+                tout_status,
+                status_code,
+                on_success,
+                on_error,
             });
             Ok(())
         }
@@ -806,7 +1197,9 @@ pub(crate) fn build_resolved_http_check(
         steps.push(ResolvedHttpStep::Connect {
             addr: None,
             port: server.check_port,
-            send_proxy: server_send_proxy,
+            // The server's `check-send-proxy` applies only to the default (implicit)
+            // connect; an explicit `http-check connect` has its own `send-proxy`.
+            send_proxy: server_send_proxy || server.check_send_proxy,
         });
     }
 
@@ -869,13 +1262,30 @@ pub(crate) fn build_resolved_http_check(
                     body_lf: *req_body_lf,
                 }));
             }
-            HttpCheckAction::Expect { pattern, negate, min_recv, comment } => {
+            HttpCheckAction::Expect {
+                pattern,
+                negate,
+                min_recv,
+                comment,
+                on_success,
+                on_error,
+                ok_status,
+                err_status,
+                tout_status,
+                status_code,
+            } => {
                 steps.push(ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
                     pattern: pattern.clone(),
                     negate: *negate,
                     min_recv: *min_recv,
                     comment: comment.clone().or_else(|| pending_comment.cloned()),
+                    on_success: on_success.clone(),
+                    on_error: on_error.clone(),
+                    status_code: status_code.clone(),
                     step: index + 1,
+                    ok_status: *ok_status,
+                    err_status: *err_status,
+                    tout_status: *tout_status,
                 }));
             }
             HttpCheckAction::SetVar { var_name, expr } => {
@@ -919,13 +1329,31 @@ pub(crate) fn build_resolved_http_check(
             negate: false,
             min_recv: -1,
             comment: None,
+            on_success: None,
+            on_error: None,
+            status_code: None,
             // After the request: the implicit send of `option httpchk` is rule 0 when
             // the section has no `http-check` line.
             step: rule_index.max(1) + 1,
+            ok_status: None,
+            err_status: None,
+            tout_status: None,
         }));
     }
 
-    ResolvedHttpCheck { send_state, steps }
+    // `HAProxy` reports the success through the `ok_status` of the last rule that sets
+    // its current step (connect, send or expect); the default `L7OKD` is the same as
+    // none of them.
+    let ok_status = steps
+        .iter()
+        .rev()
+        .find(|s| matches!(s, ResolvedHttpStep::Connect { .. } | ResolvedHttpStep::Send(_) | ResolvedHttpStep::Expect(_)))
+        .and_then(|s| match s {
+            ResolvedHttpStep::Expect(r) => r.ok_status,
+            _ => None,
+        });
+
+    ResolvedHttpCheck { send_state, steps, ok_status }
 }
 
 pub(crate) fn build_resolved_tcp_steps(
@@ -942,7 +1370,9 @@ pub(crate) fn build_resolved_tcp_steps(
     if !has_connect {
         steps.push(ResolvedTcpStep::Connect {
             port: server.check_port,
-            send_proxy: server.send_proxy || server.send_proxy_v2,
+            // The server's `check-send-proxy` applies only to the default (implicit)
+            // connect; an explicit `tcp-check connect` has its own `send-proxy`.
+            send_proxy: server.send_proxy || server.send_proxy_v2 || server.check_send_proxy,
             implicit: true,
             rule_port: None,
             comment: None,
@@ -963,17 +1393,43 @@ pub(crate) fn build_resolved_tcp_steps(
             TcpCheckAction::Send(data) => {
                 steps.push(ResolvedTcpStep::Send(data.clone()));
             }
+            TcpCheckAction::SendLf { fmt, comment } => {
+                steps.push(ResolvedTcpStep::SendLf {
+                    fmt: fmt.clone(),
+                    binary: false,
+                    comment: comment.clone(),
+                });
+            }
+            TcpCheckAction::SendBinaryLf { fmt, comment } => {
+                steps.push(ResolvedTcpStep::SendLf {
+                    fmt: fmt.clone(),
+                    binary: true,
+                    comment: comment.clone(),
+                });
+            }
             TcpCheckAction::Expect {
                 pattern,
                 negate,
                 min_recv,
                 comment,
+                ok_status,
+                err_status,
+                tout_status,
+                status_code,
+                on_success,
+                on_error,
             } => {
                 steps.push(ResolvedTcpStep::Expect {
                     pattern: pattern.into(),
                     negate: *negate,
                     min_recv: min_recv.unwrap_or(-1),
                     comment: comment.clone(),
+                    ok_status: *ok_status,
+                    err_status: *err_status,
+                    tout_status: *tout_status,
+                    status_code: status_code.as_ref().map(|(e, _)| e.clone()),
+                    on_success: on_success.clone(),
+                    on_error: on_error.clone(),
                 });
             }
             TcpCheckAction::Comment(c) => {
@@ -1053,7 +1509,9 @@ pub(crate) fn register_section_checks(
             let chk = build_resolved_http_check(httpchk, http_checks, server);
             ResolvedCheckConfig::Http(Box::new(chk))
         } else {
-            ResolvedCheckConfig::TcpConnect
+            // A plain check: the PROXY protocol is sent only for `check-send-proxy`
+            // (the server's `send-proxy`/`send-proxy-v2` behavior is left untouched).
+            ResolvedCheckConfig::TcpConnect { send_proxy: server.check_send_proxy }
         };
 
         let resolved = match shared.take() {
@@ -1069,6 +1527,42 @@ pub(crate) fn register_section_checks(
             );
         }
         shared = Some(resolved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `ok-status` of a rule does not apply when the check completes on another
+    /// rule: the last rule it runs (a `connect`) reports the success, not the expect.
+    #[test]
+    fn an_ok_status_does_not_apply_when_the_check_completes_on_another_rule() {
+        let server = Server::default();
+        let expect = |ok_status| HttpCheckAction::Expect {
+            pattern: HttpCheckExpectPattern::Status(vec![(200, 399)]),
+            negate: false,
+            min_recv: -1,
+            comment: None,
+            on_success: None,
+            on_error: None,
+            ok_status,
+            err_status: None,
+            tout_status: None,
+            status_code: None,
+        };
+        let last_rule_is_connect = build_resolved_http_check(
+            None,
+            &[expect(Some("L6OK")), HttpCheckAction::Connect { addr: None, port: None, send_proxy: false }],
+            &server,
+        );
+        assert_eq!(last_rule_is_connect.ok_status, None);
+        let last_rule_is_expect = build_resolved_http_check(
+            None,
+            &[expect(Some("L6OK")), expect(Some("L4OK"))],
+            &server,
+        );
+        assert_eq!(last_rule_is_expect.ok_status, Some("L4OK"));
     }
 }
 

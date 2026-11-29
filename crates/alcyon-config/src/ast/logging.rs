@@ -28,6 +28,16 @@ pub struct HeaderCapture {
     pub slot: usize,
 }
 
+/// `capture cookie <name> len <len>`: the frontend captures the first request cookie whose
+/// name starts with `name`, and the first `Set-Cookie` a server sets whose name starts with
+/// `name`; `%CC` and `%CS` print them. `len` is the number of bytes captured; HAProxy
+/// truncates it at load time to `tune.http.cookielen - 1`, 63 by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieCapture {
+    pub name: String,
+    pub len: usize,
+}
+
 /// Syslog destination configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogConfig {

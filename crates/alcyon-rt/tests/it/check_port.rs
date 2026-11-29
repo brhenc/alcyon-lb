@@ -11,7 +11,8 @@
 //! redis/smtp/ldap/mysql/pgsql/ssl-hello with check port <dead>      DOWN L4CON
 //! ```
 //!
-//! `addr`, `agent-*` and `check-send-proxy` are refused by the parser (not part of this file).
+//! `addr` and `agent-*` are refused by the parser (not part of this file).
+//! `check-send-proxy` is covered in `check_send_proxy.rs`.
 
 use crate::common;
 
