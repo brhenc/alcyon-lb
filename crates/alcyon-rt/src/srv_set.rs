@@ -553,6 +553,7 @@ impl ServerIdArrays {
         agent_check: Option<alcyon_config::ast::AgentCheckConfig>,
         init_health: u32,
         mode_http: bool,
+        port_ofst: i32,
     ) {
         let default_puid = u32::try_from(slot + 1).unwrap_or(u32::MAX);
         let eff_puid = puid.unwrap_or(default_puid);
@@ -578,6 +579,7 @@ impl ServerIdArrays {
         let pool = pool_cfg(s, mode_http);
         push_sparse(&mut self.server_pool, slot, pool, SrvPoolCfg::DEFAULT, pool != SrvPoolCfg::DEFAULT);
         push_sparse(&mut self.server_restored, slot, None, None, false);
+        push_sparse(&mut self.server_port_ofst, slot, port_ofst, 0, port_ofst != 0);
     }
 
     /// The arrays of a section's `servers`.
@@ -1832,6 +1834,10 @@ impl ServerSetMut<'_> {
         tls: Option<Arc<crate::srv_tls::ServerTls>>,
         check_tls: Option<Arc<crate::srv_tls::CheckTls>>,
     ) -> usize {
+        // `redir` and `on-marked-*` live in `ServerCells`' load-time arrays, which an added
+        // server has no slot in: the dynamic keyword table (S5b) must refuse them, as it must
+        // refuse any keyword whose state `push` does not carry.
+        debug_assert!(extras.redir.is_empty() && !s.on_marked_down_shutdown && !s.on_marked_up_shutdown_backup);
         let unresolved = extras.unresolved(0);
         let init_status = initial_status(s, unresolved);
         let rmaint = unresolved.then(|| {
@@ -1849,7 +1855,8 @@ impl ServerSetMut<'_> {
         let check_via_socks4 = !extras.check_via_socks4.is_empty();
         let agent_check = extras.agent_checks.first().map(|(_, a)| a.clone());
         let init_health = extras.init_health.first().map_or(0, |&(_, h)| h);
-        self.0.ids.srv.push(slot, s, puid, fqdn, socks4, check_via_socks4, agent_check, init_health, mode_http);
+        let port_ofst = extras.port_ofst.first().map_or(0, |&(_, o)| o);
+        self.0.ids.srv.push(slot, s, puid, fqdn, socks4, check_via_socks4, agent_check, init_health, mode_http, port_ofst);
         slot
     }
 
@@ -2321,5 +2328,21 @@ mod tests {
         assert!(table[0].srv_set().maxconn_at(99).is_none());
         assert!(table[0].srv_set().name_at(99).is_none());
         assert!(table[0].srv_set().queue_ref(99).is_none());
+    }
+
+    #[test]
+    fn a_pushed_server_keeps_its_port_offset_and_the_pre_existing_sparse_arrays_stay_aligned() {
+        let c = "defaults\n    mode http\nbackend b\n    server s0 127.0.0.1:1000\n    server s1 127.0.0.1:+5\n";
+        let config = alcyon_config::parse_str(c).expect("config");
+        let all = crate::engine::Engine::build_shared_state(&config).expect("proxies");
+        let mut p = backend(&all).clone();
+        assert_eq!(p.srv_set().port_ofst_at(1), 5, "the configured offset is read by slot");
+        let s = alcyon_config::Server::new("d".to_string(), "127.0.0.1:0".parse().expect("addr"));
+        let mut extras = alcyon_config::ast::ServerExtras::default();
+        extras.port_ofst.push((0, -3));
+        let slot = p.srv_set_mut().push(&s, &extras, true, None, None, None, None);
+        assert_eq!(p.srv_set().port_ofst_at(slot), -3);
+        assert_eq!(p.srv_set().port_ofst_at(1), 5, "the configured slot keeps its offset");
+        assert_eq!(p.srv_set().port_ofst_at(0), 0);
     }
 }
