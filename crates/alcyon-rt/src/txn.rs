@@ -2265,10 +2265,19 @@ pub struct HttpTxn {
     /// response needs (`SF_DIRECT`, `cookie_first_date`, `cookie_last_date`).
     pub ck: crate::cookie::CookieTxn,
     /// What `%U` and `%B` count: the HTX message `HAProxy` parsed of the request and of
-    /// the server's response, as received (see [`htx_head_size`]). `None` until the head
-    /// has been measured, or where it is not (an HTTP/2 client's request).
-    pub req_htx: Option<u64>,
-    pub rsp_htx: Option<u64>,
+    /// the server's response, as received (see [`htx_head_size`]). [`HTX_NONE`] until the
+    /// head has been measured, or where it is not (an HTTP/2 client's request).
+    pub req_htx: u64,
+    pub rsp_htx: u64,
+    /// `req.bytes_out`: the request's HTX size, head plus its body, as the rules rewrote
+    /// it -- what goes to the server. Runs as the head is parsed, the rules edit it and
+    /// the body is read; the log shows it only when the request went out (a request the
+    /// proxy answered itself sent nothing, `0`).
+    pub req_adj: i64,
+    /// `res.bytes_out`: the response's HTX size as the rules rewrote it -- what goes to
+    /// the client -- the relayed message's head plus its body, or twice the HTX size of a
+    /// reply the proxy made in place of the server's (`write_reply`).
+    pub res_adj: i64,
     /// What framed the request and the response when they were parsed, read again after
     /// their rules (T439); `None` for a request that did not come in HTTP/1.
     pub req_len_hdrs: Option<LenHdrs>,
@@ -2301,6 +2310,11 @@ pub struct HttpTxn {
     /// A retry on the server's answer (`retry-on <status>`): the request as it was sent.
     pub l7: L7Retry,
 }
+
+/// `HttpTxn::req_htx`/`rsp_htx` until their head has been measured (an HTTP/2 client's
+/// request stays so until its stream is adopted). `u64::MAX`: a message is never that
+/// large, and the counters that add to it never see it (they are gated on it first).
+pub const HTX_NONE: u64 = u64::MAX;
 
 /// Where a request stands for a retry on what the server answers (`TX_L7_RETRY` and the
 /// `l7_buffer`).
@@ -2430,8 +2444,10 @@ impl HttpTxn {
             quiet: false,
             aborted: false,
             ck: crate::cookie::CookieTxn::default(),
-            req_htx: None,
-            rsp_htx: None,
+            req_htx: HTX_NONE,
+            rsp_htx: HTX_NONE,
+            req_adj: 0,
+            res_adj: 0,
             req_len_hdrs: None,
             rsp_len_hdrs: LenHdrs::default(),
             req_body_dropped: false,
@@ -2444,13 +2460,29 @@ impl HttpTxn {
         }
     }
 
+    /// `req.bytes_out`: the request's HTX size as received plus what the rules' edits
+    /// changed (`0` for a request that never parsed).
+    #[inline(always)]
+    #[must_use]
+    pub fn req_out(&self) -> u64 {
+        if self.req_htx == HTX_NONE { 0 } else { self.req_htx.saturating_add_signed(self.req_adj) }
+    }
+
+    /// `res.bytes_out`: the response's HTX size plus the rules' edits (a reply the proxy
+    /// made counts twice, through `res_adj`).
+    #[inline(always)]
+    #[must_use]
+    pub fn res_out(&self) -> u64 {
+        if self.rsp_htx == HTX_NONE { 0 } else { self.rsp_htx.saturating_add_signed(self.res_adj) }
+    }
+
     /// Records that the first `n` bytes of `data` -- the request, from its current position --
     /// were consumed, and what `%U` counts of them.
     pub fn request_consumed(&mut self, data: &[u8], n: usize) {
         let mut pay = 0;
         self.req.consume_counted(data, n, &mut pay);
-        if let Some(t) = self.req_htx.as_mut() {
-            *t += pay;
+        if self.req_htx != HTX_NONE {
+            self.req_htx += pay;
         }
     }
 
@@ -2480,9 +2512,10 @@ impl HttpTxn {
         let mut pay = 0;
         self.rsp.consume_counted(rep, n, &mut pay);
         // A reply the proxy made in place of the server's response is not counted: `%B`
-        // is the message the server sent.
-        if let Some(t) = self.rsp_htx.as_mut().filter(|_| !self.local) {
-            *t += pay;
+        // is the message the server sent, and its `res.bytes_out` is the reply's own, set
+        // where it is written (`write_reply`).
+        if self.rsp_htx != HTX_NONE && !self.local {
+            self.rsp_htx += pay;
         }
         if self.rsp.is_done() && self.rsp_interim {
             self.rsp = MsgState::Waiting;

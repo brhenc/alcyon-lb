@@ -152,14 +152,16 @@ fn show_info_has_the_haproxy_line_set_and_ends_with_an_empty_line() {
 }
 
 #[test]
-fn show_stat_typed_takes_the_filters_and_refuses_desc() {
+fn show_stat_typed_takes_the_filters_and_desc() {
     let a = answers(&["show stat fe -1 -1 typed", "show stat typed be 4 -1", "show stat desc typed", "show info desc"]);
     assert!(a[0].lines().filter(|l| !l.is_empty()).all(|l| l.starts_with("F.")), "{:.300}", a[0]);
     assert!(a[0].contains("F.2.0.0.pxname.1:KNSV:str:fe\n"), "{:.300}", a[0]);
     assert!(a[1].lines().filter(|l| !l.is_empty()).all(|l| l.starts_with("S.")), "{:.300}", a[1]);
     assert!(a[1].contains("S.3.1.1.svname.1:KNSV:str:s1\n") && a[1].contains("S.3.2.1.svname.1:KNSV:str:s2\n"), "{:.300}", a[1]);
-    assert!(a[2].contains("not supported"), "{:.300}", a[2]);
-    assert!(a[3].contains("not supported"), "{:.300}", a[3]);
+    // `desc` is no longer refused: it appends the field descriptions (`cli_show_desc.rs`
+    // compares them against the oracle line by line).
+    assert!(a[2].contains(":\"Proxy name\""), "{:.300}", a[2]);
+    assert!(a[3].contains(":\"Product name\""), "{:.300}", a[3]);
 }
 
 #[test]

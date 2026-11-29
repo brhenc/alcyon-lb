@@ -913,7 +913,8 @@ fn idle_server_connections_are_purged_without_memory() {
 
 /// `tune.alcyon.counters per-thread` (T582 Q4): a worker whose counter rows cannot be had does not
 /// start, and says how many bytes it asked for; it never aborts. One frontend and a backend of
-/// seven servers: 2 + 2 + 7 rows and a guard row at each end, 13 rows of 208 bytes.
+/// seven servers: 2 + 2 + 7 rows and a guard row at each end, 13 rows of 216 bytes
+/// (`HotRow` carries `dresp` for `http-response deny`, like `eresp`).
 #[test]
 fn a_worker_whose_counter_rows_cannot_be_had_does_not_start_and_names_the_size() {
     let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -921,7 +922,7 @@ fn a_worker_whose_counter_rows_cannot_be_had_does_not_start_and_names_the_size()
     let servers: String = (1..=7).map(|i| format!("  server s{i} 127.0.0.1:9 disabled\n")).collect();
     let cfg = format!("global\n  tune.alcyon.counters per-thread\n{DEFAULTS}frontend f\n  bind {addr}\n  default_backend b\nbackend b\n{servers}");
     let config = alcyon_config::parse_str(&cfg).expect("parse");
-    let bytes = 13 * 208;
+    let bytes = 13 * 216;
     refuse_allocs_here(bytes, 0, 1);
     let started = Engine::new(&config, 64);
     refuse_allocs_here(bytes, 0, 0);

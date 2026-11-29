@@ -35,6 +35,104 @@ macro_rules! refuse {
     };
 }
 
+/// Every keyword name `HAProxy` 3.5-dev11 accepts after `bind <address>` (what `haproxy
+/// -dKall` lists for `bind` in this build), in three groups: the base keywords, the ones
+/// following `ssl` (including `ssl` itself), and the two QUIC-only ones. This is the
+/// single table for the "is this a known `bind` keyword" question; `stats socket` reads
+/// its keywords with the `bind` table (`cli_parse_global`, `src/cli.c`) and uses it to
+/// tell a keyword Alcyon does not implement from a misspelling (which is unknown).
+pub(crate) const BIND_KEYWORD_NAMES: &[&str] = &[
+    // The base `bind <address>` keywords.
+    "accept-netscaler-cip",
+    "accept-proxy",
+    "backlog",
+    "cc",
+    "defer-accept",
+    "expose-fd",
+    "gid",
+    "group",
+    "guid-prefix",
+    "http-hardening",
+    "id",
+    "idle-ping",
+    "interface",
+    "label",
+    "level",
+    "maxconn",
+    "mode",
+    "mss",
+    "name",
+    "namespace",
+    "nbconn",
+    "nice",
+    "process",
+    "proto",
+    "severity-output",
+    "shards",
+    "tcp-md5sig",
+    "tcp-ss",
+    "tcp-ut",
+    "tfo",
+    "thread",
+    "transparent",
+    "uid",
+    "user",
+    "v4v6",
+    "v6only",
+    // The `ssl` group: `ssl` itself and the keywords that follow it.
+    "ssl",
+    "allow-0rtt",
+    "alpn",
+    "ca-file",
+    "ca-ignore-err",
+    "ca-sign-file",
+    "ca-sign-pass",
+    "ca-verify-file",
+    "ciphers",
+    "ciphersuites",
+    "client-sigalgs",
+    "crl-file",
+    "crt",
+    "crt-ignore-err",
+    "crt-list",
+    "curves",
+    "default-crt",
+    "ecdhe",
+    "force-sslv3",
+    "force-tlsv10",
+    "force-tlsv11",
+    "force-tlsv12",
+    "force-tlsv13",
+    "generate-certificates",
+    "ktls",
+    "no-alpn",
+    "no-ca-names",
+    "no-sslv3",
+    "no-strict-sni",
+    "no-tls-tickets",
+    "no-tlsv10",
+    "no-tlsv11",
+    "no-tlsv12",
+    "no-tlsv13",
+    "npn",
+    "prefer-client-ciphers",
+    "sigalgs",
+    "ssl-max-ver",
+    "ssl-min-ver",
+    "strict-sni",
+    "tls-ticket-keys",
+    "tls-tickets",
+    "verify",
+    // QUIC build only.
+    "quic-cc-algo",
+    "quic-socket",
+];
+
+/// `word` is a keyword name `HAProxy` knows after `bind <address>`. Config-load only.
+pub(crate) fn is_bind_keyword(word: &str) -> bool {
+    BIND_KEYWORD_NAMES.contains(&word)
+}
+
 pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("defer-accept", 0),
     refuse!("expose-fd", 1),

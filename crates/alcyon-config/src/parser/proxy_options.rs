@@ -170,6 +170,8 @@ const IMPLEMENTED: &[&str] = &[
     "log-health-checks",
     // A connection that carried nothing is not logged (T128).
     "dontlognull",
+    // The listeners count for themselves: one `show stat` row per `bind` (T702).
+    "socket-stats",
     // A connection that sends nothing is sent nothing and not logged (T272).
     "http-ignore-probes",
     // Forbid the implicit h2c upgrade on a plain HTTP/1 listener (T281).

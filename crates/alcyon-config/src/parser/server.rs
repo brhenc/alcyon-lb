@@ -30,8 +30,9 @@ pub(crate) fn parse_server(
         ));
     }
     // No port is port 0: the server connects to the stream's destination port
-    // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt).
-    let (addr, is_quic, fqdn) = parse_server_addr(&tokens[2], Some(0))?;
+    // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt). A `+`/`-` port is the same
+    // thing with an offset, which `parse_server_addr` returns fourth.
+    let (addr, is_quic, fqdn, port_ofst) = parse_server_addr(&tokens[2], Some(0))?;
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
@@ -55,6 +56,7 @@ pub(crate) fn parse_server(
     let mut rise = default_server.and_then(|d| d.rise);
     let mut send_proxy = default_server.is_some_and(|d| d.send_proxy);
     let mut send_proxy_v2 = default_server.is_some_and(|d| d.send_proxy_v2);
+    let mut check_send_proxy = default_server.is_some_and(|d| d.check_send_proxy);
     // `srv_settings_cpy` copies `default-server`'s TLVs first; the server's own
     // `set-proxy-v2-tlv-fmt` entries are appended, so the inherited ones are sent first.
     let mut ppv2_tlvs = default_server.map(|d| d.ppv2_tlvs.clone()).unwrap_or_default();
@@ -75,10 +77,14 @@ pub(crate) fn parse_server(
     let mut backup = default_server.is_some_and(|d| d.backup);
     let mut tfo = default_server.is_some_and(|d| d.tfo);
     let mut cookie = default_server.and_then(|d| d.cookie.clone());
-    let mut proxy_v2_unique_id = default_server.is_some_and(|d| d.proxy_v2_unique_id);
+    let mut redir = default_server.and_then(|d| d.redir.clone());
+    let mut proxy_v2_options = default_server.map_or(0, |d| d.proxy_v2_options);
     let mut ssl = default_server.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = default_server.is_some_and(|d| d.disabled);
+    let mut on_marked_down_shutdown = default_server.is_some_and(|d| d.on_marked_down_shutdown);
+    let mut on_marked_up_shutdown_backup = default_server.is_some_and(|d| d.on_marked_up_shutdown_backup);
     let mut track = default_server.and_then(|d| d.track.clone());
+    let mut init_state = default_server.map(|d| d.init_state).unwrap_or_default();
     // `srv_settings_cpy` copies `default-server`'s proxy and check mode (src/server.c).
     let mut socks4 = default_server.and_then(|d| d.socks4);
     let mut check_via_socks4 = default_server.is_some_and(|d| d.check_via_socks4);
@@ -135,6 +141,10 @@ pub(crate) fn parse_server(
             "no-send-proxy" => send_proxy = false,
             "send-proxy-v2" => send_proxy_v2 = true,
             "no-send-proxy-v2" => send_proxy_v2 = false,
+            // `check-send-proxy` affects only health checks; the server's own
+            // `send-proxy` is left alone (`srv_parse_check_send_proxy`, src/check.c).
+            "check-send-proxy" => check_send_proxy = true,
+            "no-check-send-proxy" => check_send_proxy = false,
             "socks4" => {
                 socks4 = Some(parse_socks4_addr(tokens, i, who)?);
                 i += 1;
@@ -182,11 +192,26 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             "port" => {
-                check_port = Some(parse_u16(server_kw_arg(tokens, i, who, "expects a port number as argument.")?, "port")?);
+                let p = parse_u16(server_kw_arg(tokens, i, who, "expects a port number as argument.")?, "port")?;
+                check_port = Some(p);
+                // `srv_parse_check_port` (`src/check.c`): `if (!(srv->flags &
+                // SRV_F_AGENTPORT)) srv->agent.port = srv->check.port;` — while
+                // `agent-port` was never written the agent check uses this port.
+                if !agent.agent_port_set {
+                    agent.port = Some(p);
+                }
                 i += 1;
             }
             "addr" => {
-                check_addr = Some(parse_check_addr(server_kw_arg(tokens, i, who, "expects <ipv4|ipv6> as argument.")?, who)?);
+                let (ip, port) =
+                    parse_check_addr(server_kw_arg(tokens, i, who, "expects <ipv4|ipv6> as argument.")?, who)?;
+                check_addr = Some(std::net::SocketAddr::new(ip, port));
+                // `srv_parse_addr` (`src/check.c`): `if (!(srv->flags & SRV_F_AGENTADDR))
+                // srv->agent.addr = *sk;` — while `agent-addr` was never written the agent
+                // check follows the `addr` address, port included, and the last `addr` wins.
+                if !agent.agent_addr_set {
+                    agent.addr = Some(std::net::SocketAddr::new(ip, port));
+                }
                 i += 1;
             }
             "observe" => {
@@ -204,6 +229,24 @@ pub(crate) fn parse_server(
                 )?;
                 i += 1;
             }
+            "on-marked-down" => {
+                on_marked_down_shutdown = parse_on_marked(
+                    server_kw_arg(tokens, i, who, "expects 'shutdown-sessions' but got ''")?,
+                    "on-marked-down",
+                    "shutdown-sessions",
+                    who,
+                )?;
+                i += 1;
+            }
+            "on-marked-up" => {
+                on_marked_up_shutdown_backup = parse_on_marked(
+                    server_kw_arg(tokens, i, who, "expects 'shutdown-backup-sessions' but got ''")?,
+                    "on-marked-up",
+                    "shutdown-backup-sessions",
+                    who,
+                )?;
+                i += 1;
+            }
             "check-proto" => {
                 check_proto = Some(parse_server_proto(tokens, i, who)?);
                 i += 1;
@@ -216,9 +259,13 @@ pub(crate) fn parse_server(
                 cookie = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
                 i += 1;
             }
+            "redir" => {
+                redir = Some(server_kw_arg(tokens, i, who, "expects <prefix> as argument.")?.text.clone());
+                i += 1;
+            }
             "proxy-v2-options" => {
                 i += 1;
-                proxy_v2_unique_id |= parse_proxy_v2_options(tokens.get(i), kw)?;
+                proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw)?;
             }
             "id" => {
                 // `srv_parse_id`: `atol`, then 1 to `u32::MAX`; a name is 0.
@@ -256,6 +303,10 @@ pub(crate) fn parse_server(
             }
             "track" => {
                 track = Some(server_kw_arg(tokens, i, who, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
+                i += 1;
+            }
+            "init-state" => {
+                init_state = parse_init_state(tokens, i, who)?;
                 i += 1;
             }
             // `srv_parse_tcp_md5sig`: the key is kept only when the server line has an
@@ -301,7 +352,7 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             // What these turn on, Alcyon never does: they leave the server as Alcyon runs it.
-            "stick" | "no-check-send-proxy" | "no-check-reuse-pool"
+            "stick" | "no-check-reuse-pool"
             | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
             _ => i = unimplemented_server_keyword(tokens, i, who)?,
         }
@@ -317,9 +368,23 @@ pub(crate) fn parse_server(
         });
     }
 
+    // `srv_set_init_state` sets the health from the final `rise` and `fall` (defaults 2 and
+    // 3, as in `srv_alloc`), and a final `disabled` wins over it; a later `enabled` re-applies
+    // the `init-state`, so only the final `disabled` and `init_state` matter.
+    let init_health = if disabled {
+        0
+    } else {
+        match init_state {
+            crate::InitState::None => health,
+            crate::InitState::FullyUp => rise.unwrap_or(2) + fall.unwrap_or(3) - 1,
+            crate::InitState::Up => rise.unwrap_or(2),
+            crate::InitState::Down => rise.unwrap_or(2) - 1,
+            crate::InitState::FullyDown => 0,
+        }
+    };
     // Kept apart from the server: a backend of 60,000 of them must stay small.
-    if health != 0 {
-        extras.init_health.push((index, health));
+    if init_health != 0 {
+        extras.init_health.push((index, init_health));
     }
     if let Some(mq) = maxqueue {
         if mq > 0 {
@@ -328,6 +393,12 @@ pub(crate) fn parse_server(
     }
     if let Some(key) = md5sig {
         extras.md5sig.push((index, key.into_boxed_str()));
+    }
+    if let Some(prefix) = redir {
+        extras.redir.push((index, prefix.into_boxed_str()));
+    }
+    if port_ofst != 0 {
+        extras.port_ofst.push((index, port_ofst));
     }
     if puid != 0 {
         extras.puid.push((index, puid));
@@ -372,7 +443,7 @@ pub(crate) fn parse_server(
         // Boxed, and absent when no TLS keyword touched it, so a plaintext server is 8
         // bytes (`Server` embeds no TLS state): the memory-bound tests stay where they were.
         ssl: (ssl != ServerSsl::default()).then(|| Box::new(ssl)),
-        proxy_v2_unique_id,
+        proxy_v2_options,
         id: tokens[1].text.clone(),
         addr,
         check,
@@ -381,6 +452,7 @@ pub(crate) fn parse_server(
         rise,
         send_proxy,
         send_proxy_v2,
+        check_send_proxy,
         weight,
         maxconn,
         pool: {
@@ -402,20 +474,90 @@ pub(crate) fn parse_server(
         tfo,
         cookie: cookie.map(String::into_boxed_str),
         disabled,
+        on_marked_down_shutdown,
+        on_marked_up_shutdown_backup,
         track,
+        init_state,
     });
     Ok(())
 }
 
-fn parse_check_addr(tok: &Token, who: Option<&str>) -> Result<std::net::IpAddr, ConfigError> {
-    tok.text.parse::<std::net::IpAddr>().map_err(|_| {
+/// `init-state <none|fully-up|up|down|fully-down>` (`srv_parse_init_state`, `src/server.c`):
+/// the error names all five values, on a bad argument and on a missing one (`but got ''`).
+fn parse_init_state(tokens: &[Token], i: usize, who: Option<&str>) -> Result<crate::InitState, ConfigError> {
+    let arg = server_kw_arg(
+        tokens,
+        i,
+        who,
+        "expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got ''",
+    )?;
+    match arg.text.as_str() {
+        "none" => Ok(crate::InitState::None),
+        "fully-up" => Ok(crate::InitState::FullyUp),
+        "up" => Ok(crate::InitState::Up),
+        "down" => Ok(crate::InitState::Down),
+        "fully-down" => Ok(crate::InitState::FullyDown),
+        _ => Err(ConfigError::new(
+            arg.line,
+            arg.col,
+            format!(
+                "{}'init-state' expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got '{}'",
+                server_prefix(who),
+                arg.text,
+            ),
+        )),
+    }
+}
+
+/// The `addr` server keyword (`srv_parse_addr`, `src/check.c`): `HAProxy`'s full address
+/// reader, keeping the port the argument carries. The inner message comes from
+/// `parse_check_addr_kw`; the `'<server>' : 'addr' : ` prefix is added here.
+fn parse_check_addr(tok: &Token, who: Option<&str>) -> Result<(std::net::IpAddr, u16), ConfigError> {
+    match super::address::parse_check_addr_kw(tok) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let prefix = server_keywords::server_prefix(who);
+            Err(ConfigError::new(e.line, e.col, format!("{prefix}'addr' : {}", e.message)))
+        }
+    }
+}
+
+/// The `agent-addr` server keyword (`srv_parse_agent_addr`, `src/check.c`): read with
+/// `str2ip` = `str2ip2(str, sa, 1)`, so brackets, `::`, `*` or empty, an IP literal, or a
+/// resolvable host name (no port, no address prefix, no environment variables). The port
+/// is always 0: `str2ip` leaves it unset.
+fn parse_agent_addr(tok: &Token, who: Option<&str>) -> Result<std::net::IpAddr, ConfigError> {
+    let s = tok.text.as_str();
+    let fail = || {
         let prefix = server_keywords::server_prefix(who);
         ConfigError::new(
             tok.line,
             tok.col,
-            format!("{prefix}'addr' : invalid address '{}'.", tok.text),
+            // The display layer appends one '.'; the C message already ends in '.', hence '..'.
+            format!("{prefix}parsing agent-addr failed. Check if '{s}' is correct address.."),
         )
-    })
+    };
+    let mut h = s;
+    if h.starts_with('[') {
+        let len = h.len();
+        if len < 4 || len >= 48 || !h.ends_with(']') {
+            return Err(fail());
+        }
+        h = &h[1..len - 1];
+    }
+    if h == "::" {
+        return Ok(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+    }
+    if h.is_empty() || h == "*" {
+        return Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return Ok(ip);
+    }
+    match super::address::libc_resolve(h) {
+        Some(ip) => Ok(ip),
+        None => Err(fail()),
+    }
 }
 
 fn parse_observe(tok: &Token, who: Option<&str>) -> Result<ObserveMode, ConfigError> {
@@ -459,6 +601,22 @@ fn parse_on_error(tok: &Token, who: Option<&str>) -> Result<OnErrorMode, ConfigE
                 tok.line,
                 tok.col,
                 format!("{prefix}'on-error' expects one of 'fastinter', 'fail-check', 'sudden-death' or 'mark-down' but got '{other}'"),
+            ))
+        }
+    }
+}
+
+/// `on-marked-down shutdown-sessions` and `on-marked-up shutdown-backup-sessions`
+/// (`srv_parse_on_marked_down` / `srv_parse_on_marked_up`): each takes its one word.
+fn parse_on_marked(tok: &Token, kw: &str, want: &str, who: Option<&str>) -> Result<bool, ConfigError> {
+    match tok.text.as_str() {
+        w if w == want => Ok(true),
+        other => {
+            let prefix = server_keywords::server_prefix(who);
+            Err(ConfigError::new(
+                tok.line,
+                tok.col,
+                format!("{prefix}'{kw}' expects '{want}' but got '{other}'"),
             ))
         }
     }
@@ -972,7 +1130,7 @@ fn parse_pool_purge_delay(tokens: &[Token], i: usize, who: Option<&str>) -> Resu
 /// addresses are not DNS-resolved.
 fn parse_socks4_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<SocketAddr, ConfigError> {
     let tok = server_kw_arg(tokens, i, who, "expects <addr>:<port> as argument.")?;
-    let (addr, is_quic, name) = parse_server_addr(tok, None)?;
+    let (addr, is_quic, name) = address::parse_socks4_addr(tok)?;
     if is_quic || name.is_some() {
         let prefix = server_keywords::server_prefix(who);
         return Err(ConfigError::new(
@@ -980,6 +1138,17 @@ fn parse_socks4_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<So
             tok.col,
             format!("{prefix}'socks4' : the proxy must be a literal <addr>:<port>; resolving its name is not supported"),
         ));
+    }
+    // `PA_O_PORT_MAND` (`srv_parse_socks4`): an empty port (`stream+`, `127.0.0.1:`) is
+    // `missing port specification`, a written 0 is `invalid port '0'`.
+    if addr.port() == 0 {
+        let prefix = server_keywords::server_prefix(who);
+        let arg = &tok.text;
+        let what = match arg.rsplit_once(':') {
+            Some((_, p)) if !p.is_empty() && p.bytes().all(|b| b == b'0') => format!("invalid port '{p}'."),
+            _ => format!("missing port specification in '{arg}'."),
+        };
+        return Err(ConfigError::new(tok.line, tok.col, format!("{prefix}'socks4 {arg}' : {what}")));
     }
     Ok(addr)
 }
@@ -1027,6 +1196,10 @@ pub(crate) fn parse_default_server(
             "no-send-proxy" => cfg.send_proxy = false,
             "send-proxy-v2" => cfg.send_proxy_v2 = true,
             "no-send-proxy-v2" => cfg.send_proxy_v2 = false,
+            // `check-send-proxy` affects only health checks; the server's own
+            // `send-proxy` is left alone (`srv_parse_check_send_proxy`, src/check.c).
+            "check-send-proxy" => cfg.check_send_proxy = true,
+            "no-check-send-proxy" => cfg.check_send_proxy = false,
             // `default-server` inherits `socks4`/`check-via-socks4` to its servers
             // (`srv_settings_cpy` copies both from the default server).
             "socks4" => {
@@ -1074,11 +1247,25 @@ pub(crate) fn parse_default_server(
                 i += 1;
             }
             "port" => {
-                cfg.check_port = Some(parse_u16(server_kw_arg(tokens, i, None, "expects a port number as argument.")?, "port")?);
+                let p = parse_u16(server_kw_arg(tokens, i, None, "expects a port number as argument.")?, "port")?;
+                cfg.check_port = Some(p);
+                // As for a `server` line: while `agent-port` was never written the agent
+                // check uses this port (`srv_parse_check_port`).
+                if !cfg.agent.agent_port_set {
+                    cfg.agent.port = Some(p);
+                }
                 i += 1;
             }
             "addr" => {
-                cfg.check_addr = Some(parse_check_addr(server_kw_arg(tokens, i, None, "expects <ipv4|ipv6> as argument.")?, None)?);
+                let (ip, port) =
+                    parse_check_addr(server_kw_arg(tokens, i, None, "expects <ipv4|ipv6> as argument.")?, None)?;
+                cfg.check_addr = Some(std::net::SocketAddr::new(ip, port));
+                // As for a `server` line: while `agent-addr` was never written the agent
+                // check follows the `addr` address, port included, and the last `addr` wins
+                // (`srv_parse_addr`).
+                if !cfg.agent.agent_addr_set {
+                    cfg.agent.addr = Some(std::net::SocketAddr::new(ip, port));
+                }
                 i += 1;
             }
             "observe" => {
@@ -1096,6 +1283,24 @@ pub(crate) fn parse_default_server(
                 )?;
                 i += 1;
             }
+            "on-marked-down" => {
+                cfg.on_marked_down_shutdown = parse_on_marked(
+                    server_kw_arg(tokens, i, None, "expects 'shutdown-sessions' but got ''")?,
+                    "on-marked-down",
+                    "shutdown-sessions",
+                    None,
+                )?;
+                i += 1;
+            }
+            "on-marked-up" => {
+                cfg.on_marked_up_shutdown_backup = parse_on_marked(
+                    server_kw_arg(tokens, i, None, "expects 'shutdown-backup-sessions' but got ''")?,
+                    "on-marked-up",
+                    "shutdown-backup-sessions",
+                    None,
+                )?;
+                i += 1;
+            }
             "check-proto" => {
                 cfg.check_proto = Some(parse_server_proto(tokens, i, None)?);
                 i += 1;
@@ -1108,9 +1313,13 @@ pub(crate) fn parse_default_server(
                 cfg.cookie = Some(server_kw_arg(tokens, i, None, "expects <value> as argument.")?.text.clone());
                 i += 1;
             }
+            "redir" => {
+                cfg.redir = Some(server_kw_arg(tokens, i, None, "expects <prefix> as argument.")?.text.clone());
+                i += 1;
+            }
             "proxy-v2-options" => {
                 i += 1;
-                cfg.proxy_v2_unique_id |= parse_proxy_v2_options(tokens.get(i), kw)?;
+                cfg.proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw)?;
             }
             "tfo" => cfg.tfo = true,
             "no-tfo" => cfg.tfo = false,
@@ -1120,6 +1329,10 @@ pub(crate) fn parse_default_server(
             "enabled" => cfg.disabled = false,
             "track" => {
                 cfg.track = Some(server_kw_arg(tokens, i, None, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
+                i += 1;
+            }
+            "init-state" => {
+                cfg.init_state = parse_init_state(tokens, i, None)?;
                 i += 1;
             }
             // `default-server` has no address, so `srv_parse_tcp_md5sig` stores nothing
@@ -1143,7 +1356,7 @@ pub(crate) fn parse_default_server(
                 cfg.resolvers = Some(server_kw_arg(tokens, i, None, "expects <resolvers_id> as argument.")?.text.as_str().into());
                 i += 1;
             }
-            "stick" | "no-check-send-proxy" | "no-check-reuse-pool"
+            "stick" | "no-check-reuse-pool"
             | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
             _ => i = unimplemented_server_keyword(tokens, i, None)?,
         }
@@ -1169,11 +1382,19 @@ pub(crate) fn parse_agent_keyword(
             i
         }
         "agent-addr" => {
-            agent.addr = Some(parse_check_addr(server_kw_arg(tokens, i, who, "expects an address as argument.")?, who)?);
+            let ip = parse_agent_addr(server_kw_arg(tokens, i, who, "expects an address as argument.")?, who)?;
+            agent.addr = Some(std::net::SocketAddr::new(ip, 0));
+            // `set_srv_agent_addr`: from here on the `addr` keyword no longer feeds the
+            // agent address.
+            agent.agent_addr_set = true;
             i + 1
         }
         "agent-port" => {
-            agent.port = Some(parse_u16(server_kw_arg(tokens, i, who, "expects a port number as argument.")?, "agent-port")?);
+            let p = parse_u16(server_kw_arg(tokens, i, who, "expects a port number as argument.")?, "agent-port")?;
+            agent.port = Some(p);
+            // `set_srv_agent_port`: from here on the `port` keyword no longer feeds the
+            // agent port.
+            agent.agent_port_set = true;
             i + 1
         }
         "agent-send" => {
@@ -1517,16 +1738,20 @@ pub(crate) fn parse_http_reuse(
 }
 
 
-/// `proxy-v2-options <option>[,<option>]*` (`srv_parse_proxy_v2_options`): whether it asks
-/// for `unique-id`. `HAProxy`'s other options (the SSL ones, `authority`, `crc32c`) put TLVs
-/// in the header that Alcyon does not build, so they are refused rather than left out of it.
-fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<bool, ConfigError> {
+/// `proxy-v2-options <option>[,<option>]*` (`srv_parse_proxy_v2_options`): the options it
+/// asks for, as `PPV2_*` bits. The options are read left to right, and the first one that is
+/// not known is the one named in the error; the SSL ones are refused with Alcyon's own
+/// message, the rest with `HAProxy`'s `proxy v2 option not implemented`.
+fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<u8, ConfigError> {
+    use crate::ast::server::{PPV2_AUTHORITY, PPV2_CRC32C, PPV2_UNIQUE_ID};
     let text = arg.map_or("", |t| t.text.as_str());
-    let mut unique_id = false;
+    let mut opts: u8 = 0;
     for opt in text.split(',') {
         match opt {
-            "unique-id" => unique_id = true,
-            "ssl" | "cert-cn" | "cert-key" | "cert-sig" | "ssl-cipher" | "authority" | "crc32c" => {
+            "unique-id" => opts |= PPV2_UNIQUE_ID,
+            "authority" => opts |= PPV2_AUTHORITY,
+            "crc32c" => opts |= PPV2_CRC32C,
+            "ssl" | "cert-cn" | "cert-key" | "cert-sig" | "ssl-cipher" => {
                 return Err(ConfigError::new(
                     kw.line,
                     kw.col,
@@ -1538,7 +1763,7 @@ fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<bool, Confi
             }
         }
     }
-    Ok(unique_id)
+    Ok(opts)
 }
 
 /// `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` on the line of `server` (`None` for

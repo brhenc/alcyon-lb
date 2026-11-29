@@ -64,7 +64,7 @@ pub struct AgentView<'a> {
     pub last_status_desc: &'static str,
     pub last_status_info: Option<Cow<'a, str>>,
     pub duration_ms: u32,
-    pub addr: Option<IpAddr>,
+    pub addr: Option<SocketAddr>,
     pub port: u16,
 }
 
@@ -137,10 +137,16 @@ impl AgentCheckState {
     }
 
     fn target(&self) -> SocketAddr {
-        SocketAddr::new(
-            self.config.addr.unwrap_or_else(|| self.srv_addr.ip()),
-            self.config.port.unwrap_or_else(|| self.srv_addr.port()),
-        )
+        // `tcpcheck_eval_connect` with the agent's `check`: the address is
+        // `agent-addr`, else the `addr` address, else the server's; the port is the
+        // agent's own (`agent-port`, backfilled by the `port` keyword while
+        // `agent-port` was unwritten) -- `addr`'s port never feeds it.
+        let ip = match self.config.addr {
+            Some(a) => a.ip(),
+            None => self.srv_addr.ip(),
+        };
+        let port = self.config.port.unwrap_or(self.srv_addr.port());
+        SocketAddr::new(ip, port)
     }
 
     fn finish_sock(
@@ -539,6 +545,8 @@ mod tests {
             AgentCheckConfig {
                 enabled: true,
                 addr: None,
+                agent_addr_set: false,
+                agent_port_set: true,
                 port: Some(2),
                 send: None,
                 inter: Some(Duration::from_millis(50)),
@@ -607,7 +615,7 @@ mod tests {
         let mut poller = Poller::new(64).expect("poller");
 
         // 1. Immediate raw::connect error (EACCES to 255.255.255.255:1 or EADDRNOTAVAIL to 0.0.0.0:0)
-        agent.config.addr = Some("255.255.255.255".parse().unwrap());
+        agent.config.addr = Some("255.255.255.255:1".parse().unwrap());
         agent.config.port = Some(1);
         let next = step_agent_check(&mut agent, &mut fdtab, &mut poller, Tick(10), &proxies, &mut checks);
         assert_eq!(agent.last_status_code, "L4CON");
