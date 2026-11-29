@@ -300,15 +300,12 @@ impl StatRow {
     }
 
     /// The columns `HAProxy` prints for an object and Alcyon does not track: the per-protocol
-    /// and TLS module counters (`h1_*`, `h2_*`, `ssl_*`), the byte counters by direction,
+    /// and TLS module counters (`h1_*`, `h2_*`, `ssl_*`),
     /// the connection-pool gauges of a server, `lastsess`, `srid`, the session and request
     /// counts by protocol, `intercepted` and the backend's `agg_*`. They get what `HAProxy`
     /// prints for an object that has seen nothing (0, `lastsess` -1), so a consumer that
     /// reads them by name finds them (T245). `obj` is `F`, `B` or `S`.
     fn default_untracked(&mut self, obj: char, http: bool, algo: &str) {
-        for n in ["reqbin", "reqbout", "resbin", "resbout"] {
-            self.default_to(n, "0");
-        }
         // Module counters: every column after the `-` separator.
         let module: &[&str] = &STAT_FIELDS[120..];
         match obj {
@@ -867,6 +864,12 @@ fn fill_counters(r: &mut StatRow, n: &crate::statcnt::Snapshot, c: &crate::statc
     }
     r.set("bin", n.bin);
     r.set("bout", n.bout);
+    // By direction (T664): `bin` and `bout` are what came in (`req_in`, `res_in`); what went
+    // out is that plus the streams' differences.
+    r.set("reqbin", n.bin);
+    r.set("reqbout", n.bin.wrapping_add(n.req_out_d));
+    r.set("resbin", n.bout);
+    r.set("resbout", n.bout.wrapping_add(n.res_out_d));
     if timed {
         r.set("cli_abrt", n.cli_abrt);
         r.set("srv_abrt", n.srv_abrt);
@@ -979,8 +982,13 @@ pub(crate) fn write_listener_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     // leaves out those a `tcp-request connection` rule refused.
     let conn_tot = li.cum_conn.load(rel).saturating_sub(li.ssl_failed_hs.load(rel));
     r.set("stot", conn_tot.saturating_sub(li.denied_conn.load(rel)));
-    r.set("bin", li.req_in.load(rel));
-    r.set("bout", li.res_in.load(rel));
+    let (b_in, b_out) = (li.req_in.load(rel), li.res_in.load(rel));
+    r.set("bin", b_in);
+    r.set("bout", b_out);
+    r.set("reqbin", b_in);
+    r.set("reqbout", b_in.wrapping_add(li.req_out_d.load(rel)));
+    r.set("resbin", b_out);
+    r.set("resbout", b_out.wrapping_add(li.res_out_d.load(rel)));
     r.set("dreq", li.denied_req.load(rel));
     r.set("dresp", li.denied_resp.load(rel));
     r.set("dcon", li.denied_conn.load(rel));

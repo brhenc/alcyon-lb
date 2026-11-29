@@ -2930,7 +2930,7 @@ mod tests {
         let own = crate::statcnt::own_rows(&p).expect("own_rows");
         let (row, _cold) = own.obj(&p, crate::statcnt::SRV + slot).expect("added per-thread row");
         own.w().add(&row.stot, 4);
-        own.w().max(&row.rate_max, 9);
+        own.w().max(&row.sess_rate.peak, 9);
         let snap = crate::statcnt::snapshot(&p, crate::statcnt::SRV + slot);
         assert_eq!((snap.stot, snap.rate_max), (4, 9));
 
