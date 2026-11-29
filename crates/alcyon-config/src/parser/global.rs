@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::ast::LoadWarning;
+use crate::default_path::{DefaultPath, DefaultPathMode, set_default_path};
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_global_directive(
@@ -1452,8 +1453,71 @@ pub(crate) fn parse_global_directive(
                 return Err(ConfigError::new(kw.line, kw.col, "'h1-case-adjust-file' expects <file> as argument."));
             };
             // `HAProxy` reads the file after the whole configuration is parsed (and only the
-            // last `h1-case-adjust-file`); Alcyon reads each at the keyword.
-            load_h1_case_adjust_file(&mut global.h1_case_adjust, path).map_err(|m| ConfigError::new(kw.line, kw.col, m))
+            // last `h1-case-adjust-file`); Alcyon reads each at the keyword. Resolve the path
+            // against the current `default-path` base first.
+            let resolved = crate::default_path::resolve_path(path, kw.line);
+            load_h1_case_adjust_file(&mut global.h1_case_adjust, &resolved).map_err(|m| ConfigError::new(kw.line, kw.col, m))
+        }
+        "default-path" => {
+            // `default-path { current | config | parent | origin <path> }`: where the files named
+            // by a relative path in the configuration are loaded from (`cfg_parse_global_def_path`).
+            // Alcyon does not `chdir()`; the mode is recorded so the relative paths named afterwards
+            // are resolved against the right base when they are read.
+            let mode = tokens.get(1).map_or("", |t| t.text.as_str());
+            if mode.is_empty() {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "missing default-path mode '' for 'default-path', supported modes include 'current', 'config', 'parent', and 'origin'.",
+                ));
+            }
+            match mode {
+                "current" => {
+                    global.default_path = DefaultPath { mode: DefaultPathMode::Current, origin: None };
+                    set_default_path(global.default_path.clone());
+                }
+                "config" => {
+                    global.default_path = DefaultPath { mode: DefaultPathMode::Config, origin: None };
+                    set_default_path(global.default_path.clone());
+                }
+                "parent" => {
+                    global.default_path = DefaultPath { mode: DefaultPathMode::Parent, origin: None };
+                    set_default_path(global.default_path.clone());
+                }
+                "origin" => {
+                    let origin = tokens.get(2).map_or("", |t| t.text.as_str());
+                    if origin.is_empty() {
+                        return Err(ConfigError::new(
+                            kw.line,
+                            kw.col,
+                            "'default-path origin' expects a directory as an argument.",
+                        ));
+                    }
+                    if !std::path::Path::new(origin).is_dir() {
+                        return Err(ConfigError::new(
+                            kw.line,
+                            kw.col,
+                            format!(
+                                "couldn't set 'default-path' to origin '{}': No such file or directory.",
+                                origin
+                            ),
+                        ));
+                    }
+                    global.default_path = DefaultPath { mode: DefaultPathMode::Origin, origin: Some(origin.to_string()) };
+                    set_default_path(global.default_path.clone());
+                }
+                _ => {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!(
+                            "unsupported default-path mode '{}' for 'default-path', supported modes include 'current', 'config', 'parent', and 'origin'.",
+                            mode
+                        ),
+                    ));
+                }
+            }
+            Ok(())
         }
         _ => Err(ConfigError::new(
             kw.line,

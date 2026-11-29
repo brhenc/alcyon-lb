@@ -35,7 +35,10 @@ fn bufsize() -> usize {
 fn load_reply_file(tok: &Token, rule: bool) -> Result<String, ConfigError> {
     let dot = if rule { "." } else { "" };
     let path = &tok.text;
-    let bytes = std::fs::read(path)
+    // Resolve the path against the current `default-path` base; the errors keep the path as
+    // given in the configuration.
+    let resolved = crate::default_path::resolve_path(path, tok.line);
+    let bytes = std::fs::read(&resolved)
         .map_err(|_| ConfigError::new(tok.line, tok.col, format!("error opening file '{path}'{dot}")))?;
     if bytes.len() > bufsize() {
         return Err(ConfigError::new(
@@ -52,7 +55,10 @@ fn load_reply_file(tok: &Token, rule: bool) -> Result<String, ConfigError> {
 /// any chroot), and its bytes are kept verbatim -- an empty file (`/dev/null` is the
 /// documented idiom) is a valid, deliberately empty response.
 pub(crate) fn load_errorfile_bytes(path_tok: &Token) -> Result<Vec<u8>, ConfigError> {
-    let bytes = std::fs::read(&path_tok.text).map_err(|e| {
+    // Resolve the path against the current `default-path` base; the errors keep the path as
+    // given in the configuration.
+    let resolved = crate::default_path::resolve_path(&path_tok.text, path_tok.line);
+    let bytes = std::fs::read(&resolved).map_err(|e| {
         ConfigError::new(
             path_tok.line,
             path_tok.col,

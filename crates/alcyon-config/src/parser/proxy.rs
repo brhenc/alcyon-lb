@@ -94,6 +94,7 @@ pub(crate) fn parse_listen_header(
         use_servers: Vec::new(),
         servers: Vec::new(),
         server_extras: ServerExtras::default(),
+        named_default_servers: std::collections::HashMap::new(),
         logs: defaults.map_or_else(Vec::new, |d| d.logs.clone()),
         log_tag: defaults.and_then(|d| d.log_tag.clone()),
         log_global: defaults.map_or(false, |d| d.log_global),
@@ -116,6 +117,7 @@ pub(crate) fn parse_listen_header(
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
+        disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         cliexp: Vec::new(),
         srvexp: Vec::new(),
@@ -226,6 +228,7 @@ pub(crate) fn parse_frontend_header(
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
+        disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         stick_table: None,
@@ -328,6 +331,7 @@ pub(crate) fn parse_backend_header(
         use_servers: Vec::new(),
         servers: Vec::new(),
         server_extras: ServerExtras::default(),
+        named_default_servers: std::collections::HashMap::new(),
         srvexp: Vec::new(),
         acls: Vec::new(),
         stick_table: None,
@@ -374,6 +378,7 @@ pub(crate) fn parse_listen_directive(
     proxy: &mut ListenSection,
     tokens: &[Token],
     kw: &Token,
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut proxy.mode, tokens, kw),
@@ -410,15 +415,37 @@ pub(crate) fn parse_listen_directive(
         "backlog" => super::parse_backlog(&mut proxy.backlog, tokens, kw),
         "grace" => parse_grace(kw),
         "dispatch" => parse_dispatch(kw),
-        "default-server" => parse_default_server(&mut proxy.default_server, tokens, kw),
-        "server" => parse_server(
-            &mut proxy.servers,
-            &mut proxy.server_extras,
-            proxy.default_server.as_ref(),
+        "default-server" => parse_default_server_in_section(
             &proxy.name,
+            &mut proxy.default_server,
+            &mut proxy.named_default_servers,
+            &proxy.servers,
+            &proxy.server_extras,
+            others,
             tokens,
             kw,
         ),
+        "server" => {
+            let scope = FromScope {
+                name: &proxy.name,
+                servers: &proxy.servers,
+                extras: &proxy.server_extras,
+                named: &proxy.named_default_servers,
+                default_server: proxy.default_server.as_ref(),
+                backends: others.0,
+                listens: others.1,
+            };
+            let from = parse_server_from(&scope, tokens, kw)?;
+            parse_server(
+                &mut proxy.servers,
+                &mut proxy.server_extras,
+                proxy.default_server.as_ref(),
+                &from,
+                &proxy.name,
+                tokens,
+                kw,
+            )
+        },
         "server-template" => parse_server_template(
             &mut proxy.servers,
             &mut proxy.server_extras,
@@ -695,6 +722,7 @@ pub(crate) fn parse_backend_directive(
     be: &mut BackendSection,
     tokens: &[Token],
     kw: &Token,
+    others: (&[BackendSection], &[ListenSection]),
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut be.mode, tokens, kw),
@@ -746,8 +774,29 @@ pub(crate) fn parse_backend_directive(
         "retry-on" => super::parse_retry_on(&mut be.retry_on, tokens, kw),
         "redisp" => parse_redisp(kw),
         "dispatch" => parse_dispatch(kw),
-        "default-server" => parse_default_server(&mut be.default_server, tokens, kw),
-        "server" => parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),
+        "default-server" => parse_default_server_in_section(
+            &be.name,
+            &mut be.default_server,
+            &mut be.named_default_servers,
+            &be.servers,
+            &be.server_extras,
+            others,
+            tokens,
+            kw,
+        ),
+        "server" => {
+            let scope = FromScope {
+                name: &be.name,
+                servers: &be.servers,
+                extras: &be.server_extras,
+                named: &be.named_default_servers,
+                default_server: be.default_server.as_ref(),
+                backends: others.0,
+                listens: others.1,
+            };
+            let from = parse_server_from(&scope, tokens, kw)?;
+            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, tokens, kw)
+        },
         "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
         "http-request" => in_section(
@@ -1311,6 +1360,7 @@ pub(crate) fn parse_option_listen(
         "dontlognull" => proxy.dontlognull = true,
         "socket-stats" => proxy.socket_stats = true,
         "http-ignore-probes" => proxy.http_ignore_probes = true,
+        "disable-h2-upgrade" => proxy.disable_h2_upgrade = true,
         "h1-case-adjust-bogus-client" => proxy.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => proxy.h1_adjust |= crate::ast::H1_ADJ_SERVER,
         "http-drop-request-trailers" => proxy.h1_adjust |= crate::ast::H1_DROP_REQ_TRAILERS,
@@ -1386,6 +1436,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "http-ignore-probes" {
         fe.http_ignore_probes = true;
+        return Ok(());
+    }
+    if tokens[1].text == "disable-h2-upgrade" {
+        fe.disable_h2_upgrade = true;
         return Ok(());
     }
     if tokens[1].text == "h1-case-adjust-bogus-client" {
@@ -1483,6 +1537,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("dontlognull") => proxy.dontlognull = false,
         Some("socket-stats") => proxy.socket_stats = false,
         Some("http-ignore-probes") => proxy.http_ignore_probes = false,
+        Some("disable-h2-upgrade") => proxy.disable_h2_upgrade = false,
         Some("h1-case-adjust-bogus-client") => proxy.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => proxy.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
         Some("http-drop-request-trailers") => proxy.h1_adjust &= !crate::ast::H1_DROP_REQ_TRAILERS,
@@ -1514,6 +1569,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("dontlognull") => fe.dontlognull = false,
         Some("socket-stats") => fe.socket_stats = false,
         Some("http-ignore-probes") => fe.http_ignore_probes = false,
+        Some("disable-h2-upgrade") => fe.disable_h2_upgrade = false,
         Some("h1-case-adjust-bogus-client") => fe.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("http-drop-response-trailers") => fe.h1_adjust &= !crate::ast::H1_DROP_RES_TRAILERS,
         Some(n @ ("dontlog-normal" | "log-separate-errors" | "logasap")) => fe.log_opts &= !crate::ast::log_opt_bit(n),

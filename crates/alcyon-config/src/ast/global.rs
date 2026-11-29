@@ -4,6 +4,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::default_path::DefaultPath;
 
 /// A set of HTTP status codes (100..=599), as `http-err-codes` and `http-fail-codes` build it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -226,6 +227,10 @@ pub struct GlobalSection {
     pub node: Option<String>,
     /// `description <text>`: `show info`'s `description` and the stats page's `show-desc` text (`global.desc`).
     pub description: Option<String>,
+    /// `default-path { current | config | parent | origin <path> }`: where files named by a
+    /// relative path in the configuration are loaded from. `DefaultPath::default()` (`current`)
+    /// when unset.
+    pub default_path: DefaultPath,
     /// `h1-case-adjust` and `h1-case-adjust-file`: `(from, to)` pairs in the order given, `from`
     /// unique (`add_hdr_case_adjust`).
     pub h1_case_adjust: Vec<(String, String)>,
