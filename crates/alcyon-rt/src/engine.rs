@@ -1950,6 +1950,11 @@ pub struct ProxyIdInfo {
     /// First UNIX bind path of this proxy, if any (for HTML stats frontend listing when
     /// the frontend has no inet bind). Kept in the boxed info so `Proxy` stays at its size.
     pub first_unix_bind: Option<Box<str>>,
+    /// Configured `timeout check` in ms (`0` when unset), used when dynamic servers add `check`.
+    pub check_timeout_ms: u32,
+    /// Backend/listen check rules (`option httpchk`, `http-check`, `tcp-check`, `option *chk`)
+    /// retained so runtime `add server ... check` resolves the section's check definition.
+    pub check_rules: Option<Arc<alcyon_config::ast::ProxyCheckTemplate>>,
 }
 
 /// The proxies, built once by [`Engine::build_shared_state`] and shared by every worker,
@@ -2876,6 +2881,9 @@ pub struct Engine {
     pub proxies: Proxies,
     pub checks: Vec<ServerCheckState>,
     pub agent_checks: Vec<crate::agent_check::AgentCheckState>,
+    pub check_index: crate::track::CheckIndex,
+    pub agent_index: crate::track::CheckIndex,
+    pending_check_ops_scratch: Vec<crate::applet::PendingCheckOp>,
     /// The `resolvers` sections the servers use, on worker 0 with the checks they change
     /// (`crate::resolvers`); empty elsewhere.
     resolvers: Vec<crate::resolvers::Section>,
@@ -6021,6 +6029,15 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             checkcache: listen.checkcache,
             retry_on: listen.retry_on,
             first_unix_bind: listen.binds.iter().find_map(|b| b.unix_path()).map(|p| p.display().to_string().into_boxed_str()),
+            check_timeout_ms: listen.timeouts.check.map_or(0, millis_to_u32),
+            check_rules: alcyon_config::ast::ProxyCheckTemplate::from_parts(
+                listen.httpchk.as_ref(),
+                listen.proto_check.as_ref(),
+                &listen.http_checks,
+                &listen.tcp_checks,
+                listen.tcp_check,
+            )
+            .map(Arc::new),
             ..ProxyIdInfo::default()
         }),
         name: listen.name.clone(),
@@ -6400,6 +6417,15 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
             persist: be.persist,
             checkcache: be.checkcache,
             retry_on: be.retry_on,
+            check_timeout_ms: be.timeouts.check.map_or(0, millis_to_u32),
+            check_rules: alcyon_config::ast::ProxyCheckTemplate::from_parts(
+                be.httpchk.as_ref(),
+                be.proto_check.as_ref(),
+                &be.http_checks,
+                &be.tcp_checks,
+                be.tcp_check,
+            )
+            .map(Arc::new),
             ..ProxyIdInfo::default()
         }),
         name: be.name.clone(),
@@ -6501,7 +6527,7 @@ fn init_agent_checks(
     proxies: &crate::table::Table,
     scheduler: &mut Scheduler,
     now: Tick,
-) -> Vec<crate::agent_check::AgentCheckState> {
+) -> (Vec<crate::agent_check::AgentCheckState>, crate::track::CheckIndex) {
     let mut agent_checks = Vec::new();
     for (proxy_idx, proxy) in proxies.iter().enumerate() {
         for (server_idx, srv_addr) in proxy.srv_set().addrs().enumerate() {
@@ -6519,11 +6545,102 @@ fn init_agent_checks(
             agent_checks.push(agent);
         }
     }
-    agent_checks
+    let index = crate::track::CheckIndex::from_sorted(agent_checks.len());
+    (agent_checks, index)
 }
 
-fn init_checks(proxies: &crate::table::Table, scheduler: &mut Scheduler, now: Tick) -> Vec<ServerCheckState> {
-    let mut checks = Vec::with_capacity(proxies.iter().map(|p| p.srv_set().checked_count()).sum());
+fn build_check_state(
+    proxy_idx: usize,
+    server_idx: usize,
+    proxy: &Proxy,
+    srv_addr: SocketAddr,
+    check_cfg: Arc<crate::check::ServerCheckConfig>,
+    resolved: Option<Arc<alcyon_config::ast::ResolvedCheckConfig>>,
+    now: Tick,
+    is_dynamic: bool,
+) -> ServerCheckState {
+    let mut check = if let Some(res) = resolved {
+        ServerCheckState::new_with_resolved(proxy_idx, server_idx, srv_addr, check_cfg, now, Some(res))
+    } else {
+        ServerCheckState::new(proxy_idx, server_idx, srv_addr, check_cfg, now)
+    };
+    check.tls = proxy.srv_set().check_tls_at(server_idx).cloned();
+    if !is_dynamic {
+        if let Some(r) = proxy.ids.restored(server_idx) {
+            let published = proxy.srv_set().status_cell(server_idx).map_or(0, |s| s.load(Ordering::Relaxed));
+            check.status = if published == crate::check::DRAIN_DOWN { ServerStatus::Down } else { ServerStatus::from(published) };
+            check.admin = r.admin;
+            check.health = r.health;
+            check.enabled = !r.check_disabled;
+            if let Some((code, desc)) = r.check_code {
+                check.last_status_code = code;
+                check.last_status_desc = desc;
+            }
+        } else if proxy
+            .srv_set()
+            .status_cell(server_idx)
+            .is_some_and(|s| s.load(Ordering::Relaxed) == ServerStatus::Maint as u8)
+        {
+            check.set_admin_status(ServerStatus::Maint);
+        }
+    } else {
+        // Dynamically added servers start in forced maintenance with checks disabled until `enable health`.
+        check.enabled = false;
+        check.set_admin_status(ServerStatus::Maint);
+    }
+    check
+}
+
+pub(crate) fn spawn_dynamic_check(
+    proxy: &Proxy,
+    proxy_idx: usize,
+    server_idx: usize,
+    check_cfg: Arc<crate::check::ServerCheckConfig>,
+    resolved: Option<Arc<alcyon_config::ast::ResolvedCheckConfig>>,
+    checks: &mut Vec<ServerCheckState>,
+    check_index: &mut crate::track::CheckIndex,
+    now: Tick,
+) -> usize {
+    let srv_addr = proxy
+        .srv_set()
+        .at(server_idx)
+        .and_then(|s| s.addr())
+        .unwrap_or(SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0));
+    let check = build_check_state(proxy_idx, server_idx, proxy, srv_addr, check_cfg, resolved, now, true);
+    let idx = check_index.alloc_slot(checks, check);
+    crate::track::publish_view(proxy, &checks[idx]);
+    idx
+}
+
+pub(crate) fn spawn_dynamic_agent(
+    proxy: &Proxy,
+    proxy_idx: usize,
+    server_idx: usize,
+    agent_cfg: alcyon_config::ast::AgentCheckConfig,
+    agent_checks: &mut Vec<crate::agent_check::AgentCheckState>,
+    agent_index: &mut crate::track::CheckIndex,
+    now: Tick,
+) -> usize {
+    let srv_addr = proxy
+        .srv_set()
+        .at(server_idx)
+        .and_then(|s| s.addr())
+        .unwrap_or(SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0));
+    let mut agent = crate::agent_check::AgentCheckState::new(proxy_idx, server_idx, srv_addr, agent_cfg, now);
+    // Dynamically added servers start with agent-check disabled until `enable agent`.
+    agent.enabled = false;
+    let idx = agent_index.alloc_slot(agent_checks, agent);
+    crate::track::publish_agent_view(proxy, &agent_checks[idx]);
+    idx
+}
+
+fn init_checks(
+    proxies: &crate::table::Table,
+    scheduler: &mut Scheduler,
+    now: Tick,
+) -> (Vec<ServerCheckState>, crate::track::CheckIndex) {
+    let cap = proxies.iter().map(|p| p.srv_set().checked_count()).sum();
+    let mut checks = Vec::with_capacity(cap);
     // One task and one timer per check.
     scheduler.reserve(checks.capacity());
     for (proxy_idx, proxy) in proxies.iter().enumerate() {
@@ -6531,26 +6648,7 @@ fn init_checks(proxies: &crate::table::Table, scheduler: &mut Scheduler, now: Ti
             let Some(check_cfg) = proxy.srv_set().check_config(server_idx).cloned() else {
                 continue;
             };
-            let mut check = ServerCheckState::new(proxy_idx, server_idx, srv_addr, check_cfg, now);
-            check.tls = proxy.srv_set().check_tls_at(server_idx).cloned();
-            // `check-via-socks4` rides the same tunnel as traffic (HAProxy
-            // `srv->check.via_socks4`); it is set up at check start (`step_check`), where
-            // the proxy and target addresses are read from the server state.
-            if let Some(r) = proxy.ids.restored(server_idx) {
-                // What the server-state file said (T490), already in `server_statuses`.
-                let published = proxy.srv_set().status_cell(server_idx).map_or(0, |s| s.load(Ordering::Relaxed));
-                check.status = if published == crate::check::DRAIN_DOWN { ServerStatus::Down } else { ServerStatus::from(published) };
-                check.admin = r.admin;
-                check.health = r.health;
-                check.enabled = !r.check_disabled;
-                if let Some((code, desc)) = r.check_code {
-                    check.last_status_code = code;
-                    check.last_status_desc = desc;
-                }
-            } else if proxy.srv_set().status_cell(server_idx).is_some_and(|s| s.load(Ordering::Relaxed) == ServerStatus::Maint as u8) {
-                // A `disabled` server stays in maintenance whatever its checks find.
-                check.set_admin_status(ServerStatus::Maint);
-            }
+            let mut check = build_check_state(proxy_idx, server_idx, proxy, srv_addr, check_cfg, None, now, false);
             let check_idx = usize_to_u32(checks.len());
             if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::Check, check_idx)) {
                 check.task = task_ref;
@@ -6560,7 +6658,8 @@ fn init_checks(proxies: &crate::table::Table, scheduler: &mut Scheduler, now: Ti
             checks.push(check);
         }
     }
-    checks
+    let check_index = crate::track::CheckIndex::from_sorted(checks.len());
+    (checks, check_index)
 }
 
 thread_local! {
@@ -7068,15 +7167,15 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let now = Tick(1);
         let housekeeping = Housekeeping::new(&mut scheduler, now, proxies.iter().any(|p| p.stick_table.is_some()));
         
-        let checks = if worker_id == 0 {
+        let (checks, check_index) = if worker_id == 0 {
             init_checks(&proxies, &mut scheduler, now)
         } else {
-            Vec::new()
+            (Vec::new(), crate::track::CheckIndex::default())
         };
-        let agent_checks = if worker_id == 0 {
+        let (agent_checks, agent_index) = if worker_id == 0 {
             init_agent_checks(&proxies, &mut scheduler, now)
         } else {
-            Vec::new()
+            (Vec::new(), crate::track::CheckIndex::default())
         };
         // Where a server's `resolvers` reaches the data path: its section's task and sockets.
         let resolvers = if worker_id == 0 {
@@ -7124,6 +7223,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             proxies,
             checks,
             agent_checks,
+            check_index,
+            agent_index,
+            pending_check_ops_scratch: Vec::new(),
             resolvers,
             sessions,
             applets,
@@ -8327,6 +8429,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             proxies: &mut self.proxies,
             checks: &mut self.checks,
             agent_checks: &mut self.agent_checks,
+            check_index: &mut self.check_index,
+            agent_index: &mut self.agent_index,
+            pending_check_ops: std::mem::take(&mut self.pending_check_ops_scratch),
             resolvers: &mut self.resolvers,
             fdtab: &mut self.fdtab,
             poller: &mut self.poller,
@@ -8368,6 +8473,45 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let proxies = dispatcher.proxies.clone();
             crate::srvlog::drain(&proxies, |proxy, level, msg| dispatcher.send_log(proxy, level, b"", msg.as_bytes()));
         }
+        for op in dispatcher.pending_check_ops.drain(..) {
+            match op {
+                crate::applet::PendingCheckOp::SpawnCheck(idx) => {
+                    if let Some(check) = dispatcher.checks.get_mut(idx) {
+                        if let Some(task_ref) = self.scheduler.create(WorkKind::new(Kind::Check, usize_to_u32(idx))) {
+                            check.task = task_ref;
+                        }
+                    }
+                }
+                crate::applet::PendingCheckOp::SpawnAgent(idx) => {
+                    if let Some(agent) = dispatcher.agent_checks.get_mut(idx) {
+                        if let Some(task_ref) = self.scheduler.create(WorkKind::new(Kind::AgentCheck, usize_to_u32(idx))) {
+                            agent.task = task_ref;
+                        }
+                    }
+                }
+                crate::applet::PendingCheckOp::RetireCheck(idx) => {
+                    if let Some(check) = dispatcher.checks.get_mut(idx) {
+                        check::retire_check(check, dispatcher.fdtab, dispatcher.poller);
+                        let task = std::mem::replace(&mut check.task, TaskRef::NONE);
+                        if task != TaskRef::NONE && self.scheduler.is_live(task) {
+                            self.scheduler.destroy(task);
+                        }
+                        dispatcher.check_index.push_free(idx);
+                    }
+                }
+                crate::applet::PendingCheckOp::RetireAgent(idx) => {
+                    if let Some(agent) = dispatcher.agent_checks.get_mut(idx) {
+                        crate::agent_check::retire_agent_check(agent, dispatcher.fdtab, dispatcher.poller);
+                        let task = std::mem::replace(&mut agent.task, TaskRef::NONE);
+                        if task != TaskRef::NONE && self.scheduler.is_live(task) {
+                            self.scheduler.destroy(task);
+                        }
+                        dispatcher.agent_index.push_free(idx);
+                    }
+                }
+            }
+        }
+        self.pending_check_ops_scratch = std::mem::take(&mut dispatcher.pending_check_ops);
         // A task recorded here may have ended later in the same pass (a session shut down
         // by the CLI, then run to `Outcome::Done`), and the scheduler has freed it. Its
         // slot must not be queued: it is handed to the next connection, and the stale
@@ -11535,8 +11679,11 @@ struct EngineDispatcher<'a> {
     applets: &'a mut AppletArena,
     lb_snap: &'a mut crate::lb::LbSnapCache,
     proxies: &'a mut Proxies,
-    checks: &'a mut [ServerCheckState],
-    agent_checks: &'a mut [crate::agent_check::AgentCheckState],
+    checks: &'a mut Vec<ServerCheckState>,
+    agent_checks: &'a mut Vec<crate::agent_check::AgentCheckState>,
+    check_index: &'a mut crate::track::CheckIndex,
+    agent_index: &'a mut crate::track::CheckIndex,
+    pending_check_ops: Vec<crate::applet::PendingCheckOp>,
     resolvers: &'a mut [crate::resolvers::Section],
     fdtab: &'a mut FdTab,
     poller: &'a mut Poller,
@@ -18998,13 +19145,17 @@ impl EngineDispatcher<'_> {
     fn step_agent_check(&mut self, idx: usize) -> Outcome {
         let Some(agent) = self.agent_checks.get_mut(idx) else { return Outcome::Done };
         // T658: `del server` emptied the slot; free the task.
-        if self.proxies.get(agent.proxy()).is_some_and(|px| {
-            px.srv_set().at(agent.server()).is_none()
-                || px.server_agent_config(agent.server()).is_none_or(|a| !a.enabled)
-        }) {
+        if agent.last_status_code == "RETIRED"
+            || self.proxies.get(agent.proxy()).is_some_and(|px| {
+                px.srv_set().at(agent.server()).is_none() || px.server_agent_config(agent.server()).is_none()
+            })
+        {
             crate::agent_check::retire_agent_check(agent, self.fdtab, self.poller);
             return Outcome::Done;
         }
+        let prev_in_progress = agent.in_progress;
+        let prev_code = agent.last_status_code;
+        let prev_health = agent.health;
         let next = crate::agent_check::step_agent_check(
             agent,
             self.fdtab,
@@ -19013,10 +19164,32 @@ impl EngineDispatcher<'_> {
             self.proxies,
             self.checks,
         );
-        if let Some(px) = self.proxies.get(agent.proxy()) {
+        let completed = (prev_in_progress && !agent.in_progress)
+            || (!agent.in_progress && (agent.last_status_code != prev_code || agent.health != prev_health));
+        let should_log = completed
+            && (agent.last_status_code != prev_code
+                || agent.health != prev_health
+                || !matches!(agent.last_status_code, "L7OKD" | "CHECKED" | "INI"));
+        let log = if should_log {
+            self.proxies.get(agent.proxy()).and_then(|proxy| {
+                if !proxy.log_health_checks {
+                    return None;
+                }
+                let server = proxy.srv_set().name_at(agent.server()).unwrap_or("?");
+                Some(agent.log_line(&proxy.name, server))
+            })
+        } else {
+            None
+        };
+        let proxy_idx = agent.proxy();
+        let task = agent.task;
+        if let Some(px) = self.proxies.get(proxy_idx) {
             crate::track::publish_agent_view(px, agent);
         }
-        self.timer_updates.push((agent.task, next));
+        self.timer_updates.push((task, next));
+        if let Some(msg) = log {
+            self.send_log(proxy_idx, LogLevel::Notice, b"", msg.as_bytes());
+        }
         Outcome::Keep
     }
 
@@ -19132,6 +19305,11 @@ impl EngineDispatcher<'_> {
         let mut applet_ctx = AppletContext {
             proxies: self.proxies,
             checks: self.checks,
+            agent_checks: self.agent_checks,
+            check_index: self.check_index,
+            agent_index: self.agent_index,
+            timer_updates: Some(&mut self.timer_updates),
+            pending_check_ops: Some(&mut self.pending_check_ops),
             sessions: Some(self.sessions),
             wake_queue: Some(&mut self.wake_queue),
             start_time: self.start_time,

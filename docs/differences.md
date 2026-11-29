@@ -942,30 +942,29 @@ backend that would get that answer. A second `del server`, `add server`, or `del
 while one is in flight waits for it, as in HAProxy, where a change runs with the other threads
 isolated.
 
-## `add server` dynamic keywords (T637 S5b)
+## `add server` dynamic keywords (T637 S5b / S5d)
 
 `add server <be>/<srv> <addr>[:<port>] [params...]` accepts the subset of HAProxy's `add server`
-keywords (`dynamic_ok`) that Alcyon implements in S5b (39 keywords: `alpn`, `backup`, `ca-file`,
-`cookie`, `crl-file`, `crt`, `disabled`, `force-tlsv12`, `force-tlsv13`, `id`, `maxconn`,
-`maxqueue`, `no-backup`, `no-send-proxy`, `no-send-proxy-v2`, `no-sni-auto`, `no-ssl-reuse`,
-`no-sslv3`, `no-tfo`, `no-tlsv10`, `no-tlsv11`, `no-tlsv12`, `no-tlsv13`, `pool-low-conn`,
-`pool-max-conn`, `pool-purge-delay`, `proto`, `proxy-v2-options`, `send-proxy`, `send-proxy-v2`,
-`set-proxy-v2-tlv-fmt`, `sni`, `ssl`, `ssl-max-ver`, `ssl-min-ver`, `tfo`, `verify`, `verifyhost`,
-`weight`), and refuses every other HAProxy `add server` keyword rather than parsing and silently
-dropping it:
+keywords (`dynamic_ok`) that Alcyon implements (63 keywords: `addr`, `agent-addr`, `agent-check`,
+`agent-inter`, `agent-port`, `agent-send`, `alpn`, `backup`, `ca-file`, `check`, `check-alpn`,
+`check-proto`, `check-send-proxy`, `check-sni`, `check-ssl`, `check-via-socks4`, `cookie`,
+`crl-file`, `crt`, `disabled`, `downinter`, `error-limit`, `fall`, `fastinter`, `force-tlsv12`,
+`force-tlsv13`, `id`, `inter`, `maxconn`, `maxqueue`, `no-backup`, `no-check-sni-auto`,
+`no-send-proxy`, `no-send-proxy-v2`, `no-sni-auto`, `no-ssl-reuse`, `no-sslv3`, `no-tfo`,
+`no-tlsv10`, `no-tlsv11`, `no-tlsv12`, `no-tlsv13`, `observe`, `on-error`, `pool-low-conn`,
+`pool-max-conn`, `pool-purge-delay`, `port`, `proto`, `proxy-v2-options`, `rise`, `send-proxy`,
+`send-proxy-v2`, `set-proxy-v2-tlv-fmt`, `sni`, `ssl`, `ssl-max-ver`, `ssl-min-ver`, `tfo`,
+`track`, `verify`, `verifyhost`, `weight`), and refuses every other HAProxy `add server` keyword
+rather than parsing and silently dropping it:
 
-* **Deferred to S5d (`check`, `agent-check`, `track`, and parameters)**: `addr`, `agent-addr`,
-  `agent-check`, `agent-inter`, `agent-port`, `agent-send`, `check`, `check-alpn`,
-  `check-pool-conn-name`, `check-proto`, `check-reuse-pool`, `check-send-proxy`, `check-sni`,
-  `check-ssl`, `check-via-socks4`, `downinter`, `error-limit`, `fall`, `fastinter`, `healthcheck`,
-  `inter`, `no-check-sni-auto`, `observe`, `on-error`, `port`, `rise`, `track`.
 * **Deferred to T641**: `from`.
-* **Refused (not implemented or no rustls equivalent)**: `allow-0rtt`, `ciphers`, `ciphersuites`,
-  `client-sigalgs`, `curves`, `force-sslv3`, `force-tlsv10`, `force-tlsv11`, `guid`, `hash-key`,
-  `http-hardening`, `idle-ping`, `init-state`, `ktls`, `minconn`, `no-pha`, `no-renegotiate`,
-  `no-tls-tickets`, `npn`, `on-marked-down`, `on-marked-up`, `pha`, `pool-conn-name`,
-  `renegotiate`, `send-proxy-v2-ssl`, `send-proxy-v2-ssl-cn`, `shard`, `sigalgs`, `slowstart`,
-  `source`, `strict-maxconn`, `tls-tickets`, `usesrc`, `ws`.
+* **Refused (not implemented or no rustls equivalent)**: `allow-0rtt`, `check-pool-conn-name`,
+  `check-reuse-pool`, `ciphers`, `ciphersuites`, `client-sigalgs`, `curves`, `force-sslv3`,
+  `force-tlsv10`, `force-tlsv11`, `guid`, `hash-key`, `healthcheck`, `http-hardening`,
+  `idle-ping`, `init-state`, `ktls`, `minconn`, `no-pha`, `no-renegotiate`, `no-tls-tickets`,
+  `npn`, `on-marked-down`, `on-marked-up`, `pha`, `pool-conn-name`, `renegotiate`,
+  `send-proxy-v2-ssl`, `send-proxy-v2-ssl-cn`, `shard`, `sigalgs`, `slowstart`, `source`,
+  `strict-maxconn`, `tls-tickets`, `usesrc`, `ws`.
 * **Non-dynamic server options** (not in HAProxy's `add server help`, e.g. `socks4`, `resolvers`,
   `enabled`, `tcp-md5sig`, `init-addr`, `resolve-*`, `namespace`, `non-stick`, `redir`, `cc`,
   `tcp-ut`, `log-*`, `max-reuse`, `stick`, `no-check*`, `no-ssl`, `sni-auto`, `ssl-reuse`,
