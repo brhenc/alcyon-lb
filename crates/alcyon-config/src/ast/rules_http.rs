@@ -138,6 +138,16 @@ pub enum HttpReqAction {
     DelHeader {
         name: String,
     },
+    /// `early-hint <name> <fmt>`: while the request is still being processed, send a
+    /// `103 Early Hints` interim response to the client carrying the header `<name>:
+    /// <value>`, where `<value>` is the log-format string `fmt` evaluated on the request.
+    /// A run of unconditional `early-hint` rules shares one 103; the run ends (and the 103
+    /// is sent) with the next rule that is not an unconditional `early-hint` (e.g. the
+    /// `set-header`/`deny` between two hints, or any conditional rule).
+    EarlyHint {
+        name: String,
+        fmt: String,
+    },
     /// `add-headers-bin`, `set-headers-bin` and `del-headers-bin <sample> [prefix <p> | -m <m>]`:
     /// `expr` yields a varint-encoded header list, `prefix` (add/set) keeps the names that
     /// start with it.
@@ -360,13 +370,28 @@ pub enum HttpResAction {
     WaitForBody { time_ms: u32, at_least: u32 },
     /// `pause <time|expr>`, as for `http-request`.
     Pause { time_ms: u32, expr: Option<String> },
-    /// `http-response redirect location <fmt> [code <c>] [set-cookie <c>|clear-cookie <n>]`:
-    /// the response is replaced by an empty redirect to `location` (a log-format string).
-    /// `HAProxy` refuses the `prefix` and `scheme` types in a response.
-    Redirect { location: String, code: u16, cookie: Option<RedirectCookie> },
+    /// `http-response redirect location <fmt> [code <c>] [set-cookie <c>|clear-cookie <n>]
+    /// [ignore-empty]`: the response is replaced by an empty redirect to `location` (a
+    /// log-format string). With `ignore-empty`, an empty `location` skips the rule and the
+    /// response is forwarded instead. `HAProxy` refuses the `prefix` and `scheme` types in a
+    /// response.
+    Redirect { location: String, code: u16, cookie: Option<RedirectCookie>, ignore_empty: bool },
     /// `http-response return ...`: the server's response is dropped and the client gets this
     /// reply, built as `http-request return` builds it (see `HttpReqAction::Return`).
     Return {
+        status: u16,
+        content_type: Option<String>,
+        lf_string: Option<String>,
+        error_page: Option<ErrorPageSource>,
+    },
+    /// `http-response deny ...`: the server's response is dropped and the client gets this
+    /// reply, built as `http-request deny` builds it (see `HttpReqAction::Deny`): the
+    /// default status is 502, and `default-errorfiles` is implied when nothing, or only a
+    /// `deny_status`, is given. Unlike `return`, the stream is terminated in `PH` and the
+    /// log's status is this rule's status, even when an `errorfile`'s own status line is
+    /// sent. Every fired deny counts in `dresp`, on the frontend, the backend and the
+    /// server.
+    Deny {
         status: u16,
         content_type: Option<String>,
         lf_string: Option<String>,
@@ -383,6 +408,50 @@ pub enum HttpResAction {
     SetTimeout {
         timeout_type: String,
         timeout_val: String,
+    },
+    /// `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`, as the [`HttpReqAction`]
+    /// variants of the same name, run when the response arrives.
+    TrackSc0 {
+        expr: String,
+        table: Option<String>,
+    },
+    TrackSc1 {
+        expr: String,
+        table: Option<String>,
+    },
+    TrackSc2 {
+        expr: String,
+        table: Option<String>,
+    },
+    /// `sc-inc-gpc0(<sc>)`, as [`HttpReqAction::ScIncGpc0`].
+    ScIncGpc0 {
+        sc: u8,
+    },
+    /// `sc-inc-gpc1(<sc>)`, as [`HttpReqAction::ScIncGpc1`].
+    ScIncGpc1 {
+        sc: u8,
+    },
+    /// `sc-set-gpt0(<sc>) <value>`, as [`HttpReqAction::ScSetGpt0`]: the value is the
+    /// response's own sample (`status`, ...), read when the rule runs.
+    ScSetGpt0 {
+        sc: u8,
+        expr: String,
+    },
+    /// `sc-inc-gpc(<idx>,<sc>)`, `sc-add-gpc(<idx>,<sc>) <value>` and
+    /// `sc-set-gpt(<idx>,<sc>) <value>`, as the [`HttpReqAction`] variants of the same name.
+    ScIncGpc {
+        idx: usize,
+        sc: u8,
+    },
+    ScAddGpc {
+        idx: usize,
+        sc: u8,
+        expr: String,
+    },
+    ScSetGpt {
+        idx: usize,
+        sc: u8,
+        expr: String,
     },
 }
 
@@ -465,6 +534,17 @@ pub enum HttpAfterResAction {
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`]. `HAProxy` lists it
     /// for `http-after-response` (not `set-nice`).
     SetLogLevel(i8),
+    /// `sc-inc-gpc0[(<sc>)]`, `sc-inc-gpc1[(<sc>)]` and `sc-set-gpt0[(<sc>)] <value>`: the
+    /// legacy single-counter forms, run after the response is out (forwarded or generated
+    /// locally), as their `http-request` twins.
+    ScIncGpc0 { sc: u8 },
+    ScIncGpc1 { sc: u8 },
+    ScSetGpt0 { sc: u8, expr: String },
+    /// `sc-inc-gpc(<idx>,<sc>)`, `sc-add-gpc(<idx>,<sc>) <value>` and `sc-set-gpt(<idx>,<sc>)
+    /// <value>`: the array form of the general purpose storage, as [`HttpReqAction::ScIncGpc`].
+    ScIncGpc { idx: usize, sc: u8 },
+    ScAddGpc { idx: usize, sc: u8, expr: String },
+    ScSetGpt { idx: usize, sc: u8, expr: String },
 }
 
 /// Rule pairing an HTTP-after-response action with an optional condition.

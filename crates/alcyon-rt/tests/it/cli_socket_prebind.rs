@@ -97,9 +97,18 @@ fn an_unbindable_stats_socket_stops_the_start_before_any_port_listens() {
     let _ = stderr.read_to_string(&mut err);
     assert!(!accepted, "the frontend port accepted before alcyon gave up:\n{err}");
     assert_eq!(status.code(), Some(1), "exit status; stderr:\n{err}");
-    assert!(
-        err.contains("Binding for frontend GLOBAL: protocol unix_stream: cannot bind UNIX socket (No such file or directory) [/nonexistent-dir/x.sock]."),
-        "alert text; stderr:\n{err}"
+    // The `stats socket` is line 3 of the configuration.
+    let want_alert = format!(
+        "[ALERT]    ({}) : Binding [{}:3] for frontend GLOBAL: protocol unix_stream: cannot bind UNIX socket (No such file or directory) [/nonexistent-dir/x.sock].",
+        child.id(),
+        f.path().display()
     );
-    assert!(err.contains("[ALERT] [haproxy.main()] Some protocols failed to start their listeners! Exiting."), "stderr:\n{err}");
+    assert!(err.contains(&want_alert), "alert text; stderr:\n{err}");
+    assert!(
+        err.contains(&format!(
+            "[ALERT]    ({}) : [haproxy.main()] Some protocols failed to start their listeners! Exiting.",
+            child.id()
+        )),
+        "stderr:\n{err}"
+    );
 }

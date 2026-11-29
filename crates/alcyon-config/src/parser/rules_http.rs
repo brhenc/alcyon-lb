@@ -4,7 +4,8 @@
 use crate::HeadersBinOp;
 use super::{
     args_end, parse_acl_condition_from_tokens, parse_error_body_args,
-    parse_gpc_array_action, parse_sc_counter_action, parse_u16, ConfigError, ErrorPageSource,
+    parse_gpc_array_action, parse_sc_counter_action, parse_sc_counter_action_oracle, parse_u16,
+    ConfigError, ErrorPageSource,
     AclCondition, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
     HttpResRule, LogLevel, RedirectCookie, RedirectKind, RedirectRule, RetriesValue, Token,
 };
@@ -40,12 +41,11 @@ fn parse_return_action(
 
     // `errorfiles <name>` (if present) must pick a single status code out of a whole
     // section, so `status` is resolved first, in a pre-scan, exactly like HAProxy's own
-    // two-pass argument parsing for this action.
+    // two-pass argument parsing for this action; the last `status` wins, as at runtime.
     let mut status = 200u16;
     for i in 2..limit {
         if tokens[i].text == "status" && i + 1 < limit {
             status = parse_u16(&tokens[i + 1], "status")?;
-            break;
         }
     }
 
@@ -177,8 +177,15 @@ fn expect_cond_in(list: &str, tokens: &[Token], at: usize, act_token: &Token) ->
 /// The argument of `set-log-level` (`stream_parse_set_log_level`, `src/stream.c`): exactly
 /// one, `silent` or a syslog level name, then the optional condition. What it becomes is
 /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name;
-/// anything else is refused.
-fn parse_set_log_level_arg(list: &str, tokens: &[Token], act_token: &Token) -> Result<(i8, Option<AclCondition>), ConfigError> {
+/// anything else is refused. With `tcp_trailing` the refusal for a trailing word is the
+/// `tcp-request` / `tcp-response` one ([`super::parse_rule_condition`]) instead of the
+/// HTTP one ([`expect_cond_in`]).
+pub(crate) fn parse_set_log_level_arg(
+    list: &str,
+    tokens: &[Token],
+    act_token: &Token,
+    tcp_trailing: bool,
+) -> Result<(i8, Option<AclCondition>), ConfigError> {
     let bad = || {
         ConfigError::new(
             act_token.line,
@@ -186,7 +193,10 @@ fn parse_set_log_level_arg(list: &str, tokens: &[Token], act_token: &Token) -> R
             format!("'{list} set-log-level' expects exactly 1 argument (log level name or 'silent')"),
         )
     };
-    let Some(arg) = tokens.get(2) else {
+    // The argument follows the action keyword wherever it sits: `http-request` rules keep
+    // it at `tokens[2]`, `tcp-request|response content` rules one further along (`tokens[3]`).
+    let act_idx = tokens.iter().position(|t| std::ptr::eq(t, act_token)).unwrap_or(1);
+    let Some(arg) = tokens.get(act_idx + 1) else {
         return Err(bad());
     };
     let level = if arg.text == "silent" {
@@ -206,7 +216,12 @@ fn parse_set_log_level_arg(list: &str, tokens: &[Token], act_token: &Token) -> R
     if level == 0 {
         return Err(bad());
     }
-    Ok((level, expect_cond_in(list, tokens, 3, act_token)?))
+    let cond = if tcp_trailing {
+        super::parse_rule_condition(tokens, act_idx + 2).map(|(_, cond)| cond)?
+    } else {
+        expect_cond_in(list, tokens, act_idx + 2, act_token)?
+    };
+    Ok((level, cond))
 }
 
 /// The leading number of a word, the way `atoi` (`src/tools.c`) reads one: over whitespace,
@@ -302,13 +317,44 @@ fn sc_value_and_cond(tokens: &[Token], kw: &str, act_token: &Token) -> Result<(S
     one_arg_and_cond(tokens, kw, act_token)
 }
 
-/// `parse_gpc_array_action` with `http-request`'s wording: the rule is named and the text ends
+/// `parse_gpc_array_action` with the list's wording: the rule is named and the text ends
 /// with a full stop.
-fn http_gpc_action(act_str: &str, prefix: &str, act_token: &Token) -> Result<Option<(usize, u8)>, ConfigError> {
+fn http_gpc_action(
+    act_str: &str,
+    prefix: &str,
+    act_token: &Token,
+    list: &str,
+) -> Result<Option<(usize, u8)>, ConfigError> {
     parse_gpc_array_action(act_str, prefix, act_token).map_err(|mut e| {
-        e.message = format!("error detected while parsing 'http-request {act_str}' rule : {}.", e.message);
+        e.message = format!("error detected while parsing '{list} {act_str}' rule : {}.", e.message);
         e
     })
+}
+
+/// `parse_gpc_array_action` with `http-after-response`'s wording: the same `HAProxy` function
+/// (`parse_inc_gpc`, `parse_add_gpc` and `parse_set_gpt`, `src/stick_table.c`) is called for
+/// the rule list, so only the named rule changes.
+fn after_res_gpc_action(act_str: &str, prefix: &str, act_token: &Token) -> Result<Option<(usize, u8)>, ConfigError> {
+    parse_gpc_array_action(act_str, prefix, act_token).map_err(|mut e| {
+        e.message = format!("error detected while parsing 'http-after-response {act_str}' rule : {}.", e.message);
+        e
+    })
+}
+
+
+/// The legacy single-counter forms of `http-after-response`: `sc-inc-gpc0`, `sc-inc-gpc1`
+/// and `sc-set-gpt0` with an optional `(<track ID>)`. `HAProxy`'s `parse_inc_gpc`/
+/// `parse_set_gpt` (`src/stick_table.c`) read the ID with `strtol` and name the whole
+/// argument in the error: `sc-inc-gpc0`/`sc-inc-gpc1` as
+/// `invalid stick table track ID. Expects <arg>(<Track ID>)` and, out of range,
+/// `invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)`;
+/// `sc-set-gpt0` as `invalid stick table track ID '<arg>'. Expects sc-set-gpt0(<Track ID>)`
+/// and, out of range, `invalid stick table track ID '<arg>'. The max allowed ID is 2`.
+/// `strtol` reads nothing from `()`, so an empty `()` is 0, and the first non-digit only
+/// has to be the `)`, so `sc-inc-gpc0(3)x` is 3.
+fn after_res_sc_counter(act_str: &str, prefix: &str, act_token: &Token) -> Result<Option<u8>, ConfigError> {
+    // The same reader as the request-side rules, so the ceiling follows `tune.stick-counters`.
+    super::rules_tcp::parse_sc_counter_action(act_str, prefix, act_token)
 }
 
 /// `set-var`, `set-var-fmt` and `unset-var` without their `(<var-name>)` (`parse_store`).
@@ -571,7 +617,12 @@ fn parse_http_req_rule_at(
     let act_str = act_token.text.as_str();
     refuse_bare_var_action("http-request", act_token)?;
 
-    if act_str == "track-sc0" || act_str == "track-sc1" || act_str == "track-sc2" {
+    if let Some(suffix) = act_str.strip_prefix("track-sc") {
+        // `track-sc<n>`: any `n`, read as in `cfg_parse_track_sc_num`; `parse_http_track_sc`
+        // (`src/http_act.c`) returns the message as it is, inside the usual wrapper.
+        let num = super::rules_tcp::parse_track_sc_num(suffix).map_err(|m| {
+            ConfigError::new(act_token.line, act_token.col, m)
+        })?;
         if tokens.len() < 3 {
             return Err(ConfigError::new(
                 kw.line,
@@ -591,9 +642,9 @@ fn parse_http_req_rule_at(
         } else {
             None
         };
-        let action = match act_str {
-            "track-sc1" => HttpReqAction::TrackSc1 { expr, table },
-            "track-sc2" => HttpReqAction::TrackSc2 { expr, table },
+        let action = match num {
+            1 => HttpReqAction::TrackSc1 { expr, table },
+            2 => HttpReqAction::TrackSc2 { expr, table },
             _ => HttpReqAction::TrackSc0 { expr, table },
         };
         rules.push(HttpReqRule { action, cond, line: 0 });
@@ -608,15 +659,15 @@ fn parse_http_req_rule_at(
         // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
         rules.push(HttpReqRule { action: HttpReqAction::ScSetGpt0 { sc, expr }, cond, line: 0 });
-    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-inc-gpc", act_token)? {
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-inc-gpc", act_token, "http-request")? {
         let cond = expect_cond_at(tokens, 2, act_token)?;
         rules.push(HttpReqRule { action: HttpReqAction::ScIncGpc { idx, sc }, cond, line: 0 });
-    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-add-gpc", act_token)? {
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-add-gpc", act_token, "http-request")? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-request", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
         rules.push(HttpReqRule { action: HttpReqAction::ScAddGpc { idx, sc, expr }, cond, line: 0 });
-    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-set-gpt", act_token)? {
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-set-gpt", act_token, "http-request")? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-request", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
@@ -668,7 +719,7 @@ fn parse_http_req_rule_at(
         // configured error page, not synthesize an empty body the way a bare `return`
         // does; with `status` it does synthesize one.
         if !status_keyword && error_page.is_none() && content_type.is_none() && lf_string.is_none() {
-            super::error_pages::check_default_errorfiles(deny_status.unwrap_or(default_status), act_token)?;
+            super::error_pages::check_default_errorfiles(deny_status.unwrap_or(default_status), act_token, "default-errorfiles")?;
             error_page = Some(ErrorPageSource::DefaultErrorfiles);
         }
 
@@ -730,6 +781,22 @@ fn parse_http_req_rule_at(
             HttpReqAction::AddHeader { name, fmt }
         };
         rules.push(HttpReqRule { action, cond, line: 0 });
+    } else if act_str == "early-hint" {
+        if tokens.len() < 4 {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                "error detected while parsing 'http-request early-hint' rule : expects exactly 2 arguments.",
+            ));
+        }
+        let name = tokens[2].text.clone();
+        let fmt = tokens[3].text.clone();
+        let cond = expect_cond_in("http-request", tokens, 4, act_token)?;
+        rules.push(HttpReqRule {
+            action: HttpReqAction::EarlyHint { name, fmt },
+            cond,
+            line: 0,
+        });
     } else if act_str == "del-header" {
         if tokens.len() < 3 {
             return Err(ConfigError::new(
@@ -1226,7 +1293,7 @@ fn parse_http_req_rule_at(
     } else if act_str == "set-log-level" {
         // `stream_parse_set_log_level` (src/stream.c): the stream's lines go out at the
         // named level, `silent` sends none of them.
-        let (level, cond) = parse_set_log_level_arg("http-request", tokens, act_token)?;
+        let (level, cond) = parse_set_log_level_arg("http-request", tokens, act_token, false)?;
         rules.push(HttpReqRule { action: HttpReqAction::SetLogLevel(level), cond, line: 0 });
     } else if act_str == "set-nice" {
         // `stream_parse_set_nice` (src/stream.c): the stream's task runs with the nice from
@@ -1457,61 +1524,60 @@ fn parse_http_res_rule_at(
         });
     } else if act_str == "deny" {
         // `parse_http_deny` (`src/http_act.c`): with nothing, or only `deny_status <code>`,
-        // the reply is the proxy's page for the status (502 by default here) and the
-        // status must have a built-in one; otherwise the words are an `http_reply`, here
-        // only `status <code>`, and the reply is empty.
+        // the reply is the proxy's page for the status (502 by default here; the argument
+        // `default-errorfiles` is implied). Otherwise the words are an `http_reply`,
+        // parsed exactly like the one of `return` -- the last `status` wins, and a
+        // `deny_status` given first and followed by more arguments is read as `status`.
         let cond_idx = args_end(tokens, 2);
         let limit = cond_idx.unwrap_or(tokens.len());
-        let fmt = if limit == 2 {
-            String::new()
-        } else if tokens[2].text == "deny_status" && limit == 4 {
-            let status = parse_u16(&tokens[3], "deny_status")?;
-            super::error_pages::check_default_errorfiles(status, act_token)?;
-            status.to_string()
-        } else {
-            let mut status = 502;
-            let mut i = 2;
-            while i < limit {
-                if (tokens[i].text == "status" || (i == 2 && tokens[i].text == "deny_status")) && i + 1 < limit {
-                    status = parse_u16(&tokens[i + 1], "status")?;
-                    if !(200..=599).contains(&status) {
-                        return Err(ConfigError::new(
-                            tokens[i + 1].line,
-                            tokens[i + 1].col,
-                            format!("Unexpected status code '{status}'"),
-                        ));
-                    }
-                    i += 2;
-                } else {
-                    // HAProxy also takes a body here (`content-type`, `string`, `hdr`,
-                    // `errorfile`, ...). Alcyon would drop it, so it is refused until it is
-                    // implemented (AGENTS.md rule 5); an unknown word is refused by HAProxy
-                    // too.
-                    let word = tokens[i].text.as_str();
-                    let known = matches!(
-                        word,
-                        "status" | "deny_status" | "content-type" | "string" | "lf-string" | "file" | "lf-file" | "hdr" | "errorfile"
-                            | "errorfiles" | "default-errorfiles"
-                    );
-                    let msg = if known {
-                        format!("'http-response deny' takes only 'status <code>' in Alcyon; '{word}' is not supported")
-                    } else {
-                        format!("'http-response deny' expects either 'if' or 'unless' followed by a condition but found '{word}'.")
-                    };
-                    return Err(ConfigError::new(tokens[i].line, tokens[i].col, msg));
-                }
+
+        let mut deny_status = None;
+        let mut status_keyword = false;
+        for i in 2..limit {
+            let word = tokens[i].text.as_str();
+            if word == "deny_status" && i != 2 {
+                return Err(ConfigError::new(
+                    tokens[i].line,
+                    tokens[i].col,
+                    "'http-response deny' expects either 'if' or 'unless' followed by a condition but found 'deny_status'.".to_string(),
+                ));
             }
-            format!("{status}:empty")
-        };
+            if (word == "status" || word == "deny_status") && i + 1 < limit {
+                let code = parse_u16(&tokens[i + 1], "deny_status")?;
+                if !(200..=599).contains(&code) {
+                    return Err(ConfigError::new(
+                        tokens[i + 1].line,
+                        tokens[i + 1].col,
+                        format!("Unexpected status code '{code}'"),
+                    ));
+                }
+                deny_status = Some(code);
+                status_keyword = word == "status";
+            }
+        }
+
+        let (content_type, lf_string, mut error_page) =
+            parse_error_body_args(tokens, 2, limit, deny_status.unwrap_or(502), Some(("http-response", act_token)))?;
+
+        // A bare `deny` (or one with only a `deny_status`) must still consult the proxy's
+        // configured error page, not synthesize an empty body the way a `status` without a
+        // body does.
+        if !status_keyword && error_page.is_none() && content_type.is_none() && lf_string.is_none() {
+            super::error_pages::check_default_errorfiles(deny_status.unwrap_or(502), act_token, "default-errorfiles")?;
+            error_page = Some(ErrorPageSource::DefaultErrorfiles);
+        }
+
         let cond = if let Some(idx) = cond_idx {
             parse_acl_condition_from_tokens(&tokens[idx..])?
         } else {
             None
         };
         rules.push(HttpResRule {
-            action: HttpResAction::SetHeader {
-                name: "\0deny".to_string(),
-                fmt,
+            action: HttpResAction::Deny {
+                status: deny_status.unwrap_or(502),
+                content_type,
+                lf_string,
+                error_page,
             },
             cond,
             line: 0,
@@ -1533,7 +1599,7 @@ fn parse_http_res_rule_at(
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
         rules.push(HttpResRule { action: HttpResAction::DoLog, cond, line: 0 });
     } else if act_str == "set-log-level" {
-        let (level, cond) = parse_set_log_level_arg("http-response", tokens, act_token)?;
+        let (level, cond) = parse_set_log_level_arg("http-response", tokens, act_token, false)?;
         rules.push(HttpResRule { action: HttpResAction::SetLogLevel(level), cond, line: 0 });
     } else if act_str == "set-nice" {
         let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token)?;
@@ -1578,6 +1644,83 @@ fn parse_http_res_rule_at(
             cond,
             line: 0,
         });
+    } else if act_str.starts_with("track-sc") {
+        // `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`: `HAProxy` registers
+        // the action by prefix, so any number of digits is read; an out-of-range one is
+        // refused by its message (`cfg_parse_track_sc_num`).
+        let num = &act_str["track-sc".len()..];
+        let digits = num.bytes().take_while(u8::is_ascii_digit).count();
+        let sc: u8 = if digits < num.len() {
+            // `cfg_parse_track_sc_num`: a non-digit after the leading digits refuses the
+            // whole remainder, digits included.
+            return Err(ConfigError::new(
+                act_token.line,
+                act_token.col,
+                format!("Wrong track-sc number '{num}'."),
+            ));
+        } else if num.is_empty() {
+            0
+        } else {
+            // `read_uint64` saturates at u64 max, past which the number exceeds 2.
+            let n: u64 = num.parse().unwrap_or(u64::MAX);
+            if n > 2 {
+                return Err(ConfigError::new(
+                    act_token.line,
+                    act_token.col,
+                    format!("{n} track-sc number exceeding 2 (tune.stick-counters-1) value"),
+                ));
+            }
+            n as u8
+        };
+        if tokens.len() < 3 {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("error detected while parsing 'http-response {act_str}' rule : missing fetch method."),
+            ));
+        }
+        let (expr, table, cond_start) = super::rules_tcp::parse_track_sc_args(tokens, 2, &|t| {
+            ConfigError::new(
+                t.line,
+                t.col,
+                format!("'http-response {act_str}' expects either 'if' or 'unless' followed by a condition but found '{}'.", t.text),
+            )
+        })?;
+        let cond = if let Some(idx) = cond_start {
+            parse_acl_condition_from_tokens(&tokens[idx..])?
+        } else {
+            None
+        };
+        let action = match sc {
+            1 => HttpResAction::TrackSc1 { expr, table },
+            2 => HttpResAction::TrackSc2 { expr, table },
+            _ => HttpResAction::TrackSc0 { expr, table },
+        };
+        rules.push(HttpResRule { action, cond, line: 0 });
+    } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-inc-gpc0", act_token)? {
+        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
+        rules.push(HttpResRule { action: HttpResAction::ScIncGpc0 { sc }, cond, line: 0 });
+    } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-inc-gpc1", act_token)? {
+        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
+        rules.push(HttpResRule { action: HttpResAction::ScIncGpc1 { sc }, cond, line: 0 });
+    } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-set-gpt0", act_token)? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
+        // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpResRule { action: HttpResAction::ScSetGpt0 { sc, expr }, cond, line: 0 });
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-inc-gpc", act_token, "http-response")? {
+        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
+        rules.push(HttpResRule { action: HttpResAction::ScIncGpc { idx, sc }, cond, line: 0 });
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-add-gpc", act_token, "http-response")? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
+        // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpResRule { action: HttpResAction::ScAddGpc { idx, sc, expr }, cond, line: 0 });
+    } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-set-gpt", act_token, "http-response")? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
+        // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpResRule { action: HttpResAction::ScSetGpt { idx, sc, expr }, cond, line: 0 });
     } else {
         return Err(ConfigError::new(
             act_token.line,
@@ -1730,7 +1873,7 @@ fn parse_res_redirect(tokens: &[Token]) -> Result<(HttpResAction, Option<AclCond
     }
     let cond_idx = args_end(tokens, 2);
     let limit = cond_idx.unwrap_or(tokens.len());
-    let (mut kind, mut location, mut code, mut cookie) = (None, String::new(), 302, None);
+    let (mut kind, mut location, mut code, mut cookie, mut ignore_empty) = (None, String::new(), 302, None, false);
     let mut i = 2;
     while i < limit {
         let t = &tokens[i];
@@ -1779,7 +1922,8 @@ fn parse_res_redirect(tokens: &[Token]) -> Result<(HttpResAction, Option<AclCond
                 i += 2;
             }
             "ignore-empty" => {
-                return Err(ConfigError::new(t.line, t.col, format!("'http-response redirect {word}' is not implemented.")));
+                ignore_empty = true;
+                i += 1;
             }
             "drop-query" | "keep-query" | "append-slash" => i += 1,
             _ => {
@@ -1803,7 +1947,7 @@ fn parse_res_redirect(tokens: &[Token]) -> Result<(HttpResAction, Option<AclCond
         Some(Kind::Other) => Err(ConfigError::new(at.line, at.col, "response only supports redirect type 'location'.")),
         Some(Kind::Location) => {
             let cond = cond_idx.map(|idx| parse_acl_condition_from_tokens(&tokens[idx..])).transpose()?.flatten();
-            Ok((HttpResAction::Redirect { location, code, cookie }, cond))
+            Ok((HttpResAction::Redirect { location, code, cookie, ignore_empty }, cond))
         }
     }
 }
@@ -2016,8 +2160,32 @@ pub(crate) fn parse_http_after_res_rule(
     } else if act_str == "set-log-level" {
         // `HAProxy` lists `set-log-level` for `http-after-response` (not `set-nice`, which
         // the fall-through below refuses).
-        let (level, cond) = parse_set_log_level_arg("http-after-response", tokens, act_token)?;
+        let (level, cond) = parse_set_log_level_arg("http-after-response", tokens, act_token, false)?;
         rules.push(HttpAfterResRule { action: HttpAfterResAction::SetLogLevel(level), cond });
+    } else if let Some(sc) = after_res_sc_counter(act_str, "sc-inc-gpc0", act_token)? {
+        let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc0 { sc }, cond });
+    } else if let Some(sc) = after_res_sc_counter(act_str, "sc-inc-gpc1", act_token)? {
+        let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc1 { sc }, cond });
+    } else if let Some(sc) = after_res_sc_counter(act_str, "sc-set-gpt0", act_token)? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
+        // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt0 { sc, expr }, cond });
+    } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-inc-gpc", act_token)? {
+        let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc { idx, sc }, cond });
+    } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-add-gpc", act_token)? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
+        // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScAddGpc { idx, sc, expr }, cond });
+    } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-set-gpt", act_token)? {
+        let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
+        // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+        let expr = if expr.is_empty() { "0".to_string() } else { expr };
+        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt { idx, sc, expr }, cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,

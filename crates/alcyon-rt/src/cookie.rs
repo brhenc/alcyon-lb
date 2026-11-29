@@ -26,9 +26,18 @@ pub struct CookieTxn {
     /// What the client's cookie was (`TX_CK_*`), as an index into [`CK_STATES`].
     pub ck: u8,
     /// What became of the persistence cookie in the response (`TX_SCK_*`), as an index
-    /// into [`SCK_STATES`].
+    /// into [`SCK_STATES`]. The upper bits (3-4) carry the `force-persist` / `ignore-persist`
+    /// flags (the state only uses bits 0-2, so a backend without the keywords pays nothing).
     pub sck: u8,
 }
+
+/// `force-persist` (`SF_FORCE_PRST`): the cookie names a server that is down or in
+/// maintenance, and the backend forced the request to it, disabling the final redispatch.
+/// Kept in the upper bits of [`CookieTxn::sck`], which only use bits 0-2.
+pub const CK_FORCE_PERSIST: u8 = 1 << 3;
+/// `ignore-persist` (`SF_IGNORE_PRST`): the cookie is ignored and the response does not
+/// insert one. Kept in the upper bits of [`CookieTxn::sck`].
+pub const CK_IGNORE_PERSIST: u8 = 1 << 4;
 
 /// The first of the two cookie characters of the termination state (`%tsc`), by
 /// `TX_CK_*`: none, invalid, down server, valid, expired, old, unused.
@@ -182,12 +191,31 @@ fn strip_equal_blanks(h: &mut Vec<u8>, att_end: usize, equal: &mut usize, val_be
 }
 
 /// One `Cookie` header value through `http_manage_client_side_cookies`. Returns whether any
-/// of the header is left; `h` is edited in place. `servers` is server `i`'s cookie, read
-/// only while the value is looked up, for the `n_servers` of the backend. `st` carries what
-/// earlier headers of the same request found, and `srv` the server chosen so far.
-#[allow(clippy::too_many_lines)]
-fn client_value<'a>(cfg: &CookieConfig, now: i64, servers: &dyn Fn(usize) -> SrvCookie<'a>, n_servers: usize, h: &mut Vec<u8>, st: &mut CookieTxn, srv: &mut Option<usize>) {
-    let name = cfg.name.as_bytes();
+/// of the header is left; `h` is edited in place. `cfg` is the backend's `cookie` line, or
+/// `None` when only a frontend `capture cookie` runs the scan: the blanks around the `=` are
+/// still removed and the cookie still captured, but nothing is done for persistence (no
+/// server chosen, no header deleted). `capture` is the frontend's capture (name, length, the
+/// slot the value goes to). `servers` is server `i`'s cookie, read only while the value is
+/// looked up, for the `n_servers` of the backend. `st` carries what earlier headers of the
+/// same request found, and `srv` the server chosen so far.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn client_value<'a>(
+    cfg: Option<&'a CookieConfig>,
+    capture: Option<(&'a [u8], usize)>,
+    capture_slot: &mut Option<Vec<u8>>,
+    now: i64,
+    servers: &dyn Fn(usize) -> SrvCookie<'a>,
+    n_servers: usize,
+    h: &mut Vec<u8>,
+    st: &mut CookieTxn,
+    srv: &mut Option<usize>,
+) {
+    // `force-persist` / `ignore-persist` (set on the transaction in `http_step`): one bit
+    // each, in the upper bits of `sck`. Read into locals here, before the scan's state
+    // assignments: the flags are needed again for every cookie of the request, and `sck`
+    // is not written by the scan.
+    let force = st.sck & CK_FORCE_PERSIST != 0;
+    let ignore = st.sck & CK_IGNORE_PERSIST != 0;
     let mut is_first = true;
     let mut del_from: Option<usize> = None;
     let mut preserve_hdr = false;
@@ -255,7 +283,22 @@ fn client_value<'a>(cfg: &CookieConfig, now: i64, servers: &dyn Fn(usize) -> Srv
             next = shift(next, stripped);
         }
 
-        if att_end - att_beg == name.len() && &h[att_beg..att_end] == name {
+        // The first cookie whose name starts with the capture name, captured as the whole
+        // `name=value` cut to the length: after the blanks around the `=` were removed and
+        // before the persistence name is compared (`http_manage_client_side_cookies`).
+        if let Some((cap_name, cap_len)) = capture {
+            if capture_slot.is_none() && val_end - att_beg >= cap_name.len() && &h[att_beg..att_beg + cap_name.len()] == cap_name {
+                let log_len = (val_end - att_beg).min(cap_len);
+                crate::txnlog::set_capture(capture_slot, &h[att_beg..att_beg + log_len]);
+            }
+        }
+
+        let is_ours = cfg.is_some_and(|c| {
+            let name = c.name.as_bytes();
+            att_end - att_beg == name.len() && &h[att_beg..att_end] == name
+        });
+        if is_ours {
+            let cfg = cfg.expect("`is_ours` needs the cookie line");
             // `NAME=SRV[|<lastseen>[|<firstseen>]]`, or in prefix mode `NAME=SRV~VALUE`.
             let mut delim;
             if cfg.prefix {
@@ -310,12 +353,15 @@ fn client_value<'a>(cfg: &CookieConfig, now: i64, servers: &dyn Fn(usize) -> Srv
             // and once a server is assigned the later cookies are not looked up.
             let assigned = srv.is_some();
             let mut found = false;
-            if delim != val_beg && !assigned {
+            // `ignore-persist`: the cookie is not looked up at all, the request is
+            // load-balanced as if it had no cookie.
+            if delim != val_beg && !assigned && !ignore {
                 let wanted = &h[val_beg..delim];
                 for i in 0..n_servers {
                     let s = servers(i);
                     if s.value == Some(wanted) {
-                        if s.usable || s.persistent {
+                        // `force-persist`: a down or in-maintenance server is still chosen.
+                        if s.usable || s.persistent || force {
                             *srv = Some(i);
                             st.direct = true;
                             st.ck = if s.usable { 3 } else { 2 };
@@ -331,7 +377,7 @@ fn client_value<'a>(cfg: &CookieConfig, now: i64, servers: &dyn Fn(usize) -> Srv
             // or one set aside because a server was already chosen. (HAProxy tests the
             // bits of `TX_CK_*`, which is why every state past "invalid" counts as a reason.)
             if !found && st.ck & 6 == 0 {
-                st.ck = if assigned { 6 } else { 1 };
+                st.ck = if assigned || ignore { 6 } else { 1 };
             }
 
             // Prefix mode: the server id comes off, and the cookie is the application's.
@@ -377,9 +423,10 @@ pub fn client_side(
     let mut st = CookieTxn::default();
     let mut srv = None;
     let mut edits = Vec::with_capacity(values.len());
+    let mut slot = None;
     for v in values {
         let mut h = v.clone();
-        client_value(cfg, now, &|i| servers[i], servers.len(), &mut h, &mut st, &mut srv);
+        client_value(Some(cfg), None, &mut slot, now, &|i| servers[i], servers.len(), &mut h, &mut st, &mut srv);
         edits.push(if h == *v {
             HeaderEdit::Keep
         } else if h.is_empty() {
@@ -396,7 +443,9 @@ pub fn client_side(
 /// removal, anything else a replacement of the whole value). `servers` is server `i`'s
 /// cookie, read only while it is needed.
 pub fn cut_cookie_value<'a>(
-    cfg: &CookieConfig,
+    cfg: Option<&'a CookieConfig>,
+    capture: Option<(&'a [u8], usize)>,
+    capture_slot: &mut Option<Vec<u8>>,
     now: i64,
     servers: &dyn Fn(usize) -> SrvCookie<'a>,
     n_servers: usize,
@@ -407,7 +456,7 @@ pub fn cut_cookie_value<'a>(
 ) -> bool {
     scratch.clear();
     scratch.extend_from_slice(value);
-    client_value(cfg, now, servers, n_servers, scratch, st, srv);
+    client_value(cfg, capture, capture_slot, now, servers, n_servers, scratch, st, srv);
     scratch != value
 }
 
@@ -425,10 +474,19 @@ pub enum Seen {
 }
 
 /// One `Set-Cookie` value through `http_manage_server_side_cookies`. Only the first cookie of
-/// the header is looked at (a `Set-Cookie` cannot be folded). `target` is the server the
-/// request went to: `None` when there is none, else its `cookie` value.
-pub fn server_value(cfg: &CookieConfig, target: Option<Option<&[u8]>>, direct: bool, h: &mut Vec<u8>) -> Seen {
-    let name = cfg.name.as_bytes();
+/// the header is looked at (a `Set-Cookie` cannot be folded). `cfg` is the backend's `cookie`
+/// line, or `None` when only a frontend `capture cookie` runs the scan: the blanks around the
+/// `=` are still removed and the cookie still captured, but nothing is done for persistence.
+/// `capture` is the frontend's capture (name, length, the slot the value goes to). `target` is
+/// the server the request went to: `None` when there is none, else its `cookie` value.
+pub fn server_value(
+    cfg: Option<&CookieConfig>,
+    capture: Option<(&[u8], usize)>,
+    capture_slot: &mut Option<Vec<u8>>,
+    target: Option<Option<&[u8]>>,
+    direct: bool,
+    h: &mut Vec<u8>,
+) -> Seen {
     let mut att_beg = 0;
     while att_beg < h.len() && spht(h[att_beg]) {
         att_beg += 1;
@@ -467,6 +525,22 @@ pub fn server_value(cfg: &CookieConfig, target: Option<Option<&[u8]>>, direct: b
     };
     val_end = shift(val_end, stripped);
 
+    // The first cookie whose name starts with the capture name, captured as the whole
+    // `name=value` cut to the length: after the blanks around the `=` were removed and
+    // before the persistence name is compared (`http_manage_server_side_cookies`). A cookie
+    // without a `=` never got here (it returned above), so it is never captured.
+    if let Some((cap_name, cap_len)) = capture {
+        if capture_slot.is_none() && val_end - att_beg >= cap_name.len() && &h[att_beg..att_beg + cap_name.len()] == cap_name {
+            let log_len = (val_end - att_beg).min(cap_len);
+            crate::txnlog::set_capture(capture_slot, &h[att_beg..att_beg + log_len]);
+        }
+    }
+
+    // A capture without a `cookie` line does nothing for persistence.
+    let Some(cfg) = cfg else {
+        return Seen::No;
+    };
+    let name = cfg.name.as_bytes();
     if att_end - att_beg != name.len() || &h[att_beg..att_end] != name {
         return Seen::No;
     }
@@ -678,10 +752,14 @@ pub fn process_response(
     let mut found = false;
     let mut sck = txn.sck;
     let mut i = 0;
+    let mut slot = None;
     while i < hdrs.len() {
         if hdrs[i].0.eq_ignore_ascii_case("set-cookie") {
             let mut v = hdrs[i].1.clone().into_bytes();
-            let seen = server_value(cfg, tgt, txn.direct, &mut v);
+            // `ignore-persist`: the server's cookie is not matched against the name, so it
+            // reaches the client as the server wrote it.
+            let ignore = txn.sck & CK_IGNORE_PERSIST != 0;
+            let seen = server_value((!ignore).then_some(cfg), None, &mut slot, tgt, txn.direct, &mut v);
             found |= seen != Seen::No;
             sck = match seen {
                 Seen::No => sck,
@@ -708,10 +786,11 @@ pub fn process_response(
     let last_in_past = i64::from(txn.last_date) < now;
     let insert = cfg.insert
         && !(found && cfg.preserve)
-        && (!txn.direct
-            || ((cfg.maxidle != 0 || txn.last_date != 0) && (txn.last_date == 0 || last_in_past))
-            || (cfg.maxlife != 0 && txn.first_date == 0)
-            || (cfg.maxlife == 0 && txn.first_date != 0))
+        && (!(txn.sck & CK_IGNORE_PERSIST != 0)
+            && (!txn.direct
+                || ((cfg.maxidle != 0 || txn.last_date != 0) && (txn.last_date == 0 || last_in_past))
+                || (cfg.maxlife != 0 && txn.first_date == 0)
+                || (cfg.maxlife == 0 && txn.first_date != 0)))
         && (!cfg.postonly || req.post);
     if !insert {
         return sck;
@@ -767,7 +846,9 @@ pub fn process_response(
 /// header are added with the HTX API; no `(String, String)` list of the head is built
 /// (COOKIEALLOC). Returns what became of the persistence cookie (`CookieTxn::sck`).
 pub fn process_response_htx(
-    cfg: &CookieConfig,
+    cfg: Option<&CookieConfig>,
+    capture: Option<(&[u8], usize)>,
+    capture_slot: &mut Option<Vec<u8>>,
     target: Option<Target<'_>>,
     txn: &CookieTxn,
     req: ReqKind,
@@ -787,7 +868,10 @@ pub fn process_response_htx(
             if k.eq_ignore_ascii_case(b"set-cookie") {
                 scratch.clear();
                 scratch.extend_from_slice(v);
-                let seen = server_value(cfg, tgt, txn.direct, scratch);
+                // `ignore-persist`: the server's cookie is not matched against the name (it
+                // may still be captured), so it reaches the client as the server wrote it.
+                let ignore = txn.sck & CK_IGNORE_PERSIST != 0;
+                let seen = server_value(cfg.filter(|_| !ignore), capture, capture_slot, tgt, txn.direct, scratch);
                 found |= seen != Seen::No;
                 sck = match seen {
                     Seen::No => sck,
@@ -807,6 +891,12 @@ pub fn process_response_htx(
         i += 1;
     }
 
+    // The `nocache` header and the persistence cookie insert need the `cookie` line: a
+    // capture-only scan (a frontend `capture cookie`, no backend `cookie`) stripped the
+    // headers and captured, and does nothing else.
+    let Some(cfg) = cfg else {
+        return sck;
+    };
     let cacheable = cfg.nocache && response_cache_flags_htx(req, status, &h.as_ref()).0;
 
     // Insert the cookie: the server is known and it is not the one the client asked for,
@@ -817,10 +907,11 @@ pub fn process_response_htx(
     let last_in_past = i64::from(txn.last_date) < now;
     let insert = cfg.insert
         && !(found && cfg.preserve)
-        && (!txn.direct
-            || ((cfg.maxidle != 0 || txn.last_date != 0) && (txn.last_date == 0 || last_in_past))
-            || (cfg.maxlife != 0 && txn.first_date == 0)
-            || (cfg.maxlife == 0 && txn.first_date != 0))
+        && (!(txn.sck & CK_IGNORE_PERSIST != 0)
+            && (!txn.direct
+                || ((cfg.maxidle != 0 || txn.last_date != 0) && (txn.last_date == 0 || last_in_past))
+                || (cfg.maxlife != 0 && txn.first_date == 0)
+                || (cfg.maxlife == 0 && txn.first_date != 0)))
         && (!cfg.postonly || req.post);
     if !insert {
         return sck;
@@ -1206,7 +1297,8 @@ mod tests {
         }
         hx.push_eoh().unwrap();
         let mut scratch = Vec::new();
-        let sck = process_response_htx(&cfg("insert nocache"), None, &CookieTxn::default(), GET, 200, 1_700_000_000, &mut hx, &mut scratch);
+        let mut cap_slot = None;
+        let sck = process_response_htx(Some(&cfg("insert nocache")), None, &mut cap_slot, None, &mut CookieTxn::default(), GET, 200, 1_700_000_000, &mut hx, &mut scratch);
         assert_eq!(sck, old);
         let got: Vec<String> = (0..hx.num_blocks())
             .filter_map(|i| header_bytes_at(&hx.as_ref(), i))

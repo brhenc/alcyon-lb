@@ -116,3 +116,15 @@ fn a_response_held_for_its_body_keeps_its_captures() {
         assert!(clones > 0, "response capture clones");
     }
 }
+
+/// A response slot and a plain response rule, no `capture cookie`: the response costs the two
+/// clones taken as it came in (the working copy and its snapshot) and the one write-back at the
+/// end: 3. The `capture cookie` carry-back (a fourth) must not run for a frontend without one.
+#[test]
+fn a_response_slot_without_capture_cookie_costs_no_extra_write_back() {
+    let (clones, rsp) = get("  declare capture response len 8\n  http-response set-header x-out y\n", false);
+    assert!(rsp.contains("x-out: y\r\n"), "the response rule ran: {rsp:?}");
+    if cfg!(debug_assertions) {
+        assert_eq!(clones, 3, "response capture clones");
+    }
+}
