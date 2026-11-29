@@ -625,7 +625,6 @@ pub(crate) fn parse_server(
                 observe,
                 error_limit,
                 on_error,
-                check_send_proxy,
             };
             (pool != crate::ast::server::ServerPool::default()).then(|| Box::new(pool))
         },
@@ -2402,7 +2401,8 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                 i += 1;
             }
             "addr" => {
-                check_addr = Some(parse_check_addr(server_kw_arg(&tokens, i, None, "expects <ipv4|ipv6> as argument.").map_err(|e| e.message)?, None).map_err(|e| e.message)?);
+                let (ip, port) = parse_check_addr(server_kw_arg(&tokens, i, None, "expects <ipv4|ipv6> as argument.").map_err(|e| e.message)?, None).map_err(|e| e.message)?;
+                check_addr = Some(std::net::SocketAddr::new(ip, port));
                 i += 1;
             }
             "observe" => {
@@ -2682,7 +2682,7 @@ mod dynamic_server_tests {
         assert_eq!(chk_srv.rise, Some(2));
         assert_eq!(chk_srv.fall, Some(3));
         assert_eq!(chk_srv.check_port, Some(9090));
-        assert_eq!(chk_srv.check_addr(), Some("127.0.0.2".parse().unwrap()));
+        assert_eq!(chk_srv.check_addr().map(|a| a.ip()), Some("127.0.0.2".parse().unwrap()));
         assert_eq!(chk_srv.observe(), crate::ObserveMode::Layer7);
         assert_eq!(chk_srv.error_limit(), 5);
         assert_eq!(chk_srv.on_error(), crate::OnErrorMode::MarkDown);

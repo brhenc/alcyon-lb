@@ -1478,6 +1478,14 @@ pub fn resolve_check_for_server(
     tmpl: Option<&crate::ast::ProxyCheckTemplate>,
     server: &Server,
 ) -> ResolvedCheckConfig {
+    // Only `add server` calls this. HAProxy ORs the server's `send-proxy` into its checks for
+    // static servers only (`init_srv_check`, src/check.c: `if (!(srv->flags & SRV_F_DYNAMIC))`):
+    // a dynamic server's checks send the PROXY header for `check-send-proxy` alone
+    // (reg-test server/cli_add_check_server.vtc, s4 fails, s5 succeeds).
+    let mut dynamic = server.clone();
+    dynamic.send_proxy = false;
+    dynamic.send_proxy_v2 = false;
+    let server = &dynamic;
     match tmpl {
         Some(t) => resolve_section_check_parts(
             t.httpchk.as_ref(),
