@@ -521,3 +521,105 @@ fn settings_are_parsed_and_rejected_at_load() {
         "timer overflow in argument '99999999999s' to 'clitcpka-idle' (maximum value is 2147483647 ms or ~24.8 days)",
     );
 }
+
+// Review rows (TCPKA grading, 11-29). Each row was run on HAProxy 3.5-dev11 with
+// `T281_ORACLE` and passes there.
+
+/// Starts the binary on `cfg` and waits for `first` to listen.
+fn start(cfg: &str, first: SocketAddr) -> (Child, NamedTempFile) {
+    let mut f = NamedTempFile::new().expect("tmp");
+    f.write_all(cfg.as_bytes()).expect("write cfg");
+    let child = Command::new(bin())
+        .arg("-f")
+        .arg(f.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    assert!(common::wait_listening(first), "never listened on {first} with:\n{cfg}");
+    (child, f)
+}
+
+/// `option tcpka` turns on both: `PR_O_TCP_CLI_KA` where the section has the frontend
+/// capability, `PR_O_TCP_SRV_KA` where it has the backend one (`cfgparse-listen.c`).
+#[test]
+fn option_tcpka_sets_both_sides() {
+    let o1 = origin();
+    let o2 = origin();
+    let f1 = common::reserve_addr();
+    let l = common::reserve_addr();
+    let cfg = format!(
+        "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 30s\n  timeout server 30s\n\
+         frontend f1\n  bind {f1}\n  option tcpka\n  clitcpka-idle 7s\n  default_backend b1\n\
+         backend b1\n  option tcpka\n  srvtcpka-idle 11s\n  server s1 {o1}\n\
+         listen l\n  bind {l}\n  option tcpka\n  clitcpka-cnt 4\n  srvtcpka-cnt 5\n  server s1 {o2}\n",
+    );
+    let (mut child, _f) = start(&cfg, f1);
+    let (h_idle, h_cnt, h_intvl) = host_defaults();
+    let c1 = request(f1);
+    let c2 = request(l);
+    assert_eq!(wait_socket_opts(&child, Some(f1), None), (true, 7, h_cnt, h_intvl), "f1 accepted");
+    assert_eq!(wait_socket_opts(&child, None, Some(o1)), (true, 11, h_cnt, h_intvl), "b1 server");
+    assert_eq!(wait_socket_opts(&child, Some(l), None), (true, h_idle, 4, h_intvl), "l accepted");
+    assert_eq!(wait_socket_opts(&child, None, Some(o2)), (true, h_idle, 5, h_intvl), "l server");
+    let _ = (c1, c2);
+    common::stop(&mut child);
+}
+
+/// `no option clitcpka` / `no option srvtcpka` turn off an option the `defaults` set.
+#[test]
+fn no_option_turns_off_the_defaults() {
+    let o1 = origin();
+    let f1 = common::reserve_addr();
+    let cfg = format!(
+        "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 30s\n  timeout server 30s\n\
+         option clitcpka\n  option srvtcpka\n  clitcpka-idle 7s\n  srvtcpka-idle 11s\n\
+         frontend f1\n  bind {f1}\n  no option clitcpka\n  default_backend b1\n\
+         backend b1\n  no option srvtcpka\n  server s1 {o1}\n",
+    );
+    let (mut child, _f) = start(&cfg, f1);
+    let (h_idle, h_cnt, h_intvl) = host_defaults();
+    let c1 = request(f1);
+    assert_eq!(wait_socket_opts(&child, Some(f1), None), (false, h_idle, h_cnt, h_intvl), "f1 accepted");
+    assert_eq!(wait_socket_opts(&child, None, Some(o1)), (false, h_idle, h_cnt, h_intvl), "b1 server");
+    let _ = c1;
+    common::stop(&mut child);
+}
+
+/// The count is read with `strtol(.., 0)`: `0x5` is 5 and `010` is 8.
+#[test]
+fn the_count_takes_hex_and_octal() {
+    let o1 = origin();
+    let f1 = common::reserve_addr();
+    let cfg = format!(
+        "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 30s\n  timeout server 30s\n\
+         frontend f1\n  bind {f1}\n  option clitcpka\n  clitcpka-cnt 0x5\n  default_backend b1\n\
+         backend b1\n  option srvtcpka\n  srvtcpka-cnt 010\n  server s1 {o1}\n",
+    );
+    let (mut child, _f) = start(&cfg, f1);
+    let (h_idle, _, h_intvl) = host_defaults();
+    let c1 = request(f1);
+    assert_eq!(wait_socket_opts(&child, Some(f1), None), (true, h_idle, 5, h_intvl), "f1 accepted");
+    assert_eq!(wait_socket_opts(&child, None, Some(o1)), (true, h_idle, 8, h_intvl), "b1 server");
+    let _ = c1;
+    common::stop(&mut child);
+}
+
+/// A server reached after a failed connect and a redispatch gets the options.
+#[test]
+fn a_redispatched_server_connection_gets_the_options() {
+    let dead = common::reserve_addr();
+    let o1 = origin();
+    let f1 = common::reserve_addr();
+    let cfg = format!(
+        "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 30s\n  timeout server 30s\n\
+         frontend f1\n  bind {f1}\n  default_backend b1\n\
+         backend b1\n  balance first\n  retries 1\n  option redispatch 1\n  option srvtcpka\n  srvtcpka-idle 11s\n  server s0 {dead}\n  server s1 {o1}\n",
+    );
+    let (mut child, _f) = start(&cfg, f1);
+    let (_, h_cnt, h_intvl) = host_defaults();
+    let c1 = request(f1);
+    assert_eq!(wait_socket_opts(&child, None, Some(o1)), (true, 11, h_cnt, h_intvl), "server after redispatch");
+    let _ = c1;
+    common::stop(&mut child);
+}
