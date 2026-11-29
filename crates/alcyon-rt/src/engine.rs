@@ -8590,6 +8590,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
         // Slots this pass freed go to the queue now, not on the next poll's timeout.
         self.wake_queued();
+        if crate::buf_wait::pending() {
+            self.wake_buffer_waiters();
+        }
         self.resume_cli_after_close();
         Ok(tasks_run)
     }
@@ -16299,7 +16302,7 @@ impl EngineDispatcher<'_> {
                 let no_tracked: [Option<(usize, StickKey)>; 3] = [None, None, None];
                 let tracked_sc = &no_tracked;
                 let sc = Some(ScCtx { proxies, tracked: &mut entry.sess.tracked_sc, stick: &stick, px_idx: px });
-                let run = |vars: &mut VarStore, log: Option<&mut dyn FnMut()>, sc: Option<ScCtx>| {
+                let run = |vars: &mut VarStore, tset: &mut Option<Box<crate::proxy::TimeoutsSet>>, t: &mut Timeouts, log: Option<&mut dyn FnMut()>, sc: Option<ScCtx>| {
                     run_res_rules(
                         rules,
                         &proxies[px].acls,
@@ -16314,6 +16317,7 @@ impl EngineDispatcher<'_> {
                         Some(ResWait { start, check: &mut check }),
                         sc,
                         log,
+                        Some((tset, t)),
                     )
                 };
                 let flow = if let Some(points) = do_log.as_deref_mut() {
@@ -16322,9 +16326,9 @@ impl EngineDispatcher<'_> {
                     // stream held at this rule.
                     let log_level = entry.sess.strm.log.log_level;
                     let mut log = || points.push(DoLogPoint::here(alcyon_config::ast::logging::LogProfileStepKind::HttpRes, res_uses_log_level, log_level));
-                    run(&mut entry.sess.strm.vars, Some(&mut log), sc)
+                    run(&mut entry.sess.strm.vars, &mut entry.sess.strm.timeouts_set, &mut entry.sess.timeouts, Some(&mut log), sc)
                 } else {
-                    run(&mut entry.sess.strm.vars, None, sc)
+                    run(&mut entry.sess.strm.vars, &mut entry.sess.strm.timeouts_set, &mut entry.sess.timeouts, None, sc)
                 };
                 match flow {
                     Err(stop) => {
@@ -21153,6 +21157,10 @@ enum ResRule<'a> {
     SetLogLevel(i8),
     /// `set-nice <n>`: the caller sets the session task's nice when the list is done.
     SetNice(i16),
+    /// `set-timeout <type> <time|expr>`: the type's name, the value's text, the value as an
+    /// expression (`rc.expr`); `run_res_rules_in` applies it to the stream's timeouts when
+    /// it fires (`stream_set_timeout`).
+    SetTimeout(&'a str, &'a str, Option<&'a Expr>),
     /// `http-after-response sc-inc-gpc0[<sc>]`, `sc-inc-gpc1[<sc>]` and `sc-inc-gpc(<idx>,<sc>)`:
     /// the counter bumped once the response is out (forwarded, or made locally by the proxy).
     ScInc { sc: u8, which: Gpc },
@@ -21203,6 +21211,9 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
+            alcyon_config::HttpResAction::SetTimeout { timeout_type, timeout_val } => {
+                return ResRule::SetTimeout(timeout_type.as_str(), timeout_val.as_str(), rc.expr.as_ref())
+            }
             alcyon_config::HttpResAction::DoLog => return ResRule::DoLog,
             alcyon_config::HttpResAction::ScIncGpc0 { sc } => return ResRule::ScIncGpc0(*sc),
             alcyon_config::HttpResAction::ScIncGpc1 { sc } => return ResRule::ScIncGpc1(*sc),
@@ -21913,6 +21924,34 @@ fn res_add(h: &mut alcyon_proto::htx::HtxSlice<'_>, name: &str, value: &str) -> 
 /// The response capture slots a rule list writes, with their lengths ([`run_res_rules`]).
 type ResCaps<'x> = Option<(&'x mut Vec<Option<Vec<u8>>>, &'x [(String, usize)])>;
 
+/// `stream_set_timeout` (src/stream.c): what a fired `set-timeout` rule does to the stream --
+/// the same update the `http-request` rule makes to `sess`: the stream runs on the value from
+/// here (client, server and connect), `timeouts_set` records what the rule set for the next
+/// stream to start from, and `cur_*_timeout` reports it. The `Box` is built on the first
+/// `set-timeout` that fires on the stream, not on streams that have none.
+fn apply_stream_set_timeout(
+    timeouts_set: &mut Option<Box<crate::proxy::TimeoutsSet>>,
+    timeouts: &mut Timeouts,
+    kind: TimeoutKind,
+    ms: u32,
+) {
+    let before = *timeouts;
+    timeouts_set.get_or_insert_with(|| Box::new(crate::proxy::TimeoutsSet { ms: [0; 6], before })).ms[kind as usize] = ms;
+    match kind {
+        TimeoutKind::Client => timeouts.client = ms,
+        TimeoutKind::Server => timeouts.server = ms,
+        TimeoutKind::Connect => timeouts.connect = ms,
+        // Queue and tunnel are read from `timeouts_set` when the request is queued
+        // (`TcpSession::queue_ms`) and while it is a tunnel (`TcpSession::tunnel_ms`); so is
+        // the tarpit.
+        TimeoutKind::Queue | TimeoutKind::Tunnel | TimeoutKind::Tarpit => {}
+    }
+    if let Some(mut t) = CURRENT_TIMEOUTS.get() {
+        t.cur[kind as usize] = ms;
+        CURRENT_TIMEOUTS.set(Some(t));
+    }
+}
+
 /// Runs one rule list (`http_res_get_intercept_rule`): each rule whose condition holds,
 /// until `allow` ends the list or an action stops the response. Every list starts in
 /// strict mode, and a `strict-mode off` in it lasts to its end only.
@@ -21922,7 +21961,9 @@ type ResCaps<'x> = Option<(&'x mut Vec<Option<Vec<u8>>>, &'x [(String, usize)])>
 /// caller, once the list is done) read what it wrote.
 ///
 /// The rules see the proxy's ACLs (`when(acl,<name>)`) in `ctx`, which is the caller's again
-/// when they are done.
+/// when they are done. `timeouts` is the stream's `timeouts_set` and its session timeouts,
+/// for a fired `set-timeout` (`stream_set_timeout`, src/stream.c): `None` for the
+/// `http-after-response` lists, which carry no `set-timeout`.
 #[allow(clippy::too_many_arguments)]
 fn run_res_rules<'a, 'c>(
     rules: impl Iterator<Item = (ResRule<'a>, Option<&'a crate::rule_compiled::Cond>, u32)>,
@@ -21938,10 +21979,11 @@ fn run_res_rules<'a, 'c>(
     wait: Option<ResWait<'_>>,
     sc: Option<ScCtx<'_>>,
     do_log: Option<&mut dyn FnMut()>,
+    timeouts: Option<(&mut Option<Box<crate::proxy::TimeoutsSet>>, &mut Timeouts)>,
 ) -> Result<Option<usize>, ResStop> {
     // In place, not a copy of the context per rule (S7).
     let prev = ctx.acls.replace(acls);
-    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, proxies, tracked, vars, wait, sc, do_log);
+    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, proxies, tracked, vars, wait, sc, do_log, timeouts);
     ctx.acls = prev;
     flow
 }
@@ -21961,6 +22003,7 @@ fn run_res_rules_in<'a>(
     mut wait: Option<ResWait<'_>>,
     mut sc: Option<ScCtx<'_>>,
     mut do_log: Option<&mut dyn FnMut()>,
+    mut timeouts: Option<(&mut Option<Box<crate::proxy::TimeoutsSet>>, &mut Timeouts)>,
 ) -> Result<Option<usize>, ResStop> {
     let (status, status_msg) = head;
     STRICT_MODE.set(true);
@@ -22005,6 +22048,27 @@ fn run_res_rules_in<'a>(
                 // The caller sets the task's nice once the list is done; nothing in the
                 // list reads it, so the order does not show.
                 PENDING_NICE.set(Some(n));
+                continue;
+            }
+            ResRule::SetTimeout(timeout_type, timeout_val, expr) => {
+                let Some((timeouts_set, timeouts)) = timeouts.as_mut() else { continue };
+                // `http_action_set_timeout` (src/http_act.c): the value is the expression
+                // if one, cast to an integer of milliseconds and truncated to 32 bits, else
+                // the time as written; `stream_set_timeout` then runs the stream on it from
+                // here -- a `server` one governs reading the rest of the body now.
+                let ms = match expr.and_then(|e| e.eval_sample(registry, ctx)) {
+                    Some(Sample::Sint(n)) => n as u32,
+                    Some(Sample::Str(ref s)) => str_to_sint(s) as u32,
+                    _ => parse_timeout_val(timeout_val),
+                };
+                // 0 is applied too (no timeout) for client, server and connect; for queue,
+                // tunnel and tarpit `timeouts_set` holds 0 for "not set", so 0 leaves those
+                // as they were.
+                if let Some(kind) = TimeoutKind::from_name(timeout_type)
+                    .filter(|k| ms != 0 || matches!(k, TimeoutKind::Client | TimeoutKind::Server | TimeoutKind::Connect))
+                {
+                    apply_stream_set_timeout(*timeouts_set, *timeouts, kind, ms);
+                }
                 continue;
             }
             ResRule::ScInc { sc, which } => {
@@ -22171,7 +22235,8 @@ fn eval_after_res_rules<'c>(
         // `http-after-response capture` writes the frontend's slots, whichever proxy the rule is in.
         let fe_slots = &proxies[fe_idx].res_capture_slots;
         let caps = res_caps.as_deref_mut().filter(|_| !fe_slots.is_empty()).map(|c| (c, &fe_slots[..]));
-        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, proxies, tracked, vars, None, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()))?;
+        // `http-after-response` carries no `set-timeout`, so no stream timeouts.
+        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, proxies, tracked, vars, None, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()), None)?;
     }
     Ok(())
 }
@@ -23912,10 +23977,10 @@ fn buf_wait_enter(entry: &mut SessionEntry, session_idx: u32) -> bool {
     }
     if crate::buf_wait::enter(entry.task, session_idx, class, front) {
         entry.buf_wait.enqueued(class);
-        // A buffer given back on this thread after the refusal, before the stream was queued
-        // (the stream's own empty request buffer, released as it waits for a TLS read: S6b)
-        // was offered to nobody: it is the waiter's now.
-        if crate::buf::cached_standard() > 0 {
+        // A buffer given back on this thread after the refusal, or moved onto the pool's shelf by
+        // another thread before this stream was queued (`shelved` saw no waiter yet, or
+        // `BuffersShelved` ran while the queue was empty), is the waiter's now.
+        if crate::buf::cached_standard() > 0 || crate::buf::shelved_standard() > 0 {
             crate::buf_wait::reoffer();
         }
         false
@@ -23970,6 +24035,36 @@ mod unpublished_tests {
             buf_wait: Default::default(),
             parked: false,
         }
+    }
+
+    #[test]
+    fn waiter_queued_while_buffer_already_shelved_is_offered() {
+        crate::buf::set_buffers_limit(1000);
+        alcyon_alloc::drain_local_pools();
+        // Another thread moves a buffer onto the shelf before this thread's stream queues.
+        let moved = std::thread::spawn(|| {
+            drop(crate::buf::Buf::standard());
+            crate::buf::shelve_standard()
+        })
+        .join()
+        .expect("helper thread");
+        assert!(moved >= 1 && crate::buf::shelved_standard() >= 1, "expected buffer on shelf");
+        assert_eq!(crate::buf::cached_standard(), 0, "local cache must be empty");
+
+        let mut e = entry(0);
+        e.task = TaskRef(1);
+        crate::buf_wait::want(crate::buf_wait::Class::MuxRx);
+        assert!(!buf_wait_enter(&mut e, 0));
+        assert!(e.buf_wait.queued());
+        let pending = crate::buf_wait::pending();
+        while crate::buf_wait::next_offered().is_some() {}
+        crate::buf_wait::leave(0);
+        while crate::buf::shelved_standard() > 0 {
+            let _ = crate::buf::Buf::standard();
+        }
+        alcyon_alloc::drain_local_pools();
+        crate::buf::set_buffers_limit(0);
+        assert!(pending, "a buffer already on the shelf when buf_wait_enter queues must offer a wakeup");
     }
 
     /// `force-be-switch` overrides an unpublished target (`be_is_eligible` and

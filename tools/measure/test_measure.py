@@ -290,7 +290,7 @@ while True:
                     except OSError:
                         pass
 
-    def run_insreq(self, out, bench):
+    def run_insreq(self, out, bench, cpus=None):
         """insreq.sh with small N and rounds, bounded at 30 s; the fake stand-in proxy is
         its proxy binary. A hang is a failure: that is the T639 defect."""
         here = os.path.dirname(os.path.abspath(__file__))
@@ -304,7 +304,7 @@ while True:
         # Three CPUs (proxy, client, backend) even on a host with fewer: a short list leaves
         # `taskset -c ""` to fail, and the test would pass on that failure, not on the fix.
         n = os.cpu_count() or 1
-        env["ALCYON_MEASURE_CPUS"] = ",".join(str(i % n) for i in range(3))
+        env["ALCYON_MEASURE_CPUS"] = cpus or ",".join(str(i % n) for i in range(3))
         p = subprocess.Popen([os.path.join(here, "insreq.sh"), "t", fake,
                               os.path.join(here, "scenarios", "keepalive.body"), "ab1", "1", "1", out],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -340,6 +340,23 @@ while True:
         self.assertNotEqual(rc, 0)
         self.assertIn("backend did not start", output)
         self.assertIn(bench, output)
+
+    def test_cpus_the_host_does_not_have_fail_with_the_cpu_list(self):
+        # 11-29: slot B is CPUs 12-14; on a 12-CPU host (beatrice) `taskset -c 14` failed, the
+        # backend never ran, and the error blamed the backend ("backend did not start"), so a
+        # model read it as a broken bench and moved on unmeasured. Name the CPUs instead.
+        n = os.cpu_count() or 1
+        cpus = f"{n},{n + 1},{n + 2}"
+        with tempfile.TemporaryDirectory() as out:
+            bench = os.path.join(out, "not-a-backend")
+            with open(bench, "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(bench, 0o755)
+            rc, output = self.run_insreq(out, bench, cpus)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("not on this host", output)
+        self.assertIn(cpus, output)
+        self.assertNotIn("backend did not start", output)
 
 
 if __name__ == "__main__":
@@ -459,6 +476,15 @@ class TestInsreqGateRef(unittest.TestCase):
         self.assertEqual(default_budget({"ALCYON_INSREQ_BUDGET": "0.1"}), 0.1)
         with self.assertRaises(SystemExit):
             default_budget({"ALCYON_INSREQ_BUDGET": "a lot"})
+
+    def test_slot_b_cpus_come_from_the_environment_on_a_smaller_host(self):
+        # 11-29: beatrice has CPUs 0-11, slot B's 12-14 do not exist there; the queue host sets
+        # ALCYON_SLOT_B_CPUS to three it has. Unset, slot B stays 12-14 (node 1 on the main host).
+        from insreq_gate import slot_b_cpus
+        self.assertEqual(slot_b_cpus({}), "12,13,14")
+        self.assertEqual(slot_b_cpus({"ALCYON_SLOT_B_CPUS": "9,10,11"}), "9,10,11")
+        with self.assertRaises(SystemExit):
+            slot_b_cpus({"ALCYON_SLOT_B_CPUS": "9,10"})
 
     def test_judge_is_the_rise_in_percent(self):
         from insreq_gate import judge

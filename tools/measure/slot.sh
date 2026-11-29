@@ -8,7 +8,7 @@
 #
 #   tools/measure/slot.sh [--wait] -- <cmd> [args...]
 #
-#   B  /tmp/alcyon-load-n1.lock  CPUs 12,13,14  (node 1)
+#   B  /tmp/alcyon-load-n1.lock  CPUs 12,13,14  (node 1; ALCYON_SLOT_B_CPUS on a smaller host)
 #   C  /tmp/alcyon-load-n2.lock  CPUs 20,21,22  (node 2; load on 16-23)
 #   D  /tmp/alcyon-load-n3.lock  CPUs 28,29,30  (node 3, shared with another project; only
 #                                              when ALCYON_MEASURE_SLOT_D=1)
@@ -22,7 +22,7 @@ WAIT=0
 [ "${1:-}" = -- ] && shift
 [ $# -ge 1 ] || { sed -n '5,19p' "$0"; exit 2; }
 D=${ALCYON_SLOT_LOCK_DIR:-/tmp}
-SLOTS="B:$D/alcyon-load-n1.lock:12,13,14 C:$D/alcyon-load-n2.lock:20,21,22"
+SLOTS="B:$D/alcyon-load-n1.lock:${ALCYON_SLOT_B_CPUS:-12,13,14} C:$D/alcyon-load-n2.lock:20,21,22"
 [ "${ALCYON_MEASURE_SLOT_D:-}" = 1 ] && SLOTS="$SLOTS D:$D/alcyon-load-n3.lock:28,29,30"
 while :; do
   for s in $SLOTS; do
