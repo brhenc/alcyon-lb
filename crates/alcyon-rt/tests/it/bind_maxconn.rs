@@ -175,3 +175,65 @@ fn bind_maxconn_config_parsing() {
     let (listened, _out) = config_run(&cfg("abc"), addr);
     assert!(listened, "maxconn abc (atol 0) should be accepted");
 }
+
+/// Review: the bind's `maxconn` counts the connections of the bind's listener, and under
+/// `thread-groups 1` HAProxy has one listener per bind whatever `nbthread` is (measured: one
+/// listening socket; with the default thread groups this host gets 8 sockets, one per
+/// group, each counting on its own). So with all threads in one group, a `maxconn 1` bind
+/// serves no second connection while one is open, though the kernel spreads connections
+/// over every socket of the address. Two waiting connections, not more: the bind's
+/// `maxconn 1` is also its `listen()` backlog, and the kernel drops the SYNs past it, so a
+/// third `connect` stalls for a SYN retry (1 s) on HAProxy.
+#[test]
+fn bind_maxconn_counts_the_listener_of_a_thread_group() {
+    let p1 = common::reserve_addr();
+    let cfg = format!(
+        "global\n  thread-groups 1\n{DEFS}frontend f\n  bind {p1} maxconn 1\n\
+         \x20 http-request return status 200 content-type text/plain string ok\n"
+    );
+    let mut f = NamedTempFile::new().expect("tmp");
+    f.write_all(cfg.as_bytes()).expect("cfg");
+    let mut child = Command::new(bin())
+        .arg("-f")
+        .arg(f.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(common::Alcyon)
+        .expect("spawn");
+    assert!(common::wait_listening(p1), "p1 never listened");
+    // `wait_listening` may have taken the slot with its probe; let it close.
+    thread::sleep(Duration::from_millis(300));
+
+    let mut c1 = connect(p1);
+    send(&mut c1, "GET /1 ");
+    thread::sleep(Duration::from_millis(300));
+
+    let mut others: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut c = connect(p1);
+            send(&mut c, "GET /2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            c
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(250));
+    let mut answered = 0;
+    for c in &mut others {
+        c.set_nonblocking(true).expect("nonblocking");
+        let mut buf = [0u8; 64];
+        if matches!(c.read(&mut buf), Ok(n) if n > 0) {
+            answered += 1;
+        }
+    }
+    assert_eq!(answered, 0, "{answered} of 2 connections were served while c1 held the only slot");
+
+    // c1 closes: the pending connections are then served one at a time.
+    drop(c1);
+    let c = &mut others[0];
+    c.set_nonblocking(false).expect("blocking");
+    c.set_read_timeout(Some(Duration::from_secs(2))).expect("read timeout");
+    assert!(read_all(c).starts_with("HTTP/1.1 200"), "first pending connection not served after c1 closed");
+
+    common::stop(&mut child);
+    let _ = f;
+}
