@@ -4070,13 +4070,10 @@ impl TcpSession {
                 if self.flags.has(sess_flags::H2_UPGRADE_DISABLED)
                     && !(self.client_proto == ClientProto::H2 || self.cli_xprt.alpn() == Some(b"h2".as_slice()))
                 {
+                    // Refused as a bad request is, so that it is logged as HAProxy logs it
+                    // (`405`, `PR--`, `<BADREQ>`): the engine answers with the 405 page.
                     self.strm.log.first_byte_now();
-                    self.req.clear();
-                    if let Some(page) = crate::engine::builtin_error_page(405) {
-                        self.send_before_close(page);
-                    }
-                    self.cli_state = ScState::Closed;
-                    self.ending.get_or_insert(Ending::Error);
+                    self.fail_request(405);
                     changed = true;
                 } else {
                     // The preface is the first request byte of the connection (t_idle, %Ti,

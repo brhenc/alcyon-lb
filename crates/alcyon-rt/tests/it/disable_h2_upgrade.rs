@@ -236,3 +236,45 @@ fn listen_no_option_re_enables_upgrade() {
     assert_h2(exchange(port, H2_PREFACE));
     common::stop(&mut child);
 }
+
+/// The refused preface is logged as a bad request, as 3.5-dev11 logs it:
+/// `f f/<NOSRV> -1/-1/-1/-1/<Ta> 405 0 - - PR-- ... "<BADREQ>"`.
+#[test]
+fn refused_preface_is_logged_as_badreq() {
+    let port = common::reserve_port();
+    let dir = std::env::temp_dir().join(format!("alcyon_h2upgrade_log_{}_{port}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let cfgf = dir.join("c.cfg");
+    let cfg = format!(
+        "global\n  thread-groups 1\n  log stderr format raw local0\n\
+         defaults\n  mode http\n  log global\n  option httplog\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n\
+         frontend f\n  bind 127.0.0.1:{port}\n  option disable-h2-upgrade\n\
+         http-request return status 200 content-type text/plain string ok\n"
+    );
+    std::fs::write(&cfgf, cfg).expect("write config");
+    let mut child = Command::new(bin())
+        .arg("-db")
+        .arg("-f")
+        .arg(&cfgf)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(common::Alcyon)
+        .expect("spawn");
+    assert!(common::wait_listening(format!("127.0.0.1:{port}").parse().unwrap()), "never listened");
+    assert_405(exchange(port, H2_PREFACE));
+    std::thread::sleep(Duration::from_millis(200));
+    common::stop(&mut child);
+    let mut err = String::new();
+    child.0.stderr.take().expect("stderr").read_to_string(&mut err).expect("read stderr");
+    // The readiness probe of `wait_listening` may log a line of its own (`400 CR--` on the
+    // oracle): the preface's line is the one with the 405.
+    let line = err
+        .lines()
+        .find(|l| l.contains(" f f/<NOSRV> ") && l.contains(" 405 "))
+        .unwrap_or_else(|| panic!("no 405 log line: {err}"));
+    assert!(line.contains(" -1/-1/-1/-1/"), "timers: {line}");
+    assert!(line.contains(" 405 0 - - PR-- "), "status and termination state: {line}");
+    assert!(line.ends_with("\"<BADREQ>\""), "request: {line}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

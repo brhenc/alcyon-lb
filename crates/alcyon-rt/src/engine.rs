@@ -21960,7 +21960,7 @@ fn copy_page(page: &[u8]) -> Vec<u8> {
     v
 }
 
-pub(crate) fn builtin_error_page(status: u16) -> Option<&'static [u8]> {
+fn builtin_error_page(status: u16) -> Option<&'static [u8]> {
     BUILTIN_ERROR_PAGES
         .iter()
         .find(|(code, _)| *code == status)
