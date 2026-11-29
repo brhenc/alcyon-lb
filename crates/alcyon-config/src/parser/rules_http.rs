@@ -1604,6 +1604,46 @@ fn parse_http_res_rule_at(
     } else if act_str == "set-nice" {
         let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token)?;
         rules.push(HttpResRule { action: HttpResAction::SetNice(nice), cond, line: 0 });
+    } else if act_str == "set-timeout" {
+        // `parse_http_set_timeout` (src/http_act.c), shared with `http-request`. Which side
+        // the proxy has is checked by the caller, which knows the section
+        // ([`set_timeout_sides_res`]).
+        if tokens.len() < 4 {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                "error detected while parsing 'http-response set-timeout' rule : expects exactly 2 arguments.",
+            ));
+        }
+        let timeout_type = tokens[2].text.clone();
+        if !matches!(timeout_type.as_str(), "client" | "connect" | "queue" | "server" | "tarpit" | "tunnel") {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!(
+                    "error detected while parsing 'http-response set-timeout' rule : 'set-timeout' rule supports 'client'/'connect'/'queue'/'server'/'tarpit'/'tunnel' (got '{timeout_type}')."
+                ),
+            ));
+        }
+        // One value; what follows it is the condition or nothing.
+        let timeout_val = tokens.get(3).filter(|t| t.text != "if" && t.text != "unless").map_or_else(String::new, |t| t.text.clone());
+        let cond_at = if timeout_val.is_empty() { 3 } else { 4 };
+        if parse_time_ms(&timeout_val) == Ok(0) {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("error detected while parsing 'http-response set-timeout' rule : null value is not valid for a 'set-timeout {timeout_type}' rule."),
+            ));
+        }
+        let cond = expect_cond_in("http-response", tokens, cond_at, act_token)?;
+        rules.push(HttpResRule {
+            action: HttpResAction::SetTimeout {
+                timeout_type,
+                timeout_val,
+            },
+            cond,
+            line: 0,
+        });
     } else if act_str.starts_with("track-sc") {
         // `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`: `HAProxy` registers
         // the action by prefix, so any number of digits is read; an out-of-range one is
@@ -2173,6 +2213,24 @@ pub(crate) fn set_timeout_sides(rules: &[HttpReqRule], kw: &Token, name: &str, h
         kw.line,
         kw.col,
         format!("error detected while parsing 'http-request set-timeout' rule : '{name}' has no {missing} capability."),
+    ))
+}
+
+/// The same capability check for `http-response set-timeout` (`parse_http_set_timeout`
+/// serves both rule lists): a `client` needs a frontend, the rest a backend.
+pub(crate) fn set_timeout_sides_res(rules: &[HttpResRule], kw: &Token, name: &str, has_fe: bool, has_be: bool) -> Result<(), ConfigError> {
+    let Some(HttpResRule { action: HttpResAction::SetTimeout { timeout_type, .. }, .. }) = rules.last() else {
+        return Ok(());
+    };
+    let missing = match timeout_type.as_str() {
+        "server" | "connect" | "queue" | "tunnel" if !has_be => "backend",
+        "client" if !has_fe => "frontend",
+        _ => return Ok(()),
+    };
+    Err(ConfigError::new(
+        kw.line,
+        kw.col,
+        format!("error detected while parsing 'http-response set-timeout' rule : '{name}' has no {missing} capability."),
     ))
 }
 

@@ -640,7 +640,12 @@ pub(crate) fn parse_frontend_directive(
             "frontend",
             &fe.name,
         ),
-        "http-response" => in_section(parse_http_res_rule(&mut fe.http_res_rules, tokens, kw), "frontend", &fe.name),
+        "http-response" => in_section(
+            parse_http_res_rule(&mut fe.http_res_rules, tokens, kw)
+                .and_then(|()| set_timeout_sides_res(&fe.http_res_rules, kw, &fe.name, true, false)),
+            "frontend",
+            &fe.name,
+        ),
         "http-after-response" => {
             in_section(parse_http_after_res_rule(&mut fe.http_after_res_rules, tokens, kw), "frontend", &fe.name)
         }
@@ -850,7 +855,12 @@ pub(crate) fn parse_backend_directive(
             "backend",
             &be.name,
         ),
-        "http-response" => in_section(parse_http_res_rule(&mut be.http_res_rules, tokens, kw), "backend", &be.name),
+        "http-response" => in_section(
+            parse_http_res_rule(&mut be.http_res_rules, tokens, kw)
+                .and_then(|()| set_timeout_sides_res(&be.http_res_rules, kw, &be.name, false, true)),
+            "backend",
+            &be.name,
+        ),
         "http-after-response" => {
             in_section(parse_http_after_res_rule(&mut be.http_after_res_rules, tokens, kw), "backend", &be.name)
         }
