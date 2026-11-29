@@ -370,7 +370,7 @@ fn the_parser_checks_use_server_and_force_be_switch_as_haproxy_does() {
         ("", "use-server s1", "'use-server' requires either 'if' or 'unless' followed by a condition."),
         ("", "use-server", "'use-server' expects a server name."),
         ("", "use-server s9 if TRUE", "backend 'b' : unable to find server 's9' referenced in a 'use-server' rule."),
-        ("", "use-server s%[req.hdr(x)] if TRUE", "log-format server name is not implemented"),
+        ("", "use-server s%[req.hdr(x)] if TRUE", ""),
         ("use-server s1 if TRUE", "", "frontend 'f' : unable to find server 's1' referenced in a 'use-server' rule."),
         ("force-be-switch", "", "'force-be-switch' requires either 'if' or 'unless' followed by a condition."),
         ("", "force-be-switch if TRUE", "force-be-switch"),

@@ -53,8 +53,13 @@ fn stat_header_matches_the_captured_haproxy_reference() {
         .expect("data/stats_csv_header.txt");
 
     let ours = stats_csv_header();
-    let a: Vec<&str> = ours.trim().trim_start_matches("# ").split(',').collect();
+    let a: Vec<&str> = ours.trim().trim_start_matches("# ").trim_end_matches(',').split(',').collect();
     let b: Vec<&str> = reference.trim().trim_start_matches("# ").trim_end_matches(',').split(',').collect();
+
+    assert!(
+        ours.trim_end().ends_with(','),
+        "the live HAProxy 3.5 header ends with a trailing comma (empty last column)"
+    );
 
     assert_eq!(
         a.len(),
