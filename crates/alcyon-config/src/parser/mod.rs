@@ -1414,7 +1414,6 @@ const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &[
 ///
 /// None of these appears in a reg-test that passed before T94.
 const OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[(&str, &str)] = &[
-    ("disable-h2-upgrade", "Alcyon would still accept HTTP/2 on this HTTP/1 listener"),
     (
         "allbackups",
         "Alcyon sends traffic to the first available backup server only, not to all of them",

@@ -114,10 +114,10 @@ pub fn set_raw(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: u
         let px = &proxies[p];
         let down_of = |v: u8| ServerStatus::from(v) == ServerStatus::Down;
         let (was_down, down) = (down_of(before), down_of(after));
-        let pc = px.txn_counters();
-        if let Some(c) = pc.srv.get(s) {
+        if let Some(c) = px.srv_counters(s) {
             c.state_changed(was_down, down);
         }
+        let pc = px.txn_counters();
         // The backend is down when no server of it is up; its own `lastchg`, `downtime` and
         // `chkdown` move when that flips (measured: `disable server` on the only server
         // turns the backend `DOWN`, `chkdown` 1).
