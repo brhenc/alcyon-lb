@@ -154,13 +154,15 @@ million steps on a real header is a pattern to rewrite.
 The plain pattern `^/(a+)+$`, with no PCRE-only feature, is not backtracking at all on Alcyon
 (it runs in `regex`, linear time) and gives the answer PCRE2 gives.
 
-## `use_backend` with a log-format name
+## `use_backend` and `use-server` with a log-format name
 
-`use_backend %[req.hdr(x)]` (a backend name built per request) is refused at load with
-`'use_backend' with a log-format backend name is not implemented by Alcyon`. HAProxy accepts
-it, skips the rule when the built name is no backend, and does not check the name at load.
-`use-server` with a log-format server name is refused the same way. Name the backends in
-`use_backend ... if` rules instead.
+No difference any more. `use_backend %[req.hdr(x)]` (a backend name built per request) works
+as in HAProxy: the rule is skipped when the built name is no backend, and the name is not
+checked at load (measured 11-28 against 3.5-dev11: `b1`, `b2`, an unknown name and no header
+pick the same backends on both). `use-server` with a log-format server name is implemented (the name is built per request and
+looked up by name): it picks a server that is found and up, skips the rule when the server is down
+or in maintenance, and breaks out of the rules — leaving the backend's load balancer to run —
+when the name renders to the empty string or names no server.
 
 ## Out of Milestone 1 scope: refused at load (T164)
 
@@ -322,6 +324,33 @@ limit: its listener is polled level-triggered and an accept loop drains the back
 which is what every measurement so far was made with. Set `tune.maxaccept 4` to get
 HAProxy's behaviour.
 
+## HTTP/1 header names keep their case; `tune.alcyon.h1-lowercase-headers on|off` (X5, decision D-E)
+
+HAProxy writes the name of every header it forwards on HTTP/1 in lower case, in both directions:
+the names it received and the ones a rule added. Alcyon writes each name in the case it came in
+(or the case the rule wrote it in). This is deliberate and is the default: lowercasing breaks
+software that matches header names by case, and some setups cannot work with it at all, for
+example ad serving that aggregates and serves responses from many different origin servers.
+
+Measured on 11-26 (HAProxy 3.5-dev11, Alcyon aaa48971), `frontend` with
+`http-request set-header X-Added-Req yes` and `http-response set-header X-Added-Resp yes`, the
+client sending `X-Client-Mixed`, the server answering `X-Backend-Mixed`:
+
+| where | HAProxy | Alcyon (default) | Alcyon, `tune.alcyon.h1-lowercase-headers on` |
+|---|---|---|---|
+| the server receives | `x-client-mixed`, `x-added-req` | `X-Client-Mixed`, `X-Added-Req` | `x-client-mixed`, `x-added-req` |
+| the client receives | `x-backend-mixed`, `x-added-resp` | `X-Backend-Mixed`, `X-Added-Resp` | `x-backend-mixed`, `x-added-resp` |
+
+- `tune.alcyon.h1-lowercase-headers on` (global, Alcyon-only; HAProxy refuses it as unknown)
+  writes every forwarded HTTP/1 header name in lower case, as HAProxy does. It is off when unset
+  and is meant only for a setup that depends on HAProxy's lower-case names.
+- `h1-case-adjust`, `h1-case-adjust-file` and `option h1-case-adjust-bogus-client|server` work as
+  in HAProxy and are applied on top of either mode: a name in the table is written in the
+  table's case (`h1_format_htx_hdr`, `crates/alcyon-proto/src/h1_encode.rs`).
+- Header values are not affected; only names.
+- Tests that compare HTTP/1 heads with HAProxy compare header names case-insensitively, or set
+  `tune.alcyon.h1-lowercase-headers on`.
+
 ## Chunked bodies: chunks are not merged (T302)
 
 Like HAProxy, Alcyon forwards a chunked body (either way) with each chunk-size line rewritten:
@@ -388,14 +417,15 @@ only its own option, with HAProxy's message for any other word. An unknown norma
 refused, as HAProxy does. Alcyon does not yet require `expose-experimental-directives` for
 `normalize-uri` (HAProxy 3.5 does).
 
-## `listen()` backlog: the `bind` option `maxconn` is refused (T360)
+## `listen()` backlog: the `bind` option `maxconn` (T360)
 
 The backlog of a bind follows HAProxy's `listener_backlog()`: the bind's `backlog`, else the
-proxy's `backlog` (frontend, listen or defaults), else the proxy's `maxconn` (the global one
-when the proxy sets none), else 1024, capped by `net.core.somaxconn`. The one step Alcyon does
-not have is the `bind` option `maxconn` (between the proxy's `backlog` and its `maxconn`
-in HAProxy): `bind ... maxconn N` is refused at load, as before. A socket handed over by a
-reload keeps the backlog it was bound with, as in HAProxy.
+proxy's `backlog` (frontend, listen or defaults), else the bind's `maxconn` (the `bind ... maxconn`
+keyword, between the proxy's `backlog` and its `maxconn`), else the proxy's `maxconn` (the global
+one when the proxy sets none), else 1024, capped by `net.core.somaxconn`. `bind ... maxconn N` is
+the listener's concurrent-connection cap (`0` is unlimited); a listener at its cap stops accepting
+until an active connection on that bind closes, without pausing the other binds of the same
+frontend. A socket handed over by a reload keeps the backlog it was bound with, as in HAProxy.
 
 ## `tune.alcyon.zero-buffers on|off`: an Alcyon-only global keyword (T437 5b)
 

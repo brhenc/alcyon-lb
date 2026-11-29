@@ -22,7 +22,7 @@ fn action(line: &str) -> HttpResAction {
 }
 
 fn redirect(location: &str, code: u16, cookie: Option<RedirectCookie>) -> HttpResAction {
-    HttpResAction::Redirect { location: location.to_string(), code, cookie }
+    HttpResAction::Redirect { location: location.to_string(), code, cookie, ignore_empty: false }
 }
 
 #[test]
@@ -48,6 +48,11 @@ fn the_location_forms_haproxy_accepts_are_accepted_with_their_values() {
         ("http-response redirect location /x set-cookie a=1 clear-cookie b", redirect("/x", 302, clear("b"))),
         ("http-response redirect location /x clear-cookie a set-cookie b=1", redirect("/x", 302, set("b=1"))),
         ("http-response redirect location /x unless { status 200 }", redirect("/x", 302, None)),
+        // `ignore-empty`: an empty location skips the rule (the flag is set, the redirect kept).
+        (
+            "http-response redirect location /x ignore-empty",
+            HttpResAction::Redirect { location: "/x".to_string(), code: 302, cookie: None, ignore_empty: true },
+        ),
     ] {
         assert_eq!(action(line), want, "{line}");
     }
@@ -72,8 +77,10 @@ fn the_lines_haproxy_refuses_are_refused_with_its_message() {
             "expects 'code', 'prefix', 'location', 'scheme', 'set-cookie', 'set-cookie-fmt', 'clear-cookie', 'drop-query', 'keep-query', 'ignore-empty' or 'append-slash' (was 'bogus').",
         ),
         ("http-response redirect location /x set-cookie-fmt", "missing argument for 'set-cookie-fmt'."),
-        // Accepted by HAProxy, not done by Alcyon: refused rather than ignored.
-        ("http-response redirect location /x ignore-empty", "not implemented"),
+        // `ignore-empty` with a `prefix`/`scheme` redirect is refused for the type, as
+        // without it.
+        ("http-response redirect prefix /p ignore-empty", "response only supports redirect type 'location'."),
+        ("http-response redirect scheme https ignore-empty", "response only supports redirect type 'location'."),
     ] {
         let err = parse_config(&cfg(line)).err().unwrap_or_else(|| panic!("{line}: accepted")).to_string();
         assert!(err.contains(message), "{line}: {err}");

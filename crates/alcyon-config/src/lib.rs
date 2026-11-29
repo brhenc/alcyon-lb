@@ -13,6 +13,7 @@
 
 pub mod ast;
 pub mod cond;
+pub mod default_path;
 pub mod env;
 pub mod error;
 pub mod lexer;
@@ -44,16 +45,19 @@ macro_rules! stderr_line {
 
 pub use ast::{
     AclCondition, AclRule, AclTerm, BackendSection, BalanceAlgorithm, Config, CookieConfig, DefaultsSection,
+    PersistRule,
     ErrorPageSource, Forwarded, ForwardedValue, FrontendSection, GlobalSection, GlobalSetVar, StatsAddr, StatsSocket,
     HashFunction, HashMethod, HashPreserveAffinity, HashType, UriHash,
     HeaderExp, HeadersBinOp, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction, RedirectCookie, RedirectKind, RedirectRule, DirectiveMessage,
-    HeaderCapture, RE_CONN_FAILED, RE_DISCONNECTED, RE_EARLY_ERROR, RE_JUNK_RESPONSE, RE_STATUSES, RE_STATUS_MASK, RE_TIMEOUT, LOG_OPT_ASAP, LOG_STEP_ACCEPT, LOG_STEP_REQUEST, LOG_STEP_CONNECT, LOG_STEP_RESPONSE, LOG_STEP_CLOSE, LOG_STEP_ALL, H1_ADJ_CLIENT, H1_ADJ_SERVER, H1_DROP_REQ_TRAILERS, H1_DROP_RES_TRAILERS, LOG_OPT_DONTLOG_NORMAL, LOG_OPT_SEPARATE_ERRORS, HttpResRule, HttpReuse, ListenSection, LogConfig, LogFormatSpec, LogFacility, LogLevel, LogSample, LogTarget, LogForwardBind, LogForwardHost, LogForwardSection, Mode, RingFormat, RingSection, RingServer, RingServerAddr, RetriesValue,
-    ObserveMode, OnErrorMode, SampleRef, SectionKind, Server, ServerSsl, SslVerify, BindClientAuth, BindVerify, X509ErrMask, x509_v_err_code, X509_V_ERR_MAX, StatsConfig, StatusCodeSet, TlsCryptoProvider, TlsRange, TlsVersion,
+    CookieCapture, HeaderCapture, RE_CONN_FAILED, RE_DISCONNECTED, RE_EARLY_ERROR, RE_JUNK_RESPONSE, RE_STATUSES, RE_STATUS_MASK, RE_TIMEOUT, LOG_OPT_ASAP, LOG_STEP_ACCEPT, LOG_STEP_REQUEST, LOG_STEP_CONNECT, LOG_STEP_RESPONSE, LOG_STEP_CLOSE, LOG_STEP_ALL, H1_ADJ_CLIENT, H1_ADJ_SERVER, H1_DROP_REQ_TRAILERS, H1_DROP_RES_TRAILERS, LOG_OPT_DONTLOG_NORMAL, LOG_OPT_SEPARATE_ERRORS, HttpResRule, HttpReuse, ListenSection, LogConfig, LogFormatSpec, LogFacility, LogLevel, LogSample, LogTarget, LogForwardBind, LogForwardHost, LogForwardSection, Mode, RingFormat, RingSection, RingServer, RingServerAddr, RetriesValue,
+    InitState, ObserveMode, OnErrorMode, SampleRef, SectionKind, Server, ServerSsl, SslVerify, BindClientAuth, BindVerify, X509ErrMask, x509_v_err_code, X509_V_ERR_MAX, StatsConfig, StatusCodeSet, TlsCryptoProvider, TlsRange, TlsVersion,
     StickRule, StickRuleType, StickTableConfigAst, TcpReqConnAction, TcpReqConnRule,
     TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule, TcpReqSessionAction, TcpReqSessionRule,
+    TcpCheckAction, TcpCheckExpectPattern, ResolvedTcpExpectPattern, ResolvedTcpStep,
     TimeoutConfig, UseBackendRule, UseServerRule, Userlist, UserlistUser,
 };
 pub use error::ConfigError;
+pub use default_path::{DefaultPath, DefaultPathMode, PathCtx, reset_path_ctx, resolve_path, set_path_ctx};
 pub use parser::parse_str;
 pub use parser::server::{parse_dynamic_server, DYNAMIC_SERVER_HELP_KEYWORDS};
 pub use parser::set_resolve_dontfail;

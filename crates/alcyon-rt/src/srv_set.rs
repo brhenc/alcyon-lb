@@ -177,6 +177,18 @@ struct ServerCells {
     /// [`ServerArrays`]) because `ServerArrays` sits inline in `Proxy`, whose size is
     /// bounded in `struct_sizes.rs`.
     md5sig: Option<Box<[Option<Arc<str>>]>>,
+    /// Each server's `redir <prefix>`, in `base` order: `GET`/`HEAD` requests to such a
+    /// server are a `302` to `<prefix><path>`, the server never contacted. Built once at
+    /// load and read plain; absent when no server of the backend has a prefix, so a backend
+    /// without redirects allocates nothing here. Lives in the `Arc`'d cells (not in
+    /// [`ServerArrays`]) because `ServerArrays` sits inline in `Proxy`, whose size is
+    /// bounded in `struct_sizes.rs`.
+    redir: Option<Box<[Option<Arc<str>>]>>,
+    /// Each server's `on-marked-*` bits, in `base` order: bit 0 is `on-marked-down
+    /// shutdown-sessions`, bit 1 `on-marked-up shutdown-backup-sessions`. Built once at load
+    /// and read when the server's state changes; absent when no server of the backend has
+    /// either, as `md5sig` is.
+    marked: Option<Box<[u8]>>,
     queue_max: OnceLock<Box<ServerQueueState>>,
     /// Per-base-slot rename cells, allocated lazily only when a re-used base slot is renamed.
     base_renames: OnceLock<Box<[BaseRename]>>,
@@ -314,8 +326,8 @@ pub struct ServerArrays {
     /// `tfo` per server, in `servers` order.
     server_tfo: Vec<bool>,
     server_send_proxy_v2: Vec<bool>,
-    /// `proxy-v2-options unique-id`, per server.
-    server_pp_unique_id: Vec<bool>,
+    /// `proxy-v2-options` (`PPV2_*` bits), per server.
+    server_pp_v2_options: Vec<u8>,
     server_backups: Vec<bool>,
     /// Each server's load-only "pointed to" flags, one byte per slot ([`NAME_REFD`],
     /// [`NON_PURGEABLE`]): a sample fetch's argument (`srv_is_up(be/s)` and the other `srv_*`),
@@ -407,7 +419,7 @@ pub struct ServerIdArrays {
     /// `srv_check_port` of a server with no check; empty when no server has one.
     server_check_ports: Vec<u16>,
     /// Each server's `addr` (`check addr`): empty when no server has one.
-    server_check_addrs: Vec<Option<std::net::IpAddr>>,
+    server_check_addrs: Vec<Option<std::net::SocketAddr>>,
     /// Each server's `socks4 <proxy>`: the connection goes to the proxy, which dials the
     /// server; empty when no server has a tunnel (kept off `Proxy`'s inline size,
     /// `struct_sizes.rs`).
@@ -430,6 +442,12 @@ pub struct ServerIdArrays {
     /// has none and the outer `None` means no server of the proxy does, so a proxy without
     /// the keyword pays nothing to look (read it with [`ServerSet::pp_tlv_fmts_at`]).
     server_pp_tlv_fmts: Option<Arc<Vec<Option<Arc<SrvPpv2Tlvs>>>>>,
+    /// Each server's port offset: `+N`/`-N` after the port of a `server` address (a
+    /// `SRV_F_MAPPORTS` server with a non-zero offset), `0` for a fixed port or no port.
+    /// The address itself keeps port 0 (it is the server's identity), so the offset lives
+    /// beside it, here off `Proxy`'s inline size (`struct_sizes.rs`); read it with
+    /// [`ServerSet::port_ofst_at`].
+    server_port_ofst: Vec<i32>,
 }
 
 impl Default for ServerArrays {
@@ -444,7 +462,7 @@ impl Default for ServerArrays {
             server_send_proxy: Vec::new(),
             server_tfo: Vec::new(),
             server_send_proxy_v2: Vec::new(),
-            server_pp_unique_id: Vec::new(),
+            server_pp_v2_options: Vec::new(),
             server_backups: Vec::new(),
             server_name_flags: Box::default(),
             server_maxconn: std::iter::empty().collect(),
@@ -491,10 +509,42 @@ impl ServerArrays {
                 queue: (0..n).map(|_| AtomicU32::new(0)).collect(),
             })
         });
+        // Each server's `redir` prefix, in `base` order; `None` when no server has one.
+        // `extras.redir` is sparse (server index, prefix), as `md5sig` above is.
+        let redir = (!extras.redir.is_empty()).then(|| {
+            let mut prefixes = vec![None; n];
+            for &(i, ref prefix) in &extras.redir {
+                if let Some(slot) = prefixes.get_mut(i as usize) {
+                    *slot = Some(Arc::from(prefix.as_ref()));
+                }
+            }
+            prefixes.into_boxed_slice()
+        });
+        // Each server's `on-marked-*` bits; `None` when no server of the backend keeps them.
+        let marked = servers
+            .iter()
+            .any(|s| s.on_marked_down_shutdown || s.on_marked_up_shutdown_backup)
+            .then(|| {
+                servers
+                    .iter()
+                    .map(|s| {
+                        let mut m = 0u8;
+                        if s.on_marked_down_shutdown {
+                            m |= 1;
+                        }
+                        if s.on_marked_up_shutdown_backup {
+                            m |= 2;
+                        }
+                        m
+                    })
+                    .collect()
+            });
         Self {
             cells: Arc::new(ServerCells {
                 base,
                 md5sig,
+                redir,
+                marked,
                 queue_max: queue_max.map(OnceLock::from).unwrap_or_default(),
                 base_renames: OnceLock::new(),
                 more: OnceLock::new(),
@@ -507,7 +557,7 @@ impl ServerArrays {
             server_send_proxy: servers.iter().map(|s| s.send_proxy).collect(),
             server_tfo: servers.iter().map(|s| s.tfo).collect(),
             server_send_proxy_v2: servers.iter().map(|s| s.send_proxy_v2).collect(),
-            server_pp_unique_id: servers.iter().map(|s| s.proxy_v2_unique_id).collect(),
+            server_pp_v2_options: servers.iter().map(|s| s.proxy_v2_options).collect(),
             server_backups: servers.iter().map(|s| s.backup).collect(),
             server_name_flags: Box::default(),
             server_maxconn: servers.iter().map(|s| s.maxconn).collect(),
@@ -617,7 +667,7 @@ impl ServerArrays {
         set_or_push(&mut self.server_send_proxy, slot, s.send_proxy);
         set_or_push(&mut self.server_tfo, slot, s.tfo);
         set_or_push(&mut self.server_send_proxy_v2, slot, s.send_proxy_v2);
-        set_or_push(&mut self.server_pp_unique_id, slot, s.proxy_v2_unique_id);
+        set_or_push(&mut self.server_pp_v2_options, slot, s.proxy_v2_options);
         set_or_push(&mut self.server_backups, slot, s.backup);
         if slot < self.server_name_flags.len() {
             self.server_name_flags[slot] = 0;
@@ -668,6 +718,7 @@ impl ServerIdArrays {
         cmaint: bool,
         ppv2_tlvs: Option<Arc<SrvPpv2Tlvs>>,
         mode_http: bool,
+        port_ofst: i32,
     ) {
         if self.slot_names.is_empty() {
             self.slot_names = (0..old_len)
@@ -711,6 +762,7 @@ impl ServerIdArrays {
         let pool = pool_cfg(s, mode_http);
         set_or_push_sparse(&mut self.server_pool, slot, pool, SrvPoolCfg::DEFAULT, pool != SrvPoolCfg::DEFAULT);
         set_or_push_sparse(&mut self.server_restored, slot, None, None, false);
+        set_or_push_sparse(&mut self.server_port_ofst, slot, port_ofst, 0, port_ofst != 0);
         if ppv2_tlvs.is_some() || self.server_pp_tlv_fmts.is_some() {
             let new_len = old_len.max(slot + 1);
             let vec = Arc::make_mut(self.server_pp_tlv_fmts.get_or_insert_with(|| Arc::new(vec![None; new_len])));
@@ -743,6 +795,19 @@ impl ServerIdArrays {
             server_pool: pool_cfgs(servers, mode_http),
             server_restored: Vec::new(),
             server_pp_tlv_fmts: pp_tlv_fmts(servers.len(), extras),
+            // `extras.port_ofst` is sparse (server index, offset); the set keeps one per
+            // server, or none when no server of the section has an offset.
+            server_port_ofst: if extras.port_ofst.is_empty() {
+                Vec::new()
+            } else {
+                let mut ofst = vec![0; servers.len()];
+                for &(i, o) in &extras.port_ofst {
+                    if let Some(slot) = ofst.get_mut(i as usize) {
+                        *slot = o;
+                    }
+                }
+                ofst
+            },
         }
     }
 }
@@ -792,10 +857,17 @@ fn pool_cfgs(servers: &[alcyon_config::Server], mode_http: bool) -> Vec<SrvPoolC
 
 #[allow(clippy::too_many_lines)] // a field-by-field mirror of the section
 /// The state a server starts in: `disabled` is maintenance, which the CLI's `enable
-/// server` ends.
+/// server` ends; `init-state down` and `fully-down` take no traffic until a check raises
+/// them (`srv_set_init_state` leaves them `SRV_ST_STOPPED`); the rest take it.
 fn initial_status(s: &alcyon_config::Server, unresolved: bool) -> u8 {
     // A server whose name did not resolve (`init-addr none`) has no address to send to.
-    if s.disabled || unresolved { ServerStatus::Maint as u8 } else { ServerStatus::Up as u8 }
+    if s.disabled || unresolved {
+        ServerStatus::Maint as u8
+    } else if matches!(s.init_state, alcyon_config::InitState::Down | alcyon_config::InitState::FullyDown) {
+        ServerStatus::Down as u8
+    } else {
+        ServerStatus::Up as u8
+    }
 }
 
 /// The ids of the servers for [`Proxy::server_puids`]: empty when none asked for one.
@@ -858,7 +930,7 @@ fn server_check_ports(servers: &[alcyon_config::ast::Server]) -> Vec<u16> {
     servers.iter().map(|s| s.check_port.unwrap_or(0)).collect()
 }
 
-fn server_check_addrs(servers: &[alcyon_config::ast::Server]) -> Vec<Option<std::net::IpAddr>> {
+fn server_check_addrs(servers: &[alcyon_config::ast::Server]) -> Vec<Option<std::net::SocketAddr>> {
     if servers.iter().all(|s| s.check_addr().is_none()) {
         return Vec::new();
     }
@@ -954,6 +1026,7 @@ fn build_check_config(s: &alcyon_config::ast::Server, check_timeout: Option<Dura
     cfg.check_port = s.check_port;
     cfg.check_addr = s.check_addr();
     cfg.h2 = s.check_proto.map_or(s.proto_h2, |p| p == "h2");
+    cfg.init_state = s.init_state;
     cfg.fastinter_ms = s.fastinter_ms();
     cfg.downinter_ms = s.downinter_ms();
     if let Some(fall) = s.fall {
@@ -1140,7 +1213,7 @@ impl Proxy {
         self.ids.srv.server_check_ports.get(idx).copied().unwrap_or(0)
     }
 
-    pub fn server_check_addr(&self, idx: usize) -> Option<std::net::IpAddr> {
+    pub fn server_check_addr(&self, idx: usize) -> Option<std::net::SocketAddr> {
         self.ids.srv.server_check_addrs.get(idx).copied().flatten()
     }
 
@@ -1474,6 +1547,14 @@ impl<'a> ServerSet<'a> {
         self.0.srv.server_backups.get(i).copied().unwrap_or(false)
     }
 
+    /// Slot `i`'s `on-marked-*` bits: 0 when it has neither keyword (or the backend keeps no
+    /// array of them).
+    #[inline]
+    #[must_use]
+    pub fn marked_at(&self, i: usize) -> u8 {
+        self.0.srv.cells.marked.as_deref().and_then(|m| m.get(i)).copied().unwrap_or(0)
+    }
+
     /// The name in slot `i`, whether or not a server is in it (the log line and the messages
     /// name the server a stream holds by its slot).
     #[inline]
@@ -1551,6 +1632,21 @@ impl<'a> ServerSet<'a> {
         self.0.srv.server_cookies.get(i).and_then(Option::as_deref)
     }
 
+    /// Slot `i`'s redirect prefix (`server ... redir <prefix>`), `None` for a server without
+    /// one. By slot, not by address: only the picked server's slot carries its prefix. For a
+    /// backend whose servers have no prefix the lookup touches only the empty `Option`.
+    #[inline]
+    #[must_use]
+    pub fn redir_at(&self, i: usize) -> Option<&'a str> {
+        self.0
+            .srv
+            .cells
+            .redir
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(Option::as_deref)
+    }
+
     /// Whether slot `i` sends a PROXY protocol v1 header.
     #[must_use]
     pub fn send_proxy_at(&self, i: usize) -> bool {
@@ -1575,10 +1671,17 @@ impl<'a> ServerSet<'a> {
         self.0.ids.srv.server_check_via_socks4.get(i).copied().unwrap_or(false)
     }
 
-    /// Whether slot `i`'s PROXY v2 header carries the unique id.
+    /// Slot `i`'s `proxy-v2-options` (`alcyon_config::ast::server::PPV2_*` bits).
     #[must_use]
-    pub fn pp_unique_id_at(&self, i: usize) -> bool {
-        self.0.srv.server_pp_unique_id.get(i).copied().unwrap_or(false)
+    pub fn pp_v2_options_at(&self, i: usize) -> u8 {
+        self.0.srv.server_pp_v2_options.get(i).copied().unwrap_or(0)
+    }
+
+    /// Slot `i`'s port offset: a `server` address written `:+N` or `:-N` connects to the
+    /// client's destination port plus this; `0` for a fixed port or no port.
+    #[must_use]
+    pub fn port_ofst_at(&self, i: usize) -> i32 {
+        self.0.ids.srv.server_port_ofst.get(i).copied().unwrap_or(0)
     }
 
     /// Slot `i`'s `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` TLVs, in send order, `None` when
@@ -1725,6 +1828,14 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn find(&self, name: &str) -> Option<Srv<'a>> {
         self.live().find(|s| s.name() == name)
+    }
+
+    /// The slot of the server called `name`, `None` when no live server has that name. A linear
+    /// scan, as `HAProxy`'s `server_find_by_name` (`src/server.c`); it runs once per request
+    /// for a dynamic `use-server` rule whose condition matched.
+    #[must_use]
+    pub fn find_by_name(&self, name: &str) -> Option<usize> {
+        self.live().find(|s| s.name() == name).map(|s| s.index())
     }
 
     /// The server whose `puid` is `id`.
@@ -2090,6 +2201,10 @@ impl ServerSetMut<'_> {
     ) -> usize {
         let old_len = self.0.srv_set().len();
         let base_len = self.0.srv_set().base_len();
+        // `redir` and `on-marked-*` live in `ServerCells`' load-time arrays, which an added
+        // server has no slot in: the dynamic keyword table (S5b) must refuse them, as it must
+        // refuse any keyword whose state `push` does not carry.
+        debug_assert!(extras.redir.is_empty() && !s.on_marked_down_shutdown && !s.on_marked_up_shutdown_backup);
         let unresolved = extras.unresolved(0);
         let init_status = forced_status.unwrap_or_else(|| initial_status(s, unresolved));
         let rmaint = (!dynamic && unresolved).then(|| {
@@ -2117,6 +2232,7 @@ impl ServerSetMut<'_> {
         let check_via_socks4 = !extras.check_via_socks4.is_empty();
         let agent_check = extras.agent_checks.first().map(|(_, a)| a.clone());
         let init_health = extras.init_health.first().map_or(0, |&(_, h)| h);
+        let port_ofst = extras.port_ofst.first().map_or(0, |&(_, o)| o);
         let ppv2 = pp_tlv_fmts(1, extras).and_then(|arc| arc.first().cloned().flatten());
         let cmaint = if dynamic { false } else { s.disabled };
         self.0.ids.srv.insert_at(
@@ -2134,6 +2250,7 @@ impl ServerSetMut<'_> {
             cmaint,
             ppv2,
             mode_http,
+            port_ofst,
         );
         if slot >= base_len {
             if let Some(t) = self.0.ids.rows.as_deref() {
@@ -2505,7 +2622,7 @@ mod tests {
         s1.disabled = true;
         s1.pool = Some(Box::new(alcyon_config::ast::ServerPool {
             max_conn: 12,
-            check_addr: Some("127.0.0.2".parse().expect("ip")),
+            check_addr: Some("127.0.0.2:0".parse().expect("ip")),
             observe: alcyon_config::ObserveMode::Layer7,
             error_limit: 3,
             on_error: alcyon_config::OnErrorMode::FastInter,
@@ -2538,7 +2655,7 @@ mod tests {
         assert!(p.server_cmaint(slot));
         assert_eq!(p.server_fqdn(slot), Some("dyn.example.test"));
         assert_eq!(p.server_check_port(slot), 2001);
-        assert_eq!(p.server_check_addr(slot), Some("127.0.0.2".parse().expect("ip")));
+        assert_eq!(p.server_check_addr(slot), Some("127.0.0.2:0".parse().expect("addr")));
         assert_eq!(p.srv_set().socks4_at(slot), Some("127.0.0.1:9050".parse().expect("socks4")));
         assert!(p.srv_set().check_via_socks4_at(slot));
         assert!(p.server_agent_config(slot).is_some());
@@ -2769,5 +2886,24 @@ mod tests {
         let row3 = own.row(&tbl[0], crate::statcnt::SRV + slot).expect("row after server clear");
         own.w().add(&row3.stot, 2);
         assert_eq!(crate::statcnt::snapshot(&tbl[0], crate::statcnt::SRV + slot).stot, 2);
+    }
+
+    #[test]
+    fn a_pushed_server_keeps_its_port_offset_and_the_pre_existing_sparse_arrays_stay_aligned() {
+        let c = "defaults\n    mode http\nbackend b\n    server s0 127.0.0.1:1000\n    server s1 127.0.0.1:+5\n";
+        let config = alcyon_config::parse_str(c).expect("config");
+        let all = crate::engine::Engine::build_shared_state(&config).expect("proxies");
+        let mut p = backend(&all).clone();
+        assert_eq!(p.srv_set().port_ofst_at(1), 5, "the configured offset is read by slot");
+        let s = alcyon_config::Server::new("d".to_string(), "127.0.0.1:0".parse().expect("addr"));
+        let mut extras = alcyon_config::ast::ServerExtras::default();
+        extras.port_ofst.push((0, -3));
+        let slot = p.srv_set_mut().push(&s, &extras, true, None, None, None, None);
+        assert_eq!(p.srv_set().port_ofst_at(slot), -3);
+        // `set_init_health` extends the sparse array to the clone's own length, pushed slot included.
+        p.srv_set_mut().set_init_health(slot, 9);
+        assert_eq!((p.server_init_health(0), p.server_init_health(slot)), (0, 9));
+        assert_eq!(p.srv_set().port_ofst_at(1), 5, "the configured slot keeps its offset");
+        assert_eq!(p.srv_set().port_ofst_at(0), 0);
     }
 }

@@ -55,7 +55,7 @@ fn spawn_server(
 }
 
 /// Runs the first check to completion; returns (status code, http code, info).
-fn run_check(addr: std::net::SocketAddr) -> (&'static str, Option<u16>, Option<String>) {
+fn run_check(addr: std::net::SocketAddr) -> (&'static str, Option<i16>, Option<String>) {
     let cfg = format!(
         "defaults\n    mode tcp\n    timeout connect 2s\n    timeout server 5s\n    timeout client 5s\n\
          backend be\n    option smtpchk\n    server s {addr} check inter 4s rise 1 fall 1\n"
