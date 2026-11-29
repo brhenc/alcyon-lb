@@ -2342,6 +2342,9 @@ mod tests {
         extras.port_ofst.push((0, -3));
         let slot = p.srv_set_mut().push(&s, &extras, true, None, None, None, None);
         assert_eq!(p.srv_set().port_ofst_at(slot), -3);
+        // `set_init_health` extends the sparse array to the clone's own length, pushed slot included.
+        p.srv_set_mut().set_init_health(slot, 9);
+        assert_eq!((p.server_init_health(0), p.server_init_health(slot)), (0, 9));
         assert_eq!(p.srv_set().port_ofst_at(1), 5, "the configured slot keeps its offset");
         assert_eq!(p.srv_set().port_ofst_at(0), 0);
     }
