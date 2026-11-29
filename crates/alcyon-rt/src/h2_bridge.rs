@@ -361,7 +361,7 @@ fn start_text(sess: &mut TcpSession, head: &TextHead, request_line: Option<&str>
 /// when the memory its head needs could not be had (S5).
 fn start_txn(sess: &mut TcpSession, framing: txn::Framing, req_htx: u64, bad_request: bool, no_mem: bool) {
     let mut txn = HttpTxn::new(framing, false);
-    txn.req_htx = Some(req_htx);
+    txn.req_htx = req_htx;
     // The client's own method, as the HTTP/1 parser takes it: a reply the proxy makes to a
     // HEAD is its head alone (HEADERS with END_STREAM). Unset, the body of every local reply
     // went out as DATA after it, which a client takes for a protocol error (T580).
@@ -592,12 +592,25 @@ fn indexed_fields<'h>(head: &'h [u8], ix: &'h alcyon_proto::response_head::RspHe
     ix.fields().iter().map(move |f| (f.name(head), f.value(head).trim_ascii()))
 }
 
+/// The head of a `103` an `early-hint` rule queued ahead of a reply the proxy made itself
+/// (a `deny` after the hints): `HAProxy` sends the 103 first, then the reply. `(head, eoh)`.
+fn queued_hint(txn: &HttpTxn, data: &[u8]) -> Option<(usize, usize)> {
+    if !txn.local || !data.starts_with(b"HTTP/1.1 103 ") {
+        return None;
+    }
+    find_eoh(data)
+}
+
 /// [`forward_response`] for any mux the bridge drives (T509), the DATA staged in `scratch`.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, scratch: &mut Vec<u8>, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_proto::response_head::RspHead>) -> bool {
     let id = u64::from(stream_id);
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
+    }
+    while let Some((h, e)) = queued_hint(txn, rep.readable()) {
+        mux.send_interim(id, &rep.readable()[..h]);
+        rep.consume(h + e);
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
@@ -648,8 +661,9 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         }
     }
     let end = state.is_done();
-    if let Some(t) = txn.rsp_htx.as_mut().filter(|_| !txn.local) {
-        *t += scratch.len() as u64 + u64::from(end && matches!(txn.rsp, MsgState::Body(txn::Body::Chunked(_))));
+    if txn.rsp_htx != txn::HTX_NONE && !txn.local {
+        let add = scratch.len() as u64 + u64::from(end && matches!(txn.rsp, MsgState::Body(txn::Body::Chunked(_))));
+        txn.rsp_htx += add;
     }
     // Trailers an h2 server sent after a content-length body (T559): with the stream's end.
     let late = if end && trailers.len() <= 2 { late_trailers.take() } else { None };
@@ -663,8 +677,9 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         let n = trailer_fields(trailers, &mut fields);
         mux.send_trailers(id, &fields[..n]);
         // `%B` counts the trailers' names and values (HTX trailer blocks).
-        if let Some(t) = txn.rsp_htx.as_mut().filter(|_| !txn.local) {
-            *t += fields[..n].iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
+        if txn.rsp_htx != txn::HTX_NONE && !txn.local {
+            let add = fields[..n].iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
+            txn.rsp_htx += add;
         }
     } else if !scratch.is_empty() || end {
         mux.send_data(id, scratch, end);
@@ -694,6 +709,10 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
 pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_proto::response_head::RspHead>) -> bool {
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
+    }
+    while let Some((h, e)) = queued_hint(txn, rep.readable()) {
+        h2.send_interim(stream_id, &rep.readable()[..h]);
+        rep.consume(h + e);
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
@@ -733,8 +752,8 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         let n = h2.data_budget(stream_id).min(data.len());
         let sent = h2.send_data(stream_id, &data[..n], false);
         rep.consume(sent);
-        if let Some(t) = txn.rsp_htx.as_mut() {
-            *t += sent as u64;
+        if txn.rsp_htx != txn::HTX_NONE {
+            txn.rsp_htx += sent as u64;
         }
         if srv_gone && rep.is_empty() {
             // The stream is over once the client has ended too (`h2_request_open`).
@@ -770,10 +789,11 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         }
     }
     let end = state.is_done();
-    if let Some(t) = txn.rsp_htx.as_mut().filter(|_| !txn.local) {
+    if txn.rsp_htx != txn::HTX_NONE && !txn.local {
         // The payload, and the chunked body's end (see `htx_head_size`); not a reply
         // the proxy made in place of the server's response.
-        *t += out.len() as u64 + u64::from(end && matches!(txn.rsp, MsgState::Body(txn::Body::Chunked(_))));
+        let add = out.len() as u64 + u64::from(end && matches!(txn.rsp, MsgState::Body(txn::Body::Chunked(_))));
+        txn.rsp_htx += add;
     }
     // Trailers an h2 server sent after a content-length body (T559): with the stream's end.
     let late = if end && trailers.len() <= 2 { late_trailers.take() } else { None };
@@ -786,8 +806,9 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         let n = trailer_fields(trailers, &mut fields);
         h2.send_trailers(stream_id, &fields[..n]);
         // `%B` counts the trailers' names and values (HTX trailer blocks).
-        if let Some(t) = txn.rsp_htx.as_mut().filter(|_| !txn.local) {
-            *t += fields[..n].iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
+        if txn.rsp_htx != txn::HTX_NONE && !txn.local {
+            let add = fields[..n].iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
+            txn.rsp_htx += add;
         }
     } else if !out.is_empty() || end {
         h2.send_data(stream_id, &out, end);
@@ -1083,7 +1104,7 @@ mod tests {
         assert!(!s.has_htx, "the parser refused the head: no HTX for the rules");
         assert_eq!(s.req.readable(), b"G T /p HTTP/1.1\r\n\r\n", "the head is in `req` as it came");
         assert_eq!((s.req_method.as_deref(), s.req_uri.as_deref()), (Some("G T"), Some("/p")));
-        assert_eq!(s.strm.txn.as_ref().and_then(|t| t.req_htx), Some(7));
+        assert_eq!(s.strm.txn.as_ref().map(|t| t.req_htx), Some(7));
         assert_eq!(s.h2_active().map(|a| a.id), Some(1));
         assert_eq!(s.cli_state, ScState::Established);
         // The same with a head it takes: parsed for the rules.
@@ -1112,7 +1133,7 @@ mod tests {
         start_request(&mut s, d);
         assert_eq!(s.req.readable(), b"POST /caf\xe9 HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\n\r\n");
         let txn = s.strm.txn.as_ref().expect("a transaction");
-        assert_eq!(txn.req_htx, Some(7 - 3 + 1), "`005` counted as the `5` it goes out as");
+        assert_eq!(txn.req_htx, 7 - 3 + 1, "`005` counted as the `5` it goes out as");
         assert!(txn.req_len_hdrs.is_some_and(|l| l.clen));
         assert_eq!(s.strm.log.request_line.as_deref(), Some("POST https://x/caf\u{f7e9} HTTP/2.0"));
         assert_eq!((s.req_headers.as_ref().map(Vec::len), s.has_htx), (Some(2), false));
@@ -1132,7 +1153,7 @@ mod tests {
         d.no_memory = true;
         start_request(&mut s, d);
         assert!(!s.has_htx && s.req.readable().is_empty());
-        assert!(s.strm.txn.as_ref().is_some_and(|t| t.req_htx == Some(7)));
+        assert!(s.strm.txn.as_ref().is_some_and(|t| t.req_htx == 7));
     }
 
     /// The HTX blocks `write_request_htx` writes of `fields` into 1 KB, as the h2 mux does
@@ -1206,7 +1227,7 @@ mod tests {
         assert_eq!(s.strm.log.request_line.as_deref(), Some("POST https://x/a HTTP/2.0"));
         let txn = s.strm.txn.as_ref().expect("a transaction");
         // `content-length: 005` counted as the `content-length: 5` the HTX holds.
-        assert_eq!(txn.req_htx, Some(7 - 2));
+        assert_eq!(txn.req_htx, 7 - 2);
         assert!(txn.req_len_hdrs.is_some_and(|l| l.clen));
         assert!(write_pending_head(&mut s, false, None));
         assert_eq!(s.req.readable(), b"POST /a HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\n\r\n");
@@ -1219,7 +1240,7 @@ mod tests {
         start_request(&mut s, d);
         assert_eq!(s.strm.log.request_line.as_deref(), None);
         let txn = s.strm.txn.as_ref().expect("a transaction");
-        assert_eq!(txn.req_htx, Some(7));
+        assert_eq!(txn.req_htx, 7);
         assert!(txn.req_len_hdrs.is_some_and(|l| !l.clen));
 
         // Blocks with no start line (none the mux writes): no method, nothing read past them.

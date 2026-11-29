@@ -14,10 +14,29 @@ pub(crate) fn parse_acl(acls: &mut Vec<AclRule>, tokens: &[Token], kw: &Token) -
     }
     let name = tokens[1].text.clone();
     validate_acl_regexes(&tokens[2..])?;
-    let expr = tokens[2..].iter().map(|t| expr_word(&t.text)).collect::<Vec<_>>().join(" ");
+    let expr = acl_expr_parts(&tokens[2..]).join(" ");
     acl_scope::declare(&name);
     acls.push(AclRule { name, expr });
     Ok(())
+}
+
+/// Build the expression text from the given tokens, resolving any `-f <path>` file path against
+/// the current `default-path` base. The resolved path is stored in the expression so that the
+/// engine can load the file without re-resolving it (Alcyon never `chdir()`s).
+fn acl_expr_parts(tokens: &[Token]) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].text == "-f" && i + 1 < tokens.len() {
+            parts.push("-f".to_string());
+            parts.push(crate::default_path::resolve_path(&tokens[i + 1].text, tokens[i + 1].line));
+            i += 2;
+        } else {
+            parts.push(expr_word(&tokens[i].text).into_owned());
+            i += 1;
+        }
+    }
+    parts
 }
 
 pub(crate) fn parse_acl_condition_from_tokens(tokens: &[Token]) -> Result<Option<AclCondition>, ConfigError> {
@@ -61,15 +80,17 @@ pub(crate) fn parse_acl_condition_from_tokens(tokens: &[Token]) -> Result<Option
         };
         if text == "{" {
             let open = &tokens[i];
-            let mut brace_tokens = vec![std::borrow::Cow::Borrowed("{")];
             i += 1;
-            if let Some(end) = tokens[i..].iter().position(|t| t.text == "}") {
-                validate_acl_regexes(&tokens[i..i + end])?;
+            let end = tokens[i..].iter().position(|t| t.text == "}");
+            if let Some(e) = end {
+                validate_acl_regexes(&tokens[i..i + e])?;
             }
-            while i < tokens.len() && tokens[i].text != "}" {
-                brace_tokens.push(expr_word(&tokens[i].text));
-                i += 1;
+            let inner_end = end.map(|e| i + e).unwrap_or(tokens.len());
+            let mut brace_tokens = vec![std::borrow::Cow::Borrowed("{")];
+            for part in acl_expr_parts(&tokens[i..inner_end]) {
+                brace_tokens.push(std::borrow::Cow::Owned(part));
             }
+            i = inner_end;
             if i == tokens.len() {
                 return Err(ConfigError::new(open.line, open.col, "missing closing '}' in condition"));
             }
