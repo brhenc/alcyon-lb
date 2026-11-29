@@ -5,11 +5,117 @@ use super::*;
 use crate::ast::AgentCheckConfig;
 use crate::{ObserveMode, OnErrorMode};
 
+/// The settings a `server` line starts from, and where its keyword loop begins.
+pub(crate) enum ServerFrom {
+    /// No `from` keyword: the backend's unnamed default-server; keywords start at 3.
+    UnnamedDefault,
+    /// `from none`: the documented defaults; keywords start at 5.
+    None,
+    /// `from be:` / `from srv:`: the resolved settings; keywords start at 5.
+    Base(DefaultServerConfig),
+}
+
+/// Parses the `from` keyword (if present) of a `server` line and resolves it. `from` is
+/// positional: it must be the first server setting (position 3), before any other keyword.
+pub(crate) fn parse_server_from(
+    current_servers: &[Server],
+    current_name: &str,
+    current_named: &std::collections::HashMap<String, DefaultServerConfig>,
+    current_default_server: Option<&DefaultServerConfig>,
+    backends: &[BackendSection],
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<ServerFrom, ConfigError> {
+    if tokens.get(3).is_none_or(|t| t.text != "from") {
+        return Ok(ServerFrom::UnnamedDefault);
+    }
+    let Some(value) = tokens.get(4).map(|t| t.text.as_str()) else {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("{}from: missing value.", server_prefix(Some(current_name))),
+        ));
+    };
+    let base = resolve_from_value(value, current_servers, current_name, current_named, current_default_server, backends, kw)?;
+    if tokens.get(5).is_some_and(|t| t.text == "from") {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("{}'from' keyword can only be specified once.", server_prefix(Some(current_name))),
+        ));
+    }
+    Ok(match base {
+        None => ServerFrom::None,
+        Some(cfg) => ServerFrom::Base(cfg),
+    })
+}
+
+/// Resolves a `from` value into the settings the server (or a named default-server) starts
+/// from, or `None` for `from none` (the documented defaults).
+fn resolve_from_value(
+    value: &str,
+    current_servers: &[Server],
+    current_name: &str,
+    current_named: &std::collections::HashMap<String, DefaultServerConfig>,
+    current_default_server: Option<&DefaultServerConfig>,
+    backends: &[BackendSection],
+    kw: &Token,
+) -> Result<Option<DefaultServerConfig>, ConfigError> {
+    match value {
+        "none" => Ok(None),
+        v if v.starts_with("be:") => {
+            let be_name = &v[3..];
+            let be = if be_name.is_empty() || be_name == current_name {
+                return Ok(current_default_server.cloned());
+            } else {
+                backends.iter().find(|b| b.name == be_name).ok_or_else(|| {
+                    ConfigError::new(kw.line, kw.col, format!("from: unknown backend instance '{be_name}'."))
+                })?
+            };
+            Ok(be.default_server.clone())
+        }
+        v if v.starts_with("srv:") => {
+            let rest = &v[4..];
+            if rest.is_empty() {
+                return Err(ConfigError::new(kw.line, kw.col, "from: require <backend>/<server>."));
+            }
+            let (be_name, server_name) = match rest.split_once('/') {
+                Some((b, n)) => (b, n),
+                None => ("", rest),
+            };
+            if server_name.is_empty() {
+                return Err(ConfigError::new(kw.line, kw.col, "from: require <backend>/<server>."));
+            }
+            let (servers, named, be_name_out) = if be_name.is_empty() || be_name == current_name {
+                (current_servers, current_named, current_name)
+            } else {
+                let be = backends.iter().find(|b| b.name == be_name).ok_or_else(|| {
+                    ConfigError::new(kw.line, kw.col, format!("from: unknown backend '{be_name}'."))
+                })?;
+                (be.servers.as_slice(), &be.named_default_servers, be.name.as_str())
+            };
+            // `server_find_by_name2` (src/server.c): the regular server wins over the named
+            // default-server of the same name.
+            let cfg = servers
+                .iter()
+                .find(|s| s.id == server_name)
+                .map(|s| s.to_default_server_config())
+                .or_else(|| named.get(server_name).cloned())
+                .ok_or_else(|| {
+                    ConfigError::new(kw.line, kw.col, format!("from: unknown server '{server_name}' in backend '{be_name_out}'."))
+                })?;
+            Ok(Some(cfg))
+        }
+        other => Err(ConfigError::new(kw.line, kw.col, format!("invalid '{other}' value for 'from' keyword."))),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_server(
     servers: &mut Vec<Server>,
     extras: &mut ServerExtras,
     default_server: Option<&DefaultServerConfig>,
+    from: &ServerFrom,
     proxy: &str,
     tokens: &[Token],
     kw: &Token,
@@ -45,64 +151,74 @@ pub(crate) fn parse_server(
             return Err(ConfigError::new(tokens[2].line, tokens[2].col, format!("{prefix}Can't create DNS resolution for server '{}'", tokens[1].text)));
         }
     }
-    let mut init_addr = default_server.and_then(|d| d.init_addr).unwrap_or_default();
-    let mut resolvers = default_server.and_then(|d| d.resolvers.clone());
-    let mut resolve = default_server.map(|d| d.resolve.clone()).unwrap_or_default();
-    let mut check = default_server.is_some_and(|d| d.check);
-    let mut inter = default_server.and_then(|d| d.inter);
-    let mut fastinter = default_server.and_then(|d| d.fastinter);
-    let mut downinter = default_server.and_then(|d| d.downinter);
-    let mut fall = default_server.and_then(|d| d.fall);
-    let mut rise = default_server.and_then(|d| d.rise);
-    let mut send_proxy = default_server.is_some_and(|d| d.send_proxy);
-    let mut send_proxy_v2 = default_server.is_some_and(|d| d.send_proxy_v2);
-    let mut check_send_proxy = default_server.is_some_and(|d| d.check_send_proxy);
+    // The settings the server starts from: the backend's unnamed default-server, or the
+    // resolved `from` target.
+    let base: Option<&DefaultServerConfig> = match from {
+        ServerFrom::UnnamedDefault => default_server,
+        ServerFrom::None => None,
+        ServerFrom::Base(cfg) => Some(cfg),
+    };
+    let mut init_addr = base.and_then(|d| d.init_addr).unwrap_or_default();
+    let mut resolvers = base.and_then(|d| d.resolvers.clone());
+    let mut resolve = base.map(|d| d.resolve.clone()).unwrap_or_default();
+    let mut check = base.is_some_and(|d| d.check);
+    let mut inter = base.and_then(|d| d.inter);
+    let mut fastinter = base.and_then(|d| d.fastinter);
+    let mut downinter = base.and_then(|d| d.downinter);
+    let mut fall = base.and_then(|d| d.fall);
+    let mut rise = base.and_then(|d| d.rise);
+    let mut send_proxy = base.is_some_and(|d| d.send_proxy);
+    let mut send_proxy_v2 = base.is_some_and(|d| d.send_proxy_v2);
+    let mut check_send_proxy = base.is_some_and(|d| d.check_send_proxy);
     // `srv_settings_cpy` copies `default-server`'s TLVs first; the server's own
     // `set-proxy-v2-tlv-fmt` entries are appended, so the inherited ones are sent first.
-    let mut ppv2_tlvs = default_server.map(|d| d.ppv2_tlvs.clone()).unwrap_or_default();
-    let mut maxconn = default_server.and_then(|d| d.maxconn);
-    let mut maxqueue = default_server.and_then(|d| d.maxqueue);
-    let mut pool_max_conn = default_server.and_then(|d| d.pool_max_conn).unwrap_or(-1);
-    let mut max_reuse = default_server.and_then(|d| d.max_reuse).unwrap_or(-1);
-    let mut pool_low_conn = default_server.and_then(|d| d.pool_low_conn).unwrap_or(0);
-    let mut pool_purge_delay = default_server.and_then(|d| d.pool_purge_delay).unwrap_or(5000);
-    let mut check_port = default_server.and_then(|d| d.check_port);
-    let mut check_addr = default_server.and_then(|d| d.check_addr);
-    let mut observe = default_server.map(|d| d.observe).unwrap_or_default();
-    let mut error_limit = default_server.and_then(|d| d.error_limit).unwrap_or(10);
-    let mut on_error = default_server.map(|d| d.on_error).unwrap_or_default();
-    let mut check_proto = default_server.and_then(|d| d.check_proto);
-    let mut proto_h2 = default_server.is_some_and(|d| d.proto_h2);
-    let mut weight = default_server.and_then(|d| d.weight);
-    let mut backup = default_server.is_some_and(|d| d.backup);
-    let mut tfo = default_server.is_some_and(|d| d.tfo);
-    let mut cookie = default_server.and_then(|d| d.cookie.clone());
-    let mut redir = default_server.and_then(|d| d.redir.clone());
-    let mut proxy_v2_options = default_server.map_or(0, |d| d.proxy_v2_options);
-    let mut ssl = default_server.map(|d| d.ssl.clone()).unwrap_or_default();
-    let mut disabled = default_server.is_some_and(|d| d.disabled);
-    let mut on_marked_down_shutdown = default_server.is_some_and(|d| d.on_marked_down_shutdown);
-    let mut on_marked_up_shutdown_backup = default_server.is_some_and(|d| d.on_marked_up_shutdown_backup);
-    let mut track = default_server.and_then(|d| d.track.clone());
-    let mut init_state = default_server.map(|d| d.init_state).unwrap_or_default();
+    let mut ppv2_tlvs = base.map(|d| d.ppv2_tlvs.clone()).unwrap_or_default();
+    let mut maxconn = base.and_then(|d| d.maxconn);
+    let mut maxqueue = base.and_then(|d| d.maxqueue);
+    let mut pool_max_conn = base.and_then(|d| d.pool_max_conn).unwrap_or(-1);
+    let mut max_reuse = base.and_then(|d| d.max_reuse).unwrap_or(-1);
+    let mut pool_low_conn = base.and_then(|d| d.pool_low_conn).unwrap_or(0);
+    let mut pool_purge_delay = base.and_then(|d| d.pool_purge_delay).unwrap_or(5000);
+    let mut check_port = base.and_then(|d| d.check_port);
+    let mut check_addr = base.and_then(|d| d.check_addr);
+    let mut observe = base.map(|d| d.observe).unwrap_or_default();
+    let mut error_limit = base.and_then(|d| d.error_limit).unwrap_or(10);
+    let mut on_error = base.map(|d| d.on_error).unwrap_or_default();
+    let mut check_proto = base.and_then(|d| d.check_proto);
+    let mut proto_h2 = base.is_some_and(|d| d.proto_h2);
+    let mut weight = base.and_then(|d| d.weight);
+    let mut backup = base.is_some_and(|d| d.backup);
+    let mut tfo = base.is_some_and(|d| d.tfo);
+    let mut cookie = base.and_then(|d| d.cookie.clone());
+    let mut redir = base.and_then(|d| d.redir.clone());
+    let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
+    let mut ssl = base.map(|d| d.ssl.clone()).unwrap_or_default();
+    let mut disabled = base.is_some_and(|d| d.disabled);
+    let mut on_marked_down_shutdown = base.is_some_and(|d| d.on_marked_down_shutdown);
+    let mut on_marked_up_shutdown_backup = base.is_some_and(|d| d.on_marked_up_shutdown_backup);
+    let mut track = base.and_then(|d| d.track.clone());
+    let mut init_state = base.map(|d| d.init_state).unwrap_or_default();
     // `srv_settings_cpy` copies `default-server`'s proxy and check mode (src/server.c).
-    let mut socks4 = default_server.and_then(|d| d.socks4);
-    let mut check_via_socks4 = default_server.is_some_and(|d| d.check_via_socks4);
+    let mut socks4 = base.and_then(|d| d.socks4);
+    let mut check_via_socks4 = base.is_some_and(|d| d.check_via_socks4);
     // `default-server` carries no address, so `HAProxy`'s `srv_parse_tcp_md5sig` stores
     // no key in the default-server (and nothing inherits one); a server's key comes
     // only from its own `tcp-md5sig`.
     let mut md5sig = None;
-    let mut agent = default_server.map(|d| d.agent.clone()).unwrap_or_default();
+    let mut agent = base.map(|d| d.agent.clone()).unwrap_or_default();
     let mut puid = 0u32;
     let index = u32::try_from(servers.len()).unwrap_or(u32::MAX);
     // `srv_check_health` of a server nothing checks: the last `rise` given (`srv_settings_cpy`
     // copies the one of `default-server`, `srv_parse_check_rise` sets it again), 0 when there
     // is none, and for a server `disabled` after it.
-    let mut health = if disabled { 0 } else { default_server.and_then(|d| d.rise).unwrap_or(0) };
+    let mut health = if disabled { 0 } else { base.and_then(|d| d.rise).unwrap_or(0) };
 
     // Every keyword HAProxy knows is either implemented here or listed, with what Alcyon
     // does about it, in `server_keywords.rs`. A keyword's argument is consumed with it.
-    let mut i = 3;
+    let mut i = match from {
+        ServerFrom::UnnamedDefault => 3,
+        ServerFrom::None | ServerFrom::Base(_) => 5,
+    };
     while i < tokens.len() {
         if let Some(last) = parse_server_ssl_keyword(&mut ssl, tokens, i, who)? {
             i = last + 1;
@@ -695,7 +811,9 @@ pub(crate) fn parse_server_template(
         line.push(tokens[3].clone());
         line.extend_from_slice(&tokens[rest.min(tokens.len())..]);
         let before = servers.len();
-        parse_server(servers, extras, default_server, proxy, &line, kw)?;
+        // The template stripped its own `from` (see above) and already reduced `default_server`
+        // to `None` for `from none`, so the per-server line starts at the usual keyword position.
+        parse_server(servers, extras, default_server, &ServerFrom::UnnamedDefault, proxy, &line, kw)?;
         if n == low && extras.names.last().is_some_and(|e| e.index as usize == before) {
             if let Some(e) = extras.names.last_mut() {
                 e.template = Some(prefix.as_str().into());
@@ -1159,7 +1277,18 @@ pub(crate) fn parse_default_server(
     kw: &Token,
 ) -> Result<(), ConfigError> {
     let mut cfg = def.take().unwrap_or_default();
-    let mut i = 1;
+    parse_default_server_settings(&mut cfg, tokens, 1, kw)?;
+    *def = Some(cfg);
+    Ok(())
+}
+
+/// The `default-server` settings, starting at `tokens[i]`.
+fn parse_default_server_settings(
+    cfg: &mut DefaultServerConfig,
+    tokens: &[Token],
+    mut i: usize,
+    kw: &Token,
+) -> Result<(), ConfigError> {
     while i < tokens.len() {
         if let Some(last) = parse_server_ssl_keyword(&mut cfg.ssl, tokens, i, None)? {
             i = last + 1;
@@ -1362,7 +1491,56 @@ pub(crate) fn parse_default_server(
         }
         i += 1;
     }
-    *def = Some(cfg);
+    Ok(())
+}
+
+/// A `default-server` line in a `backend` or `listen` section: the unnamed defaults, or a named
+/// one (`default-server name <n>`), each optionally starting from a target given by a positional
+/// `from` (`from none`, `from be:<be>` or `from srv:[<be>/]<n>`).
+pub(crate) fn parse_default_server_in_section(
+    section_name: &str,
+    default_server: &mut Option<DefaultServerConfig>,
+    named_default_servers: &mut std::collections::HashMap<String, DefaultServerConfig>,
+    servers: &[Server],
+    backends: &[BackendSection],
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    let mut i = 1;
+    let named = if tokens.get(1).is_some_and(|t| t.text == "name") {
+        let name = server_kw_arg(tokens, 1, None, "expects a name as argument.")?.text.as_str().to_string();
+        i = 3;
+        Some(name)
+    } else {
+        None
+    };
+
+    // A positional `from` resets or copies the target before the settings are applied.
+    let from_base: Option<Option<DefaultServerConfig>> = if tokens.get(i).is_some_and(|t| t.text == "from") {
+        let Some(value) = tokens.get(i + 1).map(|t| t.text.as_str()) else {
+            return Err(ConfigError::new(kw.line, kw.col, "from: missing value."));
+        };
+        let base = resolve_from_value(value, servers, section_name, named_default_servers, default_server.as_ref(), backends, kw)?;
+        i += 2;
+        if tokens.get(i).is_some_and(|t| t.text == "from") {
+            return Err(ConfigError::new(kw.line, kw.col, "'from' keyword can only be specified once."));
+        }
+        Some(base)
+    } else {
+        None
+    };
+
+    let target = match &named {
+        Some(name) => named_default_servers.entry(name.clone()).or_insert_with(DefaultServerConfig::default),
+        None => default_server.get_or_insert_with(DefaultServerConfig::default),
+    };
+    if let Some(base) = from_base {
+        *target = match base {
+            None => DefaultServerConfig::default(),
+            Some(cfg) => cfg,
+        };
+    }
+    parse_default_server_settings(target, tokens, i, kw)?;
     Ok(())
 }
 

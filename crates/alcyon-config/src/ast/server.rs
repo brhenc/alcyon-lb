@@ -679,6 +679,58 @@ impl Default for Server {
     }
 }
 
+impl Server {
+    /// The `DefaultServerConfig` a fully-parsed server would be treated as by a
+    /// `from srv:<name>` reference: its settings, as `srv_settings_cpy` copies them. This is
+    /// configuration-time data only; nothing reads it at run time.
+    pub fn to_default_server_config(&self) -> DefaultServerConfig {
+        let pool = self.pool.as_deref();
+        DefaultServerConfig {
+            check: self.check,
+            inter: self.inter,
+            fastinter: pool.and_then(|p| (p.fastinter_ms > 0).then(|| Duration::from_millis(p.fastinter_ms as u64))),
+            downinter: pool.and_then(|p| (p.downinter_ms > 0).then(|| Duration::from_millis(p.downinter_ms as u64))),
+            fall: self.fall,
+            rise: self.rise,
+            send_proxy: self.send_proxy,
+            send_proxy_v2: self.send_proxy_v2,
+            check_send_proxy: self.check_send_proxy,
+            maxconn: self.maxconn,
+            maxqueue: None,
+            pool_max_conn: pool.map(|p| p.max_conn),
+            max_reuse: pool.map(|p| p.max_reuse),
+            pool_low_conn: pool.map(|p| p.low_conn),
+            pool_purge_delay: pool.map(|p| p.purge_delay),
+            check_port: self.check_port,
+            check_addr: pool.and_then(|p| p.check_addr),
+            observe: ObserveMode::None,
+            error_limit: None,
+            on_error: OnErrorMode::FailCheck,
+            check_proto: self.check_proto,
+            proto_h2: self.proto_h2,
+            ssl: self.ssl.as_ref().map(|b| b.as_ref().clone()).unwrap_or_default(),
+            proxy_v2_options: self.proxy_v2_options,
+            ppv2_tlvs: Vec::new(),
+            weight: self.weight,
+            backup: self.backup,
+            tfo: self.tfo,
+            cookie: self.cookie.as_deref().map(|s| s.to_string()),
+            redir: None,
+            disabled: self.disabled,
+            on_marked_down_shutdown: self.on_marked_down_shutdown,
+            on_marked_up_shutdown_backup: self.on_marked_up_shutdown_backup,
+            track: self.track.clone(),
+            init_state: self.init_state,
+            socks4: None,
+            check_via_socks4: false,
+            init_addr: None,
+            resolvers: None,
+            resolve: ResolveOpts::default(),
+            agent: AgentCheckConfig::default(),
+        }
+    }
+}
+
 /// A server's idle connection settings and check pacing (`fastinter`, `downinter`): the
 /// per-server settings most servers leave alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
