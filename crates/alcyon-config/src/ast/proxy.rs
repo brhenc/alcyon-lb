@@ -168,6 +168,22 @@ pub struct DefaultsSection {
     pub error_replies: HashMap<u16, ErrorPageSource>,
     /// Default log tag (`log-tag`).
     pub log_tag: Option<std::sync::Arc<str>>,
+    /// `option clitcpka`: enable TCP keepalive on accepted client connections.
+    pub clitcpka: bool,
+    /// `clitcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub clitcpka_cnt: u32,
+    /// `clitcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub clitcpka_idle: u32,
+    /// `clitcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub clitcpka_intvl: u32,
+    /// `option srvtcpka`: enable TCP keepalive on the connections to the servers.
+    pub srvtcpka: bool,
+    /// `srvtcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub srvtcpka_cnt: u32,
+    /// `srvtcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub srvtcpka_idle: u32,
+    /// `srvtcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub srvtcpka_intvl: u32,
 }
 
 /// A backend's `cookie <name> [options]` line (`ck_opts`, `cookie_*` in HAProxy's
@@ -727,6 +743,22 @@ pub struct ListenSection {
     /// plants the implicit `http-check send` in its ruleset; an inherited
     /// `option httpchk` does not (`HAProxy` keys the http-check ruleset per section).
     pub httpchk_own: bool,
+    /// `option clitcpka`: enable TCP keepalive on the accepted client connections.
+    pub clitcpka: bool,
+    /// `clitcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub clitcpka_cnt: u32,
+    /// `clitcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub clitcpka_idle: u32,
+    /// `clitcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub clitcpka_intvl: u32,
+    /// `option srvtcpka`: enable TCP keepalive on the connections to the servers.
+    pub srvtcpka: bool,
+    /// `srvtcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub srvtcpka_cnt: u32,
+    /// `srvtcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub srvtcpka_idle: u32,
+    /// `srvtcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub srvtcpka_intvl: u32,
 }
 
 /// Stats configuration options for a proxy.
@@ -928,6 +960,14 @@ impl Default for ListenSection {
             error_replies: HashMap::new(),
             log_tag: None,
             httpchk_own: false,
+            clitcpka: false,
+            clitcpka_cnt: 0,
+            clitcpka_idle: 0,
+            clitcpka_intvl: 0,
+            srvtcpka: false,
+            srvtcpka_cnt: 0,
+            srvtcpka_idle: 0,
+            srvtcpka_intvl: 0,
         }
     }
 }
@@ -1061,6 +1101,14 @@ pub struct FrontendSection {
     pub error_replies: HashMap<u16, ErrorPageSource>,
     /// Log tag (`log-tag`).
     pub log_tag: Option<std::sync::Arc<str>>,
+    /// `option clitcpka`: enable TCP keepalive on the accepted client connections.
+    pub clitcpka: bool,
+    /// `clitcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub clitcpka_cnt: u32,
+    /// `clitcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub clitcpka_idle: u32,
+    /// `clitcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub clitcpka_intvl: u32,
 }
 
 impl Default for FrontendSection {
@@ -1122,6 +1170,10 @@ impl Default for FrontendSection {
             error_files: HashMap::new(),
             error_replies: HashMap::new(),
             log_tag: None,
+            clitcpka: false,
+            clitcpka_cnt: 0,
+            clitcpka_idle: 0,
+            clitcpka_intvl: 0,
         }
     }
 }
@@ -1278,6 +1330,14 @@ pub struct BackendSection {
     /// plants the implicit `http-check send` in its ruleset; an inherited
     /// `option httpchk` does not (`HAProxy` keys the http-check ruleset per section).
     pub httpchk_own: bool,
+    /// `option srvtcpka`: enable TCP keepalive on the connections to the servers.
+    pub srvtcpka: bool,
+    /// `srvtcpka-cnt <n>`: the number of keepalive probes (`TCP_KEEPCNT`); 0 when not set.
+    pub srvtcpka_cnt: u32,
+    /// `srvtcpka-idle <t>`: the idle time before the first keepalive probe, in seconds.
+    pub srvtcpka_idle: u32,
+    /// `srvtcpka-intvl <t>`: the interval between keepalive probes, in seconds.
+    pub srvtcpka_intvl: u32,
 }
 
 impl Default for BackendSection {
@@ -1350,6 +1410,10 @@ impl Default for BackendSection {
             error_replies: HashMap::new(),
             log_tag: None,
             httpchk_own: false,
+            srvtcpka: false,
+            srvtcpka_cnt: 0,
+            srvtcpka_idle: 0,
+            srvtcpka_intvl: 0,
         }
     }
 }

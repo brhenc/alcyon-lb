@@ -37,6 +37,7 @@ mod use_server_log_format;
 mod use_server_unresolved;
 mod table_swap;
 mod tcp_md5sig;
+mod tcp_keepalive;
 mod access_log;
 mod access_log_states;
 mod acl_bin_patterns;
