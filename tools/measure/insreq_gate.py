@@ -59,6 +59,18 @@ SLOT_B_LOCK = "/tmp/alcyon-load-n1.lock"
 SLOT_B_CPUS = "12,13,14"
 
 
+def slot_b_cpus(env) -> str:
+    """Slot B's proxy,client,backend CPUs: 12-14 (node 1 here), or ALCYON_SLOT_B_CPUS on a host
+    without them (beatrice has 0-11)."""
+    v = env.get("ALCYON_SLOT_B_CPUS")
+    if v is None:
+        return SLOT_B_CPUS
+    parts = v.split(",")
+    if len(parts) != 3 or not all(p.strip().isdigit() for p in parts):
+        raise SystemExit(f"insreq-quick: ALCYON_SLOT_B_CPUS={v!r}: want three CPU numbers, e.g. 9,10,11")
+    return v
+
+
 def pick_ref(records: List[Dict], is_ancestor: Callable[[str], bool],
              max_rise_pct: float = measure.INS_MAX_RISE_PCT) -> Optional[str]:
     """The sha of the last clean, passing ins/req measurement that `is_ancestor`, or None."""
@@ -178,7 +190,7 @@ def tree_binary() -> Path:
 def measure_side(label: str, binary: Path, n: int, rounds: int, out: str) -> Dict[str, int]:
     res = {}
     insreq = REPO / "tools" / "measure" / "insreq.sh"
-    env = dict(os.environ, ALCYON_MEASURE_CPUS=SLOT_B_CPUS)
+    env = dict(os.environ, ALCYON_MEASURE_CPUS=slot_b_cpus(os.environ))
     for sc in SCENARIOS:
         body = REPO / "tools" / "measure" / "scenarios" / f"{sc}.body"
         p = subprocess.run(["bash", str(insreq), f"{sc}-{label}", str(binary), str(body), CLIENT,
@@ -233,7 +245,7 @@ def main() -> int:
             print("insreq-quick: note: wwm.exe (the game) is running; measured anyway, "
                   "counts are not timing")
         print(f"insreq-quick: ref {ref_sha[:12]}, ab1 N={a.n} x {a.rounds} rounds, budget "
-              f"+{a.budget}%, slot B CPUs {SLOT_B_CPUS}", flush=True)
+              f"+{a.budget}%, slot B CPUs {slot_b_cpus(os.environ)}", flush=True)
         if a.cand_bin:
             cand_bin, cand_label = Path(a.cand_bin), a.cand_label or a.cand_bin
         elif a.cand_sha:
