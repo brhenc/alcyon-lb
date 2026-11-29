@@ -21,6 +21,7 @@
 
 use crate::matcher::Matcher;
 use crate::pattable::PatTable;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -103,6 +104,30 @@ pub struct PatEntry {
     pub val: String,
 }
 
+/// The generations of a reference's patterns, kept by the stats socket's `prepare` and
+/// `commit`: `curr` is the generation the requests see, `next` the newest prepared one,
+/// and `versions` the entries of each prepared, not yet committed, generation. A
+/// generation's table is swapped in whole on `commit`, so a request never sees half a
+/// version.
+///
+/// `nodes` mirrors which generation *nodes* HAProxy's per-reference generation tree holds:
+/// a node is created by the first append to its generation and deleted only when a purge
+/// removes it, so a generation whose entries were all `del`ed still counts as a node.
+/// `clear` depends on that: HAProxy's `pat_ref_purge_range` walks the nodes in order and
+/// stops at the first one outside its range, so a `clear @<ver>` (or a plain `clear`)
+/// purges its generation only when that is the reference's oldest node.
+///
+/// All of it is CLI-only state, taken only by the `prepare`, `add @<ver>`, `show @<ver>`,
+/// `clear @<ver>` and `commit` commands; the request path reads the current table through
+/// the `entries` lock and never touches it.
+#[derive(Debug)]
+struct GenSet {
+    curr: u32,
+    next: u32,
+    nodes: BTreeSet<u32>,
+    versions: Vec<(u32, PatTable)>,
+}
+
 /// A pattern file, as loaded and as changed since.
 #[derive(Debug)]
 pub struct PatRef {
@@ -116,6 +141,8 @@ pub struct PatRef {
     map_vals: Mutex<MapVals>,
     /// The entries, their indexes, and the patterns compiled for every ACL reader.
     entries: RwLock<PatTable>,
+    /// The prepared generations (`prepare`, `@<ver>`, `commit`).
+    gens: Mutex<GenSet>,
     version: AtomicU64,
 }
 
@@ -140,7 +167,7 @@ static NEXT_ENTRY: AtomicU64 = AtomicU64::new(0x5581_0000);
 /// a reference's entries, keys, values, users or stamp.
 pub(crate) fn poisoned() -> bool {
     // One line: a closure that runs only with references loaded still counts as executed.
-    REFS.is_poisoned() || lock(&REFS).iter().any(|r| r.entries.is_poisoned() || r.map_keys.is_poisoned() || r.map_vals.is_poisoned() || r.users.is_poisoned() || r.stamp.is_poisoned())
+    REFS.is_poisoned() || lock(&REFS).iter().any(|r| r.entries.is_poisoned() || r.map_keys.is_poisoned() || r.map_vals.is_poisoned() || r.users.is_poisoned() || r.stamp.is_poisoned() || r.gens.is_poisoned())
 }
 
 fn table_of(pairs: Vec<(String, String)>) -> PatTable {
@@ -153,6 +180,26 @@ fn table_of(pairs: Vec<(String, String)>) -> PatTable {
 
 fn next_entry_id() -> u64 {
     NEXT_ENTRY.fetch_add(0x40, Ordering::Relaxed)
+}
+
+/// Whether generation `v` is older than `genid` by no more than half the generation
+/// space: what a `commit` of `genid` drops (`HAProxy`'s `pat_ref_purge_range`, which
+/// keeps the future's, so a version prepared after the committed one survives it).
+fn superseded(v: u32, genid: u32) -> bool {
+    (1..=0x8000_0000).contains(&genid.wrapping_sub(v))
+}
+
+/// A version number: `HAProxy`'s `str2uic`, a decimal that stops at the first
+/// non-digit and saturates at `u32::MAX`.
+fn str2u32(s: &str) -> u32 {
+    let mut v: u32 = 0;
+    for c in s.bytes() {
+        match c {
+            b'0'..=b'9' => v = v.saturating_mul(10).saturating_add(u32::from(c - b'0')),
+            _ => break,
+        }
+    }
+    v
 }
 
 /// The lines of a map file as `(key, value)`: `#` comments and blank lines skipped, the
@@ -171,6 +218,13 @@ fn parse_lines(content: &str) -> Vec<(String, String)> {
 
 impl PatRef {
     fn new(id: usize, kind: RefKind, file: &str, pairs: Vec<(String, String)>) -> Self {
+        // HAProxy's `pat_ref_new` starts with an empty generation tree; a loaded file
+        // creates the node of generation 0 on its first append. An append never deletes a
+        // node (a `del` leaves an emptied one), so the node set is tracked on its own.
+        let mut nodes = BTreeSet::new();
+        if !pairs.is_empty() {
+            nodes.insert(0);
+        }
         Self {
             id,
             kind,
@@ -180,8 +234,119 @@ impl PatRef {
             map_keys: Mutex::new(MapKeys::Str),
             map_vals: Mutex::new(MapVals::Str),
             entries: RwLock::new(table_of(pairs)),
+            gens: Mutex::new(GenSet { curr: 0, next: 0, nodes, versions: Vec::new() }),
             version: AtomicU64::new(1),
         }
+    }
+
+    /// The generation the requests see, and the newest prepared one.
+    #[must_use]
+    pub fn generations(&self) -> (u32, u32) {
+        let st = lock(&self.gens);
+        (st.curr, st.next)
+    }
+
+    /// `prepare`: a new generation, started empty with the current table's readers. The
+    /// new generation's number.
+    fn prepare(&self) -> u32 {
+        let mut st = lock(&self.gens);
+        st.next = st.next.wrapping_add(1);
+        let n = st.next;
+        st.versions.push((n, PatTable::with_readers_of(&read(&self.entries))));
+        n
+    }
+
+    /// `add` to a prepared generation (`HAProxy`'s `cli_parse_add_map` with `@<ver>`):
+    /// a future generation refuses, the current one is the table itself, and the rest go
+    /// into the generation's table, created on first use as `HAProxy`'s does.
+    fn add_gen(&self, gen: u32, key: &str, val: &str) -> Result<(), String> {
+        if gen == lock(&self.gens).curr {
+            return self.add(key, val);
+        }
+        self.version_future_err(gen)?;
+        self.check_key(key)?;
+        if self.kind == RefKind::Map {
+            self.check_val(val)?;
+        }
+        let mut st = lock(&self.gens);
+        st.nodes.insert(gen);
+        if let Some((_, t)) = st.versions.iter_mut().find(|(v, _)| *v == gen) {
+            t.insert(next_entry_id(), key, val);
+        } else {
+            let mut t = PatTable::with_readers_of(&read(&self.entries));
+            t.insert(next_entry_id(), key, val);
+            st.versions.push((gen, t));
+        }
+        Ok(())
+    }
+
+    /// `commit`: make `genid` the generation the requests see, and drop the generations
+    /// it supersedes (`HAProxy`'s `pat_ref_commit` + `pat_ref_purge_range`).
+    fn commit(&self, genid: u32) -> Result<(), String> {
+        let table = {
+            let mut st = lock(&self.gens);
+            // A commit is `curr < gen <= next`.
+            if !(genid.wrapping_sub(st.curr.wrapping_add(1)) < st.next.wrapping_sub(st.curr))
+                || (genid.wrapping_sub(st.curr) as i32) <= 0
+            {
+                return Err("Version number out of range.".to_string());
+            }
+            st.curr = genid;
+            // The commit purges every generation in the range below `genid`, node for
+            // node, and keeps `genid` itself (a later `show @<genid>` still lists its
+            // entries) and the not-yet-committed newer ones.
+            st.versions.retain(|(v, _)| !superseded(*v, genid));
+            st.nodes.retain(|v| !superseded(*v, genid));
+            st.versions
+                .iter()
+                .position(|(v, _)| *v == genid)
+                .map(|i| st.versions.remove(i).1)
+        };
+        let new = match table {
+            Some(t) => t,
+            // A version that was prepared but never added to: empty, like the one above.
+            None => PatTable::with_readers_of(&read(&self.entries)),
+        };
+        *write(&self.entries) = new;
+        self.changed();
+        Ok(())
+    }
+
+    /// `clear` of a generation. `HAProxy` purges it with `pat_ref_purge_range(gen, gen)`,
+    /// which walks the generation nodes in order and stops at the first one outside the
+    /// range: the generation is purged (node and entries) only when it is the reference's
+    /// oldest node -- an unknown, or not-oldest, one is a no-op. An emptied node still
+    /// blocks the ones after it.
+    fn clear_gen(&self, gen: u32) {
+        let (purge, is_curr) = {
+            let st = lock(&self.gens);
+            let purge = st.nodes.contains(&gen) && st.nodes.iter().next() == Some(&gen);
+            (purge, purge && gen == st.curr)
+        };
+        if !purge {
+            return;
+        }
+        {
+            let mut st = lock(&self.gens);
+            st.nodes.remove(&gen);
+            st.versions.retain(|(v, _)| *v != gen);
+        }
+        if is_curr {
+            write(&self.entries).clear();
+            self.changed();
+        }
+    }
+
+    /// The `add map|acl @<ver>` error when the version was never prepared.
+    fn version_future_err(&self, gen: u32) -> Result<(), String> {
+        let st = lock(&self.gens);
+        if (gen.wrapping_sub(st.next) as i32) > 0 {
+            return Err(format!(
+                "Version number in the future, please use 'prepare {}' before.",
+                if self.kind == RefKind::Map { "map" } else { "acl" }
+            ));
+        }
+        Ok(())
     }
 
     /// The version of the entries; it moves on every change.
@@ -250,6 +415,12 @@ impl PatRef {
         self.check_key(key)?;
         if self.kind == RefKind::Map {
             self.check_val(val)?;
+        }
+        // The first append to a generation creates its node, as `HAProxy`'s does.
+        {
+            let mut st = lock(&self.gens);
+            let curr = st.curr;
+            st.nodes.insert(curr);
         }
         write(&self.entries).insert(next_entry_id(), key, val);
         self.changed();
@@ -647,22 +818,33 @@ fn show_list(kind: RefKind) -> String {
     let mut out = String::from("# id (file) description\n");
     for r in list(kind) {
         let users = lock(&r.users).join(", ");
-        let n = read(&r.entries).len();
+        // `entry_cnt` is `ref->entry_cnt`: the entries of every generation, not only the
+        // current one (a `prepare` + `add @<ver>` raises it before the `commit`).
+        let n = {
+            let st = lock(&r.gens);
+            read(&r.entries).len() + st.versions.iter().map(|(_, t)| t.len()).sum::<usize>()
+        };
+        let (curr, next) = r.generations();
         let what = if r.file.is_empty() { users } else { format!("pattern loaded from file '{}' used by {users}", r.file) };
-        let _ = writeln!(out, "{} ({}) {what}. curr_ver=0 next_ver=0 entry_cnt={n}", r.id, r.file);
+        let _ = writeln!(out, "{} ({}) {what}. curr_ver={curr} next_ver={next} entry_cnt={n}", r.id, r.file);
     }
     out
 }
 
 fn show_entries(r: &PatRef) -> String {
+    let t = read(&r.entries);
+    show_table(&t, r.kind)
+}
+
+fn show_table(t: &PatTable, kind: RefKind) -> String {
     let mut out = String::new();
-    for e in r.entries() {
-        match r.kind {
+    for (id, e) in t.iter() {
+        match kind {
             RefKind::Map => {
-                let _ = writeln!(out, "0x{:x} {} {}", e.id, e.key, e.val);
+                let _ = writeln!(out, "0x{:x} {} {}", id, e.key, e.val);
             }
             RefKind::Acl => {
-                let _ = writeln!(out, "0x{:x} {}", e.id, e.key);
+                let _ = writeln!(out, "0x{:x} {}", id, e.key);
             }
         }
     }
@@ -747,9 +929,52 @@ pub fn get_map(id: Option<&str>, key: Option<&str>, limit: usize) -> String {
     line
 }
 
-/// Runs `show|add|set|del|clear map|acl <args>` (`verb` and `kind` already split off).
-/// `payload` carries the lines of an `add map <id> <<` command. The answer is what the CLI
-/// prints, without the closing empty line.
+/// `get acl <id> <value>` (`HAProxy`'s `cli_parse_get_acl`, reusing
+/// `cli_io_handler_map_lookup`): one line per ACL reader of the file, in the order they
+/// were registered, each saying whether the sample matched one of the reader's patterns
+/// and, when it did, the first one, in file order.
+#[must_use]
+pub fn get_acl(id: Option<&str>, key: Option<&str>, limit: usize) -> String {
+    let missing = "Missing ACL identifier and/or key.\n";
+    let (Some(id), Some(key)) = (id, key) else {
+        return missing.to_string();
+    };
+    let r = match find(RefKind::Acl, id) {
+        Ok(r) => r,
+        Err(e) => return format!("{e}\n"),
+    };
+    let t = read(&r.entries);
+    let sample = crate::sample::Sample::Str(key.to_string());
+    let mut out = String::new();
+    for (i, (method, ci)) in t.reader_methods().iter().enumerate() {
+        let mut line = String::new();
+        let put = |line: &mut String, piece: &str| {
+            if line.len() + piece.len() <= limit {
+                line.push_str(piece);
+            }
+        };
+        put(&mut line, &format!("type={method}"));
+        put(&mut line, if *ci { ", case=insensitive" } else { ", case=sensitive" });
+        match t.reader_match(i, &sample) {
+            None => put(&mut line, ", match=no"),
+            Some(pat) => {
+                put(&mut line, ", match=yes");
+                // `str`, `beg` and `ip` map through an ebtree, the rest are lists.
+                put(&mut line, if matches!(method.as_str(), "str" | "beg" | "ip") { ", idx=tree" } else { ", idx=list" });
+                if line.len() + 10 + pat.len() <= limit {
+                    line.push_str(&format!(", pattern=\"{pat}\""));
+                }
+            }
+        }
+        put(&mut line, "\n");
+        out.push_str(&line);
+    }
+    out
+}
+
+/// Runs `show|add|set|del|clear|prepare|commit map|acl <args>` (`verb` and `kind` already
+/// split off). `payload` carries the lines of an `add map <id> <<` command. The answer is
+/// what the CLI prints, without the closing empty line.
 #[must_use]
 pub fn command(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> String {
     match run(verb, kind, args, payload) {
@@ -758,34 +983,77 @@ pub fn command(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) 
     }
 }
 
+/// `@<ver> <ref>`: the versioned form of `add`, `show`, `clear` and `commit` carries the
+/// version before the identifier. The other commands do not parse it: `@` reaches the
+/// lookup as part of the name, where it is not found.
+fn versioned<'a>(args: &[&'a str]) -> (Option<u32>, Option<&'a str>) {
+    match args.first() {
+        Some(a0) if a0.starts_with('@') => (Some(str2u32(&a0[1..])), args.get(1).copied()),
+        _ => (None, args.first().copied()),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Result<String, String> {
     let word = kind.word();
-    let ident_or = |missing: String| args.first().copied().ok_or(missing);
+    let unknown = || format!("Unknown {} identifier. Please use #<id> or <file>.", if kind == RefKind::Map { "map" } else { "ACL" });
+    let missing_id = || format!("Missing {} identifier.", if kind == RefKind::Map { "map" } else { "ACL" });
+    // `@<ver> <ref>`: the versioned form of `add`, `show`, `clear` and `commit` carries
+    // the version before the identifier. The other commands do not parse it: `@` reaches
+    // the lookup as part of the name, where it is not found.
     match verb {
-        "show" => match args.first() {
-            None => Ok(show_list(kind)),
-            Some(id) => {
-                let r = find(kind, id)?;
-                Ok(show_entries(&r))
-            }
-        },
+        "show" => {
+            let (gen, id) = versioned(args);
+            let out = match (gen, id) {
+                (None, None) => show_list(kind),
+                (None, Some(id)) => {
+                    let r = find(kind, id)?;
+                    show_entries(&r)
+                }
+                (Some(_), None) => return Err(unknown()),
+                (Some(g), Some(id)) => {
+                    let r = find(kind, id)?;
+                    if g == lock(&r.gens).curr {
+                        show_entries(&r)
+                    } else {
+                        let st = lock(&r.gens);
+                        st.versions.iter().find(|(v, _)| *v == g).map(|(_, t)| show_table(t, kind)).unwrap_or_default()
+                    }
+                }
+            };
+            Ok(out)
+        }
         "clear" => {
-            let id = ident_or(format!("Missing {} identifier.", if kind == RefKind::Map { "map" } else { "ACL" }))?;
+            let (gen, id) = versioned(args);
+            let Some(id) = id else {
+                // Both `clear map` and `clear map @<ver>` with no identifier.
+                return Err(missing_id());
+            };
             let r = find(kind, id)?;
             r.writable()?;
-            write(&r.entries).clear();
-            r.changed();
+            // A plain `clear` purges the current generation, through the same rule as a
+            // `clear @<ver>`: only when that generation is the reference's oldest node.
+            r.clear_gen(gen.unwrap_or_else(|| r.generations().0));
             Ok(String::new())
         }
         "add" => {
-            if let Some(body) = payload.filter(|_| kind == RefKind::Map && args.len() == 1) {
-                let r = find(kind, args[0])?;
+            let (gen, rest): (Option<u32>, &[&str]) = match args.first() {
+                Some(a0) if a0.starts_with('@') => (Some(str2u32(&a0[1..])), &args[1..]),
+                _ => (None, args),
+            };
+            if let Some(body) = payload.filter(|_| kind == RefKind::Map && rest.len() == 1) {
+                let r = find(kind, rest[0])?;
+                if let Some(g) = gen {
+                    r.version_future_err(g)?;
+                }
                 for line in body.lines() {
                     let mut it = line.split_whitespace();
                     let Some(key) = it.next() else { continue };
                     let Some(val) = it.next() else { return Err(format!("Missing value for key '{key}'.")) };
-                    r.add(key, val)?;
+                    match gen {
+                        None => r.add(key, val)?,
+                        Some(g) => r.add_gen(g, key, val)?,
+                    }
                 }
                 return Ok(String::new());
             }
@@ -795,11 +1063,34 @@ fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Resul
                 "'add acl' expects two parameters: ACL identifier and pattern.".to_string()
             };
             let want = if kind == RefKind::Map { 3 } else { 2 };
-            if args.len() < want {
+            if rest.len() < want {
                 return Err(usage);
             }
-            let r = find(kind, args[0])?;
-            r.add(args[1], if kind == RefKind::Map { args[2] } else { "" })?;
+            let r = find(kind, rest[0])?;
+            let val = if kind == RefKind::Map { rest[2] } else { "" };
+            match gen {
+                None => r.add(rest[1], val)?,
+                Some(g) => r.add_gen(g, rest[1], val)?,
+            }
+            Ok(String::new())
+        }
+        "prepare" => {
+            let Some(id) = args.first().copied() else {
+                return Err(unknown());
+            };
+            let r = find(kind, id)?;
+            Ok(format!("New version created: {}\n", r.prepare()))
+        }
+        "commit" => {
+            let (gen, id) = versioned(args);
+            let Some(gen) = gen else {
+                return Err("Missing version number.".to_string());
+            };
+            let Some(id) = id else {
+                return Err(missing_id());
+            };
+            let r = find(kind, id)?;
+            r.commit(gen)?;
             Ok(String::new())
         }
         "set" => {
@@ -831,12 +1122,13 @@ fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Resul
             }
             let r = find(kind, args[0])?;
             r.writable()?;
-            let by_ref = args[1].starts_with('#');
             let removed = {
                 let mut t = write(&r.entries);
                 t.ids(args[1]).into_iter().filter(|id| t.remove(*id)).count()
             };
-            if removed == 0 && by_ref {
+            // `HAProxy`'s `pat_ref_delete` found nothing: the entry is not in the current
+            // generation, and the CLI says so, `#<id>` reference or key.
+            if removed == 0 {
                 return Err("Key not found.".to_string());
             }
             r.changed();

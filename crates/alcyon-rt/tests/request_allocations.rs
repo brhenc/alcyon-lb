@@ -1786,3 +1786,20 @@ fn map_lookup_allocates_nothing_per_request() {
         );
     }
 }
+
+/// T653 item 1: a frontend with `http-response do-log` and `http-after-response do-log`
+/// allocates nothing per steady-state keep-alive request (`DO_LOG_POINTS` pool).
+#[test]
+fn a_request_with_response_do_log_allocates_nothing() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fe = "  log-format \"%ST %[var(txn.x)]\"\n  \
+              http-response do-log\n  \
+              http-response set-var(txn.x) int(42)\n  \
+              http-after-response do-log\n";
+    let (few, lines) = logged_proxied_allocations(100, fe);
+    let (many, _) = logged_proxied_allocations(1100, fe);
+    println!("[MEASUREMENT T653 1] response do-log allocations: 100 requests {few}, 1100 requests {many}");
+    assert!(lines > 0, "no log line arrived");
+    assert_eq!(many, few, "1000 more response do-log requests made {} more allocations", many.abs_diff(few));
+}
+

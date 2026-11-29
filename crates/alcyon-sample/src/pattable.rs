@@ -452,6 +452,30 @@ impl PatTable {
         self.readers.iter().map(|r| (r.method.clone(), r.case_insensitive)).collect()
     }
 
+    /// A new table with the same readers, in the same order, as `src`, and no entries:
+    /// a version being prepared for `commit` (the stats socket's `prepare`).
+    #[must_use]
+    pub fn with_readers_of(src: &Self) -> Self {
+        let mut t = Self::new();
+        for (method, ci) in src.reader_methods() {
+            // The table is empty, so `reader` compiles no pattern and cannot fail.
+            let _ = t.reader(&method, ci);
+        }
+        t
+    }
+
+    /// The key of the first entry of reader `i`, in file order, that matches `sample`.
+    #[must_use]
+    pub fn reader_match(&self, i: usize, sample: &crate::sample::Sample) -> Option<&str> {
+        let id = self
+            .readers
+            .get(i)?
+            .compiled
+            .iter()
+            .find_map(|(&id, m)| m.matches(sample).then_some(id))?;
+        self.entries.get(&id).map(|e| e.key.as_ref())
+    }
+
     /// The compiled patterns of reader `i`, in file order.
     pub fn compiled(&self, i: usize) -> impl Iterator<Item = &Matcher> {
         self.readers.get(i).into_iter().flat_map(|r| r.compiled.values())
