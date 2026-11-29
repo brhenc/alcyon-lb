@@ -54,6 +54,15 @@ pub enum SectionKind {
     Listen,
 }
 
+impl SectionKind {
+    /// A section whose rules can read backend data (`SMP_USE_BKEND`): a backend and a listen
+    /// are backends; a frontend and the defaults section are not (their request rules have no
+    /// single backend to read, and so `HAProxy` refuses a backend fetch there).
+    pub const fn has_backend(self) -> bool {
+        matches!(self, Self::Backend | Self::Listen)
+    }
+}
+
 /// Where a sample expression was written, as the parser saw it: an ACL's expression
 /// (`acl <name> <expr>`, `{ <expr> ... }`) or a log-format's `%[<expr>]`.
 ///

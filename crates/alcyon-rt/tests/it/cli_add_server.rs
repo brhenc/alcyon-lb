@@ -241,12 +241,12 @@ fn add_server_validation_keywords_and_algorithms() {
     let from = cli(&sock, &format!("add server be/bad 127.0.0.1:{o1} from be/s1"));
     assert!(from.contains("'from'"), "from refused: {from:?}");
 
-    // S5d keywords refused in S5b on Alcyon.
+    // Unimplemented S5d / dynamic_ok keywords refused cleanly without silent drops.
     if !is_oracle() {
-        for kw in ["check", "track be/s1", "agent-check", "agent-inter 1s", "inter 200ms", "rise 2", "fall 3", "port 8080", "addr 127.0.0.1"] {
+        for kw in ["healthcheck hc1", "check-reuse-pool", "check-pool-conn-name foo"] {
             let r = cli(&sock, &format!("add server be/bad 127.0.0.1:{o1} {kw}"));
             let k = kw.split_whitespace().next().unwrap();
-            assert!(r.contains(&format!("'{k}'")), "S5b must refuse {kw}: {r:?}");
+            assert!(r.contains(&format!("'{k}'")), "must refuse {kw}: {r:?}");
         }
         // Other refused HAProxy dynamic_ok keywords not implemented or not silently dropped.
         for kw in ["guid g1", "ws auto", "idle-ping 1s", "minconn 2", "shard 1", "slowstart 1s", "strict-maxconn", "ciphers AES"] {
@@ -797,4 +797,620 @@ fn add_server_stick_table_reused_id_and_cookie_persistence() {
         let r_ck1 = get_with_headers(fe, "/", &[("x-be", "be_ck"), ("Cookie", "SRV=ck1")]);
         assert!(r_ck1.ends_with("O3\n"), "reused slot cookie ck1: {r_ck1:?}");
     }
+}
+
+fn srv_state_row(sock: &str, be: &str, srv: &str) -> Vec<String> {
+    let state = cli(sock, &format!("show servers state {be}"));
+    for line in state.lines() {
+        if line.is_empty() || line.starts_with('#') || line == "1" {
+            continue;
+        }
+        let cols: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        if cols.get(3).map(String::as_str) == Some(srv) {
+            return cols;
+        }
+    }
+    panic!("server {be}/{srv} missing in show servers state:\n{state}");
+}
+
+fn wait_srv_state(sock: &str, be: &str, srv: &str, op: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = srv_state_row(sock, be, srv);
+        if row.get(5).map(String::as_str) == Some(op) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting {be}/{srv} op={op}, got {row:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn drain_udp(sink: &std::net::UdpSocket, wait: Duration) -> Vec<String> {
+    let mut lines = Vec::new();
+    let deadline = Instant::now() + wait;
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        if let Ok(n) = sink.recv(&mut buf) {
+            for line in String::from_utf8_lossy(&buf[..n]).lines() {
+                if !line.is_empty() {
+                    lines.push(line.to_string());
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn info_tasks(sock: &str) -> i64 {
+    let out = cli(sock, "show info");
+    out.lines()
+        .find_map(|l| l.strip_prefix("Tasks:"))
+        .expect("Tasks line in show info")
+        .trim()
+        .parse()
+        .expect("Tasks integer")
+}
+
+#[test]
+fn add_server_s5d_check_disabled_until_enable_health_and_del_purges() {
+    let (o1, c1) = count_origin("O1\n");
+    let (o2, c2) = count_origin("O2\n");
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+    sink.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+    let sink_port = sink.local_addr().unwrap().port();
+    let cfg = format!(
+        "global\n  stats socket {{sock}} mode 600 level admin\n  nbthread 2\n\
+         defaults\n  mode http\n  timeout connect 1s\n  timeout client 10s\n  timeout server 10s\n\
+         backend be\n  option log-health-checks\n  option httpchk GET /\n  log 127.0.0.1:{sink_port} daemon\n  \
+         server s1 127.0.0.1:{o1}\n"
+    );
+    let (_p, sock) = start_cfg("s5d-chk", cfg);
+
+    // 1. Added server with `check` starts disabled (`srv_check_state == 2`), no check connections hit origin.
+    assert_eq!(
+        cli(&sock, &format!("add server be/ck 127.0.0.1:{o2} check inter 50ms rise 1 fall 1")),
+        "New server registered.\n\n"
+    );
+    let row0 = srv_state_row(&sock, "be", "ck");
+    assert_eq!(row0[5], "0", "ck op_state starts stopped: {row0:?}");
+    assert_eq!(row0[6], "1", "ck admin_state starts maint: {row0:?}");
+    assert_eq!(row0[13], "2", "ck srv_check_state starts configured+disabled (2): {row0:?}");
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(c2.load(Ordering::Relaxed), 0, "no check connections may reach origin before enable health");
+
+    // 2. Enable server + enable health -> checks start running and mark server UP.
+    assert_eq!(cli(&sock, "enable server be/ck"), "\n");
+    assert_eq!(cli(&sock, "enable health be/ck"), "\n");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while c2.load(Ordering::Relaxed) < 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_srv_state(&sock, "be", "ck", "2");
+    assert!(c2.load(Ordering::Relaxed) >= 1, "origin should receive check connections after enable health");
+    let row_up = srv_state_row(&sock, "be", "ck");
+    let chk_state: u32 = row_up[13].parse().unwrap();
+    assert_eq!(chk_state & 6, 6, "ck srv_check_state must have configured+enabled (6): {row_up:?}");
+
+    let logs_up = drain_udp(&sink, Duration::from_millis(200));
+    assert!(
+        logs_up.iter().any(|l| l.contains("Health check for server be/ck succeeded")),
+        "expected health-check success syslog for be/ck: {logs_up:?}"
+    );
+
+    // 3. `del server` purges the check task cleanly: no further connections or log lines.
+    assert_eq!(cli(&sock, "disable server be/ck"), "\n");
+    assert_eq!(cli(&sock, "del server be/ck"), "Server deleted.\n\n");
+    let _ = drain_udp(&sink, Duration::from_millis(100));
+    let count_at_del = c2.load(Ordering::Relaxed);
+    let logs_after = drain_udp(&sink, Duration::from_millis(250));
+    assert_eq!(c2.load(Ordering::Relaxed), count_at_del, "deleted server check must not connect to origin");
+    assert!(
+        !logs_after.iter().any(|l| l.contains("be/ck") || l.contains("be/ ") || l.contains("be/,")),
+        "deleted server check logged after del server: {logs_after:?}"
+    );
+
+    // 4. Re-adding under the same name gets a fresh disabled check that activates cleanly on enable health.
+    let c2_before_readd = c2.load(Ordering::Relaxed);
+    assert_eq!(
+        cli(&sock, &format!("add server be/ck 127.0.0.1:{o2} check inter 50ms rise 1 fall 1")),
+        "New server registered.\n\n"
+    );
+    assert_eq!(srv_state_row(&sock, "be", "ck")[13], "2", "re-added check starts disabled (2)");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(c2.load(Ordering::Relaxed), c2_before_readd, "re-added check must stay quiet before enable health");
+    assert_eq!(cli(&sock, "enable server be/ck"), "\n");
+    assert_eq!(cli(&sock, "enable health be/ck"), "\n");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while c2.load(Ordering::Relaxed) <= c2_before_readd && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_srv_state(&sock, "be", "ck", "2");
+    assert!(c2.load(Ordering::Relaxed) > c2_before_readd, "re-added check must run after enable health");
+    assert_eq!(cli(&sock, "disable server be/ck"), "\n");
+    assert_eq!(cli(&sock, "del server be/ck"), "Server deleted.\n\n");
+
+    // 5. 1,100 add/check/del cycles on Alcyon stay bounded in tasks & slots.
+    if !is_oracle() {
+        std::thread::sleep(Duration::from_millis(100));
+        let tasks_before = info_tasks(&sock);
+        for i in 0..1_100 {
+            let name = format!("chk_{}", i % 3);
+            assert_eq!(
+                cli(&sock, &format!("add server be/{name} 127.0.0.1:{o2} check inter 200ms")),
+                "New server registered.\n\n"
+            );
+            assert_eq!(cli(&sock, &format!("del server be/{name}")), "Server deleted.\n\n");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let tasks_after = info_tasks(&sock);
+        assert_eq!(
+            tasks_after, tasks_before,
+            "1100 add/check/del cycles must not leak tasks ({tasks_before} -> {tasks_after})"
+        );
+    }
+    let _ = c1;
+}
+
+#[test]
+fn add_server_s5d_agent_check_disabled_until_enable_agent_and_del_purges() {
+    let (o1, _) = count_origin("O1\n");
+    let agent_l = TcpListener::bind("127.0.0.1:0").expect("agent");
+    let agent_port = agent_l.local_addr().unwrap().port();
+    let agent_hits = Arc::new(AtomicUsize::new(0));
+    let seen_send = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let hits_bg = Arc::clone(&agent_hits);
+    let send_bg = Arc::clone(&seen_send);
+    std::thread::spawn(move || {
+        for conn in agent_l.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            hits_bg.fetch_add(1, Ordering::Relaxed);
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            if n > 0 && send_bg.lock().unwrap().is_empty() {
+                *send_bg.lock().unwrap() = buf[..n].to_vec();
+            }
+            let _ = conn.write_all(b"ready up\n");
+            let _ = conn.flush();
+        }
+    });
+
+    let cfg = format!(
+        "global\n  stats socket {{sock}} mode 600 level admin\n  nbthread 2\n\
+         defaults\n  mode http\n  timeout connect 1s\n  timeout client 10s\n  timeout server 10s\n\
+         backend be\n  server s1 127.0.0.1:{o1}\n"
+    );
+    let (_p, sock) = start_cfg("s5d-agent", cfg);
+
+    // Error paths for enable agent and missing agent-port.
+    assert_eq!(cli(&sock, "enable agent"), "Require 'backend/server'.\n\n");
+    assert_eq!(cli(&sock, "enable agent badtarget"), "Require 'backend/server'.\n\n");
+    assert_eq!(cli(&sock, "enable agent nope/s1"), "No such backend.\n\n");
+    assert_eq!(cli(&sock, "enable agent be/nope"), "No such server.\n\n");
+    assert_eq!(
+        cli(&sock, "enable agent be/s1"),
+        "Agent was not configured on this server, cannot enable.\n\n"
+    );
+    assert_eq!(cli(&sock, "disable agent be/s1"), "\n");
+    let no_port = cli(&sock, &format!("add server be/bad 127.0.0.1:{o1} agent-check agent-inter 100ms"));
+    assert!(no_port.contains("does not have agent port"), "missing agent-port: {no_port:?}");
+    assert_eq!(cli(&sock, "disable agent"), "Require 'backend/server'.\n\n");
+    assert_eq!(
+        cli(&sock, &format!("add server be/ag_p 127.0.0.1 agent-check port {agent_port} agent-inter 100ms")),
+        "New server registered.\n\n"
+    );
+    let ag_p_row = srv_state_row(&sock, "be", "ag_p");
+    assert_eq!(ag_p_row[14], "18", "agent-check using `port` fallback starts configured+disabled: {ag_p_row:?}");
+    assert_eq!(cli(&sock, "del server be/ag_p"), "Server deleted.\n\n");
+
+    // Add server with agent-check -> starts disabled (`srv_agent_state == 18`), 0 connections until enable agent.
+    assert_eq!(
+        cli(
+            &sock,
+            &format!(
+                "add server be/ag 127.0.0.1:{o1} agent-check agent-addr 127.0.0.1 agent-port {agent_port} agent-send hello agent-inter 50ms rise 1 fall 1"
+            )
+        ),
+        "New server registered.\n\n"
+    );
+    let row0 = srv_state_row(&sock, "be", "ag");
+    assert_eq!(row0[14], "18", "srv_agent_state starts configured+agent+disabled (18): {row0:?}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(agent_hits.load(Ordering::Relaxed), 0, "agent-check must not connect before enable agent");
+
+    // Enable agent -> connects, sends "hello", applies "ready up" -> server becomes UP!
+    assert_eq!(cli(&sock, "enable agent be/ag"), "\n");
+    wait_srv_state(&sock, "be", "ag", "2");
+    assert_eq!(seen_send.lock().unwrap().as_slice(), b"hello");
+    let row_up = srv_state_row(&sock, "be", "ag");
+    let ag_state: u32 = row_up[14].parse().unwrap();
+    assert_eq!(ag_state & 22, 22, "srv_agent_state must have configured+enabled+agent (22): {row_up:?}");
+
+    // Disable agent -> stops connections without deleting; then disable server + del server -> purges task.
+    assert_eq!(cli(&sock, "disable agent be/ag"), "\n");
+    let paused_row = srv_state_row(&sock, "be", "ag");
+    assert_eq!(paused_row[14], "18", "srv_agent_state after disable agent: {paused_row:?}");
+    std::thread::sleep(Duration::from_millis(80));
+    let hits_while_disabled = agent_hits.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(160));
+    assert_eq!(agent_hits.load(Ordering::Relaxed), hits_while_disabled, "disabled agent must stay idle");
+    assert_eq!(cli(&sock, "disable server be/ag"), "\n");
+    assert_eq!(cli(&sock, "del server be/ag"), "Server deleted.\n\n");
+    std::thread::sleep(Duration::from_millis(100));
+    let hits_at_del = agent_hits.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        agent_hits.load(Ordering::Relaxed),
+        hits_at_del,
+        "deleted server agent-check must not connect to agent origin"
+    );
+}
+
+#[test]
+fn add_server_s5d_track_validation_and_newest_first_order() {
+    let (o1, _) = count_origin("O1\n");
+    let s1 = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp1");
+    let s2 = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp2");
+    let s3 = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp3");
+    for s in [&s1, &s2, &s3] {
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    }
+    let cfg = format!(
+        "global\n  stats socket {{sock}} mode 600 level admin\n\
+         defaults\n  mode http\n  timeout connect 10s\n  timeout client 30s\n  timeout server 30s\n\
+         backend be_check\n  server srv_check 127.0.0.1:{o1} check\n  server srv_no_check 127.0.0.1:{o1}\n  \
+         server srv_agent 127.0.0.1:{o1} agent-check agent-port {o1}\n\
+         backend be1\n  log 127.0.0.1:{} daemon\n  server srv 127.0.0.1:{o1} check\n\
+         backend be2\n  log 127.0.0.1:{} daemon\n  server srv 127.0.0.1:{o1} check\n\
+         backend be3\n  log 127.0.0.1:{} daemon\n  server srv 127.0.0.1:{o1} check\n",
+        s1.local_addr().unwrap().port(),
+        s2.local_addr().unwrap().port(),
+        s3.local_addr().unwrap().port(),
+    );
+    let (_p, sock) = start_cfg("s5d-trk", cfg);
+
+    // Track refusals matching oracle (§6.2 + cli_add_track_server.vtc).
+    assert_eq!(
+        cli(&sock, &format!("add server be_check/s1 127.0.0.1:{o1} track be_check/srv_no_check")),
+        "unable to use be_check/srv_no_check for tracking as it does not have any check nor agent enabled.\n\n"
+    );
+    assert_eq!(
+        cli(&sock, &format!("add server be_check/s1 127.0.0.1:{o1} track nope/x")),
+        "unable to find required proxy 'nope' for tracking.\n\n"
+    );
+    assert_eq!(
+        cli(&sock, &format!("add server be_check/s1 127.0.0.1:{o1} track be_check/nope")),
+        "unable to find required server 'nope' for tracking.\n\n"
+    );
+    assert_eq!(
+        cli(&sock, &format!("add server be_check/s1 127.0.0.1:{o1} check track be_check/srv_check")),
+        "unable to enable checks and tracking at the same time!\n\n"
+    );
+    assert_eq!(
+        cli(&sock, &format!("add server be_check/s1 127.0.0.1:{o1} track be_check/srv_check")),
+        "New server registered.\n\n"
+    );
+    assert_eq!(
+        cli(&sock, &format!("add server be_check/s3 127.0.0.1:{o1} track be_check/s1")),
+        "unable to use be_check/s1 for tracking as it is a dynamic server.\n\n"
+    );
+    // Static agent-check server can be tracked, and dynamic server with agent-check + track works.
+    assert_eq!(
+        cli(&sock, &format!("add server be_check/s_ag 127.0.0.1:{o1} agent-check agent-port {o1} track be_check/srv_agent")),
+        "New server registered.\n\n"
+    );
+
+    // Scenario 1: 3 dynamic servers, delete first (s1) -> newest-first notification order (srv, s3, s2, s1; then srv, s3, s2).
+    for sv in ["s1", "s2", "s3"] {
+        assert_eq!(cli(&sock, &format!("add server be1/{sv} 127.0.0.1:{o1} track be1/srv")), "New server registered.\n\n");
+        assert_eq!(cli(&sock, &format!("enable server be1/{sv}")), "\n");
+    }
+    assert_eq!(cli(&sock, "disable server be1/srv"), "\n");
+    assert_eq!(cli(&sock, "del server be1/s1"), "Server deleted.\n\n");
+    assert_eq!(cli(&sock, "enable server be1/srv"), "\n");
+    let l1 = drain_udp(&s1, Duration::from_millis(250));
+    let expect1 = [
+        "Server be1/s1 is UP/READY (leaving forced maintenance).",
+        "Server be1/s2 is UP/READY (leaving forced maintenance).",
+        "Server be1/s3 is UP/READY (leaving forced maintenance).",
+        "Server be1/srv is going DOWN for maintenance.",
+        "Server be1/s3 is going DOWN for maintenance via be1/srv.",
+        "Server be1/s2 is going DOWN for maintenance via be1/srv.",
+        "Server be1/s1 is going DOWN for maintenance via be1/srv.",
+        "Server be1/srv is UP/READY (leaving forced maintenance).",
+        "Server be1/s3 is UP/READY (leaving maintenance).",
+        "Server be1/s2 is UP/READY (leaving maintenance).",
+    ];
+    let filtered1: Vec<&str> = l1
+        .iter()
+        .filter(|l| l.contains("Server be1/"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(filtered1.len(), expect1.len(), "be1 syslog count: {l1:?}");
+    for (got, want) in filtered1.iter().zip(expect1.iter()) {
+        assert!(got.contains(want), "be1 order mismatch: got {got:?}, want {want:?}\nall: {l1:?}");
+    }
+
+    // Scenario 2: 3 dynamic servers, delete middle (s2) -> newest-first (srv, s3, s1).
+    for sv in ["s1", "s2", "s3"] {
+        assert_eq!(cli(&sock, &format!("add server be2/{sv} 127.0.0.1:{o1} track be2/srv")), "New server registered.\n\n");
+        assert_eq!(cli(&sock, &format!("enable server be2/{sv}")), "\n");
+    }
+    assert_eq!(cli(&sock, "disable server be2/srv"), "\n");
+    assert_eq!(cli(&sock, "del server be2/s2"), "Server deleted.\n\n");
+    assert_eq!(cli(&sock, "enable server be2/srv"), "\n");
+    let l2 = drain_udp(&s2, Duration::from_millis(250));
+    let expect2 = [
+        "Server be2/s1 is UP/READY (leaving forced maintenance).",
+        "Server be2/s2 is UP/READY (leaving forced maintenance).",
+        "Server be2/s3 is UP/READY (leaving forced maintenance).",
+        "Server be2/srv is going DOWN for maintenance.",
+        "Server be2/s3 is going DOWN for maintenance via be2/srv.",
+        "Server be2/s2 is going DOWN for maintenance via be2/srv.",
+        "Server be2/s1 is going DOWN for maintenance via be2/srv.",
+        "Server be2/srv is UP/READY (leaving forced maintenance).",
+        "Server be2/s3 is UP/READY (leaving maintenance).",
+        "Server be2/s1 is UP/READY (leaving maintenance).",
+    ];
+    let filtered2: Vec<&str> = l2
+        .iter()
+        .filter(|l| l.contains("Server be2/"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(filtered2.len(), expect2.len(), "be2 syslog count: {l2:?}");
+    for (got, want) in filtered2.iter().zip(expect2.iter()) {
+        assert!(got.contains(want), "be2 order mismatch: got {got:?}, want {want:?}\nall: {l2:?}");
+    }
+
+    // Scenario 3: delete all 3 trackers -> disable/enable srv only logs srv.
+    for sv in ["s1", "s2", "s3"] {
+        assert_eq!(cli(&sock, &format!("add server be3/{sv} 127.0.0.1:{o1} track be3/srv")), "New server registered.\n\n");
+        assert_eq!(cli(&sock, &format!("enable server be3/{sv}")), "\n");
+    }
+    assert_eq!(cli(&sock, "disable server be3/s1; del server be3/s1"), "\nServer deleted.\n\n");
+    assert_eq!(cli(&sock, "disable server be3/s3; del server be3/s3"), "\nServer deleted.\n\n");
+    assert_eq!(cli(&sock, "disable server be3/s2; del server be3/s2"), "\nServer deleted.\n\n");
+    assert_eq!(cli(&sock, "disable server be3/srv"), "\n");
+    assert_eq!(cli(&sock, "enable server be3/srv"), "\n");
+    let l3 = drain_udp(&s3, Duration::from_millis(250));
+    let expect3 = [
+        "Server be3/s1 is UP/READY",
+        "Server be3/s2 is UP/READY",
+        "Server be3/s3 is UP/READY",
+        "Server be3/s1 is going DOWN for maintenance.",
+        "Server be3/s3 is going DOWN for maintenance.",
+        "Server be3/s2 is going DOWN for maintenance.",
+        "Server be3/srv is going DOWN for maintenance.",
+        "Server be3/srv is UP/READY",
+    ];
+    let filtered3: Vec<&str> = l3
+        .iter()
+        .filter(|l| l.contains("Server be3/"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(filtered3.len(), expect3.len(), "be3 syslog count: {l3:?}");
+    for (got, want) in filtered3.iter().zip(expect3.iter()) {
+        assert!(got.contains(want), "be3 order mismatch: got {got:?}, want {want:?}\nall: {l3:?}");
+    }
+}
+
+#[test]
+fn add_server_s5d_cli_add_check_server_vtc_and_keywords() {
+    let (o1, _) = count_origin("OK\n");
+    // Silent origin that accepts and holds connections open until closed -> Layer7 timeout.
+    let silent_l = TcpListener::bind("127.0.0.1:0").expect("silent");
+    let silent_port = silent_l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in silent_l.incoming().flatten() {
+            held.push(conn);
+            if held.len() > 32 {
+                held.remove(0);
+            }
+        }
+    });
+    // Agent server: reads "hello" and replies "ready up\n".
+    let agent_l = TcpListener::bind("127.0.0.1:0").expect("agent");
+    let agent_port = agent_l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in agent_l.incoming().flatten() {
+            let mut c = conn;
+            let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0u8; 32];
+            let _ = c.read(&mut buf);
+            let _ = c.write_all(b"ready up\n");
+            let _ = c.flush();
+        }
+    });
+    let fe_proxy = common::reserve_addr();
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+    sink.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+    let sink_port = sink.local_addr().unwrap().port();
+    let cfg = format!(
+        "global\n  stats socket {{sock}} mode 600 level admin\n\
+         defaults\n  mode http\n  timeout client 10s\n  timeout server 10s\n  timeout connect 1s\n  timeout check 150ms\n\
+         backend be1\n  option log-health-checks\n  option httpchk GET /\n  log 127.0.0.1:{sink_port} daemon\n\
+         frontend fe-proxy\n  mode http\n  bind {fe_proxy} accept-proxy\n  http-request return status 200\n"
+    );
+    let (_p, sock) = start_cfg("s5d-vtc", cfg);
+
+    // Check `add server help` includes S5d keywords.
+    let help = cli(&sock, "add server help");
+    for kw in [
+        "check", "inter", "fastinter", "downinter", "rise", "fall", "port", "addr",
+        "on-error", "error-limit", "observe", "check-ssl", "check-sni", "no-check-sni-auto",
+        "check-alpn", "check-proto", "check-send-proxy", "check-via-socks4",
+        "agent-check", "agent-inter", "agent-port", "agent-addr", "agent-send", "track",
+    ] {
+        assert!(help.contains(&format!("{kw}\n")), "help missing {kw}: {help}");
+    }
+
+    let wait_log = |logs: &mut Vec<String>, needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            logs.extend(drain_udp(&sink, Duration::from_millis(40)));
+            if logs.iter().any(|l| l.contains(needle)) {
+                return;
+            }
+        }
+        panic!("timeout waiting for log {needle:?}; got:\n{logs:?}");
+    };
+    let mut logs = Vec::new();
+
+    // 1. s1: check on functional HTTP server -> Layer7 check passed, code: 200 -> delete.
+    assert_eq!(
+        cli(&sock, &format!("add server be1/s1 127.0.0.1:{o1} check inter 100ms rise 1 fall 1")),
+        "New server registered.\n\n"
+    );
+    assert_eq!(cli(&sock, "enable server be1/s1; enable health be1/s1"), "\n\n");
+    wait_log(&mut logs, "Health check for server be1/s1 succeeded");
+    assert_eq!(cli(&sock, "disable server be1/s1; del server be1/s1"), "\nServer deleted.\n\n");
+
+    // 2. s2: check on silent server -> Layer7 timeout -> disable server -> delete.
+    assert_eq!(
+        cli(&sock, &format!("add server be1/s2 127.0.0.1:{silent_port} check inter 100ms rise 1 fall 1")),
+        "New server registered.\n\n"
+    );
+    assert_eq!(cli(&sock, "enable server be1/s2; enable health be1/s2"), "\n\n");
+    wait_log(&mut logs, "Health check for server be1/s2 failed");
+    assert!(
+        logs.iter().any(|l| l.contains("Health check for server be1/s2 failed") && l.contains("Layer7 timeout")),
+        "expected s2 Layer7 timeout log: {logs:?}"
+    );
+    assert_eq!(cli(&sock, "disable server be1/s2; del server be1/s2"), "\nServer deleted.\n\n");
+
+    // 3. s3: agent check -> enable agent -> via agent : up -> disable & delete.
+    assert_eq!(
+        cli(
+            &sock,
+            &format!(
+                "add server be1/s3 127.0.0.1:{o1} agent-check agent-addr 127.0.0.1 agent-port {agent_port} agent-send hello agent-inter 100ms rise 1 fall 1"
+            )
+        ),
+        "New server registered.\n\n"
+    );
+    assert_eq!(cli(&sock, "enable agent be1/s3"), "\n");
+    wait_log(&mut logs, "Agent check for server be1/s3 succeeded");
+    assert_eq!(cli(&sock, "disable agent be1/s3; disable server be1/s3; del server be1/s3"), "\n\nServer deleted.\n\n");
+
+    // 4. s4: send-proxy WITHOUT check-send-proxy -> check fails against accept-proxy frontend!
+    assert_eq!(
+        cli(&sock, &format!("add server be1/s4 {fe_proxy} send-proxy check inter 100ms rise 1 fall 1")),
+        "New server registered.\n\n"
+    );
+    assert_eq!(cli(&sock, "enable server be1/s4; enable health be1/s4"), "\n\n");
+    wait_log(&mut logs, "Health check for server be1/s4 failed");
+    assert_eq!(cli(&sock, "disable server be1/s4; del server be1/s4"), "\nServer deleted.\n\n");
+
+    // 5. s5: send-proxy WITH check-send-proxy -> check succeeds against accept-proxy frontend!
+    assert_eq!(
+        cli(
+            &sock,
+            &format!("add server be1/s5 {fe_proxy} send-proxy check inter 100ms rise 1 fall 1 check-send-proxy")
+        ),
+        "New server registered.\n\n"
+    );
+    assert_eq!(cli(&sock, "enable server be1/s5; enable health be1/s5"), "\n\n");
+    wait_log(&mut logs, "Health check for server be1/s5 succeeded");
+
+    // 6. All remaining enabled S5d options accepted & wired.
+    assert_eq!(
+        cli(
+            &sock,
+            &format!(
+                "add server be1/full 127.0.0.1:{o1} check inter 500ms fastinter 200ms downinter 300ms rise 2 fall 3 \
+                 port {o1} addr 127.0.0.1 observe layer7 error-limit 5 on-error mark-down \
+                 check-ssl verify none check-sni chk.example no-check-sni-auto check-alpn http/1.1 \
+                 check-proto h1 check-via-socks4"
+            )
+        ),
+        "New server registered.\n\n"
+    );
+    let full_row = srv_state_row(&sock, "be1", "full");
+    assert_eq!(full_row[13], "2", "full check starts disabled: {full_row:?}");
+    assert_eq!(full_row[21], o1.to_string(), "check port wired: {full_row:?}");
+    assert_eq!(full_row[22], "127.0.0.1", "check addr wired: {full_row:?}");
+
+    // Verify syslog expectations from s1, s2, s3, s5.
+    logs.extend(drain_udp(&sink, Duration::from_millis(250)));
+    assert!(logs.iter().any(|l| l.contains("Health check for server be1/s1 succeeded") && l.contains("code: 200")), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("Server be1/s2 was DOWN and now enters maintenance.")), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("Agent check for server be1/s3 succeeded") && l.contains("via agent : up")), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("Health check for server be1/s5 succeeded")), "{logs:?}");
+
+    // 7. Extra S5d coverage: check port refusal, check-ssl error, tcp-check connect port, TCP check-send-proxy, and failed agent log.
+    assert_eq!(
+        cli(&sock, "add server be1/noport 127.0.0.1 check"),
+        "config: backend 'be1': server 'noport' has neither service port nor check port nor tcp_check rule 'connect' with port information.\n\n"
+    );
+    let bad_ssl = cli(&sock, &format!("add server be1/badssl 127.0.0.1:{o1} check check-ssl verify required ca-file /nonexistent-s5d.pem"));
+    assert!(bad_ssl.contains("ca-file") || bad_ssl.contains("No such file") || !bad_ssl.contains("New server registered"), "{bad_ssl:?}");
+
+    // Failing agent reply ("down\n") emits `Agent check for server ... failed`.
+    let down_agent_l = TcpListener::bind("127.0.0.1:0").expect("down agent");
+    let down_agent_p = down_agent_l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in down_agent_l.incoming() {
+            let Ok(mut c) = conn else { continue };
+            let _ = c.write_all(b"down\n");
+        }
+    });
+    assert_eq!(
+        cli(&sock, &format!("add server be1/ag_fail 127.0.0.1:{o1} agent-check agent-port {down_agent_p} agent-inter 80ms")),
+        "New server registered.\n\n"
+    );
+    assert_eq!(cli(&sock, "enable server be1/ag_fail; enable agent be1/ag_fail"), "\n\n");
+    wait_log(&mut logs, "Agent check for server be1/ag_fail failed");
+    assert_eq!(cli(&sock, "disable agent be1/ag_fail; disable server be1/ag_fail; del server be1/ag_fail"), "\n\nServer deleted.\n\n");
+}
+
+#[test]
+fn add_server_s5d_tcp_connect_port_and_tcp_check_send_proxy() {
+    let (o1, _) = count_origin("TCP_OK\n");
+    let proxy_l = TcpListener::bind("127.0.0.1:0").expect("proxy listener");
+    let proxy_p = proxy_l.local_addr().unwrap().port();
+    let saw_proxy = Arc::new(AtomicUsize::new(0));
+    let saw_bg = Arc::clone(&saw_proxy);
+    std::thread::spawn(move || {
+        for conn in proxy_l.incoming() {
+            let Ok(mut c) = conn else { continue };
+            let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 128];
+            if let Ok(n) = c.read(&mut buf) {
+                if std::str::from_utf8(&buf[..n]).is_ok_and(|s| s.starts_with("PROXY TCP4 ")) {
+                    saw_bg.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+
+    let cfg = format!(
+        "global\n  stats socket {{sock}} mode 600 level admin\n\
+         defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 10s\n  timeout server 10s\n\
+         backend be_tcp_rule\n  option tcp-check\n  tcp-check connect port {o1}\n\
+         backend be_http_rule\n  mode http\n  option httpchk\n  http-check connect port {o1}\n\
+         backend be_tcp_plain\n  mode tcp\n"
+    );
+    let (_p, sock) = start_cfg("s5d-tcp", cfg);
+
+    assert_eq!(cli(&sock, "add server be_tcp_rule/r1 127.0.0.1 check inter 80ms rise 1 fall 1"), "New server registered.\n\n");
+    assert_eq!(cli(&sock, "enable server be_tcp_rule/r1; enable health be_tcp_rule/r1"), "\n\n");
+    wait_srv_state(&sock, "be_tcp_rule", "r1", "2");
+
+    assert_eq!(cli(&sock, "add server be_http_rule/h1 127.0.0.1 check inter 80ms rise 1 fall 1"), "New server registered.\n\n");
+    assert_eq!(cli(&sock, "enable server be_http_rule/h1; enable health be_http_rule/h1"), "\n\n");
+    wait_srv_state(&sock, "be_http_rule", "h1", "2");
+
+    assert_eq!(
+        cli(&sock, &format!("add server be_tcp_plain/p1 127.0.0.1:{proxy_p} check check-send-proxy inter 80ms rise 1 fall 1")),
+        "New server registered.\n\n"
+    );
+    assert_eq!(cli(&sock, "enable server be_tcp_plain/p1; enable health be_tcp_plain/p1"), "\n\n");
+    wait_srv_state(&sock, "be_tcp_plain", "p1", "2");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while saw_proxy.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_proxy.load(Ordering::Relaxed) >= 1, "TCP check-send-proxy must send PROXY TCP4 header");
 }

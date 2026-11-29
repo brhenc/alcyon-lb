@@ -271,6 +271,28 @@ pub struct PerThreadHotRow {
     pub seen: AtomicU64,
 }
 
+/// Per-worker backend counter rows for a dynamically added backend (`tune.alcyon.counters
+/// per-thread`), allocated when the backend is created so the request path never allocates.
+#[derive(Debug)]
+pub struct DynProxyRows {
+    pub rows: Box<[PerThreadHotRow]>,
+    pub epoch: AtomicU64,
+}
+
+impl DynProxyRows {
+    #[must_use]
+    pub fn new(threads: usize) -> Self {
+        Self {
+            rows: (0..threads.max(1)).map(|_| PerThreadHotRow::default()).collect(),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub fn clear(&self, all: bool) {
+        self.epoch.fetch_add(if all { CLEAR_ALL } else { 1 }, Ordering::Release);
+    }
+}
+
 /// This thread's slab of a [`CounterTable`].
 #[derive(Clone, Copy, Debug)]
 pub struct OwnRows<'a> {
@@ -283,8 +305,13 @@ pub struct OwnRows<'a> {
 impl<'a> OwnRows<'a> {
     #[cold]
     fn added_row(self, p: &'a crate::engine::Proxy, k: usize) -> Option<&'a HotRow> {
-        let s = k.checked_sub(SRV)?;
-        let (pt, epoch_cell) = p.srv_set().added_per_thread_row(s, self.wid)?;
+        let (pt, epoch_cell) = if k == BE {
+            let dr = p.ids.dyn_rows.as_deref()?;
+            (dr.rows.get(self.wid)?, &dr.epoch)
+        } else {
+            let s = k.checked_sub(SRV)?;
+            p.srv_set().added_per_thread_row(s, self.wid)?
+        };
         let want = epoch_cell.load(Ordering::Acquire);
         let had = pt.seen.load(Ordering::Relaxed);
         if want != had {
@@ -307,9 +334,10 @@ impl<'a> Rows<'a> for OwnRows<'a> {
     }
     #[inline]
     fn row(self, p: &'a crate::engine::Proxy, k: usize) -> Option<&'a HotRow> {
-        let &(base, len) = self.spans.get(p.id as usize)?;
-        if k < len as usize {
-            return self.rows.get(base as usize + k);
+        if let Some(&(base, len)) = self.spans.get(p.id as usize) {
+            if k < len as usize {
+                return self.rows.get(base as usize + k);
+            }
         }
         self.added_row(p, k)
     }
@@ -683,11 +711,10 @@ impl CounterTable {
 
     /// `clear counters all` (`all`) or `clear counters` of proxy `p`: each owner zeroes its
     /// own rows when it next counts on them, the readers count them as zero meanwhile.
-    /// `p` is a proxy's id: the table was made from the whole proxy list, which never changes
-    /// after (`Proxies` is shared and frozen), so every id has its epoch and span.
+    /// Dynamically added backends have `p >= self.epochs.len()` and clear via [`DynProxyRows`].
     pub fn clear(&self, p: usize, all: bool) {
-        debug_assert!(p < self.epochs.len(), "proxy {p} of a table of {}", self.epochs.len());
-        self.epochs[p].fetch_add(if all { CLEAR_ALL } else { 1 }, Ordering::Relaxed);
+        let Some(epoch) = self.epochs.get(p) else { return };
+        epoch.fetch_add(if all { CLEAR_ALL } else { 1 }, Ordering::Relaxed);
         self.cleared.fetch_add(1, Ordering::Release);
     }
 
@@ -889,7 +916,15 @@ pub fn snapshot(p: &crate::engine::Proxy, k: usize) -> Snapshot {
     }
     if let Some(t) = p.ids.rows.as_deref() {
         t.each(p.id as usize, k, |r, totals, maxima| s.add(r, totals, maxima, http, &mut avg));
-        if let Some(srv) = k.checked_sub(SRV) {
+        if k == BE {
+            if let Some(dr) = p.ids.dyn_rows.as_deref() {
+                let want = dr.epoch.load(Ordering::Acquire);
+                for pt in &dr.rows {
+                    let seen = pt.seen.load(Ordering::Relaxed);
+                    s.add(&pt.row, seen >> 32 == want >> 32, seen == want, http, &mut avg);
+                }
+            }
+        } else if let Some(srv) = k.checked_sub(SRV) {
             if let Some((rows, epoch_cell)) = p.srv_set().added_per_thread_rows(srv) {
                 let want = epoch_cell.load(Ordering::Acquire);
                 for pt in rows {

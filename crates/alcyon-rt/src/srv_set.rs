@@ -448,6 +448,8 @@ pub struct ServerIdArrays {
     /// beside it, here off `Proxy`'s inline size (`struct_sizes.rs`); read it with
     /// [`ServerSet::port_ofst_at`].
     server_port_ofst: Vec<i32>,
+    /// Sparse `(slot, guid)` for servers configured with `guid <val>` (Decision P3).
+    server_guids: Vec<(u32, Box<str>)>,
 }
 
 impl Default for ServerArrays {
@@ -648,22 +650,7 @@ impl ServerArrays {
 
         let rename_gen = self.cells.current_rename_gen(slot);
         set_or_push(&mut self.server_cookies, slot, s.cookie.as_deref().map(Box::from));
-        if let Some(tracks) = self.server_track.as_mut() {
-            if tracks.get(slot).is_some_and(Option::is_some) {
-                let mut v: Vec<Option<Track>> = tracks
-                    .iter()
-                    .map(|opt| {
-                        opt.as_ref().map(|t| Track {
-                            target: t.target,
-                            label: t.label.clone(),
-                            own: AtomicU8::new(t.own.load(Ordering::Relaxed)),
-                        })
-                    })
-                    .collect();
-                v[slot] = None;
-                *tracks = Arc::new(v);
-            }
-        }
+        set_track_slot(&mut self.server_track, slot, None);
         set_or_push(&mut self.server_send_proxy, slot, s.send_proxy);
         set_or_push(&mut self.server_tfo, slot, s.tfo);
         set_or_push(&mut self.server_send_proxy_v2, slot, s.send_proxy_v2);
@@ -679,6 +666,32 @@ impl ServerArrays {
         set_or_push_sparse(&mut self.server_check_tls, slot, check_tls, None, has_check_tls);
         (slot, rename_gen)
     }
+}
+
+fn set_track_slot(tracks: &mut Option<Arc<Vec<Option<Track>>>>, slot: usize, val: Option<Track>) {
+    if val.is_none() && tracks.as_ref().is_none_or(|t| t.get(slot).is_none_or(Option::is_none)) {
+        return;
+    }
+    let mut v: Vec<Option<Track>> = tracks
+        .as_ref()
+        .map(|arc| {
+            arc.iter()
+                .map(|opt| {
+                    opt.as_ref().map(|t| Track {
+                        target: t.target,
+                        label: t.label.clone(),
+                        own: AtomicU8::new(t.own.load(Ordering::Relaxed)),
+                        seq: t.seq,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if v.len() <= slot {
+        v.resize_with(slot + 1, || None);
+    }
+    v[slot] = val;
+    *tracks = Some(Arc::new(v));
 }
 
 fn set_or_push<T>(vec: &mut Vec<T>, slot: usize, val: T) {
@@ -808,7 +821,21 @@ impl ServerIdArrays {
                 }
                 ofst
             },
+            server_guids: extras.guid.clone(),
         }
+    }
+
+    /// The `guid` of server `slot`, if configured.
+    #[must_use]
+    pub fn server_guid(&self, slot: usize) -> Option<&str> {
+        let s32 = u32::try_from(slot).ok()?;
+        self.server_guids.iter().find(|(i, _)| *i == s32).map(|(_, g)| &**g)
+    }
+
+    /// All `(slot, guid)` pairs stored on this proxy's servers.
+    #[must_use]
+    pub fn guids(&self) -> &[(u32, Box<str>)] {
+        &self.server_guids
     }
 }
 
@@ -1930,6 +1957,12 @@ impl<'a> Srv<'a> {
         }
     }
 
+    /// Whether this server was added dynamically at runtime (`add server`).
+    #[must_use]
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self.px.ids.srv.slot_names.get(self.i), Some(Some(SlotName::Custom { .. })))
+    }
+
     /// Its numeric id in the backend.
     #[must_use]
     pub fn puid(&self) -> u32 {
@@ -2118,7 +2151,7 @@ impl ServerSetMut<'_> {
         tls: Option<Arc<crate::srv_tls::ServerTls>>,
         check_tls: Option<Arc<crate::srv_tls::CheckTls>>,
     ) -> usize {
-        self.insert_impl(None, s, extras, mode_http, check_timeout, puid, None, tls, check_tls, false)
+        self.insert_impl(None, s, extras, mode_http, check_timeout, puid, None, tls, check_tls, None, false)
     }
 
     /// Adds a runtime dynamic server in forced maintenance (`ServerStatus::Maint`), reusing
@@ -2131,17 +2164,34 @@ impl ServerSetMut<'_> {
         puid: u32,
         tls: Option<Arc<crate::srv_tls::ServerTls>>,
     ) -> usize {
+        self.insert_dynamic_with(s, extras, mode_http, puid, tls, None, None)
+    }
+
+    /// Adds a runtime dynamic server with optional `check_tls` and `track` configuration (T637 S5d).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_dynamic_with(
+        &mut self,
+        s: &alcyon_config::Server,
+        extras: &alcyon_config::ast::ServerExtras,
+        mode_http: bool,
+        puid: u32,
+        tls: Option<Arc<crate::srv_tls::ServerTls>>,
+        check_tls: Option<Arc<crate::srv_tls::CheckTls>>,
+        track: Option<Track>,
+    ) -> usize {
         let reuse = self.0.srv_set().free_slot();
+        let check_timeout = (self.0.ids.check_timeout_ms != 0).then(|| Duration::from_millis(u64::from(self.0.ids.check_timeout_ms)));
         self.insert_impl(
             reuse,
             s,
             extras,
             mode_http,
-            None,
+            check_timeout,
             Some(puid),
             Some(ServerStatus::Maint as u8),
             tls,
-            None,
+            check_tls,
+            track,
             true,
         )
     }
@@ -2170,6 +2220,8 @@ impl ServerSetMut<'_> {
         if let Some(ck) = self.0.srv.server_cookies.get_mut(slot) {
             *ck = None;
         }
+        self.0.ids.srv.server_guids.retain(|(i, _)| *i != slot32);
+        set_track_slot(&mut self.0.srv.server_track, slot, None);
         self.0.srv_set().retr_remove(slot);
         crate::track::clear_server_views(self.0, slot);
         if let Some(c) = self.0.srv_counters_if_init(slot) {
@@ -2197,6 +2249,7 @@ impl ServerSetMut<'_> {
         forced_status: Option<u8>,
         tls: Option<Arc<crate::srv_tls::ServerTls>>,
         check_tls: Option<Arc<crate::srv_tls::CheckTls>>,
+        track: Option<Track>,
         dynamic: bool,
     ) -> usize {
         let old_len = self.0.srv_set().len();
@@ -2227,10 +2280,20 @@ impl ServerSetMut<'_> {
             check_tls,
             observe,
         );
+        if track.is_some() {
+            set_track_slot(&mut self.0.srv.server_track, slot, track);
+        }
         let fqdn = extras.fqdn(0).filter(|f| !f.starts_with('_'));
         let socks4 = extras.socks4.first().map(|&(_, a)| a);
         let check_via_socks4 = !extras.check_via_socks4.is_empty();
-        let agent_check = extras.agent_checks.first().map(|(_, a)| a.clone());
+        let mut agent_check = extras.agent_checks.first().map(|(_, a)| a.clone());
+        if dynamic {
+            if let Some(ref mut a) = agent_check {
+                if a.enabled && a.port.is_none() {
+                    a.port = s.check_port;
+                }
+            }
+        }
         let init_health = extras.init_health.first().map_or(0, |&(_, h)| h);
         let port_ofst = extras.port_ofst.first().map_or(0, |&(_, o)| o);
         let ppv2 = pp_tlv_fmts(1, extras).and_then(|arc| arc.first().cloned().flatten());
@@ -2811,12 +2874,12 @@ mod tests {
         assert_eq!(p_obs.srv_set_mut().insert_dynamic(&plain, &alcyon_config::ast::ServerExtras::default(), true, 10, None), obs_slot);
         // Exercise slot-reuse on `insert_impl` with both observe and track state already populated.
         p_obs.srv_set_mut().remove(obs_slot);
-        let re_obs = p_obs.srv_set_mut().insert_impl(Some(obs_slot), obs_s, &obs_ex, true, None, Some(12), None, None, None, false);
+        let re_obs = p_obs.srv_set_mut().insert_impl(Some(obs_slot), obs_s, &obs_ex, true, None, Some(12), None, None, None, None, false);
         assert_eq!(re_obs, obs_slot);
-        let re_trk = p_obs.srv_set_mut().insert_impl(Some(trk_slot), trk_s, &alcyon_config::ast::ServerExtras::default(), true, None, Some(13), None, None, None, false);
+        let re_trk = p_obs.srv_set_mut().insert_impl(Some(trk_slot), trk_s, &alcyon_config::ast::ServerExtras::default(), true, None, Some(13), None, None, None, None, false);
         assert_eq!(re_trk, trk_slot);
         p_obs.srv_set_mut().remove(re_trk);
-        let re_plain = p_obs.srv_set_mut().insert_impl(Some(re_trk), &plain, &alcyon_config::ast::ServerExtras::default(), true, None, Some(14), None, None, None, true);
+        let re_plain = p_obs.srv_set_mut().insert_impl(Some(re_trk), &plain, &alcyon_config::ast::ServerExtras::default(), true, None, Some(14), None, None, None, None, true);
         assert_eq!(re_plain, re_trk);
         // Reusing a configured slot that had `server_track` clears its old tracking entry.
         let mut p_trk = crate::engine::Engine::build_shared_state(&parsed_obs).expect("parsed_obs")[0].clone();
