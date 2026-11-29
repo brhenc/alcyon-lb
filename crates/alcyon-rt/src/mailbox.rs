@@ -76,6 +76,9 @@ pub enum SessFilter {
     Backend(usize),
     /// `shutdown session <id>`, an id `show sess` printed.
     Id(u64),
+    /// `on-marked-up shutdown-backup-sessions`: the streams of every `backup` server of
+    /// backend `be`.
+    Backup(usize),
 }
 
 /// One stream as `show sess` prints it: values copied on the stream's worker, at the moment

@@ -10,11 +10,30 @@
 //! apart in [`Track::own`], because it must survive the target changing and be given up when
 //! the operator says `ready`.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::check::ServerStatus;
+use crate::mailbox;
 use crate::srvlog::{Cause, Kind};
 use crate::engine::Proxy;
+
+/// This worker's mailboxes (`Engine::new` and `Engine::share_mailboxes` set them on every
+/// worker thread, as `crate::resolvers::dr_set_mailboxes`): a server changing state on one
+/// worker ends streams that live on every worker, and each worker owns its own.
+thread_local! {
+    static MARKED_MAILBOXES: RefCell<Option<Arc<mailbox::Mailboxes>>> = const { RefCell::new(None) };
+}
+
+/// Gives this worker the mailboxes it reaches when a server's state changes end streams.
+pub fn set_marked_mailboxes(boxes: &Arc<mailbox::Mailboxes>) {
+    MARKED_MAILBOXES.with(|m| *m.borrow_mut() = Some(Arc::clone(boxes)));
+}
+
+fn marked_mailboxes() -> Option<Arc<mailbox::Mailboxes>> {
+    MARKED_MAILBOXES.with(|m| m.borrow().clone())
+}
 
 /// What a tracking server follows.
 #[derive(Debug)]
@@ -95,10 +114,10 @@ pub fn set_raw(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: u
         let px = &proxies[p];
         let down_of = |v: u8| ServerStatus::from(v) == ServerStatus::Down;
         let (was_down, down) = (down_of(before), down_of(after));
-        let pc = px.txn_counters();
-        if let Some(c) = pc.srv.get(s) {
+        if let Some(c) = px.srv_counters(s) {
             c.state_changed(was_down, down);
         }
+        let pc = px.txn_counters();
         // The backend is down when no server of it is up; its own `lastchg`, `downtime` and
         // `chkdown` move when that flips (measured: `disable server` on the only server
         // turns the backend `DOWN`, `chkdown` 1).
@@ -108,6 +127,41 @@ pub fn set_raw(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: u
             pc.be.state_changed(was_be_down, be_down);
         }
         crate::srvlog::note(proxies, p, s, before, after, kind, cause, be_down && !was_be_down);
+        marked_shutdown(proxies, p, s, before, after);
+    }
+}
+
+/// `on-marked-down shutdown-sessions` and `on-marked-up shutdown-backup-sessions`
+/// (`_srv_update_status_op`, `src/server.c`): a server marked down ends its streams at once
+/// (a running one entering maintenance too), and a non-backup server with a weight > 0 marked
+/// up ends the streams of every backup server of its proxy. The transition is in
+/// `Proxy::server_statuses` by the time this runs, so every worker closes the streams it
+/// holds itself, from a `Msg::Shutdown` on its mailbox, and no worker blocks.
+fn marked_shutdown(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usize, before: u8, after: u8) {
+    // `SRV_ST_STOPPED` is `Down` and `Maint`; a draining server is still `SRV_ST_RUNNING`.
+    let stopped = |v: u8| matches!(ServerStatus::from(v), ServerStatus::Down | ServerStatus::Maint);
+    let (was_stopped, stopped) = (stopped(before), stopped(after));
+    if was_stopped == stopped {
+        return;
+    }
+    let boxes = marked_mailboxes();
+    let Some(boxes) = boxes else { return };
+    let Some(px) = proxies.get(p) else { return };
+    let marked = px.srv_set().marked_at(s);
+    if stopped {
+        // `s->onmarkeddown & HANA_ONMARKEDDOWN_SHUTDOWNSESSIONS` -> `srv_shutdown_streams(s, SF_ERR_DOWN)`.
+        if marked & 1 == 0 {
+            return;
+        }
+        let f = mailbox::SessFilter::Server { be: p, srv: s };
+        let g = mailbox::Gather::new(&boxes, 0, alcyon_sched::task::TaskRef::NONE);
+        boxes.broadcast(move || mailbox::Msg::Shutdown(Arc::new(f), Arc::clone(&g)));
+    } else if marked & 2 != 0 && !px.srv_set().backup_at(s) && px.srv_set().weight_at(s).unwrap_or(0) > 0 {
+        // `s->onmarkedup & HANA_ONMARKEDUP_SHUTDOWNBACKUPSESSIONS` and it can now take traffic:
+        // `srv_shutdown_backup_streams(s->proxy, SF_ERR_UP)`.
+        let f = mailbox::SessFilter::Backup(p);
+        let g = mailbox::Gather::new(&boxes, 0, alcyon_sched::task::TaskRef::NONE);
+        boxes.broadcast(move || mailbox::Msg::Shutdown(Arc::new(f), Arc::clone(&g)));
     }
 }
 

@@ -64,7 +64,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("id 7", Accepts),
     ("idle-ping 5s", Accepts),
     ("init-addr none", Accepts),
-    ("init-state up", Refuses),
+    ("init-state up", Accepts),
     ("log-bufsize 1024", Accepts),
     ("log-proto legacy", Accepts),
     ("maxconn 10", Accepts),
@@ -83,8 +83,8 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("observe layer4", Accepts),
     ("observe none", Accepts),
     ("on-error fastinter", Accepts),
-    ("on-marked-down shutdown-sessions", Refuses),
-    ("on-marked-up shutdown-backup-sessions", Refuses),
+    ("on-marked-down shutdown-sessions", Accepts),
+    ("on-marked-up shutdown-backup-sessions", Accepts),
     ("pool-conn-name str(a)", Refuses),
     ("pool-low-conn 5", Accepts),
     ("pool-max-conn 5", Accepts),
@@ -92,7 +92,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("proto h1", Accepts),
     ("proto h2", Accepts),
     ("proxy-v2-options ssl", Refuses),
-    ("redir http://example.com", Refuses),
+    ("redir http://example.com", Accepts),
     ("resolve-net 10.0.0.0/8", Accepts),
     ("resolve-opts allow-dup-ip", Accepts),
     ("resolve-prefer ipv4", Accepts),
@@ -123,7 +123,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("check-proto h1", Accepts),
     ("check-proto h2", Accepts),
     ("check-reuse-pool", Accepts),
-    ("check-send-proxy", Refuses),
+    ("check-send-proxy", Accepts),
     ("check-via-socks4", Accepts),
     ("no-agent-check", Accepts),
     ("no-check", Accepts),
@@ -299,6 +299,27 @@ fn a_missing_argument_is_an_error() {
     }
 }
 
+/// `on-marked-down` and `on-marked-up` each take exactly one word
+/// (`srv_parse_on_marked_down` / `srv_parse_on_marked_up`, `src/server.c`): any other word
+/// is refused, and a missing argument is reported as the empty word. Measured on the
+/// reference, which ends the alert with a dot:
+/// `'server be/s1' : 'on-marked-down' expects 'shutdown-sessions' but got 'bad'.`
+#[test]
+fn on_marked_arguments_follow_the_reference() {
+    let rows = [
+        ("on-marked-down bad", "expects 'shutdown-sessions' but got 'bad'"),
+        ("on-marked-down", "expects 'shutdown-sessions' but got ''"),
+        ("on-marked-up bad", "expects 'shutdown-backup-sessions' but got 'bad'"),
+        ("on-marked-up", "expects 'shutdown-backup-sessions' but got ''"),
+    ];
+    for &(line, expect) in &rows {
+        let err = server_line(line).expect_err(line);
+        assert!(err.message.contains(expect), "server {line}: {}", err.message);
+        let err = default_server_line(line).expect_err(line);
+        assert!(err.message.contains(expect), "default-server {line}: {}", err.message);
+    }
+}
+
 /// `weight` and `maxconn` with nothing after them: `HAProxy` 3.5-dev8 accepts both, on a
 /// `server` and on a `default-server` line (exit status 0, measured 2026-10-03), as Alcyon
 /// always has. Only the keywords above it refuses are errors.
@@ -329,8 +350,8 @@ fn proto_values() {
 #[test]
 fn default_server_settings_are_inherited_and_no_keywords_clear_them() {
     let cfg = parse_str(&format!(
-        "{DEFAULTS}backend b\n  default-server check send-proxy send-proxy-v2 weight 7 backup\n  \
-         server s1 127.0.0.1:8080\n  server s2 127.0.0.1:8081 no-check no-send-proxy no-send-proxy-v2 no-backup\n"
+        "{DEFAULTS}backend b\n  default-server check send-proxy send-proxy-v2 check-send-proxy weight 7 backup\n  \
+         server s1 127.0.0.1:8080\n  server s2 127.0.0.1:8081 no-check no-send-proxy no-send-proxy-v2 no-check-send-proxy no-backup\n"
     ))
     .expect("HAProxy loads this");
     let (s1, s2) = (&cfg.backends[0].servers[0], &cfg.backends[0].servers[1]);
@@ -341,6 +362,8 @@ fn default_server_settings_are_inherited_and_no_keywords_clear_them() {
     assert!(!s2.send_proxy_v2, "no-send-proxy-v2");
     assert!(!s2.backup, "no-backup");
     assert_eq!(s2.weight, Some(7));
+    assert!(s1.check_send_proxy, "check-send-proxy is inherited");
+    assert!(!s2.check_send_proxy, "no-check-send-proxy clears the inherited setting");
 }
 
 #[test]
@@ -400,5 +423,30 @@ fn socks4_default_server_and_literal_proxy_validation() {
     ] {
         let err = parse_str(&bad).expect_err(&bad);
         assert!(err.message.contains("'socks4'"), "{bad}: {}", err.message);
+    }
+}
+
+/// `socks4` takes `str2sa_range` with `PA_O_PORT_MAND` (`srv_parse_socks4`): the proxy's
+/// port must be written and not 0. HAProxy 3.5-dev11, on `server s1 127.0.0.1:8080 <kw>` (it
+/// names the server `b/s1`, Alcyon `s1`, as for every server keyword):
+///
+///     socks4 stream+     -> 'server b/s1' : 'socks4 stream+' : missing port specification in 'stream+'.
+///     socks4 127.0.0.1:  -> 'server b/s1' : 'socks4 127.0.0.1:' : missing port specification in '127.0.0.1:'.
+///     socks4 127.0.0.1:0 -> 'server b/s1' : 'socks4 127.0.0.1:0' : invalid port '0'.
+///     socks4 :1080, socks4 stream+:1080 -> valid
+#[test]
+fn socks4_port_is_mandatory_and_not_zero() {
+    for (arg, want) in [
+        ("stream+", "'socks4 stream+' : missing port specification in 'stream+'."),
+        ("127.0.0.1:", "'socks4 127.0.0.1:' : missing port specification in '127.0.0.1:'."),
+        ("127.0.0.1:0", "'socks4 127.0.0.1:0' : invalid port '0'."),
+    ] {
+        let err = server_line(&format!("socks4 {arg}")).expect_err(arg);
+        assert!(err.message.contains(want), "socks4 {arg}: {}", err.message);
+        // `default-server` takes the same parse.
+        assert!(default_server_line(&format!("socks4 {arg}")).is_err(), "default-server socks4 {arg}");
+    }
+    for arg in [":1080", "stream+:1080"] {
+        server_line(&format!("socks4 {arg}")).unwrap_or_else(|e| panic!("socks4 {arg}: {}", e.message));
     }
 }

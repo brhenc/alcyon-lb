@@ -120,6 +120,13 @@ pub(crate) fn collect(section: &CurrentSection, tokens: &[Token], out: &mut Vec<
         }
         return;
     }
+    // The log-format argument of `tcp-check send-lf` / `send-binary-lf`: the whole word is
+    // one log-format (`parse_logformat_string`), checked as such, not per expression.
+    let whole_lf = |i: usize| {
+        i == 2
+            && tokens[0].text == "tcp-check"
+            && matches!(tokens.get(1).map(|t| t.text.as_str()), Some("send-lf" | "send-binary-lf"))
+    };
     // `http-check send uri <uri>` and `body <string>` are literal (`uri-lf`, `body-lf` and
     // the `hdr` values are the log-formats), and so is `option httpchk`'s URI.
     let literal_after = |i: usize| {
@@ -128,6 +135,15 @@ pub(crate) fn collect(section: &CurrentSection, tokens: &[Token], out: &mut Vec<
                 && tokens.get(1).is_some_and(|t| t.text == "send")
                 && matches!(tokens[i - 1].text.as_str(), "uri" | "body" | "meth" | "ver"))
                 || (tokens[0].text == "option" && tokens.get(1).is_some_and(|t| t.text == "httpchk")))
+    };
+    // The `on-success` / `on-error` formats of a `tcp-check expect` or `http-check expect`
+    // rule are whole log-formats: `HAProxy` compiles each with `parse_logformat_string` and
+    // refuses them in the words of a format, not of a bare expression.
+    let lf_after_on = |i: usize| {
+        i > 0
+            && matches!(tokens[0].text.as_str(), "tcp-check" | "http-check")
+            && tokens.get(1).is_some_and(|t| t.text == "expect")
+            && matches!(tokens[i - 1].text.as_str(), "on-success" | "on-error")
     };
     for (i, t) in tokens.iter().enumerate() {
         if t.text == "{" {
@@ -138,7 +154,21 @@ pub(crate) fn collect(section: &CurrentSection, tokens: &[Token], out: &mut Vec<
             }
             continue;
         }
-        if literal_after(i) {
+        if literal_after(i) || whole_lf(i) {
+            continue;
+        }
+        if lf_after_on(i) {
+            out.push(SampleRef {
+                line: t.line,
+                section: kind,
+                proxy: proxy.clone(),
+                acl: false,
+                directive: tokens[0].text.clone(),
+                action: tokens.get(1).map(|t| t.text.clone()).unwrap_or_default(),
+                expr: t.text.clone(),
+                full: None,
+                whole_format: true,
+            });
             continue;
         }
         for expr in log_format_exprs(&t.text) {
@@ -170,11 +200,16 @@ fn format_words(tokens: &[Token]) -> Vec<usize> {
     let a = match word(0) {
         Some("http-request" | "http-response" | "http-after-response") => 1,
         Some("tcp-request" | "tcp-response") => 2,
+        // `tcp-check send-lf <fmt>` / `send-binary-lf <fmt>`: the action is the second
+        // word and the log-format the argument right after it.
+        Some("tcp-check") if matches!(word(1), Some("send-lf" | "send-binary-lf")) => 1,
         _ => return Vec::new(),
     };
     let Some(action) = word(a) else { return Vec::new() };
     let mut found = Vec::new();
     match action {
+        // The format is the argument itself.
+        "send-lf" | "send-binary-lf" => found.push(a + 1),
         "set-header" | "add-header" | "early-hint" | "replace-path" | "replace-pathq" | "replace-uri" => found.push(a + 2),
         "set-path" | "set-pathq" | "set-query" | "set-uri" | "set-method" => found.push(a + 1),
         "replace-header" | "replace-value" => found.push(a + 3),

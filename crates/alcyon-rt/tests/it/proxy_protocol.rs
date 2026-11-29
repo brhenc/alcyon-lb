@@ -786,7 +786,7 @@ fn test_frontend_accept_proxy_partial_header_is_refused() {
 }
 
 #[test]
-fn test_backend_send_proxy_v2_with_forwarded_tlvs() {
+fn test_backend_send_proxy_v2_does_not_forward_client_tlvs() {
     let srv_addr = common::reserve_addr();
     let proxy_addr = common::reserve_addr();
 
@@ -813,11 +813,19 @@ fn test_backend_send_proxy_v2_with_forwarded_tlvs() {
                     .expect("parse backend proxy header")
                     .expect("complete header");
                 assert_eq!(hdr.version, ProxyVersion::V2);
-                assert_eq!(hdr.alpn().unwrap().unwrap(), b"grpc-exp");
-                assert_eq!(hdr.authority().unwrap().unwrap(), "service.internal");
+                // HAProxy sends to the server only the TLVs its server line asks for
+                // (set-proxy-v2-tlv-fmt plus proxy-v2-options). The server line here
+                // has no options, so the client's own ALPN and authority TLVs are NOT
+                // copied into the outgoing header. Measured on the oracle: the header
+                // is 16 + 12 bytes, no TLVs.
+                assert!(hdr.alpn().is_none(), "the client's ALPN TLV must not be forwarded");
+                assert!(
+                    hdr.authority().is_none(),
+                    "the client's authority TLV must not be forwarded"
+                );
                 assert_eq!(&req[consumed..], b"PAYLOAD");
 
-                stream.write_all(b"TLV_FORWARD_OK").expect("write response");
+                stream.write_all(b"NO_FORWARD_OK").expect("write response");
                 break;
             }
             thread::sleep(Duration::from_millis(5));
@@ -886,7 +894,7 @@ fn test_backend_send_proxy_v2_with_forwarded_tlvs() {
         if let Ok(n) = client.read(&mut buf) {
             if n > 0 {
                 response.extend_from_slice(&buf[..n]);
-                if response == b"TLV_FORWARD_OK" {
+                if response == b"NO_FORWARD_OK" {
                     break;
                 }
             }
@@ -894,7 +902,7 @@ fn test_backend_send_proxy_v2_with_forwarded_tlvs() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    assert_eq!(&response, b"TLV_FORWARD_OK");
+    assert_eq!(&response, b"NO_FORWARD_OK");
 
     running.store(false, Ordering::Relaxed);
     let _ = srv_handle.join();

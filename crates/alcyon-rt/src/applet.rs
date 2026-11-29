@@ -27,6 +27,7 @@ use std::fmt::Write as FmtWrite;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use crate::cli_listener::CliStream;
+use alcyon_config::LogLevel;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -348,6 +349,16 @@ impl CliLevel {
     }
 }
 
+/// How a CLI session prefixes the feedback of its commands with the syslog severity, as set
+/// by `set severity-output` (`CLI_SEVERITY_*`, src/cli.c). The connection starts with none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SeverityOutput {
+    /// `[<number>]: ` (e.g. `[6]:`), as `CLI_SEVERITY_NUMBER`.
+    Number,
+    /// `[<name>]: ` (e.g. `[info]:`), as `CLI_SEVERITY_STRING`.
+    String,
+}
+
 /// `stats maxconn` when unset (`HAProxy`: 10, measured).
 pub const DEFAULT_CLI_MAXCONN: usize = 10;
 
@@ -359,6 +370,8 @@ pub const DEFAULT_CLI_TIMEOUT_MS: u32 = 10_000;
 pub struct CliApplet {
     /// What this connection may do; starts at the socket's level.
     pub level: CliLevel,
+    /// The feedback format `set severity-output` set for this session, or `None` (no prefix).
+    severity_output: Option<SeverityOutput>,
     /// The name of the socket the connection came in on (`unix@/p`, `ipv4@a:p`, `abns@n`),
     /// for `show cli sockets`.
     pub socket_name: Option<String>,
@@ -432,6 +445,7 @@ impl CliApplet {
         let raw_fd = stream.as_raw_fd();
         CliApplet {
             level: CliLevel::Admin,
+            severity_output: None,
             socket_name: None,
             socket_list: String::new(),
             stream: Some(stream),
@@ -716,7 +730,7 @@ impl CliApplet {
             &normalized
         };
         if self.level < CliLevel::required_for(cmd) {
-            self.finish_msg("Permission denied");
+            self.finish_err("Permission denied");
         } else if cmd == "user" || cmd == "operator" {
             // The levels only go down.
             self.level = self.level.min(if cmd == "user" { CliLevel::User } else { CliLevel::Operator });
@@ -734,7 +748,7 @@ impl CliApplet {
             self.finish_msg(self.level.name());
         } else if cmd == "show cli sockets" {
             let msg = format!("# socket lvl processes\n{}", self.socket_list);
-            self.finish_msg(&msg);
+            self.finish_raw(&msg);
         } else if cmd == "show version" {
             self.finish_msg(env!("CARGO_PKG_VERSION"));
         } else if cmd == "prompt" {
@@ -839,7 +853,16 @@ impl CliApplet {
                     let (s_idx, s) = (srv.index(), srv.name());
                     let rmaint = srv.rmaint();
                     let addr = srv.addr().filter(|_| !rmaint).map_or_else(|| "-".to_string(), |a| a.ip().to_string());
-                    let port = srv.addr().map_or_else(|| "-".to_string(), |a| a.port().to_string());
+                    // A server written with a port offset (`:+N`/`:-N`) carries the offset
+                    // in its `svc_port`, which `HAProxy` prints as an unsigned 32-bit number:
+                    // `-1000` is `4294966296`.
+                    let port = srv.addr().map_or_else(|| "-".to_string(), |a| {
+                        if a.port() == 0 && p.srv_set().port_ofst_at(s_idx) != 0 {
+                            (p.srv_set().port_ofst_at(s_idx) as u32).to_string()
+                        } else {
+                            a.port().to_string()
+                        }
+                    });
                     let raw = srv.raw_status();
                     let status = raw.map(ServerStatus::from);
                     // srv_op_state: 2 running, 0 stopped (a draining server still runs).
@@ -880,7 +903,7 @@ impl CliApplet {
                     let agent_port = agent_cfg
                         .and_then(|a| a.port)
                         .unwrap_or_else(|| p.server_check_port(s_idx));
-                    let agent_addr_str = agent_cfg.and_then(|a| a.addr).map(|a| a.to_string());
+                    let agent_addr_str = agent_cfg.and_then(|a| a.addr).map(|a| a.ip().to_string());
                     let agent_addr_field = agent_addr_str.as_deref().unwrap_or("-");
                     let agent_state = if agent_cfg.is_some_and(|a| a.enabled) {
                         let view = crate::track::agent_view(p, s_idx);
@@ -930,7 +953,7 @@ impl CliApplet {
                     }
                     let lastchg = p.ids.server_lastchg(
                         s_idx,
-                        p.ids.tc.get().and_then(|c| c.srv.get(s_idx)).map_or(0, |c| c.last_chg.load(std::sync::atomic::Ordering::Relaxed)),
+                        p.srv_counters_if_init(s_idx).map_or(0, |c| c.last_chg.load(std::sync::atomic::Ordering::Relaxed)),
                     );
                     let use_ssl = u8::from(srv.has_tls());
 
@@ -938,7 +961,7 @@ impl CliApplet {
                     let bk_forced = u8::from(p.ids.forced_id);
                     let srv_forced = u8::from(p.server_forced_id(s_idx));
                     let srv_fqdn = p.server_srv_fqdn(s_idx);
-                    let check_addr_str = check_addr.map(|a| a.to_string());
+                    let check_addr_str = check_addr.map(|a| a.ip().to_string());
                     let check_addr_field = check_addr_str.as_deref().unwrap_or("-");
                     self.out_buf.extend_from_slice(
                         format!(
@@ -956,7 +979,7 @@ impl CliApplet {
             }
         } else if cmd == "show schema json" || cmd.starts_with("show schema json ") {
             // The schema of `show stat json` / `show info json`, as the stats page's `;json-schema`.
-            self.finish_msg(include_str!("stats_json_schema.json").trim_end_matches('\n'));
+            self.finish_raw(include_str!("stats_json_schema.json").trim_end_matches('\n'));
         } else if cmd == "show stat" || cmd.starts_with("show stat ") {
             self.handle_show_stat(cmd, ctx);
         } else if cmd == "show table" || cmd.starts_with("show table ") {
@@ -1016,6 +1039,8 @@ impl CliApplet {
             self.handle_get_weight(rest.trim(), ctx);
         } else if let Some(rest) = cmd.strip_prefix("set weight").filter(|r| r.is_empty() || r.starts_with(' ')) {
             self.handle_set_weight(rest.trim(), ctx);
+        } else if cmd == "set severity-output" || cmd.starts_with("set severity-output ") {
+            self.handle_set_severity_output(cmd);
         } else if let Some(rest) = cmd.strip_prefix("set maxconn ") {
             self.handle_set_maxconn(rest.trim(), ctx);
         } else if cmd.starts_with("disable frontend")
@@ -1076,6 +1101,9 @@ impl CliApplet {
             self.is_done = true;
         } else {
             let msg = crate::cli_unknown::answer(&cli_words(cmd));
+            // `cli_parse_request` answers an unknown command with `cli_msg`, an info message
+            // (`[6]:` under `set severity-output number`, measured).
+            self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
             self.out_buf.extend_from_slice(msg.as_bytes());
             if self.interactive {
                 self.out_buf.extend_from_slice(b"\n> ");
@@ -1179,7 +1207,7 @@ impl CliApplet {
         };
         // `proxy_be_by_name`: a backend, or a `listen` section.
         let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == name) else {
-            self.finish_msg("No such backend.");
+            self.finish_err("No such backend.");
             return;
         };
         let refusal = if px.has_frontend {
@@ -1217,7 +1245,7 @@ impl CliApplet {
         let target = target.split_whitespace().next().unwrap_or("");
         // `parse_be_srv`: a `backend/server`, and the server's name is not empty.
         let Some((be_name, sv_name)) = target.split_once('/').filter(|(_, s)| !s.is_empty()) else {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
             return;
         };
         let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
@@ -1226,13 +1254,13 @@ impl CliApplet {
         };
         // `proxy_be_by_name`: a backend (or a `listen` section); a frontend is not one.
         let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
-            self.finish_msg("No such backend.");
+            self.finish_err("No such backend.");
             return;
         };
         // `server_find`, under `change`: the slot it names cannot be emptied by another
         // `del server` before the commit, because every one of them holds `change` too.
         let Some(srv) = px.srv_set().find(sv_name) else {
-            self.finish_msg("No such server.");
+            self.finish_err("No such server.");
             return;
         };
         let srv_idx = srv.index();
@@ -1327,15 +1355,17 @@ impl CliApplet {
         }
     }
 
-    /// `show info [typed|json]`. `desc` and `float` change the output in ways Alcyon does not
-    /// implement: they are refused rather than ignored.
+    /// `show info [typed|json] [desc]`. `float` changes the output in a way Alcyon does not
+    /// implement: it is refused rather than ignored. `desc` is the `STAT_F_SHOW_FDESC` flag:
+    /// the plain and `typed` forms append `:"<desc>"` after every value, the JSON one does not.
     fn handle_show_info(&mut self, cmd: &str, ctx: &AppletContext) {
         let args: Vec<&str> = cmd.split_whitespace().skip(2).collect();
         let fmt = Self::stat_format(&args);
-        if let Some(a) = args.iter().find(|a| matches!(**a, "desc" | "float")) {
-            self.finish_msg(&format!("'show info {a}' is not supported by Alcyon."));
+        if args.iter().any(|a| *a == "float") {
+            self.finish_msg("'show info float' is not supported by Alcyon.");
             return;
         }
+        let desc = args.iter().any(|a| *a == "desc");
         // `actconn`: includes the QUIC connections `maxconn` holds (T504).
         let active_conns = crate::globalconn::current();
         let max_conns: u32 = ctx.proxies.iter().map(|p| p.maxconn.get()).sum();
@@ -1343,6 +1373,7 @@ impl CliApplet {
         let cum_reqs: u64 = ctx.proxies.iter().map(|p| crate::statcnt::snapshot(p, crate::statcnt::FE).req_tot).sum();
         let info = crate::stats::format_show_info_as(
             fmt,
+            desc,
             ctx.start_time,
             ctx.pid,
             ctx.total_tasks,
@@ -1356,15 +1387,18 @@ impl CliApplet {
         self.end_stat_answer();
     }
 
-    /// The format a `show info` / `show stat` command asks for (`json` wins over `typed`).
+    /// The format a `show info` / `show stat` command asks for: the last of the `typed` and
+    /// `json` words wins, as `HAProxy`'s parse loop re-sets the flag for every word it reads.
     fn stat_format(args: &[&str]) -> crate::stats::StatFormat {
-        if args.contains(&"json") {
-            crate::stats::StatFormat::Json
-        } else if args.contains(&"typed") {
-            crate::stats::StatFormat::Typed
-        } else {
-            crate::stats::StatFormat::Csv
+        let mut fmt = crate::stats::StatFormat::Csv;
+        for a in args {
+            match *a {
+                "typed" => fmt = crate::stats::StatFormat::Typed,
+                "json" => fmt = crate::stats::StatFormat::Json,
+                _ => {}
+            }
         }
+        fmt
     }
 
     /// Ends a `show info` / `show stat` answer: the prompt in interactive mode, otherwise the
@@ -1383,22 +1417,27 @@ impl CliApplet {
         let mut type_filter = None;
         let mut sid_filter = None;
 
-        // `show stat [domain <d>] [{<iid>|<proxy>} <type> <sid>] [typed|json] [desc] [up|no-maint]`:
-        // the keywords can come anywhere after `stat`; what is left are the three filters.
+        // `show stat [{<iid>|<proxy>} <type> <sid>] [typed|json|desc]*`: the format words can
+        // come anywhere after `stat`, as `HAProxy`'s keyword loop reads them; what is left
+        // are the three filters. `desc` is the `STAT_F_SHOW_FDESC` flag: the `typed` rows
+        // get `:"<desc>"` after the value, the CSV and JSON rows never do.
         let all: Vec<&str> = cmd.split_whitespace().skip(2).collect();
         let fmt = Self::stat_format(&all);
-        if all.contains(&"desc") {
-            self.finish_msg("'show stat desc' is not supported by Alcyon.");
-            return;
-        }
-        let mut parts: Vec<&str> = vec!["show", "stat"];
-        parts.extend(all.iter().copied().filter(|p| !matches!(*p, "typed" | "json")));
-        // parts = ["show", "stat", "be", "4", "-1"]
-        if parts.len() >= 3 {
-            if let Ok(id) = parts[2].parse::<i32>() {
+        let desc = all.iter().any(|a| *a == "desc");
+        let words: Vec<&str> = all.iter().copied().filter(|p| !matches!(*p, "typed" | "json" | "desc")).collect();
+        // `HAProxy` (`cli_parse_show_stat`) reads the first three words as the filter when
+        // three remain without the format words: `show stat typed desc desc typed` answers
+        // "No such proxy.", not a dump.
+        let filter = if all.len() >= 3 && words.len() < 3 {
+            &all[0..3]
+        } else {
+            &words[0..words.len().min(3)]
+        };
+        if !filter.is_empty() {
+            if let Ok(id) = filter[0].parse::<i32>() {
                 iid_filter = Some(id);
-            } else if parts[2] != "-1" {
-                if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == parts[2]) {
+            } else {
+                if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == filter[0]) {
                     iid_filter = Some(i32::try_from(ctx.proxies[p_idx].ids.iid).unwrap_or(-2));
                 } else {
                     // `stats_dump_stat_to_buffer`'s proxy lookup (`stats_find_proxy`): a name
@@ -1407,16 +1446,19 @@ impl CliApplet {
                     return;
                 }
             }
+            if filter.len() >= 2 {
+                type_filter = filter[1].parse::<i32>().ok();
+            }
+            if filter.len() >= 3 {
+                sid_filter = filter[2].parse::<i32>().ok();
+            }
         }
-        if parts.len() >= 4 {
-            type_filter = parts[3].parse::<i32>().ok();
-        }
-        if parts.len() >= 5 {
-            sid_filter = parts[4].parse::<i32>().ok();
-        }
-
         // Written a buffer at a time by `pump_table`, then ended by `end_stat_answer`.
-        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter);
+        // `HAProxy`'s keyword loop has no `float` word for `show stat` (unknown words are
+        // skipped, so the oracle dumps the whole table for `show stat float`); Alcyon keeps
+        // the base behaviour where a non-format word is a filter, so `float` fails the
+        // lookup. `show info float` is refused either way.
+        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc).with_listener_addr(self.level >= CliLevel::Operator);
         self.stat_dump = Some(crate::stats_stream::Dump::new(crate::stats_stream::Page::Rows(rows), false, 0));
     }
 
@@ -2161,7 +2203,7 @@ impl CliApplet {
             let rest = rest["server".len()..].trim();
             let rest = rest.strip_suffix(" force").unwrap_or(rest).trim();
             let Some((px_name, sv_name)) = rest.split_once('/') else {
-                self.finish_msg("Require 'backend/server'.");
+                self.finish_err("Require 'backend/server'.");
                 return;
             };
             let mut found_px = false;
@@ -2176,12 +2218,12 @@ impl CliApplet {
                 }
             }
             if !found_px {
-                self.finish_msg("No such backend.");
+                self.finish_err("No such backend.");
             } else if let Some((p_idx, s_idx)) = found {
                 crate::engine::clear_server_counters(&ctx.proxies[p_idx], s_idx);
                 self.finish_msg("Server counters cleared.");
             } else {
-                self.finish_msg("No such server.");
+                self.finish_err("No such server.");
             }
             return;
         } else if first == Some("all") {
@@ -2253,6 +2295,27 @@ impl CliApplet {
         }
     }
 
+    /// `set severity-output <fmt>` (`cli_parse_set_severity_output`, src/cli.c): whether this
+    /// session prefixes the feedback of its commands with the syslog severity. A missing or
+    /// invalid `<fmt>` leaves the setting unchanged and answers with an error.
+    fn handle_set_severity_output(&mut self, cmd: &str) {
+        let Some(fmt) = cmd.split_whitespace().nth(2) else {
+            self.finish_err("one of 'none', 'number', 'string' is a required argument");
+            return;
+        };
+        match fmt {
+            "none" => self.severity_output = None,
+            "number" => self.severity_output = Some(SeverityOutput::Number),
+            "string" => self.severity_output = Some(SeverityOutput::String),
+            _ => {
+                self.finish_err("one of 'none', 'number', 'string' is a required argument");
+                return;
+            }
+        }
+        // A successful command has no feedback message: just the command separator.
+        self.finish_msg("");
+    }
+
     fn handle_set_maxconn(&mut self, rest: &str, ctx: &mut AppletContext) {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         match parts.first().copied() {
@@ -2267,22 +2330,22 @@ impl CliApplet {
                             sv = Some(ctx.proxies[p_idx].srv_set().at(s_idx).expect("server of find_server").name().to_string());
                         }
                         Err(msg) => {
-                            self.finish_msg(msg);
+                            self.finish_err(msg);
                             return;
                         }
                     }
                 } else if ctx.proxies.iter().any(|p| p.name == target) {
                     px_name = target.to_string();
                 } else {
-                    self.finish_msg(if kind == "frontend" { "No such frontend." } else { "No such backend." });
+                    self.finish_err(if kind == "frontend" { "No such frontend." } else { "No such backend." });
                     return;
                 }
                 let Some(val_s) = parts.get(2).copied() else {
-                    self.finish_msg("Require <maxconn>.");
+                    self.finish_err("Require <maxconn>.");
                     return;
                 };
                 let Ok(val) = val_s.parse::<u32>() else {
-                    self.finish_msg("maxconn string empty or preceded by garbage");
+                    self.finish_err("maxconn string empty or preceded by garbage");
                     return;
                 };
                 // `server_maxconn` and `Proxy::maxconn` are what admission reads.
@@ -2292,14 +2355,14 @@ impl CliApplet {
             // `global.maxconn`, enforced by `globalconn` (listeners stop accepting at it).
             Some("global") => {
                 let Some(v) = parts.get(1) else {
-                    self.finish_msg("Expects an integer value.");
+                    self.finish_err("Expects an integer value.");
                     return;
                 };
                 // `atoi`: digits after an optional sign, anything else counts as 0.
                 let v = crate::applet::atoi(v);
                 match crate::globalconn::set(v) {
                     Ok(()) => self.finish_msg(""),
-                    Err(msg) => self.finish_msg(msg),
+                    Err(msg) => self.finish_err(msg),
                 }
             }
             _ => self.finish_msg("No such target or invalid maxconn."),
@@ -2494,17 +2557,73 @@ impl CliApplet {
         }
     }
 
-    fn finish_msg(&mut self, msg: &str) {
-        if !msg.is_empty() {
-            self.out_buf.extend_from_slice(msg.as_bytes());
+    /// The severity tag for a feedback message under this session's `severity-output` format
+    /// (`cli_output_msg`, src/cli.c): `[<number>]: ` or `[<name>]: ` for the message's level,
+    /// or nothing when the format is not armed. Precomputed, allocation-free.
+    const NUMBER_TAGS: [&'static str; 8] = [
+        "[0]: ", "[1]: ", "[2]: ", "[3]: ", "[4]: ", "[5]: ", "[6]: ", "[7]: ",
+    ];
+    const STRING_TAGS: [&'static str; 8] = [
+        "[emerg]: ", "[alert]: ", "[crit]: ", "[err]: ", "[warning]: ", "[notice]: ", "[info]: ", "[debug]: ",
+    ];
+
+    /// Prepends the message's syslog severity to it when the session's `severity-output` format
+    /// is armed, then appends the message with exactly one trailing newline (its own trailing
+    /// newlines are stripped first, as in `cli_output_msg`). An empty message is skipped, so a
+    /// successful command with no feedback emits no tag.
+    fn output_msg(&mut self, msg: &str, severity: LogLevel) {
+        if msg.is_empty() {
+            return;
+        }
+        self.out_buf.extend_from_slice(self.severity_tag(severity).as_bytes());
+        if let Some(end) = msg.as_bytes().iter().rposition(|&b| b != b'\n').map(|i| i + 1) {
+            self.out_buf.extend_from_slice(&msg.as_bytes()[..end]);
             self.out_buf.push(b'\n');
         }
+    }
+
+    /// Close the command's output: the interactive prompt, or the end of the connection.
+    fn close_command(&mut self) {
         if self.interactive {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
             self.out_buf.push(b'\n');
             self.is_done = true;
         }
+    }
+
+    /// The tag `set severity-output` puts before a feedback message of this severity, or
+    /// `""` when the session has no format.
+    fn severity_tag(&self, severity: LogLevel) -> &'static str {
+        let code = crate::syslog::level_code(severity) as usize;
+        match self.severity_output {
+            None => "",
+            Some(SeverityOutput::Number) => Self::NUMBER_TAGS[code],
+            Some(SeverityOutput::String) => Self::STRING_TAGS[code],
+        }
+    }
+
+    /// A status reply (e.g. `show version`, `show cli level`): the message with the
+    /// connection's severity tag when armed.
+    fn finish_msg(&mut self, msg: &str) {
+        self.output_msg(msg, LogLevel::Info);
+        self.close_command();
+    }
+
+    /// An error reply (e.g. `No such frontend.`, `Permission denied`): the message with the
+    /// connection's severity tag when armed.
+    fn finish_err(&mut self, msg: &str) {
+        self.output_msg(msg, LogLevel::Err);
+        self.close_command();
+    }
+
+    /// A raw data reply (tables, dumps, `get weight`): no severity tag, whatever the format.
+    fn finish_raw(&mut self, msg: &str) {
+        if let Some(end) = msg.as_bytes().iter().rposition(|&b| b != b'\n').map(|i| i + 1) {
+            self.out_buf.extend_from_slice(&msg.as_bytes()[..end]);
+            self.out_buf.push(b'\n');
+        }
+        self.close_command();
     }
 
     /// Resolves `<backend>/<server>` to its indices, or the message HAProxy answers.
@@ -2556,7 +2675,7 @@ impl CliApplet {
 
     fn apply_weight(&mut self, ctx: &mut AppletContext, loc: (usize, usize), arg: Option<&str>) {
         let Some(arg) = arg else {
-            self.finish_msg("Require <weight> or <weight%>.");
+            self.finish_err("Require <weight> or <weight%>.");
             return;
         };
         let (p_idx, s_idx) = loc;
@@ -2567,7 +2686,7 @@ impl CliApplet {
                 ctx.proxies[p_idx].set_weight(s_idx, w);
                 self.finish_msg("");
             }
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
         }
     }
 
@@ -2770,9 +2889,9 @@ impl CliApplet {
                 let px = &ctx.proxies[p_idx];
                 let w = px.srv_set().at(s_idx).and_then(|s| s.weight()).unwrap_or(1);
                 let iw = px.initial_weight(s_idx);
-                self.finish_msg(&format!("{w} (initial {iw})"));
+                self.finish_raw(&format!("{w} (initial {iw})"));
             }
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
         }
     }
 
@@ -2780,7 +2899,7 @@ impl CliApplet {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         match Self::find_server(parts.first().copied().unwrap_or(""), ctx) {
             Ok(loc) => self.apply_weight(ctx, loc, parts.get(1).copied()),
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
         }
     }
 
