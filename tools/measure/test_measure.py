@@ -449,6 +449,17 @@ class TestInsreqGateRef(unittest.TestCase):
         self.assertEqual(pick_ref(rows, lambda s: s != "branch"), "old")
         self.assertIsNone(pick_ref(rows, lambda s: False))
 
+    def test_the_budget_comes_from_the_environment_for_a_per_case_allowance(self):
+        # 11-28: every local-model case measured against its own base with the whole +0.5%
+        # tree budget, so ten cases at +0.2% each passed one by one and the merged tree sat
+        # at +1.1%. The queue harness sets ALCYON_INSREQ_BUDGET to the case's allowance; the
+        # gate on main leaves it unset.
+        from insreq_gate import default_budget
+        self.assertEqual(default_budget({}), 0.5)
+        self.assertEqual(default_budget({"ALCYON_INSREQ_BUDGET": "0.1"}), 0.1)
+        with self.assertRaises(SystemExit):
+            default_budget({"ALCYON_INSREQ_BUDGET": "a lot"})
+
     def test_judge_is_the_rise_in_percent(self):
         from insreq_gate import judge
         r = judge({"keepalive": 35769, "rules": 50644}, {"keepalive": 35135, "rules": 50644})
