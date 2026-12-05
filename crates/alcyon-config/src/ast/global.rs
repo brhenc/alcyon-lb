@@ -251,6 +251,10 @@ pub struct GlobalSection {
     pub http_fail_codes: Option<StatusCodeSet>,
     /// Number of worker threads.
     pub nbthread: Option<u32>,
+    /// `thread-hard-limit <n>`: the most threads the process runs, cutting the automatic
+    /// count and an explicit `nbthread` (with a warning) to `<n>`; `None` is no limit, and
+    /// the value is capped at `HAProxy`'s `MAX_THREADS` (1024) at parse time.
+    pub thread_hard_limit: Option<u32>,
     /// Runtime admin socket path (for a TCP or abstract socket, [`StatsAddr::name`]).
     pub stats_socket: Option<String>,
     /// What the first `stats socket` listens on; set whenever `stats_socket` is.

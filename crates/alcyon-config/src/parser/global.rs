@@ -20,7 +20,71 @@ pub(crate) fn parse_global_directive(
                     "<nbthread> expects an integer.",
                 ));
             }
-            global.nbthread = Some(parse_u32(&tokens[1], "nbthread")?);
+            let n = parse_u32(&tokens[1], "nbthread")?;
+            // `HAProxy` cuts `nbthread` to `thread-hard-limit` in `check_config_validity`
+            // (`src/cfgparse.c`), so the order of the lines does not matter.
+            if let Some(limit) = global.thread_hard_limit {
+                if n > limit {
+                    warn::push(kw.line, crate::ast::global::WarnStyle::Bare, &format!(
+                        "nbthread forced to a higher value ({n}) than the configured thread-hard-limit ({limit}), enforcing the limit. Please fix either value to remove this warning."
+                    ));
+                    global.nbthread = Some(limit);
+                    return Ok(());
+                }
+            }
+            global.nbthread = Some(n);
+            Ok(())
+        }
+        "thread-hard-limit" => {
+            if tokens.len() > 2 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'thread-hard-limit' cannot handle unexpected argument '{}'.", tokens[2].text),
+                ));
+            }
+            // `HAProxy` runs `strtol(args[1], &errptr, 10)` (`src/thread.c`): an optional
+            // leading sign followed by digits. An empty argument, a bare sign, or trailing
+            // garbage is "unparsable"; overflow clamps to `LONG_MAX`/`LONG_MIN`; the result
+            // is then range-checked to [1, MAX_THREADS].
+            let arg = tokens.get(1).map_or("", |t| t.text.as_str());
+            let (sign, digits) = if let Some(d) = arg.strip_prefix('+') {
+                (1i64, d)
+            } else if let Some(d) = arg.strip_prefix('-') {
+                (-1i64, d)
+            } else {
+                (1i64, arg)
+            };
+            let n = if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'thread-hard-limit' passed a missing or unparsable integer value in '{arg}'"),
+                ))
+            } else {
+                Ok(match digits.parse::<i64>() {
+                    Ok(v) => sign * v,
+                    Err(_) => if sign > 0 { i64::MAX } else { i64::MIN },
+                })
+            };
+            let n = n?;
+            if n < 1 || n > 1024 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'thread-hard-limit' value must be at least 1 (was {n})"),
+                ));
+            }
+            global.thread_hard_limit = Some(n as u32);
+            // The same cut as the `nbthread` arm, for when this line comes later in the file.
+            if let Some(nb) = global.nbthread {
+                if nb > n as u32 {
+                    warn::push(kw.line, crate::ast::global::WarnStyle::Bare, &format!(
+                        "nbthread forced to a higher value ({nb}) than the configured thread-hard-limit ({n}), enforcing the limit. Please fix either value to remove this warning."
+                    ));
+                    global.nbthread = Some(n as u32);
+                }
+            }
             Ok(())
         }
         "log" => {

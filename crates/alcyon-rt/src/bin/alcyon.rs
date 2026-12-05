@@ -1020,13 +1020,17 @@ fn main() {
     let capacity = opts.maxconn.unwrap_or(65536) as usize;
     // HAProxy: without `nbthread`, one thread per CPU in the affinity mask, capped at
     // MAX_THREADS_DEFAULT (64); an explicit value is taken as is. `available_parallelism`
-    // reads sched_getaffinity on Linux (also cgroup quotas).
+    // reads sched_getaffinity on Linux (also cgroup quotas). `thread-hard-limit` cuts both
+    // (an explicit `nbthread` higher than the limit was already cut at load, with a
+    // warning; the automatic count here).
+    let auto_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 64);
     let nbthread = config
         .global
         .as_ref()
         .and_then(|g| g.nbthread)
         .map(|n| n as usize)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 64));
+        .unwrap_or(auto_threads)
+        .min(config.global.as_ref().and_then(|g| g.thread_hard_limit).map_or(usize::MAX, |l| l as usize));
     alcyon_rt::stats::set_identity(
         config.global.as_ref().and_then(|g| g.node.as_deref()),
         config.global.as_ref().and_then(|g| g.description.as_deref()),
