@@ -360,6 +360,7 @@ mod logfmt_quote_escape;
 mod log_quoted_absent;
 mod logfmt_unknown_fetch;
 mod log_format_arg_refusals;
+mod log_send_hostname;
 mod many_log_lines;
 mod missing_argument_texts;
 mod master_cli;

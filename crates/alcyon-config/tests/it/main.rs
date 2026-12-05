@@ -54,6 +54,7 @@ mod lexer_hex_escape;
 mod master_worker_keyword;
 mod log_format_config;
 mod log_tag_sample;
+mod log_send_hostname;
 mod m1_scope_refusals;
 mod no_memory_trimming;
 mod zero_buffers;
