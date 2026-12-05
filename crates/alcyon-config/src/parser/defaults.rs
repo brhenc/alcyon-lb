@@ -305,6 +305,7 @@ pub(crate) fn parse_option_defaults(
         "srvtcpka" => defaults.srvtcpka = true,
         // `option tcpka`: both sides, as this section has both capabilities.
         "tcpka" => (defaults.clitcpka, defaults.srvtcpka) = (true, true),
+        "http-restrict-req-hdr-names" => defaults.restrict_req_hdr_names = http_restrict_req_hdr_names(tokens, kw)?,
         _ => {
             parse_proto_check_option(&mut defaults.proto_check, tokens, kw)?;
         }

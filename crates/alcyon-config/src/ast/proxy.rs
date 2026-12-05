@@ -32,6 +32,20 @@ pub enum LoadServerState {
     Local,
 }
 
+/// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+/// character other than a letter, a digit or `-` (as in `x_y` or `x.c`): `preserve` (the
+/// default) forwards it, `delete` removes it, `reject` answers the request with `403`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpRestrictReqHdrNames {
+    /// Forward the header as is.
+    #[default]
+    Preserve,
+    /// Remove the header from the request.
+    Delete,
+    /// Answer the request with `403`.
+    Reject,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DefaultsSection {
     /// Operating mode (tcp, http).
@@ -95,6 +109,9 @@ pub struct DefaultsSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-`.
+    pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
@@ -660,6 +677,9 @@ pub struct ListenSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-`.
+    pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
@@ -949,6 +969,7 @@ impl Default for ListenSection {
             abortonclose: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
+            restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
             checkcache: false,
             prefer_last_server: false,
@@ -1094,6 +1115,9 @@ pub struct FrontendSection {
     pub buffer_request: bool,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-`.
+    pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
     /// `option socket-stats`: the listeners of the section that sets it count for themselves
@@ -1192,6 +1216,7 @@ impl Default for FrontendSection {
             log_health_checks: false,
             buffer_request: false,
             http_mode: HttpMode::KeepAlive,
+            restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,
@@ -1259,6 +1284,9 @@ pub struct BackendSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-`.
+    pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
@@ -1420,6 +1448,7 @@ impl Default for BackendSection {
             abortonclose: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
+            restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
             checkcache: false,
             mode: Mode::Tcp,

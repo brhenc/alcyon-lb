@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::ast::HttpMode;
+use crate::ast::{HttpMode, HttpRestrictReqHdrNames};
 use crate::ast::global::WarnStyle;
 
 pub(crate) fn parse_listen_header(
@@ -126,6 +126,7 @@ pub(crate) fn parse_listen_header(
         abortonclose: defaults.and_then(|d| d.abortonclose),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
+        restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
         persist: defaults.is_some_and(|d| d.persist),
         checkcache: defaults.is_some_and(|d| d.checkcache),
         prefer_last_server: defaults.is_some_and(|d| d.prefer_last_server),
@@ -249,6 +250,7 @@ pub(crate) fn parse_frontend_header(
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
+        restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
@@ -368,6 +370,7 @@ fn backend_from_parts(
         abortonclose: defaults.and_then(|d| d.abortonclose),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_SERVER | crate::ast::H1_DROP_REQ_TRAILERS)),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
+        restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
         persist: defaults.is_some_and(|d| d.persist),
         checkcache: defaults.is_some_and(|d| d.checkcache),
         mode,
@@ -1594,6 +1597,7 @@ pub(crate) fn parse_option_listen(
         "srvtcpka" => proxy.srvtcpka = true,
         // `option tcpka`: both sides, as this section has both capabilities.
         "tcpka" => (proxy.clitcpka, proxy.srvtcpka) = (true, true),
+        "http-restrict-req-hdr-names" => proxy.restrict_req_hdr_names = http_restrict_req_hdr_names(tokens, kw)?,
         _ => {
             parse_proto_check_option(&mut proxy.proto_check, tokens, kw)?;
         }
@@ -1662,6 +1666,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "disable-h2-upgrade" {
         fe.disable_h2_upgrade = true;
+        return Ok(());
+    }
+    if tokens[1].text == "http-restrict-req-hdr-names" {
+        fe.restrict_req_hdr_names = http_restrict_req_hdr_names(tokens, kw)?;
         return Ok(());
     }
     if tokens[1].text == "h1-case-adjust-bogus-client" {
@@ -1735,6 +1743,7 @@ pub(crate) fn parse_option_backend(
         "srvtcpka" => be.srvtcpka = true,
         // `option tcpka` in a backend: the server side only (`PR_CAP_BE`).
         "tcpka" => be.srvtcpka = true,
+        "http-restrict-req-hdr-names" => be.restrict_req_hdr_names = http_restrict_req_hdr_names(tokens, kw)?,
         _ => {
             parse_proto_check_option(&mut be.proto_check, tokens, kw)?;
         }

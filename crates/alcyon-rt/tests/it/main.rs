@@ -654,3 +654,4 @@ mod stats_backend_local_reply;
 mod zero_warning_quiet;
 mod global_grace;
 mod tune_renice;
+mod req_hdr_names_restrict;

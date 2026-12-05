@@ -2274,6 +2274,10 @@ pub struct Proxy {
     /// `tune.alcyon.h1-lowercase-headers on` (global, X5, D-E): the header names of a head this
     /// proxy forwards go in lower case, as `HAProxy` writes them; off, in the case they came in.
     pub h1_lower: bool,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-` (checked after this proxy's `http-request`
+    /// rules). Set at load; read on the request path.
+    pub restrict_req_hdr_names: alcyon_config::HttpRestrictReqHdrNames,
     /// Custom error pages (`errorfile`/`errorfiles`), keyed by status code.
     pub error_files: HashMap<u16, Vec<u8>>,
     /// `http-error` overrides, keyed by status code; consulted before `error_files`.
@@ -6232,6 +6236,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         h1_adjust: listen.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
+        restrict_req_hdr_names: listen.restrict_req_hdr_names,
         error_files: listen.error_files.clone(),
         error_replies: listen.error_replies.clone(),
         log_tag: listen.log_tag.as_deref().map(syslog_tag),
@@ -6446,6 +6451,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         h1_adjust: fe.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
+        restrict_req_hdr_names: fe.restrict_req_hdr_names,
         error_files: fe.error_files.clone(),
         error_replies: fe.error_replies.clone(),
         log_tag: fe.log_tag.as_deref().map(syslog_tag),
@@ -6626,6 +6632,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         h1_adjust: be.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
+        restrict_req_hdr_names: be.restrict_req_hdr_names,
         error_files: be.error_files.clone(),
         error_replies: be.error_replies.clone(),
         log_tag: be.log_tag.as_deref().map(syslog_tag),
@@ -18732,6 +18739,22 @@ impl EngineDispatcher<'_> {
             }
         }
 
+        // `option http-restrict-req-hdr-names` (frontend): the check runs after the frontend's
+        // `http-request` rules (`http_process_req_common`), once, with the frontend's own
+        // option. It is not guarded by the rules list being non-empty: it applies with no rules.
+        if !resume_be && !matches!(proxies[proxy_idx].restrict_req_hdr_names, alcyon_config::HttpRestrictReqHdrNames::Preserve) {
+            if matches!(proxies[proxy_idx].restrict_req_hdr_names, alcyon_config::HttpRestrictReqHdrNames::Reject)
+                && req_has_bad_hdr_name(&entry.sess)
+            {
+                reject_req_hdr_names(&mut entry.sess, proxies, proxy_idx, proxy_idx, step_emit);
+                return None;
+            }
+            if matches!(proxies[proxy_idx].restrict_req_hdr_names, alcyon_config::HttpRestrictReqHdrNames::Delete) {
+                let removed = remove_bad_req_hdr_names(&mut entry.sess);
+                shrink_req_out(&mut entry.sess, removed);
+            }
+        }
+
         // Serve the stats page once the frontend's `http-request` rules have accepted the
         // request, as `http_process_req_common` does (a `deny` blocks the page, a `set-path`
         // moves the request onto or off the stats URI); before any backend is chosen.
@@ -18923,6 +18946,23 @@ impl EngineDispatcher<'_> {
                 }
                 Ok(RuleFlow::Suspend) => return None,
                 Ok(RuleFlow::Next) => {}
+            }
+        }
+
+        // `option http-restrict-req-hdr-names` (backend): the check runs after the backend's
+        // `http-request` rules (`http_process_req_common`), once, with the backend's own option.
+        // It is not guarded by the rules list being non-empty: it applies with no rules. The
+        // frontend's option already ran above; the backend's is its own.
+        if be_idx != proxy_idx && !matches!(proxies[be_idx].restrict_req_hdr_names, alcyon_config::HttpRestrictReqHdrNames::Preserve) {
+            if matches!(proxies[be_idx].restrict_req_hdr_names, alcyon_config::HttpRestrictReqHdrNames::Reject)
+                && req_has_bad_hdr_name(&entry.sess)
+            {
+                reject_req_hdr_names(&mut entry.sess, proxies, proxy_idx, be_idx, step_emit);
+                return None;
+            }
+            if matches!(proxies[be_idx].restrict_req_hdr_names, alcyon_config::HttpRestrictReqHdrNames::Delete) {
+                let removed = remove_bad_req_hdr_names(&mut entry.sess);
+                shrink_req_out(&mut entry.sess, removed);
             }
         }
 
@@ -21157,6 +21197,115 @@ fn del_req_header(sess: &mut TcpSession, name: &str) {
         0
     };
     shrink_req_out(sess, removed);
+}
+
+/// A request header name is allowed (`http_req_restrict_header_names`): every byte is a letter,
+/// a digit, or `-`.
+#[inline]
+fn is_valid_req_hdr_name(name: &[u8]) -> bool {
+    name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+/// Whether a request has a header whose name has a character other than a letter, a digit or
+/// `-` (the `reject` case of `http_req_restrict_header_names`). The head is an HTX here
+/// (`validate_request_head` leaves `has_htx` set on every `Ok`, as the H2 bridge does).
+#[inline]
+fn req_has_bad_hdr_name(sess: &TcpSession) -> bool {
+    sess.htx_slice().is_some_and(|h| {
+        h.header_blocks().any(|(_, k, _)| !is_valid_req_hdr_name(k.as_bytes()))
+    })
+}
+
+/// `option http-restrict-req-hdr-names delete` (`http_req_restrict_header_names`): remove every
+/// request header whose name has a character other than a letter, a digit or `-`, counting the
+/// freed bytes. Returns the number of bytes removed. The head is an HTX here, so the blocks are
+/// removed from it.
+fn remove_bad_req_hdr_names(sess: &mut TcpSession) -> u64 {
+    let blocks: Vec<usize> = sess.htx_slice().map_or_else(Vec::new, |h| {
+        h.header_blocks()
+            .filter(|(_, k, _)| !is_valid_req_hdr_name(k.as_bytes()))
+            .map(|(i, _, _)| i)
+            .collect()
+    });
+    if blocks.is_empty() {
+        0
+    } else {
+        let removed = sess.htx_slice().map_or(0, |h| {
+            h.header_blocks()
+                .filter(|(_, k, _)| !is_valid_req_hdr_name(k.as_bytes()))
+                .map(|(_, k, v)| k.len() as u64 + v.len() as u64)
+                .sum()
+        });
+        sess.with_htx_mut(|htx| blocks.iter().for_each(|&i| htx.remove_block(i)));
+        removed
+    }
+}
+
+/// `option http-restrict-req-hdr-names reject`: answer the request `403`, exactly like an
+/// `http-request deny` (the `deny` label of `http_process_req_common`): the cookie scan, the
+/// `PR` term, the proxy's error page for the status, and the `denied_req`/`count_err` accounting.
+fn reject_req_hdr_names(
+    sess: &mut TcpSession,
+    proxies: &crate::table::Table,
+    proxy_idx: usize,
+    pages_idx: usize,
+    step_emit: Option<&LogEmit<'_>>,
+) {
+    let status_code = 403;
+    // `http_process_req_common`'s `deny` label still runs the cookie scan when the frontend has a
+    // `capture cookie`: the cookie is logged.
+    if proxies[proxy_idx].req_cookie_capture().is_some() {
+        let _ = manage_client_cookies(sess, &proxies[proxy_idx], &proxies[proxy_idx]);
+    }
+    // Denied by the proxy: `PR`, not a rule's answer (`LR`). Set before the reply is formatted,
+    // for a `hdr` that reads `txn.sess_term_state`.
+    sess.strm.log.term = Some(*b"PR");
+    // A bare `deny` consults the proxy's error page for the status (`default-errorfiles`
+    // implied); the reject does the same.
+    let body = resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], status_code,
+        Some(&alcyon_config::ErrorPageSource::DefaultErrorfiles), None, None, None);
+    let resp: Vec<u8> = match body {
+        ResolvedErrorBody::Raw(bytes) => bytes.to_vec(),
+        ResolvedErrorBody::Custom { content_type, reply } => {
+            let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx {
+                proxies: Some(&ProxiesView(proxies)),
+                client_addr: sess.client_addr,
+                fc_src: sess.fc_src(),
+                proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
+                saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
+                so_name: sess.so_name.as_deref(),
+                so_id: sess.so_id_opt(),
+                fc_dst: sess.fc_dst(),
+                is_first_req: sess.is_first_req,
+                ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
+                quic_acks: sess.quic_facts(),
+                fc_http_major: sess.fc_http_major(),
+                bc_http_major: sess.bc_http_major(),
+                req_version: sess.client_version(),
+                ssl_bc: sess.srv_xprt.ssl_facts(),
+                htx_slice: sess.htx_slice(),
+                req_uri: sess.req_uri.as_deref(),
+                req_method: sess.req_method.as_deref(),
+                req_headers: sess.req_headers.as_deref(),
+                fe_name: Some(proxies[proxy_idx].name.as_str()),
+                fe_id: Some(proxies[proxy_idx].ids.iid),
+                be_name: Some(proxies[pages_idx].name.as_str()),
+                be_id: Some(proxies[pages_idx].ids.iid),
+                uniq_id: stream_has_strm(sess).then_some(sess.strm.log.uniq_id),
+                ..Default::default()
+            }, live: None };
+            let line = reply.is_some_and(crate::rule_compiled::Reply::uses_request_line).then(|| request_line_of(&ctx));
+            let data = reply.filter(|r| r.needs_stream()).and_then(|_| stream_data(sess, proxies, &ctx, line.as_deref()));
+            let mut r = build_templated_error_response(status_code, content_type, reply, data.as_ref(), &ctx, sample_registry());
+            fit_or_500(sess, proxies, proxy_idx, pages_idx, &mut r);
+            r
+        }
+    };
+    // `dreq` of the proxy whose rule denied (`http_req_get_intercept_rule`).
+    proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+    proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
+    for_tracked(proxies, sess, |data| data.count_err());
+    send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
 }
 
 /// Sizes the HTX message the `http-request` rules rewrite, as `HAProxy` holds the request
