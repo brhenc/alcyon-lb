@@ -928,7 +928,7 @@ fn resolve_server_addrs(listens: &mut [ListenSection], backends: &mut [BackendSe
                     },
                     // An SRV name (`_...`) is no host name: libc is no method for it.
                     M::Libc if name.starts_with('_') => {}
-                    M::Libc => match address::libc_resolve(name) {
+                    M::Libc => match address::libc_resolve_family(name, entry.family) {
                         Some(ip) => {
                             srv.addr.set_ip(ip);
                             done = true;

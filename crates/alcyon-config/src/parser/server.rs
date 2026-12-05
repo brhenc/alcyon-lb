@@ -656,6 +656,7 @@ pub(crate) fn parse_server(
             last_addr: None,
             fqdn_changed: false,
             template: None,
+            family,
         });
     }
     extras.name_lines.insert(tokens[1].text.as_str().into(), u32::try_from(kw.line).unwrap_or(u32::MAX));
@@ -2776,6 +2777,7 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
             last_addr: None,
             fqdn_changed: false,
             template: None,
+            family: None,
         });
     }
 

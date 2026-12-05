@@ -359,3 +359,36 @@ fn runtime_rows() {
 
     common::stop(&mut proc.0);
 }
+
+/// `tcp4@`/`tcp6@` before a host name resolve it in that family only (`str2sa_range` sets the
+/// family before `str2ip2`, which passes it to `getaddrinfo`); with no prefix the default
+/// `resolve-prefer ipv6` applies. Measured on the oracle 12-05 with `localhost` naming both
+/// `127.0.0.1` and `::1` in `/etc/hosts`: `127.0.0.1`, `::1`, `::1`.
+#[test]
+fn host_name_keeps_prefix_family() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("stats.sock");
+    let cfg_path = dir.path().join("haproxy.cfg");
+    let cfg = format!(
+        "global\n  thread-groups 1\n  stats socket {sock} level admin\n\
+         defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
+         backend b4\n  server s1 tcp4@localhost:8\n\
+         backend b6\n  server s1 tcp6@localhost:8\n\
+         backend bn\n  server s1 localhost:8\n",
+        sock = sock.display(),
+    );
+    std::fs::write(&cfg_path, cfg).expect("write cfg");
+    let child = common::alcyon_command(bin())
+        .args(["-f", cfg_path.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn proxy");
+    let _proc = common::Alcyon(child);
+    wait_ready(&sock);
+    let got: Vec<String> = ["b4", "b6", "bn"]
+        .iter()
+        .map(|be| server_state_fields(&sock, be, "s1")[4].clone())
+        .collect();
+    assert_eq!(got, ["127.0.0.1", "::1", "::1"]);
+}

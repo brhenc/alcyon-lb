@@ -2931,6 +2931,7 @@ mod tests {
             last_addr: None,
             fqdn_changed: false,
             template: None,
+            family: None,
         });
 
         let slot = p.srv_set_mut().push(&s1, &extras, true, Some(Duration::from_secs(2)), Some(77), None, None);

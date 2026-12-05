@@ -1009,11 +1009,22 @@ fn valid_hostname(name: &str) -> bool {
 /// `str2ip2(name, .., 1)`: the first address `getaddrinfo` gives for a valid host name
 /// (`srv_set_addr_via_libc`). Called while the configuration loads, never after.
 pub(crate) fn libc_resolve(name: &str) -> Option<IpAddr> {
+    libc_resolve_family(name, None)
+}
+
+/// [`libc_resolve`] limited to one family (`4` or `6`), as `str2ip2` asks `getaddrinfo` for
+/// the family a `tcp4@`/`tcp6@` prefix set; `None` takes the first answer of any family.
+pub(crate) fn libc_resolve_family(name: &str, family: Option<u8>) -> Option<IpAddr> {
     use std::net::ToSocketAddrs;
     if !valid_hostname(name) {
         return None;
     }
-    (name, 0).to_socket_addrs().ok()?.next().map(|a| a.ip())
+    let wanted = |ip: &IpAddr| match family {
+        Some(4) => ip.is_ipv4(),
+        Some(6) => ip.is_ipv6(),
+        _ => true,
+    };
+    (name, 0).to_socket_addrs().ok()?.map(|a| a.ip()).find(wanted)
 }
 
 /// `resolv_str_to_dn_label` fails on an empty label (`a..b`, `.a`); a final dot is allowed.

@@ -663,6 +663,9 @@ pub struct ServerName {
     /// The prefix of the `server-template` line this is the first slot of (T486): HAProxy
     /// names that slot in the start-up notices as `server-template <proxy>/<prefix>`.
     pub template: Option<Box<str>>,
+    /// The family a `tcp4@`/`tcp6@` prefix set (`4` or `6`): the start-up lookup takes only
+    /// that family's addresses, as HAProxy's `str2ip2` does.
+    pub family: Option<u8>,
 }
 
 /// A TLS server line that needs a CA file it has not got; see [`ServerExtras::no_ca`].
