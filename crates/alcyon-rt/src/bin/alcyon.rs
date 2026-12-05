@@ -1466,6 +1466,10 @@ fn main() {
     let respawn = Respawn { args: raw_args[1..].to_vec(), dir: start_dir };
     // A master's worker leaves reloads to the master, and goes when the master does.
     let master_ppid = master_dir.as_ref().map(|_| rustix::process::Pid::as_raw(rustix::process::getppid()));
+    // Every worker has finished its setup and the main thread has finished its own: freeze the
+    // startup log, so the messages recorded by `show startup-logs` are exactly the ones printed
+    // while the process was starting (the ring is frozen after startup, as in HAProxy).
+    alcyon_config::startup_logs::mark_started();
     supervise(threads, &lifecycle, opts.master_worker && master_ppid.is_none(), &respawn, opts.quiet, master_ppid);
 }
 

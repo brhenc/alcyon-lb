@@ -161,6 +161,7 @@ mod cli_show_desc;
 mod cli_show_typed_json;
 mod cli_full_buffer;
 mod cli_unknown_command;
+mod cli_startup_logs;
 mod cli_socket_prebind;
 mod cli_src_dst;
 mod client_gone_while_blocked;

@@ -1064,6 +1064,11 @@ impl CliApplet {
             self.handle_show_quic(&cmd["show quic".len()..], ctx);
         } else if cmd == "show sess" || cmd.starts_with("show sess ") {
             self.handle_show_sess(&cmd["show sess".len()..], ctx);
+        } else if cmd == "show startup-logs" || cmd.starts_with("show startup-logs ") {
+            // The messages printed while the process was starting, then the empty line, as
+            // HAProxy does (`cli_parse_show_startup_logs`); an argument is ignored.
+            let logs = alcyon_config::startup_logs::data();
+            self.finish_raw(&String::from_utf8_lossy(&logs));
         } else if let Some(target) = cmd.strip_prefix("shutdown sessions server ")
             .or_else(|| cmd.strip_prefix("shutdown session server "))
         {
