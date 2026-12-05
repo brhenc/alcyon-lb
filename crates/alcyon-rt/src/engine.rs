@@ -18692,8 +18692,11 @@ impl EngineDispatcher<'_> {
         // does not apply); otherwise the limit bounds the server's queue: `max-keep-alive-queue
         // <n>` allows at most `n` already-queued requests (`queueslength + 1 < n + 1`; `-1` is
         // unlimited, stored as `0`).
-        // `BE_LB_KIND_HI`: the hash algorithms are not asked.
-        if cookie_server.is_none()
+        // `BE_LB_KIND_HI`: the hash algorithms are not asked. The two flags come first: the block
+        // only acts on one of them, and both are off by default, so a default request pays two
+        // loads here (ins/req; the conditions are a conjunction, so their order changes nothing).
+        if (be.prefer_last_server || entry.sess.prefer_last_401())
+            && cookie_server.is_none()
             && entry.sess.srv.is_some()
             && entry.srv_backend_idx == be_idx
             && !matches!(be.balance, BalanceAlgorithm::Source | BalanceAlgorithm::Uri)
