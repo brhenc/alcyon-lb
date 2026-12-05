@@ -129,6 +129,7 @@ mod silent_drop_repair;
 mod http_reply_refusals;
 mod bytes_fetches;
 mod bytes_out_fetches;
+mod bytes_out_unsent;
 mod chunked_body_errors;
 mod chunked_resp_to_http10;
 mod default_path;

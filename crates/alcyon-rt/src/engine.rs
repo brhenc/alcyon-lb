@@ -3980,12 +3980,16 @@ fn stream_facts<const AT_LOG: bool>(sess: &TcpSession, status: Option<u16>, time
     // The oracle snapshots `logs` only at stream close (`stream_process_counters`), so during a
     // rule pass the counters still read zero (`AT_LOG` is false there, a constant per caller); only the log's context
     // reads them final. In `mode tcp` there is no HTX: every byte is relayed, so what went to
-    // the peer is what came from it.
+    // the peer is what came from it. `req.bytes_out` is what the server-side stream connector
+    // actually wrote (`s->scb->bytes_out`), so it counts only when the server connection was
+    // made (`log.connect`); a request that was only queued or connected to a dead server never
+    // wrote anything and logs `0`. `res.bytes_out` still counts when forwarded, because the
+    // response (including a local 503) is sent to the client.
     let (req_out, res_out) = if !AT_LOG {
         (0, 0)
     } else if let Some(t) = sess.strm.txn.as_ref() {
         (
-            if forwarded { t.req_out() } else { 0 },
+            if log.connect.is_some() { t.req_out() } else { 0 },
             if t.local || forwarded { t.res_out() } else { 0 },
         )
     } else {
