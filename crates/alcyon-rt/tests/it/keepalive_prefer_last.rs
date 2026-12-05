@@ -30,32 +30,27 @@ use crate::common::Alcyon;
 
 /// A backend server that keeps connections alive. Answers every request with `200`
 /// (`content-length: 2`, body `s1`/`s2`, header `x-conn: <n>` numbering the server's
-/// connections from 1). `GET /slow` waits 1 s before the answer. `GET /auth`, when `auth`
-/// is set, gets `401 Unauthorized` with `www-authenticate: <auth>`. Returns the connection
-/// counter and the bound address.
-fn server(name: &str, auth: Option<&str>) -> (Arc<AtomicUsize>, SocketAddr) {
+/// connections from 1). `GET /slow` waits 1 s before the answer. `GET /auth` (`/proxyauth`),
+/// when `auth` is set, gets `401` (`407`) with `www-authenticate` (`proxy-authenticate`):
+/// `<auth>`. Returns the bound address.
+fn server(name: &str, auth: Option<&str>) -> SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind backend");
     let laddr = l.local_addr().unwrap();
     let counter = Arc::new(AtomicUsize::new(0));
     let name = Arc::new(name.to_string());
     let auth = auth.map(|a| Arc::new(a.to_string()));
-    let c = Arc::clone(&counter);
-    let n = Arc::clone(&name);
-    let a = auth.clone();
     thread::spawn(move || {
         for s in l.incoming() {
-            let Ok(mut s) = s else { continue };
-            let counter = Arc::clone(&c);
+            let Ok(s) = s else { continue };
             let num = counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let name = Arc::clone(&n);
-            let auth = a.clone();
-            thread::spawn(move || handle_conn(s, name, auth, num));
+            let (name, auth) = (Arc::clone(&name), auth.clone());
+            thread::spawn(move || handle_conn(s, &name, auth.as_deref().map(String::as_str), num));
         }
     });
-    (counter, laddr)
+    laddr
 }
 
-fn handle_conn(mut s: TcpStream, name: Arc<String>, auth: Option<Arc<String>>, conn: usize) {
+fn handle_conn(mut s: TcpStream, name: &str, auth: Option<&str>, conn: usize) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -78,14 +73,16 @@ fn handle_conn(mut s: TcpStream, name: Arc<String>, auth: Option<Arc<String>>, c
         }
         let status_line = if path == "/auth" {
             "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nX-Conn: "
+        } else if path == "/proxyauth" {
+            "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 2\r\nX-Conn: "
         } else {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Conn: "
         };
         let mut resp = format!("{status_line}{conn}\r\n");
-        if path == "/auth" {
-            if let Some(a) = &auth {
-                resp.push_str(&format!("WWW-Authenticate: {a}\r\n"));
-            }
+        match (path.as_str(), auth) {
+            ("/auth", Some(a)) => drop(std::fmt::Write::write_fmt(&mut resp, format_args!("WWW-Authenticate: {a}\r\n"))),
+            ("/proxyauth", Some(a)) => drop(std::fmt::Write::write_fmt(&mut resp, format_args!("Proxy-Authenticate: {a}\r\n"))),
+            _ => {}
         }
         resp.push_str("Connection: keep-alive\r\n\r\n");
         let _ = s.write_all(resp.as_bytes());
@@ -112,13 +109,11 @@ impl Drop for Proxy {
 
 struct World {
     proxy: Proxy,
-    s1: Arc<AtomicUsize>,
-    s2: Arc<AtomicUsize>,
 }
 
 impl World {
     fn client(&self) -> TcpStream {
-        let mut c = TcpStream::connect(self.proxy.fe).expect("connect");
+        let c = TcpStream::connect(self.proxy.fe).expect("connect");
         let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
         c
     }
@@ -135,8 +130,8 @@ fn bin() -> String {
 /// (None in the non-A rows). Returns the world (proxy + backend counters).
 fn start(backend_lines: &str, defaults_lines: &str, auth: Option<&str>) -> World {
     let fe = common::reserve_addr();
-    let (s1, s1_addr) = server("s1", auth);
-    let (s2, s2_addr) = server("s2", auth);
+    let s1_addr = server("s1", auth);
+    let s2_addr = server("s2", auth);
     let mut cfg = tempfile::NamedTempFile::new().expect("tmp");
     std::io::Write::write_all(
         &mut cfg,
@@ -155,7 +150,7 @@ fn start(backend_lines: &str, defaults_lines: &str, auth: Option<&str>) -> World
         .arg("-f")
         .arg(cfg.path())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::from(std::fs::File::create("/tmp/alcyon_prefer_dbg.log").expect("dbg file")))
+        .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn");
     let mut out = child.stdout.take().expect("stdout");
@@ -171,7 +166,7 @@ fn start(backend_lines: &str, defaults_lines: &str, auth: Option<&str>) -> World
     // Give the backend accept loops a moment to be ready so the first request lands on the
     // first server (s1) deterministically.
     thread::sleep(Duration::from_millis(500));
-    World { proxy: Proxy { child: Alcyon(child), fe }, s1, s2 }
+    World { proxy: Proxy { child: Alcyon(child), fe } }
 }
 
 /// Runs the binary with `-f <config> -c` (config check) and returns `(exit_code, output)`.
@@ -234,6 +229,7 @@ fn at_once(elapsed: Duration) -> bool {
 
 const FAST: &str = "GET /fast HTTP/1.1\r\nHost: x\r\n\r\n";
 const SLOW: &str = "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n";
+const PAUTH: &str = "GET /proxyauth HTTP/1.1\r\nHost: x\r\n\r\n";
 const AUTH: &str = "GET /auth HTTP/1.1\r\nHost: x\r\n\r\n";
 
 // ---------- F rows: s1 free (steps 1 and 5 only), balance roundrobin ----------
@@ -311,7 +307,6 @@ fn b2() {
     c.write_all(SLOW.as_bytes()).expect("write");
     thread::sleep(Duration::from_millis(200));
     let r2 = send_and_read(&mut k, FAST);
-    eprintln!("[B2-TEST] r2=({:?}, {}, {:?}, {:?})", r2.0, r2.1, r2.2, r2.3);
     assert_eq!(r2.2, "s1", "B2: K2 -> s1 (prefer-last, queued), got {:?}", r2.2);
     assert_eq!(r2.1, 1, "B2: K2 same connection x-conn 1");
     assert!(!at_once(r2.3), "B2: K2 queued");
@@ -328,6 +323,7 @@ fn b3() {
     thread::sleep(Duration::from_millis(200));
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "B3: K2 -> s1 (no limit), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "B3: K2 on K's own connection");
     assert!(!at_once(r2.3), "B3: K2 queued");
 }
 
@@ -356,6 +352,7 @@ fn b5() {
     thread::sleep(Duration::from_millis(200));
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "B5: K2 -> s1 (queue length 0: 1 < 2), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "B5: K2 on K's own connection");
     assert!(!at_once(r2.3), "B5: K2 queued");
 }
 
@@ -412,6 +409,7 @@ fn q2() {
     thread::sleep(Duration::from_millis(100));
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "Q2: K2 -> s1 (queued), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "Q2: K2 on K's own connection");
     assert!(!at_once(r2.3), "Q2: K2 queued");
 }
 
@@ -431,6 +429,7 @@ fn q3() {
     thread::sleep(Duration::from_millis(100));
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "Q3: K2 -> s1 (no limit, queued), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "Q3: K2 on K's own connection");
     assert!(!at_once(r2.3), "Q3: K2 queued");
 }
 
@@ -446,6 +445,20 @@ fn a1() {
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "A1: K2 -> s1 (401 NTLM private), got {:?}", r2.2);
     assert!(at_once(r2.3), "A1: K2 at once");
+}
+
+/// `407` with `Proxy-Authenticate: NTLM` is private too (`http_ana.c`: `Proxy-Authenticate`).
+#[test]
+fn a8() {
+    let w = start("balance roundrobin\n", "", Some("NTLM"));
+    let mut k = w.client();
+    let r1 = send_and_read(&mut k, PAUTH);
+    assert_eq!(r1.0, "407", "A8: K1 407, got {:?}", r1.0);
+    assert_eq!(r1.2, "s1", "A8: K1 -> s1, got {:?}", r1.2);
+    let r2 = send_and_read(&mut k, FAST);
+    assert_eq!(r2.2, "s1", "A8: K2 -> s1 (407 NTLM private), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "A8: K2 same connection");
+    assert!(at_once(r2.3), "A8: K2 at once");
 }
 
 #[test]
@@ -484,6 +497,7 @@ fn a4() {
     thread::sleep(Duration::from_millis(200));
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "A4: K2 -> s1 (401, limit does not apply), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "A4: K2 on K's own connection");
     assert!(!at_once(r2.3), "A4: K2 queued");
 }
 
@@ -499,6 +513,7 @@ fn a5() {
     thread::sleep(Duration::from_millis(200));
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "A5: K2 -> s1 (401 Negotiate, limit does not apply), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "A5: K2 on K's own connection");
     assert!(!at_once(r2.3), "A5: K2 queued");
 }
 
@@ -529,6 +544,7 @@ fn a7() {
     thread::sleep(Duration::from_millis(200));
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "A7: K2 -> s1 (401 + prefer-last, limit does not apply), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "A7: K2 on K's own connection");
     assert!(!at_once(r2.3), "A7: K2 queued");
 }
 
@@ -538,7 +554,7 @@ fn a7() {
 fn l1() {
     let cfg = "global\n  nbthread 1\ndefaults\n  mode http\nfrontend f\n  bind 127.0.0.1:12345\n  default_backend b\nbackend b\n  max-keep-alive-queue\n  server s1 127.0.0.1:12346 maxconn 1\n  server s2 127.0.0.1:12347 maxconn 1\n";
     let (code, out) = config_check(cfg);
-    assert_eq!(code, 1, "L1: fatal, got {}", code);
+    assert_eq!(code, 1, "L1: fatal, got {code}");
     assert!(out.contains("max-keep-alive-queue"), "L1: mentions the option, got: {out}");
 }
 
@@ -546,7 +562,7 @@ fn l1() {
 fn l2() {
     let cfg = "global\n  nbthread 1\ndefaults\n  mode http\nfrontend f\n  bind 127.0.0.1:12345\n  default_backend b\nbackend b\n  max-keep-alive-queue 5x\n  server s1 127.0.0.1:12346 maxconn 1\n  server s2 127.0.0.1:12347 maxconn 1\n";
     let (code, out) = config_check(cfg);
-    assert_eq!(code, 1, "L2: fatal, got {}", code);
+    assert_eq!(code, 1, "L2: fatal, got {code}");
     assert!(out.contains("unexpected character 'x' in integer value '5x'"), "L2: message, got: {out}");
 }
 
@@ -554,7 +570,7 @@ fn l2() {
 fn l3() {
     let cfg = "global\n  nbthread 1\ndefaults\n  mode http\nfrontend f\n  bind 127.0.0.1:12345\n  default_backend b\nbackend b\n  max-keep-alive-queue abc\n  server s1 127.0.0.1:12346 maxconn 1\n  server s2 127.0.0.1:12347 maxconn 1\n";
     let (code, out) = config_check(cfg);
-    assert_eq!(code, 1, "L3: fatal, got {}", code);
+    assert_eq!(code, 1, "L3: fatal, got {code}");
     assert!(out.contains("unexpected character 'a' in integer value 'abc'"), "L3: message, got: {out}");
 }
 
@@ -570,6 +586,7 @@ fn l4() {
     thread::sleep(Duration::from_millis(200));
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s1", "L4: K2 -> s1 (0x10 = 16, queue allowed), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "L4: K2 on K's own connection");
     assert!(!at_once(r2.3), "L4: K2 queued (~0.8s)");
 }
 
@@ -593,4 +610,20 @@ fn l6() {
     let r2 = send_and_read(&mut k, FAST);
     assert_eq!(r2.2, "s2", "L6: K2 -> s2 (inherited 0 -> never queue), got {:?}", r2.2);
     assert!(at_once(r2.3), "L6: K2 at once");
+}
+
+// ---------- H row: hash algorithms are not asked (`BE_LB_KIND_HI`) ----------
+
+/// Under `balance uri` the preference is skipped: K's requests follow the hash of their URI,
+/// so across several URIs both servers answer, though K holds a private connection.
+#[test]
+fn h1() {
+    let w = start("balance uri\n    http-reuse never\n    option prefer-last-server\n", "", None);
+    let mut k = w.client();
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..12 {
+        let r = send_and_read(&mut k, &format!("GET /u{i} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        seen.insert(r.2);
+    }
+    assert_eq!(seen.len(), 2, "H1: the URI hash picks both servers, got {seen:?}");
 }

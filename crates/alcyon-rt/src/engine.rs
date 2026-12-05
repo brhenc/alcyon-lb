@@ -14160,7 +14160,8 @@ impl EngineDispatcher<'_> {
         // session (`bc_idle`, set at the previous transaction's end and cleared where a request
         // connects or takes it back): HAProxy leaves it where it is, parked or in the idle
         // lists, for the next request (T491).
-<178 chars elided; the file is on disk, re-read it>
+        let untouched = txn.local && entry.sess.bc_idle() && entry.sess.srv.is_some();
+        if !untouched && !reusable {
             release_server(entry, proxies, fdtab, poller, idle_pool, false);
         } else if !untouched && entry.sess.req.is_empty() && !private {
             let keeps = entry.target_server_idx.is_some_and(|i| proxies.get(entry.srv_backend_idx).is_some_and(|p| p.ids.server_pool(i).keeps_any()));
@@ -15601,11 +15602,14 @@ impl EngineDispatcher<'_> {
                 (status, framing, crate::txn::head_wants_close(&head), alcyon_proto::response_head::is_http11(head.as_bytes()))
             }
         };
-        // A `401` whose `WWW-Authenticate` starts with `NTLM` or `Nego` (case-insensitive):
-        // HAProxy sets `SESS_FL_PREFER_LAST` and makes the server connection private, so the
-        // next request goes back on it (T281).
-        if status == 401 && Self::www_authenticate_is_ntlm(&entry.sess.rep.readable()[..total_hdr_len]) {
-            entry.sess.set_prefer_last_401(true);
+        // A `401` whose `WWW-Authenticate` (a `407`: `Proxy-Authenticate`) starts with `NTLM` or
+        // `Nego` (case-insensitive): HAProxy sets `SESS_FL_PREFER_LAST` and makes the server
+        // connection private, so the next request goes back on it (`http_ana.c`).
+        if status == 401 || status == 407 {
+            let name: &[u8] = if status == 401 { b"www-authenticate" } else { b"proxy-authenticate" };
+            if Self::authenticate_is_ntlm(&entry.sess.rep.readable()[..total_hdr_len], name) {
+                entry.sess.set_prefer_last_401(true);
+            }
         }
         // The head counts what its HTX holds (T265): the data, 40 bytes and 8 per block, not the
         // wire length.
@@ -16714,33 +16718,19 @@ impl EngineDispatcher<'_> {
         set_rsp(entry);
     }
 
-    /// A `401` response whose `WWW-Authenticate` header starts with `NTLM` or `Nego`
-    /// (case-insensitive): HAProxy marks the server connection private so the next request
-    /// goes back on it (`SESS_FL_PREFER_LAST`). Only the first four value bytes are compared,
-    /// as HAProxy's `strncasecmp` of the value.
-    fn www_authenticate_is_ntlm(head: &[u8]) -> bool {
-        for line in head.split(|&b| b == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+    /// Whether a header `name` (lower case) of the response `head` has a value starting with
+    /// `NTLM` or `Nego`, case-insensitively: only the first four bytes are compared, as
+    /// `http_ana.c` does with `strncasecmp`.
+    fn authenticate_is_ntlm(head: &[u8], name: &[u8]) -> bool {
+        head.split(|&b| b == b'\n').any(|line| {
             let Some(colon) = line.iter().position(|&b| b == b':') else {
-                continue;
+                return false;
             };
-            let name = line[..colon].trim_ascii();
-            if name.len() != 16
-                || !name.iter().zip(b"WWW-Authenticate".iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-            {
-                continue;
-            }
             let value = line[colon + 1..].trim_ascii();
-            if value.len() < 4 {
-                continue;
-            }
-            if value[..4].iter().zip(b"Nego".iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-                || value[..4].iter().zip(b"NTLM".iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-            {
-                return true;
-            }
-        }
-        false
+            line[..colon].trim_ascii().eq_ignore_ascii_case(name)
+                && value.len() >= 4
+                && (value[..4].eq_ignore_ascii_case(b"nego") || value[..4].eq_ignore_ascii_case(b"ntlm"))
+        })
     }
 
     /// `stats_check_uri`: only GET, HEAD and POST reach the stats applet; any other method
@@ -18693,7 +18683,6 @@ impl EngineDispatcher<'_> {
         let mut pick = || be.pick_and_take(false, || be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap));
         let mut full;
         let mut cookie_server = cookie_server;
-        eprintln!("[DBG-RTS] be={} cookie={} srv={} tsi={:?} srv_backend_idx={} reuse={:?} p401={}", be_idx, cookie_server.is_some(), entry.sess.srv.is_some(), entry.target_server_idx, entry.srv_backend_idx, be.http_reuse, entry.sess.prefer_last_401());
         // `option prefer-last-server` (and a `401` with `www-authenticate: NTLM|Negotiate`):
         // prefer the session's own server connection over the balancer, even when that server
         // is at its `maxconn` (the request then waits in its queue). `HAProxy` does this in
@@ -18703,9 +18692,11 @@ impl EngineDispatcher<'_> {
         // does not apply); otherwise the limit bounds the server's queue: `max-keep-alive-queue
         // <n>` allows at most `n` already-queued requests (`queueslength + 1 < n + 1`; `-1` is
         // unlimited, stored as `0`).
+        // `BE_LB_KIND_HI`: the hash algorithms are not asked.
         if cookie_server.is_none()
             && entry.sess.srv.is_some()
             && entry.srv_backend_idx == be_idx
+            && !matches!(be.balance, BalanceAlgorithm::Source | BalanceAlgorithm::Uri)
             && (entry.sess.flags.has(sess_flags::SEND_PROXY_PREPENDED)
                 || entry.sess.prefer_last_401()
                 || be.http_reuse == alcyon_config::HttpReuse::Never
@@ -18713,7 +18704,6 @@ impl EngineDispatcher<'_> {
         {
             if let Some(idx) = entry.target_server_idx {
                 if be.srv_set().status_at(idx) == Some(ServerStatus::Up as u8) {
-                    eprintln!("[DBG-PREFER] be={} idx={} actconn={} maxconn={:?} queue={} p401={} pps={} reuse={:?} srv_backend_idx={} sess_srv={}", be_idx, idx, be.srv_set().actconn_at(idx), be.srv_set().maxconn_at(idx), be.srv_set().queue_len(idx), entry.sess.prefer_last_401(), be.prefer_last_server, be.http_reuse, entry.srv_backend_idx, entry.sess.srv.is_some());
                     if entry.sess.prefer_last_401() {
                         // A `401` with `NTLM`/`Negotiate` always comes back on the same connection.
                         cookie_server = Some(idx);
@@ -18737,7 +18727,6 @@ impl EngineDispatcher<'_> {
         let mut target = if let Some(idx) = cookie_server {
             let t = be.take_server_slot(idx, false).map(|counted| ((Some(idx), be.srv_set().addr_at(idx)), counted));
             full = t.is_none();
-            eprintln!("[DBG-PICK] cookie_server={} actconn={} maxconn={:?} t={:?} full={}", idx, be.srv_set().actconn_at(idx), be.srv_set().maxconn_at(idx), t, full);
             t
         } else {
             // No pick while a server looked full, and no longer full when asked, is a slot
@@ -18749,7 +18738,6 @@ impl EngineDispatcher<'_> {
             loop {
                 let t = pick();
                 full = t.is_none() && be.all_servers_full();
-                eprintln!("[DBG-PICK-ALGO] t={:?} full={} actconn0={} actconn1={} max0={:?} max1={:?}", t, full, be.srv_set().actconn_at(0), be.srv_set().actconn_at(1), be.srv_set().maxconn_at(0), be.srv_set().maxconn_at(1));
                 if t.is_some() || full || tries.next().is_none() || !limited() { break t; }
             }
         };
@@ -18826,7 +18814,6 @@ impl EngineDispatcher<'_> {
         // Given a slot: out of the queue.
         entry.sess.queue.leave();
         count_server_session(proxies, be_idx, picked_idx);
-        eprintln!("[DBG-GOT] picked_idx={:?} counted={} srv={} target_addr={:?}", picked_idx, counted, entry.sess.srv.is_some(), target_addr);
 
         // A server with a `redir` prefix answers `GET`/`HEAD` with a `302` to
         // `<prefix><path>` and is never contacted (`http_perform_server_redirect`,
@@ -18897,7 +18884,6 @@ impl EngineDispatcher<'_> {
                 && matches!(entry.sess.srv_state, ScState::Ready | ScState::Established)
                 && entry.sess.rep.is_empty()
             {
-                eprintln!("[DBG-REUSE] be={} same={} alone={} counted={}", be_idx, same, alone, counted);
                 // Its server timer is the last transaction's; this one starts its own.
                 // The connection is already there, so `%Tw` and `%Tc` are both 0, not
                 // -1 and the time from the request to now.
@@ -19096,7 +19082,6 @@ impl EngineDispatcher<'_> {
         // `srv->queueslength`: the request counted on the server it waits for, not only on
         // the backend's queue (`pendconn_add`).
         let srv_q = srv.and_then(|i| proxies[be_idx].srv_set().queue_ref(i));
-        eprintln!("[DBG-QUEUE] be={} srv={:?} actconn={:?} queue_len={:?}", be_idx, srv, srv.map(|i| proxies[be_idx].srv_set().actconn_at(i)), srv.map(|i| proxies[be_idx].srv_set().queue_len(i)));
         entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, deadline);
         entry.sess.strm.log.queue_is_srv = srv.is_some();
         None

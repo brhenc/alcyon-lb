@@ -3045,6 +3045,9 @@ impl TcpSession {
             return data.len();
         }
         match &self.strm.txn {
+            // Waiting in a server's queue: a connection the session kept (`prefer-last-server`,
+            // a private connection) must not take the request before the slot is given.
+            Some(_) if self.queue.is_some() => 0,
             // Not before its rules have run: a server connection kept from the last
             // transaction is ready to take bytes the moment a head is parsed, and the
             // request would reach it unfiltered and unrewritten.
