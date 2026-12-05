@@ -1002,6 +1002,17 @@ pub(crate) fn parse_global_directive(
             global.no_strict_limits = true;
             Ok(())
         }
+        // `zero-warning` (cfg_parse_global_mode, src/cfgparse-global.c): set once, at load.
+        "zero-warning" => {
+            global.zero_warning = true;
+            Ok(())
+        }
+        // `quiet` (cfg_parse_global_mode, src/cfgparse-global.c): set once, at load; the same
+        // effect as the `-q` command-line option.
+        "quiet" => {
+            global.quiet = true;
+            Ok(())
+        }
         "maxconn" => {
             if tokens.len() < 2 {
                 return Err(ConfigError::new(

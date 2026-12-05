@@ -715,12 +715,23 @@ fn main() {
     // and of the children it starts. No thread exists yet, which `set_var` needs.
     alcyon_config::env::apply_to_process(&config.env_ops);
 
+    // The startup switches, read once from the global section: `quiet` (or the `-q`
+    // command-line option) silences everything the configuration load prints on stderr, as
+    // `HAProxy`'s `MODE_QUIET` does -- alerts included, which is why `zero-warning` and
+    // `quiet` together exit 1 with an empty stderr. `zero_warning` makes any warning fatal,
+    // decided below, after the whole file is parsed.
+    let global = config.global.as_ref();
+    let quiet = opts.quiet || global.map(|g| g.quiet).unwrap_or(false);
+    let zero_warning = global.map(|g| g.zero_warning).unwrap_or(false);
+
     // 5-bis. `.warning` and `.notice` lines of the configuration, as HAProxy prints them
     //     while it loads (`.alert` has failed the parse).
-    for m in &config.directive_messages {
-        let file = if config_files.len() == 1 { config_files[0].display().to_string() } else { "<config>".to_string() };
-        let (sev, pad) = if m.warning { ("WARNING", " ") } else { ("NOTICE", "  ") };
-        alcyon_rt::stderr_line!("[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
+    if !quiet {
+        for m in &config.directive_messages {
+            let file = if config_files.len() == 1 { config_files[0].display().to_string() } else { "<config>".to_string() };
+            let (sev, pad) = if m.warning { ("WARNING", " ") } else { ("NOTICE", "  ") };
+            alcyon_rt::stderr_line!("[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
+        }
     }
 
     // 5-ter. What the keywords printed while they were parsed and went on (a second `user`,
@@ -736,20 +747,34 @@ fn main() {
         let (file, line) = locate(&config_starts, w.line);
         let sev = if w.alert { "[ALERT]   " } else if w.style == WarnStyle::Notice { "[NOTICE]  " } else { "[WARNING] " };
         let pid = process::id();
-        match w.style {
-            WarnStyle::Bare | WarnStyle::Notice => {
-                alcyon_rt::stderr_line!("{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
+        if !quiet {
+            match w.style {
+                WarnStyle::Bare | WarnStyle::Notice => {
+                    alcyon_rt::stderr_line!("{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
+                }
+                WarnStyle::Spaced => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
+                WarnStyle::SpacedBlank => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
+                WarnStyle::Tight => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
+                WarnStyle::At => alcyon_rt::stderr_line!("{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
             }
-            WarnStyle::Spaced => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
-            WarnStyle::SpacedBlank => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
-            WarnStyle::Tight => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
-            WarnStyle::At => alcyon_rt::stderr_line!("{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
         }
         warned |= !w.alert && w.style != WarnStyle::Notice;
     }
     for text in config.check_warnings() {
-        alcyon_rt::stderr_line!("[WARNING]  ({}) : {text}", process::id());
+        if !quiet {
+            alcyon_rt::stderr_line!("[WARNING]  ({}) : {text}", process::id());
+        }
         warned = true;
+    }
+
+    // `zero-warning`: any warning at load is fatal. Decided here, after the whole file is
+    // parsed, so a warning emitted by a frontend or backend (not the global section) counts.
+    // The alert goes through the same startup log, so `quiet` silences it too.
+    if warned && zero_warning {
+        if !quiet {
+            config_alert_plain("Some warnings were found and 'zero-warning' is set. Aborting.");
+        }
+        process::exit(1);
     }
 
     // 5a. Every rule action's expression must name fetches and converters that exist.

@@ -314,6 +314,12 @@ pub struct GlobalSection {
     /// warn and run with the hard limit instead of refusing to start (`strict-limits`, the
     /// default).
     pub no_strict_limits: bool,
+    /// `zero-warning`: any warning at load is fatal -- `HAProxy` prints the warnings, then an
+    /// alert and exits 1, both under `-c` and at a normal start (`MODE_ZERO_WARNING`).
+    pub zero_warning: bool,
+    /// `quiet`: nothing is printed at startup (as the `-q` command-line option); the startup
+    /// log on stderr, including the `zero-warning` alert, is silenced (`MODE_QUIET`).
+    pub quiet: bool,
     /// `tune.pool-high-fd-ratio`: the percentage of `maxsock` in use past which no released
     /// server connection is kept idle (25 when unset).
     pub pool_high_fd_ratio: Option<u8>,
