@@ -4099,6 +4099,11 @@ impl TcpSession {
                     let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
                     h2.flood_config = self.h2_flood_config;
                     h2.relaxed_path = self.accept_unsafe_request;
+                    // The global `h2-workaround-bogus-websocket-clients` is fixed at load
+                    // (`crate::engine::h2_workaround_bogus_websocket_clients`); when set, the
+                    // mux does not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` and refuses an
+                    // extended `CONNECT`.
+                    h2.enable_connect_protocol = !crate::engine::h2_workaround_bogus_websocket_clients();
                     // The request heads go into the buffers their streams adopt (CP2a).
                     h2.take_rx_head = Buf::take_rx_head;
                     // An extended CONNECT to a websocket gets the key an HTTP/2 client does not send.

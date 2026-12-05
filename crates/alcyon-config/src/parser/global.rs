@@ -1002,6 +1002,21 @@ pub(crate) fn parse_global_directive(
             global.no_strict_limits = true;
             Ok(())
         }
+        // `cfg_parse_global_bool_opts` (src/cfgparse-global.c): argument-less switch; any extra
+        // argument is refused (`cannot handle unexpected argument`). Sets
+        // `GTUNE_DISABLE_H2_WEBSOCKET`, which hides `SETTINGS_ENABLE_CONNECT_PROTOCOL` and
+        // refuses an extended `CONNECT` on HTTP/2 frontends.
+        "h2-workaround-bogus-websocket-clients" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text),
+                ));
+            }
+            global.h2_workaround_bogus_websocket_clients = true;
+            Ok(())
+        }
         "maxconn" => {
             if tokens.len() < 2 {
                 return Err(ConfigError::new(

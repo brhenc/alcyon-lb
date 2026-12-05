@@ -287,6 +287,7 @@ mod header_bytes_limits;
 mod h2_cookie_merge;
 mod h2_pua_header;
 mod h2_field_validity;
+mod h2_ws_workaround;
 mod hdr_cnt_values;
 mod latin1_header_rules;
 mod bytes_samples_oracle;
