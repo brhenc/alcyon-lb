@@ -40,13 +40,16 @@ pub enum HsFail {
     /// The client sent at least the start of a handshake message in whole records and then
     /// left, its FIN arriving alone: `SSL handshake failure`, with no error text.
     Bare,
+    /// The handshake timed out while it was still running (`CO_ER_SSL_TIMEOUT`).
+    Timeout,
 }
 
 impl HsFail {
-    /// `option dontlognull` does not log a client that left (`session_kill_embryonic`).
+    /// `option dontlognull` does not log a client that left (`session_kill_embryonic`):
+    /// `CO_ER_SSL_EMPTY` and `CO_ER_SSL_ABORT` only; the timeout is logged.
     #[must_use]
     pub const fn is_null(&self) -> bool {
-        !matches!(self, Self::Error(_) | Self::Bare)
+        matches!(self, Self::Empty | Self::Abort)
     }
 
     /// `conn->err_code` (`CO_ER_SSL_EMPTY`, or `CO_ER_SSL_HANDSHAKE`): `fc_err`. A client that
@@ -55,6 +58,7 @@ impl HsFail {
     pub const fn code(&self) -> i64 {
         match self {
             Self::Empty | Self::Abort => 24,
+            Self::Timeout => 26,
             Self::Error(_) | Self::Bare => 34,
         }
     }
@@ -64,6 +68,7 @@ impl HsFail {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Empty | Self::Abort => "SSL_EMPTY",
+            Self::Timeout => "SSL_TIMEOUT",
             Self::Error(_) | Self::Bare => "SSL_HANDSHAKE",
         }
     }
@@ -73,6 +78,7 @@ impl HsFail {
     pub const fn text(&self) -> &'static str {
         match self {
             Self::Empty | Self::Abort => "Connection closed during SSL handshake",
+            Self::Timeout => "Timeout during SSL handshake",
             Self::Error(_) | Self::Bare => "SSL handshake failure",
         }
     }
@@ -91,6 +97,7 @@ impl HsFail {
     pub fn message(&self) -> String {
         match self {
             Self::Empty | Self::Abort => "Connection closed during SSL handshake".to_string(),
+            Self::Timeout => "Timeout during SSL handshake".to_string(),
             Self::Error(e) => format!("SSL handshake failure ({e})"),
             Self::Bare => "SSL handshake failure".to_string(),
         }
@@ -732,6 +739,7 @@ impl ClientXprt {
 
     /// True once bytes may flow. Plaintext is ready immediately.
     #[must_use]
+    #[inline]
     pub fn is_ready(&self) -> bool {
         match self {
             ClientXprt::Plain => true,
@@ -775,6 +783,16 @@ impl ClientXprt {
         match self {
             ClientXprt::Plain => Ok(true),
             ClientXprt::Tls(t) => t.handshake(fd),
+        }
+    }
+
+    /// Marks the TLS handshake as having timed out while it was still running: the session is
+    /// embryonic (`CO_ER_SSL_TIMEOUT`, `Timeout during SSL handshake`), not a failed request.
+    /// It is set once, and a failed handshake will not be re-driven over it.
+    pub fn set_handshake_timeout(&mut self) {
+        if let ClientXprt::Tls(t) = self {
+            t.failed = true;
+            t.fail = Some(HsFail::Timeout);
         }
     }
 

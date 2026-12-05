@@ -1906,6 +1906,13 @@ pub struct ProxyIdInfo {
     /// FIN) -- `apply_fin_timeouts` reads it off the frontend and the backend after a pass
     /// that re-armed such a side. Here, in the box, because `Proxy` is held to its size.
     pub fin_ms: [u32; 2],
+    /// `timeout client-hs` (a frontend's), in ms (0 unset): the timeout of a connection's
+    /// handshake -- the PROXY or NetScaler header, or the TLS accept -- before its session
+    /// begins; the handshake runs under `timeout client` when it is unset. A new connection's
+    /// client deadline is armed with it (or `timeout client`) and not re-armed while the
+    /// handshake is in flight (`TcpSession::arm_client`). Here, in the box, because `Proxy`
+    /// is held to its size.
+    pub client_hs_ms: u32,
     /// The transaction counters `show stat` prints (T165), made on first use and shared by
     /// every clone of this proxy. Here, in the box, because `Proxy` is held to its size.
     pub tc: Arc<std::sync::OnceLock<Arc<crate::statcnt::ProxyCounters>>>,
@@ -6035,6 +6042,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
                 listen.timeouts.client_fin.map_or(0, millis_to_u32),
                 listen.timeouts.server_fin.map_or(0, millis_to_u32),
             ],
+            client_hs_ms: listen.timeouts.client_hs.map_or(0, millis_to_u32),
             iid: ids.iid,
             decl: ids.decl,
             next_decl: 0,
@@ -6258,6 +6266,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
                 fe.timeouts.client_fin.map_or(0, millis_to_u32),
                 fe.timeouts.server_fin.map_or(0, millis_to_u32),
             ],
+            client_hs_ms: fe.timeouts.client_hs.map_or(0, millis_to_u32),
             iid: ids.iid,
             decl: ids.decl,
             next_decl: 0,
@@ -6427,6 +6436,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
                 be.timeouts.client_fin.map_or(0, millis_to_u32),
                 be.timeouts.server_fin.map_or(0, millis_to_u32),
             ],
+            client_hs_ms: be.timeouts.client_hs.map_or(0, millis_to_u32),
             iid: ids.iid,
             decl: ids.decl,
             next_decl: 0,
@@ -11365,6 +11375,14 @@ fn init_client_session(
     if bind_proxy.2.is_some() || expect_cip {
         sess.enable_accept_netscaler_cip(bind_proxy.2.unwrap_or(0));
     }
+    // The pre-request handshake (the PROXY or NetScaler header, or the TLS accept) is armed
+    // with `timeout client-hs` when set, else `timeout client`, at creation. The deadline holds
+    // until the client sends data; the next `arm_client` (which runs on that data) re-arms it
+    // with `timeout client` (R3, R6). A client that sends nothing keeps the handshake deadline
+    // (R1, R2, R4).
+    if sess.handshake_in_progress() {
+        sess.arm_handshake(now, fe.ids.client_hs_ms);
+    }
 
     let registry = sample_registry();
     // With a PROXY header or a NetScaler Client IP header to come, the rules wait for
@@ -13295,6 +13313,7 @@ impl EngineDispatcher<'_> {
                 if entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Client))
                     && (!entry.sess.req.is_empty() || entry.sess.is_first_req)
                     && !entry.sess.handshake_pending()
+                    && entry.sess.cli_xprt.is_ready()
                 {
                     let fe = &proxies[entry.proxy_idx];
                     let mut page = proxy_error_response(&entry.sess, fe, fe, proxies, 408);
@@ -13303,6 +13322,14 @@ impl EngineDispatcher<'_> {
                     entry.sess.strm.log.status = Some(408);
                     entry.sess.strm.log.term = Some(*b"cR");
                     quiet = entry.sess.req.is_empty() && proxies[entry.proxy_idx].dont_log_null;
+                } else if entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Client))
+                    && !entry.sess.handshake_pending()
+                    && !entry.sess.cli_xprt.is_ready()
+                {
+                    // The client timed out while the TLS handshake was still running: embryonic
+                    // for `HAProxy` (no session yet), like the PROXY or NetScaler header wait. It
+                    // logs `Timeout during SSL handshake`, no page (measured).
+                    entry.sess.cli_xprt.set_handshake_timeout();
                 } else if !entry.sess.req.is_empty()
                     || (entry.sess.is_first_req && matches!(entry.sess.ending, None | Some(crate::proxy::Ending::ClientAbort)))
                 {
