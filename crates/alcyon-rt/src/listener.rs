@@ -129,6 +129,41 @@ fn warn_if_refused<E: std::fmt::Display>(what: &str, r: Result<(), E>) {
     }
 }
 
+/// The `transparent` and `interface` options of a `bind` line, set before the `bind()` (as
+/// `HAProxy` does in `sock_inet4_make_foreign` / `sock_inet6_make_foreign`), so they take
+/// effect on the address the socket binds to.
+fn apply_bind_options(fd: &OwnedFd, family: AddressFamily, tuning: &alcyon_config::ast::SocketTuning) {
+    if tuning.transparent {
+        // `IP_TRANSPARENT` first, `IP_FREEBIND` as the fallback when the kernel refuses the
+        // transparent mode (e.g. when not root), exactly as `HAProxy` does.
+        let ok = if family == AddressFamily::INET {
+            alcyon_mmsg::set_ip_transparent(fd.as_fd(), 1)
+        } else {
+            alcyon_mmsg::set_ipv6_transparent(fd.as_fd(), 1)
+        };
+        if ok.is_err() {
+            warn_if_refused("the transparent mode", alcyon_mmsg::set_ip_freebind(fd.as_fd(), 1));
+        }
+    }
+    if let Some(name) = &tuning.interface {
+        if let Err(e) = alcyon_mmsg::set_bindtodevice(fd.as_fd(), name) {
+            crate::stderr_line!("[WARNING] bind: cannot bind receiver to device '{name}' ({e})");
+        }
+    }
+}
+
+/// The `defer-accept` and `tfo` options of a `bind` line, set before the `listen()` (as
+/// `HAProxy` does in `tcp_bind_listener`).
+fn apply_listen_options(fd: &OwnedFd, tuning: &alcyon_config::ast::SocketTuning, backlog: i32) {
+    if tuning.defer_accept {
+        warn_if_refused("the deferred accept", alcyon_mmsg::set_tcp_defer_accept(fd.as_fd(), 1));
+    }
+    if tuning.tfo {
+        // TFO needs a queue length: use the effective backlog, as `HAProxy` does.
+        warn_if_refused("the TCP fast open", alcyon_mmsg::set_tcp_fastopen(fd.as_fd(), backlog));
+    }
+}
+
 /// The `listen()` backlog of a bind, `listener_backlog()` of `HAProxy` (src/listener.c): the
 /// bind's `backlog`, else the proxy's `backlog`, else the bind's `maxconn` (the `bind ...
 /// maxconn` keyword), else the proxy's `maxconn` -- the global one when the proxy sets none,
@@ -186,9 +221,15 @@ impl Listener {
             let _ = net::sockopt::set_ipv6_v6only(&fd, tuning.v6only.unwrap_or(true));
         }
         apply_tuning(&fd, tuning);
+        // `transparent` and `interface` must be set before the bind (see
+        // `apply_bind_options`).
+        apply_bind_options(&fd, family, tuning);
 
         let any = to_any(addr);
         net::bind_any(&fd, &any)?;
+        // `defer-accept` and `tfo` must be set before the `listen()` (see
+        // `apply_listen_options`).
+        apply_listen_options(&fd, tuning, backlog);
         net::listen(&fd, backlog)?;
 
         let bound_addr = if addr.port() == 0 {

@@ -660,11 +660,161 @@ fn set_int_opt(fd: i32, level: libc::c_int, opt: libc::c_int, val: libc::c_int) 
     };
 }
 
+/// `getsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT)`: `1` when the kernel defers accepting
+/// connections until the first `accept` (the `defer-accept` bind option). `None` when the
+/// socket is not TCP or the kernel refuses the read.
+pub fn get_tcp_defer_accept(fd: i32) -> Option<i32> {
+    get_int_opt(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT)
+}
+
+/// `getsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN)`: the fast-open queue length (the `tfo` bind
+/// option). `None` when the socket is not TCP or the kernel refuses the read.
+pub fn get_tcp_fastopen(fd: i32) -> Option<i32> {
+    get_int_opt(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN)
+}
+
+/// `getsockopt(fd, IPPROTO_IP, IP_TRANSPARENT)`: `1` when transparent proxying is set (the
+/// `transparent` bind option, IPv4). `None` when the socket is not IPv4 or the kernel
+/// refuses the read.
+pub fn get_ip_transparent(fd: i32) -> Option<i32> {
+    get_int_opt(fd, libc::IPPROTO_IP, libc::IP_TRANSPARENT)
+}
+
+/// `getsockopt(fd, IPPROTO_IPV6, IPV6_TRANSPARENT)`: `1` when transparent proxying is set
+/// (the `transparent` bind option, IPv6). `None` when the socket is not IPv6 or the kernel
+/// refuses the read.
+pub fn get_ipv6_transparent(fd: i32) -> Option<i32> {
+    get_int_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT)
+}
+
+/// `getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE)`: the NUL-terminated device name the socket
+/// is bound to (the `interface` bind option). Empty when unset. `None` when the socket is
+/// not TCP or the kernel refuses the read.
+pub fn get_bindtodevice(fd: i32) -> Option<String> {
+    let mut buf = [0u8; 16];
+    let mut len = buf.len() as libc::socklen_t;
+    // SAFETY: `buf` is valid for `len` bytes and `getsockopt` writes back the length it used.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    } < 0
+    {
+        return None;
+    }
+    Some(
+        std::str::from_utf8(&buf[..len as usize])
+            .ok()
+            .map(|s| s.split('\0').next().unwrap_or("").to_string())
+            .unwrap_or_default(),
+    )
+}
+
+/// `getsockopt(fd, level, opt)` for a `c_int` option: the value, or `None` when the kernel
+/// refuses the read (an option that does not apply to this socket's family).
+fn get_int_opt(fd: i32, level: libc::c_int, opt: libc::c_int) -> Option<i32> {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `val` is valid for `len` bytes and `getsockopt` writes back the length it used.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            opt,
+            &mut val as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+        )
+    } < 0
+    {
+        return None;
+    }
+    Some(val)
+}
+
+/// `setsockopt(fd, level, opt, value)` for a `c_int` option.
+fn set_int_opt_fd(fd: BorrowedFd<'_>, level: libc::c_int, opt: libc::c_int, value: libc::c_int) -> io::Result<()> {
+    let val: libc::c_int = value;
+    // SAFETY: `val` is valid for its size and the socket is open for the duration of the call.
+    let ret = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            level,
+            opt,
+            &val as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// `setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, value)`: the `defer-accept` bind option.
+pub fn set_tcp_defer_accept(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Result<()> {
+    set_int_opt_fd(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, value)
+}
+
+/// `setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, value)`: the `tfo` bind option (value is the
+/// effective backlog).
+pub fn set_tcp_fastopen(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Result<()> {
+    set_int_opt_fd(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, value)
+}
+
+/// `setsockopt(fd, IPPROTO_IP, IP_TRANSPARENT, value)`: the `transparent` bind option
+/// (IPv4).
+pub fn set_ip_transparent(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Result<()> {
+    set_int_opt_fd(fd, libc::IPPROTO_IP, libc::IP_TRANSPARENT, value)
+}
+
+/// `setsockopt(fd, IPPROTO_IPV6, IPV6_TRANSPARENT, value)`: the `transparent` bind option
+/// (IPv6).
+pub fn set_ipv6_transparent(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Result<()> {
+    set_int_opt_fd(fd, libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT, value)
+}
+
+/// `setsockopt(fd, IPPROTO_IP, IP_FREEBIND, value)`: the `transparent` bind option's
+/// fallback when the kernel refuses the transparent mode.
+pub fn set_ip_freebind(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Result<()> {
+    set_int_opt_fd(fd, libc::IPPROTO_IP, libc::IP_FREEBIND, value)
+}
+
+/// `setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name)`: the `interface` bind option (the
+/// device name, NUL-terminated).
+pub fn set_bindtodevice(fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+    let bytes = name.as_bytes();
+    let mut buf = [0u8; 64];
+    if bytes.len() + 1 > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "interface name too long"));
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
+    // SAFETY: `buf` is valid for `bytes.len() + 1` bytes and the socket is open for the call.
+    let ret = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            buf.as_ptr().cast::<libc::c_void>(),
+            (bytes.len() + 1) as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
-    use std::os::fd::AsFd;
+    use std::net::{TcpListener, UdpSocket};
+    use std::os::fd::{AsFd, AsRawFd};
 
     #[test]
     #[cfg_attr(miri, ignore = "socket/recvmmsg syscalls")]
@@ -711,6 +861,77 @@ mod tests {
         assert!(set_tcp_save_syn(sock.as_fd(), 1).is_err(), "setsockopt must refuse IPPROTO_TCP on a UDP socket");
         let mut buf = [0u8; 64];
         assert!(get_saved_syn(sock.as_fd(), &mut buf).is_err(), "getsockopt must refuse TCP_SAVED_SYN on a UDP socket");
+    }
+
+    /// The bind-option getters read back the values set on a TCP listener (`TCP_DEFER_ACCEPT`,
+    /// `TCP_FASTOPEN`, `IP_FREEBIND`, `SO_BINDTODEVICE`), and refuse to read a TCP option on a
+    /// UDP socket.
+    #[test]
+    fn the_bind_option_getters_read_back_what_was_set() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = listener.as_raw_fd();
+        // Set the options before the socket is bound.
+        // SAFETY: the values are valid for their sizes and the socket is owned by `listener`.
+        unsafe {
+            let one: libc::c_int = 1;
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_DEFER_ACCEPT,
+                &one as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let hundred: libc::c_int = 100;
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_FASTOPEN,
+                &hundred as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_FREEBIND,
+                &one as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let dev = b"lo";
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                dev.as_ptr() as *const libc::c_void,
+                dev.len() as libc::socklen_t,
+            );
+        }
+        assert_eq!(get_tcp_defer_accept(fd), Some(1));
+        assert_eq!(get_tcp_fastopen(fd), Some(100));
+        assert_eq!(get_ip_transparent(fd), Some(0));
+        assert_eq!(get_bindtodevice(fd), Some("lo".to_string()));
+
+        // A UDP socket refuses the TCP options (and the IPv6 transparent option).
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udfd = udp.as_raw_fd();
+        assert!(get_tcp_defer_accept(udfd).is_none());
+        assert!(get_tcp_fastopen(udfd).is_none());
+        assert!(get_ipv6_transparent(udfd).is_none());
+    }
+
+    /// `set_bindtodevice` rejects a device name that would not fit its buffer: device names
+    /// are short, so a 64-byte cap is generous, and the check fires before any syscall.
+    #[test]
+    fn set_bindtodevice_rejects_a_name_longer_than_63_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(set_bindtodevice(listener.as_fd(), &"a".repeat(100)).is_err(),
+            "a 100-byte device name must be rejected");
+    }
+
+    /// `get_bindtodevice` returns `None` when the kernel refuses the read: an invalid file
+    /// descriptor is refused with `EBADF`, and the getter must surface that rather than panic.
+    #[test]
+    fn get_bindtodevice_refuses_an_invalid_fd() {
+        assert!(get_bindtodevice(-1).is_none(), "a bad fd must read as None, not panic");
     }
 
     /// The control message `set_src_cmsg` builds, read back by `extract_dst_addr` and by hand,

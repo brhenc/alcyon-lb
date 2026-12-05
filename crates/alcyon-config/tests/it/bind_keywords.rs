@@ -131,7 +131,6 @@ fn unimplemented_security_keywords_are_refused_in_both_sections() {
         "ssl crt /tmp/c.pem strict-sni",
         "ssl crt /tmp/c.pem ciphers HIGH",
         "ssl crt-list /tmp/l",
-        "transparent",
     ];
     for b in refused {
         for f in [in_listen, in_frontend] {
@@ -139,6 +138,28 @@ fn unimplemented_security_keywords_are_refused_in_both_sections() {
             let named = b.split_whitespace().any(|w| err.contains(&format!("'{w}'")));
             assert!(named && err.contains("not supported"), "{b}: {err}");
         }
+    }
+}
+
+/// The four socket-option `bind` keywords parse into `SocketTuning` (T281). `interface` takes a
+/// device name; without one it is refused, as in HAProxy.
+#[test]
+fn bind_socket_options_keywords_are_parsed() {
+    let cfg = in_frontend("bind 127.0.0.1:8080 defer-accept tfo transparent").unwrap();
+    let sock = &cfg.frontends[0].binds[0].sock.as_ref().unwrap();
+    assert!(sock.defer_accept, "defer-accept");
+    assert!(sock.tfo, "tfo");
+    assert!(sock.transparent, "transparent");
+    assert!(sock.interface.is_none(), "no interface set");
+
+    let cfg = in_listen("bind 127.0.0.1:8080 interface lo").unwrap();
+    let sock = &cfg.listens[0].binds[0].sock.as_ref().unwrap();
+    assert_eq!(sock.interface.as_deref(), Some("lo"), "interface lo");
+    assert!(!sock.defer_accept && !sock.tfo && !sock.transparent, "other flags unset");
+
+    for f in [in_listen, in_frontend] {
+        let err = f("bind 127.0.0.1:8080 interface").unwrap_err().to_string();
+        assert!(err.contains("missing interface name"), "{err}");
     }
 }
 
@@ -536,7 +557,7 @@ fn frontend_quic_bind_defaults_its_alpn_to_h3() {
 #[test]
 fn bind_keywords_that_would_be_dropped_are_refused() {
     for kw in [
-        "tfo", "defer-accept", "process 1", "thread 1", "nbconn 1", "nice 5", "shards 2",
+        "process 1", "thread 1", "nbconn 1", "nice 5", "shards 2",
         "idle-ping 1s", "label foo", "guid-prefix g",
     ] {
         let name = kw.split(' ').next().unwrap();
