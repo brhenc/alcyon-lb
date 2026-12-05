@@ -242,6 +242,9 @@ pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>) -> io::R
 
     // Disable Nagle's algorithm matching HAProxy
     let _ = net::sockopt::set_tcp_nodelay(&fd, true);
+    // `tune.{rcvbuf,sndbuf,notsent-lowat}.server`: socket options set on every connection to a
+    // server, before `connect()` (`proto_tcp.c`, `tcp_connect`). No-op when none are set.
+    crate::tune::apply_server_tuning(&fd);
     if tfo {
         // Best effort, like HAProxy: without kernel support the connect is a plain one.
         let _ = nix::sys::socket::setsockopt(&fd, nix::sys::socket::sockopt::TcpFastOpenConnect, &true);

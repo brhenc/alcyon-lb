@@ -6733,6 +6733,8 @@ impl Engine {
     // `global` `set-var` lines: once per process, before any worker serves. Run again in each
     // worker, a `set-var-fmt` reading its own variable saw what the others had appended.
     init_global_vars(config.global.as_ref());
+    // The six `tune.{rcvbuf,sndbuf,notsent-lowat}.{client,server}` socket options (T281).
+    crate::tune::init_tune_buffers(config.global.as_ref());
     crate::crash::set_fault(config.global.as_ref().and_then(|g| g.debug_panic.clone()));
     // An action naming a fetch or converter the registry lacks would load and then do
     // nothing on every request; `HAProxy` refuses the configuration instead.

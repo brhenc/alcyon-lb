@@ -372,6 +372,19 @@ pub struct GlobalSection {
     pub bufsize_small: Option<usize>,
     /// Large buffer size in bytes (`tune.bufsize.large`).
     pub bufsize_large: Option<usize>,
+    /// `tune.rcvbuf.client`: the `SO_RCVBUF` of each accepted client connection (0 = unset).
+    pub rcvbuf_client: Option<usize>,
+    /// `tune.sndbuf.client`: the `SO_SNDBUF` of each accepted client connection (0 = unset).
+    pub sndbuf_client: Option<usize>,
+    /// `tune.notsent-lowat.client`: the `TCP_NOTSENT_LOWAT` of each accepted client connection
+    /// (IPv4/IPv6 only) (0 = unset).
+    pub notsent_lowat_client: Option<usize>,
+    /// `tune.rcvbuf.server`: the `SO_RCVBUF` of each connection to a server (0 = unset).
+    pub rcvbuf_server: Option<usize>,
+    /// `tune.sndbuf.server`: the `SO_SNDBUF` of each connection to a server (0 = unset).
+    pub sndbuf_server: Option<usize>,
+    /// `tune.notsent-lowat.server`: the `TCP_NOTSENT_LOWAT` of each connection to a server (0 = unset).
+    pub notsent_lowat_server: Option<usize>,
     /// `tune.h2.max-concurrent-streams`: the HTTP/2 concurrent-stream limit of both sides (0: none given). Default: 100.
     pub h2_max_concurrent_streams: Option<u32>,
     /// `tune.h2.fe.max-concurrent-streams`: the same for frontends, over the global one when not 0.
