@@ -79,6 +79,9 @@ pub struct DefaultsSection {
     pub cookie: Option<CookieConfig>,
     /// Default server options.
     pub default_server: Option<DefaultServerConfig>,
+    /// `source <addr>[:<port>]`: the proxies' own source (`px->conn_src`), inherited by the
+    /// backends and listens as their `ServerExtras::proxy_source`.
+    pub source: Option<crate::ast::ServerSource>,
     /// Default stats configuration.
     pub stats: StatsConfig,
     /// Whether syslog logging is forwarded to global targets.

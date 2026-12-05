@@ -476,6 +476,9 @@ pub struct ServerIdArrays {
     /// to on the connections to the server; empty when no server has one (kept off `Proxy`'s
     /// inline size, `struct_sizes.rs`).
     server_source: Vec<Option<ServerSource>>,
+    /// The proxy's own `source` (`px->conn_src`, `ServerExtras::proxy_source`): the servers
+    /// with no `source` of their own bind to it, including those added on the CLI.
+    proxy_source: Option<SocketAddr>,
     /// Each server's `check-via-socks4`: the health checks ride the tunnel; empty when none.
     server_check_via_socks4: Vec<bool>,
     /// Per-server `observe` state; `None` when no server enables `observe`.
@@ -818,6 +821,7 @@ impl ServerIdArrays {
         puid: Option<u32>,
         fqdn: Option<&str>,
         socks4: Option<SocketAddr>,
+        source: Option<alcyon_config::ast::ServerSource>,
         check_via_socks4: bool,
         agent_check: Option<alcyon_config::ast::AgentCheckConfig>,
         init_health: u32,
@@ -860,6 +864,7 @@ impl ServerIdArrays {
         set_or_push_sparse(&mut self.server_check_ports, slot, s.check_port.unwrap_or(0), 0, s.check_port.is_some());
         set_or_push_sparse(&mut self.server_check_addrs, slot, s.check_addr(), None, s.check_addr().is_some());
         set_or_push_sparse(&mut self.server_socks4, slot, socks4, None, socks4.is_some());
+        set_or_push_sparse(&mut self.server_source, slot, source.map(ServerSource::from_config), None, source.is_some());
         set_or_push_sparse(&mut self.server_check_via_socks4, slot, check_via_socks4, false, check_via_socks4);
         self.server_agent_checks.retain(|(i, _)| *i as usize != slot);
         if let Some(cfg) = agent_check {
@@ -896,6 +901,7 @@ impl ServerIdArrays {
             server_check_addrs: server_check_addrs(servers),
             server_socks4: server_socks4(servers.len(), extras),
             server_source: server_source(servers.len(), extras),
+            proxy_source: extras.proxy_source.map(|s| SocketAddr::new(s.addr, s.port)),
             server_check_via_socks4: server_check_via_socks4(servers.len(), extras),
             server_observe: server_observe(servers),
             server_agent_checks: extras.agent_checks.clone(),
@@ -1085,17 +1091,25 @@ fn server_source(count: usize, extras: &alcyon_config::ast::ServerExtras) -> Vec
     for &(idx, src) in &extras.source {
         let idx = idx as usize;
         if idx < count {
-            let is_range = src.range_low != 0;
-            slots[idx] = Some(ServerSource {
-                addr: src.addr,
-                port: src.port,
-                range_low: src.range_low,
-                range_count: if is_range { src.range_high - src.range_low + 1 } else { 0 },
-                counter: is_range.then(|| Arc::new(AtomicU32::new(0))),
-            });
+            slots[idx] = Some(ServerSource::from_config(src));
         }
     }
     slots
+}
+
+impl ServerSource {
+    /// The runtime source of a parsed one, with the range's round-robin counter allocated
+    /// here, at load (or at `add server`), never per connection.
+    fn from_config(src: alcyon_config::ast::ServerSource) -> Self {
+        let is_range = src.range_low != 0;
+        Self {
+            addr: src.addr,
+            port: src.port,
+            range_low: src.range_low,
+            range_count: if is_range { src.range_high - src.range_low + 1 } else { 0 },
+            counter: is_range.then(|| Arc::new(AtomicU32::new(0))),
+        }
+    }
 }
 
 /// Each server's `check-via-socks4`, from the sparse `ServerExtras::check_via_socks4`;
@@ -1879,9 +1893,10 @@ impl<'a> ServerSet<'a> {
     /// turn (round-robin); for a single port the same port is returned every time.
     #[must_use]
     pub fn source_addr_at(&self, i: usize) -> Option<SocketAddr> {
-        self.0.ids.srv.server_source.get(i).and_then(|s| {
-            s.as_ref().map(|s| SocketAddr::new(s.addr, s.next_port()))
-        })
+        match self.0.ids.srv.server_source.get(i) {
+            Some(Some(s)) => Some(SocketAddr::new(s.addr, s.next_port())),
+            _ => self.0.ids.srv.proxy_source,
+        }
     }
 
     /// Whether slot `i`'s health checks ride its SOCKS4 tunnel (`check-via-socks4`).
@@ -2492,6 +2507,7 @@ impl ServerSetMut<'_> {
         }
         let fqdn = extras.fqdn(0).filter(|f| !f.starts_with('_'));
         let socks4 = extras.socks4.first().map(|&(_, a)| a);
+        let source = extras.source.first().map(|&(_, s)| s);
         let check_via_socks4 = !extras.check_via_socks4.is_empty();
         let mut agent_check = extras.agent_checks.first().map(|(_, a)| a.clone());
         if dynamic {
@@ -2514,6 +2530,7 @@ impl ServerSetMut<'_> {
             puid,
             fqdn,
             socks4,
+            source,
             check_via_socks4,
             agent_check,
             init_health,

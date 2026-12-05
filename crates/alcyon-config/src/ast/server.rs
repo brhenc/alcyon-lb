@@ -545,6 +545,11 @@ pub struct ServerExtras {
     /// `source <addr>[:<port>]` on a `server` line; it overrides the proxy's (`DefaultServerConfig::source`).
     /// Sparse, so servers without `source` pay zero heap bytes.
     pub source: Vec<(u32, ServerSource)>,
+    /// The proxy's own `source <addr>[:<port>]` (`px->conn_src`), from its `defaults`,
+    /// `backend` or `listen` line: the servers without a `source` of their own (from their line
+    /// or `default-server`) use it at connect time, whatever the order of the lines, and so do
+    /// the servers added on the CLI.
+    pub proxy_source: Option<ServerSource>,
     /// The servers whose health checks ride their `socks4` tunnel (`check-via-socks4`); a
     /// server without `socks4` is a no-op.
     pub check_via_socks4: Vec<u32>,

@@ -107,7 +107,7 @@ pub(crate) fn parse_listen_header(
         default_server: defaults.and_then(|d| d.default_server.clone()),
         use_servers: Vec::new(),
         servers: Vec::new(),
-        server_extras: ServerExtras::default(),
+        server_extras: ServerExtras { proxy_source: defaults.and_then(|d| d.source), ..ServerExtras::default() },
         named_default_servers: std::collections::HashMap::new(),
         logs: defaults.map_or_else(Vec::new, |d| d.logs.clone()),
         log_tag: defaults.and_then(|d| d.log_tag.clone()),
@@ -399,7 +399,7 @@ fn backend_from_parts(
         default_server: defaults.and_then(|d| d.default_server.clone()),
         use_servers: Vec::new(),
         servers: Vec::new(),
-        server_extras: ServerExtras::default(),
+        server_extras: ServerExtras { proxy_source: defaults.and_then(|d| d.source), ..ServerExtras::default() },
         named_default_servers: std::collections::HashMap::new(),
         srvexp: Vec::new(),
         acls: Vec::new(),
@@ -543,7 +543,7 @@ pub(crate) fn parse_listen_directive(
         ),
         // The listen's `source` applies to every server of the proxy; single address/port, no range.
         "source" => {
-            proxy.default_server.get_or_insert_with(Default::default).source = Some(server::parse_source_arg(&tokens[..], None, false)?);
+            proxy.server_extras.proxy_source = Some(server::parse_source_arg(&tokens[..], None, false)?);
             Ok(())
         }
         "server" => {
@@ -997,7 +997,7 @@ pub(crate) fn parse_backend_directive(
         // The backend's `source` applies to every server of the proxy and is inherited by
         // them; it is a single address/port (no range) on this line.
         "source" => {
-            be.default_server.get_or_insert_with(Default::default).source = Some(server::parse_source_arg(&tokens[..], None, false)?);
+            be.server_extras.proxy_source = Some(server::parse_source_arg(&tokens[..], None, false)?);
             Ok(())
         }
         "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),

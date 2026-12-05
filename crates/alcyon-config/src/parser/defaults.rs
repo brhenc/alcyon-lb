@@ -81,7 +81,7 @@ pub(crate) fn parse_defaults_directive(
         // The defaults' `source` is inherited by every server of the proxies that don't set
         // their own; it is a single address/port (no range) on this line.
         "source" => {
-            defaults.default_server.get_or_insert_with(Default::default).source = Some(server::parse_source_arg(&tokens[..], None, false)?);
+            defaults.source = Some(server::parse_source_arg(&tokens[..], None, false)?);
             Ok(())
         }
         "stats" => parse_stats_directive(&mut defaults.stats, tokens, kw, true),

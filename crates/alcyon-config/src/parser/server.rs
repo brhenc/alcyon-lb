@@ -2414,6 +2414,7 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     let mut on_error = OnErrorMode::FailCheck;
     let mut check_send_proxy = false;
     let mut check_via_socks4 = false;
+    let mut source = None;
     let mut check = false;
     let mut inter = None;
     let mut fall = None;
@@ -2477,7 +2478,6 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                 | "pool-conn-name"
                 | "shard"
                 | "slowstart"
-                | "source"
                 | "strict-maxconn"
                 | "usesrc"
         ) {
@@ -2592,6 +2592,10 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                     i += 1;
                 }
             }
+            "source" => {
+                source = Some(parse_source_arg(&tokens[i..], None, true).map_err(|e| e.message)?);
+                i += 1;
+            }
             "weight" => {
                 let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
                 let w = server_keywords::atol(&arg.text);
@@ -2686,6 +2690,9 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     }
     if check_via_socks4 {
         extras.check_via_socks4.push(0);
+    }
+    if let Some(s) = source {
+        extras.source.push((0, s));
     }
     if let Some(mq) = maxqueue {
         if mq > 0 {

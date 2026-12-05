@@ -392,3 +392,87 @@ fn l5_backend_source_port_range_not_permitted() {
         out.stderr
     );
 }
+
+/// Starts the proxy on a whole configuration `text` whose frontend listens on `fe`.
+fn start_text(text: &str, fe: SocketAddr) -> Proxy {
+    let mut cfg = NamedTempFile::new().expect("tmp");
+    cfg.write_all(text.as_bytes()).expect("write the config");
+    let child = Command::new(&bin()).arg("-f").arg(cfg.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
+    assert!(common::wait_listening(fe), "the proxy never listened on {fe}");
+    Proxy { child, fe, _cfg: cfg }
+}
+
+/// The configuration of the rows below: `backend` holds the lines of `backend b`.
+fn config(global: &str, fe: SocketAddr, backend: &str) -> String {
+    format!(
+        "global\n  thread-groups 1\n{global}defaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\n\
+         frontend f\n  bind {fe}\n  default_backend b\nbackend b\n{backend}"
+    )
+}
+
+/// S8: the proxy's `source` applies to the servers whatever the order of the lines
+/// (`HAProxy` reads `px->conn_src` at connect time).
+#[test]
+fn s8_backend_source_after_the_server_line() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let be = backend(seen.clone());
+    let fe = common::reserve_addr();
+    let _p = start_text(&config("", fe, &format!("  server s {be}\n  source 127.0.0.2\n")), fe);
+    get(fe);
+    let peers = wait_peers(&seen, 1);
+    assert_eq!(peers.first().map(SocketAddr::ip), Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))), "{peers:?}");
+}
+
+/// S9: a `default-server source` is the server's own (`srv->conn_src`), so it wins over the
+/// proxy's `source` given after it.
+#[test]
+fn s9_default_server_source_wins_over_the_backend_source() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let be = backend(seen.clone());
+    let fe = common::reserve_addr();
+    let lines = format!("  default-server source 127.0.0.3\n  source 127.0.0.2\n  server s {be}\n");
+    let _p = start_text(&config("", fe, &lines), fe);
+    get(fe);
+    let peers = wait_peers(&seen, 1);
+    assert_eq!(peers.first().map(SocketAddr::ip), Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3))), "{peers:?}");
+}
+
+fn cli(sock: &std::path::Path, cmd: &str) -> String {
+    let mut s = std::os::unix::net::UnixStream::connect(sock).expect("cli");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+/// S10: `add server` takes `source` like a server line; a dynamic server without one takes
+/// the proxy's.
+#[test]
+fn s10_add_server_source_and_the_proxy_source() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let be = backend(seen.clone());
+    let fe = common::reserve_addr();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("s.sock");
+    let global = format!("  stats socket {} mode 600 level admin\n", sock.display());
+    let lines = format!("  source 127.0.0.2\n  server s {be} disabled\n");
+    let _p = start_text(&config(&global, fe, &lines), fe);
+    let out = cli(&sock, &format!("add server b/d1 {be} source 127.0.0.3"));
+    assert!(out.contains("New server registered"), "{out}");
+    cli(&sock, "enable server b/d1");
+    get(fe);
+    let out = cli(&sock, "disable server b/d1");
+    assert!(out.trim().is_empty(), "{out}");
+    let out = cli(&sock, &format!("add server b/d2 {be}"));
+    assert!(out.contains("New server registered"), "{out}");
+    cli(&sock, "enable server b/d2");
+    get(fe);
+    let peers = wait_peers(&seen, 2);
+    let ips: Vec<IpAddr> = peers.iter().map(SocketAddr::ip).collect();
+    assert_eq!(
+        ips,
+        [IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))],
+        "d1 has its own source, d2 takes the proxy's"
+    );
+}
