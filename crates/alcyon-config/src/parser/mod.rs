@@ -1846,6 +1846,32 @@ pub(crate) fn parse_maxconn(maxconn: &mut u32, tokens: &[Token], kw: &Token) -> 
     Ok(())
 }
 
+/// `fullconn <n>` in a backend (and inherited from `defaults`): the backend's dynamic
+/// connection limit (`srv_dynamic_maxconn`). In a frontend it is ignored with a warning
+/// (handled in `parse_frontend_directive`). C `atol`: a non-numeric argument is 0, so the
+/// backend falls back to the derived default.
+pub(crate) fn parse_fullconn(fullconn: &mut u32, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+    if tokens.len() < 2 || tokens[1].text.is_empty() {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            "'fullconn' expects an integer argument.",
+        ));
+    }
+    if let Some(extra) = tokens.get(2) {
+        if !extra.text.is_empty() {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'fullconn' cannot handle unexpected argument '{}'.", extra.text),
+            ));
+        }
+    }
+    let v = atol(&tokens[1].text);
+    *fullconn = u32::try_from(v).unwrap_or(0);
+    Ok(())
+}
+
 
 
 /// `grace`, removed from HAProxy in 2.5: refused in every proxy section with its text.

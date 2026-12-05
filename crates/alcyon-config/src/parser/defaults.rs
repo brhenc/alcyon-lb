@@ -43,6 +43,12 @@ pub(crate) fn parse_defaults_directive(
             defaults.maxconn = Some(mc);
             Ok(())
         }
+        "fullconn" => {
+            let mut fc = defaults.fullconn.unwrap_or(0);
+            super::parse_fullconn(&mut fc, tokens, kw)?;
+            defaults.fullconn = Some(fc);
+            Ok(())
+        }
         "backlog" => {
             let mut b = defaults.backlog.unwrap_or(0);
             super::parse_backlog(&mut b, tokens, kw)?;

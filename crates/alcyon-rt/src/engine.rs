@@ -2422,9 +2422,10 @@ impl Proxy {
     /// How many queued requests assigned server `idx` can take now (`usize::MAX`: no limit).
     #[must_use]
     pub fn server_headroom(&self, idx: usize) -> usize {
-        self.srv_set().maxconn_at(idx).filter(|&mc| mc > 0).map_or(usize::MAX, |mc| {
-            mc.saturating_sub(self.srv_set().actconn_at(idx)) as usize
-        })
+        self.srv_set()
+            .dynamic_maxconn(idx, self.counters().be_streams.load(Ordering::Relaxed))
+            .filter(|&mc| mc > 0)
+            .map_or(usize::MAX, |mc| mc.saturating_sub(self.srv_set().actconn_at(idx)) as usize)
     }
 
     /// Takes one of server `idx`'s connection slots: in one step with the check against its
@@ -6126,7 +6127,10 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         cookie: listen.cookie.clone(),
         cliexp,
         srvexp,
-        srv: ServerArrays::build(&listen.servers, &listen.server_extras, listen.timeouts.check),
+        // A listen without a `fullconn` keeps its static `maxconn` (`fullconn` 0 keeps
+        // `dynamic_maxconn` returning the static limit); one with it applies the dynamic limit
+        // to its servers, as in `HAProxy` (listens are backend-capable).
+        srv: ServerArrays::build(&listen.servers, &listen.server_extras, listen.timeouts.check, listen.fullconn.unwrap_or(0)),
         next_server_idx: Arc::new(AtomicUsize::new(0)),
         // `be-unpublished` (T637 DYNUSEBE): the flag the `publish backend` command clears.
         unpublished: SharedFlag::new(listen.be_unpublished),
@@ -6414,7 +6418,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
     })
 }
 
-pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, be: &alcyon_config::BackendSection) -> io::Result<Proxy> {
+pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, be: &alcyon_config::BackendSection, fullconn: u32) -> io::Result<Proxy> {
     let mut http_req_rules = be.http_req_rules.clone();
     with_buffered_request(&mut http_req_rules, be.buffer_request);
     let timeouts = section_timeouts(&be.timeouts, None, be.srvtimeout, be.contimeout);
@@ -6516,7 +6520,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         cookie: be.cookie.clone(),
         cliexp: Vec::new(),
         srvexp,
-        srv: ServerArrays::build(&be.servers, &be.server_extras, be.timeouts.check),
+        srv: ServerArrays::build(&be.servers, &be.server_extras, be.timeouts.check, fullconn),
         next_server_idx: Arc::new(AtomicUsize::new(0)),
         // `be-unpublished` (T637 DYNUSEBE): the flag the `publish backend` command clears.
         unpublished: SharedFlag::new(be.be_unpublished),
@@ -6877,6 +6881,59 @@ pub fn ssl_server_verify_none() -> bool {
     SSL_SERVER_VERIFY_NONE.load(Ordering::Relaxed)
 }
 
+/// The sum of the `maxconn` of the frontends and listens that reach each backend, as in
+/// `HAProxy`'s `proxy_adjust_all_maxconn`: a backend without its own `fullconn` gets
+/// `(sum + 9) / 10` (at least 1). A frontend or listen with no `maxconn` uses the global one;
+/// a listen without a `default_backend` counts itself. Only static `use_backend` targets are
+/// counted, and each backend is counted once per source (the default backend or an earlier
+/// static rule with the same target is not counted again). `globalconn::max()` must be up to
+/// date; this is called right after `configure_maxconn`.
+fn backend_fe_maxconn(config: &Config) -> std::collections::HashMap<String, u32> {
+    use std::collections::HashMap;
+    let global_maxconn = crate::globalconn::max();
+    let mut sums: HashMap<String, u32> = HashMap::new();
+    for f in config.frontends.iter().filter(|f| !f.disabled) {
+        let eff = if f.maxconn > 0 { f.maxconn } else { global_maxconn };
+        // The backends this frontend reaches: the default backend, then each `use_backend`
+        // target (a static backend reference), deduped.
+        let mut reached: Vec<&str> = Vec::new();
+        if let Some(db) = &f.default_backend {
+            reached.push(db.as_str());
+        }
+        for rule in &f.use_backends {
+            if f.default_backend.as_deref() != Some(rule.backend.as_str())
+                && !reached.contains(&rule.backend.as_str())
+            {
+                reached.push(rule.backend.as_str());
+            }
+        }
+        for name in &reached {
+            *sums.entry(name.to_string()).or_insert(0) += eff;
+        }
+    }
+    for l in config.listens.iter().filter(|l| !l.disabled) {
+        let eff = if l.maxconn > 0 { l.maxconn } else { global_maxconn };
+        // A listen without a default backend reaches itself (its own servers).
+        let mut reached: Vec<&str> = Vec::new();
+        if let Some(db) = &l.default_backend {
+            reached.push(db.as_str());
+        } else {
+            reached.push(l.name.as_str());
+        }
+        for rule in &l.use_backends {
+            if l.default_backend.as_deref() != Some(rule.backend.as_str())
+                && !reached.contains(&rule.backend.as_str())
+            {
+                reached.push(rule.backend.as_str());
+            }
+        }
+        for name in &reached {
+            *sums.entry(name.to_string()).or_insert(0) += eff;
+        }
+    }
+    sums
+}
+
 impl Engine {
     /// Constructs an `Engine` configured from the given parsed config.
     ///
@@ -6915,6 +6972,10 @@ impl Engine {
             + config.frontends.iter().filter(|f| !f.disabled).count(),
     );
     let ids = config.proxy_ids();
+    // The backends' `fullconn`: a backend without one is derived from the `maxconn` of the
+    // frontends and listens that reach it (`proxy_adjust_all_maxconn`), computed once here,
+    // before the proxies are built.
+    let fe_maxconn = backend_fe_maxconn(config);
     for (i, listen) in config.listens.iter().enumerate().filter(|(_, l)| !l.disabled) {
         let mut p = init_proxy_from_listen(proxies.len(), ids.listens[i], listen)?;
         p.srv_set_mut().attach_tls(&listen.servers, listen.mode == Mode::Http, &listen.name)?;
@@ -6922,7 +6983,15 @@ impl Engine {
     }
     for (i, backend) in config.backends.iter().enumerate() {
         if !backend.disabled {
-            let mut p = init_proxy_from_backend(proxies.len(), ids.backends[i], backend)?;
+            // A backend with a `fullconn` of 0 (or none) takes `(sum + 9) / 10`, at least 1.
+            let mut fullconn = backend.fullconn.unwrap_or(0);
+            if fullconn == 0 {
+                fullconn = (fe_maxconn.get(&backend.name).copied().unwrap_or(0) + 9) / 10;
+            }
+            if fullconn < 1 {
+                fullconn = 1;
+            }
+            let mut p = init_proxy_from_backend(proxies.len(), ids.backends[i], backend, fullconn)?;
             p.srv_set_mut().attach_tls(&backend.servers, backend.mode == Mode::Http, &backend.name)?;
             proxies.push(p);
         }
@@ -11739,7 +11808,16 @@ pub fn set_proxy_maxconn(
         let Some(s_idx) = proxy.srv_set().find(sv).map(|s| s.index()) else {
             return false;
         };
-        proxy.srv_set().set_maxconn(s_idx, Some(val))
+        // `set maxconn server`: a static server (`minconn` equals `maxconn`) keeps it static, so
+        // the new value goes to both; a dynamic server only changes its `maxconn`
+        // (`server_parse_maxconn_change_request`).
+        let minconn = proxy.srv_set().minconn_at(s_idx);
+        let maxconn = proxy.srv_set().maxconn_at(s_idx).unwrap_or(0);
+        if minconn == maxconn {
+            proxy.srv_set().set_maxconn(s_idx, Some(val)) && proxy.srv_set().set_minconn(s_idx, val)
+        } else {
+            proxy.srv_set().set_maxconn(s_idx, Some(val))
+        }
     } else {
         // The listeners of the frontend read the same value (`Listener::is_full`).
         proxy.maxconn.set(val);

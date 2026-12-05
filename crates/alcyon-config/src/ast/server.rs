@@ -99,6 +99,8 @@ pub struct DefaultServerConfig {
     /// `check-send-proxy`: the health check sends a PROXY protocol v1 header.
     pub check_send_proxy: bool,
     pub maxconn: Option<u32>,
+    /// `minconn`: the server's dynamic connection floor (see `Server::minconn`).
+    pub minconn: Option<u32>,
     /// `maxqueue`: the server's own queue cap; 0 (the default) is unlimited.
     pub maxqueue: Option<u32>,
     /// `pool-max-conn`.
@@ -477,6 +479,11 @@ pub struct ServerExtras {
     /// `default-server`'s), as `HAProxy`'s `srv->maxqueue`: 0 is unlimited, so only
     /// positive limits are kept.
     pub maxqueue: Vec<(u32, u32)>,
+    /// The `minconn` effective on each server that has one set (its own, or its
+    /// `default-server`'s), as `HAProxy`'s `srv->minconn`: the dynamic connection
+    /// floor. Sparse, as most servers have none: kept here, not in `Server`, whose size
+    /// is bounded in `struct_sizes.rs`.
+    pub minconn: Vec<(u32, u32)>,
     /// The `tcp-md5sig <key>` of each server that sets one (`srv->tcp_md5sig`): the RFC
     /// 2385 signature key applied with `setsockopt(TCP_MD5SIG)` on the outgoing socket
     /// before `connect` (`alcyon-rt`). Sparse, as most servers have none: kept here, not
@@ -526,6 +533,13 @@ impl ServerExtras {
     #[must_use]
     pub fn maxqueue(&self, idx: usize) -> u32 {
         self.maxqueue.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, m)| *m)
+    }
+
+    /// The `minconn` on server `idx` after `default-server` inheritance: 0 (unset) when none
+    /// was written for it.
+    #[must_use]
+    pub fn minconn(&self, idx: usize) -> u32 {
+        self.minconn.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, m)| *m)
     }
 
     /// The name the address of server `idx` was written as, if it was one.
@@ -703,6 +717,7 @@ impl Server {
             send_proxy_v2: self.send_proxy_v2,
             check_send_proxy: self.check_send_proxy,
             maxconn: self.maxconn,
+            minconn: Some(extras.minconn(index)).filter(|m| *m > 0),
             maxqueue: Some(extras.maxqueue(index)).filter(|m| *m > 0),
             pool_max_conn: pool.map(|p| p.max_conn),
             max_reuse: pool.map(|p| p.max_reuse),

@@ -208,6 +208,7 @@ pub(crate) fn parse_server(
     // `set-proxy-v2-tlv-fmt` entries are appended, so the inherited ones are sent first.
     let mut ppv2_tlvs = base.map(|d| d.ppv2_tlvs.clone()).unwrap_or_default();
     let mut maxconn = base.and_then(|d| d.maxconn);
+    let mut minconn = base.and_then(|d| d.minconn);
     let mut maxqueue = base.and_then(|d| d.maxqueue);
     let mut pool_max_conn = base.and_then(|d| d.pool_max_conn).unwrap_or(-1);
     let mut max_reuse = base.and_then(|d| d.max_reuse).unwrap_or(-1);
@@ -320,6 +321,10 @@ pub(crate) fn parse_server(
                 if i < tokens.len() {
                     maxconn = Some(parse_u32(&tokens[i], "maxconn")?);
                 }
+            }
+            "minconn" => {
+                minconn = Some(parse_u32(server_kw_arg(tokens, i, who, "expects an integer argument.")?, "minconn")?);
+                i += 1;
             }
             "maxqueue" => {
                 maxqueue = Some(parse_u32(server_kw_arg(tokens, i, who, "expects an integer argument.")?, "maxqueue")?);
@@ -547,6 +552,11 @@ pub(crate) fn parse_server(
     if let Some(mq) = maxqueue {
         if mq > 0 {
             extras.maxqueue.push((index, mq));
+        }
+    }
+    if let Some(mc) = minconn {
+        if mc > 0 {
+            extras.minconn.push((index, mc));
         }
     }
     if let Some(key) = md5sig {
@@ -1396,6 +1406,10 @@ fn parse_default_server_settings(
                 if i < tokens.len() {
                     cfg.maxconn = Some(parse_u32(&tokens[i], "maxconn")?);
                 }
+            }
+            "minconn" => {
+                cfg.minconn = Some(parse_u32(server_kw_arg(tokens, i, None, "expects an integer argument.")?, "minconn")?);
+                i += 1;
             }
             "maxqueue" => {
                 cfg.maxqueue = Some(parse_u32(server_kw_arg(tokens, i, None, "expects an integer argument.")?, "maxqueue")?);
@@ -2249,6 +2263,7 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     let mut ssl = ServerSsl::default();
     let mut ppv2_tlvs = Vec::new();
     let mut maxconn = None;
+    let mut minconn = None;
     let mut maxqueue = None;
     let mut pool_max_conn = -1i32;
     let mut pool_low_conn = 0u32;
@@ -2457,6 +2472,12 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                     maxconn = Some(0);
                 }
             }
+            "minconn" => {
+                let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
+                let mc = server_keywords::atol(&arg.text);
+                minconn = Some(if mc <= 0 { 0 } else { u32::try_from(mc).unwrap_or(u32::MAX) });
+                i += 1;
+            }
             "maxqueue" => {
                 let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
                 let mq = server_keywords::atol(&arg.text);
@@ -2537,6 +2558,11 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     if let Some(mq) = maxqueue {
         if mq > 0 {
             extras.maxqueue.push((0, mq));
+        }
+    }
+    if let Some(mc) = minconn {
+        if mc > 0 {
+            extras.minconn.push((0, mc));
         }
     }
     if puid != 0 {
