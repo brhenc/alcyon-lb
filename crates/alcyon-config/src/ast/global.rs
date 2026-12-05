@@ -6,6 +6,35 @@
 use super::*;
 use crate::default_path::DefaultPath;
 
+/// Which HTTP/2 decoding errors get a log line (`tune.h2.log-errors`): `none` (no error is
+/// logged), `connection` (only the errors that kill the connection), or `stream` (the
+/// default: the connection errors and the stream errors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum H2LogErrors {
+    /// No error is logged (`tune.h2.log-errors none`).
+    None,
+    /// Only errors that kill the connection are logged (`tune.h2.log-errors connection`).
+    Connection,
+    /// The default: connection errors and stream errors are logged
+    /// (`tune.h2.log-errors stream`).
+    #[default]
+    Stream,
+}
+
+impl H2LogErrors {
+    /// Whether a stream error (a stream reset before it became a request) gets a line.
+    #[must_use]
+    pub fn logs_stream(self) -> bool {
+        self == H2LogErrors::Stream
+    }
+
+    /// Whether a connection error gets a line.
+    #[must_use]
+    pub fn logs_connection(self) -> bool {
+        self != H2LogErrors::None
+    }
+}
+
 /// A set of HTTP status codes (100..=599), as `http-err-codes` and `http-fail-codes` build it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StatusCodeSet([u64; 8]);
@@ -382,6 +411,9 @@ pub struct GlobalSection {
     pub h2_max_total_streams: Option<usize>,
     /// Glitches threshold before graceful GOAWAY and hard close (`tune.h2.fe.glitches-threshold`). Default: 0 (disabled).
     pub h2_glitches_threshold: Option<usize>,
+    /// Which HTTP/2 decoding errors get a log line (`tune.h2.log-errors`): `None` (unset,
+    /// the default is `stream`), `connection` (only the connection errors), `none` (no error).
+    pub h2_log_errors: Option<H2LogErrors>,
     /// Global maximum connection limit.
     pub maxconn: Option<u32>,
     /// `maxconnrate`: the per-process connection rate ceiling per second (`global.cps_lim`).

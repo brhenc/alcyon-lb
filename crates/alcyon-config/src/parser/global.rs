@@ -894,6 +894,24 @@ pub(crate) fn parse_global_directive(
             global.h2_glitches_threshold = Some(val);
             Ok(())
         }
+        // `h2_parse_log_errors` (mux_h2.c): one of 'none', 'connection', or 'stream' (the
+        // default); it picks which HTTP/2 decoding errors get a log line.
+        "tune.h2.log-errors" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.h2.log-errors' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.h2.log-errors' expects 'none', 'connection', or 'stream'"));
+            };
+            let v = match arg.text.as_str() {
+                "none" => crate::ast::H2LogErrors::None,
+                "connection" => crate::ast::H2LogErrors::Connection,
+                "stream" => crate::ast::H2LogErrors::Stream,
+                _ => return Err(ConfigError::new(kw.line, kw.col, "'tune.h2.log-errors' expects 'none', 'connection', or 'stream'")),
+            };
+            global.h2_log_errors = Some(v);
+            Ok(())
+        }
         "tune.glitches.kill.cpu-usage" => {
             Err(ConfigError::new(
                 kw.line,
