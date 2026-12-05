@@ -714,7 +714,10 @@ pub fn tcp_req_conn(rules: &[alcyon_config::TcpReqConnRule], acls: &Acls) -> Vec
                 | TcpReqConnAction::SetSrc { expr }
                 | TcpReqConnAction::SetDst { expr }
                 | TcpReqConnAction::SetSrcPort { expr }
-                | TcpReqConnAction::SetDstPort { expr } => Some(expr.as_str()),
+                | TcpReqConnAction::SetDstPort { expr }
+                | TcpReqConnAction::ScSetGpt0 { expr, .. }
+                | TcpReqConnAction::ScAddGpc { expr, .. }
+                | TcpReqConnAction::ScSetGpt { expr, .. } => Some(expr.as_str()),
                 _ => None,
             };
             Rule::new(r.cond.as_ref(), acls, expr, None)
