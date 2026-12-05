@@ -3664,12 +3664,16 @@ impl Registry {
 
         // T327: capture.req.uri is the path of the request target with its query, as the
         // oracle's `http_parse_path` finds it: no sample for `*`, an authority or an absolute
-        // URI without a path.
+        // URI without a path. The target is what the (cut) request line holds: the method and
+        // its space take their bytes first, as `http_fmt_req_line` lays the line out.
         self.register_fetch(FetchDesc {
             name: "capture.req.uri",
             out_type: SampleType::Str,
             func: |ctx, _args| {
-                let path = http_parse_path(get_context_uri(ctx)?, get_context_method(ctx) == Some("OPTIONS"))?;
+                let uri = get_context_uri(ctx)?;
+                let method = get_context_method(ctx);
+                let limit = requri_len().saturating_sub(method.map(str::len).unwrap_or(0) + 1);
+                let path = http_parse_path(&uri[..limit.min(uri.len())], method == Some("OPTIONS"))?;
                 Some(Sample::Str(crate::spare::string_from(path)))
             },
         });
@@ -7867,6 +7871,21 @@ pub fn set_trash_size(n: usize) {
 #[must_use]
 pub fn trash_size() -> usize {
     TRASH_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `tune.http.logurilen`: how many bytes of the request line are kept for the log; 1023 when the
+/// tune is unset. Fixed at load, read per request with a plain (write-free) load.
+static REQURI_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1023);
+
+/// Sets the number of bytes of the request line kept for the log (`tune.http.logurilen`).
+pub fn set_requri_len(n: usize) {
+    REQURI_LEN.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The number of bytes of the request line kept for the log.
+#[must_use]
+pub fn requri_len() -> usize {
+    REQURI_LEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Cuts `s` to what a trash chunk holds (`bufsize - 1` bytes and its NUL), at a character

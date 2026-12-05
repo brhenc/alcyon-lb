@@ -4412,14 +4412,14 @@ impl TcpSession {
 
                 // `txn->uri`: the request line once the parser has normalised the authority
                 // (`HAProxy` takes it from the HTX start line), before any rule rewrites it
-                // (and keeps its first `tune.http.logurilen`, 1024, bytes). The head forwarded
+                // (and keeps its first `tune.http.logurilen`, 1023, bytes). The head forwarded
                 // may have been regenerated just above, so its length is read again.
                 self.strm.log.request = Some(crate::txnlog::loop_now());
                 if self.flags.has(sess_flags::KEEP_REQUEST_LINE) {
                     let head = self.req.readable();
                     let line_end = head.iter().position(|&b| b == b'\r' || b == b'\n').unwrap_or(head.len());
                     // Into the buffer the connection's previous request line used (T437).
-                    let line = String::from_utf8_lossy(&head[..line_end.min(1024)]);
+                    let line = String::from_utf8_lossy(&head[..line_end.min(crate::engine::requri_len())]);
                     if self.client_proto == ClientProto::H3 {
                         let line = line.into_owned();
                         let host = self.htx_slice().and_then(|h| {
