@@ -726,12 +726,11 @@ fn main() {
 
     // 5-bis. `.warning` and `.notice` lines of the configuration, as HAProxy prints them
     //     while it loads (`.alert` has failed the parse).
-    if !quiet {
-        for m in &config.directive_messages {
-            let file = if config_files.len() == 1 { config_files[0].display().to_string() } else { "<config>".to_string() };
-            let (sev, pad) = if m.warning { ("WARNING", " ") } else { ("NOTICE", "  ") };
-            alcyon_rt::stderr_line!("[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
-        }
+    // Under `quiet` they still go into the startup log (`show startup-logs`).
+    for m in &config.directive_messages {
+        let file = if config_files.len() == 1 { config_files[0].display().to_string() } else { "<config>".to_string() };
+        let (sev, pad) = if m.warning { ("WARNING", " ") } else { ("NOTICE", "  ") };
+        alcyon_rt::startup_line!(quiet, "[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
     }
 
     // 5-ter. What the keywords printed while they were parsed and went on (a second `user`,
@@ -747,23 +746,19 @@ fn main() {
         let (file, line) = locate(&config_starts, w.line);
         let sev = if w.alert { "[ALERT]   " } else if w.style == WarnStyle::Notice { "[NOTICE]  " } else { "[WARNING] " };
         let pid = process::id();
-        if !quiet {
-            match w.style {
-                WarnStyle::Bare | WarnStyle::Notice => {
-                    alcyon_rt::stderr_line!("{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
-                }
-                WarnStyle::Spaced => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
-                WarnStyle::SpacedBlank => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
-                WarnStyle::Tight => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
-                WarnStyle::At => alcyon_rt::stderr_line!("{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
+        match w.style {
+            WarnStyle::Bare | WarnStyle::Notice => {
+                alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
             }
+            WarnStyle::Spaced => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
+            WarnStyle::SpacedBlank => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
+            WarnStyle::Tight => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
+            WarnStyle::At => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
         }
         warned |= !w.alert && w.style != WarnStyle::Notice;
     }
     for text in config.check_warnings() {
-        if !quiet {
-            alcyon_rt::stderr_line!("[WARNING]  ({}) : {text}", process::id());
-        }
+        alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
         warned = true;
     }
 

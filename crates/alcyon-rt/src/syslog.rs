@@ -101,6 +101,28 @@ macro_rules! stderr_line {
     ($($arg:tt)*) => { $crate::syslog::eprint_line(format_args!($($arg)*)) };
 }
 
+/// A startup message that `quiet` (or `-q`) keeps off `stderr`: it still goes into the
+/// startup log, which `show startup-logs` returns (`HAProxy` keeps it under `MODE_QUIET`).
+pub fn record_startup_line(args: std::fmt::Arguments<'_>) {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let _ = text.write_fmt(args);
+    text.push('\n');
+    alcyon_config::startup_logs::push(text.as_bytes());
+}
+
+/// [`stderr_line!`] unless `$quiet`, in which case the line only goes into the startup log.
+#[macro_export]
+macro_rules! startup_line {
+    ($quiet:expr, $($arg:tt)*) => {
+        if $quiet {
+            $crate::syslog::record_startup_line(format_args!($($arg)*))
+        } else {
+            $crate::syslog::eprint_line(format_args!($($arg)*))
+        }
+    };
+}
+
 /// Sends `line` to the unix datagram socket at `path` (`@name`: the abstract namespace).
 fn send_unix(sock: &UnixDatagram, path: &str, line: &[u8]) -> bool {
     use std::os::linux::net::SocketAddrExt;
