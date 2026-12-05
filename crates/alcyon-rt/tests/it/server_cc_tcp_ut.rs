@@ -165,7 +165,9 @@ fn origin() -> SocketAddr {
                     }
                 }
                 let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
-                thread::sleep(Duration::from_secs(5));
+                // Keep the server connection open until the proxy closes it (EOF), so it stays
+                // in the idle pool while the test inspects it and the soft stop is not held up.
+                while matches!(c.read(&mut chunk), Ok(n) if n > 0) {}
             });
         }
     });
@@ -296,7 +298,8 @@ fn cc_and_tcp_ut_on_server_connections() {
         "f3 accepted"
     );
 
-    let _ = (c1, c2, c3);
+    // Close the clients before the soft stop (`let _ =` would keep them open).
+    drop((c1, c2, c3));
     common::stop(&mut child);
 }
 
@@ -363,7 +366,9 @@ fn cc_and_tcp_ut_default_server_override() {
         "l4 (mode tcp) -> l4 server"
     );
 
-    let _ = (c1, c2, c3);
+    // Close every client before the soft stop (`let _ =` would keep them open).
+    drop(s);
+    drop((c1, c2, c3));
     common::stop(&mut child);
 }
 
