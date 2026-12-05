@@ -164,7 +164,9 @@ fn cells(sock: &PathBuf) -> Vec<(String, u64, u64, u64)> {
 }
 
 fn get(cells: &[(String, u64, u64, u64)], name: &str) -> (u64, u64, u64) {
-    cells.iter().find(|r| r.0 == name).map(|r| (r.1, r.2, r.3)).unwrap_or_else(|| panic!("no row {name}"))
+    // The last row of that name: a `listen` with a `default_backend` has a BACKEND row of its own
+    // before the backend's.
+    cells.iter().rev().find(|r| r.0 == name).map(|r| (r.1, r.2, r.3)).unwrap_or_else(|| panic!("no row {name}"))
 }
 
 /// Wait until all 6 requests are in the backend (server `scur` + backend `qcur` == 6), then
@@ -321,26 +323,75 @@ fn l4_fullconn_in_frontend_is_a_warning() {
     );
 }
 
-/// A `listen` section is a backend too: without `fullconn` it derives it from its own
-/// `maxconn` (`proxy_adjust_all_maxconn`), as the F6 backend does.
-#[test]
-fn listen_derives_fullconn_from_its_maxconn() {
+/// Start a process on `body` (what follows the common `global`/`defaults`, with `@FE@` and
+/// `@BE@` for the two ports; `global_extra` is added to `global`), then run the row.
+fn run_body(global_extra: &str, body: &str, pre: &[&str], want: (u64, u64, u64)) {
     let fe = common::reserve_addr();
     let be = common::reserve_addr();
     start_backend(be);
     let sock = PathBuf::from(format!("/tmp/alcyon-fullconn-{}.sock", fe.port()));
     let cfg = format!(
-        "global\n  nbthread 1\n  stats socket {} level admin\n\
-         defaults\n  mode http\n  timeout client 10s\n  timeout server 10s\n  timeout connect 1s\n  timeout queue 10s\n\
-         listen l\n  bind {fe}\n  maxconn 100\n  server s {be} minconn 1 maxconn 4\n",
-        sock.display()
+        "global\n  nbthread 1\n  stats socket {} level admin\n{global_extra}\
+         defaults\n  mode http\n  timeout client 10s\n  timeout server 10s\n  timeout connect 1s\n  timeout queue 10s\n{}",
+        sock.display(),
+        body.replace("@FE@", &fe.to_string()).replace("@BE@", &be.to_string()),
     );
     let path = std::env::temp_dir().join(format!("alcyon-fullconn-{}.cfg", fe.port()));
     std::fs::write(&path, cfg).expect("cfg");
     let child = Command::new(bin()).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
     assert!(common::wait_listening(fe), "never listened");
     let _ = std::fs::remove_file(&path);
-    run_clients(fe, Proc { child, sock }, &[], (2, 4, 10));
+    run_clients(fe, Proc { child, sock }, pre, want);
+}
+
+/// A `listen` section is a backend too: without `fullconn` it derives it from its own
+/// `maxconn` (`proxy_adjust_all_maxconn`), as the F6 backend does.
+#[test]
+fn listen_derives_fullconn_from_its_maxconn() {
+    run_body("", "listen l\n  bind @FE@\n  maxconn 100\n  server s @BE@ minconn 1 maxconn 4\n", &[], (2, 4, 10));
+}
+
+/// A `listen` takes its own `fullconn`.
+#[test]
+fn listen_fullconn_keyword() {
+    run_body("", "listen l\n  bind @FE@\n  fullconn 8\n  server s @BE@ minconn 1 maxconn 4\n", &[], (3, 3, 8));
+}
+
+/// A `listen` with a `default_backend` counts its `maxconn` into that backend, not itself;
+/// without a `maxconn` the global one counts.
+#[test]
+fn listen_default_backend_counts_into_the_backend() {
+    run_body(
+        "  maxconn 100\n",
+        "listen l\n  bind @FE@\n  default_backend b\nbackend b\n  server s @BE@ minconn 1 maxconn 4\n",
+        &[],
+        (2, 4, 10),
+    );
+}
+
+/// A static `use_backend` target counts the frontend's `maxconn` too (once, and not again when
+/// it is the `default_backend`).
+#[test]
+fn use_backend_target_counts_the_frontend_maxconn() {
+    run_body(
+        "",
+        "frontend f\n  bind @FE@\n  maxconn 100\n  default_backend b\n  use_backend b if { path /x }\n  use_backend c if { path /y }\n  use_backend c if { path /z }\n\
+         backend c\n  server s2 127.0.0.1:1 disabled\nbackend b\n  server s @BE@ minconn 1 maxconn 4\n",
+        &[],
+        (2, 4, 10),
+    );
+}
+
+/// `maxconn 0` is no limit, `fullconn` or not.
+#[test]
+fn server_maxconn_zero_is_unlimited() {
+    run_row("", "fullconn 8", "", "maxconn 0", (6, 0, 8));
+}
+
+/// `default-server minconn ...` reaches the server.
+#[test]
+fn default_server_minconn() {
+    run_row("", "fullconn 8\n  default-server minconn 1 maxconn 4", "", "", (3, 3, 8));
 }
 
 /// `set maxconn server` on a static server (no `minconn`) keeps it static: the new value is
@@ -368,4 +419,24 @@ fn add_server_with_minconn_is_refused() {
     let p = start(fe, be, "", "", "", "maxconn 4");
     let r = cli(&p.sock, "add server b/s2 127.0.0.1:1 minconn 2 maxconn 4");
     assert!(r.contains("'minconn' is not supported for dynamic server"), "{r}");
+}
+
+/// `set maxconn server` on a server added at run time (it has no `minconn` slot) works.
+#[test]
+fn set_maxconn_server_on_an_added_server() {
+    let fe = common::reserve_addr();
+    let be = common::reserve_addr();
+    let p = start(fe, be, "", "", "", "maxconn 4");
+    assert_eq!(cli(&p.sock, "add server b/s2 127.0.0.1:1").trim(), "New server registered.");
+    assert_eq!(cli(&p.sock, "set maxconn server b/s2 5").trim(), "");
+    assert_eq!(cli(&p.sock, "set maxconn server b/s 2").trim(), "");
+    // `slim` of the server row is its `maxconn`.
+    let r = cells(&p.sock);
+    assert_eq!(get(&r, "s2").2, 5, "{r:?}");
+}
+
+/// `server ... from srv:<other>` takes the other server's `minconn`.
+#[test]
+fn from_srv_takes_the_minconn() {
+    run_row("", "fullconn 8\n  default-server name tpl minconn 1 maxconn 4\n  default-server from none", "", "from srv:tpl", (3, 3, 8));
 }

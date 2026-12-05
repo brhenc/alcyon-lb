@@ -1839,12 +1839,13 @@ impl<'a> ServerSet<'a> {
     }
 
     /// Changes slot `i`'s `minconn` (the dynamic limit's floor); false when there is no such
-    /// slot. Only base servers have a `minconn` (it is set at load).
+    /// slot. Only base servers have a `minconn` (it is set at load); a server added at run time
+    /// keeps a static limit, so there is nothing to change on it.
     pub fn set_minconn(&self, i: usize, v: u32) -> bool {
         if i < self.base_len() {
             self.0.srv.server_minconns.set(i, v)
         } else {
-            false
+            i < self.len()
         }
     }
 
