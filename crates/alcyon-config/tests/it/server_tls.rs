@@ -173,8 +173,6 @@ fn the_openssl_only_keywords_stay_refused() {
         "ssl verify none no-renegotiate",
         "ssl verify none tls-tickets",
         "ssl verify none no-tls-tickets",
-        "ssl verify none send-proxy-v2-ssl",
-        "ssl verify none send-proxy-v2-ssl-cn",
         "ssl verify none force-sslv3",
         "ssl verify none force-tlsv10",
         "ssl verify none force-tlsv11",

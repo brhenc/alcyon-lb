@@ -304,6 +304,16 @@ pub(crate) fn parse_server(
             "no-send-proxy" => send_proxy = false,
             "send-proxy-v2" => send_proxy_v2 = true,
             "no-send-proxy-v2" => send_proxy_v2 = false,
+            // `send-proxy-v2-ssl` is `send-proxy-v2` plus the `ssl` option (and
+            // `-ssl-cn` also `cert-cn`), as in HAProxy's `srv_parse_send_proxy_v2_ssl`.
+            "send-proxy-v2-ssl" => {
+                send_proxy_v2 = true;
+                proxy_v2_options |= crate::ast::server::PPV2_SSL;
+            }
+            "send-proxy-v2-ssl-cn" => {
+                send_proxy_v2 = true;
+                proxy_v2_options |= crate::ast::server::PPV2_SSL | crate::ast::server::PPV2_CERT_CN;
+            }
             // `check-send-proxy` affects only health checks; the server's own
             // `send-proxy` is left alone (`srv_parse_check_send_proxy`, src/check.c).
             "check-send-proxy" => check_send_proxy = true,
@@ -1459,6 +1469,16 @@ fn parse_default_server_settings(
             "no-send-proxy" => cfg.send_proxy = false,
             "send-proxy-v2" => cfg.send_proxy_v2 = true,
             "no-send-proxy-v2" => cfg.send_proxy_v2 = false,
+            // `send-proxy-v2-ssl` is `send-proxy-v2` plus the `ssl` option (and
+            // `-ssl-cn` also `cert-cn`), as in HAProxy's `srv_parse_send_proxy_v2_ssl`.
+            "send-proxy-v2-ssl" => {
+                cfg.send_proxy_v2 = true;
+                cfg.proxy_v2_options |= crate::ast::server::PPV2_SSL;
+            }
+            "send-proxy-v2-ssl-cn" => {
+                cfg.send_proxy_v2 = true;
+                cfg.proxy_v2_options |= crate::ast::server::PPV2_SSL | crate::ast::server::PPV2_CERT_CN;
+            }
             // `check-send-proxy` affects only health checks; the server's own
             // `send-proxy` is left alone (`srv_parse_check_send_proxy`, src/check.c).
             "check-send-proxy" => cfg.check_send_proxy = true,
@@ -2124,10 +2144,14 @@ pub(crate) fn parse_http_reuse(
 
 /// `proxy-v2-options <option>[,<option>]*` (`srv_parse_proxy_v2_options`): the options it
 /// asks for, as `PPV2_*` bits. The options are read left to right, and the first one that is
-/// not known is the one named in the error; the SSL ones are refused with Alcyon's own
-/// message, the rest with `HAProxy`'s `proxy v2 option not implemented`.
+/// not known is the one named in the error with `HAProxy`'s `proxy v2 option not implemented`.
+/// Each SSL option implies `ssl`: the `SSL` TLV is always sent, its sub-TLVs only when the
+/// specific option is set.
 fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<u8, ConfigError> {
-    use crate::ast::server::{PPV2_AUTHORITY, PPV2_CRC32C, PPV2_UNIQUE_ID};
+    use crate::ast::server::{
+        PPV2_AUTHORITY, PPV2_CERT_CN, PPV2_CERT_KEY, PPV2_CERT_SIG, PPV2_CRC32C, PPV2_SSL,
+        PPV2_SSL_CIPHER, PPV2_UNIQUE_ID,
+    };
     let text = arg.map_or("", |t| t.text.as_str());
     let mut opts: u8 = 0;
     for opt in text.split(',') {
@@ -2135,13 +2159,13 @@ fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<u8, ConfigE
             "unique-id" => opts |= PPV2_UNIQUE_ID,
             "authority" => opts |= PPV2_AUTHORITY,
             "crc32c" => opts |= PPV2_CRC32C,
-            "ssl" | "cert-cn" | "cert-key" | "cert-sig" | "ssl-cipher" => {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    format!("'proxy-v2-options' : '{opt}' is not implemented in Alcyon"),
-                ));
-            }
+            // Each SSL option implies `ssl`: the `SSL` TLV is always sent, its sub-TLVs
+            // only when the specific option is set (`srv_parse_proxy_v2_options`).
+            "ssl" => opts |= PPV2_SSL,
+            "cert-cn" => opts |= PPV2_SSL | PPV2_CERT_CN,
+            "ssl-cipher" => opts |= PPV2_SSL | PPV2_SSL_CIPHER,
+            "cert-sig" => opts |= PPV2_SSL | PPV2_CERT_SIG,
+            "cert-key" => opts |= PPV2_SSL | PPV2_CERT_KEY,
             _ => {
                 return Err(ConfigError::new(kw.line, kw.col, format!("'{opt}' : proxy v2 option not implemented")));
             }

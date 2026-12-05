@@ -118,12 +118,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("no-tls-tickets", Arg::None, TLS),
     kw!("npn", Arg::Word, TLS),
     kw!("renegotiate", Arg::None, TLS),
-    kw!("send-proxy-v2-ssl", Arg::None, Refuse(
-        "Alcyon does not implement it; the PROXY header would carry no TLS information about the client",
-    )),
-    kw!("send-proxy-v2-ssl-cn", Arg::None, Refuse(
-        "Alcyon does not implement it; the PROXY header would carry no TLS information about the client",
-    )),
     kw!("sigalgs", Arg::Word, TLS),
     kw!("tls-tickets", Arg::None, TLS),
     // src/cfgparse-tcp.c

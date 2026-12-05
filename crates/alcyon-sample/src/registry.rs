@@ -849,6 +849,9 @@ pub struct SslFacts<'a> {
     pub alpn: Option<&'a [u8]>,
     /// The peer sent a certificate (`ssl_c_used`).
     pub has_crt: bool,
+    /// The DER of the certificate the client presented (`cert-cn` PROXY v2 sub-TLV, derived
+    /// zero-copy); `None` when the client sent no certificate.
+    pub client_cert: Option<&'a [u8]>,
     /// Client certificate verification result (`ssl_c_verify`, OpenSSL `X509_V_ERR`, 0 = OK).
     pub c_verify: i32,
     /// First verification error on the client leaf certificate (`ssl_c_err`, 0 = OK).
@@ -873,6 +876,7 @@ impl SslFacts<'_> {
         protocol: None,
         alpn: None,
         has_crt: false,
+        client_cert: None,
         c_verify: 0,
         c_err: 0,
         c_ca_err: 0,
