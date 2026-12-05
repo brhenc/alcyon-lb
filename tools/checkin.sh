@@ -188,12 +188,12 @@ else
 fi
 STAGE_LIST=$(IFS=,; echo "${STAGES[*]}")
 # T608: a child whose diff from its parent is only crates/*/tests/** carries the stages that
-# read no test file from the parent's full gate (harness/gatestate.py CARRY). --only asks for
+# read no test file and passed on the parent (harness/gatestate.py CARRY). --only asks for
 # a stage by name and gets it run.
 CARRIED=""
 if [ "$KEY" != dirty ] && [ "$MODE" != only ]; then
   CARRIED=$(gs carry --key "$KEY" --stages "$STAGE_LIST")
-  [ -z "$CARRIED" ] || echo "checkin: carried from the parent's full gate (diff is crates/*/tests/** only): $CARRIED"
+  [ -z "$CARRIED" ] || echo "checkin: carried from the parent's gate, where they passed (diff is crates/*/tests/** only): $CARRIED"
 fi
 case "$MODE" in
   all) SELECTED=(); for id in "${STAGES[@]}"; do case " $CARRIED " in *" $id "*) ;; *) SELECTED+=("$id") ;; esac; done ;;
@@ -504,7 +504,9 @@ fake_stage() {
   local f=$ALCYON_CHECKIN_FAKE/$1
   echo "$1" >> "$ALCYON_CHECKIN_FAKE/ran"
   [ -f "$f" ] || return 0
-  if [ "$1" = measure ]; then run_plain bash "$f"; else bash "$f"; fi
+  # ALCYON_CHECKIN_SKIP_FILE: a fake stage that writes a reason there is recorded as a skip.
+  if [ "$1" = measure ]; then run_plain env ALCYON_CHECKIN_SKIP_FILE="$RUN_DIR/skipped" bash "$f"
+  else ALCYON_CHECKIN_SKIP_FILE=$RUN_DIR/skipped bash "$f"; fi
   check "$?" "$1"
 }
 

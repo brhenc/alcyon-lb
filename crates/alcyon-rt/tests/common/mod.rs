@@ -151,7 +151,95 @@ pub fn stop(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+    // 12-05: a SIGKILLed alcyon writes no coverage profile, so covercheck reports what the test
+    // ran as run by no test -- and only under load, when the race is lost (TUNEBUFS: a held
+    // connection and a 5 s origin sleep against this 5 s wait). Fail here instead, every time,
+    // so the test's author sees it in a plain `cargo test`. Not during a panic (the test is
+    // already failing), and not for the tests in SLOW_STOP_BACKLOG (they did this on 12-05;
+    // fix one, then take it off the list). libtest names a test's thread after the test; with
+    // --test-threads=1 the test runs on "main" and this check is off.
+    let me = std::thread::current();
+    let name = me.name().unwrap_or("main");
+    if !std::thread::panicking() && name != "main" && !SLOW_STOP_BACKLOG.contains(&name) {
+        panic!(
+            "{name}: alcyon was still running 5 s after SIGUSR1 (the soft stop) and had to be \
+             killed, so its coverage profile is lost. Close the test's own client connections \
+             (drop them, `let _ = conn;` does not) and make test servers close when alcyon \
+             closes, before common::stop."
+        );
+    }
 }
+
+/// Tests that ended alcyon with SIGKILL on 12-05 (a full `cargo test -p alcyon-rt --tests` run
+/// with every fallback logged), before `stop` failed on it. A backlog, not a permission: take a
+/// test off when it stops cleanly; add none.
+const SLOW_STOP_BACKLOG: &[&str] = &[
+    "abortonclose::a_connecting_request_is_dropped_only_with_abortonclose",
+    "check_rules::tcp_check_unreachable_server_fails_at_the_connect",
+    "client_gone_while_blocked::a_client_reset_while_its_socket_is_not_polled_costs_no_cpu",
+    "h2_alpn_settings::an_h2_alpn_client_that_sends_nothing_is_sent_nothing",
+    "h3_connection_session::the_transport_windows_follow_bufsize_and_the_stream_data_ratio::mux",
+    "h3_connection_session::the_transport_windows_follow_bufsize_and_the_stream_data_ratio::relay",
+    "h3_field_validity::a_huffman_name_with_a_byte_that_is_not_utf8_resets_the_stream::relay",
+    "h3_field_validity::a_literal_name_with_a_byte_that_is_not_utf8_resets_the_stream::relay",
+    "h3_field_validity::a_path_with_a_byte_that_is_not_utf8_resets_the_stream_only::relay",
+    "h3_field_validity::a_utf8_value_is_forwarded_byte_for_byte::relay",
+    "h3_field_validity::a_value_with_a_byte_that_is_not_utf8_is_forwarded_byte_for_byte::relay",
+    "h3_field_validity::many_bad_streams_do_not_cost_the_connection::relay",
+    "h3_field_validity::valid_requests_with_unusual_fields_are_served::relay",
+    "h3_mux_drain::a_reset_from_the_client_aborts_its_stream_as_on_h2",
+    "h3_mux_drain::the_stream_after_an_idle_gap_is_timed_from_its_own_start",
+    "h3_mux_drain::the_stream_after_a_reset_stream_is_timed_from_its_own_start",
+    "h3_mux_edges::a_close_delimited_response_ends_the_stream_with_its_fin::mux",
+    "h3_mux_edges::a_close_delimited_response_ends_the_stream_with_its_fin::relay",
+    "h3_mux_edges::an_upload_the_client_resets_ends_its_server_connection",
+    "h3_mux_edges::a_response_larger_than_the_clients_window_arrives_whole::mux",
+    "h3_mux_edges::a_response_larger_than_the_clients_window_arrives_whole::relay",
+    "h3_mux_edges::a_response_the_server_cuts_short_resets_the_stream",
+    "h3_mux_edges::a_response_without_a_body_ends_with_its_head::mux",
+    "h3_mux_edges::a_response_without_a_body_ends_with_its_head::relay",
+    "h3_mux_edges::retry_on_empty_response_serves_every_stream::mux",
+    "h3_mux_edges::retry_on_empty_response_serves_every_stream::relay",
+    "h3_mux_edges::stop_sending_on_a_response_ends_its_server_connection::mux",
+    "h3_mux_edges::stop_sending_on_a_response_ends_its_server_connection::relay",
+    "h3_mux_trailers::a_100_continue_is_an_interim_headers",
+    "h3_mux_trailers::an_early_hint_and_the_final_response_in_one_segment_are_both_forwarded",
+    "h3_mux_trailers::an_early_hint_is_an_interim_headers_before_the_final_response",
+    "h3_mux_trailers::a_te_other_than_trailers_is_a_message_error",
+    "h3_mux_trailers::a_trailer_section_that_arrives_in_two_reads_is_one_headers_frame",
+    "h3_mux_trailers::connect_is_a_rejected_request",
+    "h3_mux_trailers::connect_on_the_relay_is_a_400",
+    "h3_mux_trailers::drop_response_trailers_leaves_the_data_to_end_the_stream",
+    "h3_mux_trailers::extended_connect_is_a_message_error",
+    "h3_mux_trailers::request_trailers_reach_an_h1_server_as_chunked_trailers",
+    "h3_mux_trailers::response_trailers_are_a_headers_frame_after_the_data",
+    "h3_mux_trailers::response_trailers_from_an_h2_server_reach_the_h3_client",
+    "h3_mux_trailers::trailers_after_a_content_length_body_reach_the_h3_client",
+    "h3_owner_close_counters::reject_releases_the_slot::mux",
+    "h3_owner_close_counters::reject_releases_the_slot::relay",
+    "h3_port_reuse::a_new_client_on_the_source_port_of_a_pinned_peer_is_served_by_the_stopping_process",
+    "h3_request_framing_to_backend::a_chunked_response_arrives_as_its_payload::relay",
+    "h3_request_framing_to_backend::a_chunked_response_trailer_is_reframed::relay",
+    "h3_request_framing_to_backend::an_oversized_data_frame_is_refused_before_its_payload::relay",
+    "h3_request_framing_to_backend::connection_specific_fields_never_reach_the_server::relay",
+    "h3_request_framing_to_backend::content_length_matches_the_data_frames::relay",
+    "hostile_peer_stalls::an_h2_client_with_a_spent_connection_window_costs_no_cpu_and_resumes_on_window_update",
+    "hostile_peer_stalls::an_h2_client_with_a_zero_stream_window_costs_no_cpu_and_resumes_on_window_update",
+    "quic_ack_frequency_compliance::a_waiting_stream_sees_live_counts_in_the_response_rules",
+    "rate_limit::rate_pause_with_global_maxconn",
+    "request_framing_smuggling::chunk_syntax",
+    "server_disabled_use_server::force_be_switch_in_tcp_mode_and_on_a_default_backend",
+    "server_init_state::row04_init_state_down_one_ok_is_up",
+    "server_init_state::row05_init_state_fully_down_one_ok_still_down",
+    "server_init_state::row06_init_state_fully_down_two_oks_is_up",
+    "server_init_state::row08_default_server_init_state_fully_down",
+    "server_init_state::row09_disabled_overrides_init_state",
+    "server_init_state::row14_init_state_down_without_check",
+    "server_init_state::row16_enabled_after_init_state_down",
+    "stats_page_streaming::an_h2_page_waits_for_a_closed_window_in_a_buffer",
+    "tcp_keepalive::keepalive_options_on_a_tcp_mode_frontend",
+    "tos_mark_actions::mode_tcp_tcp_request_content_set_bc_tos",
+];
 
 /// A spawned `alcyon` that is stopped when it goes out of scope, also when the test panics
 /// before it reaches its own `stop` call. Derefs to `Child`, so `common::stop(&mut alcyon)`,
