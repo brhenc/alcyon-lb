@@ -75,19 +75,23 @@ pub(crate) fn parse_server_from(scope: &FromScope<'_>, tokens: &[Token], kw: &To
     if tokens.get(3).is_none_or(|t| t.text != "from") {
         return Ok(ServerFrom::UnnamedDefault);
     }
+    // The `server` line's `from` errors are prefixed with the server being parsed,
+    // `'server <proxy>/<name>' : ` (HAProxy's `_srv_parse_init`); a `default-server` line uses
+    // no prefix.
+    let prefix = format!("'server {}/{}' : ", scope.name, tokens[1].text);
     let Some(value) = tokens.get(4).map(|t| t.text.as_str()) else {
         return Err(ConfigError::new(
             kw.line,
             kw.col,
-            format!("{}from: missing value.", server_prefix(Some(scope.name))),
+            format!("{}from: missing value.", prefix),
         ));
     };
-    let base = resolve_from_value(value, scope, kw)?;
+    let base = resolve_from_value(prefix.as_str(), value, scope, kw)?;
     if tokens.get(5).is_some_and(|t| t.text == "from") {
         return Err(ConfigError::new(
             kw.line,
             kw.col,
-            format!("{}'from' keyword can only be specified once.", server_prefix(Some(scope.name))),
+            format!("{}'from' keyword can only be specified once.", prefix),
         ));
     }
     Ok(match base {
@@ -98,31 +102,36 @@ pub(crate) fn parse_server_from(scope: &FromScope<'_>, tokens: &[Token], kw: &To
 
 /// Resolves a `from` value into the settings the server (or a named default-server) starts
 /// from, or `None` for `from none` (the documented defaults).
-fn resolve_from_value(value: &str, scope: &FromScope<'_>, kw: &Token) -> Result<Option<DefaultServerConfig>, ConfigError> {
+fn resolve_from_value(
+    prefix: &str,
+    value: &str,
+    scope: &FromScope<'_>,
+    kw: &Token,
+) -> Result<Option<DefaultServerConfig>, ConfigError> {
     match value {
         "none" => Ok(None),
         v if v.starts_with("be:") => {
             let be_name = &v[3..];
             let be = scope.origin(be_name).ok_or_else(|| {
-                ConfigError::new(kw.line, kw.col, format!("from: unknown backend instance '{be_name}'."))
+                ConfigError::new(kw.line, kw.col, format!("{prefix}from: unknown backend instance '{be_name}'."))
             })?;
             Ok(be.default_server.cloned())
         }
         v if v.starts_with("srv:") => {
             let rest = &v[4..];
             if rest.is_empty() {
-                return Err(ConfigError::new(kw.line, kw.col, "from: require <backend>/<server>."));
+                return Err(ConfigError::new(kw.line, kw.col, format!("{prefix}from: require <backend>/<server>.")));
             }
             let (be_name, server_name) = match rest.split_once('/') {
                 Some((b, n)) => (b, n),
                 None => ("", rest),
             };
             if server_name.is_empty() {
-                return Err(ConfigError::new(kw.line, kw.col, "from: require <backend>/<server>."));
+                return Err(ConfigError::new(kw.line, kw.col, format!("{prefix}from: require <backend>/<server>.")));
             }
             let be = scope
                 .origin(be_name)
-                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("from: unknown backend '{be_name}'.")))?;
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("{prefix}from: unknown backend '{be_name}'.")))?;
             // `server_find_by_name2` (src/server.c): the regular server wins over the named
             // default-server of the same name.
             let cfg = be
@@ -135,12 +144,12 @@ fn resolve_from_value(value: &str, scope: &FromScope<'_>, kw: &Token) -> Result<
                     ConfigError::new(
                         kw.line,
                         kw.col,
-                        format!("from: unknown server '{server_name}' in backend '{}'.", be.name),
+                        format!("{prefix}from: unknown server '{server_name}' in backend '{}'.", be.name),
                     )
                 })?;
             Ok(Some(cfg))
         }
-        other => Err(ConfigError::new(kw.line, kw.col, format!("invalid '{other}' value for 'from' keyword."))),
+        other => Err(ConfigError::new(kw.line, kw.col, format!("{prefix}invalid '{other}' value for 'from' keyword."))),
     }
 }
 
@@ -1565,7 +1574,7 @@ pub(crate) fn parse_default_server_in_section(
     default_server: &mut Option<DefaultServerConfig>,
     named_default_servers: &mut std::collections::HashMap<String, DefaultServerConfig>,
     servers: &[Server],
-    extras: &ServerExtras,
+    extras: &mut ServerExtras,
     others: (&[BackendSection], &[ListenSection]),
     tokens: &[Token],
     kw: &Token,
@@ -1578,6 +1587,22 @@ pub(crate) fn parse_default_server_in_section(
     } else {
         None
     };
+
+    // A named `default-server` is registered like a server name, so a later `server` with the
+    // same name is a duplicate (caught by `parse_server`). HAProxy only alerts — and does not
+    // create the named default-server — when a regular server already has that name, and the
+    // configuration still loads (src/server.c, `default-server name` handling).
+    if let Some(name) = &named {
+        if !named_default_servers.contains_key(name) && servers.iter().any(|s| s.id == name.as_str()) {
+            let line = extras.name_lines.get(name.as_str()).copied().unwrap_or(u32::try_from(kw.line).unwrap_or(u32::MAX));
+            warn::push_alert(
+                kw.line,
+                crate::ast::global::WarnStyle::At,
+                &format!("default-server name '{}' conflicts with server defined at line {}.", name, line),
+            );
+            return Ok(());
+        }
+    }
 
     // A positional `from` resets or copies the target before the settings are applied.
     let from_base: Option<Option<DefaultServerConfig>> = if tokens.get(i).is_some_and(|t| t.text == "from") {
@@ -1593,7 +1618,7 @@ pub(crate) fn parse_default_server_in_section(
             backends: others.0,
             listens: others.1,
         };
-        let base = resolve_from_value(value, &scope, kw)?;
+        let base = resolve_from_value("", value, &scope, kw)?;
         i += 2;
         if tokens.get(i).is_some_and(|t| t.text == "from") {
             return Err(ConfigError::new(kw.line, kw.col, "'from' keyword can only be specified once."));
@@ -1612,6 +1637,12 @@ pub(crate) fn parse_default_server_in_section(
             None => DefaultServerConfig::default(),
             Some(cfg) => cfg,
         };
+    }
+    // Record the named default-server's name (with its line) so the regular server duplicate
+    // check (`parse_server`) finds it; an existing entry (a regular server with the same name)
+    // is preserved.
+    if let Some(name) = &named {
+        extras.name_lines.entry(name.clone().into()).or_insert(u32::try_from(kw.line).unwrap_or(u32::MAX));
     }
     parse_default_server_settings(target, tokens, i, kw)?;
     Ok(())
