@@ -320,6 +320,9 @@ pub struct GlobalSection {
     /// `tune.pool-low-fd-ratio`: the percentage of `maxsock` in use past which a server keeps
     /// no more idle connections than it was seen to need (20 when unset).
     pub pool_low_fd_ratio: Option<u8>,
+    /// `tune.max-checks-per-thread`: at most this many health checks per thread at once
+    /// (`0`, the default, is no limit; `-1` is read with `atoi` into `u32::MAX`, so no limit).
+    pub max_checks_per_thread: Option<u32>,
     /// The `tune.vars.*` limits (T364 S5).
     pub vars_limits: VarsLimits,
     /// `tune.alcyon.h1-lowercase-headers on|off` (Alcyon-only, X5, D-E): `Some(true)` writes every
