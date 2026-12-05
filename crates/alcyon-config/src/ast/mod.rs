@@ -50,6 +50,9 @@ pub use ring::*;
 pub mod resolvers;
 pub use resolvers::*;
 
+pub mod crt_store;
+pub use crt_store::*;
+
 /// Full `HAProxy` configuration containing one or more proxy sections.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
@@ -77,6 +80,8 @@ pub struct Config {
     pub log_profiles: Vec<LogProfileSection>,
     /// `resolvers` sections, in the order written.
     pub resolvers: Vec<ResolversSection>,
+    /// `crt-store` sections, in the order written.
+    pub crt_stores: Vec<CrtStoreSection>,
     /// Every ACL and log-format sample expression in the proxy and defaults sections, in
     /// the order written. Empty for a configuration not built by the parser.
     pub sample_refs: Vec<SampleRef>,

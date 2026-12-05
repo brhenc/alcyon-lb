@@ -19,7 +19,7 @@
 use crate::client_verify::{BindClientVerifier, BindClientVerifyOpts};
 use crate::config::{
     cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, shared_key, spoken_versions, unix_now,
-    versions_between, wrong_tag, BackendTlsOptions, BindPlan, SESSION_CACHE_SIZE, SESSION_LIFETIME,
+    versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
 use crate::provider;
 use crate::resolver::AlcyonCertResolver;
@@ -226,13 +226,17 @@ pub struct BindTls {
     source: Option<BindConfig>,
     /// The same bind on the other provider, once a swap built it.
     other: std::sync::OnceLock<Arc<BindTls>>,
+    /// The `crt-store` this bind resolved its `crt @<store>/<name>` references against, so a
+    /// provider swap can rebuild the same references. `Arc`-shared with every bind of the same
+    /// config, so the loaded certificates are held once, not once per bind.
+    store_map: Arc<CrtStoreMap>,
 }
 
 impl BindTls {
     /// A bind of these parts, which a swap does not build again.
     #[must_use]
     pub fn from_parts(config: Arc<ServerConfig>, no_alpn: Arc<ServerConfig>, resolver: Arc<CertResolver>, provider: TlsCryptoProvider) -> Self {
-        Self { config, no_alpn, resolver, client_verifier: None, provider, source: None, other: std::sync::OnceLock::new() }
+        Self { config, no_alpn, resolver, client_verifier: None, provider, source: None, other: std::sync::OnceLock::new(), store_map: Arc::new(CrtStoreMap::new()) }
     }
 
     /// What a handshake starting now uses: this bind, or its build on the provider a swap made
@@ -254,7 +258,7 @@ impl provider::Rebuild for BindTls {
         let Some(source) = self.source.as_ref().filter(|_| p != self.provider && self.other.get().is_none()) else {
             return Ok(None);
         };
-        let built = Arc::new(build_bind(source, p).map_err(|e| format!("bind {} ssl: {e}", source.addr))?);
+        let built = Arc::new(build_bind(source, p, &self.store_map).map_err(|e| format!("bind {} ssl: {e}", source.addr))?);
         Ok(Some(Box::new(move || {
             let _ = self.other.set(built);
         })))
@@ -277,15 +281,48 @@ pub fn from_bind_config(bind: &BindConfig) -> Result<Arc<BindTls>, String> {
 /// # Errors
 /// As [`from_bind_config`].
 pub fn from_bind_config_with(bind: &BindConfig, kind: TlsCryptoProvider) -> Result<Arc<BindTls>, String> {
+    from_bind_config_with_stores(bind, kind, &empty_stores())
+}
+
+static EMPTY_STORES: std::sync::OnceLock<Arc<CrtStoreMap>> = std::sync::OnceLock::new();
+
+/// The empty `crt-store` for builds that have no `crt-store` sections (built in memory, or by
+/// callers that do not load stores).
+fn empty_stores() -> Arc<CrtStoreMap> {
+    EMPTY_STORES.get_or_init(|| Arc::new(CrtStoreMap::new())).clone()
+}
+
+/// [`from_bind_config_with`] that resolves `crt @<store>/<name>` references against the given
+/// `crt-store` (built once at config load, see [`crate::config::build_crt_store_map`]).
+///
+/// # Errors
+/// As [`from_bind_config_with`].
+pub fn from_bind_config_with_stores(
+    bind: &BindConfig,
+    kind: TlsCryptoProvider,
+    stores: &Arc<CrtStoreMap>,
+) -> Result<Arc<BindTls>, String> {
     type Cache = std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<BindTls>>>;
     static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    // Binds alike on two providers are two configurations.
-    let key = format!("{}\0{}", kind.name(), shared_key(bind).unwrap_or_default());
+    // Binds alike on two providers are two configurations. A store reference has no file to stat
+    // (so `shared_key` cannot see it), so each `crt` is folded into the key with a marker that
+    // distinguishes a store reference from a file path -- keeping two binds that name different
+    // store entries distinct, and a store reference distinct from a file of the same name.
+    let mut key = format!("{}\0{}", kind.name(), shared_key(bind).unwrap_or_default());
+    for crt in &bind.crt {
+        let part = if stores.get(crt).is_some() {
+            format!("s:{crt}")
+        } else {
+            format!("f:{crt}")
+        };
+        key.push_str(&part);
+        key.push('|');
+    }
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(live) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
         return Ok(live);
     }
-    let mut built = build_bind(bind, kind)?;
+    let mut built = build_bind(bind, kind, stores)?;
     built.source = Some(bind.clone());
     let built = Arc::new(built);
     cache.retain(|_, w| w.strong_count() > 0);
@@ -294,10 +331,12 @@ pub fn from_bind_config_with(bind: &BindConfig, kind: TlsCryptoProvider) -> Resu
     Ok(built)
 }
 
-fn build_bind(bind: &BindConfig, kind: TlsCryptoProvider) -> Result<BindTls, String> {
-    let plan = BindPlan::of(bind)?;
+fn build_bind(bind: &BindConfig, kind: TlsCryptoProvider, stores: &Arc<CrtStoreMap>) -> Result<BindTls, String> {
+    let plan = BindPlan::of(bind, stores)?;
     let v = plan.versions(bind)?;
-    build(&plan, kind, v.tls12, v.tls13)
+    let mut built = build(&plan, kind, v.tls12, v.tls13)?;
+    built.store_map = Arc::clone(stores);
+    Ok(built)
 }
 
 impl BindTls {

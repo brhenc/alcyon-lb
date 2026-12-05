@@ -65,6 +65,8 @@ pub(crate) enum CurrentSection {
     LogProfile(LogProfileSection),
     /// `resolvers <name>`.
     Resolvers(crate::ast::ResolversSection),
+    /// `crt-store [name]`.
+    CrtStore(crate::ast::CrtStoreSection),
 }
 
 impl CurrentSection {
@@ -94,6 +96,7 @@ pub(crate) mod server;
 pub(crate) use server::*;
 pub(crate) mod ring;
 pub(crate) mod resolvers;
+pub(crate) mod crt_store;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
 pub(crate) mod server_keywords;
@@ -186,6 +189,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut log_forwards: Vec<LogForwardSection> = Vec::new();
     let mut log_profiles: Vec<LogProfileSection> = Vec::new();
     let mut resolvers: Vec<crate::ast::ResolversSection> = Vec::new();
+    let mut crt_stores: Vec<crate::ast::CrtStoreSection> = Vec::new();
     let mut cur_section: Option<CurrentSection> = None;
     let mut sample_refs = Vec::new();
     // The proxy sections in the order written, and the explicit `id` of each, for the
@@ -222,6 +226,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 // HAProxy reads every `global` section into the same struct: a later one
@@ -241,6 +246,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 check_inheritance(Inheritor::Defaults, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
@@ -310,6 +316,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 check_inheritance(Inheritor::Listen, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
@@ -334,6 +341,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 check_inheritance(Inheritor::Frontend, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
@@ -358,6 +366,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 check_inheritance(Inheritor::Backend, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
@@ -387,6 +396,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 cur_section = Some(CurrentSection::Ring(ring::parse_ring_header(tokens, kw, &rings)?));
@@ -404,6 +414,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 cur_section = Some(CurrentSection::LogForward(ring::parse_log_forward_header(tokens, kw, &log_forwards)?));
@@ -421,6 +432,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 cur_section = Some(CurrentSection::LogProfile(logprofile::parse_log_profile_header(tokens, kw, &log_profiles)?));
@@ -438,9 +450,30 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 cur_section = Some(CurrentSection::Resolvers(resolvers::parse_resolvers_header(tokens, kw, &resolvers)?));
+            }
+            "crt-store" => {
+                flush_current_section(
+                    &mut cur_section,
+                    &mut global,
+                    &mut defaults,
+                    &mut named_defaults,
+                    &mut defaults_sections,
+                    &mut listens,
+                    &mut frontends,
+                    &mut backends,
+                    &mut rings,
+                    &mut log_forwards,
+                    &mut resolvers,
+                    &mut crt_stores,
+                    &mut log_profiles,
+                );
+                cur_section = Some(CurrentSection::CrtStore(
+                    crt_store::parse_crtstore_header(tokens, kw)?,
+                ));
             }
             "userlist" => {
                 flush_current_section(
@@ -455,6 +488,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 let Some(name) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
@@ -475,6 +509,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
                 );
                 if tokens.len() < 2 || tokens[1].text.is_empty() {
@@ -553,6 +588,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         &mut rings,
         &mut log_forwards,
         &mut resolvers,
+        &mut crt_stores,
         &mut log_profiles,
     );
 
@@ -623,6 +659,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         log_forwards,
         log_profiles,
         resolvers,
+        crt_stores,
         sample_refs,
         userlists,
         proxy_order,
@@ -1323,6 +1360,7 @@ pub(crate) fn flush_current_section(
     rings: &mut Vec<RingSection>,
     log_forwards: &mut Vec<LogForwardSection>,
     resolvers: &mut Vec<crate::ast::ResolversSection>,
+    crt_stores: &mut Vec<crate::ast::CrtStoreSection>,
     log_profiles: &mut Vec<LogProfileSection>,
 ) {
     if let Some(sec) = cur.take() {
@@ -1346,6 +1384,7 @@ pub(crate) fn flush_current_section(
             CurrentSection::LogForward(l) => log_forwards.push(l),
             CurrentSection::LogProfile(l) => log_profiles.push(l),
             CurrentSection::Resolvers(r) => resolvers.push(r),
+            CurrentSection::CrtStore(c) => crt_stores.push(c),
         }
     }
 }
@@ -1370,6 +1409,7 @@ pub(crate) fn parse_section_directive(
         CurrentSection::LogForward(l) => ring::parse_log_forward_directive(l, tokens, kw),
         CurrentSection::LogProfile(l) => logprofile::parse_log_profile_directive(l, tokens, kw),
         CurrentSection::Resolvers(r) => resolvers::parse_resolvers_directive(r, tokens, kw),
+        CurrentSection::CrtStore(c) => crt_store::parse_crtstore_directive(c, tokens, kw),
         CurrentSection::HttpErrors(_, table) => match kw.text.as_str() {
             "errorfile" => parse_errorfile_directive(table, tokens, kw),
             other => Err(ConfigError::new(

@@ -267,7 +267,7 @@ impl BindPlan {
         }
     }
 
-    pub(crate) fn of(bind: &BindConfig) -> Result<Self, String> {
+    pub(crate) fn of(bind: &BindConfig, stores: &CrtStoreMap) -> Result<Self, String> {
         // Advertise only what the runtime can actually serve.
         //
         // The default offer was `h2, http/1.1`, and curl duly negotiated h2 against
@@ -303,7 +303,13 @@ impl BindPlan {
         }
         let mut pairs = Vec::new();
         for crt_path_str in &bind.crt {
-            pairs.extend(load_certs_from_path(std::path::Path::new(crt_path_str))?);
+            // A `crt-store` entry is looked up by its reference (e.g. `@web/e`). A `crt` path
+            // with no matching store entry falls back to reading the file directly.
+            if let Some(entry) = stores.get(crt_path_str) {
+                pairs.push((entry.0.clone(), entry.1.clone_key(), entry.2.clone()));
+            } else {
+                pairs.extend(load_certs_from_path(std::path::Path::new(crt_path_str))?);
+            }
         }
         if pairs.is_empty() {
             return Err("No certificates loaded for bind".to_string());
@@ -458,6 +464,94 @@ pub fn load_cert_file(path: &std::path::Path) -> Result<(Vec<CertificateDer<'sta
     }
     
     Ok((certs, key))
+}
+
+/// Reads the certificates and (optionally) the private key out of one PEM file, without
+/// requiring the key to be present. The caller decides where the key comes from.
+fn read_pem_items(
+    path: &std::path::Path,
+) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))?;
+    let mut reader = std::io::BufReader::new(file);
+
+    // `certs` and `private_key` each skip the other kind of block; `private_key` recognizes
+    // every PEM key encoding (PKCS#1, PKCS#8, SEC1) and returns the first one found.
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .map(|c| c.map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let private_key = rustls_pemfile::private_key(&mut reader)
+        .map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e))?;
+
+    Ok((certs, private_key))
+}
+
+/// Loads a `crt-store` entry: a certificate file plus, optionally, a separate key file.
+///
+/// When a separate key file is given, the key is read from it; otherwise the key must be in
+/// the certificate file itself (the normal `crt` case).
+pub(crate) fn load_store_entry(
+    cert_path: &std::path::Path,
+    key_path: Option<&std::path::Path>,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf), String> {
+    let (certs, key_in_cert) = read_pem_items(cert_path)?;
+    let key = match key_path {
+        Some(k) => read_pem_items(k)?.1.ok_or_else(|| format!("No private key found in {}", k.display()))?,
+        None => key_in_cert.ok_or_else(|| format!("No private key found in {}", cert_path.display()))?,
+    };
+    if certs.is_empty() {
+        return Err(format!("No certificates found in {}", cert_path.display()));
+    }
+    Ok((certs, key, cert_path.to_path_buf()))
+}
+
+/// A loaded `crt-store`: the reference name (e.g. `@web/e`) mapped to its loaded certificate
+/// chain, private key, and the certificate path (for error messages).
+pub type CrtStoreMap = std::collections::HashMap<
+    String,
+    (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf),
+>;
+
+/// Joins a base directory with a path, the way `HAProxy`'s `path_base` does: an absolute path
+/// is kept as is, a relative one is prefixed with the base.
+fn resolve_path(base: Option<&str>, path: &str) -> std::path::PathBuf {
+    match base {
+        Some(base) if !path.starts_with('/') => std::path::PathBuf::from(base).join(path),
+        _ => std::path::PathBuf::from(path),
+    }
+}
+
+/// Loads every `crt-store` entry once, so a bind's `crt @<store>/<name>` can find the loaded
+/// certificate by its key instead of reading the file again.
+///
+/// Each entry's certificate and key are resolved against the section's `crt-base`/`key-base`
+/// (falling back to the global `crt-base` for the certificate), exactly as `HAProxy` does at
+/// store load.
+pub fn build_crt_store_map(
+    sections: &[alcyon_config::ast::CrtStoreSection],
+    global: &Option<alcyon_config::ast::GlobalSection>,
+) -> CrtStoreMap {
+    let mut map = std::collections::HashMap::new();
+    for section in sections {
+        let crt_base: Option<&str> = section
+            .crt_base
+            .as_deref()
+            .or_else(|| global.as_ref().and_then(|g| g.crt_base.as_deref()));
+        let key_base: Option<&str> = section.key_base.as_deref();
+        for entry in &section.entries {
+            let crt_path = resolve_path(crt_base, entry.crt.as_str());
+            let key_path = entry.key.as_ref().map(|k| resolve_path(key_base, k.as_str()));
+            // Load each entry once. A broken entry is left out of the map; a bind that
+            // references it then reports that the certificate cannot be read (matching the
+            // `unable to stat SSL certificate` message for a missing file).
+            match load_store_entry(&crt_path, key_path.as_deref()) {
+                Ok(t) => {
+                    map.insert(entry.store_key.clone(), t);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    map
 }
 
 /// A bounds-checked DER cursor.
