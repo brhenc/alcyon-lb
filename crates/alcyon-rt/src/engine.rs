@@ -5691,18 +5691,23 @@ fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarg
 pub fn validate_tls(config: &Config) -> io::Result<()> {
     crate::logfwd::check_debug_sinks(config)?;
     crate::crypto_provider::apply(config)?;
+    // Load the `crt-store` entries once, shared by every bind that references them.
+    let stores = std::sync::Arc::new(alcyon_tls::config::build_crt_store_map(
+        &config.crt_stores,
+        &config.global,
+    ).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
     for fe in &config.frontends {
         if fe.disabled {
             continue;
         }
         for bind in fe.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&fe.name, bind)?;
+            bind_tls_for(&fe.name, bind, &stores)?;
         }
     }
     // A `disabled` listen is checked too: `HAProxy` loads its certificates at parse time.
     for l in &config.listens {
         for bind in l.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&l.name, bind)?;
+            bind_tls_for(&l.name, bind, &stores)?;
         }
     }
     // Servers: `ca-file`, `crl-file` and `crt` are opened, and the `sni` expression
@@ -5738,6 +5743,7 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
 fn bind_tls_for(
     section: &str,
     bind: &alcyon_config::ast::BindConfig,
+    stores: &std::sync::Arc<alcyon_tls::config::CrtStoreMap>,
 ) -> io::Result<Option<Arc<alcyon_tls::tcp::BindTls>>> {
     if !bind.ssl {
         return Ok(None);
@@ -5752,7 +5758,7 @@ fn bind_tls_for(
             ),
         ));
     }
-    let cfg = alcyon_tls::tcp::from_bind_config(bind).map_err(|e| {
+    let cfg = alcyon_tls::tcp::from_bind_config_with_stores(bind, alcyon_tls::provider::active(), stores).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("'{section}': bind {} ssl: {e}", bind.display_addr()),
@@ -7105,6 +7111,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let mut quic_listeners: Vec<crate::quic_listener::QuicListener> = Vec::new();
         let mut listeners: Vec<crate::listener::Listener> = Vec::new();
         let mut proxy_idx = 0;
+        // Load the `crt-store` entries once, shared by every bind that references them.
+        let stores = std::sync::Arc::new(alcyon_tls::config::build_crt_store_map(
+            &config.crt_stores,
+            &config.global,
+        ).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
         for listen in &config.listens {
             if listen.disabled { continue; }
             // A section built in code with `addr` alone is one plaintext bind on it.
@@ -7133,11 +7144,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             };
             for (bind_idx, b) in binds.iter().enumerate() {
                 if b.quic {
-                    let tls = bind_tls_for(&listen.name, b)?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&listen.name, b, &stores)?.expect("QUIC requires TLS");
                     open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                     continue;
                 }
-                let tls = bind_tls_for(&listen.name, b)?;
+                let tls = bind_tls_for(&listen.name, b, &stores)?;
                 let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), listen.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), listen.maxconn);
                 let bound = if let Some(unix_path) = b.unix_path() {
                     vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
@@ -7186,10 +7197,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     if config.global.as_ref().and_then(|g| g.quic_listen) == Some(false) {
                         continue;
                     }
-                    let tls = bind_tls_for(&frontend.name, b)?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&frontend.name, b, &stores)?.expect("QUIC requires TLS");
                     open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
-                    let tls = bind_tls_for(&frontend.name, b)?;
+                    let tls = bind_tls_for(&frontend.name, b, &stores)?;
                     let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), frontend.maxconn);
                     let bound = if let Some(unix_path) = b.unix_path() {
                         vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
