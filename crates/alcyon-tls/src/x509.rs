@@ -131,6 +131,11 @@ pub fn key_alg_name(oid: &[u8]) -> &'static str {
     }
 }
 
+/// The decimal value of `d`, or `None` when a byte is not an ASCII digit.
+fn digits(d: &[u8]) -> Option<u32> {
+    d.iter().try_fold(0u32, |a, &b| b.is_ascii_digit().then(|| a * 10 + u32::from(b - b'0')))
+}
+
 /// `ASN1_TIME_print`: the date in OpenSSL's `Mon DD HH:MM:SS YYYY GMT` form, e.g.
 /// `Dec 19 09:31:12 2019 GMT`. `None` for a time that is not a `UTCTime` or
 /// `GeneralizedTime`.
@@ -147,13 +152,13 @@ pub fn asn1_time_text(time: (u8, &[u8])) -> Option<String> {
             if d.len() != 13 || d[12] != b'Z' {
                 return None;
             }
-            let yy: u32 = d[0..2].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
+            let yy = digits(&d[0..2])?;
             let year = if yy < 50 { 2000 + yy } else { 1900 + yy };
-            let month = d[2..4].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let day = d[4..6].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let hour = d[6..8].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let minute = d[8..10].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let second = d[10..12].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
+            let month = digits(&d[2..4])?;
+            let day = digits(&d[4..6])?;
+            let hour = digits(&d[6..8])?;
+            let minute = digits(&d[8..10])?;
+            let second = digits(&d[10..12])?;
             (year, month, day, hour, minute, second)
         }
         0x18 => {
@@ -161,12 +166,12 @@ pub fn asn1_time_text(time: (u8, &[u8])) -> Option<String> {
             if d.len() != 15 || d[14] != b'Z' {
                 return None;
             }
-            let year: u32 = d[0..4].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let month = d[4..6].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let day = d[6..8].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let hour = d[8..10].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let minute = d[10..12].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
-            let second = d[12..14].iter().fold(0, |a, b| a * 10 + (b - b'0') as u32);
+            let year = digits(&d[0..4])?;
+            let month = digits(&d[4..6])?;
+            let day = digits(&d[6..8])?;
+            let hour = digits(&d[8..10])?;
+            let minute = digits(&d[10..12])?;
+            let second = digits(&d[12..14])?;
             (year, month, day, hour, minute, second)
         }
         _ => return None,
@@ -621,6 +626,16 @@ mod tests {
         assert_eq!(asn1_time_text((0x19, b"330917162600Z")), None);
         assert_eq!(asn1_time_text((0x17, b"991317162600Z")), None); // month 13
         assert_eq!(asn1_time_text((0x17, b"990017162600Z")), None); // month 00
+    }
+
+    /// A byte that is not a digit is not a time: no underflow on `b - b'0'` (a panic in a debug
+    /// build, a wrapped number in a release one), and no colon or slash read as a digit.
+    #[test]
+    fn asn1_time_text_refuses_non_digits() {
+        assert_eq!(asn1_time_text((0x17, b"33 917162600Z")), None);
+        assert_eq!(asn1_time_text((0x17, b"3309171626:0Z")), None);
+        assert_eq!(asn1_time_text((0x18, b"2023/920162600Z")), None);
+        assert_eq!(asn1_time_text((0x18, b"2023092016260\xffZ")), None);
     }
 
     #[test]
