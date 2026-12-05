@@ -4491,7 +4491,17 @@ impl TcpSession {
                 self.htx_modified = false;
                 self.req_head_deferred = None;
                 let line = self.req.readable().split(|&b| b == b'\n').next().map_or(&[][..], <[u8]>::trim_ascii_end);
-                let ver = &line[line.len().saturating_sub(8)..];
+                // The version is the last field of the request line. The last 8 bytes are only
+                // it for a well-formed line; with `accept-unsafe-violations` an unknown version
+                // (`HTTP/1.10`, `FOO`) is shorter or longer, so read the field (a backwards scan
+                // that stops at the space before it) so `version_is_11` sees the whole token.
+                // Without the option every request line is well-formed, so the last 8 bytes are
+                // the version and the scan is not needed.
+                let ver = if self.accept_unsafe_request {
+                    memchr::memrchr(b' ', line).map_or(line, |i| &line[i + 1..])
+                } else {
+                    &line[line.len().saturating_sub(8)..]
+                };
                 // A chunked HTTP/1.0 request closes the connection after its response, whatever
                 // `Connection` says (`H1_MF_CONN_CLO`; measured on 3.5-dev8, T430 row 2).
                 let chunked10 = framing == txn::Framing::Chunked && !alcyon_proto::h1::version_is_11(ver);
