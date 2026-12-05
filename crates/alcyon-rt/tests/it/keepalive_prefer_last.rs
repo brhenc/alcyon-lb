@@ -129,17 +129,27 @@ fn bin() -> String {
 /// additional `defaults` lines. `auth` is the `www-authenticate` value for `GET /auth`
 /// (None in the non-A rows). Returns the world (proxy + backend counters).
 fn start(backend_lines: &str, defaults_lines: &str, auth: Option<&str>) -> World {
+    start_in(backend_lines, defaults_lines, auth, false)
+}
+
+/// [`start`]; `listen`: the lines go in one `listen` section instead of a frontend and a backend.
+fn start_in(backend_lines: &str, defaults_lines: &str, auth: Option<&str>, listen: bool) -> World {
     let fe = common::reserve_addr();
     let s1_addr = server("s1", auth);
     let s2_addr = server("s2", auth);
     let mut cfg = tempfile::NamedTempFile::new().expect("tmp");
+    let proxies = if listen {
+        "listen b\n  bind 127.0.0.1:{fe}\n"
+    } else {
+        "frontend f\n  bind 127.0.0.1:{fe}\n  default_backend b\nbackend b\n"
+    };
     std::io::Write::write_all(
         &mut cfg,
         format!(
-            "global\n  nbthread 1\ndefaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 1s\n  timeout queue 5s\n{defaults}\nfrontend f\n  bind 127.0.0.1:{fe}\n  default_backend b\nbackend b\n{bl}\n  server s1 127.0.0.1:{p1} maxconn 1\n  server s2 127.0.0.1:{p2} maxconn 1\n",
+            "global\n  nbthread 1\ndefaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 1s\n  timeout queue 5s\n{defaults}\n{proxies}{bl}\n  server s1 127.0.0.1:{p1} maxconn 1\n  server s2 127.0.0.1:{p2} maxconn 1\n",
+            proxies = proxies.replace("{fe}", &fe.port().to_string()),
             defaults = defaults_lines,
             bl = backend_lines,
-            fe = fe.port(),
             p1 = s1_addr.port(),
             p2 = s2_addr.port()
         )
@@ -626,4 +636,52 @@ fn h1() {
         seen.insert(r.2);
     }
     assert_eq!(seen.len(), 2, "H1: the URI hash picks both servers, got {seen:?}");
+}
+
+// ---------- The same B2 setup, the lines coming from `defaults` or a `listen` section ----------
+
+/// B2 with `option prefer-last-server` and `max-keep-alive-queue 0`'s sibling set in `defaults`.
+#[test]
+fn d1_defaults() {
+    let w = start("balance first\n    http-reuse never\n", "  option prefer-last-server\n", None);
+    let mut k = w.client();
+    let r1 = send_and_read(&mut k, FAST);
+    assert_eq!(r1.2, "s1", "D1: K1 -> s1, got {:?}", r1.2);
+    let mut c = w.client();
+    c.write_all(SLOW.as_bytes()).expect("write");
+    thread::sleep(Duration::from_millis(200));
+    let r2 = send_and_read(&mut k, FAST);
+    assert_eq!(r2.2, "s1", "D1: K2 -> s1 (inherited prefer-last), got {:?}", r2.2);
+    assert!(!at_once(r2.3), "D1: K2 queued");
+}
+
+/// B4 in a `listen` section: the limit 0 sends K to s2 at once.
+#[test]
+fn d2_listen_limit() {
+    let w = start_in("balance first\n  http-reuse never\n  option prefer-last-server\n  max-keep-alive-queue 0\n", "", None, true);
+    let mut k = w.client();
+    let r1 = send_and_read(&mut k, FAST);
+    assert_eq!(r1.2, "s1", "D2: K1 -> s1, got {:?}", r1.2);
+    let mut c = w.client();
+    c.write_all(SLOW.as_bytes()).expect("write");
+    thread::sleep(Duration::from_millis(200));
+    let r2 = send_and_read(&mut k, FAST);
+    assert_eq!(r2.2, "s2", "D2: K2 -> s2 (listen limit 0), got {:?}", r2.2);
+    assert!(at_once(r2.3), "D2: K2 at once");
+}
+
+/// B2 in a `listen` section: K queues on s1.
+#[test]
+fn d3_listen_prefer() {
+    let w = start_in("balance first\n  http-reuse never\n  option prefer-last-server\n", "", None, true);
+    let mut k = w.client();
+    let r1 = send_and_read(&mut k, FAST);
+    assert_eq!(r1.2, "s1", "D3: K1 -> s1, got {:?}", r1.2);
+    let mut c = w.client();
+    c.write_all(SLOW.as_bytes()).expect("write");
+    thread::sleep(Duration::from_millis(200));
+    let r2 = send_and_read(&mut k, FAST);
+    assert_eq!(r2.2, "s1", "D3: K2 -> s1 (listen prefer-last), got {:?}", r2.2);
+    assert_eq!(r2.1, 1, "D3: K2 on K's own connection");
+    assert!(!at_once(r2.3), "D3: K2 queued");
 }

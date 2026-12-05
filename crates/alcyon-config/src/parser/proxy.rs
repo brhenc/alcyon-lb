@@ -124,6 +124,8 @@ pub(crate) fn parse_listen_header(
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         persist: defaults.is_some_and(|d| d.persist),
         checkcache: defaults.is_some_and(|d| d.checkcache),
+        prefer_last_server: defaults.is_some_and(|d| d.prefer_last_server),
+        max_keep_alive_queue: defaults.and_then(|d| d.max_keep_alive_queue),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
@@ -485,6 +487,7 @@ pub(crate) fn parse_listen_directive(
         "srvtimeout" => parse_srvtimeout(kw),
         "timeout" => parse_timeout_directive(&mut proxy.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => parse_retries(&mut proxy.retries, tokens, kw),
+        "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut proxy.max_keep_alive_queue, tokens, kw),
         "load-server-state-from-file" => {
             proxy.load_server_state = super::server_state::parse_load(tokens, kw)?;
             Ok(())
@@ -1512,6 +1515,7 @@ pub(crate) fn parse_option_listen(
         "httpclose" => proxy.http_mode = HttpMode::Close,
         "persist" => proxy.persist = true,
         "checkcache" => proxy.checkcache = true,
+        "prefer-last-server" => proxy.prefer_last_server = true,
         "http-keep-alive" => proxy.http_mode = HttpMode::KeepAlive,
         "dontlognull" => proxy.dontlognull = true,
         "socket-stats" => proxy.socket_stats = true,
@@ -1703,6 +1707,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("httpclose") if proxy.http_mode == HttpMode::Close => proxy.http_mode = HttpMode::KeepAlive,
         Some("persist") => proxy.persist = false,
         Some("checkcache") => proxy.checkcache = false,
+        Some("prefer-last-server") => proxy.prefer_last_server = false,
         Some("dontlognull") => proxy.dontlognull = false,
         Some("socket-stats") => proxy.socket_stats = false,
         Some("http-ignore-probes") => proxy.http_ignore_probes = false,

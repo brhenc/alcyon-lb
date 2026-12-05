@@ -658,6 +658,10 @@ pub struct ListenSection {
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,
+    /// `option prefer-last-server`: see [`BackendSection::prefer_last_server`].
+    pub prefer_last_server: bool,
+    /// `max-keep-alive-queue <n>`: see [`BackendSection::max_keep_alive_queue`].
+    pub max_keep_alive_queue: Option<i32>,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
     /// `option socket-stats`: the listeners of the section that sets it count for themselves
@@ -939,6 +943,8 @@ impl Default for ListenSection {
             http_mode: HttpMode::KeepAlive,
             persist: false,
             checkcache: false,
+            prefer_last_server: false,
+            max_keep_alive_queue: None,
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,

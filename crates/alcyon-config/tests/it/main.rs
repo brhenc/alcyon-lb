@@ -55,6 +55,7 @@ mod master_worker_keyword;
 mod log_format_config;
 mod log_tag_sample;
 mod m1_scope_refusals;
+mod max_keep_alive_queue;
 mod no_memory_trimming;
 mod zero_buffers;
 mod zero_on_free;
