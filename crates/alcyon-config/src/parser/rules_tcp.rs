@@ -393,10 +393,7 @@ fn parse_tcp_res_content_at(
             TcpReqContentAction::Accept => TcpResAction::Accept,
             TcpReqContentAction::Reject => TcpResAction::Reject,
             TcpReqContentAction::SilentDrop => TcpResAction::SilentDrop,
-            // The TTL would be dropped: refused (HAProxy takes it here too).
-            TcpReqContentAction::SilentDropTtl(_) => {
-                return Err(ConfigError::new(at.line, at.col, "'tcp-response content silent-drop rst-ttl' is not implemented"))
-            }
+            TcpReqContentAction::SilentDropTtl(ttl) => TcpResAction::SilentDropTtl(ttl),
             TcpReqContentAction::SetVar { var_name, expr } => TcpResAction::SetVar { var_name, expr },
             TcpReqContentAction::SetVarFmt { var_name, fmt } => TcpResAction::SetVarFmt { var_name, fmt },
             TcpReqContentAction::UnsetVar { var_name } => TcpResAction::UnsetVar { var_name },

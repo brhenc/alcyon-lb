@@ -124,6 +124,8 @@ pub enum TcpResAction {
     Accept,
     Reject,
     SilentDrop,
+    /// `silent-drop rst-ttl <1-255>`: the RST is sent with that TTL (`SilentDrop` is a TTL of 1).
+    SilentDropTtl(u8),
     /// Reset the server connection and close the client side at once; the response bytes the
     /// rule saw are not forwarded but are still counted (`%B`, `bout`). Final: later
     /// `tcp-response content` rules do not run.

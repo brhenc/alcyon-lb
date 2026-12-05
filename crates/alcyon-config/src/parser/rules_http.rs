@@ -268,16 +268,6 @@ fn parse_set_nice_arg(list: &str, tokens: &[Token], act_token: &Token) -> Result
     Ok((nice as i16, expect_cond_in(list, tokens, 3, act_token)?))
 }
 
-/// `silent-drop rst-ttl <ttl>` sends the RST with that TTL. The http-response form is not
-/// implemented (it is a header marker, not an action), so it is refused rather than accepted
-/// and ignored.
-fn refuse_rst_ttl(list: &str, tokens: &[Token]) -> Result<(), ConfigError> {
-    match tokens.get(2) {
-        Some(t) if t.text == "rst-ttl" => Err(ConfigError::new(t.line, t.col, format!("'{list} silent-drop rst-ttl' is not implemented"))),
-        _ => Ok(()),
-    }
-}
-
 /// The optional `rst-ttl <1-255>` of a `silent-drop` rule, `tokens[at]` on: the TTL and the
 /// index of the token after it, or `None` when the option is absent. The messages are those
 /// of `HAProxy` 3.5 (`parse_rst_ttl`/`strl2uic` in `src/tcp_act.c`).
@@ -1505,13 +1495,10 @@ fn parse_http_res_rule_at(
             line: 0,
         });
     } else if act_str == "silent-drop" {
-        refuse_rst_ttl("http-response", tokens)?;
-        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
-        rules.push(HttpResRule {
-            action: HttpResAction::SetHeader { name: "\0silent-drop".to_string(), fmt: String::new() },
-            cond,
-            line: 0,
-        });
+        let ttl = parse_rst_ttl(tokens, 2)?;
+        let cond = expect_cond_in("http-response", tokens, ttl.map_or(2, |t| t.1), act_token)?;
+        let action = ttl.map_or(HttpResAction::SilentDrop, |t| HttpResAction::SilentDropTtl(t.0));
+        rules.push(HttpResRule { action, cond, line: 0 });
     } else if act_str == "allow" {
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
         rules.push(HttpResRule {
