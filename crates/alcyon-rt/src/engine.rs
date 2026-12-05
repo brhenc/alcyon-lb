@@ -21359,14 +21359,21 @@ fn apply_send_name_header(
     let Some(s_idx) = s_idx else { return };
     let Some(srv_name) = proxies[be_idx].srv_set().name_at(s_idx) else { return };
     // The head is in the request buffer (HTTP/1): inject in place, removing the existing
-    // copies. The byte adjustment is the net change in the buffer's readable length. For
-    // HTTP/2 the head is kept in the HTX and written at the send, after the pick, so it is
-    // not handled here.
+    // copies. The byte adjustment is the net change in the buffer's readable length. A head
+    // held back for an h2 server (`req_head_deferred`) is still its HTX, written at the send:
+    // the header is set there. An h2 server's codec takes the head from the HTX when there is
+    // one, so for it the HTX gets the header too.
+    let h2 = proxies[be_idx].ids.server_pool(s_idx).h2;
     let s = &mut entry.sess;
     if s.req_head_deferred.is_none() {
         let old_len = s.req.len();
         s.req.inject_http_header(name, srv_name);
         bump_req_out(s, s.req.len() as i64 - old_len as i64);
+        if h2 {
+            let _ = s.with_htx_mut(|htx| htx.set_header(name, srv_name));
+        }
+    } else {
+        set_req_header(s, name, srv_name);
     }
 }
 

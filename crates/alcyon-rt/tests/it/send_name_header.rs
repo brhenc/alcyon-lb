@@ -501,3 +501,37 @@ fn load_time() {
         "missing the frontend warning in:\n{out}"
     );
 }
+
+/// h2: a server spoken to in HTTP/2, with a head a rule edited. Once the server connection is
+/// up, such a head is held back and written as HTTP/2 blocks at the send; the header must be in
+/// it too. The server is a second proxy that answers with the count and value of `x-srv` it got.
+/// Two requests on one client connection: the second goes over the server connection the first
+/// opened.
+#[test]
+fn h2_server_with_an_edited_head() {
+    let back_addr = common::reserve_addr();
+    let _back = spawn(
+        format!(
+            "defaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\n\
+             frontend b\n  bind {back_addr} proto h2\n  \
+             http-request return status 200 hdr x-got \"%[req.fhdr_cnt(x-srv)]:%[req.hdr(x-srv)]\"\n"
+        ),
+        back_addr,
+    );
+    let fe = common::reserve_addr();
+    let p = spawn(
+        format!(
+            "defaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\n\
+             frontend f\n  bind {fe}\n  http-request set-header x-edit 1\n  default_backend b\n\
+             backend b\n  http-send-name-header x-srv\n  server s1 {back_addr} proto h2\n"
+        ),
+        fe,
+    );
+    let mut c = TcpStream::connect(p.fe).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+    for i in 0..2 {
+        let rsp = String::from_utf8_lossy(&send_request(&mut c, "/", &[("x-srv", "client")], "keep-alive")).into_owned();
+        assert!(rsp.starts_with("HTTP/1.1 200"), "request {i}: {rsp:?}");
+        assert!(rsp.to_ascii_lowercase().contains("x-got: 1:s1\r\n"), "request {i}: {rsp:?}");
+    }
+}
