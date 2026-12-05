@@ -224,6 +224,42 @@ pub(crate) fn parse_set_log_level_arg(
     Ok((level, cond))
 }
 
+/// The argument of `set-*-tos`/`set-*-mark` (`tcp_parse_set_tos`, `tcp_parse_set_mark`): an
+/// integer (decimal or `0x` hex), or a sample expression. The expression is validated the way
+/// the other expression arguments are, so an unknown fetch method is refused at load; the
+/// integer is always accepted (including negatives and out-of-32-bit values, which are
+/// clamped/`& 0xff` later by the kernel, as in HAProxy).
+fn parse_tos_mark_arg(
+    list: &str,
+    tokens: &[Token],
+    act_token: &Token,
+    tcp_trailing: bool,
+) -> Result<(String, Option<AclCondition>), ConfigError> {
+    let act_idx = tokens.iter().position(|t| t.text == act_token.text).unwrap_or(0);
+    let act = act_token.text.clone();
+    let bad = || {
+        ConfigError::new(
+            act_token.line,
+            act_token.col,
+            format!("error detected in {list} while parsing '{list} {act}' rule : expects an argument."),
+        )
+    };
+    let arg = tokens.get(act_idx + 1).filter(|t| !matches!(t.text.as_str(), "" | "if" | "unless"));
+    let expr = match arg {
+        Some(a) => a.text.clone(),
+        None => return Err(bad()),
+    };
+    // The argument is an integer (decimal or `0x` hex) or a sample expression; it is validated
+    // by `alcyon_rt::rule_exprs::validate_config` (which refuses an unknown fetch method and
+    // the expression-section mismatches), so nothing more is checked here.
+    let cond = if tcp_trailing {
+        super::parse_rule_condition(tokens, act_idx + 2).map(|(_, cond)| cond)?
+    } else {
+        expect_cond_in(list, tokens, act_idx + 2, act_token)?
+    };
+    Ok((expr, cond))
+}
+
 /// The leading number of a word, the way `atoi` (`src/tools.c`) reads one: over whitespace,
 /// a sign, then digits; what follows the digits is ignored, and a word with no number is 0.
 fn atoi_word(text: &str) -> i32 {
@@ -981,6 +1017,36 @@ fn parse_http_req_rule_at(
             cond,
             line: 0,
         });
+    } else if act_str == "set-fc-tos" || act_str == "set-tos" {
+        // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
+        let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
+        rules.push(HttpReqRule {
+            action: HttpReqAction::SetFcTos { expr },
+            cond,
+            line: 0,
+        });
+    } else if act_str == "set-bc-tos" {
+        let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
+        rules.push(HttpReqRule {
+            action: HttpReqAction::SetBcTos { expr },
+            cond,
+            line: 0,
+        });
+    } else if act_str == "set-fc-mark" || act_str == "set-mark" {
+        // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
+        let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
+        rules.push(HttpReqRule {
+            action: HttpReqAction::SetFcMark { expr },
+            cond,
+            line: 0,
+        });
+    } else if act_str == "set-bc-mark" {
+        let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
+        rules.push(HttpReqRule {
+            action: HttpReqAction::SetBcMark { expr },
+            cond,
+            line: 0,
+        });
     } else if act_str == "set-priority-class" || act_str == "set-priority-offset" {
         let (expr, cond) = parse_one_expr_and_cond(tokens, act_token)?;
         let action = if act_str == "set-priority-class" {
@@ -1604,6 +1670,22 @@ fn parse_http_res_rule_at(
     } else if act_str == "set-nice" {
         let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token)?;
         rules.push(HttpResRule { action: HttpResAction::SetNice(nice), cond, line: 0 });
+    } else if act_str == "set-fc-tos" || act_str == "set-tos" {
+        // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
+        let (expr, cond) = parse_tos_mark_arg("http-response", tokens, act_token, false)?;
+        rules.push(HttpResRule {
+            action: HttpResAction::SetFcTos { expr },
+            cond,
+            line: 0,
+        });
+    } else if act_str == "set-fc-mark" || act_str == "set-mark" {
+        // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
+        let (expr, cond) = parse_tos_mark_arg("http-response", tokens, act_token, false)?;
+        rules.push(HttpResRule {
+            action: HttpResAction::SetFcMark { expr },
+            cond,
+            line: 0,
+        });
     } else if act_str == "set-timeout" {
         // `parse_http_set_timeout` (src/http_act.c), shared with `http-request`. Which side
         // the proxy has is checked by the caller, which knows the section

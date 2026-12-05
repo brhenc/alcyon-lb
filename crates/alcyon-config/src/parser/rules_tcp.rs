@@ -75,6 +75,30 @@ pub(crate) fn parse_tcp_req_connection(
             let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
             rules.push(TcpReqConnRule { action: TcpReqConnAction::SetDst { expr }, cond });
         }
+        "set-fc-tos" | "set-tos" => {
+            // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
+            let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+            if expr.is_empty() {
+                return Err(ConfigError::new(
+                    act_tok.line,
+                    act_tok.col,
+                    "expects an argument",
+                ));
+            }
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::SetFcTos { expr }, cond });
+        }
+        "set-fc-mark" | "set-mark" => {
+            // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
+            let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+            if expr.is_empty() {
+                return Err(ConfigError::new(
+                    act_tok.line,
+                    act_tok.col,
+                    "expects an argument",
+                ));
+            }
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::SetFcMark { expr }, cond });
+        }
         "expect-proxy" => {
             // HAProxy: only `layer4`, then `if`/`unless` or nothing.
             let arg = tokens.get(3).map_or("", |t| t.text.as_str());
@@ -245,6 +269,30 @@ pub(crate) fn parse_tcp_req_session(
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetDst { expr }, cond });
             }
+            "set-fc-tos" | "set-tos" => {
+                // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
+                let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+                if expr.is_empty() {
+                    return Err(ConfigError::new(
+                        act_tok.line,
+                        act_tok.col,
+                        "expects an argument",
+                    ));
+                }
+                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetFcTos { expr }, cond });
+            }
+            "set-fc-mark" | "set-mark" => {
+                // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
+                let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+                if expr.is_empty() {
+                    return Err(ConfigError::new(
+                        act_tok.line,
+                        act_tok.col,
+                        "expects an argument",
+                    ));
+                }
+                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetFcMark { expr }, cond });
+            }
             "expect-proxy" => {
                 return Err(ConfigError::new(
                     act_tok.line,
@@ -372,8 +420,7 @@ fn parse_tcp_res_content_at(
     let name = act.split('(').next().unwrap_or(act);
     if matches!(
         name,
-        "send-spoe-group" | "set-nice" | "set-vars-from-map"
-            | "set-fc-mark" | "set-fc-tos" | "set-mark" | "set-tos" | "set-bandwidth-limit"
+        "send-spoe-group" | "set-nice" | "set-vars-from-map" | "set-bandwidth-limit"
     ) {
         return Err(ConfigError::new(at.line, at.col, format!("'tcp-response content {name}' is not implemented")));
     }
@@ -402,6 +449,16 @@ fn parse_tcp_res_content_at(
             TcpReqContentAction::UnsetVar { var_name } => TcpResAction::UnsetVar { var_name },
             TcpReqContentAction::SetLogLevel(level) => TcpResAction::SetLogLevel(level),
             TcpReqContentAction::DoLog => TcpResAction::DoLog,
+            TcpReqContentAction::SetFcTos { expr } => TcpResAction::SetFcTos { expr },
+            TcpReqContentAction::SetFcMark { expr } => TcpResAction::SetFcMark { expr },
+            // The bc actions apply to the connection to the server; they make no sense on the
+            // response path, so they are refused (HAProxy refuses them here too).
+            TcpReqContentAction::SetBcTos { .. } => {
+                return Err(ConfigError::new(at.line, at.col, "'tcp-response content set-bc-tos' is not supported"))
+            }
+            TcpReqContentAction::SetBcMark { .. } => {
+                return Err(ConfigError::new(at.line, at.col, "'tcp-response content set-bc-mark' is not supported"))
+            }
             // The stick-counter actions run on the response side too, on the tracked entries
             // (`tcp-request content track-sc* src`), with the expression samples the response
             // (`SMP_OPT_DIR_RES` in `action_set_gpt`, src/stick_table.c).
@@ -553,6 +610,36 @@ fn parse_tcp_req_content_at(
             "set-dst" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 rules.push(TcpReqContentRule { action: TcpReqContentAction::SetDst { expr }, cond, line: 0 });
+            }
+            "set-fc-tos" | "set-tos" => {
+                // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
+                let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+                if expr.is_empty() {
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
+                }
+                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetFcTos { expr }, cond, line: 0 });
+            }
+            "set-fc-mark" | "set-mark" => {
+                // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
+                let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+                if expr.is_empty() {
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
+                }
+                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetFcMark { expr }, cond, line: 0 });
+            }
+            "set-bc-tos" => {
+                let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+                if expr.is_empty() {
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
+                }
+                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetBcTos { expr }, cond, line: 0 });
+            }
+            "set-bc-mark" => {
+                let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+                if expr.is_empty() {
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
+                }
+                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetBcMark { expr }, cond, line: 0 });
             }
             "capture" => {
                 // `tcp_parse_capture`: `capture <sample> len <n>`, the length is mandatory.

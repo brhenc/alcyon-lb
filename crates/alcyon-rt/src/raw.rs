@@ -15,6 +15,24 @@ use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+/// Set the `IP_TOS` option on `fd` (`HAProxy`'s `conn_set_tos`/`sock_set_tos`, i.e. `set-fc-tos`/
+/// `set-bc-tos`): `IP_TOS` for an IPv4 socket, `IPV6_TCLASS` for an IPv6 one; a socket whose
+/// family is unknown (`addr` is `None`) is left alone. `HAProxy` passes the value to the kernel
+/// unmodified: it clears the two ECN bits and, for `IP_TOS`, keeps the low eight bits. A failed
+/// `setsockopt` is ignored, as `HAProxy` does. `fd` is the raw socket descriptor.
+pub fn set_tos(fd: i32, addr: Option<SocketAddr>, tos: i32) {
+    if let Some(a) = addr {
+        alcyon_mmsg::set_tos(fd, a.is_ipv6(), tos);
+    }
+}
+
+/// Set the `SO_MARK` option on `fd` (`HAProxy`'s `conn_set_mark`/`sock_set_mark`, i.e.
+/// `set-fc-mark`/`set-bc-mark`). Without `CAP_NET_ADMIN` the kernel refuses it (`EPERM`); a
+/// refused `setsockopt` is ignored, as `HAProxy` does. `fd` is the raw socket descriptor.
+pub fn set_mark(fd: i32, mark: i32) {
+    alcyon_mmsg::set_mark(fd, mark);
+}
+
 /// Outcome of a transport read or write.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Io {

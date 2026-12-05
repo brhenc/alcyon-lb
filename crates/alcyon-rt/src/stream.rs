@@ -46,6 +46,33 @@ pub struct Stream {
     /// What `http-request set-timeout` set for the stream in progress; `None` until a rule
     /// sets one, so a stream that sets none allocates nothing.
     pub timeouts_set: Option<Box<TimeoutsSet>>,
+    /// What `set-bc-tos`/`set-bc-mark` set for the server connection, applied when that
+    /// connection is created (`HAProxy`'s `strm->bc_tos`/`bc_mark` and their flags). `None`
+    /// until a rule sets one, so a stream that sets none allocates nothing. The value is set
+    /// per request and applied only on a fresh connect, so a connection reused from the idle
+    /// pool keeps the value it was created with.
+    pub bc_opts: Option<Box<BcOpts>>,
+}
+
+/// The values `set-bc-tos`/`set-bc-mark` set for the server connection, held in the stream's
+/// `bc_opts` box. `None` for each means the rule never set it, so it is not applied on a
+/// fresh connect (matching `HAProxy`'s `SF_BC_TOS`/`SF_BC_MARK`).
+#[derive(Debug)]
+pub struct BcOpts {
+    pub tos: Option<i32>,
+    pub mark: Option<i32>,
+}
+
+/// Store a `set-bc-tos` value in the stream's `bc_opts`, allocating the box only on first use.
+/// The value is kept for the connection's lifetime (a connection reused from the idle pool keeps
+/// the value it was created with), matching `HAProxy`'s `SF_BC_TOS`.
+pub fn store_bc_tos(bc_opts: &mut Option<Box<BcOpts>>, tos: i32) {
+    bc_opts.get_or_insert_with(|| Box::new(BcOpts { tos: None, mark: None })).tos = Some(tos);
+}
+
+/// Store a `set-bc-mark` value in the stream's `bc_opts`, allocating the box only on first use.
+pub fn store_bc_mark(bc_opts: &mut Option<Box<BcOpts>>, mark: i32) {
+    bc_opts.get_or_insert_with(|| Box::new(BcOpts { tos: None, mark: None })).mark = Some(mark);
 }
 
 impl Stream {
@@ -59,6 +86,7 @@ impl Stream {
             vars: alcyon_sample::VarStore::new(),
             stick_stores: Vec::new(),
             timeouts_set: None,
+            bc_opts: None,
         }
     }
 

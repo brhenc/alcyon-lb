@@ -37,7 +37,6 @@ use alcyon_stick_table::StickKey;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::time::Instant;
 
 /// Why a connection that was to carry a PROXY header did not get one past the parser:
 /// `HAProxy`'s `CO_ER_PRX_*` codes, with the texts of `conn_err_code_str`.
@@ -1346,7 +1345,7 @@ pub struct TcpSession {
     /// The PROXY header the server connection opened with, if any: a later request reuses
     /// that connection only if it would send the same one.
     pub send_proxy_header: Vec<u8>,
-    pub created_at: Instant,
+    pub created_at: u64,
     /// Output still to go into `rep`: the overflow of a local reply, or a Prometheus scrape
     /// produced chunk by chunk (`crate::promex::pump`). One pointer for both, so that only
     /// the sessions that have one pay for it.
@@ -1901,7 +1900,7 @@ impl TcpSession {
         c.stick_acct_in = owner.stick_acct_in;
         c.stick_out_pending = std::mem::take(&mut owner.stick_out_pending);
         owner.stick_acct_in = owner.stick_acct_in.max(owner.strm.log.bytes_in_at_start);
-        c.created_at = crate::txnlog::loop_now();
+        c.created_at = crate::txnlog::created_at_ns();
         // The `tcp-request content` rules the owner armed for the next request run on this
         // one (`end_txn` armed them for the next request of the connection).
         let tcp_done = owner.flags.replace(sess_flags::TCP_INSPECT_DONE, true);
@@ -2141,7 +2140,7 @@ impl TcpSession {
         res_inspect.reset(&RES_INSPECT_POOL);
         // `Stream::reset` but the log, which is the connection's next one, copied when the
         // next stream starts (`h2_child_init`), and the timeouts, the connection's then.
-        let crate::stream::Stream { txn, log: _, vars, stick_stores, timeouts_set } = strm;
+        let crate::stream::Stream { txn, log: _, vars, stick_stores, timeouts_set, .. } = strm;
         *txn = None;
         vars.clear_txn();
         vars.clear_scope(alcyon_sample::VarScope::Sess);
@@ -2352,7 +2351,7 @@ impl TcpSession {
             proxy_info: None,
             server_addr: None,
             send_proxy_header: Vec::new(),
-            created_at: crate::txnlog::loop_now(),
+            created_at: crate::txnlog::created_at_ns(),
             bufsize: crate::buf::get_bufsize(),
             maxrewrite: 1024,
             pending_resp: None,

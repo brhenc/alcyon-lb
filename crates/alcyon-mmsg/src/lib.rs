@@ -630,6 +630,36 @@ pub fn get_tcp_info(fd: i32) -> Option<libc::tcp_info> {
     Some(info)
 }
 
+/// Set `IP_TOS` (an IPv4 socket) or `IPV6_TCLASS` (an IPv6 one) on `fd`: `HAProxy`'s
+/// `sock_set_tos()`, for `set-fc-tos`/`set-bc-tos`. The value goes to the kernel as an `int`
+/// (it keeps the low eight bits and clears the ECN bits). A refused call is ignored, as
+/// `HAProxy` does. The fd is a plain integer for the reason given at [`get_tcp_info`]: the
+/// kernel answers `EBADF`/`ENOTSOCK` for one that is not an open socket.
+pub fn set_tos(fd: i32, ipv6: bool, tos: i32) {
+    let (level, opt) = if ipv6 { (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) } else { (libc::IPPROTO_IP, libc::IP_TOS) };
+    set_int_opt(fd, level, opt, tos);
+}
+
+/// Set `SO_MARK` on `fd`: `HAProxy`'s `sock_set_mark()`, for `set-fc-mark`/`set-bc-mark`.
+/// The kernel refuses it (`EPERM`) without `CAP_NET_ADMIN`; a refused call is ignored, as
+/// `HAProxy` does.
+pub fn set_mark(fd: i32, mark: i32) {
+    set_int_opt(fd, libc::SOL_SOCKET, libc::SO_MARK, mark);
+}
+
+fn set_int_opt(fd: i32, level: libc::c_int, opt: libc::c_int, val: libc::c_int) {
+    // SAFETY: `val` is a live `c_int` and `len` is its size; `setsockopt` only reads it.
+    let _ = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            (&raw const val).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

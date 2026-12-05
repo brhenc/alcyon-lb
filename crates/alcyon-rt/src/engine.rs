@@ -1452,6 +1452,25 @@ fn attach_server_to(
     // set on the freshly connected socket, so a connection later reused from the idle pool
     // keeps them.
     set_tcp_keepalive(&proxies[be_idx], &srv_fd, true);
+    // `set-bc-tos`/`set-bc-mark` (src/tcp_act.c, `tcp_action_set_bc_tos`/`_mark`): the values are
+    // stored on the stream by the rules and applied on the freshly connected socket, so a
+    // connection later reused from the idle pool keeps them (`HAProxy`'s `SF_BC_TOS`/`SF_BC_MARK`,
+    // applied in `make_server_connection`).
+    if let Some(bc) = &sess.strm.bc_opts {
+        if let Some(tos) = bc.tos {
+            // The server socket's own family picks the option, not the client's: an IPv6
+            // client may be relayed to an IPv4 server.
+            let local = match rustix::net::getsockname(&srv_fd) {
+                Ok(rustix::net::SocketAddrAny::V4(a)) => Some(SocketAddr::V4(a)),
+                Ok(rustix::net::SocketAddrAny::V6(a)) => Some(SocketAddr::V6(a)),
+                _ => None,
+            };
+            raw::set_tos(srv_fd.as_raw_fd(), local, tos);
+        }
+        if let Some(mark) = bc.mark {
+            raw::set_mark(srv_fd.as_raw_fd(), mark);
+        }
+    }
     let tls = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i)));
     // `proto h2`: h2 from the first byte, over TLS whatever ALPN selects (T540).
     let h2 = s_idx.is_some_and(|i| proxies.get(be_idx).is_some_and(|p| p.ids.server_pool(i).h2));
@@ -7740,7 +7759,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let exp = timers.iter().copied().filter(|t| t.is_set()).reduce(Tick::earliest);
             out.push(SessSnap {
                 id: crate::mailbox::sess_id(wid, idx),
-                created: s.created_at,
+                created: crate::txnlog::created_at_from_ns(s.created_at),
                 since: if http { s.strm.log.first_byte.unwrap_or(s.strm.log.start) } else { s.strm.log.start },
                 // The listener's protocol in HAProxy; a stream here is TCP or UNIX.
                 proto: if s.flags.has(sess_flags::CLI_UNIX) {
@@ -9882,6 +9901,20 @@ fn eval_tcp_req_conn_rules(
                     emit_tcp_req_conn_do_log(proxy, *emit, client_addr, server_addr, unix_luid, &mut ctx);
                 }
             }
+            alcyon_config::TcpReqConnAction::SetFcTos { expr } | alcyon_config::TcpReqConnAction::SetTos { expr } => {
+                if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx()) {
+                    if let Some(fd) = client_fd {
+                        raw::set_tos(fd, peer_addr, tos);
+                    }
+                }
+            }
+            alcyon_config::TcpReqConnAction::SetFcMark { expr } | alcyon_config::TcpReqConnAction::SetMark { expr } => {
+                if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx()) {
+                    if let Some(fd) = client_fd {
+                        raw::set_mark(fd, mark);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -10086,6 +10119,20 @@ fn eval_tcp_req_session_rules(
             alcyon_config::TcpReqSessionAction::DoLog => {
                 if let Some(emit) = step_emit {
                     emit_tcp_req_sess_do_log(proxy, *emit, sess, &mut ctx);
+                }
+            }
+            alcyon_config::TcpReqSessionAction::SetFcTos { expr } | alcyon_config::TcpReqSessionAction::SetTos { expr } => {
+                if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &SampleContext::live(&ctx, &*sess)) {
+                    if let Some(fd) = sess.fc_tcp_fd() {
+                        raw::set_tos(fd, sess.client_addr, tos);
+                    }
+                }
+            }
+            alcyon_config::TcpReqSessionAction::SetFcMark { expr } | alcyon_config::TcpReqSessionAction::SetMark { expr } => {
+                if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &SampleContext::live(&ctx, &*sess)) {
+                    if let Some(fd) = sess.fc_tcp_fd() {
+                        raw::set_mark(fd, mark);
+                    }
                 }
             }
             _ => {}
@@ -10398,6 +10445,30 @@ fn eval_tcp_req_content_rules(
                 // The stream's log level from the next line on (`s->logs.level`).
                 sess.strm.log.log_level = *level;
             }
+            alcyon_config::TcpReqContentAction::SetFcTos { expr } | alcyon_config::TcpReqContentAction::SetTos { expr } => {
+                if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx()) {
+                    if let Some(fd) = sess.fc_tcp_fd() {
+                        raw::set_tos(fd, sess.client_addr, tos);
+                    }
+                }
+            }
+            alcyon_config::TcpReqContentAction::SetBcTos { expr } => {
+                if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx()) {
+                    crate::stream::store_bc_tos(&mut sess.strm.bc_opts, tos);
+                }
+            }
+            alcyon_config::TcpReqContentAction::SetFcMark { expr } | alcyon_config::TcpReqContentAction::SetMark { expr } => {
+                if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx()) {
+                    if let Some(fd) = sess.fc_tcp_fd() {
+                        raw::set_mark(fd, mark);
+                    }
+                }
+            }
+            alcyon_config::TcpReqContentAction::SetBcMark { expr } => {
+                if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx()) {
+                    crate::stream::store_bc_mark(&mut sess.strm.bc_opts, mark);
+                }
+            }
             _ => {}
         }
     }
@@ -10589,6 +10660,23 @@ fn eval_tcp_res_content_rules(
             alcyon_config::TcpResAction::ScSetGpt { idx, sc, expr } => {
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx);
                 sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
+            }
+            // `set-fc-tos`/`set-fc-mark` (and the deprecated `set-tos`/`set-mark`): the
+            // client connection, applied when the response passes; the value is set on the
+            // client socket and nothing is kept on the stream.
+            alcyon_config::TcpResAction::SetFcTos { expr } | alcyon_config::TcpResAction::SetTos { expr } => {
+                if let Some(fd) = sess.fc_tcp_fd() {
+                    if let Some(val) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx) {
+                        raw::set_tos(fd, sess.client_addr, val as i32);
+                    }
+                }
+            }
+            alcyon_config::TcpResAction::SetFcMark { expr } | alcyon_config::TcpResAction::SetMark { expr } => {
+                if let Some(fd) = sess.fc_tcp_fd() {
+                    if let Some(val) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx) {
+                        raw::set_mark(fd, val as i32);
+                    }
+                }
             }
         }
     }
@@ -16292,6 +16380,22 @@ impl EngineDispatcher<'_> {
                         let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, tcp_ctx);
                         sc_gpc_rule(proxies, &entry.sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
                     }
+                    // `set-fc-tos`/`set-fc-mark` (and the deprecated `set-tos`/`set-mark`): the
+                    // client connection, applied when the response passes; nothing is kept.
+                    alcyon_config::TcpResAction::SetFcTos { expr } | alcyon_config::TcpResAction::SetTos { expr } => {
+                        if let Some(fd) = tcp_ctx.phase.fc_tcp_fd {
+                            if let Some(val) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, tcp_ctx) {
+                                raw::set_tos(fd, entry.sess.client_addr, val as i32);
+                            }
+                        }
+                    }
+                    alcyon_config::TcpResAction::SetFcMark { expr } | alcyon_config::TcpResAction::SetMark { expr } => {
+                        if let Some(fd) = tcp_ctx.phase.fc_tcp_fd {
+                            if let Some(val) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, tcp_ctx) {
+                                raw::set_mark(fd, val as i32);
+                            }
+                        }
+                    }
                 }
             }
             false
@@ -17802,6 +17906,30 @@ impl EngineDispatcher<'_> {
                     alcyon_config::HttpReqAction::SetSrcPort { expr: _ } => {
                         if let Some(port) = eval_port_expr(rc.expr.as_ref(), registry, &make_ctx!(sess)) {
                             sess.client_addr = Some(with_port(sess.client_addr, port));
+                        }
+                    }
+                    alcyon_config::HttpReqAction::SetFcTos { expr } | alcyon_config::HttpReqAction::SetTos { expr } => {
+                        if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
+                            if let Some(fd) = sess.fc_tcp_fd() {
+                                raw::set_tos(fd, sess.client_addr, tos);
+                            }
+                        }
+                    }
+                    alcyon_config::HttpReqAction::SetBcTos { expr } => {
+                        if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
+                            crate::stream::store_bc_tos(&mut sess.strm.bc_opts, tos);
+                        }
+                    }
+                    alcyon_config::HttpReqAction::SetFcMark { expr } | alcyon_config::HttpReqAction::SetMark { expr } => {
+                        if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
+                            if let Some(fd) = sess.fc_tcp_fd() {
+                                raw::set_mark(fd, mark);
+                            }
+                        }
+                    }
+                    alcyon_config::HttpReqAction::SetBcMark { expr } => {
+                        if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
+                            crate::stream::store_bc_mark(&mut sess.strm.bc_opts, mark);
                         }
                     }
                     alcyon_config::HttpReqAction::SetPriorityClass { .. } | alcyon_config::HttpReqAction::SetPriorityOffset { .. } => {
@@ -19592,6 +19720,32 @@ pub(crate) fn resolve_gpt0_val(
     0
 }
 
+/// The value of a `set-*-tos`/`set-*-mark` rule (and the deprecated `set-tos`/`set-mark`),
+/// as `HAProxy`'s `tcp_parse_set_tos`/`tcp_parse_set_mark` and `extract_int_from_rule`
+/// produce it: an integer read with `strtol` in base 0 (decimal or `0x` hex), or the sample
+/// expression's value as a signed integer. `None` where the expression yields nothing that is
+/// an integer (a missing header, `str(abc)`): `HAProxy` then sets nothing.
+fn resolve_tos_mark_val(
+    expr_str: &str,
+    compiled: Option<&Expr>,
+    registry: &Registry,
+    ctx: &SampleContext,
+) -> Option<i32> {
+    let trimmed = expr_str.trim().trim_matches('"').trim_matches('\'');
+    if let Some(n) = crate::rule_exprs::parse_int_const(trimmed) {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(n as i32);
+    }
+    let smp = compiled?.eval_sample(registry, ctx)?;
+    match alcyon_sample::cast::cast(smp, alcyon_sample::SampleType::Sint) {
+        Some(Sample::Sint(n)) => {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(n as i32)
+        }
+        _ => None,
+    }
+}
+
 /// The stick-table key `expr` stands for, converted to the type of the table `table`
 /// that will hold it ([`alcyon_stick_table::StickTable::coerce_key`]); `None` where the
 /// expression yields nothing to track, or something the table's key type cannot be made
@@ -21256,6 +21410,11 @@ enum ResRule<'a> {
     /// `track-sc<n> <expr> [table <name>]`: bind slot `n` where it is free; the key expression,
     /// compiled, and the table's name.
     TrackSc(u8, Option<&'a Expr>, Option<&'a str>),
+    /// `set-fc-tos <n|expr>` / `set-tos`: set the client connection's `IP_TOS` when the response
+    /// is served; the expression is resolved to an integer, as for `http-request`.
+    SetFcTos(&'a str, Option<&'a Expr>),
+    /// `set-fc-mark <n|expr>` / `set-mark`: set the client connection's `SO_MARK`.
+    SetFcMark(&'a str, Option<&'a Expr>),
 }
 
 /// The `at_least` a [`ResWait`] check is called with for a `pause` rule: its `time_ms` is
@@ -21284,6 +21443,12 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
+            alcyon_config::HttpResAction::SetFcTos { expr } | alcyon_config::HttpResAction::SetTos { expr } => {
+                return ResRule::SetFcTos(expr, rc.expr.as_ref())
+            }
+            alcyon_config::HttpResAction::SetFcMark { expr } | alcyon_config::HttpResAction::SetMark { expr } => {
+                return ResRule::SetFcMark(expr, rc.expr.as_ref())
+            }
             alcyon_config::HttpResAction::SetTimeout { timeout_type, timeout_val } => {
                 return ResRule::SetTimeout(timeout_type.as_str(), timeout_val.as_str(), rc.expr.as_ref())
             }
@@ -22121,6 +22286,28 @@ fn run_res_rules_in<'a>(
                 // The caller sets the task's nice once the list is done; nothing in the
                 // list reads it, so the order does not show.
                 PENDING_NICE.set(Some(n));
+                continue;
+            }
+            ResRule::SetFcTos(raw, expr) => {
+                // `http-response set-fc-tos` (and the deprecated `set-tos`): set the client
+                // connection's `IP_TOS` when the response is served. The value is resolved to
+                // an integer; nothing is kept on the stream, and a refused `setsockopt` is
+                // ignored (no error to the client).
+                if let Some(fd) = ctx.phase.fc_tcp_fd {
+                    if let Some(val) = resolve_tos_mark_val(raw, expr, registry, ctx) {
+                        raw::set_tos(fd, ctx.phase.client_addr, val as i32);
+                    }
+                }
+                continue;
+            }
+            ResRule::SetFcMark(raw, expr) => {
+                // `http-response set-fc-mark` (and the deprecated `set-mark`): set the client
+                // connection's `SO_MARK`.
+                if let Some(fd) = ctx.phase.fc_tcp_fd {
+                    if let Some(val) = resolve_tos_mark_val(raw, expr, registry, ctx) {
+                        raw::set_mark(fd, val as i32);
+                    }
+                }
                 continue;
             }
             ResRule::SetTimeout(timeout_type, timeout_val, expr) => {

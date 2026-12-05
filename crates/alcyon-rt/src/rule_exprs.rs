@@ -392,6 +392,38 @@ fn check_int_or_expr(value: &str, registry: &Registry) -> Result<(), String> {
     check_sample_expr(v, registry)
 }
 
+/// A base-0 integer (decimal, `0x` hex, `0b` binary, or leading-`0` octal) that consumes the
+/// whole trimmed string. `HAProxy` reads the `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/`set-bc-mark`
+/// value with `strtol(arg, base 0)` (`tcp_parse_set_tos`/`tcp_parse_set_mark`), so `0xffffffff`
+/// and `0x100000000` load even though they are not decimal (row 23 of the oracle).
+pub(crate) fn parse_int_const(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (neg, digits) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let n = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()?
+    } else if let Some(bin) = digits.strip_prefix("0b").or_else(|| digits.strip_prefix("0B")) {
+        i64::from_str_radix(bin, 2).ok()?
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        i64::from_str_radix(&digits[1..], 8).ok()?
+    } else {
+        digits.parse::<i64>().ok()?
+    };
+    Some(if neg { -n } else { n })
+}
+
+/// The actions whose value is an integer or expression read with `strtol(base 0)`; `HAProxy`
+/// reports the action name, not the expression, as the "fetch method" in their scope errors.
+fn is_tos_mark_action(action: &str) -> bool {
+    matches!(action, "set-fc-tos" | "set-bc-tos" | "set-fc-mark" | "set-bc-mark" | "set-tos" | "set-mark")
+}
+
 /// The expressions one rule carries, with the action keyword `HAProxy` names in its error.
 type Exprs<'a> = Vec<(String, &'a str, bool)>;
 
@@ -420,6 +452,12 @@ fn http_req(a: &HttpReqAction) -> Exprs<'_> {
         HttpReqAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         HttpReqAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         HttpReqAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        HttpReqAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        HttpReqAction::SetBcTos { expr } => vec![("set-bc-tos".into(), expr, true)],
+        HttpReqAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        HttpReqAction::SetBcMark { expr } => vec![("set-bc-mark".into(), expr, true)],
+        HttpReqAction::SetTos { expr } => vec![("set-tos".into(), expr, true)],
+        HttpReqAction::SetMark { expr } => vec![("set-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -448,6 +486,8 @@ fn http_res(a: &HttpResAction) -> Exprs<'_> {
         HttpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         HttpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         HttpResAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        HttpResAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        HttpResAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -467,6 +507,8 @@ fn tcp_conn(a: &TcpReqConnAction) -> Exprs<'_> {
         TcpReqConnAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
         TcpReqConnAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],
         TcpReqConnAction::SetDst { expr } => vec![("set-dst".into(), expr, false)],
+        TcpReqConnAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpReqConnAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -482,6 +524,8 @@ fn tcp_session(a: &TcpReqSessionAction) -> Exprs<'_> {
         TcpReqSessionAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         TcpReqSessionAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         TcpReqSessionAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        TcpReqSessionAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpReqSessionAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -499,6 +543,12 @@ fn tcp_content(a: &TcpReqContentAction) -> Exprs<'_> {
         TcpReqContentAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         TcpReqContentAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         TcpReqContentAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        TcpReqContentAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpReqContentAction::SetBcTos { expr } => vec![("set-bc-tos".into(), expr, true)],
+        TcpReqContentAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        TcpReqContentAction::SetBcMark { expr } => vec![("set-bc-mark".into(), expr, true)],
+        TcpReqContentAction::SetTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpReqContentAction::SetMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -510,6 +560,10 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
         TcpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         TcpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         TcpResAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        TcpResAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpResAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        TcpResAction::SetTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpResAction::SetMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         TcpResAction::Accept
         | TcpResAction::Reject
         | TcpResAction::SilentDrop
@@ -550,18 +604,29 @@ impl Section<'_> {
         ];
         for (kw, rules) in &lists {
             for (action, expr, int_ok) in rules.iter().flatten() {
-                let res = if *int_ok {
-                    check_int_or_expr(expr, registry)
-                } else {
-                    check_sample_expr(expr, registry)
-                }
-                .and_then(|()| {
-                    if *int_ok && expr.trim().trim_start_matches(['-', '+']).bytes().all(|b| b.is_ascii_digit()) {
-                        Ok(())
+                // The `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/`set-bc-mark` value (and the
+                // deprecated `set-tos`/`set-mark`) is an integer read in base 0 or an
+                // expression; the other integer-able actions read a decimal integer only.
+                let is_int = if *int_ok {
+                    if is_tos_mark_action(action) {
+                        parse_int_const(expr).is_some()
                     } else {
-                        check_expr(config, registry, self.at, expr, false)
+                        let digits = expr.trim().strip_prefix(['-', '+']).unwrap_or(expr.trim());
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
                     }
-                });
+                } else {
+                    false
+                };
+                let res = if is_int {
+                    Ok(())
+                } else {
+                    (if *int_ok {
+                        check_int_or_expr(expr, registry)
+                    } else {
+                        check_sample_expr(expr, registry)
+                    })
+                    .and_then(|()| check_expr(config, registry, self.at, expr, false))
+                };
                 res.map_err(|e| {
                     // `parse_http_pause` reports any expression it cannot parse by its first
                     // character.
@@ -608,7 +673,18 @@ impl Section<'_> {
                     _ => request_part(fetch, true), // "tcp-response content", the last of the seven
                 };
                 if let Some(part) = part {
-                    let name = if action.starts_with("set-var(") {
+                    // `set-var` names itself, and so do `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/
+                    // `set-bc-mark` (and their deprecated `set-tos`/`set-mark`): the value is an
+                    // integer or expression, and `HAProxy` reports the action, not the
+                    // expression, as the "fetch method" (`tcp_parse_set_tos`/`set_mark`).
+                    let name = if action.starts_with("set-var(")
+                        || action == "set-fc-tos"
+                        || action == "set-bc-tos"
+                        || action == "set-fc-mark"
+                        || action == "set-bc-mark"
+                        || action == "set-tos"
+                        || action == "set-mark"
+                    {
                         action.as_str()
                     } else {
                         split_top_level(expr.trim(), char::is_whitespace).into_iter().next().unwrap_or("")
