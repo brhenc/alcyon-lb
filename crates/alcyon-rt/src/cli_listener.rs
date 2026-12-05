@@ -75,6 +75,10 @@ impl CliListener {
             Self::Tcp(l) => CliStream::Tcp(l.accept()?.0),
         };
         s.set_nonblocking(true)?;
+        // The stats socket is accepted by `HAProxy` through the same client path (`session_accept_fd`),
+        // so it gets the client `tune.*` options too; `TCP_NOTSENT_LOWAT` is IPv4/IPv6 only.
+        let fd = s.as_fd();
+        crate::tune::apply_client_tuning(&fd, self.is_tcp());
         Ok(s)
     }
 

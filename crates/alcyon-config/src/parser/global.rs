@@ -956,6 +956,44 @@ pub(crate) fn parse_global_directive(
             global.bufsize_large = Some(rounded);
             Ok(())
         }
+        // `tune.{rcvbuf,sndbuf,notsent-lowat}.{client,server}`: HAProxy sets one socket option
+        // on every TCP connection of that side (`session.c` for the client side, `proto_tcp.c`
+        // for the server side) -- `SO_RCVBUF`/`SO_SNDBUF` on each accepted client connection and
+        // on each connection to a server (before `connect()`), plus `TCP_NOTSENT_LOWAT` on the
+        // same connections (IPv4/IPv6 only). `0` means "not set" (no option applied). The size is
+        // parsed with `parse_size_ui`, so it accepts a trailing `k`/`m`/`g` multiplier. A second
+        // specification only warns and keeps the first value, but only when the first value was
+        // non-zero (`if (global.tune.client_rcvbuf != 0)`).
+        "tune.rcvbuf.client" | "tune.sndbuf.client" | "tune.notsent-lowat.client"
+        | "tune.rcvbuf.server" | "tune.sndbuf.server" | "tune.notsent-lowat.server" => {
+            let slot = match kw.text.as_str() {
+                "tune.rcvbuf.client" => &mut global.rcvbuf_client,
+                "tune.sndbuf.client" => &mut global.sndbuf_client,
+                "tune.notsent-lowat.client" => &mut global.notsent_lowat_client,
+                "tune.rcvbuf.server" => &mut global.rcvbuf_server,
+                "tune.sndbuf.server" => &mut global.sndbuf_server,
+                _ => &mut global.notsent_lowat_server,
+            };
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' expects an integer argument.", kw.text),
+                ));
+            };
+            let v = parse_tune_size(&arg.text, &kw.text, arg.line, arg.col)?;
+            if slot.is_some_and(|cur| cur != 0) {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: format!("'{}' already specified. Continuing.", kw.text),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
+            }
+            *slot = Some(v);
+            Ok(())
+        }
         // `h2_parse_max_concurrent_streams` (mux_h2.c): `atoi` (text is 0, a long wraps to int),
         // negative refused; 0 means "the other level" (fe -> global) at run time. Reaches
         // the data path as the SETTINGS value and the cap on the connection's streams
@@ -2572,6 +2610,50 @@ fn parse_renice(word: &str) -> Option<i32> {
     // `word` is a single whitespace-delimited token, so an optional sign followed by digits and
     // nothing else parses exactly as strtol would.
     word.parse().ok()
+}
+
+/// A size as HAProxy's `parse_size_ui` (src/tools.c:3030) reads it for the `tune.*` buffer
+/// keywords: a run of digits followed by at most one `k`/`m`/`g` multiplier, with an overflow
+/// check. Returns the value, or an error reporting the unexpected text the way HAProxy does:
+/// `unexpected '<text>' after size passed to '<name>'`.
+fn parse_tune_size(text: &str, name: &str, line: usize, col: usize) -> Result<usize, ConfigError> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        // Not a digit: HAProxy reports the whole token as unexpected.
+        return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", text, name)));
+    }
+    let mut value: usize = 0;
+    for &c in &b[..i] {
+        let d = (c - b'0') as usize;
+        value = match value.checked_mul(10).and_then(|v| v.checked_add(d)) {
+            Some(v) => v,
+            None => return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[i..], name))),
+        };
+    }
+    if i < b.len() {
+        let shift = match b[i] {
+            b'K' | b'k' => 10,
+            b'M' | b'm' => 20,
+            b'G' | b'g' => 30,
+            _ => return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[i..], name))),
+        };
+        // Overflow test: `value << shift` must stay within `usize`. An explicit comparison is
+        // used (rather than `checked_shl`) so the check does not depend on the shifting not
+        // wrapping.
+        if value > usize::MAX >> shift {
+            return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[i..], name)));
+        }
+        value = value << shift;
+        // A suffix must be the last character; anything after it is unexpected.
+        if i + 1 != b.len() {
+            return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[i + 1..], name)));
+        }
+    }
+    Ok(value)
 }
 
 enum TimeMsErr {

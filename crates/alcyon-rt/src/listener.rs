@@ -578,6 +578,9 @@ impl Listener {
                 // initial window, e.g. 64 KB) stalls ~40 ms on Nagle + the client's delayed
                 // ACK (T185). Failure is ignored: UNIX sockets have no such option.
                 let _ = net::sockopt::set_tcp_nodelay(&fd, true);
+                // `tune.{rcvbuf,sndbuf,notsent-lowat}.client`: socket options set on every
+                // accepted client connection (session_accept_fd). No-op when none are set.
+                crate::tune::apply_client_tuning(&fd, true);
                 Ok(Some((fd, peer)))
             }
             // Two distinct meanings, one response.
@@ -606,7 +609,13 @@ impl Listener {
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         ) {
             Ok(fd) if crate::globalconn::past_maxsock(fd.as_raw_fd()) => Err(Errno::MFILE.into()),
-            Ok(fd) => Ok(Some(fd)),
+            Ok(fd) => {
+                // `tune.{rcvbuf,sndbuf}.client`: socket options set on every accepted client
+                // connection (session_accept_fd). `TCP_NOTSENT_LOWAT` is IPv4/IPv6 only, so it
+                // is skipped for UNIX sockets. No-op when none are set.
+                crate::tune::apply_client_tuning(&fd, false);
+                Ok(Some(fd))
+            }
             Err(Errno::AGAIN | Errno::CONNABORTED | Errno::INTR) => Ok(None),
             Err(e) => Err(e.into()),
         }

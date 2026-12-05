@@ -60,6 +60,7 @@ pub mod proxy;
 pub mod proxy_state;
 pub mod srvlog;
 pub mod track;
+pub mod tune;
 pub mod server_state;
 pub mod txn;
 pub mod probe;
