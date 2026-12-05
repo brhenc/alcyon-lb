@@ -449,6 +449,13 @@ pub struct GlobalSection {
     /// Which HTTP/2 decoding errors get a log line (`tune.h2.log-errors`): `None` (unset,
     /// the default is `stream`), `connection` (only the connection errors), `none` (no error).
     pub h2_log_errors: Option<H2LogErrors>,
+    /// HTTP/1 frontend glitch threshold (`tune.h1.fe.glitches-threshold`). Default: 0 (disabled).
+    /// Stored as `u16`: the threshold only needs to compare against the per-connection glitch
+    /// count (itself a `u16`), so a value above `u16::MAX` is capped at `u16::MAX` at parse time.
+    pub h1_fe_glitches_threshold: Option<u16>,
+    /// HTTP/1 backend glitch threshold (`tune.h1.be.glitches-threshold`). Default: 0 (disabled).
+    /// See `h1_fe_glitches_threshold` for the `u16` storage note.
+    pub h1_be_glitches_threshold: Option<u16>,
     /// Global maximum connection limit.
     pub maxconn: Option<u32>,
     /// `maxconnrate`: the per-process connection rate ceiling per second (`global.cps_lim`).

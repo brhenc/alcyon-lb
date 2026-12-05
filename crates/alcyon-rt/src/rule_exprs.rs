@@ -59,44 +59,19 @@ fn leading_name(s: &str) -> &str {
     &s[..end]
 }
 
-fn bind_is_h2_only(b: &alcyon_config::ast::BindConfig) -> bool {
-    b.proto.as_deref() == Some("h2")
-        || (b.ssl && !b.alpn.is_empty() && b.alpn.iter().all(|a| a == "h2"))
-}
-
 /// Rule 5: the client connection view (`FrontConnState`) reaches only `http-request` and
 /// `http-response` rules, so `fc_glitches` and `fc_settings_streams_limit` are refused under
 /// any other `directive` (`tcp-request`, `use_backend`, a log format, `http-after-response`),
-/// where they would answer nothing. Alcyon also counts no HTTP/1 glitches, so `fc_glitches`
-/// is refused on a frontend or listen section whose binds can accept HTTP/1.
-pub fn check_fc_glitches(config: &Config, section: SectionKind, proxy: Option<&str>, directive: &str, fetch: &str) -> Result<(), String> {
+/// where they would answer nothing. `fc_glitches` is answered on every protocol (HTTP/1, HTTP/2
+/// and HTTP/3), so the HTTP/1 part of the old refusal is gone.
+pub fn check_fc_glitches(_config: &Config, _section: SectionKind, _proxy: Option<&str>, directive: &str, fetch: &str) -> Result<(), String> {
     if !matches!(fetch, "fc_glitches" | "fc_settings_streams_limit") {
         return Ok(());
     }
     if !matches!(directive, "http-request" | "http-response") {
         return Err(format!("'{fetch}' : not implemented in Alcyon (Alcyon reads the client connection only in 'http-request' and 'http-response' rules)"));
     }
-    if fetch != "fc_glitches" {
-        return Ok(());
-    }
-    let h2_only = match (section, proxy) {
-        (SectionKind::Frontend, Some(name)) => config
-            .frontends
-            .iter()
-            .find(|f| f.name == name)
-            .is_some_and(|f| !f.binds.is_empty() && f.binds.iter().all(bind_is_h2_only)),
-        (SectionKind::Listen, Some(name)) => config
-            .listens
-            .iter()
-            .find(|l| l.name == name)
-            .is_some_and(|l| !l.binds.is_empty() && l.binds.iter().all(bind_is_h2_only)),
-        _ => return Ok(()),
-    };
-    if h2_only {
-        Ok(())
-    } else {
-        Err("'fc_glitches' : not implemented in Alcyon (Alcyon counts no HTTP/1 glitches; requires 'proto h2' on bind)".to_string())
-    }
+    Ok(())
 }
 
 /// The `fc_*` TCP_INFO fetches on a QUIC frontend. `HAProxy` answers `fc_rtt`,

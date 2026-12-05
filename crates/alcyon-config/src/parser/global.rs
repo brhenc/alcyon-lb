@@ -1062,6 +1062,26 @@ pub(crate) fn parse_global_directive(
             global.h2_log_errors = Some(v);
             Ok(())
         }
+        // `cfg_parse_h1_glitches_threshold` (src/mux_h1.c): one argument, `atoi`, and a
+        // negative value is refused. `abc` reads as 0, so it is no limit (T281).
+        "tune.h1.fe.glitches-threshold" | "tune.h1.be.glitches-threshold" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            let n = tokens.get(1).map_or(0, |t| c_atoi(&t.text));
+            if n < 0 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects a positive numeric value.", kw.text)));
+            }
+            // The threshold only needs to compare against the per-connection glitch count (a
+            // `u16`), so a value above `u16::MAX` is capped at `u16::MAX`.
+            let capped = if n >= u16::MAX as i64 { u16::MAX } else { n as u16 };
+            if kw.text == "tune.h1.fe.glitches-threshold" {
+                global.h1_fe_glitches_threshold = Some(capped);
+            } else {
+                global.h1_be_glitches_threshold = Some(capped);
+            }
+            Ok(())
+        }
         "tune.glitches.kill.cpu-usage" => {
             Err(ConfigError::new(
                 kw.line,
