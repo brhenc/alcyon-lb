@@ -307,6 +307,13 @@ pub struct GlobalSection {
     /// default (`HAProxy`'s `MAX_ACCEPT`, 4; Alcyon: no limit, `docs/differences.md`). The
     /// first one set stays (`HAProxy` warns on a second and continues).
     pub maxaccept: Option<i32>,
+    /// `tune.renice.startup <v>`: the nice value applied while the configuration is parsed
+    /// (`setpriority`, `PRIO_PROCESS`); `-20` to `19` inclusive. `None` when unset.
+    pub renice_startup: Option<i32>,
+    /// `tune.renice.runtime <v>`: the nice value applied once after parsing, before the
+    /// workers start (`setpriority`, `PRIO_PROCESS`); `-20` to `19` inclusive. `None` when
+    /// unset.
+    pub renice_runtime: Option<i32>,
     /// `tune.idle-pool.shared off`: each worker takes only the idle server connections it
     /// released itself (the default, `on` or `full`, lets it take another worker's).
     pub idle_pool_unshared: bool,

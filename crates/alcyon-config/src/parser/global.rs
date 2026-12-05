@@ -431,6 +431,34 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        "tune.renice.startup" | "tune.renice.runtime" => {
+            // `cfg_parse_tune_renice` (src/cfgparse-global.c): `too_many_args(1)`, then
+            // `strtol(args[1], &stop, 10)`; the whole word must parse and lie in -20..=19, and
+            // a missing word is read as 0. Only the value is stored here; `startup` is applied
+            // while parsing and `runtime` after parsing, both in `alcyon.rs` before the worker
+            // threads start.
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            match parse_renice(word) {
+                Some(p) if p < -20 || p > 19 => {
+                    return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' only supports values between -20 and 19 inclusive (was given {word})")));
+                }
+                Some(p) => {
+                    if name == "tune.renice.startup" {
+                        global.renice_startup = Some(p);
+                    } else {
+                        global.renice_runtime = Some(p);
+                    }
+                    Ok(())
+                }
+                None => {
+                    return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' only supports values between -20 and 19 inclusive (was given {word})")));
+                }
+            }
+        }
         "tune.vars.global-max-size"
         | "tune.vars.proc-max-size"
         | "tune.vars.sess-max-size"
@@ -1905,6 +1933,18 @@ fn c_atoi(s: &str) -> i64 {
     };
     let n = digits.bytes().take_while(u8::is_ascii_digit).fold(0i64, |a, d| a.saturating_mul(10).saturating_add(i64::from(d - b'0')));
     i64::from((if neg { -n } else { n }) as i32)
+}
+
+/// A nice value the way `cfg_parse_tune_renice` (src/cfgparse-global.c) reads it:
+/// `strtol(args[1], &stop, 10)` -- an optional sign, then digits, with no remainder. An
+/// empty word is `0`. Returns `None` when the word does not fully parse as a decimal integer.
+fn parse_renice(word: &str) -> Option<i32> {
+    if word.is_empty() {
+        return Some(0);
+    }
+    // `word` is a single whitespace-delimited token, so an optional sign followed by digits and
+    // nothing else parses exactly as strtol would.
+    word.parse().ok()
 }
 
 enum TimeMsErr {
