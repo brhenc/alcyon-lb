@@ -413,6 +413,10 @@ pub enum HttpResAction {
         lf_string: Option<String>,
         error_page: Option<ErrorPageSource>,
     },
+    /// `silent-drop`: the client is not told (no FIN, an RST that does not reach it).
+    SilentDrop,
+    /// `silent-drop rst-ttl <1-255>`: the RST is sent with that TTL (`SilentDrop` is a TTL of 1).
+    SilentDropTtl(u8),
     /// `do-log`: send the stream's log line for the `http-res` step, with no argument.
     DoLog,
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`].

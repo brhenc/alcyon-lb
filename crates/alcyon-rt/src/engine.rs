@@ -10824,6 +10824,10 @@ fn eval_tcp_res_content_rules(
                 note_last_rule(sess, rule.line);
                 return ContentEvalResult::SilentDrop(0);
             }
+            alcyon_config::TcpResAction::SilentDropTtl(ttl) => {
+                note_last_rule(sess, rule.line);
+                return ContentEvalResult::SilentDrop(*ttl);
+            }
             // Final, like `accept`: the analyzer is done and later rules do not run. The
             // server-side close is performed by the caller (Step 3.45), which sees the
             // `Close` result the same way it sees `Reject`.
@@ -16520,6 +16524,8 @@ impl EngineDispatcher<'_> {
         // `tcp-response content reject`: the response is dropped and the client connection
         // closed with nothing sent, as HAProxy does -- not answered with a 502.
         let mut rejected = false;
+        // The TTL of the RST a `tcp-response content silent-drop rst-ttl <n>` asked for.
+        let mut rejected_ttl: Option<u8> = None;
         // Where a `wait-for-body` holds the response: the list and the rule, and until when.
         let mut held: Option<crate::txn::RspWait> = None;
         let mut timed_out = false;
@@ -16586,6 +16592,15 @@ impl EngineDispatcher<'_> {
                             entry.sess.strm.log.last_rule = rule.line;
                         }
                         rejected = true;
+                        break 'tcp true;
+                    }
+                    // `silent-drop rst-ttl <n>`: the client connection is reset with the TTL.
+                    alcyon_config::TcpResAction::SilentDropTtl(ttl) => {
+                        if rule.line != 0 {
+                            entry.sess.strm.log.last_rule = rule.line;
+                        }
+                        rejected = true;
+                        rejected_ttl = Some(*ttl);
                         break 'tcp true;
                     }
                     alcyon_config::TcpResAction::SetVar { var_name, expr: _ } => {
@@ -16887,6 +16902,18 @@ impl EngineDispatcher<'_> {
                 txn.close_after = true;
                 txn.aborted = true;
             }
+            if let Some(ttl) = rejected_ttl {
+                // `tcp-response content silent-drop rst-ttl <n>` in `mode http`: the client
+                // connection is reset with the TTL, nothing sent.
+                let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+                entry.sess.silent_drop_client(is_ipv6, ttl);
+                entry.sess.strm.log.term.get_or_insert(*b"PR");
+                proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
+                proxies[entry.backend_idx.min(proxies.len() - 1)].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                entry.sess.cli_state = ScState::Closed;
+                entry.sess.srv_state = ScState::Closed;
+            }
             return;
         }
         if let Some(wait) = held {
@@ -16992,13 +17019,13 @@ impl EngineDispatcher<'_> {
                 }
                 // The response is read and counted (its status is the log's) but never sent:
                 // `PR`, `dreq` on the frontend and the backend (measured).
-                ResStop::SilentDrop => {
+                ResStop::SilentDrop(ttl) => {
                     entry.sess.strm.log.term = Some(*b"PR");
                     proxies[entry.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     proxies[entry.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     proxies[entry.backend_idx.min(proxies.len() - 1)].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
-                    entry.sess.refuse_request(true, is_ipv6, 0);
+                    entry.sess.refuse_request(true, is_ipv6, ttl);
                     if let Some(txn) = entry.sess.strm.txn.as_mut() {
                         txn.close_after = true;
                         txn.aborted = true;
@@ -21680,8 +21707,9 @@ enum ResStop {
     /// the rule's, even when the sent `errorfile` carries a different status line. Every
     /// fired deny counts in `dresp` on the frontend, the backend and the server.
     Deny { status: u16, content_type: Option<String>, reply: Option<std::sync::Arc<crate::rule_compiled::Reply>>, page: Option<std::sync::Arc<crate::rule_compiled::Reply>>, error_page: Option<alcyon_config::ErrorPageSource> },
-    /// `http-response silent-drop`: nothing goes to the client, which is not told.
-    SilentDrop,
+    /// `http-response silent-drop` (with or without `rst-ttl`): nothing goes to the client,
+    /// which is not told; the RST goes out with the TTL (`0` without `rst-ttl`).
+    SilentDrop(u8),
 }
 
 /// One `http-response` or `http-after-response` action, whichever list it comes from.
@@ -21739,6 +21767,9 @@ enum ResRule<'a> {
     Pause(u32, Option<&'a Expr>),
     /// `do-log`: the caller, which has the stream, sends the step's line when this fires.
     DoLog,
+    /// `http-response silent-drop` (with or without `rst-ttl`): the client is not told, the
+    /// RST goes out with the TTL (`0` without `rst-ttl`).
+    SilentDrop(u8),
     /// `set-log-level <level|silent>`: the stream's log level, written as the rule fires
     /// (`s->logs.level`; later `do-log`s and the end line see it).
     SetLogLevel(i8),
@@ -21798,6 +21829,8 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::Deny { status, content_type, error_page, .. } => {
                 Self::Deny(*status, content_type.as_deref(), error_page.as_ref(), rc)
             }
+            alcyon_config::HttpResAction::SilentDrop => return ResRule::SilentDrop(0),
+            alcyon_config::HttpResAction::SilentDropTtl(ttl) => return ResRule::SilentDrop(*ttl),
             alcyon_config::HttpResAction::Capture { id, .. } => return ResRule::Capture(rc.expr.as_ref(), *id),
             alcyon_config::HttpResAction::WaitForBody { time_ms, at_least } => return ResRule::Wait(*time_ms, *at_least),
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
@@ -22403,9 +22436,6 @@ fn res_action(
     if act_name == "\0allow" {
         return Ok(false);
     }
-    if act_name == "\0silent-drop" {
-        return Err(ResStop::SilentDrop);
-    }
     if act_name == "\0set-status" {
         // `http-after-response set-status` is stored as `<code>` or `<code>\0<reason>`.
         let (code, reason) = match act_fmt.split_once('\0') {
@@ -22628,6 +22658,15 @@ fn run_res_rules_in<'a>(
             continue;
         }
         let op = match op {
+            ResRule::SilentDrop(ttl) => {
+                // `http-response silent-drop` (with or without `rst-ttl`): nothing goes to
+                // the client, which is not told; the RST goes out with the TTL.
+                if line != 0 {
+                    LAST_RULE.set(Some(line));
+                }
+                result = Err(ResStop::SilentDrop(ttl));
+                break;
+            }
             ResRule::Op(op) => op,
             ResRule::DoLog => {
                 // The line is sent here, from the state of this moment (`do_log_action`).
@@ -22809,7 +22848,7 @@ fn run_res_rules_in<'a>(
             }
         };
         // `allow`, `deny` and `redirect` end the rules: they are the last rule (`LAST_RULE`).
-        if line != 0 && matches!(op, ResOp::Redirect(..) | ResOp::Return(..) | ResOp::Deny(..) | ResOp::Set("\0allow" | "\0silent-drop", ..)) {
+        if line != 0 && matches!(op, ResOp::Redirect(..) | ResOp::Return(..) | ResOp::Deny(..) | ResOp::Set("\0allow", ..)) {
             LAST_RULE.set(Some(line));
         }
         match res_action(op, status, status_msg, ctx, rh, registry, vars) {

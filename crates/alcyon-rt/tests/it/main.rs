@@ -496,6 +496,7 @@ mod set_method_head_resp;
 mod set_src_dst;
 mod set_status_reason;
 mod silent_drop_ttl;
+mod silent_drop_ttl_response;
 mod shared_counters;
 mod shdr_scook_aliases;
 mod show_info_counters;
