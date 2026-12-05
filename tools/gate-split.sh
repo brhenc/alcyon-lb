@@ -42,8 +42,12 @@ SHA=$(git rev-parse --short HEAD)
 LOG_DIR=${LOG_DIR:-${TMPDIR:-/tmp}/alcyon-gate-split-$SHA}
 mkdir -p "$LOG_DIR"
 
+# Both parts, and the key lookup between them, run with the same env: the tree key includes
+# ALCYON_GATE_SKIP_INSREQ, so a part 2 without it filed its verdict under another key and reported
+# every part 1 stage as "not run" (12-05, 98caab26). Part 2's measure counts ins/req itself.
+export ALCYON_GATE_SKIP_INSREQ=1
 echo "gate-split: part 1 (checks) on $SHA, log $LOG_DIR/checks.log"
-ALCYON_GATE_SKIP_INSREQ=1 ./tools/gate.sh --log "$LOG_DIR/checks.log" "${ARGS[@]}"
+./tools/gate.sh --log "$LOG_DIR/checks.log" "${ARGS[@]}"
 rc=$?
 if [ $rc -ne 0 ]; then
   echo "gate-split: part 1 failed (rc=$rc); no measurement. Fix, commit, and run tools/gate-split.sh"
