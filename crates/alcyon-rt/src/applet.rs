@@ -402,6 +402,8 @@ impl CliLevel {
             "show info", "show stat", "show servers state", "show table", "show pools", "show version",
             "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
             "set severity-output", "set timeout", "user",
+            // `set anon global-key` is not listed here, so it stays admin-only.
+            "show anon", "set anon on", "set anon off", "debug dev hash",
             // Checked by its handler: without `expert-mode on`, which only an admin can
             // set, it answers "restricted to expert mode only" whatever the level.
             "debug dev loop",
@@ -442,6 +444,44 @@ pub const DEFAULT_CLI_MAXCONN: usize = 10;
 /// src/cli.c).
 pub const DEFAULT_CLI_TIMEOUT_MS: u32 = 10_000;
 
+/// The global anonymization key (`HAProxy`: `global.anon_key`, set by the `anonkey` global
+/// keyword and by `set anon global-key`). It is read with an acquire load (`show anon` /
+/// `set anon on` without a key) and only written when the admin runs `set anon global-key`,
+/// which is not a per-request operation.
+static GLOBAL_ANON_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the global key from the configuration (`anonkey <n>`), called once at load.
+pub(crate) fn set_global_anon_key(key: u32) {
+    GLOBAL_ANON_KEY.store(key, std::sync::atomic::Ordering::Release);
+}
+
+/// `hash_anon` (src/tools.c): `XXH32(word, len, key) & 0xFFFFFF`, printed as six hex digits.
+/// The empty word stays empty.
+fn hash_anon(key: u32, word: &str) -> String {
+    // Key 0 doesn't hash, and the empty word stays empty (src/tools.c `hash_anon`).
+    if key == 0 || word.is_empty() {
+        return word.to_string();
+    }
+    let h = alcyon_sample::hash::hash_xxh32(word.as_bytes(), key) & 0xFFFFFF;
+    format!("{h:06x}")
+}
+
+/// `hash_ipanon` (src/tools.c): `IPV4(<hash>)` / `IPV6(<hash>)`; the address is printed to
+/// text before it is hashed. Loopback addresses (`127.*`, `::1`) are never hashed.
+fn hash_ipanon(key: u32, addr: &std::net::IpAddr) -> String {
+    if matches!(addr, std::net::IpAddr::V4(a) if a.is_loopback())
+        || matches!(addr, std::net::IpAddr::V6(a) if a.is_loopback())
+    {
+        return addr.to_string();
+    }
+    let text = addr.to_string();
+    if addr.is_ipv4() {
+        format!("IPV4({})", hash_anon(key, &text))
+    } else {
+        format!("IPV6({})", hash_anon(key, &text))
+    }
+}
+
 /// A CLI applet connection session.
 pub struct CliApplet {
     /// What this connection may do; starts at the socket's level.
@@ -465,6 +505,10 @@ pub struct CliApplet {
     experimental: bool,
     /// `expert-mode on` was sent on this connection, and the level has not gone down since.
     expert: bool,
+    /// The anonymization key `set anon on` set on this connection; 0 means the mode is off.
+    /// Like HAProxy's `appctx->cli_ctx.anon_key`, it lives on the CLI connection, not the
+    /// global state (the global key is `GLOBAL_ANON_KEY`).
+    anon_key: u32,
     pub timeout_ms: u32,
     pub last_activity: Tick,
     pub is_done: bool,
@@ -564,6 +608,7 @@ impl CliApplet {
             interactive: false,
             experimental: false,
             expert: false,
+            anon_key: 0,
             timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
             last_activity: now,
             is_done: false,
@@ -881,6 +926,12 @@ impl CliApplet {
             if self.interactive {
                 self.out_buf.extend_from_slice(b"\n> ");
             }
+        } else if cmd == "show anon" {
+            self.handle_show_anon();
+        } else if cmd.starts_with("set anon ") {
+            self.handle_set_anon(cmd);
+        } else if cmd == "debug dev hash" || cmd.starts_with("debug dev hash ") {
+            self.handle_debug_dev_hash(cmd);
         } else if cmd == "show events" || cmd.starts_with("show events ") {
             let args: Vec<&str> = cmd["show events".len()..].split_whitespace().collect();
             let events = crate::ring::show_events(&args);
@@ -973,6 +1024,18 @@ impl CliApplet {
                     let (s_idx, s) = (srv.index(), srv.name());
                     let rmaint = srv.rmaint();
                     let addr = srv.addr().filter(|_| !rmaint).map_or_else(|| "-".to_string(), |a| a.ip().to_string());
+                    // Anonymized `show servers state` (src/proxy.c): when the connection's key
+                    // is set, the backend name, the server name and the address are printed as
+                    // hashes; loopback addresses are never hashed.
+                    let be_name = if self.anon_key != 0 { hash_anon(self.anon_key, &p.name) } else { p.name.to_string() };
+                    let srv_name = if self.anon_key != 0 { hash_anon(self.anon_key, s) } else { s.to_string() };
+                    let addr_out = if self.anon_key != 0 {
+                        // `addr` is `"-"` when the server has no address or is in maintenance,
+                        // so `unwrap_or` keeps it; otherwise the address is hashed.
+                        srv.addr().filter(|_| !rmaint).map(|a| hash_ipanon(self.anon_key, &a.ip())).unwrap_or(addr)
+                    } else {
+                        addr
+                    };
                     // A server written with a port offset (`:+N`/`:-N`) carries the offset
                     // in its `svc_port`, which `HAProxy` prints as an unsigned 32-bit number:
                     // `-1000` is `4294966296`.
@@ -1091,7 +1154,7 @@ impl CliApplet {
                     self.out_buf.extend_from_slice(
                         format!(
                             "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
-                            p.ids.iid, p.name, puid, s, addr, op_state, admin_state, uweight, iweight, lastchg, check_status, check_result, check_health, check_state, agent_state, bk_forced, srv_forced,
+                            p.ids.iid, be_name, puid, srv_name, addr_out, op_state, admin_state, uweight, iweight, lastchg, check_status, check_result, check_health, check_state, agent_state, bk_forced, srv_forced,
                             srv_fqdn.as_deref().or_else(|| p.server_fqdn(s_idx)).unwrap_or("-"), port, p.server_srv_record(s_idx).unwrap_or("-"), use_ssl, check_port, check_addr_field, agent_addr_field, agent_port
                         ).as_bytes()
                     );
@@ -1250,16 +1313,23 @@ impl CliApplet {
             self.out_buf.extend_from_slice(b"The payload cannot be passed without command.\n");
             self.is_done = true;
         } else {
-            let msg = crate::cli_unknown::answer(&cli_words(cmd));
-            // `cli_parse_request` answers an unknown command with `cli_msg`, an info message
-            // (`[6]:` under `set severity-output number`, measured).
-            self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
-            self.out_buf.extend_from_slice(msg.as_bytes());
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            } else {
-                self.is_done = true;
-            }
+            self.unknown_command(cmd);
+        }
+    }
+
+    /// Answer an unknown command with the usage list (src/cli.c `cli_parse_request` /
+    /// `cli_gen_usage_msg`): the commands that begin with the typed words, else the nearest
+    /// ones, plus `help`/`prompt`/`quit`.
+    fn unknown_command(&mut self, cmd: &str) {
+        let msg = crate::cli_unknown::answer(&cli_words(cmd));
+        // `cli_parse_request` answers an unknown command with `cli_msg`, an info message
+        // (`[6]:` under `set severity-output number`, measured).
+        self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
+        self.out_buf.extend_from_slice(msg.as_bytes());
+        if self.interactive {
+            self.out_buf.extend_from_slice(b"\n> ");
+        } else {
+            self.is_done = true;
         }
     }
 
@@ -1996,6 +2066,100 @@ impl CliApplet {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
             self.is_done = true;
+        }
+    }
+
+    /// `show anon` (src/cli.c `cli_parse_show_anon`): reports the mode for every level, but the
+    /// key only at operator level or above, and only when a key is set.
+    fn handle_show_anon(&mut self) {
+        let anon_mode = if self.anon_key != 0 {
+            "Anonymized mode enabled"
+        } else {
+            "Anonymized mode disabled"
+        };
+        if self.level >= CliLevel::Operator && self.anon_key != 0 {
+            self.finish_msg(&format!("{}\nKey : {}", anon_mode, self.anon_key));
+        } else {
+            self.finish_msg(anon_mode);
+        }
+    }
+
+    /// `set anon on [key]`, `set anon off`, `set anon global-key <key>` (src/cli.c
+    /// `cli_parse_set_anon` / `cli_parse_set_global_key`). The connection's key lives on
+    /// `self.anon_key`; the global one on `GLOBAL_ANON_KEY`.
+    fn handle_set_anon(&mut self, cmd: &str) {
+        let mut words = cmd.split_whitespace();
+        let _ = words.next(); // `set`
+        let _ = words.next(); // `anon`
+        // The `set anon ` prefix (after the command's trim) guarantees a sub-command.
+        let sub = words.next().unwrap_or("");
+        let key = words.next();
+        match sub {
+            "on" => match key {
+                Some(k) => {
+                    let key = k.parse::<i64>().unwrap_or(0);
+                    if key < 1 || key > u32::MAX as i64 {
+                        self.finish_err("Value out of range (1 to 4294967295 expected).");
+                    } else {
+                        self.anon_key = key as u32;
+                        self.finish_msg("");
+                    }
+                }
+                None => {
+                    let gkey = GLOBAL_ANON_KEY.load(std::sync::atomic::Ordering::Acquire);
+                    let k = if gkey != 0 {
+                        gkey
+                    } else {
+                        // HAProxy: ha_random32(); guard against the (negligible) zero so the
+                        // mode always reports enabled with a key in the 1..=4294967295 range.
+                        let r = crate::lb::next_random_u64() as u32;
+                        if r == 0 { 1 } else { r }
+                    };
+                    self.anon_key = k;
+                    self.finish_msg("");
+                }
+            },
+            "off" => {
+                if key.is_some() {
+                    self.finish_err("Key can't be added while disabling anonymized mode");
+                } else {
+                    self.anon_key = 0;
+                    self.finish_msg("");
+                }
+            }
+            "global-key" => match key {
+                Some(k) => {
+                    let key = k.parse::<i64>().unwrap_or(0);
+                    if key < 0 || key > u32::MAX as i64 {
+                        self.finish_err("Value out of range (0 to 4294967295 expected).");
+                    } else {
+                        GLOBAL_ANON_KEY.store(key as u32, std::sync::atomic::Ordering::Release);
+                        self.finish_msg("");
+                    }
+                }
+                None => {
+                    self.finish_err("Expects an integer value.");
+                }
+            },
+            // An unsupported sub-command is not a real `set anon` command: answer it as any
+            // other unknown command (usage list), as `HAProxy` does, not with an error.
+            _ => self.unknown_command(cmd),
+        }
+    }
+
+    /// `debug dev hash <word>` (src/debug.c `debug_parse_cli_hash`): prints the anonymization
+    /// hash of the word when a key is set, else the word unchanged; the empty word stays empty.
+    fn handle_debug_dev_hash(&mut self, cmd: &str) {
+        let word = cmd.split_whitespace().nth(3).unwrap_or("");
+        let hash = hash_anon(self.anon_key, word);
+        if hash.is_empty() {
+            // The reference message is `"%s\n"`: a bare newline for the empty word, which
+            // `output_msg` would drop. Emit the newline directly so the result is `\n\n`.
+            self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
+            self.out_buf.push(b'\n');
+            self.close_command();
+        } else {
+            self.finish_msg(&hash);
         }
     }
 

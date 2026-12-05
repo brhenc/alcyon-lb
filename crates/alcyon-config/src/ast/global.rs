@@ -554,6 +554,10 @@ pub struct GlobalSection {
     /// with a stream `PROTOCOL_ERROR` (it does not reach the backend). On when set (the default
     /// is off, matching `HAProxy`).
     pub h2_workaround_bogus_websocket_clients: bool,
+    /// `anonkey <n>`: the global anonymization key (`global.anon_key`); `0` means no global key
+    /// (an `anonkey 0` explicitly clears it). `set anon on` without a key falls back to this,
+    /// and `set anon global-key <n>` changes it at runtime.
+    pub anon_key: u32,
 }
 
 /// Global variable initialized at startup via `set-var` or `set-var-fmt`.

@@ -124,6 +124,40 @@ pub(crate) fn parse_global_directive(
             global.log_send_hostname = Some(name.to_string());
             Ok(())
         }
+        // `cfg_parse_global_anonkey` (src/cfgparse-global.c): one argument, the key. A
+        // non-numeric word is read as 0 (`atoll`), so `anonkey abc` sets no global key. The
+        // range check sees the full value, so 4294967296 is rejected rather than wrapped.
+        "anonkey" => {
+            if tokens.len() > 2 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'anonkey' cannot handle unexpected argument '{}'.", tokens[2].text),
+                ));
+            }
+            if tokens.len() < 2 {
+                return Err(ConfigError::new(kw.line, kw.col, "a key is expected after 'anonkey'."));
+            }
+            let text: &str = &tokens[1].text;
+            let (neg, digits) = match text.as_bytes().first() {
+                Some(b'-') => (true, &text[1..]),
+                Some(b'+') => (false, &text[1..]),
+                _ => (false, text),
+            };
+            let mut n: u128 = 0;
+            for d in digits.bytes().take_while(u8::is_ascii_digit) {
+                n = n.saturating_mul(10).saturating_add(u128::from(d - b'0'));
+            }
+            if neg || n > u32::MAX as u128 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'anonkey' value must be within range 0-4294967295 (was '{}').", text),
+                ));
+            }
+            global.anon_key = n as u32;
+            Ok(())
+        }
         "stats" => {
             // `HAProxy`'s texts (`cli_parse_global`, src/cli.c): until this arm existed the
             // line was accepted and dropped, and every CLI connection kept 60 s (T226).
