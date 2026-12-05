@@ -37,13 +37,20 @@ fn make_cfg(grace: Option<&str>, port: u16) -> String {
 }
 
 /// A spawned alcyon (or oracle) whose stderr is read into a thread, joined after exit.
+/// The tests of this module run in parallel in one binary: each needs its own directory, or one
+/// test's `remove_dir_all` deletes the configuration another is starting from.
+fn next_dir_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Proc {
     child: Child,
     stderr: Option<std::thread::JoinHandle<String>>,
 }
 
 fn spawn(cfg: &str) -> Proc {
-    let dir = std::env::temp_dir().join(format!("qh-grace-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("qh-grace-{}-{}", std::process::id(), next_dir_id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("c.cfg");
@@ -228,7 +235,7 @@ fn test_grace_zero() {
 
 /// Runs `bin -c -f` on a `global` section holding only `global_line` and returns (ok, stderr).
 fn load_check(global_line: &str) -> (bool, String) {
-    let dir = std::env::temp_dir().join(format!("qh-grace-load-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("qh-grace-load-{}-{}", std::process::id(), next_dir_id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("c.cfg");
