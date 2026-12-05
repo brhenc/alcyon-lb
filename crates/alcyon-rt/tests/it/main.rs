@@ -218,6 +218,7 @@ mod global_maxconn_default;
 mod global_sections;
 mod global_set_var_once;
 mod h1_authority;
+mod unsafe_request_authority;
 mod http_auth_userlist;
 mod h1_case_adjust;
 mod headers_bin_actions;

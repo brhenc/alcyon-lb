@@ -106,10 +106,16 @@ fn parse_authority(rest: &str) -> (usize, &str, &str) {
     (start, &rest[start..end], &rest[end..])
 }
 
-/// `h1_validate_connect_authority`. On success, the value `Host` must be given, when it
-/// is to be normalised.
+/// `h1_validate_connect_authority`: the authority-form of a CONNECT must be exactly
+/// `host:port`. On success, the value `Host` must be given, when it is to be normalised.
+/// Its failures are the `invalid-connect-authority` violation (`HTTP_VIO_AUTH_CONNECT_INV`):
+/// refused, unless the violation is accepted, in which case the request is let through as
+/// received (no `Host` normalisation).
 fn validate_connect(authority: &str, host: Option<&str>, accept_unsafe: bool) -> io::Result<Option<String>> {
-    let uri_port = host_port(authority).filter(|p| !p.is_empty()).ok_or_else(|| invalid("CONNECT authority without a port"))?;
+    let uri_port = match host_port(authority).filter(|p| !p.is_empty()) {
+        Some(p) => p,
+        None => return if accept_unsafe { Ok(None) } else { Err(invalid("CONNECT authority without a port")) },
+    };
     let uri_host = strip_port(authority, Some(uri_port));
     if uri_host.is_empty() {
         // Refused, unless the violation is accepted: then it is let through as received.
@@ -121,13 +127,15 @@ fn validate_connect(authority: &str, host: Option<&str>, accept_unsafe: bool) ->
     match hport {
         Some(p) if !p.is_empty() => {
             if !h.eq_ignore_ascii_case(uri_host) || p != uri_port {
-                return Err(invalid("Host does not match the CONNECT authority"));
+                // Refused, unless the violation is accepted: then let through as received.
+                return if accept_unsafe { Ok(None) } else { Err(invalid("Host does not match the CONNECT authority")) };
             }
             Ok(is_default_port(None, uri_port).then(|| h.to_string()))
         }
         _ => {
             if !is_default_port(None, uri_port) || !h.eq_ignore_ascii_case(uri_host) {
-                return Err(invalid("Host does not match the CONNECT authority"));
+                // Refused, unless the violation is accepted: then let through as received.
+                return if accept_unsafe { Ok(None) } else { Err(invalid("Host does not match the CONNECT authority")) };
             }
             Ok(None)
         }
@@ -307,8 +315,15 @@ pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, kno
     if !accept_unsafe && strip_port(authority, host_port(authority)).is_empty() && (scheme.eq_ignore_ascii_case("http://") || scheme.eq_ignore_ascii_case("https://")) {
         return Err(invalid("an http(s) target with an empty host"));
     }
+    // `mismatch-authority-host` (`HTTP_VIO_AUTH_HOST_DIFF`): a `Host` that differs from the
+    // authority and is not equivalent to it. Refused, unless the violation is accepted.
+    // An empty authority host is the `empty-authority-host` violation (checked above), so it is
+    // not flagged here: each violation is caught by its own check.
     if let Some(h) = host.as_deref() {
-        if !authority.eq_ignore_ascii_case(h) && !mismatch_is_equivalent(scheme, authority, h) {
+        if !strip_port(authority, host_port(authority)).is_empty()
+            && !authority.eq_ignore_ascii_case(h)
+            && !mismatch_is_equivalent(scheme, authority, h)
+            && !accept_unsafe {
             return Err(invalid("Host does not match the request authority"));
         }
     }
