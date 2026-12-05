@@ -41,6 +41,8 @@ fn default_bind() -> BindConfig {
         id: None,
         min_ver: None,
         max_ver: None,
+        ssl_load_extra_files: None,
+        ssl_load_extra_del_ext: None,
     }
 }
 
@@ -84,7 +86,10 @@ fn test_cert_no_private_key() {
     bind.crt = vec![cert_path.to_string_lossy().to_string()];
 
     let err = from_bind_config(&bind).unwrap_err();
-    assert!(err.contains("No private key found"));
+    // With the `HAProxy` default (`ssl-load-extra-files all`) the key is looked up in
+    // `<crt>.key`; it is not there, so the error names that file.
+    assert!(err.contains("No Private Key found"), "{err}");
+    assert!(err.contains("nokey.com.pem.key"), "{err}");
 }
 
 #[test]
@@ -253,6 +258,8 @@ mod alpn {
             id: None,
             min_ver: None,
             max_ver: None,
+            ssl_load_extra_files: None,
+            ssl_load_extra_del_ext: None,
         }
     }
 
@@ -327,6 +334,8 @@ mod versions {
             id: None,
             min_ver: min,
             max_ver: max,
+            ssl_load_extra_files: None,
+            ssl_load_extra_del_ext: None,
         };
         (dir, b)
     }

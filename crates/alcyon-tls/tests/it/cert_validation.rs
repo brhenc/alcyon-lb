@@ -28,6 +28,8 @@ fn bind(crt: Vec<String>) -> BindConfig {
         id: None,
         min_ver: None,
         max_ver: None,
+        ssl_load_extra_files: None,
+        ssl_load_extra_del_ext: None,
     }
 }
 

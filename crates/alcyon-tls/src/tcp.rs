@@ -595,7 +595,9 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
     };
     let builder = ClientConfig::builder(provider).dangerous().with_custom_certificate_verifier(verifier);
     let mut config = if let Some(ref crt_path) = options.client_crt {
-        let (certs, key) = crate::config::load_cert_file(crt_path)?;
+        let extra_files = options.ssl_load_extra_files.unwrap_or_default();
+        let del_ext = options.ssl_load_extra_del_ext.unwrap_or(false);
+        let (certs, key) = crate::config::load_cert_file(crt_path, &extra_files, del_ext)?;
         let bad = |e: String| format!("unable to load SSL certificate from file '{}': {e}", crt_path.display());
         let identity = Arc::new(Identity::from_cert_chain(certs).map_err(|e| bad(format!("{e:?}")))?);
         builder.with_client_auth_cert(identity, key).map_err(|e| bad(e.to_string()))?

@@ -100,6 +100,12 @@ pub struct BackendTlsOptions {
     pub min_ver: Option<alcyon_config::TlsVersion>,
     /// `ssl-max-ver`.
     pub max_ver: Option<alcyon_config::TlsVersion>,
+    /// `ssl-load-extra-files` (global): which extra files are looked for when the `crt` PEM
+    /// has no private key. `None` when the global section did not set it.
+    pub ssl_load_extra_files: Option<alcyon_config::SslExtraFiles>,
+    /// `ssl-load-extra-del-ext` (global): remove the `.crt` extension before looking for
+    /// `<crt>.key`. `None` when the global section did not set it.
+    pub ssl_load_extra_del_ext: Option<bool>,
     /// `no-ssl-reuse`: never resume a session.
     pub no_reuse: bool,
 }
@@ -114,6 +120,8 @@ impl Default for BackendTlsOptions {
             alpn: Vec::new(),
             min_ver: None,
             max_ver: None,
+            ssl_load_extra_files: None,
+            ssl_load_extra_del_ext: None,
             no_reuse: false,
         }
     }
@@ -301,9 +309,13 @@ impl BindPlan {
                 unsupported.join(", ")
             ));
         }
+        // The `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings, with the
+        // `HAProxy` defaults when the global section did not set them.
+        let extra_files = bind.ssl_load_extra_files.unwrap_or_default();
+        let del_ext = bind.ssl_load_extra_del_ext.unwrap_or(false);
         let mut pairs = Vec::new();
         for crt_path_str in &bind.crt {
-            pairs.extend(load_certs_from_path(std::path::Path::new(crt_path_str))?);
+            pairs.extend(load_certs_from_path(std::path::Path::new(crt_path_str), &extra_files, del_ext)?);
         }
         if pairs.is_empty() {
             return Err("No certificates loaded for bind".to_string());
@@ -410,7 +422,11 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     Some(k)
 }
 
-fn load_certs_from_path(path: &std::path::Path) -> Result<Vec<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf)>, String> {
+fn load_certs_from_path(
+    path: &std::path::Path,
+    extra_files: &alcyon_config::SslExtraFiles,
+    del_ext: bool,
+) -> Result<Vec<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf)>, String> {
     let metadata = std::fs::metadata(path).map_err(|e| format!("Failed to read metadata for {}: {}", path.display(), e))?;
     if metadata.is_dir() {
         let mut all = Vec::new();
@@ -419,28 +435,28 @@ fn load_certs_from_path(path: &std::path::Path) -> Result<Vec<(Vec<CertificateDe
             let entry = entry.map_err(|e| format!("Failed to read directory entry in {}: {}", path.display(), e))?;
             let entry_path = entry.path();
             if entry_path.is_file() {
-                let (certs, key) = load_cert_file(&entry_path)?;
+                let (certs, key) = load_cert_file(&entry_path, extra_files, del_ext)?;
                 all.push((certs, key, entry_path));
             }
         }
         Ok(all)
     } else {
-        let (certs, key) = load_cert_file(path)?;
+        let (certs, key) = load_cert_file(path, extra_files, del_ext)?;
         Ok(vec![(certs, key, path.to_path_buf())])
     }
 }
 
-/// Loads certificates and a private key from a PEM file.
+/// Reads a PEM file, returning the certificates it holds and, if one is present, its private key.
 ///
 /// # Errors
-/// Returns an error if the file cannot be opened, PEM parsing fails, or no private key / certificate is found.
-pub fn load_cert_file(path: &std::path::Path) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+/// Returns an error if the file cannot be opened or the PEM cannot be parsed.
+fn load_pem(path: &std::path::Path) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))?;
     let mut reader = std::io::BufReader::new(file);
-    
+
     let mut certs = Vec::new();
     let mut private_key = None;
-    
+
     for item in rustls_pemfile::read_all(&mut reader) {
         let item = item.map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e))?;
         match item {
@@ -451,13 +467,62 @@ pub fn load_cert_file(path: &std::path::Path) -> Result<(Vec<CertificateDer<'sta
             _ => {}
         }
     }
-    
-    let key = private_key.ok_or_else(|| format!("No private key found in {}", path.display()))?;
+
+    Ok((certs, private_key))
+}
+
+/// Loads certificates and a private key from a PEM file.
+///
+/// When the PEM has no private key and `extra_files.key` is set, `HAProxy` looks for it in a
+/// second file next to it, `<path>.key` (with `del_ext`, the `.crt` extension is removed first:
+/// `a.crt` -> `a.key`). The error texts match `HAProxy`'s.
+///
+/// # Errors
+/// Returns an error if the file cannot be opened, PEM parsing fails, or no private key / certificate is found.
+pub fn load_cert_file(
+    path: &std::path::Path,
+    extra_files: &alcyon_config::SslExtraFiles,
+    del_ext: bool,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let (certs, private_key) = load_pem(path)?;
+    let key = match private_key {
+        Some(key) => key,
+        None => {
+            // Remove the `.crt` extension first when `ssl-load-extra-del-ext` is set; `HAProxy`
+            // only strips the `.crt` extension (not, e.g., `.pem`).
+            let base = if del_ext && path.extension().and_then(|e| e.to_str()).map(|e| e == "crt") == Some(true) {
+                path.with_extension("")
+            } else {
+                path.to_path_buf()
+            };
+            if !extra_files.key {
+                return Err(format!("No Private Key found in '{}'.", base.display()));
+            }
+            let key_path = with_key_ext(&base);
+            if !key_path.exists() {
+                return Err(format!("No Private Key found in '{}'.", key_path.display()));
+            }
+            // `HAProxy` reports the same message whether the file cannot be parsed or contains
+            // no key, so both cases fall through to the same error here.
+            load_pem(&key_path)
+                .ok()
+                .and_then(|(_kcerts, k)| k)
+                .ok_or_else(|| format!("'{}' is present but cannot be read or parsed'.", key_path.display()))?
+        }
+    };
     if certs.is_empty() {
         return Err(format!("No certificates found in {}", path.display()));
     }
-    
+
     Ok((certs, key))
+}
+
+/// Appends the literal `.key` suffix to `path` (as `HAProxy` does with `chunk_strcat(fp, ".key")`).
+fn with_key_ext(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path.file_name().map(|f| f.to_os_string()).unwrap_or_default();
+    let mut key_name = name;
+    key_name.push(".key");
+    path.parent().map(|p| p.join(key_name)).unwrap_or_else(|| std::path::PathBuf::from(".key"))
 }
 
 /// A bounds-checked DER cursor.
