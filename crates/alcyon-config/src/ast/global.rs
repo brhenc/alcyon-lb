@@ -458,6 +458,10 @@ pub struct GlobalSection {
     pub log_tag: Option<std::sync::Arc<str>>,
     /// `no-memory-trimming`: never call the allocator's `malloc_trim`.
     pub no_memory_trimming: bool,
+    /// `anonkey <n>`: the global anonymization key (`global.anon_key`); `0` means no global key
+    /// (an `anonkey 0` explicitly clears it). `set anon on` without a key falls back to this,
+    /// and `set anon global-key <n>` changes it at runtime.
+    pub anon_key: u32,
 }
 
 /// Global variable initialized at startup via `set-var` or `set-var-fmt`.

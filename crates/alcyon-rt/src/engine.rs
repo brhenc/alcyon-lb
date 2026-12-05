@@ -6854,6 +6854,8 @@ fn sample_as_sint(smp: &alcyon_sample::Sample) -> i64 {
 
 fn init_global_vars(global: Option<&alcyon_config::GlobalSection>) {
     if let Some(global) = global {
+        // `anonkey <n>`: the key `set anon on` uses when no key is given (0: no global key).
+        crate::applet::set_global_anon_key(global.anon_key);
         let sample_reg = sample_registry();
         let sample_ctx = SampleContext::default();
         for set_var in &global.set_vars {
