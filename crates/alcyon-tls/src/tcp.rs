@@ -509,9 +509,11 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     };
     // `no-tls-tickets` drops the ticketer: no TLS 1.2 session tickets (RFC 5077), while the
     // session-ID cache above keeps session-ID resumption working.
+    // The keys rotate every half lifetime, at least every second: a period of 0 would rotate on
+    // every ticket and leave none decryptable (`tune.ssl.lifetime 1`).
     if plan.tls_tickets {
     config.ticketer = Some(Arc::new(Hint {
-        rotator: rustls24::TicketRotator::new(Duration::from_secs(u64::from(plan.session_lifetime / 2)), ticket_key_of(kind))
+        rotator: rustls24::TicketRotator::new(Duration::from_secs(u64::from((plan.session_lifetime / 2).max(1))), ticket_key_of(kind))
             .map_err(|e| format!("session ticket keys: {e}"))?,
         lifetime: plan.session_lifetime,
     }));

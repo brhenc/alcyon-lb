@@ -233,6 +233,14 @@ fn t4_lifetime_six_seconds_tickets_new_at_eight() {
     assert_eq!(resumed(&second), Some("0".into()), "ticket expired too: {second}");
 }
 
+/// T5: a one-second lifetime still resumes by ticket at once (the session-ID cache is off, so
+/// only the ticket can resume). The ticket keys must not rotate on every ticket.
+#[test]
+fn t5_lifetime_one_second_tickets_resume_at_once() {
+    let (_first, second) = handshake("tune.ssl.lifetime 1\n  tune.ssl.cachesize 0", "tls1_2", false, 0);
+    assert_eq!(resumed(&second), Some("1".into()), "ticket within its lifetime: {second}");
+}
+
 #[test]
 fn l1_lifetime_without_argument_is_refused() {
     let (code, text) = config_check("tune.ssl.lifetime");
