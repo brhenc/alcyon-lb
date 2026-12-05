@@ -3583,9 +3583,16 @@ impl TcpSession {
         // and the FFI one needs a feature `alcyon-rt` does not have), so a boxed one would be a
         // branch no run can take; a kind added later must come with its way in.
         debug_assert_eq!(self.parser_kind, alcyon_proto::parser::ParserKind::H1, "only the built-in parser is wired");
+        // The two global H1 flags are fixed at load; read them once so the closure below
+        // captures `Copy` values instead of `self` (which would conflict with the `&mut self`
+        // work the head-copy loop does between the two `new_parser` calls).
+        let h1_accept_payload = crate::engine::h1_accept_payload_with_any_method();
+        let h1_do_not_close = crate::engine::h1_do_not_close_on_insecure_t_e();
         let new_parser = |unsafe_ok: bool| {
             let mut p = alcyon_proto::H1Parser::new(false);
             alcyon_proto::parser::HttpStream::set_accept_unsafe_request(&mut p, unsafe_ok);
+            p.h1_accept_payload_with_any_method = h1_accept_payload;
+            p.h1_do_not_close_on_insecure_t_e = h1_do_not_close;
             p
         };
         let mut h1_parser = new_parser(self.accept_unsafe_request);
@@ -3643,8 +3650,14 @@ impl TcpSession {
         // tasks/T89; the user chose to follow HAProxy over refusing.
         let conflict = stream.framing_conflict();
         if conflict {
+            // The `Content-Length` is always dropped. The close after the response is also
+            // always forced, except with the global `h1-do-not-close-on-insecure-transfer-encoding`
+            // (`h1_parse_msg_hdrs`: the length is dropped either way, the close is skipped when
+            // the flag is set).
             slice.remove_header("content-length");
-            close = true;
+            if !h1_do_not_close {
+                close = true;
+            }
         }
         // What `%U` counts of a head the parser changed (an `Upgrade` cleaned, an authority
         // and `Host` normalised, a repeated `Host` dropped): the message as HAProxy's parser

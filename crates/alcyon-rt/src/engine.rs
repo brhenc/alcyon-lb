@@ -7059,6 +7059,22 @@ pub fn requri_len() -> usize {
     REQURI_LEN.load(Ordering::Relaxed)
 }
 
+static H1_ACCEPT_PAYLOAD_WITH_ANY_METHOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the loaded configuration set `global h1-accept-payload-with-any-method`.
+#[must_use]
+pub fn h1_accept_payload_with_any_method() -> bool {
+    H1_ACCEPT_PAYLOAD_WITH_ANY_METHOD.load(Ordering::Relaxed)
+}
+
+static H1_DO_NOT_CLOSE_ON_INSECURE_T_E: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the loaded configuration set `global h1-do-not-close-on-insecure-transfer-encoding`.
+#[must_use]
+pub fn h1_do_not_close_on_insecure_t_e() -> bool {
+    H1_DO_NOT_CLOSE_ON_INSECURE_T_E.load(Ordering::Relaxed)
+}
+
 impl Engine {
     /// Constructs an `Engine` configured from the given parsed config.
     ///
@@ -7089,6 +7105,14 @@ impl Engine {
     REQURI_LEN.store(requri_len, Ordering::Relaxed);
     // The sample registry reads the same value for `capture.req.uri`.
     alcyon_sample::registry::set_requri_len(requri_len);
+    H1_ACCEPT_PAYLOAD_WITH_ANY_METHOD.store(
+        config.global.as_ref().map_or(false, |g| g.h1_accept_payload_with_any_method),
+        Ordering::Relaxed,
+    );
+    H1_DO_NOT_CLOSE_ON_INSECURE_T_E.store(
+        config.global.as_ref().map_or(false, |g| g.h1_do_not_close_on_insecure_t_e),
+        Ordering::Relaxed,
+    );
     // Expressions and ACL files compiled for a previous configuration are not reused.
     alcyon_sample::expr::new_generation();
     // The clock of `lastchg` and `lastsess` (`show stat`) starts with the proxies.
