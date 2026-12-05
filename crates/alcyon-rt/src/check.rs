@@ -3067,7 +3067,6 @@ fn progress_tcp_check(
                         let raw_fd = sock.as_raw_fd();
                         check.run.check_fd = Some(raw_fd);
                         check.run.tcp_connect_step = Some(step_idx);
-                        check.run.pending_send_proxy = *send_proxy;
                         fdtab.insert(
                             raw_fd,
                             FdState::Conn {

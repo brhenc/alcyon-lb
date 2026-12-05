@@ -14,6 +14,8 @@
 //! C7: global `pp2-never-send-local`, `send-proxy-v2 check`
 //!                                                            v2 `PROXY`, family 0x11, 12 bytes of addresses
 //! C8: tcp, `check inter 10s`                             nothing (a plain TCP connect)
+//! C9: `tcp-check connect port <p2>`, `tcp-check connect send-proxy`, `tcp-check send ping\r\n`
+//!                                                            one PROXY TCP4 line, then ping\r\n
 //! L1: global `pp2-never-send-local foo`                  load fails with
 //!                                                            'pp2-never-send-local' cannot handle unexpected argument 'foo'.
 //! ```
@@ -459,4 +461,31 @@ fn pp2_never_send_local_refuses_an_argument() {
             && err.contains("'pp2-never-send-local' cannot handle unexpected argument 'foo'."),
         "unexpected load error: {err}"
     );
+}
+
+/// C9: a `tcp-check connect send-proxy` that opens a second connection mid-script sends one
+/// PROXY v1 line on it, then the script's data. (Before PP2CHECK, a second, hand-written
+/// `PROXY` line with port 0 went out first.)
+#[test]
+fn tcp_check_second_connect_send_proxy_sends_one_v1_line() {
+    let first_port = common::reserve_port();
+    let (_first_seen, _first_processed) = spawn_capture_server(first_port);
+    let port = common::reserve_port();
+    let (status, _check_status, packets) = verdict(
+        "",
+        "tcp",
+        &format!(
+            "  option tcp-check\n  tcp-check connect port {first_port}\n  tcp-check connect send-proxy\n  \
+             tcp-check send ping\\r\\n\n  server s1 127.0.0.1:{port} check inter 10s rise 1 fall 1"
+        ),
+        port,
+        true,
+    );
+    assert_eq!(status.as_str(), "UP", "status: {status}");
+    assert_eq!(packets.len(), 1, "one check connection to the server, got {packets:?}");
+    let p = &packets[0];
+    let text = String::from_utf8_lossy(p);
+    assert!(has_proxy_v1_header(port, p), "a PROXY v1 line first, got {text:?}");
+    assert_eq!(text.matches("PROXY ").count(), 1, "exactly one PROXY line, got {text:?}");
+    assert!(text.ends_with("\r\nping\r\n"), "then the script's data, got {text:?}");
 }
