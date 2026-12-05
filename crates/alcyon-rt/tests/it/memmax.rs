@@ -251,7 +251,9 @@ fn a_tiny_m_serves_or_refuses_cleanly() {
         let port = common::reserve_port();
         let (cfg, sock) = config(&format!("tiny{megs}"), port, false, "");
         let errfile = format!("{DIR}/tiny{megs}-{}.err", std::process::id());
-        let child = Command::new(env!("CARGO_BIN_EXE_alcyon"))
+        // The plain binary below 16 MB, as `spawn` does: under the gate's coverage build the
+        // counters alone outgrow `-m 1` (12-05: an abort on "memory allocation of 8208 bytes").
+        let child = Command::new(binary_for(&megs.to_string()))
             .args(["-m", &megs.to_string(), "-f", &cfg])
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&errfile).unwrap())
