@@ -123,6 +123,7 @@ mod check_rules;
 mod tcp_check_send_lf;
 mod check_port;
 mod check_send_proxy;
+mod check_proxy_header;
 mod check_columns_workers;
 mod check_stats_columns;
 mod tcp_check_expect_messages;

@@ -446,6 +446,10 @@ pub struct GlobalSection {
     /// `Transfer-Encoding` and `Content-Length`, its `Content-Length` is still dropped but
     /// the connection is not closed after the response.
     pub h1_do_not_close_on_insecure_t_e: bool,
+    /// `pp2-never-send-local`: a PROXY protocol v2 header sent by a check (which is not a
+    /// proxied client) carries the `PROXY` command and the check connection's addresses,
+    /// instead of the `LOCAL` command without addresses.
+    pub pp2_never_send_local: bool,
     /// `tune.pool-high-fd-ratio`: the percentage of `maxsock` in use past which no released
     /// server connection is kept idle (25 when unset).
     pub pool_high_fd_ratio: Option<u8>,
