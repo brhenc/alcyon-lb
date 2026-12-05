@@ -423,6 +423,9 @@ pub struct GlobalSection {
     pub server_state_base: Option<String>,
     /// Hard stop timeout on reload/exit.
     pub hard_stop_after: Option<Duration>,
+    /// `grace`: how long to keep accepting and serving connections after a soft stop, before
+    /// the listeners close (a bare number is milliseconds; 0 is no grace).
+    pub grace: Option<Duration>,
     /// `warn-blocked-traffic-after`: the watchdog's tick and warning delay, 1 to 1000 ms.
     pub warn_blocked_traffic_after: Option<Duration>,
     /// `alcyon.watchdog-warn-only` (Alcyon only): the watchdog warns but never aborts.
