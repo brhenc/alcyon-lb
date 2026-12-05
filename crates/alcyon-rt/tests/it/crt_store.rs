@@ -409,3 +409,30 @@ fn e8_load_options_not_supported() {
         );
     }
 }
+
+// E9/E10 (measured 12-05 on 3.5-dev11): a `load` line whose files cannot be used fails the load
+// at that line, whether or not a bind references the entry. HAProxy's text ends in
+// `'<file>' cannot be read or parsed.`, naming the file that failed.
+#[test]
+fn e9_unreferenced_entry_with_missing_key() {
+    run_e_row(
+        "E9",
+        "crt-store web\n  load crt <d>/ecdsa.crt key <d>/nosuch.key alias e",
+        "crt <d>/ecdsa_combined.pem",
+        common::reserve_port(),
+        "'<d>/nosuch.key' cannot be read or parsed.",
+        None,
+    );
+}
+
+#[test]
+fn e10_entry_with_missing_certificate() {
+    run_e_row(
+        "E10",
+        "crt-store web\n  load crt <d>/nosuch.crt key <d>/ecdsa.key alias e",
+        "crt @web/e",
+        common::reserve_port(),
+        "'<d>/nosuch.crt' cannot be read or parsed.",
+        None,
+    );
+}

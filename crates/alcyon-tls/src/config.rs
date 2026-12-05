@@ -471,15 +471,16 @@ pub fn load_cert_file(path: &std::path::Path) -> Result<(Vec<CertificateDer<'sta
 fn read_pem_items(
     path: &std::path::Path,
 ) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))?;
-    let mut reader = std::io::BufReader::new(file);
+    let data = std::fs::read(path).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))?;
 
-    // `certs` and `private_key` each skip the other kind of block; `private_key` recognizes
-    // every PEM key encoding (PKCS#1, PKCS#8, SEC1) and returns the first one found.
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    // `certs` and `private_key` each skip the other kind of block, and each reads to the end of
+    // its input: they get their own reader over the same bytes, or the key after the
+    // certificates is never seen. `private_key` recognizes every PEM key encoding (PKCS#1,
+    // PKCS#8, SEC1) and returns the first one found.
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut data.as_slice())
         .map(|c| c.map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e)))
         .collect::<Result<Vec<_>, String>>()?;
-    let private_key = rustls_pemfile::private_key(&mut reader)
+    let private_key = rustls_pemfile::private_key(&mut data.as_slice())
         .map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e))?;
 
     Ok((certs, private_key))
@@ -492,15 +493,16 @@ fn read_pem_items(
 pub(crate) fn load_store_entry(
     cert_path: &std::path::Path,
     key_path: Option<&std::path::Path>,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf), String> {
-    let (certs, key_in_cert) = read_pem_items(cert_path)?;
-    let key = match key_path {
-        Some(k) => read_pem_items(k)?.1.ok_or_else(|| format!("No private key found in {}", k.display()))?,
-        None => key_in_cert.ok_or_else(|| format!("No private key found in {}", cert_path.display()))?,
-    };
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf), std::path::PathBuf> {
+    // The error is the file that could not be used, which is what `HAProxy` names.
+    let (certs, key_in_cert) = read_pem_items(cert_path).map_err(|_| cert_path.to_path_buf())?;
     if certs.is_empty() {
-        return Err(format!("No certificates found in {}", cert_path.display()));
+        return Err(cert_path.to_path_buf());
     }
+    let key = match key_path {
+        Some(k) => read_pem_items(k).ok().and_then(|(_, key)| key).ok_or_else(|| k.to_path_buf())?,
+        None => key_in_cert.ok_or_else(|| cert_path.to_path_buf())?,
+    };
     Ok((certs, key, cert_path.to_path_buf()))
 }
 
@@ -526,10 +528,14 @@ fn resolve_path(base: Option<&str>, path: &str) -> std::path::PathBuf {
 /// Each entry's certificate and key are resolved against the section's `crt-base`/`key-base`
 /// (falling back to the global `crt-base` for the certificate), exactly as `HAProxy` does at
 /// store load.
+///
+/// # Errors
+/// The first entry whose certificate or key cannot be read, as `HAProxy` reports it at the
+/// `load` line (`'<file>' cannot be read or parsed.`), whether or not a bind uses the entry.
 pub fn build_crt_store_map(
     sections: &[alcyon_config::ast::CrtStoreSection],
     global: &Option<alcyon_config::ast::GlobalSection>,
-) -> CrtStoreMap {
+) -> Result<CrtStoreMap, String> {
     let mut map = std::collections::HashMap::new();
     for section in sections {
         let crt_base: Option<&str> = section
@@ -540,18 +546,15 @@ pub fn build_crt_store_map(
         for entry in &section.entries {
             let crt_path = resolve_path(crt_base, entry.crt.as_str());
             let key_path = entry.key.as_ref().map(|k| resolve_path(key_base, k.as_str()));
-            // Load each entry once. A broken entry is left out of the map; a bind that
-            // references it then reports that the certificate cannot be read (matching the
-            // `unable to stat SSL certificate` message for a missing file).
-            match load_store_entry(&crt_path, key_path.as_deref()) {
-                Ok(t) => {
-                    map.insert(entry.store_key.clone(), t);
-                }
-                Err(_) => {}
-            }
+            // Load each entry once. A broken entry fails the load, as in `HAProxy`, which
+            // loads the store when it parses the `load` line.
+            let t = load_store_entry(&crt_path, key_path.as_deref()).map_err(|bad| {
+                format!("crt-store line {}: '{}' cannot be read or parsed.", entry.line, bad.display())
+            })?;
+            map.insert(entry.store_key.clone(), t);
         }
     }
-    map
+    Ok(map)
 }
 
 /// A bounds-checked DER cursor.

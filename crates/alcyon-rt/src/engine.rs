@@ -5695,7 +5695,7 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
     let stores = std::sync::Arc::new(alcyon_tls::config::build_crt_store_map(
         &config.crt_stores,
         &config.global,
-    ));
+    ).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
     for fe in &config.frontends {
         if fe.disabled {
             continue;
@@ -7115,7 +7115,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let stores = std::sync::Arc::new(alcyon_tls::config::build_crt_store_map(
             &config.crt_stores,
             &config.global,
-        ));
+        ).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
         for listen in &config.listens {
             if listen.disabled { continue; }
             // A section built in code with `addr` alone is one plaintext bind on it.
