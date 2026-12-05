@@ -317,6 +317,7 @@ fn bit_length(m: &[u8]) -> u32 {
         return 0;
     }
     ((m.len() - 1) as u32 * 8 + (8 - m[0].leading_zeros()))
+}
 
 /// The bit length of a DER `INTEGER`'s value (`EVP_PKEY_bits` equivalent): the content bytes,
 /// with the leading sign byte (a single `0x00`) dropped, then the high bits counted.
@@ -859,7 +860,9 @@ mod tests {
         let exts = tlv(0x30, &bad);
         let der = cert_with_extensions(&exts);
         assert_eq!(san_oneline(&der), Some("".to_string()));
+    }
 
+    #[test]
     fn pkey_algo_reports_the_key_type_and_size() {
         const RSA_OID: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
         const EC_OID: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
