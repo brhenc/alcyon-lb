@@ -82,7 +82,7 @@ pub(crate) fn parse_tcp_req_connection(
                 return Err(ConfigError::new(
                     act_tok.line,
                     act_tok.col,
-                    format!("error detected in proxy while parsing 'tcp-request connection {}' rule : expects an argument.", act_tok.text),
+                    "expects an argument",
                 ));
             }
             rules.push(TcpReqConnRule { action: TcpReqConnAction::SetFcTos { expr }, cond });
@@ -94,7 +94,7 @@ pub(crate) fn parse_tcp_req_connection(
                 return Err(ConfigError::new(
                     act_tok.line,
                     act_tok.col,
-                    format!("error detected in proxy while parsing 'tcp-request connection {}' rule : expects an argument.", act_tok.text),
+                    "expects an argument",
                 ));
             }
             rules.push(TcpReqConnRule { action: TcpReqConnAction::SetFcMark { expr }, cond });
@@ -276,7 +276,7 @@ pub(crate) fn parse_tcp_req_session(
                     return Err(ConfigError::new(
                         act_tok.line,
                         act_tok.col,
-                        format!("error detected in proxy while parsing 'tcp-request session {}' rule : expects an argument.", act_tok.text),
+                        "expects an argument",
                     ));
                 }
                 rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetFcTos { expr }, cond });
@@ -288,7 +288,7 @@ pub(crate) fn parse_tcp_req_session(
                     return Err(ConfigError::new(
                         act_tok.line,
                         act_tok.col,
-                        format!("error detected in proxy while parsing 'tcp-request session {}' rule : expects an argument.", act_tok.text),
+                        "expects an argument",
                     ));
                 }
                 rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetFcMark { expr }, cond });
@@ -615,7 +615,7 @@ fn parse_tcp_req_content_at(
                 // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
-                    return Err(ConfigError::new(act_tok.line, act_tok.col, format!("error detected in proxy while parsing 'tcp-request content {}' rule : expects an argument.", act_tok.text)));
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
                 }
                 rules.push(TcpReqContentRule { action: TcpReqContentAction::SetFcTos { expr }, cond, line: 0 });
             }
@@ -623,21 +623,21 @@ fn parse_tcp_req_content_at(
                 // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
-                    return Err(ConfigError::new(act_tok.line, act_tok.col, format!("error detected in proxy while parsing 'tcp-request content {}' rule : expects an argument.", act_tok.text)));
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
                 }
                 rules.push(TcpReqContentRule { action: TcpReqContentAction::SetFcMark { expr }, cond, line: 0 });
             }
             "set-bc-tos" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
-                    return Err(ConfigError::new(act_tok.line, act_tok.col, format!("error detected in proxy while parsing 'tcp-request content {}' rule : expects an argument.", act_tok.text)));
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
                 }
                 rules.push(TcpReqContentRule { action: TcpReqContentAction::SetBcTos { expr }, cond, line: 0 });
             }
             "set-bc-mark" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
-                    return Err(ConfigError::new(act_tok.line, act_tok.col, format!("error detected in proxy while parsing 'tcp-request content {}' rule : expects an argument.", act_tok.text)));
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
                 }
                 rules.push(TcpReqContentRule { action: TcpReqContentAction::SetBcMark { expr }, cond, line: 0 });
             }
