@@ -151,6 +151,7 @@ pub(crate) fn parse_server(
     default_server: Option<&DefaultServerConfig>,
     from: &ServerFrom,
     proxy: &str,
+    mode: Mode,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
@@ -172,9 +173,40 @@ pub(crate) fn parse_server(
     // No port is port 0: the server connects to the stream's destination port
     // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt). A `+`/`-` port is the same
     // thing with an offset, which `parse_server_addr` returns fourth.
-    let (addr, is_quic, fqdn, port_ofst) = parse_server_addr(&tokens[2], Some(0))?;
+    let (addr, is_quic, fqdn, port_ofst, family, is_udp) = parse_server_addr(&tokens[2], Some(0))?;
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
+    }
+    // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use.
+    // HAProxy reports this as a check that names its own place (one alert, its `[file:line]` in
+    // the text) followed by the `Fatal errors found in configuration.` summary line. The parser
+    // stops at the first such server, so the summary is emitted exactly once.
+    if is_udp {
+        return Err(ConfigError::alerts(vec![
+            (kw.line, format!(
+                "{{at}} : unsupported transport for server address in '{}' backend.",
+                mode.name()
+            )),
+            (0, "Fatal errors found in configuration.".to_string()),
+        ]));
+    }
+    // A family that contradicts an IP literal (`tcp4@` with an IPv6 address) is refused at parse
+    // time, with the same text the resolution step produces for an unresolvable host.
+    if let (Some(fam), None) = (family, fqdn.as_ref()) {
+        let ip_fam = match addr.ip() {
+            std::net::IpAddr::V4(_) => 4,
+            std::net::IpAddr::V6(_) => 6,
+        };
+        if ip_fam != fam && !addr.ip().is_unspecified() {
+            let display = match addr.ip() {
+                std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+                std::net::IpAddr::V4(ip) => ip.to_string(),
+            };
+            return Err(ConfigError::alerts(vec![
+                (kw.line, format!("{{at}} : 'server {proxy}/{}' : could not resolve address '{display}'.", tokens[1].text)),
+                (0, "Failed to initialize server(s) addr.".to_string()),
+            ]));
+        }
     }
     let who = Some(tokens[1].text.as_str());
     if let Some(name) = &fqdn {
@@ -791,6 +823,7 @@ pub(crate) fn parse_server_template(
     extras: &mut ServerExtras,
     default_server: Option<&DefaultServerConfig>,
     proxy: &str,
+    mode: Mode,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
@@ -847,7 +880,7 @@ pub(crate) fn parse_server_template(
         let before = servers.len();
         // The template stripped its own `from` (see above) and already reduced `default_server`
         // to `None` for `from none`, so the per-server line starts at the usual keyword position.
-        parse_server(servers, extras, default_server, &ServerFrom::UnnamedDefault, proxy, &line, kw)?;
+        parse_server(servers, extras, default_server, &ServerFrom::UnnamedDefault, proxy, mode, &line, kw)?;
         if n == low && extras.names.last().is_some_and(|e| e.index as usize == before) {
             if let Some(e) = extras.names.last_mut() {
                 e.template = Some(prefix.as_str().into());
@@ -2199,7 +2232,9 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     }
     let tok = |text: &str| Token { text: text.to_string(), line: 1, col: 1 };
     let addr_tok = tok(args[1]);
-    let (addr, is_quic, fqdn, port_ofst) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    // `add server` does not enforce the address family (HAProxy resolves it lazily); the udp
+    // transport is rejected by the CLI handler, which knows the backend's mode.
+    let (addr, is_quic, fqdn, port_ofst, _family, _is_udp) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
     if is_quic {
         return Err("QUIC not supported for backend servers".to_string());
     }

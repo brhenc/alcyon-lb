@@ -160,10 +160,9 @@ fn load_rows(sock: &str) -> Vec<Row> {
             oracle: Outcome::Refused(format!("'bind' : unsupported stream protocol for datagram family 10 address 'quic6@[::1]:{p}'; QUIC is not compiled in if this is what you were looking for.")),
         } },
         // The bracket form without a port.
-        Row { n: 27, bind: "bind [::1]".into(), expected: Expect {
-            alcyon: Outcome::Refused("missing port in address '[::1]'".into()),
-            oracle: Outcome::Refused("'bind' : missing port specification in '[::1]'".into()),
-        } },
+        Row { n: 27, bind: "bind [::1]".into(), expected: refused(
+            "'bind' : missing port specification in '[::1]'".to_string(),
+        ) },
         // The family prefix and the address disagree (`str2sa` with a forced family).
         Row { n: 28, bind: format!("bind ipv4@[::1]:{p}"), expected: refused(
             format!("'bind' : invalid address: '[::1]' in 'ipv4@[::1]:{p}'"),

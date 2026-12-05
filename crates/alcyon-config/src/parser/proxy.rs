@@ -462,6 +462,7 @@ pub(crate) fn parse_listen_directive(
                 proxy.default_server.as_ref(),
                 &from,
                 &proxy.name,
+                proxy.mode,
                 tokens,
                 kw,
             )
@@ -471,6 +472,7 @@ pub(crate) fn parse_listen_directive(
             &mut proxy.server_extras,
             proxy.default_server.as_ref(),
             &proxy.name,
+            proxy.mode,
             tokens,
             kw,
         ),
@@ -845,9 +847,9 @@ pub(crate) fn parse_backend_directive(
                 listens: others.1,
             };
             let from = parse_server_from(&scope, tokens, kw)?;
-            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, tokens, kw)
+            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, be.mode, tokens, kw)
         },
-        "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),
+        "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, be.mode, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
         "http-request" => in_section(
             parse_http_req_rule(&mut be.http_req_rules, tokens, kw)

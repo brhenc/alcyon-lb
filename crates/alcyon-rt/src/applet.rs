@@ -1357,6 +1357,17 @@ impl CliApplet {
             self.finish_msg("Already exists a server with the same name in backend.");
             return;
         }
+        // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use.
+        // (The dynamic path does not enforce the address family; HAProxy resolves it lazily.)
+        if let Some(addr) = words.get(1) {
+            if addr.starts_with("udp@") || addr.starts_with("udp4@") || addr.starts_with("udp6@") {
+                self.finish_msg(&format!(
+                    "unsupported transport for server address in '{}' backend.",
+                    px.mode.name()
+                ));
+                return;
+            }
+        }
         let mut parse_args: Vec<&str> = Vec::with_capacity(words.len());
         parse_args.push(sv_name);
         for w in &words[1..] {
@@ -3610,6 +3621,27 @@ mod rv_d_tests {
         let p = applet.pending.take().expect("publishing");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "New server registered.\n\n");
+        assert!(!change_state().busy);
+    }
+
+    /// The `udp@`/`udp4@`/`udp6@` prefixes select the dgram protocol, which a backend server
+    /// cannot use, so `add server` refuses them (matching HAProxy's `unsupported transport for
+    /// server address in '<mode>' backend.`).
+    #[test]
+    fn add_server_refuses_udp_transport() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  balance roundrobin\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+
+        // No guard held: the change runs straight through to the transport check and the
+        // refusal answers in place (no park), dropping the guard as it returns.
+        applet.handle_add_server("be/s2 udp@127.0.0.1:81", &mut ctx);
+        assert!(applet.pending.is_none(), "refused immediately, not parked");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "unsupported transport for server address in 'http' backend.\n\n");
         assert!(!change_state().busy);
     }
 }
