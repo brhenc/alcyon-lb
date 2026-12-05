@@ -1456,7 +1456,14 @@ fn attach_server_to(
     // applied in `make_server_connection`).
     if let Some(bc) = &sess.strm.bc_opts {
         if let Some(tos) = bc.tos {
-            raw::set_tos(srv_fd.as_raw_fd(), sess.client_addr, tos);
+            // The server socket's own family picks the option, not the client's: an IPv6
+            // client may be relayed to an IPv4 server.
+            let local = match rustix::net::getsockname(&srv_fd) {
+                Ok(rustix::net::SocketAddrAny::V4(a)) => Some(SocketAddr::V4(a)),
+                Ok(rustix::net::SocketAddrAny::V6(a)) => Some(SocketAddr::V6(a)),
+                _ => None,
+            };
+            raw::set_tos(srv_fd.as_raw_fd(), local, tos);
         }
         if let Some(mark) = bc.mark {
             raw::set_mark(srv_fd.as_raw_fd(), mark);

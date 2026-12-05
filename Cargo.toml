@@ -12,7 +12,6 @@ members = [
     "crates/alcyon-stick-table",
     "crates/alcyon-tls",
     "crates/alcyon-alloc",
-    "crates/alcyon-sock-opts",
     "crates/alcyon-h1-sys", "crates/slz", "crates/alcyon-mmsg", "crates/alcyon-dns", "crates/alcyon-quic",
 ]
 # T460: the vendored ring fork and its rustls provider are dependencies, not members: `cargo test
@@ -32,7 +31,6 @@ default-members = [
     "crates/alcyon-stick-table",
     "crates/alcyon-tls",
     "crates/alcyon-alloc",
-    "crates/alcyon-sock-opts",
     "crates/slz", "crates/alcyon-mmsg", "crates/alcyon-dns", "crates/alcyon-quic",
 ]
 exclude = ["vendor/ringalcyon", "vendor/rustls-ringalcyon", "vendor/quinn-proto"]

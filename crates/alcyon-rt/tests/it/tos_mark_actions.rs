@@ -699,3 +699,30 @@ fn request(fe: SocketAddr, extra_headers: &[&str]) -> (TcpStream, String) {
     let body = send_request(&mut s, extra_headers);
     (s, body)
 }
+
+/// An IPv6 client relayed to an IPv4 server: `set-bc-tos` sets `IP_TOS` on the server socket,
+/// whose own family picks the option (measured on 3.5-dev11: 32). Choosing by the client's
+/// family set `IPV6_TCLASS` on an IPv4 socket, which the kernel refuses, and left 0.
+#[test]
+fn bc_tos_ipv6_client_ipv4_server() {
+    let o1 = origin();
+    let v6 = {
+        let l = std::net::TcpListener::bind("[::1]:0").expect("bind [::1]");
+        l.local_addr().expect("addr")
+    };
+    let (_fe, child) = start(&format!("  bind {v6}\n  http-request set-bc-tos 32"), "", o1);
+    let mut s = None;
+    for _ in 0..100 {
+        if let Ok(c) = TcpStream::connect(v6) {
+            s = Some(c);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut s = s.expect("connect [::1]");
+    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    send_request(&mut s, &[]);
+    assert_eq!(wait_socket_opts(&child, None, Some(o1)), 32, "server socket IP_TOS");
+    drop(s);
+    drop(child);
+}
