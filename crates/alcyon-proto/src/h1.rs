@@ -586,13 +586,13 @@ impl H1Parser {
         let (method, uri, version) = (&input[span.method], &input[span.uri], &input[span.version]);
         if method.is_ascii() && uri.is_ascii() && version.is_ascii() {
             // The usual line: kept as bytes, nothing read as text.
-            check_request_target_bytes(method, uri)?;
+            check_request_target_bytes(method, uri, self.accept_unsafe_request)?;
             htx.push_req_line_ascii(method, uri, version)
                 .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         } else {
             // A byte outside ASCII: the HTX holds text, and a line that is not UTF-8 is refused.
             let (m, u, v) = (line_text(method)?, line_text(uri)?, line_text(version)?);
-            check_request_target(m, u)?;
+            check_request_target(m, u, self.accept_unsafe_request)?;
             htx.push_req_line(m, u, v)
                 .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         }
@@ -747,9 +747,9 @@ impl H1Parser {
             let (method, uri, version) = (&input[span.method.clone()], &input[span.uri.clone()], &input[span.version.clone()]);
             let ascii = method.is_ascii() && uri.is_ascii() && version.is_ascii();
             if ascii {
-                check_request_target_bytes(method, uri)?;
+                check_request_target_bytes(method, uri, self.accept_unsafe_request)?;
             } else {
-                check_request_target(line_text(method)?, line_text(uri)?)?;
+                check_request_target(line_text(method)?, line_text(uri)?, self.accept_unsafe_request)?;
                 line_text(version)?;
             }
             self.line = Some(ParsedLine::of(method, uri, version));
@@ -1542,7 +1542,7 @@ fn parse_request_line_borrowed(line: &str) -> io::Result<(&str, &str, &str)> {
     // is a 400 (measured on 3.5-dev8-885761-29, T286).
     let version_str = parts.next().filter(|v| is_http_version(v) && line.ends_with(v)).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid HTTP version"))?;
     // (A fourth token is refused above: the version is the last token of the line.)
-    check_request_target(method_str, uri)?;
+    check_request_target(method_str, uri, false)?;
     Ok((method_str, uri, version_str))
 }
 
@@ -1558,7 +1558,7 @@ pub fn check_request_line(method: &str, uri: &str) -> io::Result<()> {
     if method.is_empty() || !method.bytes().all(is_tchar) || uri.is_empty() || !uri.as_bytes().iter().all(target_ok) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid request line"));
     }
-    check_request_target(method, uri)
+    check_request_target(method, uri, false)
 }
 
 /// The end of a request head written as HTX blocks from decoded fields (E1), its line
@@ -1631,16 +1631,19 @@ fn append_fold(htx: &mut HtxSlice<'_>, prefix: &str, folded: &[u8]) -> Result<()
     }
 }
 
-fn check_request_target(method_str: &str, uri: &str) -> io::Result<()> {
-    check_request_target_bytes(method_str.as_bytes(), uri.as_bytes())
+fn check_request_target(method_str: &str, uri: &str, accept_unsafe: bool) -> io::Result<()> {
+    check_request_target_bytes(method_str.as_bytes(), uri.as_bytes(), accept_unsafe)
 }
 
 /// [`check_request_target`] on the bytes of the line.
-fn check_request_target_bytes(method: &[u8], uri: &[u8]) -> io::Result<()> {
+fn check_request_target_bytes(method: &[u8], uri: &[u8], accept_unsafe: bool) -> io::Result<()> {
     // Request-target forms (RFC 9112 section 3.2), as HAProxy's H1 parser enforces them
     // (`reg-tests/http-messaging/h1_request_target_validation.vtc`): origin-form `/...`,
     // absolute-form `scheme://authority...` with any scheme, asterisk-form only for
-    // OPTIONS, authority-form `host:port` only for CONNECT.
+    // OPTIONS, authority-form `host:port` only for CONNECT. The port of a CONNECT
+    // authority is part of the `invalid-connect-authority` violation (`h1_validate_connect_authority`):
+    // HAProxy checks it with the authority, not the request line, so with the option set a
+    // port-less authority is let through here and validated (and let through) there.
     let find = |u: &[u8]| u.windows(3).position(|w| w == b"://");
     let absolute_form = |u: &[u8]| {
         find(u).is_some_and(|p| {
@@ -1651,7 +1654,7 @@ fn check_request_target_bytes(method: &[u8], uri: &[u8]) -> io::Result<()> {
         })
     };
     let is_valid = match method {
-        b"CONNECT" => !uri.starts_with(b"/") && find(uri).is_none() && uri.contains(&b':'),
+        b"CONNECT" => !uri.starts_with(b"/") && find(uri).is_none() && (uri.contains(&b':') || accept_unsafe),
         b"OPTIONS" => uri == b"*" || uri.starts_with(b"/") || absolute_form(uri),
         _ => uri.starts_with(b"/") || absolute_form(uri),
     };
