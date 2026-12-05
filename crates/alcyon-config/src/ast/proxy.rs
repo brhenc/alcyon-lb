@@ -149,6 +149,9 @@ pub struct DefaultsSection {
     pub hash_type: Option<HashType>,
     /// Default affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
     pub hash_preserve_affinity: Option<HashPreserveAffinity>,
+    /// Default `hash-balance-factor`: the maximum number of connections one server of a
+    /// consistent-hash backend may hold. `0` is the default (no bound).
+    pub hash_balance_factor: u32,
     /// Default HTTP check configuration (`option httpchk`).
     pub httpchk: Option<HttpChkConfig>,
     /// This section has an `option httpchk` line of its own (so far): that is what
@@ -771,6 +774,9 @@ pub struct ListenSection {
     pub hash_type: Option<HashType>,
     /// Affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
     pub hash_preserve_affinity: Option<HashPreserveAffinity>,
+    /// `hash-balance-factor`: the maximum number of connections one server of a consistent-hash
+    /// backend may hold. `0` is the default (no bound).
+    pub hash_balance_factor: u32,
     /// Stats applet and dashboard configuration.
     pub stats: StatsConfig,
     /// HTTP check configuration (`option httpchk`).
@@ -1006,6 +1012,7 @@ impl Default for ListenSection {
             http_reuse: None,
             hash_type: None,
             hash_preserve_affinity: None,
+            hash_balance_factor: 0,
             forwardfor: None,
             forwardfor_if_none: false,
             forwarded: None,
@@ -1396,6 +1403,9 @@ pub struct BackendSection {
     pub hash_type: Option<HashType>,
     /// Affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
     pub hash_preserve_affinity: Option<HashPreserveAffinity>,
+    /// `hash-balance-factor`: the maximum number of connections one server of a consistent-hash
+    /// backend may hold. `0` is the default (no bound).
+    pub hash_balance_factor: u32,
     /// Stats applet and dashboard configuration.
     pub stats: StatsConfig,
     /// HTTP check configuration (`option httpchk`).
@@ -1498,6 +1508,7 @@ impl Default for BackendSection {
             max_keep_alive_queue: None,
             hash_type: None,
             hash_preserve_affinity: None,
+            hash_balance_factor: 0,
             stats: StatsConfig::default(),
             httpchk: None,
             proto_check: None,

@@ -187,6 +187,10 @@ pub(crate) fn parse_defaults_directive(
             defaults.hash_preserve_affinity = Some(a);
             Ok(())
         }
+        "hash-balance-factor" => {
+            parse_hash_balance_factor(&mut defaults.hash_balance_factor, tokens, kw)?;
+            Ok(())
+        }
         "grace" => parse_grace(kw),
         "cliexp" => parse_cliexp(kw),
         "srvexp" => parse_srvexp(kw),

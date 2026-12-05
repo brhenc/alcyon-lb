@@ -1991,6 +1991,34 @@ pub(crate) fn parse_hash_preserve_affinity(
     Ok(())
 }
 
+/// `hash-balance-factor <n>`: the maximum number of a server's current connections, as a
+/// fraction (in percent) of the backend's total; a server whose share is already full is
+/// skipped in favour of the next server on the ring. The value is read `atol`-style (a
+/// non-numeric argument is 0) and must be 0 (disabled) or greater than 100.
+pub(crate) fn parse_hash_balance_factor(
+    factor: &mut u32,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    if tokens.len() < 2 || tokens[1].text.is_empty() {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            "'hash-balance-factor' expects an integer argument.",
+        ));
+    }
+    let raw = crate::parser::server_keywords::atol(tokens[1].text.as_str());
+    if raw != 0 && raw <= 100 {
+        return Err(ConfigError::new(
+            tokens[1].line,
+            tokens[1].col,
+            "'hash-balance-factor' must be 0 or greater than 100.",
+        ));
+    }
+    *factor = if raw > i64::from(u32::MAX) { u32::MAX } else { raw as u32 };
+    Ok(())
+}
+
 pub(crate) fn parse_http_reuse(
     reuse: &mut Option<HttpReuse>,
     tokens: &[Token],
