@@ -2593,6 +2593,15 @@ impl TcpSession {
         self.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
     }
 
+    /// Arms the client deadline for the pre-request handshake that is about to run:
+    /// `timeout client-hs` when set, else `timeout client` (0 for either is no timeout). Only
+    /// called at creation: the deadline holds until the client sends data, after which the next
+    /// `arm_client` re-arms it with `timeout client`.
+    pub(crate) fn arm_handshake(&mut self, now: Tick, client_hs_ms: u32) {
+        let ms = if client_hs_ms != 0 { client_hs_ms } else { self.timeouts.client };
+        self.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+    }
+
     /// [`Self::arm_client`] for a half-closed client, off the common pass.
     #[cold]
     #[inline(never)]
@@ -3819,6 +3828,15 @@ impl TcpSession {
         self.accept_proxy.is_pending() || self.cip_state().is_some_and(|c| !c.done)
     }
 
+    /// The client's pre-request handshake still running: a PROXY or NetScaler header to be
+    /// read, or the TLS accept. At creation the client deadline is armed with `timeout
+    /// client-hs` (or `timeout client`) for it; it is re-armed with `timeout client` by the
+    /// next `arm_client` once the client has sent data.
+    #[inline]
+    pub(crate) fn handshake_in_progress(&self) -> bool {
+        self.handshake_pending() || !self.cli_xprt.is_ready()
+    }
+
     /// The end of the connection's handshakes, stamped on the stream's log once, the first
     /// pass that finds them all over: `HAProxy`'s `conn_complete_session` sets
     /// `sess->t_handshake = now - accept_ts` the moment the last layer (the PROXY or CIP
@@ -4084,10 +4102,17 @@ impl TcpSession {
             // Read from the client into the request buffer while reading is permitted
             // and buffer space exists. Backpressure stops reads when full.
             if self.cli_state.can_read() && !self.req.is_full() && !self.cli_cant_recv && self.alloc_or_wait_req()? {
+                // The transport handshake (the TLS accept) can complete while no plaintext
+                // byte is returned; that is a state change, so the pass re-arms the client
+                // deadline with `timeout client` (R6).
+                let hs_done = self.cli_xprt.is_ready();
                 let dst = self.req.writable();
                 let asked = dst.len();
                 let r = self.cli.recv(&mut self.cli_xprt, dst)?;
                 self.cli_cant_recv = self.polls_cli() && self.cli_xprt.drained(r, asked);
+                if !hs_done && self.cli_xprt.is_ready() {
+                    changed = true;
+                }
                 match r {
                     // The client left before a byte of the expected header.
                     Io::Eof if self.awaiting_cip_header() => self.refuse_cip_header(CipError::Empty),

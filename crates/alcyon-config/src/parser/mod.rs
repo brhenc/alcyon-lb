@@ -1831,8 +1831,9 @@ pub(crate) fn parse_timeout_directive(
         // (`sc_set_hcto`, `src/stconn.c`).
         "client-fin" => &mut timeouts.client_fin,
         "server-fin" => &mut timeouts.server_fin,
-        // HAProxy's, which Alcyon has no use for: refused rather than dropped (T240).
-        "client-hs" => &mut None,
+        // The handshake's timeout (the PROXY or NetScaler header, or the TLS accept) before
+        // the session begins; `proxy_parse_timeout` keeps it, frontend-capability only.
+        "client-hs" => &mut timeouts.client_hs,
         _ => {
             return Err(ConfigError::new(
                 kw.line,
@@ -1864,15 +1865,13 @@ pub(crate) fn parse_timeout_directive(
             format!("'timeout {target}' : unexpected extra argument '{}' after value '{}'.", extra.text, value.text),
         ));
     }
-    if target == "client-hs" {
-        return Err(ConfigError::new(kw.line, kw.col, format!("'timeout {target}' is not implemented in Alcyon")));
-    }
     // `proxy_parse_timeout`: a timeout that needs a capability the section lacks is kept but
-    // warned as ignored. `client-fin` needs the frontend capability, `server-fin` the backend
-    // one; a `defaults`/`listen` section has both, so neither is warned there.
+    // warned as ignored. `client-fin` and `client-hs` need the frontend capability,
+    // `server-fin` the backend one; a `defaults`/`listen` section has both, so none is warned
+    // there.
     if let TimeoutCap::Backend(name) = cap {
-        if target == "client-fin" {
-            warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &format!("'timeout client-fin' will be ignored because backend '{name}' has no frontend capability"));
+        if target == "client-fin" || target == "client-hs" {
+            warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &format!("'timeout {target}' will be ignored because backend '{name}' has no frontend capability"));
         }
     }
     if let TimeoutCap::Frontend(name) = cap {

@@ -256,6 +256,10 @@ pub struct TimeoutConfig {
     pub connect: Option<Duration>,
     pub client: Option<Duration>,
     pub client_fin: Option<Duration>,
+    /// `timeout client-hs`: the timeout of a connection's handshake (the PROXY or NetScaler
+    /// header, or the TLS accept) before its session begins. The handshake runs under
+    /// `timeout client` when unset.
+    pub client_hs: Option<Duration>,
     pub server: Option<Duration>,
     pub server_fin: Option<Duration>,
     pub http_request: Option<Duration>,

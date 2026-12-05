@@ -394,6 +394,7 @@ in HAProxy).
 | After a `wait-for-body` 408 | keeps the connection | closes it | none needed |
 | Stalled HTTP/1 upload | 400 at 2x `timeout client` | 400 at 1x `timeout client` (stricter) (VV-9) | none needed |
 | TLS handshake that stalls | `timeout client` only | also `timeout http-request` (stricter) | none needed |
+| `timeout client-hs` on a QUIC bind | applies to the QUIC handshake (`quic_conn.c`) | not implemented (out of scope): QUIC handshakes are not timed by `timeout client-hs` | none needed |
 | h2 connection that never sends a request | GOAWAY at `timeout http-request` | close at `timeout http-request` without GOAWAY | none needed |
 
 ## Request-head violations that dev11 refuses and its `http-hardening` can accept

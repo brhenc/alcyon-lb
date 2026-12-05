@@ -243,6 +243,7 @@ mod h1_case_adjust;
 mod headers_bin_actions;
 mod h2_alpn_settings;
 mod handshake_timer;
+mod timeout_client_hs;
 mod h2_buffering;
 mod h2_early_response_rst;
 mod h2_extended_connect;
