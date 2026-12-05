@@ -3614,13 +3614,13 @@ impl TcpSession {
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there
         // in place (`index_head_in_place`): its blocks are descriptors over those bytes, names
         // as they came in; only what the parser changes, and what the rules add, goes after it.
-        // The buffer holds the head and a descriptor per counted line (`MAX_REQUEST_HEADERS`,
+        // The buffer holds the head and a descriptor per counted line (`tune.http.maxhdr` less one,
         // the start line, the end of the head, a `Sec-WebSocket-Key` the proxy may write); a
         // head of more lines (uncounted `Connection` lines) is sized by its lines and indexed
         // again.
         use alcyon_proto::htx::{HtxRegion, HtxSlice, HTX_DESC_SIZE};
         let region = HtxRegion { head_start: 0, head_end: head_len, reserve_start: head_len };
-        let mut lines = usize::from(alcyon_proto::h1::MAX_REQUEST_HEADERS) + 3;
+        let mut lines = usize::from(h1_parser.max_headers) + 3;
         let mut sized = false;
         let (tail, blocks) = loop {
             self.clear_htx();
