@@ -70,6 +70,12 @@ pub(crate) fn parse_defaults_directive(
             format!("'{}' not allowed in 'defaults' section.", kw.text),
         )),
         "default-server" => parse_default_server(&mut defaults.default_server, tokens, kw),
+        // The defaults' `source` is inherited by every server of the proxies that don't set
+        // their own; it is a single address/port (no range) on this line.
+        "source" => {
+            defaults.default_server.get_or_insert_with(Default::default).source = Some(server::parse_source_arg(&tokens[..], None, false)?);
+            Ok(())
+        }
         "stats" => parse_stats_directive(&mut defaults.stats, tokens, kw, true),
         "errorfile" | "errorfiles" | "http-error" | "errorloc" | "errorloc302" | "errorloc303" => {
             parse_proxy_error_page(&mut defaults.error_files, &mut defaults.error_replies, tokens, kw)

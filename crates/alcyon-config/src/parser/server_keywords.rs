@@ -92,9 +92,11 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     )),
     kw!("shard", Arg::Word, Ignore("peers only")),
     kw!("slowstart", Arg::Delay, Ignore("the warm-up of a server coming back up")),
-    kw!("source", Arg::Word, ROUTE),
+    // `source` is implemented in `server.rs` (T281); `usesrc` and `interface` stay refused here.
     kw!("strict-maxconn", Arg::None, Ignore("whether idle connections count against maxconn")),
     kw!("usesrc", Arg::None, ROUTE),
+    // `interface` is `SO_BINDTODEVICE`; it needs privileges and Alcyon has no equivalent.
+    kw!("interface", Arg::Word, Refuse("Alcyon does not implement SO_BINDTODEVICE; connections would be made on the wrong interface")),
     // src/check.c
     kw!("agent-addr", Arg::Word, CHECK),
     kw!("agent-check", Arg::None, CHECK),

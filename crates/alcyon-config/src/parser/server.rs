@@ -235,6 +235,8 @@ pub(crate) fn parse_server(
     // `srv_settings_cpy` copies `default-server`'s proxy and check mode (src/server.c).
     let mut socks4 = base.and_then(|d| d.socks4);
     let mut check_via_socks4 = base.is_some_and(|d| d.check_via_socks4);
+    // The proxy's `source` (its `conn_src`) is inherited; a server's own `source` overrides it.
+    let mut source = base.and_then(|d| d.source);
     // `default-server` carries no address, so `HAProxy`'s `srv_parse_tcp_md5sig` stores
     // no key in the default-server (and nothing inherits one); a server's key comes
     // only from its own `tcp-md5sig`.
@@ -297,6 +299,12 @@ pub(crate) fn parse_server(
             "no-check-send-proxy" => check_send_proxy = false,
             "socks4" => {
                 socks4 = Some(parse_socks4_addr(tokens, i, who)?);
+                i += 1;
+            }
+            // The server's own `source` overrides the proxy's (`conn_src`); it may give a port
+            // range the server's connections take their source ports from.
+            "source" => {
+                source = Some(parse_source_arg(&tokens[i..], who, true)?);
                 i += 1;
             }
             "check-via-socks4" => check_via_socks4 = true,
@@ -590,6 +598,9 @@ pub(crate) fn parse_server(
     extras.name_lines.insert(tokens[1].text.as_str().into(), u32::try_from(kw.line).unwrap_or(u32::MAX));
     if let Some(p) = socks4 {
         extras.socks4.push((index, p));
+    }
+    if let Some(s) = source {
+        extras.source.push((index, s));
     }
     if check_via_socks4 {
         extras.check_via_socks4.push(index);
@@ -1286,6 +1297,63 @@ fn parse_pool_purge_delay(tokens: &[Token], i: usize, who: Option<&str>) -> Resu
     })
 }
 
+/// The `source <addr>[:<port>]` keyword (`srv_parse_source`): the address (and optionally the
+/// port, or a port range on a `server` line) the connections to the server bind to, which is
+/// what the server's peer sees. `tokens[0]` is the `source` keyword, `tokens[1]` its argument;
+/// `server` is the server name (`None` on a `defaults`/`backend`/`listen` line); `allow_range`
+/// is true only on a `server` (or `default-server`) line, where the port may be a range.
+pub(crate) fn parse_source_arg(tokens: &[Token], server: Option<&str>, allow_range: bool) -> Result<ServerSource, ConfigError> {
+    let prefix = server_keywords::server_prefix(server);
+    let kw = &tokens[0];
+    let arg = match tokens.get(1).filter(|t| !t.text.is_empty()) {
+        Some(a) => a,
+        None => {
+            // `HAProxy`'s missing-argument message differs by level: the server line allows a
+            // range and ends with "as argument" and two dots.
+            let what = if allow_range {
+                "expects <addr>[:<port>[-<port>]], and optionally 'usesrc' <addr>, and 'interface' <name> as argument.."
+            } else {
+                "expects <addr>[:<port>], and optionally 'usesrc' <addr>, and 'interface' <name>."
+            };
+            return Err(ConfigError::new(kw.line, kw.col, format!("{prefix}'source' {what}")));
+        }
+    };
+    match address::parse_source_addr(arg, allow_range) {
+        Ok(src) => {
+            // `usesrc` and `interface` follow the address in `HAProxy` (`srv_parse_source`);
+            // Alcyon does not implement them. Refuse them with the same "not supported"
+            // message as the server keywords, rather than silently dropping the trailing
+            // word (section lines ignore everything after the `source` argument).
+            if let Some(extra) = tokens.get(2) {
+                if extra.text.as_str() == "usesrc" {
+                    return Err(ConfigError::new(
+                        extra.line,
+                        extra.col,
+                        format!("{prefix}'usesrc' is not supported: Alcyon does not implement it; requests would be routed differently."),
+                    ));
+                }
+                if extra.text.as_str() == "interface" {
+                    return Err(ConfigError::new(
+                        extra.line,
+                        extra.col,
+                        format!("{prefix}'interface' is not supported: Alcyon does not implement SO_BINDTODEVICE; connections would be made on the wrong interface."),
+                    ));
+                }
+            }
+            Ok(src)
+        }
+        Err(e) => {
+            // A server line ends the error with a period; a section line does not.
+            let period = if server.is_some() { "." } else { "" };
+            Err(ConfigError::new(
+                arg.line,
+                arg.col,
+                format!("{prefix}'source {}' : {}{}", arg.text, e.message, period),
+            ))
+        }
+    }
+}
+
 /// Parses `socks4 <addr>:<port>`, refusing hostnames and QUIC prefixes because proxy
 /// addresses are not DNS-resolved.
 fn parse_socks4_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<SocketAddr, ConfigError> {
@@ -1375,6 +1443,12 @@ fn parse_default_server_settings(
             // (`srv_settings_cpy` copies both from the default server).
             "socks4" => {
                 cfg.socks4 = Some(parse_socks4_addr(tokens, i, None)?);
+                i += 1;
+            }
+            // The `default-server`'s `source` is inherited by the backend's servers; on this
+            // line the port may be a range, as on a `server` line.
+            "source" => {
+                cfg.source = Some(parse_source_arg(&tokens[i..], None, true)?);
                 i += 1;
             }
             "check-via-socks4" => cfg.check_via_socks4 = true,

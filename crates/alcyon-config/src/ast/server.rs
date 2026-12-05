@@ -83,6 +83,23 @@ pub enum InitState {
     FullyDown,
 }
 
+/// The `source <addr>[:<port>]` keyword (`src/server.c` `srv_parse_source`, `src/cfgparse-listen.c`):
+/// the address (and optionally the port) the proxy binds to on the connections it opens to the
+/// server, and what the server's peer sees. The port may be a single port (`:20005`) or, on a
+/// `server` line only, a range (`:20000-20002`) the connections take their source ports from.
+/// The port fields are 0 when not given; `range_low` is non-zero only for the range form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerSource {
+    /// The address to bind to.
+    pub addr: std::net::IpAddr,
+    /// The single source port, 0 when the source is an address only (an ephemeral port).
+    pub port: u16,
+    /// The low end of the range, 0 when there is no range.
+    pub range_low: u16,
+    /// The high end of the range, 0 when there is no range.
+    pub range_high: u16,
+}
+
 /// Default server options applied to all servers in a backend.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DefaultServerConfig {
@@ -151,6 +168,9 @@ pub struct DefaultServerConfig {
     pub socks4: Option<SocketAddr>,
     /// `check-via-socks4`: the health checks ride the `socks4` tunnel.
     pub check_via_socks4: bool,
+    /// `source <addr>[:<port>]`: the address (and optionally the port) the connections to the
+    /// servers bind to, inherited by the servers (as in `HAProxy`'s `be->conn_src`).
+    pub source: Option<ServerSource>,
     /// `init-addr`.
     pub init_addr: Option<InitAddr>,
     /// `resolvers <section>`.
@@ -513,6 +533,9 @@ pub struct ServerExtras {
     /// which is asked to dial the server (`socks4_addr` in `src/server.c`); sparse, most
     /// servers have no tunnel.
     pub socks4: Vec<(u32, SocketAddr)>,
+    /// `source <addr>[:<port>]` on a `server` line; it overrides the proxy's (`DefaultServerConfig::source`).
+    /// Sparse, so servers without `source` pay zero heap bytes.
+    pub source: Vec<(u32, ServerSource)>,
     /// The servers whose health checks ride their `socks4` tunnel (`check-via-socks4`); a
     /// server without `socks4` is a no-op.
     pub check_via_socks4: Vec<u32>,
@@ -729,6 +752,7 @@ impl Server {
             track: self.track.clone(),
             init_state: self.init_state,
             socks4: extras.socks4.iter().find(|(i, _)| at(*i)).map(|(_, a)| *a),
+            source: extras.source.iter().find(|(i, _)| at(*i)).map(|(_, s)| *s),
             check_via_socks4: extras.check_via_socks4.iter().any(|i| at(*i)),
             init_addr: name.map(|n| n.init_addr),
             resolvers: extras.resolvers_refs.iter().find(|(i, _, _)| at(*i)).map(|(_, _, r)| r.clone()),

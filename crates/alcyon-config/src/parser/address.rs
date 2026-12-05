@@ -364,6 +364,89 @@ pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool, Opti
     parse_addr(token, None, true, false).map(|(a, q, n, _)| (a, q, n))
 }
 
+/// The address (and optionally the port, or a port range on a `server` line) of a `source
+/// <addr>[:<port>]` keyword (`srv_parse_source`, `str2sa_range` with `PA_O_PORT_RANGE` on the
+/// server line only, not set on a section line). The returned errors carry `HAProxy`'s text
+/// but not the `'source <arg>' :` prefix and not the trailing period a server line adds —
+/// `parse_source_arg` in `server.rs` formats those.
+pub(crate) fn parse_source_addr(token: &Token, allow_range: bool) -> Result<ServerSource, ConfigError> {
+    let full = &token.text;
+    // The port separator: the last `]` or `:`, never the first byte (`str2sa_range`).
+    let mut separator: Option<(usize, char)> = None;
+    for i in (1..full.len()).rev() {
+        let ch = full.as_bytes()[i];
+        if ch == b']' || ch == b':' {
+            separator = Some((i, ch as char));
+            break;
+        }
+    }
+    let (host, port_str) = match separator {
+        Some((i, ':')) => (full[..i].to_owned(), full[i + 1..].to_owned()),
+        // A `]` separator (bracketed address) or none: the whole string is the address.
+        _ => (full.to_owned(), String::new()),
+    };
+
+    // The port: a single port, or a range (server line only).
+    let (port, range_low, range_high): (u16, u16, u16) = if port_str.is_empty() {
+        (0, 0, 0)
+    } else if port_str.starts_with('-') || port_str.starts_with('+') {
+        return Err(ConfigError::new(token.line, token.col, format!("port offset not permitted here in '{full}'")));
+    } else if port_str.as_bytes()[0].is_ascii_digit() {
+        if port_str.contains('-') {
+            if !allow_range {
+                return Err(ConfigError::new(token.line, token.col, format!("port range not permitted here in '{full}'")));
+            }
+            let (low_s, high_s) = port_str.split_once('-').unwrap();
+            let low = parse_port_value(token, low_s, full)?;
+            let high = parse_port_value(token, high_s, full)?;
+            if low > high {
+                return Err(ConfigError::new(token.line, token.col, format!("invalid port range '{port_str}'")));
+            }
+            (0, low, high)
+        } else {
+            let port = parse_port_value(token, &port_str, full)?;
+            (port, 0, 0)
+        }
+    } else {
+        return Err(ConfigError::new(token.line, token.col, format!(
+            "invalid character '{}' in port number '{port_str}' in '{full}'",
+            port_str.chars().next().unwrap()
+        )));
+    };
+
+    // The host: a literal or a name resolved at load. `parse_check_addr_host` ends its
+    // "invalid address" text with a period; strip it, the caller adds the level's period.
+    let ip = match parse_check_addr_host(&host, 0, token.line, token.col, full) {
+        Ok(ip) => ip,
+        Err(e) => {
+            let msg = e.message.trim_end_matches('.').to_string();
+            return Err(ConfigError::new(token.line, token.col, msg));
+        }
+    };
+    Ok(ServerSource { addr: ip, port, range_low, range_high })
+}
+
+/// One port of a `source` value: `strtol` into an `int` (the digits up to the first non-digit,
+/// clamped), then the range check — `70000` and the like are an "invalid port", and a
+/// non-digit is an "invalid character", as `str2sa_range` reports.
+fn parse_port_value(token: &Token, port_str: &str, full: &str) -> Result<u16, ConfigError> {
+    let mut n: i64 = 0;
+    for c in port_str.chars() {
+        if let Some(d) = c.to_digit(10) {
+            n = n.saturating_mul(10).saturating_add(d as i64);
+        } else {
+            return Err(ConfigError::new(token.line, token.col, format!(
+                "invalid character '{c}' in port number '{port_str}' in '{full}'",
+            )));
+        }
+    }
+    if (0..=65535).contains(&n) {
+        Ok(n as u16)
+    } else {
+        Err(ConfigError::new(token.line, token.col, format!("invalid port '{port_str}'")))
+    }
+}
+
 /// `localhost` is a name like any other on a server line (libc gives `::1` first on most
 /// hosts, A.t1f); elsewhere it is still `127.0.0.1`.
 fn host_ip(s: &str, allow_name: bool, name: &mut Option<String>, line: usize, col: usize) -> Result<IpAddr, ConfigError> {

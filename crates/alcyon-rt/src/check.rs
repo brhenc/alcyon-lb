@@ -3563,7 +3563,10 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
         c.target = addr;
         c.proxy_addr
     });
-    let (sock, mut immediate) = crate::socks4::connect_opts(addr, proxy, false, None)?;
+    // The source applies to health checks too (`doc/configuration.txt`): the check binds to
+    // the server's source address before connecting.
+    let source = proxies.get(check.proxy()).and_then(|px| px.srv_set().source_addr_at(check.server()));
+    let (sock, mut immediate) = crate::socks4::connect_opts(addr, proxy, false, None, source)?;
     if check.run.socks4.is_some() {
         immediate = false;
     }

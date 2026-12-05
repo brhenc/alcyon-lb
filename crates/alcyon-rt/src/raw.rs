@@ -212,7 +212,7 @@ pub fn from_any(a: &SocketAddrAny) -> Option<SocketAddr> {
 /// # Errors
 /// Returns an error if socket creation fails or if `connect` fails immediately with an error other than `EINPROGRESS`.
 pub fn connect(addr: SocketAddr) -> io::Result<(OwnedFd, bool)> {
-    connect_opts(addr, false, None)
+    connect_opts(addr, false, None, None)
 }
 
 /// [`connect`], with TCP Fast Open when `tfo` (server `tfo`): `TCP_FASTOPEN_CONNECT`, which
@@ -224,7 +224,7 @@ pub fn connect(addr: SocketAddr) -> io::Result<(OwnedFd, bool)> {
 ///
 /// # Errors
 /// As [`connect`].
-pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>) -> io::Result<(OwnedFd, bool)> {
+pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>, source: Option<SocketAddr>) -> io::Result<(OwnedFd, bool)> {
     let family = match addr {
         SocketAddr::V4(_) => AddressFamily::INET,
         SocketAddr::V6(_) => AddressFamily::INET6,
@@ -250,6 +250,13 @@ pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>) -> io::R
         // Not best effort: `HAProxy` fails the connection when the kernel refuses the
         // key (`proto_tcp.c`, `SF_ERR_SRVCL`), so the error is reported, not dropped.
         alcyon_mmsg::set_tcp_md5sig(fd.as_fd(), addr, key)?;
+    }
+    if let Some(src) = source {
+        // `source`: bind the connection to the given local address before the `connect`
+        // (`tcp_bind_socket` in `src/proto_tcp.c`). `SO_REUSEADDR` lets a port the previous
+        // connection left in `TIME_WAIT` be reused (S5: two connections on the same port).
+        net::sockopt::set_socket_reuseaddr(&fd, true)?;
+        net::bind(&fd, &src)?;
     }
 
     let any = to_any(addr);

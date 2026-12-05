@@ -378,6 +378,37 @@ enum SlotName {
     Custom { name: Box<str>, rename_gen: u64 },
 }
 
+/// The `source` of a server (`srv->conn_src`): the address, and either a single port or a port
+/// range, the proxy binds to on the connections it opens to the server. The port is taken in
+/// turn from the range with a round-robin counter shared across the proxy's clones (an `Arc`),
+/// so every connection to the server gets the next port and cycles through the range; a single
+/// port (`port` non-zero, `range_count` 0) is always reused, with `SO_REUSEADDR` so the closed
+/// connection's port comes back (S5).
+#[derive(Debug, Clone)]
+struct ServerSource {
+    /// The address to bind to.
+    addr: IpAddr,
+    /// The single source port; 0 when the source is a range.
+    port: u16,
+    /// The low end of the range; 0 when not a range.
+    range_low: u16,
+    /// The number of ports in the range; 0 when not a range.
+    range_count: u16,
+    /// The round-robin counter, shared by every clone of this proxy; `None` when not a range.
+    counter: Option<Arc<AtomicU32>>,
+}
+
+impl ServerSource {
+    /// The source port for the next connection to this server, cycling through the range; or
+    /// the single port.
+    fn next_port(&self) -> u16 {
+        match self.range_count {
+            0 => self.port,
+            n => self.range_low + (self.counter.as_ref().unwrap().fetch_add(1, Ordering::Relaxed) as u16 % n),
+        }
+    }
+}
+
 /// The per-server arrays of a [`ProxyIdInfo`], private to this module for the same reason.
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Default)]
@@ -424,6 +455,10 @@ pub struct ServerIdArrays {
     /// server; empty when no server has a tunnel (kept off `Proxy`'s inline size,
     /// `struct_sizes.rs`).
     server_socks4: Vec<Option<SocketAddr>>,
+    /// Each server's `source <addr>[:<port>]`: the address (and port or range) the proxy binds
+    /// to on the connections to the server; empty when no server has one (kept off `Proxy`'s
+    /// inline size, `struct_sizes.rs`).
+    server_source: Vec<Option<ServerSource>>,
     /// Each server's `check-via-socks4`: the health checks ride the tunnel; empty when none.
     server_check_via_socks4: Vec<bool>,
     /// Per-server `observe` state; `None` when no server enables `observe`.
@@ -802,6 +837,7 @@ impl ServerIdArrays {
             server_check_ports: server_check_ports(servers),
             server_check_addrs: server_check_addrs(servers),
             server_socks4: server_socks4(servers.len(), extras),
+            server_source: server_source(servers.len(), extras),
             server_check_via_socks4: server_check_via_socks4(servers.len(), extras),
             server_observe: server_observe(servers),
             server_agent_checks: extras.agent_checks.clone(),
@@ -975,6 +1011,30 @@ fn server_socks4(count: usize, extras: &alcyon_config::ast::ServerExtras) -> Vec
         let idx = idx as usize;
         if idx < count {
             slots[idx] = Some(addr);
+        }
+    }
+    slots
+}
+
+/// Each server's `source`, from the sparse `ServerExtras::source`: the runtime [`ServerSource`],
+/// with the range's round-robin counter allocated here, once, at load. `None` for a server
+/// without a source; empty when no server has one.
+fn server_source(count: usize, extras: &alcyon_config::ast::ServerExtras) -> Vec<Option<ServerSource>> {
+    if extras.source.is_empty() {
+        return Vec::new();
+    }
+    let mut slots = vec![None; count];
+    for &(idx, src) in &extras.source {
+        let idx = idx as usize;
+        if idx < count {
+            let is_range = src.range_low != 0;
+            slots[idx] = Some(ServerSource {
+                addr: src.addr,
+                port: src.port,
+                range_low: src.range_low,
+                range_count: if is_range { src.range_high - src.range_low + 1 } else { 0 },
+                counter: is_range.then(|| Arc::new(AtomicU32::new(0))),
+            });
         }
     }
     slots
@@ -1690,6 +1750,16 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn socks4_at(&self, i: usize) -> Option<SocketAddr> {
         self.0.ids.srv.server_socks4.get(i).copied().flatten()
+    }
+
+    /// Slot `i`'s `source` address (and port), the local address to bind before connecting to
+    /// the server: `None` for a server without one. For a port range the next port is taken in
+    /// turn (round-robin); for a single port the same port is returned every time.
+    #[must_use]
+    pub fn source_addr_at(&self, i: usize) -> Option<SocketAddr> {
+        self.0.ids.srv.server_source.get(i).and_then(|s| {
+            s.as_ref().map(|s| SocketAddr::new(s.addr, s.next_port()))
+        })
     }
 
     /// Whether slot `i`'s health checks ride its SOCKS4 tunnel (`check-via-socks4`).

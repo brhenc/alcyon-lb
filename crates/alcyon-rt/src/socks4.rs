@@ -70,6 +70,7 @@ pub fn connect_opts(
     proxy: Option<SocketAddr>,
     tfo: bool,
     md5sig: Option<&[u8]>,
+    source: Option<SocketAddr>,
 ) -> std::io::Result<(std::os::unix::io::OwnedFd, bool)> {
     let dst = match proxy {
         Some(p) => {
@@ -80,7 +81,7 @@ pub fn connect_opts(
         }
         None => target,
     };
-    crate::raw::connect_opts(dst, tfo, md5sig)
+    crate::raw::connect_opts(dst, tfo, md5sig, source)
 }
 
 /// The two phases of a handshake in flight, one per `CO_FL_SOCKS4_*`.
@@ -264,7 +265,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_v4 = listener.local_addr().unwrap();
-        let err = connect_opts(v6, Some(proxy_v4), false, None).unwrap_err();
+        let err = connect_opts(v6, Some(proxy_v4), false, None, None).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(rustix::io::Errno::INVAL.raw_os_error()));
     }
 
