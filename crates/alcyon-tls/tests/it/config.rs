@@ -43,6 +43,7 @@ fn default_bind() -> BindConfig {
         max_ver: None,
         tls_tickets: None,
         no_alpn: false,
+        ssl_maxrecord: 0,
     }
 }
 
@@ -257,6 +258,7 @@ mod alpn {
             max_ver: None,
             tls_tickets: None,
             no_alpn: false,
+            ssl_maxrecord: 0,
         }
     }
 
@@ -333,6 +335,7 @@ mod versions {
             max_ver: max,
             tls_tickets: None,
             no_alpn: false,
+            ssl_maxrecord: 0,
         };
         (dir, b)
     }

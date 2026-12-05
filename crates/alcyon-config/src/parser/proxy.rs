@@ -1231,6 +1231,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
         max_ver: None,
         tls_tickets: None,
         no_alpn: false,
+        ssl_maxrecord: 0,
     };
     let prefix = format!("'bind {}' in section '{section}'", tokens[1].text);
     let arg = |i: usize, what: &str| -> Result<&Token, ConfigError> {

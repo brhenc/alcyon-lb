@@ -380,6 +380,26 @@ impl BindTls {
     }
 }
 
+/// The rustls `max_fragment_size` for a plaintext limit, or `None` for no limit.
+///
+/// rustls's `max_fragment_size` is the largest record on the wire, including the five-byte
+/// record header; when the record is encrypted it caps the plaintext at
+/// `max_fragment_size - 5 - encryption_overhead`, and for TLS 1.3 (AES-GCM / ChaCha20-Poly1305)
+/// that overhead is 17 (one content-type byte plus the 16-byte AEAD tag). So a plaintext limit
+/// of `n` maps to `n + 5 + 17`. The accepted range is 32..=16389, which expresses plaintext
+/// limits of 10..=16367; below 10 rustls floors at its minimum (10 bytes), and above 16367 the
+/// natural maximum record already fits, so both map to no explicit limit. (For TLS 1.2 the
+/// overhead is larger, so the effective limit is a touch tighter, which still never lets a
+/// record exceed the limit.)
+fn max_fragment_size_for(plaintext_limit: usize) -> Option<usize> {
+    match plaintext_limit {
+        0 => None,
+        n if n < 10 => Some(32),
+        n if n <= 16367 => Some(n + 22),
+        _ => None,
+    }
+}
+
 fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> Result<BindTls, String> {
     // The keys are loaded by the provider that signs with them; its key provider is the same
     // whatever the suites.
@@ -457,6 +477,9 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
         .with_server_credential_resolver(Arc::clone(&resolver) as Arc<dyn ServerCredentialResolver>)
         .map_err(|e| format!("Protocol version error: {e:?}"))?;
     config.alpn_protocols = plan.alpn.iter().map(|p| p.clone().into()).collect();
+    // Cap the size of the records the server sends (and thus of the plaintext each carries),
+    // from the global `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
+    config.max_fragment_size = max_fragment_size_for(plan.maxrecord);
     // Session resumption as `HAProxy` has it by default: stateless
     // tickets, and a session-ID cache of `tune.ssl.cachesize` (20000) entries.
     config.session_storage = Arc::new(ExpiringSessions::new(SESSION_CACHE_SIZE));
@@ -646,6 +669,9 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
         builder.with_no_client_auth().map_err(|e| format!("Protocol version error: {e:?}"))?
     };
     config.alpn_protocols = options.alpn.iter().map(|p| p.clone().into()).collect();
+    // Cap the size of the records this backend's TLS sends, from the global
+    // `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
+    config.max_fragment_size = max_fragment_size_for(options.maxrecord);
     if options.no_reuse {
         config.resumption = rustls24::client::Resumption::disabled();
     }

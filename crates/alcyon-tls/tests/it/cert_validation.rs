@@ -30,6 +30,7 @@ fn bind(crt: Vec<String>) -> BindConfig {
         max_ver: None,
         tls_tickets: None,
         no_alpn: false,
+        ssl_maxrecord: 0,
     }
 }
 

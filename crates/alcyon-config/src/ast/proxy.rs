@@ -522,6 +522,10 @@ pub struct BindConfig {
     /// `no-alpn` on the line: do not offer any ALPN on this bind, even when `alpn` is given
     /// (`alpn` resets this, the last one wins).
     pub no_alpn: bool,
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to this SSL bind: the
+    /// maximum number of bytes of plaintext in one record, 0 for no limit. The effective limit
+    /// is the smaller of the two (the hard cap always applies).
+    pub ssl_maxrecord: usize,
 }
 
 impl BindConfig {

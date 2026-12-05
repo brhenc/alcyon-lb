@@ -1613,6 +1613,28 @@ pub(crate) fn parse_global_directive(
             global.tune_ssl_capture_configured = true;
             Ok(())
         }
+        // `ssl_parse_global_int` (src/cfgparse-ssl.c): both keywords share one parser. An extra
+        // argument is refused, an empty argument is refused, and a negative value is refused.
+        // Unlike the capture size there is no "already configured" check: a second occurrence
+        // simply overwrites (the last one wins).
+        "tune.ssl.maxrecord" | "tune.ssl.hard-maxrecord" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects an integer argument.")));
+            };
+            let Ok(size) = usize::try_from(c_atoi(&arg.text)) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
+            };
+            if name == "tune.ssl.maxrecord" {
+                global.tune_ssl_maxrecord = size;
+            } else {
+                global.tune_ssl_hard_maxrecord = size;
+            }
+            Ok(())
+        }
         "alcyon.ja4-compat" => {
             let name = kw.text.as_str();
             if let Some(extra) = tokens.get(2) {
