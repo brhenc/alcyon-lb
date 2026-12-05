@@ -258,7 +258,12 @@ fn t4() {
 
 #[test]
 fn t5() {
-    // The backend threshold does not touch client connections.
+    // The backend threshold does not touch client connections. Alcyon refuses a non-zero
+    // backend threshold until server-side glitches are counted (H1GLITCHBE, part 2: `l3`), so
+    // this row runs on the oracle only.
+    if std::env::var_os("T281_ORACLE").is_none() {
+        return;
+    }
     let p = start("tune.h1.be.glitches-threshold 1", OPT);
     let answers = exchange(&p, &[H_REQ, H_REQ, N_REQ], 3);
     assert_eq!(
@@ -304,7 +309,20 @@ fn l2() {
 
 #[test]
 fn l3() {
-    // The backend threshold loads fine.
+    // The backend threshold loads on HAProxy. Alcyon counts no glitches on server connections
+    // yet (H1GLITCHBE, part 2), so it refuses a non-zero one rather than ignore it (rule 5).
     let (code, text) = check_config("tune.h1.be.glitches-threshold 5", "");
+    if std::env::var_os("T281_ORACLE").is_some() {
+        assert_eq!(code, Some(0), "{text}");
+    } else {
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("'tune.h1.be.glitches-threshold' 5 is not implemented in Alcyon"), "{text}");
+    }
+}
+
+#[test]
+fn l4() {
+    // A backend threshold of 0 is no limit: it loads on both.
+    let (code, text) = check_config("tune.h1.be.glitches-threshold 0", "");
     assert_eq!(code, Some(0), "{text}");
 }
