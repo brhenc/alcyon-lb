@@ -1910,6 +1910,10 @@ fn alias(out: &mut Out, a: Alias, o: Opts, d: &LogData, origin: Option<&'static 
                     Alias::HttpUri => t,
                     Alias::HttpPath => t.split('?').next().unwrap_or(""),
                     Alias::HttpPathOnly => path_only(t).split('?').next().unwrap_or(""),
+                    Alias::HttpVersion => {
+                        // A version absent from the (cut) request line is `HTTP/0.9` (`log.c`).
+                        if v.is_empty() { "HTTP/0.9" } else { v }
+                    }
                     _ => v,
                 },
             };

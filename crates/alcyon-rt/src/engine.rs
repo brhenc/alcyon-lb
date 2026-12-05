@@ -6877,6 +6877,18 @@ pub fn ssl_server_verify_none() -> bool {
     SSL_SERVER_VERIFY_NONE.load(Ordering::Relaxed)
 }
 
+/// `tune.http.logurilen`: how many bytes of the request line are kept for the log; 1023 when
+/// the tune is unset (HAProxy keeps `requri_len - 1`, the default `requri_len` is 1024).
+const DEFAULT_REQURI_LEN: usize = 1023;
+
+static REQURI_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_REQURI_LEN);
+
+/// The number of bytes of the request line kept for the log.
+#[must_use]
+pub fn requri_len() -> usize {
+    REQURI_LEN.load(Ordering::Relaxed)
+}
+
 impl Engine {
     /// Constructs an `Engine` configured from the given parsed config.
     ///
@@ -6892,6 +6904,11 @@ impl Engine {
         config.global.as_ref().and_then(|g| g.ssl_server_verify) == Some(alcyon_config::SslVerify::None),
         Ordering::Relaxed,
     );
+    // `tune.http.logurilen`: fixed at load, read per request with a plain (write-free) load.
+    let requri_len = config.global.as_ref().and_then(|g| g.logurilen).unwrap_or(DEFAULT_REQURI_LEN);
+    REQURI_LEN.store(requri_len, Ordering::Relaxed);
+    // The sample registry reads the same value for `capture.req.uri`.
+    alcyon_sample::registry::set_requri_len(requri_len);
     // Expressions and ACL files compiled for a previous configuration are not reused.
     alcyon_sample::expr::new_generation();
     // The clock of `lastchg` and `lastsess` (`show stat`) starts with the proxies.

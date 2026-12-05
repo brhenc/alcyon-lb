@@ -275,6 +275,13 @@ pub struct GlobalSection {
     pub extra_stats_sockets: Vec<StatsSocket>,
     /// Maximum rewrite size in bytes.
     pub maxrewrite: Option<usize>,
+    /// `tune.http.logurilen <n>`: how many bytes of the request line are kept for the log
+    /// (`%r`, `%HU`, `%HP`, `%HM`, `%HV` and `capture.req.uri` are cut to `<n>` bytes); `None`
+    /// is the default, 1023 bytes.
+    pub logurilen: Option<usize>,
+    /// `tune.http.cookielen <n>`: the longest `capture cookie <name> len <len>` allowed; a
+    /// longer `len` is cut to `<n>` with a warning. `None` is the default, 63.
+    pub cookielen: Option<usize>,
     /// `tune.quic.fe.sec.retry-threshold`: half-open QUIC connections past which a new one
     /// is answered by a Retry; `None` is the default, 100.
     pub quic_retry_threshold: Option<u64>,

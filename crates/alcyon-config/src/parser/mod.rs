@@ -524,7 +524,13 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     CurrentSection::Backend(b) => warn::set_proxy(&b.name),
                     _ => warn::set_proxy(""),
                 }
-                parse_section_directive(section, tokens, kw, (backends.as_slice(), listens.as_slice()))?;
+                // `tune.http.cookielen` is fixed by the global section, which is parsed before
+                // the proxies; carry the resolved length to `parse_capture` (default 63).
+                let cookie_len = global
+                    .as_ref()
+                    .and_then(|g| g.cookielen)
+                    .unwrap_or(crate::parser::logging::DEFAULT_COOKIE_LEN);
+                parse_section_directive(section, tokens, kw, (backends.as_slice(), listens.as_slice()), cookie_len)?;
                 if kw.text == "id" {
                     for (kind, name, id) in section.explicit_id() {
                         if let Some((_, okind, oname, oline)) = explicit_ids.iter().find(|e| e.0 == id) {
@@ -1358,13 +1364,14 @@ pub(crate) fn parse_section_directive(
     tokens: &[Token],
     kw: &Token,
     others: (&[BackendSection], &[ListenSection]),
+    cookie_len: usize,
 ) -> Result<(), ConfigError> {
     match section {
         CurrentSection::Global(g) => parse_global_directive(g, tokens, kw),
         CurrentSection::Defaults(d) => parse_defaults_directive(d, tokens, kw),
-        CurrentSection::Listen(l) => parse_listen_directive(l, tokens, kw, others),
-        CurrentSection::Frontend(f) => parse_frontend_directive(f, tokens, kw),
-        CurrentSection::Backend(b) => parse_backend_directive(b, tokens, kw, others),
+        CurrentSection::Listen(l) => parse_listen_directive(l, tokens, kw, others, cookie_len),
+        CurrentSection::Frontend(f) => parse_frontend_directive(f, tokens, kw, cookie_len),
+        CurrentSection::Backend(b) => parse_backend_directive(b, tokens, kw, others, cookie_len),
         CurrentSection::Userlist(u) => parse_userlist_directive(u, tokens, kw),
         CurrentSection::Ring(r) => ring::parse_ring_directive(r, tokens, kw),
         CurrentSection::LogForward(l) => ring::parse_log_forward_directive(l, tokens, kw),

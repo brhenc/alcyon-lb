@@ -480,6 +480,30 @@ pub(crate) fn parse_global_directive(
             global.hot_size = Some(usize::try_from(n).unwrap_or(usize::MAX));
             Ok(())
         }
+        "tune.http.logurilen" => {
+            // `cfgparse-global.c`: `too_many_args(1)`, then `atol` for the kept request-line
+            // length (`requri_len = atol + 1`; the parser keeps `requri_len - 1`).
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.http.logurilen' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(v) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.http.logurilen' expects an integer argument."));
+            };
+            global.logurilen = Some(usize::try_from(super::server_keywords::atol(&v.text)).unwrap_or(0));
+            Ok(())
+        }
+        "tune.http.cookielen" => {
+            // `cfgparse-global.c`: `too_many_args(1)`, then `atol` for the max capture length
+            // (`cookie_len = atol + 1`; the capture length is cut to `cookie_len - 1`).
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.http.cookielen' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(v) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.http.cookielen' expects an integer argument."));
+            };
+            global.cookielen = Some(usize::try_from(super::server_keywords::atol(&v.text)).unwrap_or(0));
+            Ok(())
+        }
         "tune.fail-alloc" => {
             // `mem_parse_global_fail_alloc` (src/pool.c): `too_many_args(1)`, `atoi`, 0..=100.
             if let Some(extra) = tokens.get(2) {

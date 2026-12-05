@@ -78,6 +78,7 @@ mod bind_name;
 mod bind_options_per_bind;
 mod listen_backlog;
 mod log_abort_during_connect;
+mod log_lens;
 mod log_response_origin;
 mod log_text_quoting;
 mod local_reply_connection;

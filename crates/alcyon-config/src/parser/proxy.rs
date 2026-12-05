@@ -458,6 +458,7 @@ pub(crate) fn parse_listen_directive(
     tokens: &[Token],
     kw: &Token,
     others: (&[BackendSection], &[ListenSection]),
+    cookie_len: usize,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut proxy.mode, tokens, kw),
@@ -650,7 +651,7 @@ pub(crate) fn parse_listen_directive(
         },
         "capture" => {
             let rule_slots = rule_capture_slots(&proxy.http_req_rules);
-            parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, &mut proxy.cookie_capture, rule_slots, tokens, kw, "proxy")
+            parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, &mut proxy.cookie_capture, rule_slots, tokens, kw, "proxy", cookie_len)
         }
         // A `listen` section has both capabilities, so all six settings are stored as-is.
         "clitcpka-cnt" => parse_tcpka_cnt(Some(&mut proxy.clitcpka_cnt), tokens, kw, SectionCap::Both, TcpkaCap::Frontend, &proxy.name),
@@ -671,6 +672,7 @@ pub(crate) fn parse_frontend_directive(
     fe: &mut FrontendSection,
     tokens: &[Token],
     kw: &Token,
+    cookie_len: usize,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "bind" => parse_frontend_bind(fe, tokens, kw),
@@ -809,7 +811,7 @@ pub(crate) fn parse_frontend_directive(
         },
         "capture" => {
             let rule_slots = rule_capture_slots(&fe.http_req_rules);
-            parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, &mut fe.cookie_capture, rule_slots, tokens, kw, "frontend")
+            parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, &mut fe.cookie_capture, rule_slots, tokens, kw, "frontend", cookie_len)
         }
         "retry-on" => Err(ConfigError::new(kw.line, kw.col, "'retry-on' only available in backend or listen section")),
         // `option clitcpka` applies to the accepted client connection (frontend capability); the
@@ -834,6 +836,7 @@ pub(crate) fn parse_backend_directive(
     tokens: &[Token],
     kw: &Token,
     others: (&[BackendSection], &[ListenSection]),
+    cookie_len: usize,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut be.mode, tokens, kw),
@@ -1007,7 +1010,7 @@ pub(crate) fn parse_backend_directive(
         "capture" => {
             warn::push(kw.line, WarnStyle::Spaced, &format!("'{}' ignored because backend '{}' has no frontend capability.", kw.text, be.name));
             let mut cookie = None;
-            parse_capture(&mut Vec::new(), &mut Vec::new(), &mut cookie, 0, tokens, kw, "backend")
+            parse_capture(&mut Vec::new(), &mut Vec::new(), &mut cookie, 0, tokens, kw, "backend", cookie_len)
         }
         // `HAProxy`: "'monitor' ignored because backend has no frontend capability" (a warning);
         // the line is checked, then dropped.
