@@ -303,6 +303,9 @@ pub const NAME_REFD: u8 = 0x1;
 /// A `resolvers` section resolves the slot's address at run time (HAProxy
 /// `SRV_F_NON_PURGEABLE`). `del server` refuses it, but a rename is allowed. Load-only.
 pub const NON_PURGEABLE: u8 = 0x2;
+/// A server marked `non-stick` (HAProxy `SRV_F_NON_STICK`): a request it serves is never written
+/// to a stick table, so the next one is load-balanced again. Load-only: set once, never cleared.
+pub const NON_STICK: u8 = 0x4;
 
 /// The per-server arrays of a [`Proxy`], private to this module (T637, section 4.2): the only
 /// way to a server is [`ServerSet`].
@@ -541,6 +544,18 @@ impl ServerArrays {
                     })
                     .collect()
             });
+        // Each server's `non-stick` bit (`SRV_F_NON_STICK`), set in `server_name_flags` when any
+        // server has one; the empty box means no server is non-stick. `extras.non_stick` is
+        // sparse (server index), as `maxqueue` and `redir` above are.
+        let name_flags = (!extras.non_stick.is_empty()).then(|| {
+            let mut flags = vec![0u8; n];
+            for &i in &extras.non_stick {
+                if let Some(slot) = flags.get_mut(i as usize) {
+                    *slot |= NON_STICK;
+                }
+            }
+            flags.into_boxed_slice()
+        });
         Self {
             cells: Arc::new(ServerCells {
                 base,
@@ -561,7 +576,7 @@ impl ServerArrays {
             server_send_proxy_v2: servers.iter().map(|s| s.send_proxy_v2).collect(),
             server_pp_v2_options: servers.iter().map(|s| s.proxy_v2_options).collect(),
             server_backups: servers.iter().map(|s| s.backup).collect(),
-            server_name_flags: Box::default(),
+            server_name_flags: name_flags.unwrap_or_default(),
             server_maxconn: servers.iter().map(|s| s.maxconn).collect(),
             server_retr: Arc::default(),
             server_check_configs: server_check_configs(servers, check_timeout),
@@ -1118,6 +1133,13 @@ impl Proxy {
     #[must_use]
     pub fn server_cmaint(&self, idx: usize) -> bool {
         self.ids.srv.server_cmaint.get(idx).copied().unwrap_or(false)
+    }
+
+    /// Whether the server at `idx` is `non-stick` (`SRV_F_NON_STICK`): a request it serves is
+    /// never written to a stick table.
+    #[must_use]
+    pub fn server_non_stick(&self, idx: usize) -> bool {
+        self.srv.server_name_flags.get(idx).copied().unwrap_or(0) & NON_STICK != 0
     }
 
     fn rmaint_cell(&self, idx: usize) -> Option<&AtomicU8> {

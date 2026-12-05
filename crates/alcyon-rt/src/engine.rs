@@ -20141,6 +20141,11 @@ fn apply_normalize_uri(
 /// `process_store_rules`: each key queued for a table is stored there with the id of the
 /// server of backend `be_idx` that answered (`server_idx`); with no server, they are dropped.
 fn commit_stick_stores(stores: impl Iterator<Item = (usize, StickKey)>, proxies: &crate::table::Table, be_idx: usize, server_idx: Option<usize>) {
+    // `SRV_F_NON_STICK`: a request the server answered is never stored, so the next one is
+    // load-balanced again (`process_store_rules`, src/stream.c).
+    if server_idx.is_some_and(|i| proxies[be_idx].server_non_stick(i)) {
+        return;
+    }
     let id = server_idx.map(|i| proxies[be_idx].server_puid(i));
     for (t_idx, key) in stores {
         let table = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());

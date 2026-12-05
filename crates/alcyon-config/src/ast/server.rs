@@ -130,6 +130,8 @@ pub struct DefaultServerConfig {
     pub backup: bool,
     /// `tfo` / `no-tfo`: TCP Fast Open on the connection to the server.
     pub tfo: bool,
+    /// `non-stick` / `stick`: a server marked `non-stick` is never written to a stick table.
+    pub non_stick: bool,
     pub cookie: Option<String>,
     /// `redir <prefix>`: `GET`/`HEAD` requests to the servers become a `302` to
     /// `<prefix><path>` instead of reaching them.
@@ -518,6 +520,10 @@ pub struct ServerExtras {
     pub check_via_socks4: Vec<u32>,
     /// `guid <val>` on a `server` line, sparse so servers without a GUID pay zero heap bytes.
     pub guid: Vec<(u32, Box<str>)>,
+    /// The servers with `non-stick` (`SRV_F_NON_STICK`): a request they serve is never written
+    /// to a stick table, so the next one is load-balanced again. Sparse, as most servers are
+    /// sticky: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub non_stick: Vec<u32>,
 }
 
 impl ServerExtras {
@@ -721,6 +727,7 @@ impl Server {
             weight: self.weight,
             backup: self.backup,
             tfo: self.tfo,
+            non_stick: extras.non_stick.iter().any(|i| at(*i)),
             cookie: self.cookie.as_deref().map(|s| s.to_string()),
             redir: extras.redir.iter().find(|(i, _)| at(*i)).map(|(_, r)| r.to_string()),
             disabled: self.disabled,
@@ -855,4 +862,3 @@ impl Server {
         }
     }
 }
-
