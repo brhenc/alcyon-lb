@@ -388,6 +388,31 @@ pub enum Mode {
     Health,
 }
 
+impl Mode {
+    /// The name the configuration and the CLI use (HAProxy's `proxy_mode_str`): the mode that
+    /// `unsupported transport for server address in '<mode>' backend.` reports.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Mode::Tcp => "tcp",
+            Mode::Http => "http",
+            Mode::Health => "health",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_name_matches_proxy_mode_str() {
+        assert_eq!(Mode::Tcp.name(), "tcp");
+        assert_eq!(Mode::Http.name(), "http");
+        assert_eq!(Mode::Health.name(), "health");
+    }
+}
+
 /// The options of `balance uri` (`lbprm.arg_opt1` to `arg_opt3`, `backend_parse_balance`):
 /// which part of the request URI is hashed. Kept beside the section's `balance`, not in
 /// [`BalanceAlgorithm`], which every runtime proxy holds and which they would grow.

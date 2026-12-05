@@ -17,6 +17,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod address_prefixes;
 mod aborted_client_waiting_for_server;
 mod chunked_body_abort;
 mod common_helpers;

@@ -21,6 +21,7 @@ mod acl_condition_syntax;
 mod acl_must_exist;
 mod after_res_sc_actions;
 mod address_forms;
+mod address_prefixes;
 mod balance_options;
 mod be_unpublished;
 mod bind_keywords;
