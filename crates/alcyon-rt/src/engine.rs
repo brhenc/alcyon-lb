@@ -2617,6 +2617,13 @@ pub struct SessionEntry {
 /// Whether the soft stop has asked for its `pool_gc` (one request for every worker).
 static SOFT_STOP_GC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the grace "Scheduling a soft-stop" notice was printed (once per process, not once per
+/// worker, as in HAProxy's `soft_stop`).
+static GRACE_SCHEDULED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the grace "Grace period expired" notice was printed (once per process, not once per
+/// worker, as in HAProxy's `grace_expired`).
+static GRACE_EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Slots of every worker's [`SessionArena`], for `show pools` (pool `session`).
 pub static SESSION_POOL: alcyon_alloc::ArenaStats = alcyon_alloc::ArenaStats::new(
     "session",
@@ -3060,6 +3067,11 @@ pub struct Engine {
     hard_stop_after: Option<Duration>,
     /// When the current soft stop gives up draining, from `hard_stop_after`.
     stop_deadline: Option<Instant>,
+    /// `global grace`: how long to keep accepting and serving connections after a soft stop,
+    /// before the listeners close.
+    grace: Option<Duration>,
+    /// When the current grace delay ends and the soft stop proceeds, if one is in progress.
+    grace_deadline: Option<Instant>,
     /// The identity (device, inode) of the CLI socket file this engine created, so that on
     /// exit it only unlinks a path that is still its own. See the `Drop` impl.
     cli_socket_ident: Option<(u64, u64)>,
@@ -7524,6 +7536,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             stopping: false,
             hard_stop_after: config.global.as_ref().and_then(|g| g.hard_stop_after),
             stop_deadline: None,
+            grace: config.global.as_ref().and_then(|g| g.grace),
+            grace_deadline: None,
             cli_socket_ident: None,
             mailboxes,
             mailbox_wid: 0,
@@ -8491,11 +8505,17 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         self.scheduler.tasks.publish();
         self.lb_snap.publish();
         // The accept limits: one test when none is in force.
-        let poll_timeout = if self.accept_limited.is_some() || self.global_paused || self.fe_paused || self.rate_paused || self.cli_accept_retry.is_some() {
+        let mut poll_timeout = if self.accept_limited.is_some() || self.global_paused || self.fe_paused || self.rate_paused || self.cli_accept_retry.is_some() {
             Some(self.limits_pass(now_inst, poll_timeout.unwrap_or(Duration::from_millis(100))))
         } else {
             poll_timeout
         };
+        // A grace delay keeps the process serving until its deadline; do not sleep past it, or
+        // the listeners would stay open after the soft stop should have closed them.
+        if let Some(deadline) = self.grace_deadline {
+            let remain = deadline.saturating_duration_since(now_inst);
+            poll_timeout = Some(poll_timeout.map_or(remain, |t| t.min(remain)));
+        }
         self.housekeeping.worked = false;
 
         // 3. Poll readiness events
@@ -9435,14 +9455,46 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // no runnable tasks, and no lazy timer repairs (T660R).
         let mut quiet = false;
         while self.is_running {
-            if !self.stopping
-                && self
+            if !self.stopping {
+                // The grace delay has ended: close the listeners and drain (`grace_expired`,
+                // src/proxy.c).
+                if self.grace_deadline.is_some_and(|d| Instant::now() >= d) {
+                    self.begin_soft_stop();
+                    // One notice per process, not once per worker (`grace_expired`).
+                    if !GRACE_EXPIRED.swap(true, Ordering::Relaxed) {
+                        crate::stderr_line!("[NOTICE]   ({}) : Grace period expired, proceeding with soft-stop now.", self.pid);
+                    }
+                    self.grace_deadline = None;
+                    quiet = false;
+                } else if self
                     .lifecycle
                     .as_ref()
                     .is_some_and(crate::lifecycle::Lifecycle::soft_stop_requested)
-            {
-                self.begin_soft_stop();
-                quiet = false;
+                    && self.grace_deadline.is_none()
+                {
+                    // `global grace`: the `stopping` sample goes to 1 at once, but the listeners
+                    // close only when the delay ends (`soft_stop`, src/proxy.c). `grace 0` (and
+                    // no `grace`) stop at once.
+                    match self.grace.filter(|g| *g > Duration::ZERO) {
+                        Some(grace) => {
+                            alcyon_sample::STOPPING.store(true, Ordering::Relaxed);
+                            // One notice per process, not once per worker (`soft_stop`).
+                            if !GRACE_SCHEDULED.swap(true, Ordering::Relaxed) {
+                                crate::stderr_line!(
+                                    "[NOTICE]   ({}) : Scheduling a soft-stop in {} ms.",
+                                    self.pid,
+                                    grace.as_millis()
+                                );
+                            }
+                            self.grace_deadline = Some(Instant::now() + grace);
+                            quiet = false;
+                        }
+                        None => {
+                            self.begin_soft_stop();
+                            quiet = false;
+                        }
+                    }
+                }
             }
             // SIGQUIT (`dump`): every worker empties its caches at its next pass (T445).
             if self.lifecycle.as_ref().is_some_and(crate::lifecycle::Lifecycle::take_flush_request) {

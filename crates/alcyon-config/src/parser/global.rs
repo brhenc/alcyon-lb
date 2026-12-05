@@ -1321,6 +1321,32 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        // `proxy_parse_grace` (src/proxy.c): a time in ms (a bare number is milliseconds, and
+        // `grace 0` is no grace). The overflow text is the full timer limit.
+        "grace" => {
+            let name = "grace";
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects <time> as argument.")));
+            };
+            let ms = match parse_time_ms_err(&arg.text) {
+                Ok(ms) => ms,
+                Err(TimeMsErr::Over) => {
+                    return Err(ConfigError::new(
+                        arg.line,
+                        arg.col,
+                        format!(
+                            "timer overflow in argument '{}' to '{name}' (maximum value is 2147483647 ms or ~24.8 days)",
+                            arg.text
+                        ),
+                    ));
+                }
+                Err(TimeMsErr::Char(c)) => {
+                    return Err(ConfigError::new(arg.line, arg.col, format!("unexpected character '{c}' in argument to <{name}>.")));
+                }
+            };
+            global.grace = Some(Duration::from_millis(ms.into()));
+            Ok(())
+        }
         // `HAProxy` limits concurrent TLS connections with it; Alcyon has no such count, so a
         // limit is refused (T240). 0 (`atol`, so also a word) is no limit and loads.
         "maxsslconn" => {
