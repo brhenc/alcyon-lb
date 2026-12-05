@@ -1635,6 +1635,51 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        // `ssl_parse_global_int` over `ssl_parse_global_cachesize` (src/cfgparse-ssl.c): the
+        // argument is read `atoi`-style (a non-numeric word is 0), a missing argument and a
+        // negative value are refused; a second occurrence overwrites the value, like HAProxy.
+        "tune.ssl.cachesize" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects an integer argument.")));
+            };
+            let Ok(size) = usize::try_from(c_atoi(&arg.text)) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
+            };
+            global.tune_ssl_cachesize = Some(size);
+            Ok(())
+        }
+        // `ssl_parse_global_lifetime` over `parse_time_err(.., TIME_UNIT_S)` (src/cfgparse-ssl.c):
+        // a time in seconds; a missing argument, a non-numeric character, or an overflow are
+        // refused; a second occurrence overwrites the value, like HAProxy. `0` loads and keeps
+        // the default.
+        "tune.ssl.lifetime" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects ssl sessions <lifetime> in seconds as argument.")));
+            };
+            let lifetime = match parse_time_secs(&arg.text) {
+                Ok(l) => l,
+                Err(TimeErr::Char(c)) => {
+                    return Err(ConfigError::new(kw.line, kw.col, format!("unexpected character '{c}' in argument to <{name}>.")));
+                }
+                Err(TimeErr::Over) => {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!("timer overflow in argument '{}' to <{}> (maximum value is 2147483647 s or ~68 years).", arg.text, name),
+                    ));
+                }
+            };
+            global.tune_ssl_lifetime = Some(lifetime);
+            Ok(())
+        }
         "alcyon.ja4-compat" => {
             let name = kw.text.as_str();
             if let Some(extra) = tokens.get(2) {

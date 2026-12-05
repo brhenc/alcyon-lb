@@ -5782,13 +5782,13 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
             continue;
         }
         for bind in fe.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&fe.name, bind, &stores)?;
+            bind_tls_for(&fe.name, bind, &stores, config)?;
         }
     }
     // A `disabled` listen is checked too: `HAProxy` loads its certificates at parse time.
     for l in &config.listens {
         for bind in l.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&l.name, bind, &stores)?;
+            bind_tls_for(&l.name, bind, &stores, config)?;
         }
     }
     // Servers: `ca-file`, `crl-file` and `crt` are opened, and the `sni` expression
@@ -5825,6 +5825,7 @@ fn bind_tls_for(
     section: &str,
     bind: &alcyon_config::ast::BindConfig,
     stores: &std::sync::Arc<alcyon_tls::config::CrtStoreMap>,
+    config: &Config,
 ) -> io::Result<Option<Arc<alcyon_tls::tcp::BindTls>>> {
     if !bind.ssl {
         return Ok(None);
@@ -5839,7 +5840,12 @@ fn bind_tls_for(
             ),
         ));
     }
-    let cfg = alcyon_tls::tcp::from_bind_config_with_stores(bind, alcyon_tls::provider::active(), stores).map_err(|e| {
+    // The global `tune.ssl.cachesize` and `tune.ssl.lifetime` shape every bind's session-ID
+    // cache and session/ticket lifetime (HAProxy's `global_ssl`).
+    let global = config.global.as_ref();
+    let cache_size = global.and_then(|g| g.tune_ssl_cachesize);
+    let lifetime = global.and_then(|g| g.tune_ssl_lifetime);
+    let cfg = alcyon_tls::tcp::from_bind_config_with_stores(bind, alcyon_tls::provider::active(), stores, cache_size, lifetime).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("'{section}': bind {} ssl: {e}", bind.display_addr()),
@@ -7414,11 +7420,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             };
             for (bind_idx, b) in binds.iter().enumerate() {
                 if b.quic {
-                    let tls = bind_tls_for(&listen.name, b, &stores)?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&listen.name, b, &stores, config)?.expect("QUIC requires TLS");
                     open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                     continue;
                 }
-                let tls = bind_tls_for(&listen.name, b, &stores)?;
+                let tls = bind_tls_for(&listen.name, b, &stores, config)?;
                 let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), listen.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), listen.maxconn);
                 let bound = if let Some(unix_path) = b.unix_path() {
                     vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
@@ -7467,10 +7473,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     if config.global.as_ref().and_then(|g| g.quic_listen) == Some(false) {
                         continue;
                     }
-                    let tls = bind_tls_for(&frontend.name, b, &stores)?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&frontend.name, b, &stores, config)?.expect("QUIC requires TLS");
                     open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
-                    let tls = bind_tls_for(&frontend.name, b, &stores)?;
+                    let tls = bind_tls_for(&frontend.name, b, &stores, config)?;
                     let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), frontend.maxconn);
                     let bound = if let Some(unix_path) = b.unix_path() {
                         vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]

@@ -292,6 +292,10 @@ pub(crate) struct BindPlan {
     /// The maximum number of bytes of plaintext in one record (0 for no limit), from the global
     /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
     pub(crate) maxrecord: usize,
+    /// `tune.ssl.cachesize`: the session-ID cache's capacity; 0 turns it off.
+    pub(crate) session_cache_size: usize,
+    /// `tune.ssl.lifetime`: how long a session (or ticket) can be resumed, in seconds.
+    pub(crate) session_lifetime: u32,
 }
 
 impl BindPlan {
@@ -312,10 +316,12 @@ impl BindPlan {
             no_ca_names: false,
             tls_tickets: true,
             maxrecord: 0,
+            session_cache_size: SESSION_CACHE_SIZE,
+            session_lifetime: SESSION_LIFETIME,
         }
     }
 
-    pub(crate) fn of(bind: &BindConfig, stores: &CrtStoreMap) -> Result<Self, String> {
+    pub(crate) fn of(bind: &BindConfig, stores: &CrtStoreMap, session_cache_size: usize, session_lifetime: u32) -> Result<Self, String> {
         // Advertise only what the runtime can actually serve.
         //
         // The default offer was `h2, http/1.1`, and curl duly negotiated h2 against
@@ -390,6 +396,8 @@ impl BindPlan {
             no_ca_names: bind.no_ca_names(),
             tls_tickets: bind.tls_tickets.unwrap_or(true),
             maxrecord: bind.ssl_maxrecord,
+            session_cache_size,
+            session_lifetime,
         })
     }
 

@@ -1391,6 +1391,9 @@ fn apply_ssl_maxrecord(
     let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
     for ssl in servers.filter_map(|s| s.ssl.as_mut()) {
         ssl.maxrecord = limit;
+    }
+}
+
 /// Global `issuers-chain-path` / `ssl-skip-self-issued-ca`: the certificate-chain options every
 /// `bind` gets (the keywords may come after the bind lines, so this is done once the whole file
 /// is read).
