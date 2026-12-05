@@ -1857,6 +1857,10 @@ pub struct ProxyStats {
     pub cli_err: AtomicU64,
     pub denied_conn: AtomicU64,
     pub denied_req: AtomicU64,
+    /// The HTTP requests the frontend answered itself instead of passing them to a backend
+    /// (`http-request return`/`redirect`/`auth`, a `monitor-uri` hit and the stats page); the
+    /// `intercepted` column, never the backend's (`HAProxy`'s `fe_tgcounters->intercepted_req`).
+    pub intercepted_req: AtomicU64,
     /// `tcp-request session reject`, which refuses the session before a stream exists: the
     /// `dses` column, never `dreq` (`HAProxy`'s `tcp_exec_l5_rules`).
     pub denied_sess: AtomicU64,
@@ -1895,6 +1899,7 @@ impl ProxyStats {
         self.cli_err.store(0, Ordering::Relaxed);
         self.denied_conn.store(0, Ordering::Relaxed);
         self.denied_req.store(0, Ordering::Relaxed);
+        self.intercepted_req.store(0, Ordering::Relaxed);
         self.denied_sess.store(0, Ordering::Relaxed);
         self.denied_resp.store(0, Ordering::Relaxed);
     }
@@ -17043,7 +17048,14 @@ impl EngineDispatcher<'_> {
                     proxies[serving].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     (deny_status.unwrap_or(403), None)
                 }
-                alcyon_config::HttpReqAction::Auth { realm } => (401, Some(realm.as_deref().unwrap_or("HAProxy Statistics"))),
+                alcyon_config::HttpReqAction::Auth { realm } => {
+                    // `http_action_auth` (HAProxy): the frontend's stats `auth` answers the
+                    // request itself, so it counts as intercepted; the backend's does not.
+                    if serving == entry.proxy_idx {
+                        proxies[serving].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (401, Some(realm.as_deref().unwrap_or("HAProxy Statistics")))
+                }
                 // `allow` (the parser lets nothing else in): the page follows.
                 _ => return false,
             };
@@ -17254,6 +17266,11 @@ impl EngineDispatcher<'_> {
         }
         if Self::stats_rules_reply(entry, proxies, serving, step_emit) {
             return None;
+        }
+        // The applet serves the page: the frontend's own answer, counted as intercepted
+        // (`http_ana.c`), but only when the stats rules are the frontend's.
+        if serving == entry.proxy_idx {
+            proxies[serving].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
         }
         // The page, the redirect and the banner are the applet's answers: `LR`.
         entry.sess.strm.log.term.get_or_insert(*b"LR");
@@ -17528,6 +17545,9 @@ impl EngineDispatcher<'_> {
                 req_uri
             };
             if path == m_uri {
+                // A `monitor-uri` hit is the frontend's own answer (`http_ana.c`): count it as
+                // intercepted.
+                proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                 // `monitor fail if|unless <cond>` (`http_wait_for_request`): any condition that
                 // holds makes the answer a 503, which goes through the proxy's error page
                 // (`errorfile`, `errorloc`) like any error the proxy generates.
@@ -17679,6 +17699,11 @@ impl EngineDispatcher<'_> {
                         lf_string: _,
                         error_page,
                     } => {
+                        // `http_action_return` (HAProxy): counted only when the rule is the
+                        // frontend's (`sess->fe == s->be`), a backend's answer is not.
+                        if !be_stage {
+                            proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
+                        }
                         // The flags are set before the reply is formatted: a `hdr` of it that
                         // reads `txn.sess_term_state` sees `LR`.
                         sess.strm.log.term.get_or_insert(*b"LR");
@@ -17853,6 +17878,11 @@ impl EngineDispatcher<'_> {
                         return Ok(RuleFlow::Replied);
                     }
                     alcyon_config::HttpReqAction::Auth { realm } => {
+                        // `http_action_auth` (HAProxy): counted only when the rule is the
+                        // frontend's (`sess->fe == s->be`), a backend's answer is not.
+                        if !be_stage {
+                            proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
+                        }
                         // The 401 page of the proxy with `WWW-Authenticate` added; with no
                         // realm, the name of the proxy the rule is in (`http_action_auth`).
                         let realm = realm.as_deref().or(if be_stage { be_name } else { fe_name }).unwrap_or_default();
@@ -17900,6 +17930,11 @@ impl EngineDispatcher<'_> {
                         }
                         if loc.is_empty() && r.ignore_empty {
                             continue;
+                        }
+                        // `http_apply_redirect_rule` (HAProxy): counted only when the rule is
+                        // the frontend's (`sess->fe == s->be`), a backend's redirect is not.
+                        if !be_stage {
+                            proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                         }
                         let mut reply = format!(
                             "HTTP/1.1 {} {}\r\ncontent-length: 0\r\nlocation: {loc}\r\n",

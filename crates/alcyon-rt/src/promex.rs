@@ -701,7 +701,6 @@ pub fn query_ok(uri: &str) -> bool {
     parse_query(uri).is_some()
 }
 const UNTRACKED: &[&str] = &[
-    "intercepted",
     "cache_hint_hits",
     "agg_server_status",
     "agg_server_check_status",
