@@ -17768,6 +17768,12 @@ impl EngineDispatcher<'_> {
                         // `dreq` of the proxy whose rule denied (`http_req_get_intercept_rule`).
                         proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                         proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
+                        // A deny by the backend's own rules also counts on the backend row
+                        // (`HAProxy`: `sess->be_tgcounters->denied_req`).
+                        if be_stage {
+                            proxies[pages_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
+                            proxies[pages_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
+                        }
                         for_tracked(proxies, sess, |data| data.count_err());
                         send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
                         return Ok(RuleFlow::Replied);
@@ -18698,6 +18704,11 @@ impl EngineDispatcher<'_> {
             let start = resume.filter(|w| w.backend).map_or(0, |w| w.rule);
             match eval_http_rules(be_rules, &proxies[be_idx].rules.http_req, be_acls, &mut entry.sess, proxies[be_idx].retries, Some(&proxies[proxy_idx].name), Some(&proxies[be_idx].name), be_idx, true, start) {
                 Ok(RuleFlow::Replied) => {
+                    // The backend's rules answered the request themselves (`return`, `redirect`,
+                    // `auth`, `deny`, `reject`, `silent-drop`): the stream is counted on the
+                    // backend row although its termination state is `LR` (or `PR` for a deny or
+                    // reject). No server was ever contacted.
+                    entry.sess.flags.set(sess_flags::BE_REJECTED);
                     entry.sess.strm.log.term.get_or_insert(*b"LR");
                     return None;
                 }
@@ -18747,6 +18758,9 @@ impl EngineDispatcher<'_> {
             && Self::stats_method_ok(&entry.sess)
             && Self::is_stats_request(entry.sess.req_uri.as_deref().unwrap_or("/"), proxies[be_idx].stats_config.uri.as_deref())
         {
+            // The backend's stats page answers the request: count it on the backend row, as the
+            // backend's own rules do.
+            entry.sess.flags.set(sess_flags::BE_REJECTED);
             return Self::handle_stats_request(entry, proxies, checks, pid, now, be_idx, step_emit);
         }
 
