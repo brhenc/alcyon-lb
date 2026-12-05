@@ -383,6 +383,7 @@ mod many_log_lines;
 mod missing_argument_texts;
 mod master_cli;
 mod mailers_email_alert;
+mod max_checks_per_thread;
 mod maxconn_client_left;
 mod maxsock_limit;
 mod memmax;

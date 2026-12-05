@@ -34,7 +34,7 @@ use alcyon_sched::task::{state, Kind, TaskRef, WorkKind};
 use alcyon_sched::{Class, Dispatch, Outcome, Scheduler, Tick};
 use alcyon_stick_table::{Gpc, GpcOp, KeyType, StickKey, StickTable, StickTableConfig};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -2940,6 +2940,16 @@ pub struct Engine {
     /// inside each `Proxy` (T177).
     pub proxies: Proxies,
     pub checks: Vec<ServerCheckState>,
+    /// `tune.max-checks-per-thread`: the cap on checks running at once on this thread
+    /// (`0` = no limit). Only worker 0 runs the checks.
+    max_checks_per_thread: u32,
+    /// How many checks are running on this thread, for the cap above.
+    running_checks: usize,
+    /// The checks waiting for a free slot, first-in first-out (check indexes). The check at the
+    /// front has been woken (promoted) and is about to start; it stays in the queue until it
+    /// actually starts, so a check becoming due in the same instant a slot frees is queued behind
+    /// it rather than jumping in (see `step_check`).
+    queued_checks: VecDeque<usize>,
     pub agent_checks: Vec<crate::agent_check::AgentCheckState>,
     pub check_index: crate::track::CheckIndex,
     pub agent_index: crate::track::CheckIndex,
@@ -7534,6 +7544,15 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             proxies,
             checks,
             agent_checks,
+            max_checks_per_thread: config
+                .global
+                .as_ref()
+                .and_then(|g| g.max_checks_per_thread)
+                .unwrap_or(0),
+            running_checks: 0,
+            // The FIFO queue holds at most one entry per checked server; it stays empty while
+            // the cap is 0 (the default), so the default path allocates nothing.
+            queued_checks: VecDeque::new(),
             check_index,
             agent_index,
             pending_check_ops_scratch: Vec::new(),
@@ -8768,6 +8787,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             agent_checks: &mut self.agent_checks,
             check_index: &mut self.check_index,
             agent_index: &mut self.agent_index,
+            max_checks_per_thread: self.max_checks_per_thread,
+            running_checks: &mut self.running_checks,
+            queued_checks: &mut self.queued_checks,
             pending_check_ops: std::mem::take(&mut self.pending_check_ops_scratch),
             resolvers: &mut self.resolvers,
             fdtab: &mut self.fdtab,
@@ -8812,7 +8834,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let proxies = dispatcher.proxies.clone();
             crate::srvlog::drain(&proxies, |proxy, level, msg| dispatcher.send_log(proxy, level, b"", msg.as_bytes()));
         }
-        for op in dispatcher.pending_check_ops.drain(..) {
+        for op in std::mem::take(&mut dispatcher.pending_check_ops) {
             match op {
                 crate::applet::PendingCheckOp::SpawnCheck(idx) => {
                     if let Some(check) = dispatcher.checks.get_mut(idx) {
@@ -8829,13 +8851,30 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     }
                 }
                 crate::applet::PendingCheckOp::RetireCheck(idx) => {
+                    // A retired check frees its `tune.max-checks-per-thread` slot only if it was
+                    // running; a check still waiting in the per-thread queue holds no slot.
                     if let Some(check) = dispatcher.checks.get_mut(idx) {
+                        let was_running = check.in_progress;
                         check::retire_check(check, dispatcher.fdtab, dispatcher.poller);
                         let task = std::mem::replace(&mut check.task, TaskRef::NONE);
                         if task != TaskRef::NONE && self.scheduler.is_live(task) {
                             self.scheduler.destroy(task);
                         }
                         dispatcher.check_index.push_free(idx);
+                        if was_running {
+                            *dispatcher.running_checks = dispatcher.running_checks.saturating_sub(1);
+                        }
+                        // The retired check may have been the promoted one (at the queue front)
+                        // or waiting in the per-thread queue; drop it so the queue is not left
+                        // stuck behind a check that will never start.
+                        dispatcher.queued_checks.retain(|&i| i != idx);
+                        // A freed slot (a running check ended, or a promoted check was retired)
+                        // promotes the next queued check, matching HAProxy's `update_timer`.
+                        if self.max_checks_per_thread > 0
+                            && *dispatcher.running_checks < self.max_checks_per_thread as usize
+                        {
+                            dispatcher.wake_next_queued_check();
+                        }
                     }
                 }
                 crate::applet::PendingCheckOp::RetireAgent(idx) => {
@@ -12149,6 +12188,9 @@ struct EngineDispatcher<'a> {
     agent_checks: &'a mut Vec<crate::agent_check::AgentCheckState>,
     check_index: &'a mut crate::track::CheckIndex,
     agent_index: &'a mut crate::track::CheckIndex,
+    max_checks_per_thread: u32,
+    running_checks: &'a mut usize,
+    queued_checks: &'a mut VecDeque<usize>,
     pending_check_ops: Vec<crate::applet::PendingCheckOp>,
     resolvers: &'a mut [crate::resolvers::Section],
     fdtab: &'a mut FdTab,
@@ -19780,6 +19822,9 @@ impl EngineDispatcher<'_> {
 
     fn step_check(&mut self, check_idx: usize) -> Outcome {
         if check_idx < self.checks.len() {
+            // A check pulled from the queue by `wake_next_queued_check` is woken with
+            // `Class::Urgent` (see the wake-queue drain) and, by then, the check that just ended
+            // has dropped `running_checks` below the cap, so the gate below does not re-queue it.
             let check = &mut self.checks[check_idx];
             let now = self.now;
             // T658: `del server` emptied the slot; free the task (`srv_drop` does in HAProxy).
@@ -19792,6 +19837,33 @@ impl EngineDispatcher<'_> {
                 return Outcome::Done;
             }
             crate::track::adopt_for(self.proxies, check);
+
+            // `tune.max-checks-per-thread`: a check that is due to start (idle) but for which
+            // the per-thread cap is already reached -- or one is already waiting -- waits in the
+            // FIFO queue and starts when a running check ends. The check at the front of the
+            // queue is the promoted one (woken because a slot just freed); it starts now, and
+            // everything behind it waits. A check that becomes due in the same instant a slot
+            // frees is queued behind the promoted one rather than jumping in. When the cap is
+            // 0 (the default) nothing is counted or queued.
+            if self.max_checks_per_thread > 0
+                && !check.in_progress
+                && check.enabled
+                && check.status != ServerStatus::Maint
+            {
+                let is_promoted = self.queued_checks.front().copied() == Some(check_idx);
+                if is_promoted {
+                    // The promoted check was woken because a slot freed; start it.
+                    self.queued_checks.pop_front();
+                } else if *self.running_checks >= self.max_checks_per_thread as usize
+                    || !self.queued_checks.is_empty()
+                {
+                    self.queued_checks.push_back(check_idx);
+                    self.timer_updates.push((check.task, Tick::ETERNITY));
+                    return Outcome::Keep;
+                }
+            }
+
+            let prev_in_progress = check.in_progress;
             let step = check::step_check(check, self.fdtab, self.poller, now, self.proxies);
 
             let proxy_idx = check.proxy();
@@ -19823,16 +19895,47 @@ impl EngineDispatcher<'_> {
                 let server = proxy.srv_set().name_at(server_idx).unwrap_or("?");
                 Some(check.log_line(&proxy.name, server, event))
             });
+            // Last read of `check` (the mutable borrow) before the immutable borrow taken by
+            // `send_log` below; the transition is reduced to plain bools so the cap logic only
+            // touches them.
+            let in_progress = check.in_progress;
 
             if let Some(msg) = log {
                 self.send_log(proxy_idx, LogLevel::Notice, b"", msg.as_bytes());
             }
 
             self.timer_updates.push(pending);
+
+            // `tune.max-checks-per-thread`: the running count tracks the checks in flight; a
+            // finished one frees a slot and wakes the first queued check. When the cap is 0
+            // (the default) this block is not evaluated at all, so the default path adds
+            // nothing per check step.
+            if self.max_checks_per_thread > 0 {
+                let started = !prev_in_progress && in_progress;
+                let completed = prev_in_progress && !in_progress;
+                if started {
+                    *self.running_checks += 1;
+                } else if completed {
+                    *self.running_checks = self.running_checks.saturating_sub(1);
+                    self.wake_next_queued_check();
+                }
+            }
+
             Outcome::Keep
         } else {
             Outcome::Done
         }
+    }
+
+    /// `tune.max-checks-per-thread`: wake the first check waiting in the per-thread queue so it
+    /// can start as soon as a running check ends. The promoted check stays at the front of the
+    /// queue (it is not popped); a check that becomes due in the same instant is queued behind
+    /// it rather than jumping in. The check is counted only when it actually starts (the
+    /// false→true transition in `step_check`).
+    fn wake_next_queued_check(&mut self) {
+        let Some(&idx) = self.queued_checks.front() else { return };
+        let task = self.checks[idx].task;
+        self.wake_queue.push(task);
     }
 
     fn step_agent_check(&mut self, idx: usize) -> Outcome {

@@ -372,6 +372,17 @@ pub(crate) fn parse_global_directive(
             global.max_http_hdr = Some(n as u16);
             Ok(())
         }
+        // `check_parse_global_max_checks` (src/check.c): `too_many_args(1, ...)`, then `atoi`
+        // into an `unsigned int` (so `-1` wraps to `u32::MAX`, and non-numeric text is 0).
+        "tune.max-checks-per-thread" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let n = tokens.get(1).map_or(0, |t| c_atoi(&t.text)) as u32;
+            global.max_checks_per_thread = Some(n);
+            Ok(())
+        }
         // `cfg_parse_quic_tune_setting` (src/cfgparse-quic.c, QUIC oracle 3.5-dev7): one
         // argument, `atoi` into an `unsigned int`, at least 1. So `-1` is 4294967295 and
         // `abc` is refused. Reaches `QuicEndpoint`'s Retry policy through `QuicConfig`.
