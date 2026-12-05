@@ -450,6 +450,9 @@ pub struct ServerIdArrays {
     server_port_ofst: Vec<i32>,
     /// Sparse `(slot, guid)` for servers configured with `guid <val>` (Decision P3).
     server_guids: Vec<(u32, Box<str>)>,
+    /// Each server's consistent-hash ring key (`hash-key`); empty when every server uses the
+    /// default (`id`), else one per server (read with [`Proxy::server_hash_key`]).
+    server_hash_keys: Vec<alcyon_config::ast::HashKey>,
 }
 
 impl Default for ServerArrays {
@@ -822,6 +825,19 @@ impl ServerIdArrays {
                 ofst
             },
             server_guids: extras.guid.clone(),
+            // `extras.hash_key` is sparse (server index, key); the set keeps one per server, or
+            // none when no server of the section sets a non-default key.
+            server_hash_keys: if extras.hash_key.is_empty() {
+                Vec::new()
+            } else {
+                let mut keys = vec![alcyon_config::ast::HashKey::Id; servers.len()];
+                for &(i, k) in &extras.hash_key {
+                    if let Some(slot) = keys.get_mut(i as usize) {
+                        *slot = k;
+                    }
+                }
+                keys
+            },
         }
     }
 
@@ -1112,6 +1128,18 @@ impl Proxy {
     #[must_use]
     pub fn server_puid(&self, idx: usize) -> u32 {
         self.ids.srv.server_puids.get(idx).copied().unwrap_or_else(|| u32::try_from(idx + 1).unwrap_or(u32::MAX))
+    }
+
+    /// The server's consistent-hash ring key (`hash-key`), defaulting to `Id` when not set.
+    #[must_use]
+    pub fn server_hash_key(&self, idx: usize) -> alcyon_config::ast::HashKey {
+        self.ids.srv.server_hash_keys.get(idx).copied().unwrap_or(alcyon_config::ast::HashKey::Id)
+    }
+
+    /// The server's guid at `idx`, if configured.
+    #[must_use]
+    pub fn server_guid(&self, idx: usize) -> Option<&str> {
+        self.ids.srv.server_guid(idx)
     }
 
     /// Whether the configuration disabled the server at `idx` (`SRV_ADMF_CMAINT`).
