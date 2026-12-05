@@ -5,6 +5,42 @@
 
 use rustls24::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
+/// The certificates each `bind ... crt <file>` line loaded, keyed by the exact file name from
+/// the configuration. `show ssl cert` shows what is in memory, so the DER is kept here rather
+/// than re-read from disk. Populated once, at load, in [`BindPlan::of`]; a file used by several
+/// binds is registered once, because the map is keyed by path.
+static CERT_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Vec<CertificateDer<'static>>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Record a certificate file and the certificates it holds, as loaded for a bind. Called once
+/// per distinct bind; the value is cloned so the registry owns its copy and can outlive the
+/// bind's `BindPlan`.
+pub fn register_cert_file(path: std::path::PathBuf, certs: Vec<CertificateDer<'static>>) {
+    CERT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path, certs);
+}
+
+/// The names of every certificate file loaded by a bind, sorted, as `show ssl cert` lists them.
+pub fn cert_file_names() -> Vec<std::path::PathBuf> {
+    CERT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// The in-memory DER of every certificate in the named file, `None` when no bind loaded it.
+pub fn cert_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'static>>> {
+    CERT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+        .cloned()
+}
+
 /// Sessions a server keeps for resumption by session ID: `HAProxy`'s default
 /// `tune.ssl.cachesize`.
 pub(crate) const SESSION_CACHE_SIZE: usize = 20000;
@@ -313,6 +349,11 @@ impl BindPlan {
         }
         if pairs.is_empty() {
             return Err("No certificates loaded for bind".to_string());
+        }
+        // Record each certificate file and its in-memory DER so `show ssl cert` can show what
+        // is loaded; `HAProxy` shows the in-memory certificate, not a re-read of the file.
+        for (certs, _, path) in &pairs {
+            register_cert_file(path.clone(), certs.clone());
         }
         Ok(Self {
             alpn: supported.iter().map(|s| s.as_bytes().to_vec()).collect(),
@@ -626,7 +667,7 @@ impl<'a> Der<'a> {
 }
 
 /// id-ce-subjectAltName, 2.5.29.17.
-const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+pub(crate) const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 
 /// The DNS names a certificate is valid for, from its subjectAltName extension.
 ///

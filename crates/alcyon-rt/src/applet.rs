@@ -1079,6 +1079,11 @@ impl CliApplet {
         } else if cmd == "show ssl crypto-provider" {
             // T460 (Alcyon-only): the provider and the handshakes of each, then the empty line.
             self.finish_msg(&crate::crypto_provider::show());
+        } else if cmd == "show ssl cert" || cmd.starts_with("show ssl cert ") {
+            // `show ssl cert` lists the certificate files a bind loaded; `show ssl cert <file>`
+            // shows one of them. The details come from the in-memory certificates loaded at
+            // load time, not a re-read of the disk.
+            self.handle_show_ssl_cert(cmd["show ssl cert".len()..].trim());
         } else if cmd == "show resolvers" || cmd.starts_with("show resolvers ") {
             // The section counters worker 0's resolver tasks publish (`crate::resolvers`).
             let id = cmd["show resolvers".len()..].split_whitespace().next();
@@ -2625,6 +2630,74 @@ impl CliApplet {
         let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
         ctx.mailboxes.broadcast(|| Msg::ShowQuic(Arc::clone(&g)));
         self.pending = Some(Pending::Quic(g, QuicShow { filter, acks, per_fe }));
+    }
+
+    /// `show ssl cert` lists the certificate files a bind loaded (`# filename` plus one line
+    /// each, sorted); `show ssl cert <file>` prints the details of one. The certificate data
+    /// comes from the in-memory registry (`alcyon_tls::config::cert_file_certs`), populated at
+    /// load time, so nothing is re-read from the disk -- HAProxy shows what is loaded.
+    fn handle_show_ssl_cert(&mut self, target: &str) {
+        if target.is_empty() {
+            // The list: a `# filename` header, then one line per loaded file, sorted by path.
+            let names = alcyon_tls::config::cert_file_names();
+            let mut out = String::from("# filename\n");
+            for name in &names {
+                out.push_str(&name.to_string_lossy());
+                out.push('\n');
+            }
+            self.finish_raw(&out.trim_end_matches('\n'));
+            return;
+        }
+        // The details of one certificate file, matched against the name used in the config.
+        let path = std::path::Path::new(target);
+        let Some(certs) = alcyon_tls::config::cert_file_certs(path) else {
+            self.finish_err("Can't display the certificate: Not found or the certificate is a bundle!");
+            return;
+        };
+        let display = path.display().to_string();
+        let mut out = String::new();
+        out.push_str(&format!("Filename: {}\n", display));
+        out.push_str(&format!("Crt filename: {}\n", display));
+        out.push_str(&format!("Key filename: {}\n", display));
+        out.push_str(&format!("OCSP filename: {}\n", format!("{}.ocsp", display)));
+        out.push_str(&format!("SCTL filename: {}\n", format!("{}.sctl", display)));
+        out.push_str("Option: ocsp-update off\n");
+        out.push_str("Option: jwt off\n");
+        // The certificate is loaded and bound to a listener, and no transaction or `jwt`
+        // option is in effect: it is `Used` (see `show_cert_detail` in the HAProxy source).
+        out.push_str("Status: Used\n");
+        for (idx, cert) in certs.iter().enumerate() {
+            if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
+                if idx == 0 {
+                    // The leaf certificate: the full detail, in HAProxy's order.
+                    out.push_str(&format!("Serial: {}\n", alcyon_tls::x509::serial_hex(c.serial)));
+                    if let Some(nb) = alcyon_tls::x509::asn1_time_text(c.not_before) {
+                        out.push_str(&format!("notBefore: {}\n", nb));
+                    }
+                    if let Some(na) = alcyon_tls::x509::asn1_time_text(c.not_after) {
+                        out.push_str(&format!("notAfter: {}\n", na));
+                    }
+                    out.push_str(&format!(
+                        "Subject Alternative Name: {}\n",
+                        alcyon_tls::x509::san_oneline(cert.as_ref()).unwrap_or_default()
+                    ));
+                    if let Some(alg) = alcyon_tls::x509::key_algo(cert.as_ref()) {
+                        out.push_str(&format!("Algorithm: {}\n", alg));
+                    }
+                    // The SHA-1 over the certificate's DER, upper-case hex (same helper as the serial).
+                    let fp = alcyon_sample::hash::sha1_digest(cert.as_ref());
+                    out.push_str(&format!("SHA1 FingerPrint: {}\n", alcyon_tls::x509::serial_hex(&fp)));
+                    out.push_str(&format!("Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                    out.push_str(&format!("Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                } else {
+                    // Chain: one `Chain Subject`/`Chain Issuer` pair per certificate after the leaf.
+                    out.push_str(&format!("Chain Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                    out.push_str(&format!("Chain Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                }
+            }
+        }
+        out.push_str("OCSP Response Key: ");
+        self.finish_raw(&out.trim_end_matches('\n'));
     }
 
     /// One connection as `dump_quic_oneline` prints it: `%p[%02u]/%-.12s ` padded to 36
