@@ -1127,6 +1127,44 @@ pub(crate) fn parse_global_directive(
             global.maxconn = Some(val);
             Ok(())
         }
+        // `fd-hard-limit` and `ulimit-n` (src/cfgparse-global.c, `cfg_parse_global_limits`):
+        // each takes one integer argument and may be specified once. `fd-hard-limit` caps the
+        // descriptors planned for `maxsock` and the automatic `maxconn`, and the soft limit is
+        // refused above it; `ulimit-n` is the soft `RLIMIT_NOFILE` to set at start.
+        "fd-hard-limit" | "ulimit-n" => {
+            let slot = match kw.text.as_str() {
+                "fd-hard-limit" => &mut global.fd_hard_limit,
+                _ => &mut global.rlimit_nofile,
+            };
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text),
+                ));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' expects an integer argument.", kw.text),
+                ));
+            };
+            // `atol` (src/cfgparse-global.c): any non-empty argument loads, and the value is
+            // kept truncated to 32 bits like `HAProxy`'s `int` (e.g. `fd-hard-limit abc` is 0).
+            let v = super::server_keywords::atol(&arg.text) as u32;
+            if slot.is_some_and(|cur| cur != 0) {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: format!("'{}' already specified. Continuing.", kw.text),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
+            }
+            *slot = Some(v);
+            Ok(())
+        }
         // `maxconnrate`, `maxsessrate`, `maxsslrate` (src/cfgparse-global.c,
         // `cfg_parse_global_limits`): per-process per-second limits, read with `atol`,
         // 0 = no limit. The oracle accepts any integer (measured: `maxconnrate 5000000000`

@@ -5969,7 +5969,12 @@ pub fn apply_memmax(config: &mut Config) -> Result<(), String> {
 /// the old process handed them over); `build_shared_state` calls it again for a reload.
 pub fn configure_maxconn(config: &Config) {
     let (listeners, stats_socket) = listener_count(config);
-    crate::globalconn::configure(config.global.as_ref().and_then(|g| g.maxconn), listeners, stats_socket);
+    crate::globalconn::configure(
+        config.global.as_ref().and_then(|g| g.maxconn),
+        config.global.as_ref().and_then(|g| g.fd_hard_limit),
+        listeners,
+        stats_socket,
+    );
 }
 
 /// `maxconnrate`, `maxsessrate` and `maxsslrate` (src/global-t.h `cps_lim`, `sps_lim`,

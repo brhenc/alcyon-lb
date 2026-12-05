@@ -1034,8 +1034,12 @@ fn main() {
 
     // The soft limit on open files goes up to `maxsock` before any socket is opened;
     // `maxsock` counts `maxconn`, settled first.
-    // A `maxconn` computed from the hard limit fits it: only a configured one is refused.
-    let strict = config.global.as_ref().is_some_and(|g| g.maxconn.is_some() && !g.no_strict_limits);
+    // `strict-limits` (`HAProxy`'s `GTUNE_STRICT_LIMITS`, on by default; `no strict-limits`
+    // clears it) only makes the failed raise fatal when an explicit limit that can be too high
+    // was given: `maxconn` (its `maxsock` may overshoot the hard limit) or `ulimit-n` (it may
+    // exceed the hard limit). Without one, an overshoot from the automatic `maxconn` is only a
+    // warning, as `HAProxy` never has it (its `maxsock` always fits the hard limit).
+    let strict = config.global.as_ref().is_some_and(|g| (g.maxconn.is_some() || g.rlimit_nofile.is_some()) && !g.no_strict_limits);
     if let Err(alert) = alcyon_rt::engine::apply_memmax(&mut config) {
         config_alert_plain(&alert);
         process::exit(1);
@@ -1061,7 +1065,12 @@ fn main() {
     alcyon_rt::engine::configure_maxconn(&config);
     alcyon_rt::engine::configure_rate_limits(&config);
     let maxsock = alcyon_rt::engine::config_maxsock(&config, nbthread);
-    match alcyon_rt::globalconn::apply_nofile_limit(u64::try_from(maxsock).unwrap_or(u64::MAX), strict) {
+    match alcyon_rt::globalconn::apply_nofile_limit(
+        u64::try_from(maxsock).unwrap_or(u64::MAX),
+        config.global.as_ref().and_then(|g| g.rlimit_nofile).map(u64::from),
+        config.global.as_ref().and_then(|g| g.fd_hard_limit).map(u64::from),
+        strict,
+    ) {
         Ok(None) => {}
         Ok(Some(warning)) => alcyon_rt::stderr_line!("[WARNING]  ({}) : {warning}", process::id()),
         Err(alert) => {

@@ -47,3 +47,51 @@ fn two_stats_sockets_in_one_section_are_two_sockets() {
     assert_eq!(g.extra_stats_sockets[0].path, "/tmp/b.sock");
     assert_eq!(g.extra_stats_sockets[0].level.as_deref(), Some("admin"));
 }
+
+// `fd-hard-limit` and `ulimit-n` (global) each take one integer argument and may be set once
+// (`cfg_parse_global_limits`, src/cfgparse-global.c). They reach the data path through the
+// file-descriptor limit and the automatic `maxconn` at start (see the `alcyon-rt`
+// `fd_limits` tests).
+
+#[test]
+fn fd_hard_limit_and_ulimit_n_parse_to_the_ast() {
+    let g = parse_str("global\n  fd-hard-limit 2048\n  ulimit-n 4096\n")
+        .expect("parse")
+        .global
+        .expect("global");
+    assert_eq!(g.fd_hard_limit, Some(2048));
+    assert_eq!(g.rlimit_nofile, Some(4096));
+}
+
+#[test]
+fn fd_hard_limit_and_ulimit_n_syntax_errors_are_haproxys() {
+    let refusal = |cfg: &str| match parse_str(cfg) {
+        Ok(_) => panic!("accepted:\n{cfg}"),
+        Err(e) => e.message,
+    };
+    assert_eq!(refusal("global\n  fd-hard-limit\n"), "'fd-hard-limit' expects an integer argument.");
+    assert_eq!(refusal("global\n  ulimit-n\n"), "'ulimit-n' expects an integer argument.");
+    assert_eq!(
+        refusal("global\n  fd-hard-limit 100 x\n"),
+        "'fd-hard-limit' cannot handle unexpected argument 'x'."
+    );
+    assert_eq!(
+        refusal("global\n  ulimit-n 100 x\n"),
+        "'ulimit-n' cannot handle unexpected argument 'x'."
+    );
+    // `atol` (src/cfgparse-global.c): a non-numeric argument loads as 0, as `HAProxy` accepts it.
+    let g = parse_str("global\n  fd-hard-limit abc\n  ulimit-n xyz\n").expect("parse").global.expect("global");
+    assert_eq!(g.fd_hard_limit, Some(0));
+    assert_eq!(g.rlimit_nofile, Some(0));
+}
+
+#[test]
+fn a_fd_hard_limit_set_twice_keeps_the_first() {
+    let g = parse_str("global\n  fd-hard-limit 100\n  fd-hard-limit 200\n").expect("parse").global.expect("global");
+    assert_eq!(g.fd_hard_limit, Some(100));
+    assert!(
+        g.load_warnings.iter().any(|w| w.text == "'fd-hard-limit' already specified. Continuing."),
+        "expected the already-specified warning, got: {:?}",
+        g.load_warnings
+    );
+}
