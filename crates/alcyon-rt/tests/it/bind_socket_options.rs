@@ -21,7 +21,7 @@
 use crate::common;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -93,7 +93,7 @@ fn listening_socket_opts(child: &Child, port: u16) -> Vec<SocketOpts> {
         if local_addr.port() != port {
             continue;
         }
-        let raw = dup.as_raw_fd();
+        let raw = dup.as_fd();
         let transparent = if local_addr.is_ipv4() {
             alcyon_mmsg::get_ip_transparent(raw).unwrap_or(0)
         } else {

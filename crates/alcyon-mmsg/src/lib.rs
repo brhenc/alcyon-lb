@@ -663,40 +663,40 @@ fn set_int_opt(fd: i32, level: libc::c_int, opt: libc::c_int, val: libc::c_int) 
 /// `getsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT)`: `1` when the kernel defers accepting
 /// connections until the first `accept` (the `defer-accept` bind option). `None` when the
 /// socket is not TCP or the kernel refuses the read.
-pub fn get_tcp_defer_accept(fd: i32) -> Option<i32> {
+pub fn get_tcp_defer_accept(fd: BorrowedFd<'_>) -> Option<i32> {
     get_int_opt(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT)
 }
 
 /// `getsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN)`: the fast-open queue length (the `tfo` bind
 /// option). `None` when the socket is not TCP or the kernel refuses the read.
-pub fn get_tcp_fastopen(fd: i32) -> Option<i32> {
+pub fn get_tcp_fastopen(fd: BorrowedFd<'_>) -> Option<i32> {
     get_int_opt(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN)
 }
 
 /// `getsockopt(fd, IPPROTO_IP, IP_TRANSPARENT)`: `1` when transparent proxying is set (the
 /// `transparent` bind option, IPv4). `None` when the socket is not IPv4 or the kernel
 /// refuses the read.
-pub fn get_ip_transparent(fd: i32) -> Option<i32> {
+pub fn get_ip_transparent(fd: BorrowedFd<'_>) -> Option<i32> {
     get_int_opt(fd, libc::IPPROTO_IP, libc::IP_TRANSPARENT)
 }
 
 /// `getsockopt(fd, IPPROTO_IPV6, IPV6_TRANSPARENT)`: `1` when transparent proxying is set
 /// (the `transparent` bind option, IPv6). `None` when the socket is not IPv6 or the kernel
 /// refuses the read.
-pub fn get_ipv6_transparent(fd: i32) -> Option<i32> {
+pub fn get_ipv6_transparent(fd: BorrowedFd<'_>) -> Option<i32> {
     get_int_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT)
 }
 
 /// `getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE)`: the NUL-terminated device name the socket
 /// is bound to (the `interface` bind option). Empty when unset. `None` when the socket is
 /// not TCP or the kernel refuses the read.
-pub fn get_bindtodevice(fd: i32) -> Option<String> {
+pub fn get_bindtodevice(fd: BorrowedFd<'_>) -> Option<String> {
     let mut buf = [0u8; 16];
     let mut len = buf.len() as libc::socklen_t;
     // SAFETY: `buf` is valid for `len` bytes and `getsockopt` writes back the length it used.
     if unsafe {
         libc::getsockopt(
-            fd,
+            fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_BINDTODEVICE,
             buf.as_mut_ptr() as *mut libc::c_void,
@@ -716,13 +716,13 @@ pub fn get_bindtodevice(fd: i32) -> Option<String> {
 
 /// `getsockopt(fd, level, opt)` for a `c_int` option: the value, or `None` when the kernel
 /// refuses the read (an option that does not apply to this socket's family).
-fn get_int_opt(fd: i32, level: libc::c_int, opt: libc::c_int) -> Option<i32> {
+fn get_int_opt(fd: BorrowedFd<'_>, level: libc::c_int, opt: libc::c_int) -> Option<i32> {
     let mut val: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `val` is valid for `len` bytes and `getsockopt` writes back the length it used.
     if unsafe {
         libc::getsockopt(
-            fd,
+            fd.as_raw_fd(),
             level,
             opt,
             &mut val as *mut libc::c_int as *mut libc::c_void,
@@ -905,6 +905,7 @@ mod tests {
                 dev.len() as libc::socklen_t,
             );
         }
+        let fd = listener.as_fd();
         assert_eq!(get_tcp_defer_accept(fd), Some(1));
         assert_eq!(get_tcp_fastopen(fd), Some(100));
         assert_eq!(get_ip_transparent(fd), Some(0));
@@ -912,7 +913,7 @@ mod tests {
 
         // A UDP socket refuses the TCP options (and the IPv6 transparent option).
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let udfd = udp.as_raw_fd();
+        let udfd = udp.as_fd();
         assert!(get_tcp_defer_accept(udfd).is_none());
         assert!(get_tcp_fastopen(udfd).is_none());
         assert!(get_ipv6_transparent(udfd).is_none());
@@ -927,11 +928,12 @@ mod tests {
             "a 100-byte device name must be rejected");
     }
 
-    /// `get_bindtodevice` returns `None` when the kernel refuses the read: an invalid file
-    /// descriptor is refused with `EBADF`, and the getter must surface that rather than panic.
+    /// `get_bindtodevice` returns `None` when the kernel refuses the read: a pipe is no
+    /// socket (`ENOTSOCK`), and the getter must surface that rather than panic.
     #[test]
-    fn get_bindtodevice_refuses_an_invalid_fd() {
-        assert!(get_bindtodevice(-1).is_none(), "a bad fd must read as None, not panic");
+    fn get_bindtodevice_refuses_a_non_socket() {
+        let (r, _w) = std::io::pipe().unwrap();
+        assert!(get_bindtodevice(r.as_fd()).is_none(), "a non-socket must read as None, not panic");
     }
 
     /// The control message `set_src_cmsg` builds, read back by `extract_dst_addr` and by hand,
