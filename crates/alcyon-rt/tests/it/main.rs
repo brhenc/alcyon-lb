@@ -74,6 +74,7 @@ mod balance_roundrobin_changes;
 mod balance_roundrobin_weights;
 mod balance_source_consistent;
 mod balance_source_map;
+mod server_hash_key;
 mod balance_uri_map;
 mod bind_address_list;
 mod bind_client_auth;

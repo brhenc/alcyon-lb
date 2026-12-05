@@ -60,7 +60,9 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("error-limit 5", Accepts),
     ("guid g1", Accepts),
     ("ws auto", Accepts),
-    ("hash-key id", Refuses),
+    // `hash-key` is implemented (T281): the consistent-hash ring key, supported on both
+    // `server` and `default-server` lines (HAProxy's `def` flag is 1).
+    ("hash-key id", Accepts),
     ("id 7", Accepts),
     ("idle-ping 5s", Accepts),
     ("init-addr none", Accepts),

@@ -153,6 +153,36 @@ fn resolve_from_value(
     }
 }
 
+/// The `hash-key` argument (`srv_parse_hash_key`, src/server.c): one of `id`, `id32`,
+/// `guid`, `addr`, `addr-port`. The reference binary reports the "has to be" message both
+/// when the argument is missing and when it is unrecognized.
+fn parse_hash_key(tokens: &[Token], i: usize, server: Option<&str>) -> Result<crate::ast::HashKey, ConfigError> {
+    let arg = server_kw_arg(
+        tokens,
+        i,
+        server,
+        "has to be 'id', 'id32', 'guid', 'addr', or 'addr-port'.",
+    )?;
+    let hash_key = match arg.text.as_str() {
+        "id" => crate::ast::HashKey::Id,
+        "id32" => crate::ast::HashKey::Id32,
+        "guid" => crate::ast::HashKey::Guid,
+        "addr" => crate::ast::HashKey::Addr,
+        "addr-port" => crate::ast::HashKey::AddrPort,
+        _ => {
+            return Err(ConfigError::new(
+                arg.line,
+                arg.col,
+                format!(
+                    "{}'hash-key' has to be 'id', 'id32', 'guid', 'addr', or 'addr-port'.",
+                    server_keywords::server_prefix(server)
+                ),
+            ));
+        }
+    };
+    Ok(hash_key)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_server(
     servers: &mut Vec<Server>,
@@ -291,6 +321,9 @@ pub(crate) fn parse_server(
     let mut tcp_ut = None;
     let mut agent = base.map(|d| d.agent.clone()).unwrap_or_default();
     let mut puid = 0u32;
+    // `hash-key` (HAProxy's `def` flag is 1): inherited from the `default-server` unless the
+    // server's own `hash-key` overrides it.
+    let mut hash_key = base.and_then(|d| d.hash_key).unwrap_or(crate::ast::HashKey::Id);
     let index = u32::try_from(servers.len()).unwrap_or(u32::MAX);
     // `srv_check_health` of a server nothing checks: the last `rise` given (`srv_settings_cpy`
     // copies the one of `default-server`, `srv_parse_check_rise` sets it again), 0 when there
@@ -517,6 +550,13 @@ pub(crate) fn parse_server(
                 extras.guid.push((index, arg.text.as_str().into()));
                 i += 1;
             }
+            "hash-key" => {
+                // The server's own `hash-key` overrides the one inherited from the
+                // `default-server` (if any); it is recorded at the end when it differs from
+                // the default (`id`), keeping `extras.hash_key` sparse.
+                hash_key = parse_hash_key(tokens, i, who)?;
+                i += 1;
+            }
             "tfo" => tfo = true,
             "no-tfo" => tfo = false,
             "cc" => {
@@ -684,6 +724,9 @@ pub(crate) fn parse_server(
     }
     if puid != 0 {
         extras.puid.push((index, puid));
+    }
+    if hash_key != crate::ast::HashKey::Id {
+        extras.hash_key.push((index, hash_key));
     }
     if !ppv2_tlvs.is_empty() {
         extras.ppv2_tlvs.push((index, ppv2_tlvs));
@@ -1772,6 +1815,12 @@ fn parse_default_server_settings(
             "non-stick" => cfg.non_stick = true,
             "stick" => cfg.non_stick = false,
             "no-check-reuse-pool" | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
+            // `hash-key` (HAProxy's `def` flag is 1): the `default-server` sets the ring key
+            // for all its servers; a server's own `hash-key` overrides it.
+            "hash-key" => {
+                cfg.hash_key = Some(parse_hash_key(tokens, i, None)?);
+                i += 1;
+            }
             _ => i = unimplemented_server_keyword(tokens, i, None)?,
         }
         i += 1;

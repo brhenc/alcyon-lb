@@ -1091,6 +1091,54 @@ fn full_hash(mut a: u32) -> u32 {
 const BE_WEIGHT_SCALE: u32 = 16;
 const SRV_EWGHT_RANGE: u32 = 256 * BE_WEIGHT_SCALE;
 
+/// The server's base key for the consistent-hash ring, as `chash_compute_server_key`
+/// (src/lb_chash.c) computes it: what `hash-key` selects determines the key, and `addr`/
+/// `addr-port` fall back to `id` when the server has no IPv4/IPv6 address.
+fn chash_server_key(proxy: &Proxy, idx: usize) -> u32 {
+    let puid = proxy.server_puid(idx);
+    match proxy.server_hash_key(idx) {
+        alcyon_config::ast::HashKey::Id => puid.wrapping_mul(SRV_EWGHT_RANGE),
+        alcyon_config::ast::HashKey::Id32 => full_hash(puid.swap_bytes()),
+        alcyon_config::ast::HashKey::Guid => match proxy.server_guid(idx) {
+            Some(guid) => alcyon_sample::hash::hash_xxh32(guid.as_bytes(), 0),
+            None => puid.wrapping_mul(SRV_EWGHT_RANGE),
+        },
+        // `addr`/`addr-port` fall back to `id` when the server has no address: its name did
+        // not resolve (`SRV_ADMF_RMAINT`, so `server_rmaint`), which is how HAProxy tells
+        // `AF_UNSPEC` apart from `AF_INET`/`AF_INET6` (`chash_compute_server_key`).
+        alcyon_config::ast::HashKey::Addr => match proxy.srv_set().addr_get(idx).filter(|_| !proxy.server_rmaint(idx)) {
+            Some(addr) => server_addr_key(addr, 0),
+            None => puid.wrapping_mul(SRV_EWGHT_RANGE),
+        },
+        alcyon_config::ast::HashKey::AddrPort => match proxy.srv_set().addr_get(idx).filter(|_| !proxy.server_rmaint(idx)) {
+            Some(addr) => server_addr_key(addr, full_hash(addr.port() as u32)),
+            None => puid.wrapping_mul(SRV_EWGHT_RANGE),
+        },
+    }
+}
+
+/// The address part of the server key, seeded at `0` for `addr` and `full_hash(port)` for
+/// `addr-port`. For IPv4 the address folds into the seed with `full_hash`; for IPv6 with
+/// XXH32 (seeded). In both cases the address bytes are in network byte order, read as a
+/// host-ordered value (as `in_addr.s_addr` is, src/lb_chash.c).
+/// The IPv4 address bytes in network byte order, read as a host-ordered u32, as
+/// `in_addr.s_addr` is (src/lb_chash.c): on a little-endian host that is the byte-swap of
+/// the natural value.
+fn v4_s_addr(octets: [u8; 4]) -> u32 {
+    #[cfg(target_endian = "little")]
+    { u32::from_le_bytes(octets) }
+
+    #[cfg(target_endian = "big")]
+    { u32::from_be_bytes(octets) }
+}
+
+fn server_addr_key(addr: std::net::SocketAddr, seed: u32) -> u32 {
+    match addr {
+        std::net::SocketAddr::V4(a) => full_hash(seed.wrapping_add(v4_s_addr(a.ip().octets()))),
+        std::net::SocketAddr::V6(a) => alcyon_sample::hash::hash_xxh32(&a.ip().octets(), seed),
+    }
+}
+
 /// Who the ring serves, as `chash_get_server_hash` decides it.
 #[derive(Debug, Default)]
 enum RingMembers {
@@ -1144,10 +1192,9 @@ impl Ring {
         self.cumulative_weight = vec![0; proxy.srv_set().len()];
         let mut cum = 0u64;
         for idx in (0..proxy.srv_set().len()).filter(|&i| self.built_from[i]) {
-            // `puid`: the server's id, from 1 in declaration order around the ones
-            // with an `id`; `hash-key id` is the default.
-            let puid = proxy.server_puid(idx);
-            let base = puid.wrapping_mul(SRV_EWGHT_RANGE);
+            // `chash_compute_server_key`: the server's base key, keyed by what `hash-key`
+            // selects (`id` the default); see `chash_server_key`.
+            let base = chash_server_key(proxy, idx);
             let nodes = proxy.srv_set().weight_at(idx).unwrap_or(1) * BE_WEIGHT_SCALE;
             let server = u32::try_from(idx).unwrap_or(u32::MAX);
             self.points.extend((0..nodes).map(|j| (full_hash(base.wrapping_add(j)), server)));
@@ -1633,5 +1680,43 @@ mod uri_tests {
         let gone = tbl.remove(0);
         cache.reserve_for_table(&gone);
         assert!(cache.slots.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chash_tests {
+    use super::{chash_server_key, full_hash, server_addr_key, SRV_EWGHT_RANGE};
+
+    /// A server with no address (an unresolvable `init-addr none`, in `SRV_ADMF_RMAINT`)
+    /// falls back to the `id` key for `addr` and `addr-port`, as `chash_compute_server_key`
+    /// does when the family is neither `AF_INET` nor `AF_INET6`.
+    #[test]
+    fn addr_and_addr_port_fall_back_to_id_without_an_address() {
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\nbackend b\n  balance uri\n  hash-type consistent\n\
+             server s1 a.test:80 init-addr none hash-key addr\n\
+             server s2 127.0.0.1:2 hash-key addr\n\
+             server s3 127.0.0.2:3 hash-key addr-port\n\
+             server s4 a.test:81 init-addr none hash-key addr-port\n",
+        )
+        .expect("parse");
+        let tbl = crate::engine::Engine::build_shared_state(&cfg).expect("proxies").arc();
+        let p = &tbl[0];
+        // No address: the `id` fallback.
+        assert_eq!(chash_server_key(p, 0), p.server_puid(0).wrapping_mul(SRV_EWGHT_RANGE));
+        assert_eq!(chash_server_key(p, 3), p.server_puid(3).wrapping_mul(SRV_EWGHT_RANGE));
+        // Has an address: keyed by the address, not the id.
+        assert_ne!(chash_server_key(p, 1), p.server_puid(1).wrapping_mul(SRV_EWGHT_RANGE));
+        assert_ne!(chash_server_key(p, 2), p.server_puid(2).wrapping_mul(SRV_EWGHT_RANGE));
+    }
+
+    /// An IPv6 address is folded with XXH32 (seeded by the port for `addr-port`), not by the
+    /// IPv4 `full_hash` path.
+    #[test]
+    fn ipv6_addresses_are_xxh32() {
+        let v6: std::net::SocketAddr = "[::1]:80".parse().unwrap();
+        let addr = server_addr_key(v6, 0);
+        let addr_port = server_addr_key(v6, full_hash(80));
+        assert_ne!(addr, addr_port, "the port seed distinguishes addr from addr-port");
     }
 }

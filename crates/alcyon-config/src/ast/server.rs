@@ -197,6 +197,10 @@ pub struct DefaultServerConfig {
     pub resolve: ResolveOpts,
     /// `agent-check` and its companions.
     pub agent: AgentCheckConfig,
+    /// `hash-key <id|id32|guid|addr|addr-port>`: the consistent-hash ring key, inherited by
+    /// the servers (HAProxy marks it as supported on `default-server` lines, so a
+    /// `default-server` sets it for all of them unless a server overrides it).
+    pub hash_key: Option<HashKey>,
 }
 
 /// `resolve-prefer`, `resolve-net` and `resolve-opts` (`struct resolv_options`): how a server
@@ -531,6 +535,25 @@ pub struct UseServerRule {
     pub cond: AclCondition,
 }
 
+/// The server key of a consistent-hash ring (`hash-key`): what each server's point on the
+/// ring is derived from. `id` (the default) uses the server's numeric id; `id32` hashes it;
+/// `guid` hashes the server's guid; `addr`/`addr-port` use the server's address, which keeps
+/// the ring the same across configurations that list the same servers in a different order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HashKey {
+    /// The server's numeric id.
+    #[default]
+    Id,
+    /// A hash of the server's numeric id.
+    Id32,
+    /// A hash of the server's guid (the id when the server has none).
+    Guid,
+    /// The server's IP address.
+    Addr,
+    /// The server's IP address and port.
+    AddrPort,
+}
+
 /// What a section knows about some of its servers beyond the `Server`s themselves. Kept
 /// apart, as `(index in the section's servers, value)` for those that have one, so a
 /// backend of 60,000 servers does not pay for them in every `Server`.
@@ -539,6 +562,10 @@ pub struct ServerExtras {
     /// `id <n>` (`SRV_F_FORCED_ID`): the server's explicit numeric id, what `srv_id` and
     /// the `sid` column of `show stat` report.
     pub puid: Vec<(u32, u32)>,
+    /// `hash-key <id|id32|guid|addr|addr-port>`: what each server's consistent-hash ring
+    /// point is derived from. Sparse because most servers use the default (`id`); a `None`
+    /// entry means the default.
+    pub hash_key: Vec<(u32, HashKey)>,
     /// The servers with `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` (`default-server` ones
     /// inherited, then the server's own, in line order: HAProxy's `srv->pp_tlvs`); sparse
     /// because most servers have none.
@@ -849,6 +876,7 @@ impl Server {
             resolvers: extras.resolvers_refs.iter().find(|(i, _, _)| at(*i)).map(|(_, _, r)| r.clone()),
             resolve: name.map(|n| n.resolve.clone()).unwrap_or_default(),
             agent: extras.agent_checks.iter().find(|(i, _)| at(*i)).map(|(_, a)| a.clone()).unwrap_or_default(),
+            hash_key: extras.hash_key.iter().find(|(i, _)| at(*i)).map(|(_, h)| *h),
         }
     }
 }
