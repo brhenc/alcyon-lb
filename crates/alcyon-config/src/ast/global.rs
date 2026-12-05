@@ -275,6 +275,10 @@ pub struct GlobalSection {
     pub extra_stats_sockets: Vec<StatsSocket>,
     /// Maximum rewrite size in bytes.
     pub maxrewrite: Option<usize>,
+    /// `tune.http.maxhdr`: how many header lines a request or response head may carry, plus
+    /// one (a head may hold the value minus one; the default is 101, so 100 lines). `None`
+    /// is the default.
+    pub max_http_hdr: Option<u16>,
     /// `tune.quic.fe.sec.retry-threshold`: half-open QUIC connections past which a new one
     /// is answered by a Retry; `None` is the default, 100.
     pub quic_retry_threshold: Option<u64>,

@@ -274,6 +274,23 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        // `tune.http.maxhdr` (src/cfgparse-global.c): `atoi`, range 1..=32767. A head may carry
+        // the value minus one lines (default 101, so 100); the parsers read it through
+        // `alcyon_proto::h1::MAX_HTTP_HDR`, set once when the engine loads this.
+        "tune.http.maxhdr" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects an integer argument.", kw.text)));
+            };
+            let n = c_atoi(&arg.text);
+            if n < 1 || n > 32767 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects a numeric value between 1 and 32767", kw.text)));
+            }
+            global.max_http_hdr = Some(n as u16);
+            Ok(())
+        }
         // `cfg_parse_quic_tune_setting` (src/cfgparse-quic.c, QUIC oracle 3.5-dev7): one
         // argument, `atoi` into an `unsigned int`, at least 1. So `-1` is 4294967295 and
         // `abc` is refused. Reaches `QuicEndpoint`'s Retry policy through `QuicConfig`.

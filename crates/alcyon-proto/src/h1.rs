@@ -8,6 +8,7 @@
 
 use crate::htx::{HtxBlockType, HtxSlice};
 use std::io;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 /// Current parser phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +170,9 @@ pub struct H1Parser {
     pub accept_unsafe_request: bool,
     /// Header lines of the request head so far, against [`MAX_REQUEST_HEADERS`].
     pub header_lines: u16,
+    /// The effective header-line limit for this head (`tune.http.maxhdr` minus one): the
+    /// number of header lines the head may carry. Read once at parser creation.
+    pub max_headers: u16,
     /// The last header line was a `TE` that is not sent on (its continuation lines are not).
     last_dropped: bool,
     /// The headers of the head so far that the end of the head reads again ([`SEEN_CL`] and
@@ -329,9 +333,32 @@ fn seen_bit(name: &[u8]) -> u8 {
 
 /// Header lines a request or response head may carry: `HAProxy`'s `tune.http.maxhdr` (101)
 /// less one. Measured on 3.5-dev8: 100 lines pass, 101 are a 400 logged `PR--` for a
-/// request and a 502 logged `PH--` for a response (T285). Alcyon refuses `tune.http.maxhdr`,
-/// so the limit is the default. Lines [`uncounted`] are not counted.
+/// request and a 502 logged `PH--` for a response (T285). Lines [`uncounted`] are not counted.
 pub const MAX_REQUEST_HEADERS: u16 = 100;
+
+/// The `tune.http.maxhdr` value carried by the running process, set once when the engine
+/// loads its configuration (the keyword's value, or `0` if it is unset). The parsers read
+/// it write-free once per head and keep the derived limit in their own fields, so the
+/// request path never touches the atomic after that.
+pub static MAX_HTTP_HDR: AtomicU16 = AtomicU16::new(0);
+
+/// The effective number of header lines a head may carry: `MAX_HTTP_HDR - 1` when set,
+/// [`MAX_REQUEST_HEADERS`] otherwise (`tune.http.maxhdr` counts the head plus one end
+/// marker, so a head of the default `101` carries `100` lines).
+#[must_use]
+pub fn max_headers() -> u16 {
+    let v = MAX_HTTP_HDR.load(Ordering::Acquire);
+    if v == 0 {
+        MAX_REQUEST_HEADERS
+    } else {
+        v.saturating_sub(1)
+    }
+}
+
+/// Set the `tune.http.maxhdr` value, once when the engine loads its configuration.
+pub fn set_max_headers(v: u16) {
+    MAX_HTTP_HDR.store(v, Ordering::Release);
+}
 
 /// A `Connection` line holding only `close` and `keep-alive` tokens, or none (an empty
 /// value, T286): `HAProxy` empties and
@@ -362,6 +389,7 @@ impl H1Parser {
             head_rewritten: false,
             accept_unsafe_request: false,
             header_lines: 0,
+            max_headers: max_headers(),
             last_dropped: false,
             seen: 0,
             hosts: 0,
@@ -382,6 +410,7 @@ impl H1Parser {
         self.prev_delim_len = 2;
         self.head_rewritten = false;
         self.header_lines = 0;
+        self.max_headers = max_headers();
         self.last_dropped = false;
         self.seen = 0;
         self.hosts = 0;
@@ -658,7 +687,7 @@ impl H1Parser {
 
             let (name, value) = parse_header_field(header_bytes)?;
             self.header_lines += u16::from(!uncounted(name, value));
-            if !self.is_response && self.header_lines > MAX_REQUEST_HEADERS {
+            if !self.is_response && self.header_lines > self.max_headers {
                 self.phase = H1Phase::Error;
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "too many header lines"));
             }
@@ -803,7 +832,7 @@ impl H1Parser {
             } else {
                 let (name, value) = parse_header_field(header_bytes)?;
                 self.header_lines += u16::from(!uncounted(name, value));
-                if self.header_lines > MAX_REQUEST_HEADERS {
+                if self.header_lines > self.max_headers {
                     self.phase = H1Phase::Error;
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "too many header lines"));
                 }
@@ -1604,7 +1633,7 @@ pub fn finish_request_head(htx: &mut HtxSlice<'_>, method: &str, uri: &str, scan
             }
         }
     }
-    if p.header_lines > MAX_REQUEST_HEADERS {
+    if p.header_lines > p.max_headers {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "too many header lines"));
     }
     p.phase = H1Phase::Headers;
