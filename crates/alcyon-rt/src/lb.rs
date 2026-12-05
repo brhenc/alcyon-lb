@@ -1098,7 +1098,8 @@ fn chash_server_key(proxy: &Proxy, idx: usize) -> u32 {
     let puid = proxy.server_puid(idx);
     match proxy.server_hash_key(idx) {
         alcyon_config::ast::HashKey::Id => puid.wrapping_mul(SRV_EWGHT_RANGE),
-        alcyon_config::ast::HashKey::Id32 => full_hash(puid.swap_bytes()),
+        // `full_hash(htonl(puid))`: the id in network byte order.
+        alcyon_config::ast::HashKey::Id32 => full_hash(puid.to_be()),
         alcyon_config::ast::HashKey::Guid => match proxy.server_guid(idx) {
             Some(guid) => alcyon_sample::hash::hash_xxh32(guid.as_bytes(), 0),
             None => puid.wrapping_mul(SRV_EWGHT_RANGE),
@@ -1117,10 +1118,6 @@ fn chash_server_key(proxy: &Proxy, idx: usize) -> u32 {
     }
 }
 
-/// The address part of the server key, seeded at `0` for `addr` and `full_hash(port)` for
-/// `addr-port`. For IPv4 the address folds into the seed with `full_hash`; for IPv6 with
-/// XXH32 (seeded). In both cases the address bytes are in network byte order, read as a
-/// host-ordered value (as `in_addr.s_addr` is, src/lb_chash.c).
 /// The IPv4 address bytes in network byte order, read as a host-ordered u32, as
 /// `in_addr.s_addr` is (src/lb_chash.c): on a little-endian host that is the byte-swap of
 /// the natural value.
@@ -1132,6 +1129,10 @@ fn v4_s_addr(octets: [u8; 4]) -> u32 {
     { u32::from_be_bytes(octets) }
 }
 
+/// The address part of the server key, seeded at `0` for `addr` and `full_hash(port)` for
+/// `addr-port`. For IPv4 the address folds into the seed with `full_hash`; for IPv6 with
+/// XXH32 (seeded). In both cases the address bytes are in network byte order, read as a
+/// host-ordered value (as `in_addr.s_addr` is, src/lb_chash.c).
 fn server_addr_key(addr: std::net::SocketAddr, seed: u32) -> u32 {
     match addr {
         std::net::SocketAddr::V4(a) => full_hash(seed.wrapping_add(v4_s_addr(a.ip().octets()))),
