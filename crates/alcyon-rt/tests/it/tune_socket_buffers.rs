@@ -195,8 +195,8 @@ fn wait_unix_socket_opts(child: &Child) -> (usize, usize, usize) {
     panic!("no accepted UNIX socket found");
 }
 
-/// A keep-alive origin: reads one request, answers `200`, and keeps the connection open so the
-/// proxy holds the server connection in the idle pool.
+/// A keep-alive origin: reads one request, answers `200`, and keeps the connection open until the
+/// proxy closes it, so the proxy holds the server connection in the idle pool.
 fn origin() -> SocketAddr {
     let ls = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = ls.local_addr().expect("addr");
@@ -217,7 +217,10 @@ fn origin() -> SocketAddr {
                     }
                 }
                 let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
-                std::thread::sleep(Duration::from_secs(5));
+                // Hold the connection until the proxy closes it (or the read timeout). A fixed
+                // sleep kept `l3`'s tcp-mode session alive past the test's soft stop, which then
+                // fell back to SIGKILL and lost the child's coverage profile.
+                while matches!(c.read(&mut chunk), Ok(n) if n > 0) {}
             });
         }
     });
@@ -380,7 +383,9 @@ fn config_a_sets_all_four_sockets() {
         (61440, 100000, 8192),
         "server from l3"
     );
-    let _ = (c1, c2);
+    // Close before the soft stop: it waits for open connections, and a stop that falls back
+    // to SIGKILL loses the child's coverage profile.
+    drop((c1, c2));
     common::stop(&mut child);
 }
 
@@ -411,7 +416,9 @@ fn config_b_without_keywords_uses_defaults() {
     assert_eq!(notsent, 0, "server from b2 notsent");
     assert_ne!(rcv, 61440, "server from b2 rcvbuf differs from configured");
     assert_ne!(snd, 100000, "server from b2 sndbuf differs from configured");
-    let _ = (c1, c2);
+    // Close before the soft stop: it waits for open connections, and a stop that falls back
+    // to SIGKILL loses the child's coverage profile.
+    drop((c1, c2));
     common::stop(&mut child);
 }
 
@@ -442,7 +449,7 @@ fn cli_stats_socket_gets_client_options() {
         (100000, 80000, 16384),
         "accepted stats socket"
     );
-    let _ = cli;
+    drop(cli); // before the soft stop, as above
     common::stop(&mut child);
 }
 
@@ -472,7 +479,7 @@ fn unix_bind_applies_buffers_but_not_notsent_lowat() {
         (100000, 80000, 0),
         "accepted unix socket: buffers set, TCP_NOTSENT_LOWAT not set (IPv4/IPv6 only)"
     );
-    let _ = cli;
+    drop(cli); // before the soft stop, as above
     common::stop(&mut child);
 }
 
