@@ -240,6 +240,28 @@ pub fn server_part(fetch: &str) -> Option<&'static str> {
     }
 }
 
+/// What a request rule in a section without backend capability (a frontend) cannot read: the
+/// backend itself (`SMP_USE_BKEND`), in `HAProxy`'s words: "backend". A backend and a listen are
+/// backends, so their request rules may read these; a frontend's may not ("fetch method ...
+/// extracts information from 'backend', none of which is available here"). A response rule may
+/// read them even in a frontend, because the response comes from a backend. [`Section::check`]
+/// only asks this of a section without backend capability.
+#[must_use]
+pub fn backend_part(fetch: &str) -> Option<&'static str> {
+    match fetch {
+        // `SMP_USE_BKEND` in `src/backend.c`: the backend itself and its timeouts and retry
+        // limit.
+        "be_id" | "be_name" | "be_connect_timeout" | "be_max_retries" | "be_queue_timeout"
+        | "be_server_timeout" | "be_tarpit_timeout" | "be_tunnel_timeout" => Some("backend"),
+        // `SMP_USE_BKEND` in `src/stream.c`: the current backend's timeouts and retry limit.
+        // `cur_tarpit_timeout` is `SMP_USE_FTEND | SMP_USE_BKEND` and so loads in a frontend,
+        // as does `cur_client_timeout` (`SMP_USE_FTEND`): neither is here.
+        "cur_connect_timeout" | "cur_max_retries" | "cur_queue_timeout" | "cur_server_timeout"
+        | "cur_tunnel_timeout" => Some("backend"),
+        _ => None,
+    }
+}
+
 /// What a `set-proxy-v2-tlv-fmt(<id>) <fmt>` format cannot read, in `HAProxy`'s words: it is
 /// rendered when the server connection opens, before any response, and `HAProxy` compiles it
 /// against that location (`parse_logformat_string(..., SMP_VAL_BE_SRV_CON, ...)` in
@@ -626,8 +648,17 @@ impl Section<'_> {
                     let stop = if kw.starts_with("http-") && !e.ends_with('.') { "." } else { "" };
                     format!("error detected in {} while parsing '{kw} {action}' rule : {e}{stop}", self.what)
                 })?;
+                // A section without backend capability (a frontend) cannot read the backend's
+                // data in a request rule: "fetch method ... extracts information from 'backend',
+                // none of which is available here". A response rule may read it even in a
+                // frontend, because the response comes from a backend.
+                let has_backend = self.at.section.has_backend();
                 let part = match *kw {
-                    "http-request" | "tcp-request content" => response_part(fetch).or_else(|| server_part(fetch)),
+                    "http-request" | "tcp-request content" => {
+                        response_part(fetch)
+                            .or_else(|| server_part(fetch))
+                            .or_else(|| if has_backend { None } else { backend_part(fetch) })
+                    }
                     // The `content` checkpoint runs once the request's first bytes are in,
                     // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
                     // fetches are admitted there (measured on the oracle). `session` and
@@ -636,6 +667,7 @@ impl Section<'_> {
                         response_part(fetch)
                             .or_else(|| server_part(fetch))
                             .or_else(|| tcp_request_part(fetch))
+                            .or_else(|| if has_backend { None } else { backend_part(fetch) })
                     }
                     "http-response" | "http-after-response" => request_part(fetch, false),
                     _ => request_part(fetch, true), // "tcp-response content", the last of the seven

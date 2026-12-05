@@ -18,6 +18,8 @@ use alcyon_rt::engine::Engine;
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator::new();
 
+static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const BACKENDS: usize = 10_000;
 
 fn config_text(backends: usize) -> String {
@@ -42,6 +44,7 @@ fn live() -> usize {
 /// predefined ACLs compiled into each), 6,446 after (config 3,891, proxies 2,539).
 #[test]
 fn a_backend_holds_at_most_10_kb_at_startup() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let text = config_text(BACKENDS);
     let base = live();
     let config = alcyon_config::parse_str(&text).expect("parse");
@@ -65,4 +68,93 @@ fn a_backend_holds_at_most_10_kb_at_startup() {
     );
     drop(engine);
     drop(config);
+}
+
+fn peak_rss_kb() -> usize {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// T637 S6b: 10,000 sequential `add backend` calls on top of 10,000 configured backends
+/// stay fast and memory-bounded (sharded `Table::by_name`).
+#[test]
+fn ten_thousand_sequential_add_backend_on_ten_thousand() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let mut cfg = config_text(BACKENDS);
+    cfg.push_str("defaults dflt\n    mode http\n    timeout connect 5s\n    timeout client 5s\n    timeout server 5s\n");
+    let config = alcyon_config::parse_str(&cfg).expect("parse");
+    let dir = std::env::temp_dir().join(format!("be-mem-add10k-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("cli.sock");
+    let mut engine = Engine::new(&config, 64).expect("worker");
+    engine.bind_cli_socket(&sock).expect("bind cli socket");
+
+    let send_cli = |engine: &mut Engine, cmd: &str| -> String {
+        let mut s = UnixStream::connect(&sock).expect("cli connect");
+        s.set_nonblocking(true).unwrap();
+        s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = engine.run_once();
+            let mut eof = false;
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            if eof {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    let rss_before_kb = peak_rss_kb();
+    let live_before = live();
+    let t0 = Instant::now();
+    for i in 0..BACKENDS {
+        let r = send_cli(&mut engine, &format!("add backend dyn_{i} from dflt"));
+        assert_eq!(r, "New backend registered.\n\n", "add dyn_{i} failed: {r:?}");
+    }
+    let elapsed = t0.elapsed();
+    let live_after = live();
+    let rss_after_kb = peak_rss_kb();
+
+    println!(
+        "[MEASUREMENT T637 S6b] 10,000 sequential add backend on top of 10,000: {:.3}s, heap delta {} bytes/backend, peak RSS before {} KB -> after {} KB ({:.2} MB)",
+        elapsed.as_secs_f64(),
+        live_after.saturating_sub(live_before) / BACKENDS,
+        rss_before_kb,
+        rss_after_kb,
+        rss_after_kb as f64 / 1024.0
+    );
+    assert_eq!(engine.proxies.len(), 1 + BACKENDS + BACKENDS, "expected 20,001 proxies");
+    assert!(elapsed < Duration::from_secs(15), "10,000 sequential add backend took too long: {elapsed:?}");
+
+    drop(engine);
+    drop(config);
+    let _ = std::fs::remove_dir_all(&dir);
 }

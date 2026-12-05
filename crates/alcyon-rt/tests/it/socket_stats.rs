@@ -237,18 +237,18 @@ fn scenario() {
         add(n);
     }
 
-    // The untracked columns of a listener row: on Alcyon they are empty or 0 (it does not
-    // split the byte counters beyond `bin`/`bout`); the oracle splits them (the listener's
-    // own byte counts), so on the oracle the invariant is checked: never the frontend's
-    // value (the listener saw fewer bytes than the frontend did).
+    // The byte counters by direction are the listener's own (T664: Alcyon splits them too),
+    // so the invariant is checked on both: never the frontend's value (the listener saw
+    // fewer bytes than the frontend did). The TLS columns are untracked on Alcyon: empty
+    // or 0.
     let r = rows(&p);
     for (sv, row) in r.iter().filter(|(s, _)| s != "FRONTEND") {
         for n in ["reqbin", "reqbout", "resbin", "resbout", "ssl_sess", "ssl_reused_sess", "ssl_failed_handshake"] {
             let v = row.get(n).expect("the column");
-            if is_oracle() && (n == "reqbin" || n == "resbout") {
+            if n == "reqbin" || n == "resbout" {
                 let fe = col(&p, "FRONTEND", n);
                 assert!(v != &fe, "{sv} {n} is the listener's own, not the frontend's: {v:?} == {fe:?}");
-            } else if !is_oracle() {
+            } else if !is_oracle() && n.starts_with("ssl_") {
                 assert!(v.is_empty() || v == "0", "{sv} {n} is empty or 0, got {v:?}");
             }
         }

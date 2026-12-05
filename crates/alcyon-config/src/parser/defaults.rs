@@ -62,6 +62,7 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "id" => Err(ConfigError::new(kw.line, kw.col, "'id' not allowed in 'defaults' section.")),
+        "guid" => Err(ConfigError::new(kw.line, kw.col, "'guid' not allowed in 'defaults' section.")),
         "be-unpublished" => Err(ConfigError::new(kw.line, kw.col, "'be-unpublished' not allowed in 'defaults' section.")),
         "force-persist" | "ignore-persist" => Err(ConfigError::new(
             kw.line,

@@ -489,9 +489,10 @@ const GPC_ARRAY_FETCHES: &[&str] = &["get_gpc", "get_gpt", "gpc_rate", "inc_gpc"
 fn fetch_arg(name: &str) -> Option<ArgSpec> {
     let at = |kind, pos| Some(ArgSpec { kind, pos, optional: false });
     match name {
-        "nbsrv" | "be_conn_free" | "be_sess_rate" => at(ArgKind::Backend, 0),
+        "nbsrv" | "be_conn_free" | "be_sess_rate" | "be_conn" | "queue" | "avg_queue" | "connslots" => at(ArgKind::Backend, 0),
         // T331: the weight fetches name their server as `srv_conn` does.
-        "srv_is_up" | "srv_conn" | "srv_conn_free" | "srv_sess_rate" | "srv_weight" | "srv_iweight" | "srv_uweight" => {
+        "srv_is_up" | "srv_conn" | "srv_conn_free" | "srv_sess_rate" | "srv_weight" | "srv_iweight" | "srv_uweight"
+        | "srv_queue" => {
             at(ArgKind::Server, 0)
         }
         "fe_conn" | "fe_sess_rate" | "fe_req_rate" => at(ArgKind::Frontend, 0),
@@ -557,8 +558,10 @@ fn converter_arg(name: &str) -> Option<ArgSpec> {
 fn fetch_max_args(name: &str) -> Option<usize> {
     match name {
         "srv_id" | "srv_name" => Some(0),
-        "nbsrv" | "be_conn_free" | "be_sess_rate" | "srv_is_up" | "srv_conn" | "srv_conn_free" | "srv_sess_rate"
-        | "srv_weight" | "srv_iweight" | "srv_uweight" | "fe_conn" | "fe_sess_rate" | "fe_req_rate" | "table_cnt"
+        "nbsrv" | "be_conn_free" | "be_sess_rate" | "be_conn" | "queue" | "avg_queue" | "connslots"
+        | "srv_is_up" | "srv_conn" | "srv_conn_free" | "srv_sess_rate"
+        | "srv_weight" | "srv_iweight" | "srv_uweight" | "srv_queue"
+        | "fe_conn" | "fe_sess_rate" | "fe_req_rate" | "table_cnt"
         | "table_avl" => Some(1),
         _ => None,
     }

@@ -571,6 +571,8 @@ pub struct ListenSection {
     pub description: Option<String>,
     /// `id <n>`: the proxy's explicit numeric id (`HAProxy` `PR_O_FORCED_ID`); `None` takes the next free one.
     pub id: Option<u32>,
+    /// `guid <val>`: global unique identifier in the GUID tree.
+    pub guid: Option<Box<str>>,
     /// The `cookie` line: HTTP session persistence.
     pub cookie: Option<CookieConfig>,
     /// `force-persist` / `ignore-persist` rules, in order.
@@ -893,6 +895,7 @@ impl Default for ListenSection {
             disabled: false,
             be_unpublished: false,
             id: None,
+            guid: None,
             description: None,
             cookie: None,
             persist_rules: Vec::new(),
@@ -1009,6 +1012,8 @@ pub struct FrontendSection {
     pub description: Option<String>,
     /// `id <n>`: the proxy's explicit numeric id (`HAProxy` `PR_O_FORCED_ID`); `None` takes the next free one.
     pub id: Option<u32>,
+    /// `guid <val>`: global unique identifier in the GUID tree.
+    pub guid: Option<Box<str>>,
     /// Client timeout in milliseconds / Duration.
     pub clitimeout: Option<Duration>,
     /// Structured timeouts.
@@ -1139,6 +1144,7 @@ impl Default for FrontendSection {
             mode: Mode::Tcp,
             disabled: false,
             id: None,
+            guid: None,
             description: None,
             clitimeout: None,
             timeouts: TimeoutConfig::default(),
@@ -1245,6 +1251,8 @@ pub struct BackendSection {
     pub description: Option<String>,
     /// `id <n>`: the proxy's explicit numeric id (`HAProxy` `PR_O_FORCED_ID`); `None` takes the next free one.
     pub id: Option<u32>,
+    /// `guid <val>`: global unique identifier in the GUID tree.
+    pub guid: Option<Box<str>>,
     /// Load balancing algorithm.
     pub balance: BalanceAlgorithm,
     /// The options of a `balance uri` line (none after any other `balance`).
@@ -1382,6 +1390,7 @@ impl Default for BackendSection {
             disabled: false,
             be_unpublished: false,
             id: None,
+            guid: None,
             description: None,
             balance: BalanceAlgorithm::RoundRobin,
             balance_uri: UriHash::default(),
