@@ -9,6 +9,7 @@ pub(crate) fn parse_defaults_directive(
     defaults: &mut DefaultsSection,
     tokens: &[Token],
     kw: &Token,
+    email_alert: &mut EmailAlert,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => {
@@ -229,6 +230,7 @@ pub(crate) fn parse_defaults_directive(
         "srvtcpka-cnt" => super::proxy::parse_tcpka_cnt(Some(&mut defaults.srvtcpka_cnt), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
         "srvtcpka-idle" => super::proxy::parse_tcpka_time(Some(&mut defaults.srvtcpka_idle), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
         "srvtcpka-intvl" => super::proxy::parse_tcpka_time(Some(&mut defaults.srvtcpka_intvl), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
+        "email-alert" => super::mailers::parse_email_alert(email_alert, tokens, kw),
         _ => Err(ConfigError::new(
             kw.line,
             kw.col,

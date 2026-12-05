@@ -1135,3 +1135,33 @@ Deliberate security difference at bind time (stricter than HAProxy):
   binding and uses `RENAME_NOREPLACE` when the target was absent; it refuses to start and
   leaves any existing non-socket untouched. Existing stale or live UNIX sockets are replaced
   atomically.
+
+## `mailers` sections and `email-alert`: accepted, and ignored (no Lua mailer)
+
+HAProxy 3.5 dropped the built-in mail sender. A `mailers` section and a proxy's
+`email-alert` lines still load, but unless Lua mailers are loaded (`examples/lua/mailers.lua`)
+HAProxy sends nothing and says so with a warning at startup. Alcyon has no Lua, so it does the
+same thing: the `mailers` section and the `email-alert` keywords are parsed and checked with
+HAProxy's exact messages, but no mail is ever sent.
+
+What Alcyon does (all verified against HAProxy 3.5-dev11, `crates/alcyon-rt/tests/it/mailers_email_alert.rs`):
+
+- a `mailers` section is accepted; `mailer <name> <addr>[:<port>]` and `timeout mail <time>` are
+  parsed; an unknown keyword in the section, a `mailer` missing its address, a `timeout mail`
+  missing its time, a missing section name, and a duplicated section name are all refused at
+  load with HAProxy's message;
+- `email-alert mailers <name>` (an unknown mailers section is refused with
+  `Proxy '<name>': unable to find mailers '<mailers>'.`), `email-alert from`, `email-alert to`,
+  `email-alert myhostname` and `email-alert level` (a bad level is refused with
+  `unknown log level '<level>' after 'level'`) are accepted in `defaults`, `listen`, `frontend`
+  and `backend`;
+- an `email-alert` that is not complete (missing `from`, `mailers` or `to`) loads but is
+  ignored, with HAProxy's warning
+  `'email-alert' will be ignored for <backend> '...' (... requires each of ...)`.
+- a `mailers` section that no complete `email-alert` references is dropped with HAProxy's
+  warning `Removing incomplete section 'mailers <name>'.`
+- a `mailers` section that at least one complete `email-alert` references is **not** dropped;
+  instead, when the process starts (not under `-c`), Alcyon prints
+  `mailers '<name>' is referenced on at least one proxy but Lua mailers are not configured so
+  the setting will be ignored. Use 'examples/lua/mailers.lua' file for basic mailers support.`
+  (the same warning HAProxy prints).
