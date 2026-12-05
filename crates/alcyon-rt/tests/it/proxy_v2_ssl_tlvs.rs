@@ -555,3 +555,25 @@ fn l1_unknown_option_is_fatal() {
         "the unknown option `foo` should be reported, got: {text}"
     );
 }
+
+/// P12: the key and signature sub-TLVs of an EC (secp384r1, ecdsa-with-SHA256) frontend
+/// certificate: the key is named from the certificate's named curve.
+#[test]
+fn p12_cert_key_and_sig_of_an_ec_frontend_certificate() {
+    let sub = vec![
+        sub_tlv(0x21, b"TLSv1.2"),
+        sub_tlv(0x25, b"EC384"),
+        sub_tlv(0x24, b"ecdsa-with-SHA256"),
+    ];
+    let ssl = ssl_tlv(0x01, 0, &sub);
+    run_row(&Row {
+        name: "P12",
+        server_extra: "send-proxy-v2 proxy-v2-options cert-key,cert-sig",
+        bind_line: format!("ssl crt {}/tests/data/ssl_f_ecdsa.pem alpn http/1.1", env!("CARGO_MANIFEST_DIR")),
+        tls: true,
+        tls_flag: "-tls1_2",
+        cipher: Some("ECDHE-ECDSA-AES128-GCM-SHA256"),
+        with_cert: false,
+        want: vec![(0x01, Some(b"http/1.1".to_vec())), (0x20, Some(ssl))],
+    });
+}
