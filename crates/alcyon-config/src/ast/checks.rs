@@ -192,6 +192,8 @@ pub enum TcpCheckExpectPattern {
     String(String),
     Binary(Vec<u8>),
     RString(String),
+    /// `rbinary`: a regex matched against the reply dumped as uppercase hexadecimal.
+    RBinary(String),
     /// `string-lf`: the pattern is a log-format, rendered when the rule runs.
     StringLf(String),
     /// `binary-lf`: the pattern is a log-format whose result is parsed as hex digits when
@@ -374,6 +376,8 @@ pub enum ResolvedTcpExpectPattern {
     String(String),
     Binary(Vec<u8>),
     RString(String),
+    /// `rbinary`: a regex matched against the bytes dumped as uppercase hexadecimal.
+    RBinary(String),
     /// `string-lf`: the format text; the check renders it and matches the result.
     StringLf(String),
     /// `binary-lf`: the format text; the check renders it, parses the result as hex
@@ -387,6 +391,7 @@ impl From<&TcpCheckExpectPattern> for ResolvedTcpExpectPattern {
             TcpCheckExpectPattern::String(s) => Self::String(s.clone()),
             TcpCheckExpectPattern::Binary(b) => Self::Binary(b.clone()),
             TcpCheckExpectPattern::RString(r) => Self::RString(r.clone()),
+            TcpCheckExpectPattern::RBinary(r) => Self::RBinary(r.clone()),
             TcpCheckExpectPattern::StringLf(s) => Self::StringLf(s.clone()),
             TcpCheckExpectPattern::BinaryLf(s) => Self::BinaryLf(s.clone()),
         }
@@ -415,6 +420,19 @@ impl ResolvedTcpExpectPattern {
             ResolvedTcpExpectPattern::RString(pattern) => {
                 let data_str = String::from_utf8_lossy(data);
                 alcyon_regex::UserRegex::new_nocapture(pattern).is_ok_and(|re| re.is_match(&data_str))
+            }
+            ResolvedTcpExpectPattern::RBinary(pattern) => {
+                // `tcpcheck_eval_expect` dumps the received bytes with `dump_binary`
+                // (`src/tools.c`): two uppercase hex digits per byte, then runs the regex on
+                // that text.
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                let mut hex = String::with_capacity(data.len() * 2);
+                for &b in data {
+                    hex.push(HEX[(b >> 4) as usize] as char);
+                    hex.push(HEX[(b & 0xf) as usize] as char);
+                }
+                alcyon_regex::UserRegex::new_nocapture(pattern)
+                    .is_ok_and(|re| re.is_match(&hex))
             }
             // The check renders the format first and matches the result with
             // `alcyon_rt::check_reply::tcp_expect_lf`; matching the raw text would be

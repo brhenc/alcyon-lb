@@ -268,6 +268,8 @@ pub fn tcp_expect(
         P::String(t) => t.len(),
         P::Binary(b) => b.len(),
         P::RString(_) => 0,
+        // The regex is matched against the hex dump, whose length is not known up front.
+        P::RBinary(_) => 0,
         // The check renders the format and calls [`tcp_expect_lf`] with the result;
         // matching the raw format text would be wrong.
         P::StringLf(_) | P::BinaryLf(_) => unreachable!("string-lf/binary-lf patterns are rendered before matching"),
