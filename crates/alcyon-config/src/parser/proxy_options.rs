@@ -165,6 +165,9 @@ const IMPLEMENTED: &[&str] = &[
     "httpclose",
     // A server a cookie or stick table names is used when it is down (T149b).
     "persist",
+    // A session's own (private) server connection is reused for the next request, even when the
+    // server is full (the request then waits in its queue) (T281).
+    "prefer-last-server",
     // A cacheable response that sets a cookie is answered 502 (T388).
     "checkcache",
     "log-health-checks",

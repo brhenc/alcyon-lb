@@ -166,6 +166,7 @@ mod cli_socket_prebind;
 mod cli_src_dst;
 mod client_gone_while_blocked;
 mod client_keepalive;
+mod keepalive_prefer_last;
 mod cmp_unset_var;
 mod config_conditional_edges;
 mod config_conditional_errors;

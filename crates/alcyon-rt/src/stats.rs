@@ -1661,6 +1661,8 @@ mod tests {
             http_res_rules: Vec::new(),
             http_after_res_rules: Vec::new(),
             http_reuse: alcyon_config::HttpReuse::default(),
+            prefer_last_server: false,
+            max_ka_queue: 0,
             abortonclose: true,
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),

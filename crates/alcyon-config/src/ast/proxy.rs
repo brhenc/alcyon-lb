@@ -122,6 +122,10 @@ pub struct DefaultsSection {
     pub tcp_req_inspect_delay: Option<Duration>,
     /// Default HTTP connection reuse strategy (`http-reuse`).
     pub http_reuse: Option<HttpReuse>,
+    /// `option prefer-last-server` in `defaults`.
+    pub prefer_last_server: bool,
+    /// `max-keep-alive-queue <n>` in `defaults`; `None` is not set (no limit).
+    pub max_keep_alive_queue: Option<i32>,
     /// Default hashing method for hash-based balancing algorithms (`hash-type`).
     pub hash_type: Option<HashType>,
     /// Default affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
@@ -656,6 +660,10 @@ pub struct ListenSection {
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,
+    /// `option prefer-last-server`: see [`BackendSection::prefer_last_server`].
+    pub prefer_last_server: bool,
+    /// `max-keep-alive-queue <n>`: see [`BackendSection::max_keep_alive_queue`].
+    pub max_keep_alive_queue: Option<i32>,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
     /// `option socket-stats`: the listeners of the section that sets it count for themselves
@@ -938,6 +946,8 @@ impl Default for ListenSection {
             http_mode: HttpMode::KeepAlive,
             persist: false,
             checkcache: false,
+            prefer_last_server: false,
+            max_keep_alive_queue: None,
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,
@@ -1337,6 +1347,14 @@ pub struct BackendSection {
     pub originalto: Option<String>,
     /// HTTP connection reuse strategy (`http-reuse`).
     pub http_reuse: Option<HttpReuse>,
+    /// `option prefer-last-server`: a request may go to the server the client's session
+    /// already holds a private connection to, even when that server is full (the request
+    /// then waits in its queue).
+    pub prefer_last_server: bool,
+    /// `max-keep-alive-queue <n>`: the maximum number of keep-alive requests that may already
+    /// be queued on the last server before `HAProxy` gives up on it and load-balances instead.
+    /// The user-facing value (`-1` is no limit); `None` is not set (no limit).
+    pub max_keep_alive_queue: Option<i32>,
     /// Hashing method for hash-based balancing algorithms (`hash-type`).
     pub hash_type: Option<HashType>,
     /// Affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
@@ -1437,6 +1455,8 @@ impl Default for BackendSection {
             forwarded: None,
             originalto: None,
             http_reuse: None,
+            prefer_last_server: false,
+            max_keep_alive_queue: None,
             hash_type: None,
             hash_preserve_affinity: None,
             stats: StatsConfig::default(),
