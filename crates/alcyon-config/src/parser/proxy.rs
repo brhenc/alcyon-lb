@@ -156,6 +156,7 @@ pub(crate) fn parse_listen_header(
         http_reuse: defaults.and_then(|d| d.http_reuse),
         hash_type: defaults.and_then(|d| d.hash_type),
         hash_preserve_affinity: defaults.and_then(|d| d.hash_preserve_affinity),
+        hash_balance_factor: defaults.map_or(0, |d| d.hash_balance_factor),
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
         forwardfor_if_none: defaults.is_some_and(|d| d.forwardfor_if_none),
         forwarded: defaults.and_then(|d| d.forwarded.clone()),
@@ -393,6 +394,7 @@ fn backend_from_parts(
         http_reuse: defaults.and_then(|d| d.http_reuse),
         hash_type: defaults.and_then(|d| d.hash_type),
         hash_preserve_affinity: defaults.and_then(|d| d.hash_preserve_affinity),
+        hash_balance_factor: defaults.map_or(0, |d| d.hash_balance_factor),
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
         forwardfor_if_none: defaults.is_some_and(|d| d.forwardfor_if_none),
         forwarded: defaults.and_then(|d| d.forwarded.clone()),
@@ -688,6 +690,14 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'{}' ignored because frontend '{}' has no backend capability.", kw.text, fe.name));
             Ok(())
         }
+        // `HAProxy` checks the line, warns, and runs without it: balancing is the
+        // backend's (`warnifnotcap(curproxy, PR_CAP_BE, ...)`).
+        "hash-balance-factor" => {
+            let mut _factor = 0u32;
+            parse_hash_balance_factor(&mut _factor, tokens, kw)?;
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'hash-balance-factor' ignored because frontend '{}' has no backend capability.", fe.name));
+            Ok(())
+        }
         "tcp-request" => parse_frontend_tcp_request(fe, tokens, kw),
         "load-server-state-from-file" | "server-state-file-name" => super::server_state::in_frontend(tokens, kw, &fe.name),
         // `stream_parse_set_retries`: a retry budget belongs to a backend.
@@ -869,6 +879,7 @@ pub(crate) fn parse_backend_directive(
             be.hash_preserve_affinity = Some(a);
             Ok(())
         }
+        "hash-balance-factor" => parse_hash_balance_factor(&mut be.hash_balance_factor, tokens, kw),
         "cookie" => parse_cookie(&mut be.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut be.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut be.persist_rules, false, tokens, kw),

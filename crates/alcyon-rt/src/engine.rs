@@ -2304,6 +2304,10 @@ pub struct Proxy {
     pub hash_type: alcyon_config::HashType,
     /// Affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
     pub hash_preserve_affinity: alcyon_config::HashPreserveAffinity,
+    /// `hash-balance-factor`: the cap (in percent of the backend's total) on how many of the
+    /// backend's current connections a single server of a `hash-type consistent` ring may hold.
+    /// `0` means disabled (the default).
+    pub hash_balance_factor: u32,
     /// The `hash-type consistent` ring, built on first use and shared by the workers.
     pub chash: Arc<crate::lb::ChashRing>,
     /// `balance roundrobin`'s weighted order, shared by the workers.
@@ -6187,6 +6191,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         log_cursors: Arc::default(),
         hash_type: listen.hash_type.unwrap_or_default(),
         hash_preserve_affinity: listen.hash_preserve_affinity.unwrap_or_default(),
+        hash_balance_factor: listen.hash_balance_factor,
         chash: Arc::new(crate::lb::ChashRing::new(listen.balance_uri)),
         fwrr: Arc::default(),
         clitcpka: listen.clitcpka,
@@ -6399,6 +6404,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         log_cursors: Arc::default(),
         hash_type: alcyon_config::HashType::default(),
         hash_preserve_affinity: alcyon_config::HashPreserveAffinity::default(),
+        hash_balance_factor: 0,
         chash: Arc::default(),
         fwrr: Arc::default(),
         clitcpka: fe.clitcpka,
@@ -6577,6 +6583,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         log_cursors: Arc::default(),
         hash_type: be.hash_type.unwrap_or_default(),
         hash_preserve_affinity: be.hash_preserve_affinity.unwrap_or_default(),
+        hash_balance_factor: be.hash_balance_factor,
         chash: Arc::new(crate::lb::ChashRing::new(be.balance_uri)),
         fwrr: Arc::default(),
         srvtcpka: be.srvtcpka,

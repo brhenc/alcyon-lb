@@ -924,10 +924,47 @@ fn consistent_pick(proxy: &Proxy, hash: impl FnOnce(usize) -> u32, cache: &mut L
     let start = if dp <= dn { prev } else { next };
 
     match proxy.hash_preserve_affinity {
-        HashPreserveAffinity::MaxConn | HashPreserveAffinity::Always => (0..points.len())
-            .map(|step| points[(start + step) % points.len()].1 as usize)
-            .find(|&idx| is_server_available(proxy, idx)),
+        HashPreserveAffinity::MaxConn | HashPreserveAffinity::Always => {
+            // At factor 0 (the default) every server is eligible: the walk is the plain
+            // available-only one, no count is read.
+            let factor = proxy.hash_balance_factor;
+            (0..points.len())
+                .map(|step| points[(start + step) % points.len()].1 as usize)
+                .find(|&idx| {
+                    is_server_available(proxy, idx) && (factor == 0 || chash_server_is_eligible(ring, proxy, idx))
+                })
+        }
     }
+}
+
+/// The slots a server may hold under `hash-balance-factor` (`src/lb_chash.c` `chash_server_is_eligible`):
+/// the backend's current `served` count (the request being placed included) times the factor,
+/// rounded up, split over the ring's total weight, the remainder distributed proportionally to
+/// each server's weight, and never left at zero.
+fn chash_slots(be_served: u64, factor: u32, ew: u64, cum: u64, tot_weight: u64) -> u64 {
+    let tot_slots = (be_served * u64::from(factor) + 99) / 100;
+    let slots_per_weight = tot_slots / tot_weight;
+    let remainder = tot_slots % tot_weight;
+    let mut slots = ew * slots_per_weight;
+    slots += ((cum + ew) * remainder) / tot_weight - (cum * remainder) / tot_weight;
+    if slots == 0 {
+        slots = 1;
+    }
+    slots
+}
+
+/// With `hash-balance-factor <f>` (`f` above 0), a server whose share of the backend's current
+/// connections is full is skipped, so the ring walk tries the next server on the ring. The
+/// caller only invokes this when the factor is non-zero; at factor 0 (the default) every server
+/// is eligible and no count is read.
+fn chash_server_is_eligible(ring: &Ring, proxy: &Proxy, idx: usize) -> bool {
+    // The backend's `served` excludes the request being placed; in Alcyon `be_streams` was
+    // already incremented for it by `enter_backend` before the pick, so it already equals
+    // HAProxy's `served + 1`.
+    let be_served = proxy.counters().be_streams.load(Ordering::Relaxed) as u64;
+    let slots =
+        chash_slots(be_served, proxy.hash_balance_factor, ring.eweight[idx], ring.cumulative_weight[idx], ring.tot_weight);
+    (proxy.srv_set().actconn_at(idx) as u64) < slots
 }
 
 /// `hash_sdbm` (`src/hash.c`), `HAProxy`'s default hash function for `balance uri`, folded
@@ -1075,6 +1112,14 @@ struct Ring {
     /// How many servers hold points (`tot_used`), counted when the ring is built so that
     /// a request does not count them.
     servers: usize,
+    /// `hash-balance-factor`: the sum of the ring members' effective weights
+    /// (`cur_eweight`), and, per server index, the member's own effective weight and the
+    /// sum of the weights of the members before it (`cumulative_weight`), in the same
+    /// units as HAProxy's `recount_servers`. Built once per generation; per request the
+    /// pick only reads them.
+    tot_weight: u64,
+    eweight: Vec<u64>,
+    cumulative_weight: Vec<u64>,
 }
 
 impl Ring {
@@ -1093,6 +1138,10 @@ impl Ring {
         self.built_from.extend((0..proxy.srv_set().len()).map(in_ring));
         self.points.clear();
         self.servers = 0;
+        self.tot_weight = 0;
+        self.eweight = vec![0; proxy.srv_set().len()];
+        self.cumulative_weight = vec![0; proxy.srv_set().len()];
+        let mut cum = 0u64;
         for idx in (0..proxy.srv_set().len()).filter(|&i| self.built_from[i]) {
             // `puid`: the server's id, from 1 in declaration order around the ones
             // with an `id`; `hash-key id` is the default.
@@ -1102,7 +1151,16 @@ impl Ring {
             let server = u32::try_from(idx).unwrap_or(u32::MAX);
             self.points.extend((0..nodes).map(|j| (full_hash(base.wrapping_add(j)), server)));
             self.servers += usize::from(nodes > 0);
+            // `hash-balance-factor`: the member's effective weight and the sum of the
+            // members' weights before it (`cumulative_weight`), the same units as
+            // HAProxy's `recount_servers`; weight-0 members are not on the ring and add
+            // nothing to the cumulative sum, so the members cover them.
+            let ew = u64::from(nodes);
+            self.eweight[idx] = ew;
+            self.cumulative_weight[idx] = cum;
+            cum += ew;
         }
+        self.tot_weight = cum;
         // Stable, so equal keys keep HAProxy's insertion order.
         self.points.sort_by_key(|&(k, _)| k);
         self.members = if !self.points.is_empty() {
@@ -1440,6 +1498,31 @@ mod fwrr_tests {
         assert_eq!(st.pick(|_| false), None);
         let got: Vec<usize> = (0..6).filter_map(|_| st.pick(|_| true)).collect();
         assert_eq!(got.iter().filter(|&&i| i == 0).count(), 4, "{got:?}");
+    }
+}
+
+#[cfg(test)]
+mod chash_factor_tests {
+    use super::chash_slots;
+
+    /// A server whose weight range holds none of the remainder and whose `slots_per_weight` is
+    /// zero would compute zero slots; HAProxy clamps to one ("But never leave a server with 0."),
+    /// so the server is never dropped.
+    #[test]
+    fn a_server_never_drops_below_one_slot() {
+        // tot_slots = (1 * 1 + 99) / 100 = 1 < tot_weight = 1000, so slots_per_weight = 0 and
+        // the single remainder slot lands on another server: this one gets 0 before the clamp.
+        assert_eq!(chash_slots(1, 1, 1, 0, 1000), 1);
+    }
+
+    /// The whole-slot and remainder parts add up, matching HAProxy's formula.
+    #[test]
+    fn slots_split_whole_and_remainder() {
+        // 10 served, factor 150: tot_slots = (10 * 150 + 99) / 100 = 15, whole 5, no remainder.
+        assert_eq!(chash_slots(10, 150, 1, 0, 3), 5);
+        // 15 served: tot_slots = 23, whole 7, remainder 2 -> the last server (cum 2, ew 1)
+        // takes the remainder (6/3 - 4/3 = 1), so 8.
+        assert_eq!(chash_slots(15, 150, 1, 2, 3), 8);
     }
 }
 

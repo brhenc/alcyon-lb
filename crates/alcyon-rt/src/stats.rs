@@ -1671,6 +1671,7 @@ mod tests {
             log_cursors: std::sync::Arc::default(),
             hash_type: alcyon_config::HashType::default(),
             hash_preserve_affinity: alcyon_config::HashPreserveAffinity::default(),
+            hash_balance_factor: 0,
             chash: std::sync::Arc::default(),
             fwrr: std::sync::Arc::default(),
             clitcpka: false,

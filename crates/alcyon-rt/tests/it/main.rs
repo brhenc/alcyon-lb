@@ -22,6 +22,7 @@ mod chunked_body_abort;
 mod common_helpers;
 mod abortonclose;
 mod h1_lowercase_headers;
+mod hash_balance_factor;
 mod http_check_expect_status_code;
 mod http_check_order;
 mod http_response_set_timeout;
