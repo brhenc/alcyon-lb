@@ -20173,8 +20173,9 @@ impl EngineDispatcher<'_> {
         }
 
         // A `show table` that stopped for its budget with the socket still taking data is
-        // due again now; one blocked on the socket waits for it.
-        let due = if applet.table_pending() && applet.out_buf.is_empty() { now } else { applet.last_activity.add(applet.timeout_ms) };
+        // due again now; one blocked on the socket (or on a `wait`'s deadline) waits for
+        // it.
+        let due = if applet.table_pending() && applet.out_buf.is_empty() { now } else { applet.next_wake() };
         self.timer_updates.push((applet.task, due));
         Outcome::Keep
     }
