@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::ast::{LogForwardSection, LogProfileSection, MailersSection, RingSection, PersistRule, ProxyKind, ServerExtras,
+    ServerSource,
     clear_http_errors_sections, clear_resolved_checks, clear_userlists,
     http_errors_section, http_errors_section_code,
     register_userlist, take_userlists, Userlist, UserlistUser,

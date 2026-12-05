@@ -541,6 +541,11 @@ pub(crate) fn parse_listen_directive(
             tokens,
             kw,
         ),
+        // The listen's `source` applies to every server of the proxy; single address/port, no range.
+        "source" => {
+            proxy.default_server.get_or_insert_with(Default::default).source = Some(server::parse_source_arg(&tokens[..], None, false)?);
+            Ok(())
+        }
         "server" => {
             let scope = FromScope {
                 name: &proxy.name,
@@ -989,6 +994,12 @@ pub(crate) fn parse_backend_directive(
             let from = parse_server_from(&scope, tokens, kw)?;
             parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, tokens, kw)
         },
+        // The backend's `source` applies to every server of the proxy and is inherited by
+        // them; it is a single address/port (no range) on this line.
+        "source" => {
+            be.default_server.get_or_insert_with(Default::default).source = Some(server::parse_source_arg(&tokens[..], None, false)?);
+            Ok(())
+        }
         "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
         "http-request" => in_section(
