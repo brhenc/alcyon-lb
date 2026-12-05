@@ -224,6 +224,7 @@ pub(crate) fn parse_server(
     let mut weight = base.and_then(|d| d.weight);
     let mut backup = base.is_some_and(|d| d.backup);
     let mut tfo = base.is_some_and(|d| d.tfo);
+    let mut non_stick = base.is_some_and(|d| d.non_stick);
     let mut cookie = base.and_then(|d| d.cookie.clone());
     let mut redir = base.and_then(|d| d.redir.clone());
     let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
@@ -514,9 +515,10 @@ pub(crate) fn parse_server(
                 resolvers = Some(server_kw_arg(tokens, i, who, "expects <resolvers_id> as argument.")?.text.as_str().into());
                 i += 1;
             }
+            "non-stick" => non_stick = true,
+            "stick" => non_stick = false,
             // What these turn on, Alcyon never does: they leave the server as Alcyon runs it.
-            "stick" | "no-check-reuse-pool"
-            | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
+            "no-check-reuse-pool" | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
             _ => i = unimplemented_server_keyword(tokens, i, who)?,
         }
         i += 1;
@@ -603,6 +605,9 @@ pub(crate) fn parse_server(
     }
     if check_via_socks4 {
         extras.check_via_socks4.push(index);
+    }
+    if non_stick {
+        extras.non_stick.push(index);
     }
     servers.push(Server {
         check_port,
@@ -1541,8 +1546,9 @@ fn parse_default_server_settings(
                 cfg.resolvers = Some(server_kw_arg(tokens, i, None, "expects <resolvers_id> as argument.")?.text.as_str().into());
                 i += 1;
             }
-            "stick" | "no-check-reuse-pool"
-            | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
+            "non-stick" => cfg.non_stick = true,
+            "stick" => cfg.non_stick = false,
+            "no-check-reuse-pool" | "no-send-proxy-v2-ssl" | "no-send-proxy-v2-ssl-cn" => {}
             _ => i = unimplemented_server_keyword(tokens, i, None)?,
         }
         i += 1;

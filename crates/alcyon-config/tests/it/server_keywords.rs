@@ -79,7 +79,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("no-send-proxy", Accepts),
     ("no-send-proxy-v2", Accepts),
     ("no-tfo", Accepts),
-    ("non-stick", Refuses),
+    ("non-stick", Accepts),
     ("observe layer4", Accepts),
     ("observe none", Accepts),
     ("on-error fastinter", Accepts),

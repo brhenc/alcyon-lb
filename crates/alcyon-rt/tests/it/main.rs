@@ -107,6 +107,7 @@ mod check_malformed_replies;
 mod crt_store;
 mod server_check_addr;
 mod server_from;
+mod server_non_stick;
 mod server_socks4;
 mod server_state_log;
 mod check_reply_buffer_bound;
