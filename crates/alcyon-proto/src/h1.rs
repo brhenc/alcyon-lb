@@ -167,6 +167,14 @@ pub struct H1Parser {
     /// `option accept-unsafe-violations-in-http-request`: a `#` in the request target, and
     /// a forbidden character in an authority, are let through. Kept across `reset`.
     pub accept_unsafe_request: bool,
+    /// Global `h1-accept-payload-with-any-method`: let a HTTP/1.0 `GET`/`HEAD`/`DELETE` request
+    /// that carries a body through instead of refusing it with `413 Payload Too Large`.
+    /// Kept across `reset`.
+    pub h1_accept_payload_with_any_method: bool,
+    /// Global `h1-do-not-close-on-insecure-transfer-encoding`: a request with both
+    /// `Transfer-Encoding` and `Content-Length` is sanitized (the CL is dropped) but the
+    /// connection is not forced to close. Kept across `reset`.
+    pub h1_do_not_close_on_insecure_t_e: bool,
     /// Header lines of the request head so far, against [`MAX_REQUEST_HEADERS`].
     pub header_lines: u16,
     /// The last header line was a `TE` that is not sent on (its continuation lines are not).
@@ -361,6 +369,8 @@ impl H1Parser {
             prev_delim_len: 2,
             head_rewritten: false,
             accept_unsafe_request: false,
+            h1_accept_payload_with_any_method: false,
+            h1_do_not_close_on_insecure_t_e: false,
             header_lines: 0,
             last_dropped: false,
             seen: 0,
@@ -1089,11 +1099,15 @@ impl H1Parser {
             }
         }
         if te.present && self.content_length.is_some() {
-            // T-E + C-L: the length goes and the connection closes (`h1_parse_msg_hdrs`).
+            // T-E + C-L: the length goes and the connection closes (`h1_parse_msg_hdrs`). The
+            // `h1-do-not-close-on-insecure-transfer-encoding` global drops the length but keeps
+            // the connection open; the T-E + HTTP/1.0 close below is not affected by it.
             self.content_length = None;
             htx.remove_header("content-length");
             self.framing_conflict = true;
-            self.connection_close = true;
+            if !self.h1_do_not_close_on_insecure_t_e {
+                self.connection_close = true;
+            }
         }
         // The start line, read once: what follows edits headers only.
         // As bytes (T436): nothing here needs it as text.
@@ -1120,9 +1134,10 @@ impl H1Parser {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "request Transfer-Encoding without final chunked"));
             }
             // `h1_process_input` in mux_h1.c, in this order: an HTTP/1.0 GET, HEAD or
-            // DELETE with a body is 413, then any coding but chunked is 422.
+            // DELETE with a body is 413 (unless the global `h1-accept-payload-with-any-method`
+            // is set), then any coding but chunked is 422.
             let body = self.is_chunked || self.content_length.is_some_and(|n| n > 0);
-            if !is_http11 && body && bodiless_method {
+            if !self.h1_accept_payload_with_any_method && !is_http11 && body && bodiless_method {
                 self.phase = H1Phase::Error;
                 return Err(Refusal::error(413, "HTTP/1.0 GET/HEAD/DELETE with a body"));
             }

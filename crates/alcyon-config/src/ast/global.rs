@@ -314,6 +314,13 @@ pub struct GlobalSection {
     /// warn and run with the hard limit instead of refusing to start (`strict-limits`, the
     /// default).
     pub no_strict_limits: bool,
+    /// `h1-accept-payload-with-any-method`: accept a HTTP/1.0 `GET`/`HEAD`/`DELETE` request
+    /// that carries a body instead of refusing it with `413 Payload Too Large`.
+    pub h1_accept_payload_with_any_method: bool,
+    /// `h1-do-not-close-on-insecure-transfer-encoding`: when a request carries both
+    /// `Transfer-Encoding` and `Content-Length`, its `Content-Length` is still dropped but
+    /// the connection is not closed after the response.
+    pub h1_do_not_close_on_insecure_t_e: bool,
     /// `tune.pool-high-fd-ratio`: the percentage of `maxsock` in use past which no released
     /// server connection is kept idle (25 when unset).
     pub pool_high_fd_ratio: Option<u8>,

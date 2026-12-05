@@ -6830,6 +6830,22 @@ pub fn ssl_server_verify_none() -> bool {
     SSL_SERVER_VERIFY_NONE.load(Ordering::Relaxed)
 }
 
+static H1_ACCEPT_PAYLOAD_WITH_ANY_METHOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the loaded configuration set `global h1-accept-payload-with-any-method`.
+#[must_use]
+pub fn h1_accept_payload_with_any_method() -> bool {
+    H1_ACCEPT_PAYLOAD_WITH_ANY_METHOD.load(Ordering::Relaxed)
+}
+
+static H1_DO_NOT_CLOSE_ON_INSECURE_T_E: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the loaded configuration set `global h1-do-not-close-on-insecure-transfer-encoding`.
+#[must_use]
+pub fn h1_do_not_close_on_insecure_t_e() -> bool {
+    H1_DO_NOT_CLOSE_ON_INSECURE_T_E.load(Ordering::Relaxed)
+}
+
 impl Engine {
     /// Constructs an `Engine` configured from the given parsed config.
     ///
@@ -6843,6 +6859,14 @@ impl Engine {
     crate::crypto_provider::apply(config)?;
     SSL_SERVER_VERIFY_NONE.store(
         config.global.as_ref().and_then(|g| g.ssl_server_verify) == Some(alcyon_config::SslVerify::None),
+        Ordering::Relaxed,
+    );
+    H1_ACCEPT_PAYLOAD_WITH_ANY_METHOD.store(
+        config.global.as_ref().map_or(false, |g| g.h1_accept_payload_with_any_method),
+        Ordering::Relaxed,
+    );
+    H1_DO_NOT_CLOSE_ON_INSECURE_T_E.store(
+        config.global.as_ref().map_or(false, |g| g.h1_do_not_close_on_insecure_t_e),
         Ordering::Relaxed,
     );
     // Expressions and ACL files compiled for a previous configuration are not reused.

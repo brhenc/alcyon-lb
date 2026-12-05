@@ -1002,6 +1002,23 @@ pub(crate) fn parse_global_directive(
             global.no_strict_limits = true;
             Ok(())
         }
+        // `h1-accept-payload-with-any-method` and `h1-do-not-close-on-insecure-transfer-encoding`
+        // are argument-less switches (`too_many_args(0, ...)` in `mux_h1.c` / `h1.c`); they set a
+        // process-wide flag once, at load.
+        "h1-accept-payload-with-any-method" | "h1-do-not-close-on-insecure-transfer-encoding" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text),
+                ));
+            }
+            match kw.text.as_str() {
+                "h1-accept-payload-with-any-method" => global.h1_accept_payload_with_any_method = true,
+                _ => global.h1_do_not_close_on_insecure_t_e = true,
+            }
+            Ok(())
+        }
         "maxconn" => {
             if tokens.len() < 2 {
                 return Err(ConfigError::new(
