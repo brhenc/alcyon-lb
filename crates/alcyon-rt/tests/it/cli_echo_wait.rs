@@ -289,3 +289,80 @@ fn wait_be_removable_no_backend() {
     let r = start();
     check!("no such backend", cli(&r.sock, "wait 300 be-removable nosuch"), "Failed. No such backend.\n\n");
 }
+
+/// A running binary whose server `s` holds one stream for `hold`, then closes it without an
+/// answer (the stream ends with a 502). `s` is in maintenance when this returns.
+struct Held {
+    sock: String,
+    server: Option<std::thread::JoinHandle<()>>,
+    _client: std::net::TcpStream,
+    _p: Proc,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(t) = self.server.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn start_held(hold: Duration) -> Held {
+    let be = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let od = be.local_addr().unwrap().port();
+    let f1 = common::reserve_addr();
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("cli-wait-held-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("cli.sock").display().to_string();
+    let cfg = CFG.replace("{sock}", &sock).replace("{od}", &od.to_string()).replace("{f1}", &f1.to_string());
+    let path = dir.join("c.cfg");
+    std::fs::write(&path, cfg).unwrap();
+    let child = Command::new(bin()).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let p = Proc(child, dir);
+    assert!(common::wait_listening(f1), "no listener on f");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::path::Path::new(&sock).exists() {
+        assert!(Instant::now() < deadline, "no stats socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (conn, _) = be.accept().unwrap();
+        tx.send(()).unwrap();
+        std::thread::sleep(hold);
+        drop(conn);
+    });
+    let mut client = std::net::TcpStream::connect(f1).unwrap();
+    client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).expect("the server got no connection");
+    cli(&sock, "disable server b/s");
+    Held { sock, server: Some(server), _client: client, _p: p }
+}
+
+/// A server in maintenance that still serves a stream is not removable yet: the wait goes on
+/// (`srv_check_for_deletion` returns 0, "may change over time"), and when the deadline passes
+/// first the answer names why.
+#[test]
+fn wait_srv_removable_in_use_expires() {
+    let h = start_held(Duration::from_millis(1500));
+    check!(
+        "in use until the deadline",
+        cli(&h.sock, "wait 300 srv-removable b/s"),
+        "Wait delay expired. Server still has connections attached to it, cannot remove it.\n\n"
+    );
+}
+
+/// A `wait` whose condition becomes true before the deadline ends then, not at the deadline:
+/// `cli_io_handler_wait` re-checks on a backoff (`elapsed / 2 + 1` ms, at most a tenth of the
+/// duration), so a server that becomes removable 0.6 s into a 3 s wait answers well before 3 s.
+#[test]
+fn wait_srv_removable_rechecks_before_the_deadline() {
+    let h = start_held(Duration::from_millis(600));
+    let (out, elapsed) = cli_timed(&h.sock, "wait 3000 srv-removable b/s");
+    check!("removable once the stream ended", out, "Done.\n\n");
+    let secs = elapsed.as_secs_f64();
+    assert!(secs >= 0.3, "the wait answered after {secs:.3}s: it did not wait for the stream on the server");
+    assert!(secs < 1.5, "the wait answered after {secs:.3}s: it was not re-checked before its 3 s deadline");
+}

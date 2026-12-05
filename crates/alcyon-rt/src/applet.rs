@@ -226,11 +226,15 @@ enum Pending {
     /// `disable`/`enable`/`shutdown frontend`: every worker has paused, resumed, or stopped
     /// the target proxy's listeners; the reply is a single empty line.
     FrontendControl(Arc<Gather<()>>),
-    /// `wait`: the specified delay, and the condition to check when the deadline is reached.
-    /// The deadline is the wake-up: the condition is re-checked then (or, on the client's
-    /// shutdown, the wait ends with `Interrupted. (null)`).
+    /// `wait`: the specified delay and the condition. `cli_io_handler_wait` re-checks the
+    /// condition at `next`, on a backoff from `start` (see [`wait_next`]), until `deadline`;
+    /// `msg` is the last check's reason, printed if the deadline passes or the client shuts
+    /// its side first (`(null)` when the check gave none).
     WaitFor {
+        start: Tick,
         deadline: Tick,
+        next: Tick,
+        msg: &'static str,
         condition: WaitCondition,
     },
 }
@@ -254,7 +258,24 @@ enum WaitCondition {
 enum WaitResult {
     Done,
     Fail(&'static str),
-    Wait,
+    /// Not yet: the condition may still change. The text is `ctx->msg`, `(null)` for none.
+    Wait(&'static str),
+}
+
+/// `cli_io_handler_wait`'s next check of a parked `wait`: half the time waited so far plus one
+/// millisecond, at most a tenth of the whole duration and never past the deadline (and at least
+/// one millisecond, so a short wait does not spin).
+fn wait_next(start: Tick, deadline: Tick, now: Tick) -> Tick {
+    let left = deadline.remaining(now).unwrap_or(0);
+    let total = deadline.0.wrapping_sub(start.0);
+    let elapsed = total.saturating_sub(left);
+    let mut wait = elapsed / 2 + 1;
+    if wait > left {
+        wait = left;
+    } else if wait > total / 10 {
+        wait = total / 10;
+    }
+    now.add(wait.max(1))
 }
 
 /// What a `show quic` waiting for the workers prints: which connections, and (T569, `alcyon-acks`)
@@ -1691,7 +1712,7 @@ impl CliApplet {
             return WaitResult::Done;
         };
         if srv.raw_status() == Some(crate::check::RETIRING) {
-            WaitResult::Wait
+            WaitResult::Wait("(null)")
         } else {
             WaitResult::Fail("Server not scheduled for purge.")
         }
@@ -1711,7 +1732,7 @@ impl CliApplet {
         } else if px.unpublished.state() != crate::engine::SharedFlag::RETIRING {
             WaitResult::Fail("Backend not scheduled for purge.")
         } else {
-            WaitResult::Wait
+            WaitResult::Wait("(null)")
         }
     }
 
@@ -1786,12 +1807,16 @@ impl CliApplet {
             },
         };
         // Check the condition once, as `cli_io_handler_wait` does on its first wake; while it
-        // still holds, park until the deadline. `step_applet` then queues the one timer for this
-        // applet at `next_wake()` (the deadline), which is what wakes the wait again.
+        // still holds, park. `step_applet` then queues the one timer for this applet at
+        // `next_wake()` (the next check), which is what wakes the wait again.
         match self.wait_check(ctx, &condition) {
             WaitResult::Done => self.finish_msg("Done."),
             WaitResult::Fail(msg) => self.finish_err(&format!("Failed. {}", msg)),
-            WaitResult::Wait => self.pending = Some(Pending::WaitFor { deadline: ctx.now.add(ms), condition }),
+            WaitResult::Wait(msg) => {
+                let (start, deadline) = (ctx.now, ctx.now.add(ms));
+                let next = wait_next(start, deadline, ctx.now);
+                self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition });
+            }
         }
     }
 
@@ -1799,13 +1824,18 @@ impl CliApplet {
     /// client going away).
     fn wait_check(&self, ctx: &AppletContext, condition: &WaitCondition) -> WaitResult {
         match condition {
-            WaitCondition::None => WaitResult::Wait,
+            WaitCondition::None => WaitResult::Wait("(null)"),
             WaitCondition::SrvRemovable { be, sv } => match ctx.proxies.iter().find(|p| p.has_backend && p.name == *be) {
                 None => WaitResult::Fail("No such backend."),
                 Some(px) => match px.srv_set().find(sv) {
                     None => WaitResult::Fail("No such server."),
                     Some(srv) => match self.srv_check_for_deletion(px, &srv) {
                         Some(msg) => WaitResult::Fail(msg),
+                        // `srv_in_use`, which may change over time: a stream the server serves
+                        // or one queued on it (idle connections are closed by `del server`).
+                        None if px.srv_set().actconn_at(srv.index()) != 0 || px.srv_set().queue_len(srv.index()) != 0 => {
+                            WaitResult::Wait("Server still has connections attached to it, cannot remove it.")
+                        }
                         None => WaitResult::Done,
                     },
                 },
@@ -3358,10 +3388,11 @@ impl CliApplet {
                 self.execute_command(&cmd, ctx);
                 self.pending.is_none()
             }
-            Pending::WaitFor { deadline, condition } => {
-                // The client shut its side while the wait was parked: HAProxy's `Interrupted. (null)`.
+            Pending::WaitFor { start, deadline, next, msg, condition } => {
+                // The client shut its side while the wait was parked: HAProxy's `Interrupted.`
+                // with the last check's reason.
                 if self.read_shut {
-                    self.finish_err("Interrupted. (null)");
+                    self.finish_err(&format!("Interrupted. {}", msg));
                     return true;
                 }
                 match self.wait_check(ctx, &condition) {
@@ -3373,20 +3404,21 @@ impl CliApplet {
                         self.finish_err(&format!("Failed. {}", msg));
                         true
                     }
-                    WaitResult::Wait => {
-                        // The condition still holds. The deadline timer, armed when the wait
-                        // parked, is the thing that wakes it to check again; once the deadline
-                        // is reached a bare `wait <duration>` succeeds, a condition that never
-                        // became true does not.
+                    WaitResult::Wait(msg) => {
+                        // The condition still holds. Once the deadline is reached a bare
+                        // `wait <duration>` succeeds, a condition that never became true does
+                        // not; before it, the next check is due on the backoff. A wake before
+                        // `next` (the client's data) keeps the check already due.
                         if deadline.is_expired(ctx.now) {
                             if matches!(condition, WaitCondition::None) {
                                 self.finish_msg("Done.");
                             } else {
-                                self.finish_err("Wait delay expired. (null)");
+                                self.finish_err(&format!("Wait delay expired. {}", msg));
                             }
                             true
                         } else {
-                            self.pending = Some(Pending::WaitFor { deadline, condition });
+                            let next = if next.is_expired(ctx.now) { wait_next(start, deadline, ctx.now) } else { next };
+                            self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition });
                             false
                         }
                     }
@@ -4247,7 +4279,7 @@ impl CliApplet {
     #[must_use]
     pub fn next_wake(&self) -> Tick {
         match self.pending {
-            Some(Pending::WaitFor { deadline, .. }) => deadline,
+            Some(Pending::WaitFor { next, .. }) => next,
             _ => self.last_activity.add(self.timeout_ms),
         }
     }
@@ -4941,7 +4973,7 @@ mod rv_d_tests {
         // `srv-unknown`: a server in retirement is not yet unknown -> wait; otherwise it is
         // not scheduled for purge.
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::RETIRING);
-        assert_eq!(applet.wait_check(&ctx, &WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }), WaitResult::Wait);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }), WaitResult::Wait("(null)"));
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Up as u8);
         assert_eq!(applet.wait_check(&ctx, &WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }), WaitResult::Fail("Server not scheduled for purge."));
 
@@ -4949,7 +4981,7 @@ mod rv_d_tests {
         assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "defsec".into() }), WaitResult::Fail("Name already used by a default instance."));
         // A backend in retirement waits; a published one is not scheduled for purge.
         ctx.proxies[0].unpublished.transition(crate::engine::SharedFlag::PUBLISHED, crate::engine::SharedFlag::RETIRING);
-        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "be".into() }), WaitResult::Wait);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "be".into() }), WaitResult::Wait("(null)"));
         ctx.proxies[0].unpublished.transition(crate::engine::SharedFlag::RETIRING, crate::engine::SharedFlag::PUBLISHED);
         assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "be".into() }), WaitResult::Fail("Backend not scheduled for purge."));
 
@@ -4996,7 +5028,7 @@ mod rv_d_tests {
         // A condition that already holds answers `Done.` (a server in maintenance is removable).
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Maint as u8);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { deadline: Tick::ETERNITY, condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
@@ -5004,7 +5036,7 @@ mod rv_d_tests {
         // A condition that cannot hold answers `Failed. <reason>` (a server not in maintenance).
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Up as u8);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { deadline: Tick::ETERNITY, condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Failed. Only servers in maintenance mode can be deleted.\n\n");
@@ -5013,7 +5045,7 @@ mod rv_d_tests {
         // parks again until the deadline.
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::RETIRING);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { deadline: Tick(1000), condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
         let p = applet.pending.take().expect("pending");
         assert!(!applet.resume_pending(p, &mut ctx));
         assert!(matches!(applet.pending, Some(Pending::WaitFor { condition: WaitCondition::SrvUnknown { .. }, .. })), "kept pending");
@@ -5021,15 +5053,32 @@ mod rv_d_tests {
         // On the deadline the wait ends: a bare duration is `Done.`, a held condition is `Wait delay expired.`.
         applet.out_buf.clear();
         ctx.now = Tick(1000);
-        applet.pending = Some(Pending::WaitFor { deadline: Tick(1000), condition: WaitCondition::None });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::None });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
         applet.out_buf.clear();
         ctx.now = Tick(1000);
-        applet.pending = Some(Pending::WaitFor { deadline: Tick(1000), condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Wait delay expired. (null)\n\n");
+    }
+}
+
+#[cfg(test)]
+mod wait_next_tests {
+    use super::{wait_next, Tick};
+
+    /// `cli_io_handler_wait`'s backoff for a 3 s wait: 1 ms first, half the elapsed time plus one
+    /// after, at most 300 ms (a tenth), never past the deadline; at least 1 ms for a short wait.
+    #[test]
+    fn backs_off_to_a_tenth_and_stops_at_the_deadline() {
+        let (start, deadline) = (Tick(10), Tick(3010));
+        assert_eq!(wait_next(start, deadline, Tick(10)), Tick(11));
+        assert_eq!(wait_next(start, deadline, Tick(110)), Tick(161));
+        assert_eq!(wait_next(start, deadline, Tick(1010)), Tick(1310));
+        assert_eq!(wait_next(start, deadline, Tick(2910)), Tick(3010));
+        assert_eq!(wait_next(Tick(10), Tick(15), Tick(10)), Tick(11));
     }
 }
