@@ -4181,12 +4181,7 @@ impl Registry {
         reg_timeout_fetch!("cur_tunnel_timeout", cur, Tunnel);
         reg_timeout_fetch!("be_tarpit_timeout", be, Tarpit);
         reg_timeout_fetch!("cur_tarpit_timeout", cur, Tarpit);
-        reg_timeout_fetch!("fe_connect_timeout", fe, Connect);
-        reg_timeout_fetch!("fe_server_timeout", fe, Server);
-        reg_timeout_fetch!("fe_queue_timeout", fe, Queue);
-        reg_timeout_fetch!("fe_tunnel_timeout", fe, Tunnel);
         reg_timeout_fetch!("fe_tarpit_timeout", fe, Tarpit);
-        reg_timeout_fetch!("be_client_timeout", be, Client);
 
         self.register_fetch(FetchDesc {
             name: "be_max_retries",
@@ -10551,8 +10546,7 @@ mod oracle_tests {
         // those ACK_FREQUENCY does not explain. HAProxy 3.5-dev10 has no equivalent.
         "alcyon_fc_quic_ack_eliciting_sent", "alcyon_fc_quic_ack_only_rcvd", "alcyon_fc_quic_ack_ratio",
         "alcyon_fc_quic_ack_excess",
-        "be_client_timeout", "fe_connect_timeout", "fe_queue_timeout",
-        "fe_server_timeout", "fe_tunnel_timeout", "req.uri", "res.proto_http", "res.status",
+        "req.uri", "res.proto_http", "res.status",
         "res_ver",
     ];
 
