@@ -246,6 +246,10 @@ pub(crate) struct BindPlan {
     pub(crate) crt_ignore_err: X509ErrMask,
     pub(crate) ca_ignore_err: X509ErrMask,
     pub(crate) no_ca_names: bool,
+    /// `tune.ssl.cachesize`: the session-ID cache's capacity; 0 turns it off.
+    pub(crate) session_cache_size: usize,
+    /// `tune.ssl.lifetime`: how long a session (or ticket) can be resumed, in seconds.
+    pub(crate) session_lifetime: u32,
 }
 
 impl BindPlan {
@@ -264,10 +268,12 @@ impl BindPlan {
             crt_ignore_err: X509ErrMask::EMPTY,
             ca_ignore_err: X509ErrMask::EMPTY,
             no_ca_names: false,
+            session_cache_size: SESSION_CACHE_SIZE,
+            session_lifetime: SESSION_LIFETIME,
         }
     }
 
-    pub(crate) fn of(bind: &BindConfig) -> Result<Self, String> {
+    pub(crate) fn of(bind: &BindConfig, session_cache_size: usize, session_lifetime: u32) -> Result<Self, String> {
         // Advertise only what the runtime can actually serve.
         //
         // The default offer was `h2, http/1.1`, and curl duly negotiated h2 against
@@ -318,6 +324,8 @@ impl BindPlan {
             crt_ignore_err: bind.crt_ignore_err(),
             ca_ignore_err: bind.ca_ignore_err(),
             no_ca_names: bind.no_ca_names(),
+            session_cache_size,
+            session_lifetime,
         })
     }
 

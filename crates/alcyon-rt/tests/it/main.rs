@@ -564,6 +564,7 @@ mod timeout_fin;
 mod timeout_tunnel_queue;
 mod timer_waits;
 mod tls12;
+mod tls_session_cache;
 mod tls_alpn_req_ver;
 mod tls_backend_handshake_per_pass;
 mod tls_e2e;

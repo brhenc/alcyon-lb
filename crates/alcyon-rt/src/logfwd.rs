@@ -380,8 +380,10 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
                     let mut b = b.clone();
                     // A syslog stream has no application protocol to negotiate.
                     b.alpn = vec!["http/1.1".to_string()];
-                    // rustls 0.24 on the active provider, rebuilt by a swap (T461).
-                    Some(alcyon_tls::tcp::from_bind_config(&b).map_err(|e| {
+                    // rustls 0.24 on the active provider, rebuilt by a swap (T461), with the
+                    // global `tune.ssl.cachesize` and `tune.ssl.lifetime`.
+                    let global = config.global.as_ref();
+                    Some(alcyon_tls::tcp::from_bind_config_with(&b, alcyon_tls::provider::active(), global.and_then(|g| g.tune_ssl_cachesize), global.and_then(|g| g.tune_ssl_lifetime)).map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidInput, format!("'{}': bind {} ssl: {e}", section.name, b.addr))
                     })?)
                 } else {

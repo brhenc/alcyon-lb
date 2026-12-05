@@ -433,6 +433,12 @@ pub struct GlobalSection {
     pub tune_ssl_capture_buffer_size: usize,
     /// One of the two spellings was given: a second one is refused (`pool_head_ssl_capture`).
     pub tune_ssl_capture_configured: bool,
+    /// `tune.ssl.cachesize`: the number of entries in the session-ID cache. `None`, the default,
+    /// is 20000; an explicit 0 turns the cache off (no session ID is handed out).
+    pub tune_ssl_cachesize: Option<usize>,
+    /// `tune.ssl.lifetime`: how long a session (or ticket) can be resumed, in seconds. `None`,
+    /// the default, is 7200; an explicit 0 keeps the default (like `if (global_ssl.life_time)`).
+    pub tune_ssl_lifetime: Option<u32>,
     /// `alcyon.ja4-compat spec` (Alcyon-only): `ssl_fc_ja4` follows the JA4 specification text where
     /// FoxIO's tools differ; false (`foxio`, the default) follows the tools.
     pub alcyon_ja4_compat_spec: bool,
