@@ -436,3 +436,27 @@ fn e10_entry_with_missing_certificate() {
         None,
     );
 }
+
+/// E11 (measured 12-05 on 3.5-dev11): a certificate file whose PEM body does not decode fails
+/// the load at the `load` line like a missing one (HAProxy adds a first line, "unable to load
+/// certificate ...: bad base64 decode.").
+#[test]
+fn e11_entry_with_undecodable_certificate() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let fixtures = make_fixtures(&dir.path());
+    let d = fixtures.display().to_string();
+    std::fs::write(
+        fixtures.join("broken.crt"),
+        "-----BEGIN CERTIFICATE-----\n!!!notbase64!!!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap_or_else(|e| panic!("write broken.crt: {e}"));
+    let cfg = config(
+        &format!("crt-store web\n  load crt {d}/broken.crt key {d}/ecdsa.key alias e"),
+        "crt @web/e",
+        common::reserve_port(),
+    );
+    let (rc, stderr) = check_config(&cfg);
+    assert_eq!(rc, 1, "E11: expected rc 1, got {rc}; stderr:\n{stderr}");
+    let want = format!("'{d}/broken.crt' cannot be read or parsed.");
+    assert!(stderr.contains(&want), "E11: expected {want:?} in:\n{stderr}");
+}
