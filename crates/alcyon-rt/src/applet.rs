@@ -470,6 +470,37 @@ const PUMP_BUDGET: usize = 1024 * 1024;
 /// fills its channel. One a turn: the other streams of the worker run between two.
 const STAT_CHUNK: usize = 16384;
 
+/// The data types a `set table` can store, with the index of the array types.
+#[derive(Clone, Copy, Debug)]
+enum SetDataType {
+    ServerId,
+    Gpt0,
+    Gpc0,
+    Gpc1,
+    Gpc0Rate,
+    Gpc1Rate,
+    Gpt(usize),
+    Gpc(usize),
+    GpcRate(usize),
+    ConnCnt,
+    ConnRate,
+    ConnCur,
+    SessCnt,
+    SessRate,
+    HttpReqCnt,
+    HttpReqRate,
+    HttpErrCnt,
+    HttpErrRate,
+    BytesInCnt,
+    BytesInRate,
+    BytesOutCnt,
+    BytesOutRate,
+    HttpFailCnt,
+    HttpFailRate,
+    GlitchCnt,
+    GlitchRate,
+}
+
 impl CliApplet {
     /// Creates a new `CliApplet` for an accepted CLI connection.
     #[must_use]
@@ -1037,6 +1068,9 @@ impl CliApplet {
             self.handle_show_table(cmd, ctx);
         } else if cmd == "clear table" || cmd.starts_with("clear table ") {
             let msg = Self::clear_table(cmd, ctx);
+            self.finish_msg(&msg);
+        } else if cmd == "set table" || cmd.starts_with("set table ") {
+            let msg = Self::set_table(cmd, ctx);
             self.finish_msg(&msg);
         } else if let Some(rest) = cmd.strip_prefix("set ssl crypto-provider").filter(|r| r.is_empty() || r.starts_with(' ')) {
             // T460 (Alcyon-only, admin): the provider of the handshakes from now on.
@@ -1938,6 +1972,248 @@ impl CliApplet {
                 String::new()
             }
         }
+    }
+
+    /// `set table <table> key <key> [data.<store_data_type> <value>]*`: create the entry for
+    /// `<key>` if it does not exist, store each `data.<type> <value>` pair in order (stopping at
+    /// the first error), and refresh the entry's expiration. The entry is created and touched
+    /// even when a data check fails, as in `HAProxy`'s `table_process_entry_per_key`. The `ptr`
+    /// form is not implemented: it answers with the same text `clear table` gives for `ptr`.
+    fn set_table(cmd: &str, ctx: &AppletContext) -> String {
+        const REQ: &str =
+            "Required arguments: <table> key <key> [data.<store_data_type> <value>]* or <table> ptr <ptr> [data.<store_data_type> <value>]*";
+        let w: Vec<&str> = cmd.split_whitespace().skip(2).collect();
+        let Some(&name) = w.first() else { return REQ.to_string() };
+        let Some(table) = ctx.proxies.iter().find_map(|p| p.stick_table.as_ref().filter(|t| t.config().name == name || p.name == name)) else {
+            return "No such table".to_string();
+        };
+        match w.get(1).copied() {
+            Some("key") => Self::set_table_key(table, &w[2..]),
+            Some("ptr") => "No entry can be found matching ptr.".to_string(),
+            Some(_) => REQ.to_string(),
+            None => String::new(),
+        }
+    }
+
+    /// The `key` form of `set table`: `w[0]` is the key and `w[1..]` the `data.<type> <value>`
+    /// pairs.
+    fn set_table_key(table: &alcyon_stick_table::table::StickTable, w: &[&str]) -> String {
+        use alcyon_stick_table::entry::{StickEntryData, StickKey};
+        use alcyon_stick_table::table::KeyType;
+        let Some(&k) = w.first() else { return "Key value expected".to_string() };
+        let key = match table.config().key_type {
+            KeyType::Ip => k.parse::<std::net::Ipv4Addr>().ok().map(|a| StickKey::Ip(a.into())),
+            KeyType::Ipv6 => k.parse::<std::net::Ipv6Addr>().ok().map(|a| StickKey::Ip(a.into())),
+            // `atoi`, as HAProxy reads it: the leading digits, 0 without any.
+            KeyType::Integer => Some(StickKey::Integer(k.bytes().take_while(u8::is_ascii_digit).fold(0u64, |n, d| n.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))))),
+            KeyType::String => Some(StickKey::String(k.to_string())),
+            KeyType::Binary => return "Inserting keys into tables of type other than ip, ipv6, string and integer is not supported".to_string(),
+        };
+        let Some(key) = key else { return "Invalid key".to_string() };
+
+        // Parse the data pairs in order, keeping the valid ones and the first error; the entry
+        // is created and touched either way.
+        let mut ops: Vec<(SetDataType, i64)> = Vec::new();
+        let mut err: Option<&'static str> = None;
+        let mut i = 1;
+        while i < w.len() {
+            let Some(name) = w.get(i) else { break };
+            // The `data.` prefix.
+            let Some(ty) = name.strip_prefix("data.") else {
+                err = Some("\"data.<type>\" followed by a value expected");
+                break;
+            };
+            // The type name, and its index for the array types.
+            let Some(dtype) = Self::parse_set_data_type(ty) else {
+                err = Some("Unknown data type");
+                break;
+            };
+            // Whether the table stores that type.
+            if !Self::set_table_stored(table, dtype) {
+                err = Some("Data type not stored in this table");
+                break;
+            }
+            // The value, in `strl2llrc`'s format.
+            let Some(value) = Self::parse_set_value(w.get(i + 1).copied().unwrap_or("")) else {
+                err = Some("Require a valid integer value to store");
+                break;
+            };
+            // The index of an array type, in range.
+            if !Self::set_table_index_in_range(table, dtype) {
+                err = Some("index out of range in this data array");
+                break;
+            }
+            ops.push((dtype, value));
+            i += 2;
+        }
+
+        // Create the entry (if absent) and store the valid pairs; the closure runs under the
+        // table's write lock, and the entry is touched for the expiration either way.
+        let _ = table.update_entry(&key, |e: &mut StickEntryData| {
+            for &(dtype, value) in &ops {
+                Self::set_table_store(e, dtype, value);
+            }
+        });
+        err.map_or_else(String::new, |e| e.to_string())
+    }
+
+    /// Whether `table` stores the data type `dt` (the "Data type not stored in this table"
+    /// check). An array type is stored when it is configured at all; its index range is a
+    /// separate check (`set_table_index_in_range`).
+    fn set_table_stored(table: &alcyon_stick_table::table::StickTable, dt: SetDataType) -> bool {
+        let c = table.config();
+        let (f, x) = (&c.flags, &c.extra);
+        match dt {
+            SetDataType::ServerId => f.server_id,
+            SetDataType::Gpt0 => f.gpt0 && x.gpt_n == 0,
+            SetDataType::Gpc0 => f.gpc0 && x.gpc_n == 0,
+            SetDataType::Gpc1 => f.gpc1 && x.gpc_n == 0,
+            SetDataType::Gpc0Rate => x.gpc0_rate_ms.is_some(),
+            SetDataType::Gpc1Rate => x.gpc1_rate_ms.is_some(),
+            SetDataType::Gpt(_) => x.gpt_n > 0,
+            SetDataType::Gpc(_) => x.gpc_n > 0,
+            SetDataType::GpcRate(_) => x.gpc_rate_n > 0,
+            SetDataType::ConnCnt => f.conn_cnt,
+            SetDataType::ConnRate => c.track_conn_rate_ms.is_some(),
+            SetDataType::ConnCur => f.conn_cur,
+            SetDataType::SessCnt => f.sess_cnt,
+            SetDataType::SessRate => x.sess_rate_ms.is_some(),
+            SetDataType::HttpReqCnt => f.http_req_cnt,
+            SetDataType::HttpReqRate => c.track_http_req_rate_ms.is_some(),
+            SetDataType::HttpErrCnt => f.http_err_cnt,
+            SetDataType::HttpErrRate => c.track_http_err_rate_ms.is_some(),
+            SetDataType::BytesInCnt => f.bytes_in_cnt,
+            SetDataType::BytesInRate => x.bytes_in_rate_ms.is_some(),
+            SetDataType::BytesOutCnt => f.bytes_out_cnt,
+            SetDataType::BytesOutRate => x.bytes_out_rate_ms.is_some(),
+            SetDataType::HttpFailCnt => f.http_fail_cnt,
+            SetDataType::HttpFailRate => x.http_fail_rate_ms.is_some(),
+            SetDataType::GlitchCnt => f.glitch_cnt,
+            SetDataType::GlitchRate => x.glitch_rate_ms.is_some(),
+        }
+    }
+
+    /// Whether the index of an array data type is in range; the scalars always are.
+    fn set_table_index_in_range(table: &alcyon_stick_table::table::StickTable, dt: SetDataType) -> bool {
+        let x = &table.config().extra;
+        match dt {
+            SetDataType::Gpt(i) => i < x.gpt_n,
+            SetDataType::Gpc(i) => i < x.gpc_n,
+            SetDataType::GpcRate(i) => i < x.gpc_rate_n,
+            _ => true,
+        }
+    }
+
+    /// Stores the value of the data type `dt` into the entry `e`, casting it as `HAProxy` does
+    /// for the type's standard type: unsigned types are truncated to 32 bits, unsigned long
+    /// long ones are not, and frequency counters have their current count set and their previous
+    /// count cleared.
+    fn set_table_store(e: &mut alcyon_stick_table::entry::StickEntryData, dt: SetDataType, value: i64) {
+        let u32 = value as u32;
+        match dt {
+            SetDataType::ServerId => e.server_id = Some(u32),
+            SetDataType::Gpt0 => e.gpt0 = u32,
+            SetDataType::Gpc0 => e.gpc0 = u32 as u64,
+            SetDataType::Gpc1 => e.gpc1 = u32 as u64,
+            SetDataType::Gpt(i) => e.gpt[i] = u32,
+            SetDataType::Gpc(i) => e.gpc[i] = u32 as u64,
+            SetDataType::ConnCnt => e.conn_cnt = u32 as u64,
+            SetDataType::ConnCur => e.conn_cur = u32,
+            SetDataType::SessCnt => e.sess_cnt = u32 as u64,
+            SetDataType::HttpReqCnt => e.http_req_cnt = u32 as u64,
+            SetDataType::HttpErrCnt => e.http_err_cnt = u32 as u64,
+            SetDataType::BytesInCnt => e.bytes_in_cnt = value as u64,
+            SetDataType::BytesOutCnt => e.bytes_out_cnt = value as u64,
+            SetDataType::HttpFailCnt => e.http_fail_cnt = u32 as u64,
+            SetDataType::GlitchCnt => e.glitch_cnt = u32 as u64,
+            SetDataType::Gpc0Rate => if let Some(r) = e.gpc0_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::Gpc1Rate => if let Some(r) = e.gpc1_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::ConnRate => if let Some(r) = e.conn_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::SessRate => if let Some(r) = e.sess_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::HttpReqRate => if let Some(r) = e.http_req_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::HttpErrRate => if let Some(r) = e.http_err_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::BytesInRate => if let Some(r) = e.bytes_in_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::BytesOutRate => if let Some(r) = e.bytes_out_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::HttpFailRate => if let Some(r) = e.http_fail_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::GlitchRate => if let Some(r) = e.glitch_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::GpcRate(i) => if let Some(r) = e.gpc_rate.get_mut(i) { r.set_value(value as u64) },
+        }
+    }
+
+    /// Parses the name after `data.` into a data type, and its index for the array types
+    /// (`gpt`, `gpc`, `gpc_rate`); `None` where the name is not a known data type.
+    fn parse_set_data_type(name: &str) -> Option<SetDataType> {
+        if let Some((prefix, rest)) = name.split_once('[') {
+            let idx = rest.strip_suffix(']').and_then(|r| r.parse::<usize>().ok())?;
+            return match prefix {
+                "gpt" => Some(SetDataType::Gpt(idx)),
+                "gpc" => Some(SetDataType::Gpc(idx)),
+                "gpc_rate" => Some(SetDataType::GpcRate(idx)),
+                _ => None,
+            };
+        }
+        match name {
+            "server_id" => Some(SetDataType::ServerId),
+            "gpt0" => Some(SetDataType::Gpt0),
+            "gpc0" => Some(SetDataType::Gpc0),
+            "gpc1" => Some(SetDataType::Gpc1),
+            "gpc0_rate" => Some(SetDataType::Gpc0Rate),
+            "gpc1_rate" => Some(SetDataType::Gpc1Rate),
+            "conn_cnt" => Some(SetDataType::ConnCnt),
+            "conn_rate" => Some(SetDataType::ConnRate),
+            "conn_cur" => Some(SetDataType::ConnCur),
+            "sess_cnt" => Some(SetDataType::SessCnt),
+            "sess_rate" => Some(SetDataType::SessRate),
+            "http_req_cnt" => Some(SetDataType::HttpReqCnt),
+            "http_req_rate" => Some(SetDataType::HttpReqRate),
+            "http_err_cnt" => Some(SetDataType::HttpErrCnt),
+            "http_err_rate" => Some(SetDataType::HttpErrRate),
+            "bytes_in_cnt" => Some(SetDataType::BytesInCnt),
+            "bytes_in_rate" => Some(SetDataType::BytesInRate),
+            "bytes_out_cnt" => Some(SetDataType::BytesOutCnt),
+            "bytes_out_rate" => Some(SetDataType::BytesOutRate),
+            "http_fail_cnt" => Some(SetDataType::HttpFailCnt),
+            "http_fail_rate" => Some(SetDataType::HttpFailRate),
+            "glitch_cnt" => Some(SetDataType::GlitchCnt),
+            "glitch_rate" => Some(SetDataType::GlitchRate),
+            _ => None,
+        }
+    }
+
+    /// Parses a value as in `HAProxy`'s `strl2llrc`: an optional single `-`, then digits only,
+    /// range-checked against `i64`. `None` on any error.
+    fn parse_set_value(s: &str) -> Option<i64> {
+        let b = s.as_bytes();
+        if b.is_empty() {
+            return None;
+        }
+        let (neg, digits) = if b[0] == b'-' {
+            if b.len() == 1 {
+                return None;
+            }
+            (true, &b[1..])
+        } else {
+            (false, b)
+        };
+        let mut i: i128 = 0;
+        for &d in digits {
+            if d < b'0' || d > b'9' {
+                return None;
+            }
+            let j = i128::from(d - b'0');
+            if neg {
+                if i < i64::MIN as i128 / 10 {
+                    return None;
+                }
+                i = i * 10 - j;
+            } else {
+                if i > i64::MAX as i128 / 10 {
+                    return None;
+                }
+                i = i * 10 + j;
+            }
+        }
+        i.try_into().ok()
     }
 
     /// Removes the unused entries of `table` that satisfy every filter; the lock is taken per

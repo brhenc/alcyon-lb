@@ -49,6 +49,15 @@ impl SlidingRate {
         self.current_count = self.current_count.saturating_add(n);
     }
 
+    /// Sets the current count to `value` and clears the previous count, as `HAProxy` does when
+    /// a `set table` stores a frequency counter: the reported rate then reads as `value`
+    /// (`curr_ctr = value`, `prev_ctr = 0`, `curr_tick = now`).
+    pub fn set_value(&mut self, value: u64) {
+        self.current_count = value;
+        self.previous_count = 0;
+        self.window_start = Instant::now();
+    }
+
     /// Computes the current rate (events per period) using weighted sliding window.
     #[must_use]
     pub fn rate(&self) -> u64 {
