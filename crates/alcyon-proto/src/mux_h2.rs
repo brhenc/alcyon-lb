@@ -509,6 +509,11 @@ pub struct H2MuxContext {
     /// The frontend's `option accept-unsafe-violations-in-http-request`: a request's
     /// `:path` gets the relaxed check of `h2_make_htx_request(.., relaxed)` (T451).
     pub relaxed_path: bool,
+    /// Whether this HTTP/2 frontend announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441,
+    /// id 8) and accepts an extended `CONNECT` from the client. Off when the global
+    /// `h2-workaround-bogus-websocket-clients` is set: the setting is omitted from the first
+    /// `SETTINGS` and an extended `CONNECT` is refused with a stream `PROTOCOL_ERROR`.
+    pub enable_connect_protocol: bool,
     pub total_streams: usize,
     pub glitch_count: usize,
     pub graceful_goaway_sent: bool,
@@ -625,6 +630,7 @@ impl H2MuxContext {
             rx_frame_len: 0,
             flood_config: H2FloodConfig::default(),
             relaxed_path: false,
+            enable_connect_protocol: true,
             total_streams: 0,
             glitch_count: 0,
             graceful_goaway_sent: false,
@@ -1255,7 +1261,9 @@ impl Mux for MuxH2 {
             // default, the stream limit. A limit of 0 is not advertised (HAProxy sends no
             // MAX_CONCURRENT_STREAMS then), yet every stream is refused.
             let mut settings = Vec::with_capacity(3);
-            settings.push((SettingsParameter::EnableConnectProtocol, 1));
+            if ctx.enable_connect_protocol {
+                settings.push((SettingsParameter::EnableConnectProtocol, 1));
+            }
             if ctx.local_initial_window != DEFAULT_INITIAL_WINDOW_SIZE {
                 settings.push((SettingsParameter::InitialWindowSize, ctx.local_initial_window as u32));
             }
@@ -1618,6 +1626,13 @@ impl MuxH2 {
         // the stream's buffer adopts (CP2a), checked and limited as it is written; asked for
         // before the stream is made, so that with no memory to be had nothing is (T615).
         let head = if ctx.is_server {
+            // An extended CONNECT (RFC 8441) is refused with a stream protocol error when the
+            // frontend did not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` (the global
+            // `h2-workaround-bogus-websocket-clients`): it never reaches the backend.
+            if !ctx.enable_connect_protocol && decoded.iter().any(|(n, _)| n == b":protocol") {
+                ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
+                return;
+            }
             let head = write_head(decoded, HeadHooks { take_rx, ws_key }, relaxed);
             if matches!(head, HeadOut::NoMemory) {
                 ctx.head_wait = Some((stream_id, flags));

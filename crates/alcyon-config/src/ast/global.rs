@@ -462,6 +462,11 @@ pub struct GlobalSection {
     pub log_send_hostname: Option<String>,
     /// `no-memory-trimming`: never call the allocator's `malloc_trim`.
     pub no_memory_trimming: bool,
+    /// `h2-workaround-bogus-websocket-clients`: do not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL`
+    /// (RFC 8441, id 8) on HTTP/2 frontends, and refuse an extended `CONNECT` from the client
+    /// with a stream `PROTOCOL_ERROR` (it does not reach the backend). On when set (the default
+    /// is off, matching `HAProxy`).
+    pub h2_workaround_bogus_websocket_clients: bool,
 }
 
 /// Global variable initialized at startup via `set-var` or `set-var-fmt`.

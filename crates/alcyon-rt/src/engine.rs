@@ -6992,6 +6992,17 @@ fn effective_fullconn(own: Option<u32>, fe_sum: Option<u32>) -> u32 {
     }
 }
 
+static H2_WORKAROUND_BOGUS_WEBSOCKET_CLIENTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the loaded configuration set the global `h2-workaround-bogus-websocket-clients`: an
+/// HTTP/2 frontend then does not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441) and
+/// refuses an extended `CONNECT` from the client. Fixed at load, read on the request path.
+#[must_use]
+pub fn h2_workaround_bogus_websocket_clients() -> bool {
+    H2_WORKAROUND_BOGUS_WEBSOCKET_CLIENTS.load(Ordering::Relaxed)
+}
+
 impl Engine {
     /// Constructs an `Engine` configured from the given parsed config.
     ///
@@ -7005,6 +7016,12 @@ impl Engine {
     crate::crypto_provider::apply(config)?;
     SSL_SERVER_VERIFY_NONE.store(
         config.global.as_ref().and_then(|g| g.ssl_server_verify) == Some(alcyon_config::SslVerify::None),
+        Ordering::Relaxed,
+    );
+    // The global `h2-workaround-bogus-websocket-clients`: fixed at load, read by the H2 mux
+    // (it carries it into `H2MuxContext::enable_connect_protocol` at connection setup).
+    H2_WORKAROUND_BOGUS_WEBSOCKET_CLIENTS.store(
+        config.global.as_ref().map_or(false, |g| g.h2_workaround_bogus_websocket_clients),
         Ordering::Relaxed,
     );
     // Expressions and ACL files compiled for a previous configuration are not reused.
