@@ -8,9 +8,9 @@
 //! 1.5 s, then answers `200` with the body `s1`/`s2`/`s3` and closes. The cell is the server
 //! digit of each answer, in the order the requests were sent.
 //!
-//! "Concurrent" opens a connection, sends `GET <uri> HTTP/1.1` `host: x`, waits 80 ms, then
-//! opens the next, and so on, then reads every answer (each request is still in progress when
-//! the next one is sent). "Sequential" reads each answer before the next request is sent.
+//! "Concurrent" opens a connection, sends `GET <uri> HTTP/1.1` `host: x`, waits until a backend
+//! has read it (so the proxy has picked its server), then opens the next, and so on, then reads
+//! every answer (each request is still in progress when the next one is sent). "Sequential" reads each answer before the next request is sent.
 //!
 //! The reach into the data path is `lb::consistent_pick`, which the eligibility test extends;
 //! the factor is stored on the backend (from `defaults` or the backend section) and read at
@@ -22,23 +22,27 @@ use crate::common;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// A backend that waits 1.5 s, then answers `200` with the body `s<id>` and closes. Each
 /// connection is handled in its own thread so the responses are not serialized (which would
-/// push the later ones past the proxy's `timeout server`).
-fn backend(id: usize) -> u16 {
+/// push the later ones past the proxy's `timeout server`). `seen` counts the requests read.
+fn backend(id: usize, seen: Arc<AtomicUsize>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind backend");
     let port = listener.local_addr().expect("addr").port();
     thread::spawn(move || {
         for c in listener.incoming().flatten() {
             let body = format!("s{id}");
+            let seen = Arc::clone(&seen);
             thread::spawn(move || {
                 let mut c = c;
                 let mut buf = [0u8; 4096];
                 let _ = c.read(&mut buf);
+                seen.fetch_add(1, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(1500));
                 let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}");
             });
@@ -58,15 +62,21 @@ fn read_one(mut s: TcpStream) -> char {
     }
 }
 
-/// Sends the requests on `uris` concurrently: connect, send, wait 80 ms, repeat; then read all.
-fn send_concurrent(port: u16, uris: &[&str]) -> String {
+/// Sends the requests on `uris` concurrently: connect, send, wait until a backend has read the
+/// request, repeat; then read all. Waiting on the backend rather than a fixed delay keeps the
+/// order the proxy picks servers in the order the requests were sent, however loaded the host.
+fn send_concurrent(port: u16, seen: &AtomicUsize, uris: &[&str]) -> String {
     let mut streams = Vec::new();
-    for uri in uris {
+    for (k, uri) in uris.iter().enumerate() {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(10))).ok();
         write!(s, "GET {uri} HTTP/1.1\r\nhost: x\r\nConnection: close\r\n\r\n").expect("write");
         streams.push(s);
-        thread::sleep(Duration::from_millis(80));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.load(Ordering::SeqCst) <= k {
+            assert!(Instant::now() < deadline, "no backend read request {k}");
+            thread::sleep(Duration::from_millis(2));
+        }
     }
     streams.into_iter().map(read_one).collect()
 }
@@ -89,13 +99,13 @@ fn with_proxy(
     backend_line: &str,
     defaults_line: &str,
     server_options: &str,
-    run: impl FnOnce(u16) -> String,
+    run: impl FnOnce(u16, &AtomicUsize) -> String,
 ) -> String {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     static RUN: AtomicUsize = AtomicUsize::new(0);
+    let seen = Arc::new(AtomicUsize::new(0));
     let mut servers = String::new();
     for i in 1..=3 {
-        servers.push_str(&format!("  server s{} 127.0.0.1:{} {}\n", i, backend(i), server_options));
+        servers.push_str(&format!("  server s{} 127.0.0.1:{} {}\n", i, backend(i, Arc::clone(&seen)), server_options));
     }
     let port = common::reserve_port();
     let backend_line = if backend_line.is_empty() {
@@ -131,17 +141,17 @@ fn with_proxy(
         assert!(Instant::now() < deadline, "the daemon never listened on {port}");
         thread::sleep(Duration::from_millis(25));
     }
-    let got = run(port);
+    let got = run(port, &seen);
     let _ = std::fs::remove_file(&path);
     got
 }
 
 fn concurrent(hash_type: &str, backend_line: &str, defaults_line: &str, server_options: &str, uris: &[&str]) -> String {
-    with_proxy(hash_type, backend_line, defaults_line, server_options, |port| send_concurrent(port, uris))
+    with_proxy(hash_type, backend_line, defaults_line, server_options, |port, seen| send_concurrent(port, seen, uris))
 }
 
 fn sequential(hash_type: &str, backend_line: &str, defaults_line: &str, server_options: &str, uris: &[&str]) -> String {
-    with_proxy(hash_type, backend_line, defaults_line, server_options, |port| send_sequential(port, uris))
+    with_proxy(hash_type, backend_line, defaults_line, server_options, |port, _| send_sequential(port, uris))
 }
 
 #[test]
