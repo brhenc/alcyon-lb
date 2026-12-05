@@ -226,6 +226,35 @@ enum Pending {
     /// `disable`/`enable`/`shutdown frontend`: every worker has paused, resumed, or stopped
     /// the target proxy's listeners; the reply is a single empty line.
     FrontendControl(Arc<Gather<()>>),
+    /// `wait`: the specified delay, and the condition to check when the deadline is reached.
+    /// The deadline is the wake-up: the condition is re-checked then (or, on the client's
+    /// shutdown, the wait ends with `Interrupted. (null)`).
+    WaitFor {
+        deadline: Tick,
+        condition: WaitCondition,
+    },
+}
+
+/// What a `wait` command waits for (as `cli_parse_wait` records it).
+enum WaitCondition {
+    /// `<none>`: just sleep for the specified duration.
+    None,
+    /// `srv-removable <px>/<sv>`: wait for this server to become removable.
+    SrvRemovable { be: String, sv: String },
+    /// `srv-unknown <px>/<sv>`: wait for this server name to be available.
+    SrvUnknown { be: String, sv: String },
+    /// `be-removable <px>`: wait for this backend to become removable.
+    BeRemovable { be: String },
+    /// `be-unknown <px>`: wait for this backend name to be available.
+    BeUnknown { be: String },
+}
+
+/// The result of checking a `wait` condition: the answer, or that the condition keeps waiting.
+#[derive(Debug, PartialEq)]
+enum WaitResult {
+    Done,
+    Fail(&'static str),
+    Wait,
 }
 
 /// What a `show quic` waiting for the workers prints: which connections, and (T569, `alcyon-acks`)
@@ -271,6 +300,20 @@ Available output filters:\n\
 \x20 be         dump backend connections\n\
 \x20 <id>       dump only the connection matching this identifier (0x...)\n\
 Without any argument, active frontend connections are dumped using the oneline format.";
+
+/// `wait` help, as HAProxy answers it (for `-h` and for an unknown condition).
+const WAIT_USAGE: &str = r#"Usage: wait {-h|<duration>} [condition [args...]]
+  - '-h' displays this help
+  - <duration> is the maximum wait time, optionally suffixed by the unit among
+    'us', 'ms', 's', 'm', 'h', and 'd'. ; the default unit is milliseconds.
+  - <condition> indicates what to wait for, no longer than the specified
+    duration. Supported conditions are:
+    - <none> : by default, just sleep for the specified duration.
+    - srv-removable <px>/<sv> : wait for this server to become removable.
+    - srv-unknown <px>/<sv> : wait for this server name to be available.
+    - be-removable <px> : wait for this backend to become removable.
+    - be-unknown <px> : wait for this backend name to become available.
+"#;
 
 /// `show sess` options (`cli_parse_show_sess`).
 #[derive(Default)]
@@ -1141,6 +1184,10 @@ impl CliApplet {
             self.handle_set_var(&cli_words(target).join(" "));
         } else if cmd == "help" {
             self.handle_help();
+        } else if cmd == "echo" || cmd.starts_with("echo ") {
+            self.handle_echo(cmd.strip_prefix("echo").unwrap_or("").trim());
+        } else if cmd == "wait" || cmd.starts_with("wait ") {
+            self.handle_wait(cmd.strip_prefix("wait").unwrap_or("").trim(), ctx);
         } else if cmd == "set rate-limit" || cmd.starts_with("set rate-limit ") {
             self.handle_set_rate_limit(cmd);
         } else if Self::is_patref_command(cmd) {
@@ -1270,20 +1317,8 @@ impl CliApplet {
             self.finish_err("No such backend.");
             return;
         };
-        let refusal = if px.has_frontend {
-            Some("Cannot delete a listen section.")
-        } else if px.stick_table.is_some() {
-            Some("Cannot remove a backend with stick-table.")
-        } else if px.ids.non_purgeable {
-            Some("This proxy cannot be removed at runtime due to other configuration elements pointing to it.")
-        } else if px.unpublished.state() != crate::engine::SharedFlag::UNPUBLISHED {
-            Some("Backend must be unpublished prior to its deletion.")
-        } else if px.srv_set().live().next().is_some() {
-            Some("Only a backend without server can be deleted.")
-        } else {
-            None
-        };
-        if let Some(msg) = refusal {
+        // `be_check_for_deletion`: the same refusals the `wait be-removable` condition runs.
+        if let Some(msg) = self.be_check_for_deletion(px) {
             self.finish_msg(msg);
             return;
         }
@@ -1475,22 +1510,15 @@ impl CliApplet {
             return;
         };
         let srv_idx = srv.index();
-        // `SRV_F_NON_PURGEABLE`/`SRV_F_NAME_REFD`: marked at load, never cleared.
-        if srv.name_refd() || srv.non_purgeable() {
-            self.finish_msg("This server cannot be removed at runtime due to other configuration elements pointing to it.");
-            return;
-        }
-        // The admin state the operator set, as `show servers state`'s `srv_admin_state`
-        // reports it: a server the configuration disabled is in maintenance, and so is one
-        // whose address the resolvers gave up on (`SRV_ADMF_MAINT` includes `RMAINT`).
-        let raw = srv.raw_status().unwrap_or(0);
-        if !px.server_cmaint(srv_idx) && !srv.rmaint() && ServerStatus::from(raw) != ServerStatus::Maint {
-            self.finish_msg("Only servers in maintenance mode can be deleted.");
+        // `srv_check_for_deletion`: the same refusals the `wait srv-removable` condition runs.
+        if let Some(msg) = self.srv_check_for_deletion(px, &srv) {
+            self.finish_msg(msg);
             return;
         }
         // Close the door: from here on, no path may assign the server (C2), and the
         // operator's `enable` and `set server ... state` refuse to leave this state. Its
         // state before the door is what a refusal restores (C4).
+        let raw = srv.raw_status().unwrap_or(0);
         let prev = srv.swap_status(crate::check::RETIRING).unwrap_or(raw);
         guard.arm(ctx.proxies.arc(), be, Some(srv_idx), prev);
         let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
@@ -1500,6 +1528,183 @@ impl CliApplet {
             gather: std::sync::Arc::clone(&counts),
         });
         self.pending = Some(Pending::Retire { counts, published: None, be, srv: srv_idx, prev, guard });
+    }
+
+    /// `srv_check_for_deletion` (`src/server.c`): the checks a server must pass to be deleted,
+    /// in order. Returns the refusal message, or `None` if the server is removable. The
+    /// `backend/server` lookup is left to the caller.
+    fn srv_check_for_deletion(&self, px: &crate::engine::Proxy, srv: &crate::srv_set::Srv) -> Option<&'static str> {
+        // `SRV_F_NON_PURGEABLE`/`SRV_F_NAME_REFD`: marked at load, never cleared.
+        if srv.name_refd() || srv.non_purgeable() {
+            return Some("This server cannot be removed at runtime due to other configuration elements pointing to it.");
+        }
+        // The admin state the operator set: a server the configuration disabled is in
+        // maintenance, and so is one whose address the resolvers gave up on (`SRV_ADMF_MAINT`
+        // includes `RMAINT`).
+        let raw = srv.raw_status().unwrap_or(0);
+        if !px.server_cmaint(srv.index()) && !srv.rmaint() && ServerStatus::from(raw) != ServerStatus::Maint {
+            return Some("Only servers in maintenance mode can be deleted.");
+        }
+        None
+    }
+
+    /// `be_check_for_deletion` (`src/proxy.c`): the checks a backend must pass to be deleted,
+    /// in order. Returns the refusal message, or `None` if the backend is removable.
+    fn be_check_for_deletion(&self, px: &crate::engine::Proxy) -> Option<&'static str> {
+        if px.has_frontend {
+            Some("Cannot delete a listen section.")
+        } else if px.stick_table.is_some() {
+            Some("Cannot remove a backend with stick-table.")
+        } else if px.ids.non_purgeable {
+            Some("This proxy cannot be removed at runtime due to other configuration elements pointing to it.")
+        } else if px.unpublished.state() != crate::engine::SharedFlag::UNPUBLISHED {
+            Some("Backend must be unpublished prior to its deletion.")
+        } else if px.srv_set().live().next().is_some() {
+            Some("Only a backend without server can be deleted.")
+        } else {
+            None
+        }
+    }
+
+    /// `wait srv-unknown <px>/<sv>`: the name is available once the server is gone or has
+    /// never existed; a server still present and not scheduled for purge fails the wait.
+    fn srv_unknown_check(&self, ctx: &AppletContext, be_name: &str, sv_name: &str) -> WaitResult {
+        let Some((_, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
+            return WaitResult::Done;
+        };
+        let Some(srv) = px.srv_set().find(sv_name) else {
+            return WaitResult::Done;
+        };
+        if srv.raw_status() == Some(crate::check::RETIRING) {
+            WaitResult::Wait
+        } else {
+            WaitResult::Fail("Server not scheduled for purge.")
+        }
+    }
+
+    /// `wait be-unknown <px>`: the name is available once the backend is gone or has never
+    /// existed; the checks run against the name, in `HAProxy`'s order.
+    fn be_unknown_check(&self, ctx: &AppletContext, name: &str) -> WaitResult {
+        if ctx.defaults_sections.iter().any(|d| d.name.as_deref() == Some(name)) {
+            return WaitResult::Fail("Name already used by a default instance.");
+        }
+        let Some((_, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.name == name) else {
+            return WaitResult::Done;
+        };
+        if px.has_frontend {
+            WaitResult::Fail("Name already used by a frontend/listen instance.")
+        } else if px.unpublished.state() != crate::engine::SharedFlag::RETIRING {
+            WaitResult::Fail("Backend not scheduled for purge.")
+        } else {
+            WaitResult::Wait
+        }
+    }
+
+    /// `echo <text>` (`cli_parse_echo`): the words, separated by single spaces. The output is
+    /// written straight to the buffer (not through `output_msg`) because an empty `echo` still
+    /// answers, and `output_msg` would swallow an empty message.
+    fn handle_echo(&mut self, rest: &str) {
+        self.out_buf.extend_from_slice(cli_words(rest).join(" ").as_bytes());
+        self.out_buf.push(b'\n');
+        self.close_command();
+    }
+
+    /// `wait <duration> [condition [args...]]` (`cli_parse_wait`): the duration is parsed with
+    /// the default unit of milliseconds and the condition checked once; while it still holds the
+    /// connection parks until the deadline (or until the client goes away).
+    fn handle_wait(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let Some(duration) = words.first().copied() else {
+            self.finish_msg("Expects a duration in milliseconds.");
+            return;
+        };
+        // `-h` in the duration slot shows the help, as the condition slot does.
+        if duration == "-h" {
+            self.finish_msg(WAIT_USAGE);
+            return;
+        }
+        let Some(ms) = parse_wait_duration(duration) else {
+            self.finish_err("Invalid duration.");
+            return;
+        };
+        if ms < 1 {
+            self.finish_err("Invalid duration.");
+            return;
+        }
+        let condition = match words.get(1).copied() {
+            None => WaitCondition::None,
+            Some("-h") => {
+                self.finish_msg(WAIT_USAGE);
+                return;
+            }
+            Some(cond) => match cond {
+                "srv-removable" | "srv-unknown" => {
+                    let Some(arg) = words.get(2).copied() else {
+                        self.finish_msg("Missing server name (<backend>/<server>).");
+                        return;
+                    };
+                    let Some((be, sv)) = arg.split_once('/').filter(|(_, s)| !s.is_empty()) else {
+                        self.finish_msg("Require 'backend/server'.");
+                        return;
+                    };
+                    if cond == "srv-removable" {
+                        WaitCondition::SrvRemovable { be: be.to_string(), sv: sv.to_string() }
+                    } else {
+                        WaitCondition::SrvUnknown { be: be.to_string(), sv: sv.to_string() }
+                    }
+                }
+                "be-removable" | "be-unknown" => {
+                    let Some(arg) = words.get(2).copied() else {
+                        self.finish_msg("Missing backend name.");
+                        return;
+                    };
+                    if cond == "be-removable" {
+                        WaitCondition::BeRemovable { be: arg.to_string() }
+                    } else {
+                        WaitCondition::BeUnknown { be: arg.to_string() }
+                    }
+                }
+                _ => {
+                    self.finish_err(WAIT_USAGE);
+                    return;
+                }
+            },
+        };
+        // Check the condition once, as `cli_io_handler_wait` does on its first wake; while it
+        // still holds, park until the deadline. `step_applet` then queues the one timer for this
+        // applet at `next_wake()` (the deadline), which is what wakes the wait again.
+        match self.wait_check(ctx, &condition) {
+            WaitResult::Done => self.finish_msg("Done."),
+            WaitResult::Fail(msg) => self.finish_err(&format!("Failed. {}", msg)),
+            WaitResult::Wait => self.pending = Some(Pending::WaitFor { deadline: ctx.now.add(ms), condition }),
+        }
+    }
+
+    /// The condition of a parked `wait`, checked each time the wait wakes (the deadline or the
+    /// client going away).
+    fn wait_check(&self, ctx: &AppletContext, condition: &WaitCondition) -> WaitResult {
+        match condition {
+            WaitCondition::None => WaitResult::Wait,
+            WaitCondition::SrvRemovable { be, sv } => match ctx.proxies.iter().find(|p| p.has_backend && p.name == *be) {
+                None => WaitResult::Fail("No such backend."),
+                Some(px) => match px.srv_set().find(sv) {
+                    None => WaitResult::Fail("No such server."),
+                    Some(srv) => match self.srv_check_for_deletion(px, &srv) {
+                        Some(msg) => WaitResult::Fail(msg),
+                        None => WaitResult::Done,
+                    },
+                },
+            },
+            WaitCondition::SrvUnknown { be, sv } => self.srv_unknown_check(ctx, be, sv),
+            WaitCondition::BeRemovable { be } => match ctx.proxies.iter().find(|p| p.has_backend && p.name == *be) {
+                None => WaitResult::Fail("No such backend."),
+                Some(px) => match self.be_check_for_deletion(px) {
+                    Some(msg) => WaitResult::Fail(msg),
+                    None => WaitResult::Done,
+                },
+            },
+            WaitCondition::BeUnknown { be } => self.be_unknown_check(ctx, be),
+        }
     }
 
     /// `be_supports_dynamic_srv` (`src/backend.c`): roundrobin, leastconn, first, random, or
@@ -2634,6 +2839,40 @@ impl CliApplet {
                 self.execute_command(&cmd, ctx);
                 self.pending.is_none()
             }
+            Pending::WaitFor { deadline, condition } => {
+                // The client shut its side while the wait was parked: HAProxy's `Interrupted. (null)`.
+                if self.read_shut {
+                    self.finish_err("Interrupted. (null)");
+                    return true;
+                }
+                match self.wait_check(ctx, &condition) {
+                    WaitResult::Done => {
+                        self.finish_msg("Done.");
+                        true
+                    }
+                    WaitResult::Fail(msg) => {
+                        self.finish_err(&format!("Failed. {}", msg));
+                        true
+                    }
+                    WaitResult::Wait => {
+                        // The condition still holds. The deadline timer, armed when the wait
+                        // parked, is the thing that wakes it to check again; once the deadline
+                        // is reached a bare `wait <duration>` succeeds, a condition that never
+                        // became true does not.
+                        if deadline.is_expired(ctx.now) {
+                            if matches!(condition, WaitCondition::None) {
+                                self.finish_msg("Done.");
+                            } else {
+                                self.finish_err("Wait delay expired. (null)");
+                            }
+                            true
+                        } else {
+                            self.pending = Some(Pending::WaitFor { deadline, condition });
+                            false
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3483,6 +3722,17 @@ impl CliApplet {
         }
     }
 
+    /// When this connection must be woken again: a parked `wait` is its deadline, otherwise
+    /// the CLI timeout. The engine queues exactly one timer for the applet per pass, so this
+    /// single value keeps the timer tree key and the task's deadline in agreement.
+    #[must_use]
+    pub fn next_wake(&self) -> Tick {
+        match self.pending {
+            Some(Pending::WaitFor { deadline, .. }) => deadline,
+            _ => self.last_activity.add(self.timeout_ms),
+        }
+    }
+
     /// Whether the connection is over: its answer is all written, and it has ended
     /// (`quit`, one command out of `prompt` mode, the client gone) or the client shut its
     /// side and nothing it sent is left to answer.
@@ -3650,6 +3900,39 @@ pub fn split_commands(line: &str) -> Vec<&str> {
     }
     out.push(&line[start..]);
     out
+}
+
+/// Parse a `wait` duration in milliseconds, as `parse_time_err` with the default unit of ms.
+/// Returns the value in milliseconds, or `None` for a non-numeric value, an invalid unit, or a
+/// value that does not fit.
+fn parse_wait_duration(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value.checked_mul(10).and_then(|v| v.checked_add((bytes[i] - b'0') as u64))?;
+        i += 1;
+    }
+    let (mult, div) = match &s[i..] {
+        "" => (1, 1),
+        "s" => (1000, 1),
+        "us" => (1000, 1_000_000),
+        "ms" => (1000, 1000),
+        "m" => (60_000, 1),
+        "h" => (3_600_000, 1),
+        "d" => (86_400_000, 1),
+        _ => return None,
+    };
+    // `(value * mult + (div - 1)) / div`: `parse_time_err`'s ceiling division.
+    let num = value.checked_mul(mult).and_then(|v| v.checked_add(div - 1))?;
+    let result = num / div;
+    if result >= 0x8000_0000 {
+        return None;
+    }
+    Some(result as u32)
 }
 
 /// The words of a CLI command line the way `cli_parse_request` cuts them: blanks (space,
@@ -4084,5 +4367,150 @@ mod rv_d_tests {
         let p = applet.pending.take().expect("publishing");
         assert!(applet.resume_pending(p, &mut ctx));
         assert!(!ctx.proxies.table().guids().lock().unwrap().contains("g_srv"));
+    }
+
+    #[test]
+    fn parse_wait_duration_units() {
+        // The default unit is milliseconds; the other units apply `parse_time_err`'s factors.
+        assert_eq!(parse_wait_duration("800"), Some(800));
+        assert_eq!(parse_wait_duration("500ms"), Some(500));
+        assert_eq!(parse_wait_duration("1s"), Some(1000));
+        assert_eq!(parse_wait_duration("1m"), Some(60_000));
+        assert_eq!(parse_wait_duration("1h"), Some(3_600_000));
+        assert_eq!(parse_wait_duration("1d"), Some(86_400_000));
+        assert_eq!(parse_wait_duration("1000us"), Some(1));
+        assert_eq!(parse_wait_duration("0"), Some(0));
+        // Non-numeric, an invalid unit, and overflow (>= 2^31 ms) are rejected.
+        assert_eq!(parse_wait_duration(""), None);
+        assert_eq!(parse_wait_duration("abc"), None);
+        assert_eq!(parse_wait_duration("1x"), None);
+        assert_eq!(parse_wait_duration("100000000s"), None);
+    }
+
+    #[test]
+    fn wait_check_conditions() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults defsec\n  mode http\nbackend be\n  server s1 127.0.0.1:80\nbackend empty\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut checks = Vec::new();
+        let mut agent_checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let mut agent_index = crate::track::CheckIndex::default();
+        let mut ctx = AppletContext {
+            proxies: &mut proxies,
+            checks: &mut checks,
+            agent_checks: &mut agent_checks,
+            check_index: &mut check_index,
+            agent_index: &mut agent_index,
+            timer_updates: None,
+            pending_check_ops: None,
+            sessions: None,
+            wake_queue: None,
+            start_time: Instant::now(),
+            pid: 0,
+            total_tasks: 0,
+            run_queue_len: 0,
+            now: Tick::ETERNITY,
+            mailboxes: &mailboxes,
+            defaults_sections: &cfg.defaults_sections,
+            worker_id: 0,
+            task: TaskRef::NONE,
+        };
+        // `srv-unknown`: a server in retirement is not yet unknown -> wait; otherwise it is
+        // not scheduled for purge.
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::RETIRING);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }), WaitResult::Wait);
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Up as u8);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }), WaitResult::Fail("Server not scheduled for purge."));
+
+        // `be-unknown`: a name used by a defaults section is not free.
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "defsec".into() }), WaitResult::Fail("Name already used by a default instance."));
+        // A backend in retirement waits; a published one is not scheduled for purge.
+        ctx.proxies[0].unpublished.transition(crate::engine::SharedFlag::PUBLISHED, crate::engine::SharedFlag::RETIRING);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "be".into() }), WaitResult::Wait);
+        ctx.proxies[0].unpublished.transition(crate::engine::SharedFlag::RETIRING, crate::engine::SharedFlag::PUBLISHED);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "be".into() }), WaitResult::Fail("Backend not scheduled for purge."));
+
+        // `be-removable`: a backend with a live server is not removable; an unpublished empty
+        // backend is.
+        assert!(matches!(applet.wait_check(&ctx, &WaitCondition::BeRemovable { be: "be".into() }), WaitResult::Fail(_)));
+        ctx.proxies[1].unpublished.transition(crate::engine::SharedFlag::PUBLISHED, crate::engine::SharedFlag::UNPUBLISHED);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeRemovable { be: "empty".into() }), WaitResult::Done);
+    }
+
+    #[test]
+    fn resume_pending_waits() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut checks = Vec::new();
+        let mut agent_checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let mut agent_index = crate::track::CheckIndex::default();
+        let mut ctx = AppletContext {
+            proxies: &mut proxies,
+            checks: &mut checks,
+            agent_checks: &mut agent_checks,
+            check_index: &mut check_index,
+            agent_index: &mut agent_index,
+            timer_updates: None,
+            pending_check_ops: None,
+            sessions: None,
+            wake_queue: None,
+            start_time: Instant::now(),
+            pid: 0,
+            total_tasks: 0,
+            run_queue_len: 0,
+            now: Tick::ETERNITY,
+            mailboxes: &mailboxes,
+            defaults_sections: &[],
+            worker_id: 0,
+            task: TaskRef::NONE,
+        };
+
+        // A condition that already holds answers `Done.` (a server in maintenance is removable).
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Maint as u8);
+        applet.out_buf.clear();
+        applet.pending = Some(Pending::WaitFor { deadline: Tick::ETERNITY, condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        let p = applet.pending.take().expect("pending");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
+
+        // A condition that cannot hold answers `Failed. <reason>` (a server not in maintenance).
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Up as u8);
+        applet.out_buf.clear();
+        applet.pending = Some(Pending::WaitFor { deadline: Tick::ETERNITY, condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        let p = applet.pending.take().expect("pending");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Failed. Only servers in maintenance mode can be deleted.\n\n");
+
+        // A condition that still waits (a retiring server is not yet unknown) answers nothing and
+        // parks again until the deadline.
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::RETIRING);
+        applet.out_buf.clear();
+        applet.pending = Some(Pending::WaitFor { deadline: Tick(1000), condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        let p = applet.pending.take().expect("pending");
+        assert!(!applet.resume_pending(p, &mut ctx));
+        assert!(matches!(applet.pending, Some(Pending::WaitFor { condition: WaitCondition::SrvUnknown { .. }, .. })), "kept pending");
+
+        // On the deadline the wait ends: a bare duration is `Done.`, a held condition is `Wait delay expired.`.
+        applet.out_buf.clear();
+        ctx.now = Tick(1000);
+        applet.pending = Some(Pending::WaitFor { deadline: Tick(1000), condition: WaitCondition::None });
+        let p = applet.pending.take().expect("pending");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
+        applet.out_buf.clear();
+        ctx.now = Tick(1000);
+        applet.pending = Some(Pending::WaitFor { deadline: Tick(1000), condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        let p = applet.pending.take().expect("pending");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Wait delay expired. (null)\n\n");
     }
 }
