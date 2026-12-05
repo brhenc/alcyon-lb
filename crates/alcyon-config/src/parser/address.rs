@@ -72,7 +72,7 @@ pub(crate) fn bind_listener_count(el: &ParsedBindAddr) -> usize {
 /// `stream+/<path>`, `quic+`, `quic4@`/`quic6@`, and the `ipv4@`/`ipv6@` family prefixes,
 /// while keeping `abns@`, `abnsz@`, `uxdg@`, `unix@@`, and QUIC-on-unix refused with
 /// `HAProxy`'s measured messages where it has one.
-pub(crate) fn parse_bind_addr(token: &Token) -> Result<Vec<ParsedBindAddr>, ConfigError> {
+pub(crate) fn parse_bind_addr(token: &Token, prefix: &str) -> Result<Vec<ParsedBindAddr>, ConfigError> {
     let expanded = expand_vars(token.text.as_str());
     if expanded.is_empty() && token.text.contains("${") {
         return Err(ConfigError::new(
@@ -85,17 +85,17 @@ pub(crate) fn parse_bind_addr(token: &Token) -> Result<Vec<ParsedBindAddr>, Conf
         ));
     }
     if !expanded.contains(',') {
-        return Ok(vec![parse_bind_element(expanded.as_str(), token, true)?]);
+        return Ok(vec![parse_bind_element(expanded.as_str(), token, true, prefix)?]);
     }
     let mut out = Vec::new();
     let mut rest = expanded.as_str();
     while !rest.is_empty() {
         let Some(comma) = rest.find(',') else {
-            out.push(parse_bind_element(rest, token, false)?);
+            out.push(parse_bind_element(rest, token, false, prefix)?);
             break;
         };
         let (elem, tail) = rest.split_at(comma);
-        out.push(parse_bind_element(elem, token, false)?);
+        out.push(parse_bind_element(elem, token, false, prefix)?);
         rest = &tail[1..];
     }
     Ok(out)
@@ -104,7 +104,7 @@ pub(crate) fn parse_bind_addr(token: &Token) -> Result<Vec<ParsedBindAddr>, Conf
 /// One element of the list: the prefixes and the unix path are per element, the inet part
 /// through [`parse_bind_inet`]. `whole` is the element that is the entire token (the empty
 /// case keeps the historical acceptance instead of the list's "empty address" refusal).
-fn parse_bind_element(s0: &str, token: &Token, whole: bool) -> Result<ParsedBindAddr, ConfigError> {
+fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str) -> Result<ParsedBindAddr, ConfigError> {
     if s0.is_empty() {
         if whole {
             // `${UNDEF}` without braces and the like: what the single-address path kept.
@@ -157,6 +157,15 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool) -> Result<ParsedBind
                 format!("'bind' : unsupported stream protocol for datagram family 1 address '{s0}'"),
             ));
         }
+        // `unix-bind prefix` is a plain string prepend to the unix path, no slash added, and it
+        // applies to both `unix@` and absolute-path binds (src/tools.c). The prefixed path is
+        // subject to the same length limit as the path alone.
+        let prefixed = if prefix.is_empty() {
+            None
+        } else {
+            Some(format!("{prefix}{path}"))
+        };
+        let path = prefixed.as_deref().unwrap_or(path);
         if path.is_empty() {
             return Err(ConfigError::new(
                 token.line,

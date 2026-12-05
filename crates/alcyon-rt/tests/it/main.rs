@@ -579,6 +579,7 @@ mod drop_trailers;
 mod trailer_values;
 mod tune_maxaccept;
 mod unix_bind;
+mod unix_bind_perms;
 mod transport_edges;
 mod txn_log_actions;
 mod txn_variables_race;

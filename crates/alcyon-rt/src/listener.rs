@@ -9,6 +9,7 @@ use rustix::net::{self, AddressFamily, SocketFlags, SocketType};
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -305,9 +306,25 @@ impl Listener {
     ///   at `path` with `RENAME_NOREPLACE` when `path` was absent or atomic `rename` after
     ///   re-checking that `path` is still a socket.
     ///
+    /// When `uid` or `gid` is set, `chown` is applied to the socket file; when `mode` is set,
+    /// `chmod` is applied. Both are applied on the temporary name **before** the rename, as
+    /// `HAProxy`'s `sock_unix_bind_receiver` does, so the socket never appears at `path` with
+    /// the wrong mode or owner. The owner/mode settings come from the bind's `mode`/`uid`/`gid`
+    /// options, with the global `unix-bind` options as the fallback (combined by the caller via
+    /// `BindConfig::effective_unix_opts`).
+    ///
     /// # Errors
-    /// Refuses overlong paths, existing non-sockets, and OS socket/bind/listen/rename errors.
-    pub fn bind_unix(path: &Path, backlog: i32, proxy: u32) -> io::Result<Self> {
+    /// Refuses overlong paths, existing non-sockets, and OS socket/bind/listen/rename errors; a
+    /// `chown`/`chmod` failure is reported as `cannot change UNIX socket ownership` (the path is
+    /// appended by the caller, matching `HAProxy`).
+    pub fn bind_unix_with_opts(
+        path: &Path,
+        backlog: i32,
+        proxy: u32,
+        mode: Option<u32>,
+        uid: Option<i32>,
+        gid: Option<i32>,
+    ) -> io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::FileTypeExt;
 
@@ -359,6 +376,12 @@ impl Listener {
         let mut cleanup = TempSocketGuard(&tempname, true);
         net::listen(&fd, backlog)?;
 
+        // Apply the socket file's ownership and permissions on the temporary name, before the
+        // rename, as `HAProxy` does (`sock_unix_bind_receiver`): `chown` only when a uid or gid
+        // is set, `chmod` only when a mode is set. A failure is reported as
+        // "cannot change UNIX socket ownership" (the caller appends the path).
+        apply_unix_socket_owner_mode(&tempname, mode, uid, gid)?;
+
         // Replace an existing socket atomically; if target was absent (or ceased to be a
         // socket concurrently), require RENAME_NOREPLACE so a racing non-socket is never clobbered.
         if target_exists && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
@@ -393,6 +416,13 @@ impl Listener {
             rate_paused: false,
             stopped: false,
         })
+    }
+
+    /// Binds a UNIX domain stream listening socket at `path` with no explicit ownership or
+    /// permission settings (the socket keeps the default `0777 & ~umask` mode and current
+    /// owner). Thin wrapper over [`Listener::bind_unix_with_opts`].
+    pub fn bind_unix(path: &Path, backlog: i32, proxy: u32) -> io::Result<Self> {
+        Self::bind_unix_with_opts(path, backlog, proxy, None, None, None)
     }
 
     /// Adopts an existing listening UNIX stream socket (shared across worker threads from
@@ -583,6 +613,44 @@ impl Listener {
     }
 }
 
+/// Applies the requested ownership and permissions to a UNIX socket file.
+///
+/// Mirrors `sock_unix_bind_receiver` in `HAProxy`: `chown` is performed only when a uid or gid is
+/// set (a `None` component is left unchanged by `chown`), and `chmod` only when a mode is set.
+/// The operations run on the temporary name before the rename so the socket never appears at its
+/// final path with the wrong owner or mode.
+///
+/// # Errors
+/// Returns an `io::Error` with message `cannot change UNIX socket ownership (<reason>)` where
+/// `<reason>` is the OS error text, matching `HAProxy`'s wording (the caller appends the path).
+fn apply_unix_socket_owner_mode(path: &Path, mode: Option<u32>, uid: Option<i32>, gid: Option<i32>) -> io::Result<()> {
+    if uid.is_some() || gid.is_some() {
+        // `chown` leaves a component unchanged when given `None`, so only the requested
+        // owner/group is changed, as `HAProxy` does (it only chowns when a uid or gid is set).
+        let owner = uid.map(|u| nix::unistd::Uid::from(u as u32));
+        let group = gid.map(|g| nix::unistd::Gid::from(g as u32));
+        if let Err(e) = nix::unistd::chown(path, owner, group) {
+            let msg = e.to_string();
+            return Err(ownership_error(&msg));
+        }
+    }
+    if let Some(mode) = mode {
+        let perms = std::fs::Permissions::from_mode(mode);
+        if let Err(e) = std::fs::set_permissions(path, perms) {
+            let msg = e.to_string();
+            return Err(ownership_error(&msg));
+        }
+    }
+    Ok(())
+}
+
+/// Formats a failed ownership/permission change as `cannot change UNIX socket ownership (<reason>)`,
+/// using the OS error text as the reason, matching `HAProxy`'s wording.
+fn ownership_error(msg: &str) -> io::Error {
+    let why = msg.split_once(": ").map(|(_, rest)| rest).unwrap_or(msg);
+    io::Error::new(io::ErrorKind::Other, format!("cannot change UNIX socket ownership ({why})"))
+}
+
 use crate::raw::{from_any, to_any};
 
 #[cfg(test)]
@@ -598,6 +666,32 @@ mod tests {
     fn binds_and_reports_its_address() {
         let l = Listener::bind(loopback0(), 128, 0).expect("bind");
         assert!(l.raw_fd() >= 0);
+    }
+
+    #[test]
+    fn apply_unix_socket_owner_mode_reports_os_errors() {
+        // A nonexistent path fails both the `chown` (uid/gid set) and the `chmod` (mode set)
+        // paths; both must be reported as "cannot change UNIX socket ownership (...)".
+        let path = std::path::PathBuf::from("/t281-no-such-socket-xyz");
+        let err = apply_unix_socket_owner_mode(&path, None, Some(1000), Some(1000)).unwrap_err();
+        assert!(
+            err.to_string().starts_with("cannot change UNIX socket ownership ("),
+            "chown error: {err}"
+        );
+        let err = apply_unix_socket_owner_mode(&path, Some(0o600), None, None).unwrap_err();
+        assert!(
+            err.to_string().starts_with("cannot change UNIX socket ownership ("),
+            "chmod error: {err}"
+        );
+    }
+
+    #[test]
+    fn ownership_error_strips_the_os_error_prefix() {
+        // nix reports "EPERM: Operation not permitted"; keep only the OS text, as `HAProxy` does.
+        assert_eq!(
+            ownership_error("EPERM: Operation not permitted").to_string(),
+            "cannot change UNIX socket ownership (Operation not permitted)"
+        );
     }
 
     #[test]

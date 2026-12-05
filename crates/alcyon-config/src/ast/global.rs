@@ -221,6 +221,24 @@ impl Default for DnsAcceptFamily {
     }
 }
 
+/// Global `unix-bind`: the default ownership and permissions for every UNIX-socket bind, plus
+/// an optional path prefix. `mode` is the socket file's permission bits (octal); `uid`/`gid`
+/// the owner ids. `None` on any of them means "not set" (in which case the socket keeps the
+/// process's uid/gid and the default mode), matching `HAProxy`'s `global.unix_bind` defaults
+/// (`uid`/`gid` = -1, `mode` = 0).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnixBind {
+    /// `unix-bind prefix <path>`: prepended to UNIX-socket bind paths (a plain string
+    /// concatenation, no `/` added).
+    pub prefix: Option<String>,
+    /// `unix-bind mode <mode>`: the UNIX socket file's permission bits (octal).
+    pub mode: Option<u32>,
+    /// `unix-bind uid <uid>` (or `user <user>`): the UNIX socket file's owner uid.
+    pub uid: Option<i32>,
+    /// `unix-bind gid <gid>` (or `group <group>`): the UNIX socket file's owner gid.
+    pub gid: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GlobalSection {
     /// `node <name>`: the name `show info` and the stats page report (`global.node`); `None` is the host name.
@@ -262,6 +280,8 @@ pub struct GlobalSection {
     pub stats_socket_mode: Option<u32>,
     /// Privilege level for admin socket.
     pub stats_socket_level: Option<String>,
+    /// Global `unix-bind`: default ownership/permissions and path prefix for UNIX-socket binds.
+    pub unix_bind: UnixBind,
     /// `stats socket ... expose-fd listeners`: the socket may hand this process's listening
     /// sockets to a new process during a reload (`_getsocks`, `-x`).
     pub stats_socket_expose_fd: bool,

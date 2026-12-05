@@ -41,6 +41,9 @@ fn default_bind() -> BindConfig {
         id: None,
         min_ver: None,
         max_ver: None,
+        unix_mode: None,
+        unix_uid: None,
+        unix_gid: None,
     }
 }
 
@@ -253,6 +256,9 @@ mod alpn {
             id: None,
             min_ver: None,
             max_ver: None,
+            unix_mode: None,
+            unix_uid: None,
+            unix_gid: None,
         }
     }
 
@@ -327,6 +333,9 @@ mod versions {
             id: None,
             min_ver: min,
             max_ver: max,
+            unix_mode: None,
+            unix_uid: None,
+            unix_gid: None,
         };
         (dir, b)
     }

@@ -28,6 +28,9 @@ fn bind(crt: Vec<String>) -> BindConfig {
         id: None,
         min_ver: None,
         max_ver: None,
+        unix_mode: None,
+        unix_uid: None,
+        unix_gid: None,
     }
 }
 

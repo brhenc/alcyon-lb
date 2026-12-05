@@ -458,6 +458,7 @@ pub(crate) fn parse_listen_directive(
     tokens: &[Token],
     kw: &Token,
     others: (&[BackendSection], &[ListenSection]),
+    prefix: &str,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut proxy.mode, tokens, kw),
@@ -572,7 +573,7 @@ pub(crate) fn parse_listen_directive(
             parse_declare_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, rule_slots, tokens, kw)
         }
         "declare" => parse_declare(tokens, kw),
-        "bind" => parse_listen_bind(proxy, tokens, kw),
+        "bind" => parse_listen_bind(proxy, tokens, kw, prefix),
         "stick-table" => parse_stick_table(&mut proxy.stick_table, tokens, kw),
         "stick" => parse_stick_rule(&mut proxy.stick_rules, tokens, kw),
         "track-sc0" | "track-sc1" | "track-sc2" => {
@@ -671,9 +672,10 @@ pub(crate) fn parse_frontend_directive(
     fe: &mut FrontendSection,
     tokens: &[Token],
     kw: &Token,
+    prefix: &str,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
-        "bind" => parse_frontend_bind(fe, tokens, kw),
+        "bind" => parse_frontend_bind(fe, tokens, kw, prefix),
         // `HAProxy` checks the line, warns, and runs without it: persistence is the
         // backend's (`warnifnotcap(curproxy, PR_CAP_BE, ...)`).
         "cookie" => {
@@ -1106,7 +1108,7 @@ fn client_auth_mut<'a>(bind: &'a mut BindConfig, bind_arg: &str) -> &'a mut crat
 /// increasing order — in the order they must be numbered, all carrying the line's keywords.
 /// Each listener then behaves exactly as if the line had been written as several `bind`
 /// lines with one address each.
-pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<Vec<BindConfig>, ConfigError> {
+pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &str) -> Result<Vec<BindConfig>, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
             kw.line,
@@ -1114,7 +1116,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
             "<bind> expects <addr:port> as argument.",
         ));
     }
-    let elements = parse_bind_addr(&tokens[1])?;
+    let elements = parse_bind_addr(&tokens[1], prefix)?;
     // The listeners this line makes: `bind_parse_id` refuses `id` on more than one
     // (`conf->listeners.n != conf->listeners.p`).
     let listeners = elements.iter().map(bind_listener_count).sum::<usize>();
@@ -1137,6 +1139,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
         id: None,
         min_ver: None,
         max_ver: None,
+        unix_mode: None,
+        unix_uid: None,
+        unix_gid: None,
     };
     let prefix = format!("'bind {}' in section '{section}'", tokens[1].text);
     let arg = |i: usize, what: &str| -> Result<&Token, ConfigError> {
@@ -1366,6 +1371,54 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                 }
                 i += 1;
             }
+            // UNIX-socket permissions and ownership (`bind_parse_mode`/`_uid`/`_gid`/`_user`/
+            // `_group`, src/cfgparse-unix.c): `HAProxy` accepts them on every bind and applies
+            // them only to the UNIX socket. They are stored on the bind and applied at bind
+            // time in `Listener::bind_unix`.
+            "mode" => {
+                // `bind_parse_mode` (`strtol` on the value): a missing or non-octal value is an
+                // error naming the value as written (`''` when the value is missing).
+                let value = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                let Some(mode) = super::global::mode_from_stroct(value) else {
+                    return Err(ConfigError::new(
+                        tokens[i].line,
+                        tokens[i].col,
+                        format!("{prefix} : 'mode' : missing or invalid mode '{value}' (octal integer expected)"),
+                    ));
+                };
+                bind.unix_mode = Some(mode);
+                i += 1;
+            }
+            "uid" => {
+                let a = arg(i, "missing value")?;
+                bind.unix_uid = Some(super::server_keywords::atol(&a.text) as i32);
+                i += 1;
+            }
+            "gid" => {
+                let a = arg(i, "missing value")?;
+                bind.unix_gid = Some(super::server_keywords::atol(&a.text) as i32);
+                i += 1;
+            }
+            "user" => {
+                let a = arg(i, "missing user name")?;
+                let found = nix::unistd::User::from_name(&a.text).map(|u| u.map(|u| u.uid.as_raw()));
+                if let Ok(Some(uid)) = found {
+                    bind.unix_uid = Some(uid as i32);
+                } else {
+                    return Err(ConfigError::new(a.line, a.col, format!("{prefix} : 'user' : unknown user name '{}'", a.text)));
+                }
+                i += 1;
+            }
+            "group" => {
+                let a = arg(i, "missing group name")?;
+                let found = nix::unistd::Group::from_name(&a.text).map(|g| g.map(|g| g.gid.as_raw()));
+                if let Ok(Some(gid)) = found {
+                    bind.unix_gid = Some(gid as i32);
+                } else {
+                    return Err(ConfigError::new(a.line, a.col, format!("{prefix} : 'group' : unknown group name '{}'", a.text)));
+                }
+                i += 1;
+            }
             _ => return Err(super::bind_keywords::unimplemented_bind_keyword(tokens, i, section)),
         }
         i += 1;
@@ -1423,8 +1476,9 @@ pub(crate) fn parse_listen_bind(
     proxy: &mut ListenSection,
     tokens: &[Token],
     kw: &Token,
+    prefix: &str,
 ) -> Result<(), ConfigError> {
-    let binds = parse_bind(tokens, kw, "listen")?;
+    let binds = parse_bind(tokens, kw, "listen", prefix)?;
     for mut bind in binds {
         // As a frontend's (`parse_frontend_bind`): `src/cfgparse.c` treats both alike.
         if bind.quic && !bind.ssl {
@@ -1448,8 +1502,9 @@ pub(crate) fn parse_frontend_bind(
     fe: &mut FrontendSection,
     tokens: &[Token],
     kw: &Token,
+    prefix: &str,
 ) -> Result<(), ConfigError> {
-    let binds = parse_bind(tokens, kw, "frontend")?;
+    let binds = parse_bind(tokens, kw, "frontend", prefix)?;
     for mut bind in binds {
         if !bind.is_unix() && fe.bind.is_none() {
             fe.bind = Some(bind.addr);
