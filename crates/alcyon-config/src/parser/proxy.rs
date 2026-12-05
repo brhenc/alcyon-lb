@@ -1229,6 +1229,8 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
         id: None,
         min_ver: None,
         max_ver: None,
+        tls_tickets: None,
+        no_alpn: false,
     };
     let prefix = format!("'bind {}' in section '{section}'", tokens[1].text);
     let arg = |i: usize, what: &str| -> Result<&Token, ConfigError> {
@@ -1306,7 +1308,18 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                // `no-alpn` was seen earlier on the line; the last one wins.
+                bind.no_alpn = false;
                 i += 1;
+            }
+            "no-alpn" => {
+                bind.no_alpn = true;
+            }
+            "no-tls-tickets" => {
+                bind.tls_tickets = Some(false);
+            }
+            "tls-tickets" => {
+                bind.tls_tickets = Some(true);
             }
             "proto" => {
                 bind.proto = Some(arg(i, "missing protocol name")?.text.clone());

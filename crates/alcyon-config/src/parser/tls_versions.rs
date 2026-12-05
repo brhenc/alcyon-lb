@@ -78,25 +78,36 @@ pub(crate) fn version_keyword(range: &mut TlsRange, tokens: &[Token], i: usize, 
     Ok(Some(last))
 }
 
-/// The version range of an `ssl-default-*-options` line. Any other word is refused: nothing reads
-/// it (`strict-sni`, `no-tls-tickets`, ...), and accepting it would drop it silently.
+/// The version range of an `ssl-default-*-options` line. The bind form also takes
+/// `no-tls-tickets` (its result is the second element); any other word is refused: nothing
+/// reads it (`strict-sni`, `no-tls-tickets` on the server form, ...), and accepting it would
+/// drop it silently.
 ///
 /// # Errors
-/// As [`version_keyword`], named after `keyword`; and any word that is not a version keyword.
-pub(crate) fn default_options_range(tokens: &[Token], keyword: &str) -> Result<TlsRange, ConfigError> {
+/// As [`version_keyword`], named after `keyword`; and any word that is not a version keyword
+/// (or `no-tls-tickets` on the server form).
+pub(crate) fn default_options_range(tokens: &[Token], keyword: &str) -> Result<(TlsRange, bool), ConfigError> {
     let prefix = format!("'{keyword}'");
     let mut range = TlsRange::default();
+    let mut no_tls_tickets = false;
     let mut i = 1;
     while i < tokens.len() {
-        let Some(last) = version_keyword(&mut range, tokens, i, &prefix)? else {
-            let t = &tokens[i];
-            return Err(ConfigError::new(
-                t.line,
-                t.col,
-                format!("{prefix} : '{}' is not supported: Alcyon does not implement it, and would run without it.", t.text),
-            ));
-        };
-        i = last + 1;
+        if let Some(last) = version_keyword(&mut range, tokens, i, &prefix)? {
+            i = last + 1;
+            continue;
+        }
+        // The bind form only: the server form still refuses it.
+        if tokens[i].text == "no-tls-tickets" && keyword == "ssl-default-bind-options" {
+            no_tls_tickets = true;
+            i += 1;
+            continue;
+        }
+        let t = &tokens[i];
+        return Err(ConfigError::new(
+            t.line,
+            t.col,
+            format!("{prefix} : '{}' is not supported: Alcyon does not implement it, and would run without it.", t.text),
+        ));
     }
-    Ok(range)
+    Ok((range, no_tls_tickets))
 }

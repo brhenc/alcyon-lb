@@ -1647,11 +1647,14 @@ pub(crate) fn parse_global_directive(
         )),
         // The version words reach `apply_ssl_default_versions` (`mod.rs`) and from there every bind / server.
         "ssl-default-bind-options" => {
-            global.ssl_default_bind_versions = super::tls_versions::default_options_range(tokens, "ssl-default-bind-options")?;
+            let (range, no_tls_tickets) = super::tls_versions::default_options_range(tokens, "ssl-default-bind-options")?;
+            global.ssl_default_bind_versions = range;
+            global.no_tls_tickets = no_tls_tickets;
             Ok(())
         }
         "ssl-default-server-options" => {
-            global.ssl_default_server_versions = super::tls_versions::default_options_range(tokens, "ssl-default-server-options")?;
+            let (range, _no_tls_tickets) = super::tls_versions::default_options_range(tokens, "ssl-default-server-options")?;
+            global.ssl_default_server_versions = range;
             Ok(())
         }
         // Options that switch a poller or a kernel feature off. Alcyon always polls with epoll and
