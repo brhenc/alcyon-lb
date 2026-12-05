@@ -98,6 +98,22 @@ const ROWS: &[Row] = &[
         rule: "tcp-request session sc-add-gpc(0,0) req.len",
         expect: Some("fetch method 'req.len' extracts information from 'request buffer', none of which is available here"),
     },
+    // Review rows (measured on the oracle 12-05): the request-fetch refusal covers `track-sc`
+    // and `set-var` too, and `set-src`/`set-dst` are the exception that parses with the request.
+    Row {
+        rule: "tcp-request connection track-sc0 req.hdr(x)",
+        expect: Some("fetch method 'req.hdr(x)' extracts information from 'HTTP request headers', none of which is available here"),
+    },
+    Row {
+        rule: "tcp-request session track-sc0 req.hdr(x)",
+        expect: Some("fetch method 'req.hdr(x)' extracts information from 'HTTP request headers', none of which is available here"),
+    },
+    Row {
+        rule: "tcp-request session set-var(txn.a) req.hdr(x)",
+        expect: Some("fetch method 'set-var(txn.a)' extracts information from 'HTTP request headers', none of which is available here"),
+    },
+    Row { rule: "tcp-request connection set-src req.hdr(x)", expect: None },
+    Row { rule: "tcp-request session set-src req.hdr(x)", expect: None },
 ];
 
 /// Every load-check row through `<bin> -c`, on the binary selected by `T281_ORACLE`.
