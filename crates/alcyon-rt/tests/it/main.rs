@@ -612,6 +612,7 @@ mod conn_addresses;
 mod stats_json_page;
 mod stats_typed_page;
 mod res_caps_clone;
+mod thread_hard_limit;
 
 mod rate_limit;
 mod size_map;
