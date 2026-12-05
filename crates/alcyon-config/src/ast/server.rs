@@ -58,12 +58,22 @@ pub struct AgentCheckConfig {
     pub inter: Option<Duration>,
 }
 
-/// The `proxy-v2-options` bits (HAProxy's `srv->pp_opts`, the subset that is not `SRV_PP_V2_SSL`):
-/// which TLVs the PROXY v2 header sent to the server carries. A bit set, one byte per server,
-/// because a configuration may hold 60,000 servers (`struct_sizes.rs`).
+/// The `proxy-v2-options` bits (HAProxy's `srv->pp_opts`): which TLVs the PROXY v2 header sent
+/// to the server carries. A bit set, one byte per server, because a configuration may hold
+/// 60,000 servers (`struct_sizes.rs`).
 pub const PPV2_UNIQUE_ID: u8 = 1 << 0;
 pub const PPV2_AUTHORITY: u8 = 1 << 1;
 pub const PPV2_CRC32C: u8 = 1 << 2;
+/// `ssl`: send the SSL TLV (the client's TLS session) to the server.
+pub const PPV2_SSL: u8 = 1 << 3;
+/// `cert-cn`: the SSL TLV carries the client certificate's common name.
+pub const PPV2_CERT_CN: u8 = 1 << 4;
+/// `ssl-cipher`: the SSL TLV carries the negotiated cipher.
+pub const PPV2_SSL_CIPHER: u8 = 1 << 5;
+/// `cert-sig`: the SSL TLV carries the frontend certificate's signature algorithm.
+pub const PPV2_CERT_SIG: u8 = 1 << 6;
+/// `cert-key`: the SSL TLV carries the frontend certificate's key algorithm.
+pub const PPV2_CERT_KEY: u8 = 1 << 7;
 
 /// A server's initial health and state, from `init-state` (`srv_set_init_state`,
 /// `include/haproxy/server.h`): the health counter the first check starts from, and whether

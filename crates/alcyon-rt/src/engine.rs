@@ -11297,6 +11297,71 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
             tlv_data.extend_from_slice(&u16::try_from(id.len()).unwrap_or(u16::MAX).to_be_bytes());
             tlv_data.extend_from_slice(id);
         }
+        if opts & alcyon_config::ast::server::PPV2_SSL != 0 {
+            // `PP2_TYPE_SSL`: the client's TLS session -- its version, the client
+            // certificate's CN, the negotiated cipher, and the frontend certificate's
+            // signature and key algorithms, each sub-TLV only when its option is set and
+            // the value exists (`make_proxy_line_v2`). The whole TLV is written whenever
+            // the option is set, even for a plaintext connection (client byte 0, no
+            // sub-TLVs).
+            let facts = crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref());
+            let mut client_flags = 0u8;
+            if facts.used {
+                client_flags |= alcyon_proto::proxy_protocol::ssl_client_flags::PP2_CLIENT_SSL;
+                if facts.has_crt {
+                    client_flags |= alcyon_proto::proxy_protocol::ssl_client_flags::PP2_CLIENT_CERT_SESS;
+                    client_flags |= alcyon_proto::proxy_protocol::ssl_client_flags::PP2_CLIENT_CERT_CONN;
+                }
+            }
+            let verify = if facts.used { facts.c_verify as u32 } else { 0 };
+
+            // The sub-TLVs, in the order `make_proxy_line_v2` writes them: version (0x21),
+            // client certificate CN (0x22), key algorithm (0x25), signature algorithm
+            // (0x24), cipher (0x23). The key algorithm is computed into a stack buffer so
+            // the header build allocates nothing (`cert_get_pkey_algo`).
+            let mut key_alg_buf = [0u8; 32];
+            let key_alg = if opts & alcyon_config::ast::server::PPV2_CERT_KEY != 0 {
+                facts.local_crt.and_then(|crt| alcyon_tls::x509::pkey_algo(crt, &mut key_alg_buf))
+                    .map(|n| (alcyon_proto::proxy_protocol::tlv_types::PP2_SUBTYPE_SSL_KEY_ALG, &key_alg_buf[..n]))
+            } else {
+                None
+            };
+            let sub_tlvs: [Option<(u8, &[u8])>; 5] = [
+                facts.protocol
+                    .map(|p| (alcyon_proto::proxy_protocol::tlv_types::PP2_SUBTYPE_SSL_VERSION, p.as_bytes())),
+                (opts & alcyon_config::ast::server::PPV2_CERT_CN != 0)
+                    .then(|| facts.client_cert)
+                    .flatten()
+                    .and_then(alcyon_tls::x509::cn_bytes)
+                    .map(|cn| (alcyon_proto::proxy_protocol::tlv_types::PP2_SUBTYPE_SSL_CN, cn)),
+                key_alg,
+                (opts & alcyon_config::ast::server::PPV2_CERT_SIG != 0)
+                    .then(|| facts.local_crt)
+                    .flatten()
+                    .and_then(alcyon_tls::x509::cert_sig_alg)
+                    .map(|s| (alcyon_proto::proxy_protocol::tlv_types::PP2_SUBTYPE_SSL_SIG_ALG, s.as_bytes())),
+                (opts & alcyon_config::ast::server::PPV2_SSL_CIPHER != 0)
+                    .then(|| facts.cipher)
+                    .flatten()
+                    .map(|c| (alcyon_proto::proxy_protocol::tlv_types::PP2_SUBTYPE_SSL_CIPHER, c.as_bytes())),
+            ];
+
+            // First pass: the sub-TLV byte length (3 bytes per sub-TLV: type + len).
+            let sub_len = sub_tlvs
+                .iter()
+                .filter_map(|s| s.as_ref().map(|(_, v)| 3 + v.len()))
+                .sum::<usize>();
+            tlv_data.push(alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_SSL);
+            tlv_data.extend_from_slice(&u16::try_from(5 + sub_len).unwrap_or(u16::MAX).to_be_bytes());
+            tlv_data.push(client_flags);
+            tlv_data.extend_from_slice(&verify.to_be_bytes());
+            // Second pass: the sub-TLVs.
+            for (ty, v) in sub_tlvs.iter().filter_map(|s| *s) {
+                tlv_data.push(ty);
+                tlv_data.extend_from_slice(&u16::try_from(v.len()).unwrap_or(u16::MAX).to_be_bytes());
+                tlv_data.extend_from_slice(v);
+            }
+        }
         let mut hdr = alcyon_proto::encode_proxy_v2(alcyon_proto::ProxyCommand::Proxy, src, dst, &tlv_data);
         if opts & alcyon_config::ast::server::PPV2_CRC32C != 0 {
             // The whole header, all TLVs included, is now written: fill in the CRC32c.
