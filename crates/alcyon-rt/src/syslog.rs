@@ -78,6 +78,9 @@ pub fn eprint_line(args: std::fmt::Arguments<'_>) {
     let mut text = String::new();
     let _ = text.write_fmt(args);
     text.push('\n'); // exactly one, as eprintln! does: a message ending in "\n" keeps its blank line
+    // Keep the line in the startup log (for `show startup-logs`), independent of whether it
+    // reaches stderr; the buffer is frozen once the process has started (see `startup_logs`).
+    alcyon_config::startup_logs::push(text.as_bytes());
     let mut rest = text.as_bytes();
     let fd = std::io::stderr();
     while !rest.is_empty() {

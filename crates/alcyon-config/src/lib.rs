@@ -20,6 +20,7 @@ pub mod lexer;
 pub mod preproc;
 pub mod parser;
 pub mod server_state_file;
+pub mod startup_logs;
 
 use std::fs;
 use std::path::Path;
@@ -34,6 +35,9 @@ pub fn eprint_line(args: std::fmt::Arguments<'_>) {
     use std::io::Write as _;
     let mut text = args.to_string();
     text.push('\n'); // exactly one, as eprintln! does
+    // Keep the line in the startup log (for `show startup-logs`), independent of whether it
+    // reaches stderr; the buffer is frozen once the process has started (see `startup_logs`).
+    startup_logs::push(text.as_bytes());
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
