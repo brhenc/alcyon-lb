@@ -440,3 +440,21 @@ fn set_maxconn_server_on_an_added_server() {
 fn from_srv_takes_the_minconn() {
     run_row("", "fullconn 8\n  default-server name tpl minconn 1 maxconn 4\n  default-server from none", "", "from srv:tpl", (3, 3, 8));
 }
+
+/// `from srv:<server>` copies that server's `minconn` and `maxconn` (`srv_settings_cpy`).
+#[test]
+fn from_a_real_server_takes_the_minconn() {
+    run_row("", "fullconn 8\n  server t 127.0.0.1:1 weight 0 minconn 1 maxconn 4", "", "from srv:t weight 1", (3, 3, 8));
+}
+
+/// A `listen` without `default_backend` counts its `maxconn` into itself and into the static
+/// `use_backend` targets.
+#[test]
+fn listen_use_backend_counts_too() {
+    run_body(
+        "",
+        "backend c\n  server s2 127.0.0.1:1 disabled\nlisten l\n  bind @FE@\n  maxconn 100\n  use_backend c if { path /x }\n  server s @BE@ minconn 1 maxconn 4\n",
+        &[],
+        (2, 4, 10),
+    );
+}
