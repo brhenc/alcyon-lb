@@ -2838,6 +2838,7 @@ fn tcp_step_suffix(steps: &[ResolvedTcpStep], idx: usize) -> String {
                 s.push_str(&format!(" (expect binary '{hex}')"));
             }
             ResolvedTcpExpectPattern::RString(_) => s.push_str(" (expect regex)"),
+            ResolvedTcpExpectPattern::RBinary(_) => s.push_str(" (expect binary regex)"),
             ResolvedTcpExpectPattern::StringLf(_) => s.push_str(" (expect log-format string)"),
             ResolvedTcpExpectPattern::BinaryLf(_) => s.push_str(" (expect log-format binary)"),
         },
@@ -2862,6 +2863,9 @@ fn tcp_expect_failure_info(steps: &[ResolvedTcpStep], idx: usize, empty: bool, m
             }
             Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::Binary(_), .. }) => {
                 format!("{what} (binary) at step {id}")
+            }
+            Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::RBinary(_), .. }) => {
+                format!("{what} (binary regex) at step {id}")
             }
             Some(ResolvedTcpStep::Expect { pattern: ResolvedTcpExpectPattern::StringLf(_), .. }) => {
                 format!("{what} (log-format string) at step {id}")

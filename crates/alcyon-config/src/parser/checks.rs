@@ -1011,7 +1011,7 @@ pub(crate) fn parse_tcp_check_directive(
                     continue;
                 }
 
-                if matches!(ptext, "string" | "binary" | "rstring" | "string-lf" | "binary-lf") && pattern.is_some() {
+                if matches!(ptext, "string" | "binary" | "rstring" | "rbinary" | "string-lf" | "binary-lf") && pattern.is_some() {
                     return Err(check_err(kw, "only one pattern expected"));
                 }
                 match ptext {
@@ -1073,6 +1073,20 @@ pub(crate) fn parse_tcp_check_directive(
                         if i < tokens.len() {
                             validate_regex_nocapture(&tokens[i])?;
                             pattern = Some(TcpCheckExpectPattern::RString(tokens[i].text.clone()));
+                        }
+                    }
+                    "rbinary" => {
+                        // `HAProxy` compiles the pattern with `regex_comp` (`RE_NOCAPS`) and
+                        // matches it against the reply dumped as uppercase hexadecimal.
+                        i += 1;
+                        if i < tokens.len() {
+                            validate_regex_nocapture(&tokens[i])?;
+                            pattern = Some(TcpCheckExpectPattern::RBinary(tokens[i].text.clone()));
+                        } else {
+                            return Err(check_err(
+                                kw,
+                                "'tcp-check expect' : 'rbinary' expects a <pattern> as argument.",
+                            ));
                         }
                     }
                     "ok-status" | "error-status" | "tout-status" => {

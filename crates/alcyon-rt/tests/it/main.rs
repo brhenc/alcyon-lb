@@ -118,6 +118,7 @@ mod tcp_check_expect_messages;
 mod check_status_word;
 mod check_verdicts;
 mod tcp_check_status;
+mod tcp_check_rbinary;
 mod clear_counters_server;
 mod chunk_extensions;
 mod head_facts;
