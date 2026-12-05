@@ -195,11 +195,13 @@ struct ParsedLine {
 }
 
 impl ParsedLine {
-    fn of(method: &[u8], uri: &[u8], version: &[u8]) -> Self {
+    fn of(method: &[u8], uri: &[u8], version: &[u8], accept_unsafe: bool) -> Self {
         ParsedLine {
             target: crate::authority::Target::of(uri),
             http11: version_is_11(version),
-            http10: version == b"HTTP/1.0",
+            // An unknown version (`HTTP/1.10`, `FOO`) is HTTP/1.0, but only with the option;
+            // without it the parser refused it, so the check is free on the common path.
+            http10: version == b"HTTP/1.0" || (accept_unsafe && !is_http_version_bytes(version)),
             bodiless: [&b"GET"[..], b"HEAD", b"DELETE"].contains(&method),
             connect: method.eq_ignore_ascii_case(b"CONNECT"),
         }
@@ -589,6 +591,12 @@ impl H1Parser {
             check_request_target_bytes(method, uri)?;
             htx.push_req_line_ascii(method, uri, version)
                 .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        } else if self.accept_unsafe_request {
+            // A target past ASCII, with the option: kept as its bytes, as it came. A line that is
+            // not valid UTF-8 is forwarded unmodified (it cannot be read as text).
+            check_request_target_bytes(method, uri)?;
+            let r = htx.push_req_line_bytes(method, uri, version);
+            r.map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         } else {
             // A byte outside ASCII: the HTX holds text, and a line that is not UTF-8 is refused.
             let (m, u, v) = (line_text(method)?, line_text(uri)?, line_text(version)?);
@@ -596,7 +604,7 @@ impl H1Parser {
             htx.push_req_line(m, u, v)
                 .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         }
-        self.line = Some(ParsedLine::of(method, uri, version));
+        self.line = Some(ParsedLine::of(method, uri, version, self.accept_unsafe_request));
         self.prev_delim_len = span.eol_len;
         self.head_rewritten |= span.eol_len == 1 || !span.canonical;
         self.phase = H1Phase::Headers;
@@ -656,7 +664,22 @@ impl H1Parser {
                 return Ok(line_end + delim_len);
             }
 
-            let (name, value) = parse_header_field(header_bytes)?;
+            // With the option, a header whose name carries a non-token character is dropped (T281),
+            // not refused: it is not added to the HTX, and the head is rewritten.
+            let (name, value) = if self.accept_unsafe_request && !self.is_response {
+                match parse_header_field_relaxed(header_bytes)? {
+                    None => {
+                        // A dropped header: a following obs-fold is skipped with it, as with any header that is not sent.
+                        self.head_rewritten = true;
+                        self.last_dropped = true;
+                        self.prev_delim_len = delim_len;
+                        return Ok(line_end + delim_len);
+                    }
+                    Some((n, v)) => (n, v),
+                }
+            } else {
+                parse_header_field(header_bytes)?
+            };
             self.header_lines += u16::from(!uncounted(name, value));
             if !self.is_response && self.header_lines > MAX_REQUEST_HEADERS {
                 self.phase = H1Phase::Error;
@@ -734,7 +757,7 @@ impl H1Parser {
     /// [`Self::parse_request_line`] of the line at `at` in the received head, in place.
     fn index_request_line(&mut self, htx: &mut HtxSlice<'_>, at: usize) -> io::Result<usize> {
         let end = htx.region().head_end;
-        let (span, ascii) = {
+        let (span, in_place) = {
             let input = &htx.as_ref().buf()[at..end];
             let span = match scan_request_line(input, self.accept_unsafe_request) {
                 ReqLineScan::Incomplete => return Ok(0),
@@ -745,26 +768,32 @@ impl H1Parser {
                 ReqLineScan::Complete(span) => span,
             };
             let (method, uri, version) = (&input[span.method.clone()], &input[span.uri.clone()], &input[span.version.clone()]);
-            let ascii = method.is_ascii() && uri.is_ascii() && version.is_ascii();
-            if ascii {
+            // A target past ASCII (`accept-unsafe-violations-in-http-request`) is kept byte for
+            // byte, which need not be valid UTF-8: it is indexed in place and checked on its
+            // bytes. Without the option a non-ASCII target is checked as text (and refused if
+            // it is not UTF-8).
+            let in_place = method.is_ascii() && uri.is_ascii() && version.is_ascii() || self.accept_unsafe_request;
+            if in_place {
                 check_request_target_bytes(method, uri)?;
             } else {
                 check_request_target(line_text(method)?, line_text(uri)?)?;
                 line_text(version)?;
             }
-            self.line = Some(ParsedLine::of(method, uri, version));
-            (span, ascii)
+            self.line = Some(ParsedLine::of(method, uri, version, self.accept_unsafe_request));
+            (span, in_place)
         };
-        if ascii {
-            // The words are read from the line as it is (blanks and all), so it is not copied.
+        let r = if in_place {
+            // The words are read from the line as it is (blanks and all), so they are not
+            // copied; a target past ASCII is kept byte for byte, which need not be valid UTF-8.
             htx.push_req_line_in_place(at..at + span.eol, span.method.len(), span.uri.len())
         } else {
-            // A target past ASCII (`accept-unsafe-violations-in-http-request`): copied as text.
+            // A target past ASCII, without the option: copied as text (the parser refused it
+            // already if it was not valid UTF-8).
             let line = &htx.as_ref().buf()[at..end];
             let (m, u, v) = (line[span.method.clone()].to_vec(), line[span.uri.clone()].to_vec(), line[span.version.clone()].to_vec());
             htx.push_req_line(line_text(&m)?, line_text(&u)?, line_text(&v)?)
-        }
-        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        };
+        r.map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         self.prev_delim_len = span.eol_len;
         self.head_rewritten |= span.eol_len == 1 || !span.canonical;
         self.phase = H1Phase::Headers;
@@ -778,6 +807,7 @@ impl H1Parser {
             Eoh,
             Fold(Vec<u8>),
             DroppedFold,
+            Dropped,
             Te(bool),
             Field { name: std::ops::Range<usize>, value: std::ops::Range<usize>, ascii: bool, rewritten: bool },
         }
@@ -801,25 +831,41 @@ impl H1Parser {
                 }
                 if self.last_dropped { Line::DroppedFold } else { Line::Fold(header_bytes.to_vec()) }
             } else {
-                let (name, value) = parse_header_field(header_bytes)?;
-                self.header_lines += u16::from(!uncounted(name, value));
-                if self.header_lines > MAX_REQUEST_HEADERS {
-                    self.phase = H1Phase::Error;
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "too many header lines"));
-                }
-                self.seen |= seen_bit(name);
-                self.last_dropped = false;
-                if name.eq_ignore_ascii_case(b"te") {
-                    let keep = value.split(|&b| b == b',').any(|t| t.trim_ascii() == b"trailers");
-                    self.last_dropped = !keep;
-                    Line::Te(keep)
+                // The in-place path only parses request heads; with the option a non-token name
+                // is dropped (`None`) rather than rejected, otherwise it is strict.
+                let field = if self.accept_unsafe_request {
+                    parse_header_field_relaxed(header_bytes)?
                 } else {
-                    // `value` is the line's end: `parse_header_field` takes the blanks off its front.
-                    let rewritten = delim_len == 1
-                        || header_bytes.len() != name.len() + 2 + value.len()
-                        || header_bytes[name.len() + 1] != b' '
-                        || value.last().is_some_and(|&b| b == b' ' || b == b'\t');
-                    Line::Field { name: at..at + name.len(), value: at + line_end - value.len()..at + line_end, ascii: value.is_ascii(), rewritten }
+                    Some(parse_header_field(header_bytes)?)
+                };
+                match field {
+                    // A header whose name carries a non-token character is dropped (`accept-unsafe-violations-in-http-request`); a
+                    // following obs-fold is skipped with it, as with any header that is not sent.
+                    None => {
+                        self.last_dropped = true;
+                        Line::Dropped
+                    }
+                    Some((name, value)) => {
+                        self.header_lines += u16::from(!uncounted(name, value));
+                        if self.header_lines > MAX_REQUEST_HEADERS {
+                            self.phase = H1Phase::Error;
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many header lines"));
+                        }
+                        self.seen |= seen_bit(name);
+                        self.last_dropped = false;
+                        if name.eq_ignore_ascii_case(b"te") {
+                            let keep = value.split(|&b| b == b',').any(|t| t.trim_ascii() == b"trailers");
+                            self.last_dropped = !keep;
+                            Line::Te(keep)
+                        } else {
+                            // `value` is the line's end: `parse_header_field` takes the blanks off its front.
+                            let rewritten = delim_len == 1
+                                || header_bytes.len() != name.len() + 2 + value.len()
+                                || header_bytes[name.len() + 1] != b' '
+                                || value.last().is_some_and(|&b| b == b' ' || b == b'\t');
+                            Line::Field { name: at..at + name.len(), value: at + line_end - value.len()..at + line_end, ascii: value.is_ascii(), rewritten }
+                        }
+                    }
                 }
             };
             (line, line_end, delim_len)
@@ -847,6 +893,7 @@ impl H1Parser {
                 self.head_rewritten = true;
             }
             Line::DroppedFold => self.head_rewritten = true,
+            Line::Dropped => self.head_rewritten = true,
             Line::Te(keep) => {
                 htx.finalize_last_header();
                 if keep {
@@ -1101,7 +1148,7 @@ impl H1Parser {
         // (A request head's headers come after its line: `parse_request_line` set it.)
         let req_line = if self.is_response { None } else { self.line };
         debug_assert!(
-            req_line.is_none_or(|l| htx.as_ref().req_line_bytes().map(|r| ParsedLine::of(r.method, r.uri, r.version)).is_some_and(|h| (h.http11, h.http10, h.bodiless, h.connect) == (l.http11, l.http10, l.bodiless, l.connect))),
+            req_line.is_none_or(|l| htx.as_ref().req_line_bytes().map(|r| ParsedLine::of(r.method, r.uri, r.version, self.accept_unsafe_request)).is_some_and(|h| (h.http11, h.http10, h.bodiless, h.connect) == (l.http11, l.http10, l.bodiless, l.connect))),
             "the parser's request line"
         );
         let res_version = if self.is_response { htx.res_line().map(|r| r.version) } else { None };
@@ -1325,6 +1372,11 @@ pub fn is_http_version(v: &str) -> bool {
     matches!(v.as_bytes(), [b'H', b'T', b'T', b'P', b'/', a, b'.', b] if a.is_ascii_digit() && b.is_ascii_digit())
 }
 
+/// [`is_http_version`] of the version's bytes.
+pub fn is_http_version_bytes(v: &[u8]) -> bool {
+    matches!(v, [b'H', b'T', b'T', b'P', b'/', a, b'.', b] if a.is_ascii_digit() && b.is_ascii_digit())
+}
+
 /// Whether a request's `HTTP/<digit>.<digit>` version is 1.1 or later, as `HAProxy` sets
 /// `H1_MF_VER_11`: such a request is forwarded as `HTTP/1.1` and keeps its connection
 /// without `Connection: keep-alive`.
@@ -1362,7 +1414,8 @@ pub enum ReqLineScan {
 /// token bytes, spaces or tabs, a target of the bytes 0x21 to 0x7e (`#` and bytes from 0x80
 /// on only with `accept_unsafe`), spaces or tabs, and `HTTP/<digit>.<digit>` ended by CRLF
 /// or LF. A refused byte is found before the line is whole, as `HAProxy` answers it at once.
-/// No version (an HTTP/0.9 request) is refused as well. One pass, no allocation.
+/// No version (an HTTP/0.9 request) is refused as well. With the option, a version that is not
+/// HTTP/d.d is accepted and handled as HTTP/1.0. One pass, no allocation.
 #[must_use]
 pub fn scan_request_line(buf: &[u8], accept_unsafe: bool) -> ReqLineScan {
     use ReqLineScan::{Complete, Incomplete, Invalid};
@@ -1423,7 +1476,11 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool) -> ReqLineScan {
     };
     let v = &buf[start..i];
     if !matches!(v, [b'H', b'T', b'T', b'P', b'/', a, b'.', b] if a.is_ascii_digit() && b.is_ascii_digit()) {
-        return Invalid;
+        // `accept-unsafe-violations-in-http-request`: a non-empty version that is not
+        // `HTTP/d.d` is accepted and handled as HTTP/1.0.
+        if !accept_unsafe || v.is_empty() {
+            return Invalid;
+        }
     }
     canonical &= !version_is_11(v) || v == b"HTTP/1.1";
     Complete(ReqLineSpan { method, uri, version: start..i, eol: i, eol_len, canonical })
@@ -1584,7 +1641,7 @@ pub fn finish_request_head(htx: &mut HtxSlice<'_>, method: &str, uri: &str, scan
             p.seen &= !SEEN_CL;
         }
     } else {
-        p.line = Some(ParsedLine::of(method.as_bytes(), uri.as_bytes(), b"HTTP/1.1"));
+        p.line = Some(ParsedLine::of(method.as_bytes(), uri.as_bytes(), b"HTTP/1.1", false));
         #[cfg(debug_assertions)]
         count_head_walk();
         let sref = htx.as_ref();
@@ -1687,6 +1744,7 @@ pub(crate) const fn is_tchar(b: u8) -> bool {
 
 /// [`parse_header_field`] of a line that is text.
 fn parse_header_field_borrowed(line: &str) -> io::Result<(&str, &str)> {
+    // A strict header field is never dropped (the option does not apply to trailers).
     let (name, value) = parse_header_field(line.as_bytes())?;
     let name = std::str::from_utf8(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid header field name"))?;
     // The value starts after an ASCII byte of `line`, so on a character boundary.
@@ -1694,12 +1752,41 @@ fn parse_header_field_borrowed(line: &str) -> io::Result<(&str, &str)> {
 }
 
 /// The name and the value of a header line, the value without its leading blanks. The name
-/// is a token (ASCII); the value is bytes, any but NUL, CR and LF.
+/// is a token (ASCII); the value is bytes, any but NUL, CR and LF. A violation is an error.
 fn parse_header_field(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
+    let (name, val) = header_field_parts(line)?;
+    if !name.iter().copied().all(is_tchar) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid character in header field name",
+        ));
+    }
+    // Field values may not carry a NUL, CR or LF.
+    if memchr::memchr3(0, b'\r', b'\n', val).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid character in header field value",
+        ));
+    }
+    Ok((name, header_field_value(val)))
+}
+
+/// [`parse_header_field`], but with `accept-unsafe-violations-in-http-request`: a name with a
+/// non-token character is dropped (`None`) rather than rejected, and a NUL in the value is kept.
+fn parse_header_field_relaxed(line: &[u8]) -> io::Result<Option<(&[u8], &[u8])>> {
+    let (name, val) = header_field_parts(line)?;
+    if !name.iter().copied().all(is_tchar) {
+        return Ok(None);
+    }
+    Ok(Some((name, header_field_value(val))))
+}
+
+/// The name and the value of a header line, split at the colon; the value still carries its
+/// leading blanks (and, before the value, the name must be non-empty).
+fn header_field_parts(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
     let colon = memchr::memchr(b':', line)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Header missing colon"))?;
     let (name, val) = (&line[..colon], &line[colon + 1..]);
-
     // RFC 9112 5.1 is unusually blunt here: a server MUST reject, with 400, any
     // request containing whitespace between the field name and the colon.
     if name.is_empty() {
@@ -1708,24 +1795,13 @@ fn parse_header_field(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
             "empty header field name",
         ));
     }
-    if !name.iter().copied().all(is_tchar) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid character in header field name",
-        ));
-    }
-    // Tokens are ASCII.
+    Ok((name, val))
+}
 
-    // Field values may not carry NUL, CR or LF.
-    if memchr::memchr3(0, b'\r', b'\n', val).is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid character in header field value",
-        ));
-    }
-
+/// The value without its leading blanks (whitespace is stripped, not removed, by `HAProxy`).
+fn header_field_value(val: &[u8]) -> &[u8] {
     let start = val.iter().position(|&b| b != b' ' && b != b'\t').unwrap_or(val.len());
-    Ok((name, &val[start..]))
+    &val[start..]
 }
 
 #[cfg(test)]
@@ -1807,6 +1883,18 @@ mod tests {
     }
 
     use super::*;
+
+    /// `finish_request_head` can finalize a head written as blocks, without the scan the parser
+    /// used while reading it: it then walks the blocks and checks the head as if it had read it.
+    #[test]
+    fn finish_request_head_without_a_scan_walks_the_blocks() {
+        let mut buf = [0u8; 4096];
+        let mut htx = HtxSlice::new(&mut buf);
+        htx.push_req_line("GET", "/", "HTTP/1.1").unwrap();
+        htx.push_header("host", "x").unwrap();
+        htx.push_eoh().unwrap();
+        finish_request_head(&mut htx, "GET", "/", None).unwrap();
+    }
 
     /// A refusal reads as its cause and status, and its status is what `status_of` returns;
     /// any other error is a 400.

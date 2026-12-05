@@ -687,6 +687,23 @@ mod in_place {
         same(b"GET /\xe9 HTTP/1.1\r\nHost: h\r\n\r\n", true).unwrap();
     }
 
+    /// With the option, a target that is not valid UTF-8 is kept as its bytes, not refused, in
+    /// both parses (T281, U1).
+    #[test]
+    fn a_head_with_a_non_utf8_target_is_kept_as_bytes() {
+        same(b"GET /a\xe9 HTTP/1.1\r\nhost: x\r\n\r\n", true);
+    }
+
+    /// With the option, a header whose name carries a non-token character is dropped, not
+    /// refused, in both parses (T281).
+    #[test]
+    fn a_header_with_a_non_token_name_is_dropped_the_same() {
+        same(b"GET / HTTP/1.1\r\nHost: h\r\na(b: 1\r\nx-ok: 2\r\n\r\n", true).unwrap();
+        same(b"GET / HTTP/1.1\r\nHost: h\r\na b: 1\r\nx-ok: 2\r\n\r\n", true).unwrap();
+        // A dropped header's obs-fold is skipped with it.
+        same(b"GET / HTTP/1.1\r\nHost: h\r\na b: 1\r\n  continued\r\nx-ok: 2\r\n\r\n", true).unwrap();
+    }
+
     /// An unmodified head: the descriptors point at the bytes that arrived, names in the case
     /// they arrived in (lowercasing is the encoder's, X5), and nothing past the reserve's
     /// start is written but descriptors.

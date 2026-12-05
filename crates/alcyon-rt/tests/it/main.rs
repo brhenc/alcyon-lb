@@ -578,6 +578,7 @@ mod trailer_case;
 mod drop_trailers;
 mod trailer_values;
 mod tune_maxaccept;
+mod unsafe_request_h1;
 mod unix_bind;
 mod transport_edges;
 mod txn_log_actions;
