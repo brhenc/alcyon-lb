@@ -555,6 +555,8 @@ impl BindConfig {
 pub struct ListenSection {
     /// Proxy name / identifier.
     pub name: String,
+    /// The `email-alert` setting.
+    pub email_alert: EmailAlert,
     /// Address of the first `bind` line (what the proxy reports as its address).
     pub addr: SocketAddr,
     /// Every `bind` line, with its TLS settings. Empty only for a section built in code
@@ -889,6 +891,7 @@ impl Default for ListenSection {
     fn default() -> Self {
         Self {
             name: String::new(),
+            email_alert: EmailAlert::default(),
             addr: SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
             binds: Vec::new(),
             mode: Mode::Tcp,
@@ -1000,6 +1003,8 @@ impl Default for ListenSection {
 pub struct FrontendSection {
     /// Frontend name / identifier.
     pub name: String,
+    /// The `email-alert` setting.
+    pub email_alert: EmailAlert,
     /// Listening socket address (primary/legacy).
     pub bind: Option<SocketAddr>,
     /// Multiple bind listeners with SSL/ALPN/PROXY protocol options.
@@ -1139,6 +1144,7 @@ impl Default for FrontendSection {
     fn default() -> Self {
         Self {
             name: String::new(),
+            email_alert: EmailAlert::default(),
             bind: None,
             binds: Vec::new(),
             mode: Mode::Tcp,
@@ -1208,6 +1214,8 @@ impl Default for FrontendSection {
 pub struct BackendSection {
     /// Backend name / identifier.
     pub name: String,
+    /// The `email-alert` setting.
+    pub email_alert: EmailAlert,
     /// Syslog targets. `log` is valid in every proxy section, backends included.
     pub logs: Vec<LogConfig>,
     /// `log global`: inherit the targets declared in the `global` section.
@@ -1373,6 +1381,7 @@ impl Default for BackendSection {
     fn default() -> Self {
         Self {
             name: String::new(),
+            email_alert: EmailAlert::default(),
             logs: Vec::new(),
             log_global: false,
             log_format: None,

@@ -12,6 +12,8 @@ pub(crate) fn parse_listen_header(
     kw: &Token,
     named_defaults: &HashMap<String, DefaultsSection>,
     current_defaults: Option<&DefaultsSection>,
+    current_email_alert: &EmailAlert,
+    named_email_alerts: &HashMap<String, EmailAlert>,
 ) -> Result<ListenSection, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
@@ -22,7 +24,7 @@ pub(crate) fn parse_listen_header(
     }
 
     let id = tokens[1].text.clone();
-    let (defaults, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
+    let (defaults, email_alert, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
         if tokens.len() < 4 || tokens[3].text.is_empty() {
             return Err(ConfigError::new(tokens[2].line, tokens[2].col, "'from' expects a defaults section name".to_string()));
         }
@@ -30,9 +32,9 @@ pub(crate) fn parse_listen_header(
         let def = named_defaults.get(def_name).ok_or_else(|| {
             ConfigError::new(tokens[3].line, tokens[3].col, format!("defaults section '{def_name}' not found for listen '{id}'."))
         })?;
-        (Some(def), 4)
+        (Some(def), named_email_alerts.get(def_name).cloned().unwrap_or_default(), 4)
     } else {
-        (current_defaults, 2)
+        (current_defaults, current_email_alert.clone(), 2)
     };
 
     if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
@@ -61,6 +63,7 @@ pub(crate) fn parse_listen_header(
     let timeouts = defaults.map_or_else(TimeoutConfig::default, |d| d.timeouts);
 
     Ok(ListenSection {
+        email_alert,
         httpchk: defaults.and_then(|d| d.httpchk.clone()),
         httpchk_own: false,
         clitcpka: defaults.is_some_and(|d| d.clitcpka),
@@ -171,6 +174,8 @@ pub(crate) fn parse_frontend_header(
     kw: &Token,
     named_defaults: &HashMap<String, DefaultsSection>,
     current_defaults: Option<&DefaultsSection>,
+    current_email_alert: &EmailAlert,
+    named_email_alerts: &HashMap<String, EmailAlert>,
 ) -> Result<FrontendSection, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
@@ -181,7 +186,7 @@ pub(crate) fn parse_frontend_header(
     }
 
     let id = tokens[1].text.clone();
-    let (defaults, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
+    let (defaults, email_alert, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
         if tokens.len() < 4 || tokens[3].text.is_empty() {
             return Err(ConfigError::new(tokens[2].line, tokens[2].col, "'from' expects a defaults section name".to_string()));
         }
@@ -189,9 +194,9 @@ pub(crate) fn parse_frontend_header(
         let def = named_defaults.get(def_name).ok_or_else(|| {
             ConfigError::new(tokens[3].line, tokens[3].col, format!("defaults section '{def_name}' not found for frontend '{id}'."))
         })?;
-        (Some(def), 4)
+        (Some(def), named_email_alerts.get(def_name).cloned().unwrap_or_default(), 4)
     } else {
-        (current_defaults, 2)
+        (current_defaults, current_email_alert.clone(), 2)
     };
 
     if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
@@ -202,6 +207,7 @@ pub(crate) fn parse_frontend_header(
     let timeouts = defaults.map_or_else(TimeoutConfig::default, |d| d.timeouts);
 
     Ok(FrontendSection {
+        email_alert,
         name: id,
         clitcpka: defaults.is_some_and(|d| d.clitcpka),
         clitcpka_cnt: defaults.map_or(0, |d| d.clitcpka_cnt),
@@ -271,6 +277,8 @@ pub(crate) fn parse_backend_header(
     kw: &Token,
     named_defaults: &HashMap<String, DefaultsSection>,
     current_defaults: Option<&DefaultsSection>,
+    current_email_alert: &EmailAlert,
+    named_email_alerts: &HashMap<String, EmailAlert>,
 ) -> Result<BackendSection, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
@@ -281,7 +289,7 @@ pub(crate) fn parse_backend_header(
     }
 
     let id = tokens[1].text.clone();
-    let (defaults, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
+    let (defaults, email_alert, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
         if tokens.len() < 4 || tokens[3].text.is_empty() {
             return Err(ConfigError::new(tokens[2].line, tokens[2].col, "'from' expects a defaults section name".to_string()));
         }
@@ -289,15 +297,17 @@ pub(crate) fn parse_backend_header(
         let def = named_defaults.get(def_name).ok_or_else(|| {
             ConfigError::new(tokens[3].line, tokens[3].col, format!("defaults section '{def_name}' not found for backend '{id}'."))
         })?;
-        (Some(def), 4)
+        (Some(def), named_email_alerts.get(def_name).cloned().unwrap_or_default(), 4)
     } else {
-        (current_defaults, 2)
+        (current_defaults, current_email_alert.clone(), 2)
     };
 
     if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
         return Err(ConfigError::new(tokens[rest_idx].line, tokens[rest_idx].col, "unexpected extra argument in backend header".to_string()));
     }
-    Ok(backend_from_parts(id, defaults, None, None))
+    let mut backend = backend_from_parts(id, defaults, None, None);
+    backend.email_alert = email_alert;
+    Ok(backend)
 }
 
 /// Builds a [`BackendSection`] inheriting from `defaults`, optionally overriding `mode` and
@@ -325,8 +335,12 @@ fn backend_from_parts(
 ) -> BackendSection {
     let mode = mode_override.or_else(|| defaults.and_then(|d| d.mode)).unwrap_or(Mode::Tcp);
     let timeouts = defaults.map_or_else(TimeoutConfig::default, |d| d.timeouts);
+    // `DefaultsSection` does not carry `email_alert`; the effective value is supplied by the
+    // caller that knows which defaults section applies (see `parse_backend_header`).
+    let email_alert = EmailAlert::default();
 
     BackendSection {
+        email_alert,
         httpchk: defaults.and_then(|d| d.httpchk.clone()),
         httpchk_own: false,
         srvtcpka: defaults.is_some_and(|d| d.srvtcpka),
@@ -659,6 +673,9 @@ pub(crate) fn parse_listen_directive(
         "srvtcpka-cnt" => parse_tcpka_cnt(Some(&mut proxy.srvtcpka_cnt), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
         "srvtcpka-idle" => parse_tcpka_time(Some(&mut proxy.srvtcpka_idle), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
         "srvtcpka-intvl" => parse_tcpka_time(Some(&mut proxy.srvtcpka_intvl), tokens, kw, SectionCap::Both, TcpkaCap::Backend, &proxy.name),
+        // `email-alert` is accepted in every proxy section (it is only used when Lua mailers
+        // are loaded); the section's own checks happen in [`check_warnings`].
+        "email-alert" => super::mailers::parse_email_alert(&mut proxy.email_alert, tokens, kw),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -821,6 +838,9 @@ pub(crate) fn parse_frontend_directive(
         "srvtcpka-cnt" => parse_tcpka_cnt(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
         "srvtcpka-idle" => parse_tcpka_time(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
         "srvtcpka-intvl" => parse_tcpka_time(None, tokens, kw, SectionCap::Frontend, TcpkaCap::Backend, &fe.name),
+        // `email-alert` is accepted in every proxy section (it is only used when Lua mailers
+        // are loaded); the section's own checks happen in [`check_warnings`].
+        "email-alert" => super::mailers::parse_email_alert(&mut fe.email_alert, tokens, kw),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -1028,6 +1048,9 @@ pub(crate) fn parse_backend_directive(
         "clitcpka-cnt" => parse_tcpka_cnt(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
         "clitcpka-idle" => parse_tcpka_time(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
         "clitcpka-intvl" => parse_tcpka_time(None, tokens, kw, SectionCap::Backend, TcpkaCap::Frontend, &be.name),
+        // `email-alert` is accepted in every proxy section (it is only used when Lua mailers
+        // are loaded); the section's own checks happen in [`check_warnings`].
+        "email-alert" => super::mailers::parse_email_alert(&mut be.email_alert, tokens, kw),
         other => Err(ConfigError::new(
             kw.line,
             kw.col,

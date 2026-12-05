@@ -880,6 +880,20 @@ fn main() {
         process::exit(0);
     }
 
+    // M1. A `mailers` section referenced by at least one proxy's complete `email-alert`:
+    // `HAProxy` warns, at start-up (not under `-c`), that the mailers are ignored because Lua
+    // mailers are not configured. Alcyon has no Lua, so this always applies. `HAProxy` warns
+    // once, for the first such section.
+    for m in &config.mailers {
+        if config.mailers_referenced(&m.name) {
+            alcyon_rt::stderr_line!(
+                "[WARNING]  ({}) : mailers '{}' is referenced on at least one proxy but Lua mailers are not configured so the setting will be ignored. Use 'examples/lua/mailers.lua' file for basic mailers support.",
+                process::id(), m.name
+            );
+            break;
+        }
+    }
+
     // A `log ... profile <name>` is resolved at startup, not under `-c`: the oracle starts,
     // prints one alert per unresolvable profile and exits 1 (`postresolve_loggers`).
     {
@@ -1002,6 +1016,13 @@ fn main() {
         config_alert_plain(&alert);
         process::exit(1);
     }
+    // One configuration for every worker, as the proxies are (T160): a worker reads it while
+    // it starts, and a copy each held it for the life of the process. It is moved into an
+    // `Arc` *before* the `-m` limit is applied, so the config's own size never counts against
+    // the budget: it is loaded at startup and the limit is for the runtime (`maxconn`,
+    // connections), as in HAProxy. An allocation that fails after the limit is set aborts the
+    // process (T557); the config must not be one of them.
+    let config = std::sync::Arc::new(config);
     if let Some(Err(alert)) = opts.memory_limit_mb.map(alcyon_rt::globalconn::apply_memmax_rlimit) {
         config_alert_plain(&alert);
         process::exit(1);
@@ -1286,9 +1307,6 @@ fn main() {
     if let Ok(boxes) = &mailboxes {
         lifecycle.attach_workers(boxes);
     }
-    // One configuration for every worker, as the proxies are (T160): a worker reads it
-    // while it starts, and a copy each held it for the life of the process.
-    let config = std::sync::Arc::new(config);
     alcyon_rt::watchdog::init(nbthread);
     // What the first worker cost under `-m` (`VmData` growth while it started), the measure of
     // what each later one needs (T557).
