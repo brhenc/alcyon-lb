@@ -391,6 +391,8 @@ fn backend_from_parts(
         http_res_rules: defaults.map_or_else(Vec::new, |d| d.http_res_rules.clone()),
         http_after_res_rules: defaults.map_or_else(Vec::new, |d| d.http_after_res_rules.clone()),
         http_reuse: defaults.and_then(|d| d.http_reuse),
+        prefer_last_server: defaults.is_some_and(|d| d.prefer_last_server),
+        max_keep_alive_queue: defaults.and_then(|d| d.max_keep_alive_queue),
         hash_type: defaults.and_then(|d| d.hash_type),
         hash_preserve_affinity: defaults.and_then(|d| d.hash_preserve_affinity),
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
@@ -688,6 +690,14 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'{}' ignored because frontend '{}' has no backend capability.", kw.text, fe.name));
             Ok(())
         }
+        // `HAProxy` checks the line, warns, and runs without it: the queue limit is the
+        // backend's (`warnifnotcap(curproxy, PR_CAP_BE, ...)`).
+        "max-keep-alive-queue" => {
+            let mut v = None;
+            parse_max_keep_alive_queue(&mut v, tokens, kw)?;
+            warn::push(kw.line, WarnStyle::Spaced, &format!("max-keep-alive-queue will be ignored because frontend '{}' has no backend capability", fe.name));
+            Ok(())
+        }
         "tcp-request" => parse_frontend_tcp_request(fe, tokens, kw),
         "load-server-state-from-file" | "server-state-file-name" => super::server_state::in_frontend(tokens, kw, &fe.name),
         // `stream_parse_set_retries`: a retry budget belongs to a backend.
@@ -877,6 +887,7 @@ pub(crate) fn parse_backend_directive(
         "srvtimeout" => parse_srvtimeout(kw),
         "timeout" => parse_timeout_directive(&mut be.timeouts, tokens, kw, &TimeoutCap::Backend(&be.name)),
         "retries" => parse_retries(&mut be.retries, tokens, kw),
+        "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut be.max_keep_alive_queue, tokens, kw),
         "load-server-state-from-file" => {
             be.load_server_state = super::server_state::parse_load(tokens, kw)?;
             Ok(())
@@ -1650,6 +1661,7 @@ pub(crate) fn parse_option_backend(
         "httpclose" => be.http_mode = HttpMode::Close,
         "persist" => be.persist = true,
         "checkcache" => be.checkcache = true,
+        "prefer-last-server" => be.prefer_last_server = true,
         "h1-case-adjust-bogus-server" => be.h1_adjust |= crate::ast::H1_ADJ_SERVER,
         "http-drop-request-trailers" => be.h1_adjust |= crate::ast::H1_DROP_REQ_TRAILERS,
         "http-keep-alive" => be.http_mode = HttpMode::KeepAlive,
@@ -1755,6 +1767,7 @@ pub(crate) fn parse_no_backend(be: &mut BackendSection, tokens: &[Token], kw: &T
         Some("httpclose") if be.http_mode == HttpMode::Close => be.http_mode = HttpMode::KeepAlive,
         Some("persist") => be.persist = false,
         Some("checkcache") => be.checkcache = false,
+        Some("prefer-last-server") => be.prefer_last_server = false,
         Some("h1-case-adjust-bogus-server") => be.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
         Some("http-drop-request-trailers") => be.h1_adjust &= !crate::ast::H1_DROP_REQ_TRAILERS,
         Some("log-health-checks") => be.log_health_checks = false,
@@ -1925,6 +1938,54 @@ fn parse_tcpka_cnt_value(tokens: &[Token], kw: &Token) -> Result<u32, ConfigErro
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let v = (if neg { v.wrapping_neg() } else { v }) as u32;
     Ok(v)
+}
+
+/// `max-keep-alive-queue <n>` (`proxy_parse_max_ka_queue`, src/proxy.c). Stores `<n+1>` so
+/// that the user-facing value `-1` (no limit) is stored as zero.
+pub(crate) fn parse_max_keep_alive_queue(max_ka_queue: &mut Option<i32>, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+    if tokens.len() < 2 || tokens[1].text.is_empty() {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' expects expects an integer value (or -1 to disable)", kw.text),
+        ));
+    }
+    // `strtol(args[1], &res, 0)`: an optional sign, then `0x`/`0X` for hex, a leading `0` for
+    // octal, decimal otherwise. The first character the base does not take is the one the
+    // error names.
+    let text = &tokens[1].text;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let neg = match bytes.first() {
+        Some(b'-') => { i = 1; true }
+        Some(b'+') => { i = 1; false }
+        _ => false,
+    };
+    let radix = if bytes.get(i) == Some(&b'0') && matches!(bytes.get(i + 1), Some(b'x' | b'X')) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        i += 2;
+        16
+    } else if bytes.get(i) == Some(&b'0') {
+        8
+    } else {
+        10
+    };
+    let mut v: i64 = 0;
+    for c in text[i..].chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'{}' : unexpected character '{}' in integer value '{}'", kw.text, c, text),
+            ));
+        };
+        v = v.saturating_mul(i64::from(radix)).saturating_add(i64::from(d));
+    }
+    let v = if neg { v.wrapping_neg() } else { v };
+    // `strtol` saturates at `LONG_MAX`; the store keeps the low 32 bits.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let v = v.min(i64::MAX) as i32;
+    *max_ka_queue = Some(v.saturating_add(1));
+    Ok(())
 }
 
 fn parse_tcpka_time_value(tokens: &[Token], kw: &Token) -> Result<u32, ConfigError> {

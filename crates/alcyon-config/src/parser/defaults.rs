@@ -49,6 +49,7 @@ pub(crate) fn parse_defaults_directive(
             defaults.backlog = Some(b);
             Ok(())
         }
+        "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut defaults.max_keep_alive_queue, tokens, kw),
         "balance" => {
             let mut b = defaults.balance.unwrap_or(BalanceAlgorithm::RoundRobin);
             parse_balance(&mut b, &mut defaults.balance_uri, tokens, kw)?;

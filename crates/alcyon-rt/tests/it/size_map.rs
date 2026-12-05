@@ -171,7 +171,7 @@ fn print_size_map() {
             field!(TcpSession, req_idle),
             field!(TcpSession, accept_unsafe_request),
             field!(TcpSession, drop_req_trailers),
-            field!(TcpSession, bc_idle),
+            field!(TcpSession, bc_flags),
             field!(TcpSession, proxy_info),
             field!(TcpSession, server_addr),
             field!(TcpSession, send_proxy_header),

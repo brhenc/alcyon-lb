@@ -1339,8 +1339,11 @@ pub struct TcpSession {
     pub accept_unsafe_request: bool,
     /// `option http-drop-request-trailers` of the chosen backend.
     pub drop_req_trailers: bool,
-    /// Kept server connection is idle between transactions.
-    pub bc_idle: bool,
+    /// Kept server connection: bit 0 is idle between transactions, bit 1 means the last
+    /// server response was a `401` with `WWW-Authenticate` of `NTLM` or `Negotiate`, so the
+    /// next request must go back on this connection (T281). Packed in one byte: a session is
+    /// held per connection (`struct_sizes`).
+    pub bc_flags: u8,
     pub proxy_info: Option<Box<alcyon_proto::ProxyInfo>>,
     pub server_addr: Option<SocketAddr>,
     /// The PROXY header the server connection opened with, if any: a later request reuses
@@ -1617,7 +1620,7 @@ impl TcpSession {
     /// `%bi` and `%bp`: the local address of the server connection.
     #[must_use]
     pub fn bc_src(&self) -> Option<SocketAddr> {
-        self.bc_src.filter(|_| !self.bc_idle)
+        self.bc_src.filter(|_| !self.bc_idle())
     }
 
     /// `bc_dst`: where the server connection was made, or is being made, to -- the
@@ -1637,7 +1640,7 @@ impl TcpSession {
     /// (the only case the offset is added in), so the slot lookup stays off every
     /// `SampleContext` and log line of an ordinary server.
     pub fn bc_dst(&self, ofst: impl FnOnce() -> i32) -> Option<SocketAddr> {
-        self.target_addr.filter(|_| !self.bc_idle).map(|t| crate::engine::connect_addr_with(t, self.server_addr, ofst))
+        self.target_addr.filter(|_| !self.bc_idle()).map(|t| crate::engine::connect_addr_with(t, self.server_addr, ofst))
     }
 
     /// Whether the session is a stream of an HTTP/2 connection (T280).
@@ -2065,7 +2068,7 @@ impl TcpSession {
             req_idle,
             accept_unsafe_request: _,
             drop_req_trailers,
-            bc_idle,
+            bc_flags,
             proxy_info: _,
             server_addr: _,
             send_proxy_header,
@@ -2134,7 +2137,7 @@ impl TcpSession {
         *passes_ran_out = false;
         *req_idle = false;
         *drop_req_trailers = false;
-        *bc_idle = false;
+        *bc_flags = 0;
         send_proxy_header.clear();
         *pending_resp = None;
         *dr_wait = 0;
@@ -2348,7 +2351,7 @@ impl TcpSession {
             req_idle: false,
             accept_unsafe_request: false,
             drop_req_trailers: false,
-            bc_idle: false,
+            bc_flags: 0,
             proxy_info: None,
             server_addr: None,
             send_proxy_header: Vec::new(),
@@ -2992,6 +2995,31 @@ impl TcpSession {
         }
     }
 
+    /// The kept server connection is idle between transactions.
+    #[inline(always)]
+    pub fn bc_idle(&self) -> bool {
+        self.bc_flags & 1 != 0
+    }
+
+    /// Set or clear the "kept server connection is idle" bit.
+    #[inline(always)]
+    pub fn set_bc_idle(&mut self, idle: bool) {
+        self.bc_flags = if idle { self.bc_flags | 1 } else { self.bc_flags & !1 };
+    }
+
+    /// The last server response was a `401` with `WWW-Authenticate` of `NTLM` or `Negotiate`:
+    /// the next request must go back on this connection.
+    #[inline(always)]
+    pub fn prefer_last_401(&self) -> bool {
+        self.bc_flags & 2 != 0
+    }
+
+    /// Set or clear the "prefer the last server after a `401`" bit.
+    #[inline(always)]
+    pub fn set_prefer_last_401(&mut self, set: bool) {
+        self.bc_flags = if set { self.bc_flags | 2 } else { self.bc_flags & !2 };
+    }
+
     /// Rewrites each trailer line of the request in `req` ended by a lone LF to end by
     /// CRLF, before any of it is forwarded (see [`txn::MsgState::trailer_bare_lf`]).
     fn end_req_trailer_lines_with_crlf(&mut self) {
@@ -3305,7 +3333,7 @@ impl TcpSession {
         // connects left `ConnectFailed`, and the next request's client leaving was then
         // taken for a stream already over, not aborted (T227, devtest7).
         self.ending = None;
-        self.bc_idle = true;
+        self.set_bc_idle(true);
         self.cli_state = ScState::Ready;
         self.release_idle_buffers();
     }

@@ -2231,6 +2231,13 @@ pub struct Proxy {
     pub log_health_checks: bool,
     /// HTTP connection reuse strategy (`http-reuse`).
     pub http_reuse: alcyon_config::HttpReuse,
+    /// `option prefer-last-server`: a session's own (private) server connection is reused for the
+    /// next request, even when the server is full (the request then waits in its queue) (T281).
+    pub prefer_last_server: bool,
+    /// `max-keep-alive-queue <n>`: how many requests may already be queued on the last (private)
+    /// server before the request is load-balanced instead. Stored as `n + 1`; `0` (`n = -1`) is no
+    /// limit, `1` (`n = 0`) is never queue (T281).
+    pub max_ka_queue: i32,
     /// Whether a client that leaves aborts its request at the server, in the queue or while
     /// connecting (`option abortonclose`, on for HTTP unless `no option abortonclose`). A
     /// backend's: the stream's backend decides, as `proxy_abrt_close(s->be)`.
@@ -6162,6 +6169,8 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         http_res_rules: listen.http_res_rules.clone(),
         http_after_res_rules: listen.http_after_res_rules.clone(),
         http_reuse: listen.http_reuse.unwrap_or_default(),
+        prefer_last_server: false,
+        max_ka_queue: 0,
         abortonclose: listen.abortonclose.unwrap_or(true),
         h1_adjust: listen.h1_adjust,
         h1_case: Arc::default(),
@@ -6374,6 +6383,8 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         http_res_rules: fe.http_res_rules.clone(),
         http_after_res_rules: fe.http_after_res_rules.clone(),
         http_reuse: alcyon_config::HttpReuse::default(),
+        prefer_last_server: false,
+        max_ka_queue: 0,
         abortonclose: true,
         h1_adjust: fe.h1_adjust,
         h1_case: Arc::default(),
@@ -6552,6 +6563,8 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         http_res_rules: be.http_res_rules.clone(),
         http_after_res_rules: be.http_after_res_rules.clone(),
         http_reuse: be.http_reuse.unwrap_or_default(),
+        prefer_last_server: be.prefer_last_server,
+        max_ka_queue: be.max_keep_alive_queue.unwrap_or(0),
         abortonclose: be.abortonclose.unwrap_or(true),
         h1_adjust: be.h1_adjust,
         h1_case: Arc::default(),
@@ -11172,7 +11185,7 @@ fn start_socks4_handshake(sess: &mut TcpSession, proxy: Option<SocketAddr>) {
 /// `bc_dst` the one the socket connects to.
 fn set_target(entry: &mut SessionEntry, target: SocketAddr) {
     entry.sess.target_addr = Some(target);
-    entry.sess.bc_idle = false;
+    entry.sess.set_bc_idle(false);
 }
 
 fn maybe_prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, target_addr: SocketAddr) {
@@ -12074,7 +12087,7 @@ fn h2_child_start(
     // kept it for its next request.
     move_server(owner, child, fdtab);
     // It is not this stream's until a request takes it (`bc_idle`, T491).
-    child.sess.bc_idle = child.sess.srv.is_some();
+    child.sess.set_bc_idle(child.sess.srv.is_some());
     crate::h2_bridge::start_request(&mut child.sess, d);
     // The stream's own `timeout client` starts with it (T300); it is not half-closed yet, so
     // no `timeout client-fin`.
@@ -14139,6 +14152,7 @@ impl EngineDispatcher<'_> {
         // So is an h2 server connection under `safe` (`MX_FL_HOL_RISK` -> `session_add_conn`,
         // `backend.c`: measured, 26 server connections for 26 client sessions, T533).
         let private = entry.sess.flags.has(sess_flags::SEND_PROXY_PREPENDED)
+            || entry.sess.prefer_last_401()
             || proxies.get(entry.srv_backend_idx).is_some_and(|p| {
                 p.http_reuse == alcyon_config::HttpReuse::Never || (p.http_reuse == alcyon_config::HttpReuse::Safe && entry.sess.srv_xprt.is_h2())
             });
@@ -14146,8 +14160,7 @@ impl EngineDispatcher<'_> {
         // session (`bc_idle`, set at the previous transaction's end and cleared where a request
         // connects or takes it back): HAProxy leaves it where it is, parked or in the idle
         // lists, for the next request (T491).
-        let untouched = txn.local && entry.sess.bc_idle && entry.sess.srv.is_some();
-        if !untouched && !reusable {
+<178 chars elided; the file is on disk, re-read it>
             release_server(entry, proxies, fdtab, poller, idle_pool, false);
         } else if !untouched && entry.sess.req.is_empty() && !private {
             let keeps = entry.target_server_idx.is_some_and(|i| proxies.get(entry.srv_backend_idx).is_some_and(|p| p.ids.server_pool(i).keeps_any()));
@@ -15588,6 +15601,12 @@ impl EngineDispatcher<'_> {
                 (status, framing, crate::txn::head_wants_close(&head), alcyon_proto::response_head::is_http11(head.as_bytes()))
             }
         };
+        // A `401` whose `WWW-Authenticate` starts with `NTLM` or `Nego` (case-insensitive):
+        // HAProxy sets `SESS_FL_PREFER_LAST` and makes the server connection private, so the
+        // next request goes back on it (T281).
+        if status == 401 && Self::www_authenticate_is_ntlm(&entry.sess.rep.readable()[..total_hdr_len]) {
+            entry.sess.set_prefer_last_401(true);
+        }
         // The head counts what its HTX holds (T265): the data, 40 bytes and 8 per block, not the
         // wire length.
         // Read with the HTX size of the head, which `%B` counts below: the head is not edited in
@@ -16693,6 +16712,35 @@ impl EngineDispatcher<'_> {
         let (out, end) = write_res_head(h, &proto_version, status, &status_msg);
         out.put(&mut entry.sess.rep, total_hdr_len, end);
         set_rsp(entry);
+    }
+
+    /// A `401` response whose `WWW-Authenticate` header starts with `NTLM` or `Nego`
+    /// (case-insensitive): HAProxy marks the server connection private so the next request
+    /// goes back on it (`SESS_FL_PREFER_LAST`). Only the first four value bytes are compared,
+    /// as HAProxy's `strncasecmp` of the value.
+    fn www_authenticate_is_ntlm(head: &[u8]) -> bool {
+        for line in head.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                continue;
+            };
+            let name = line[..colon].trim_ascii();
+            if name.len() != 16
+                || !name.iter().zip(b"WWW-Authenticate".iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let value = line[colon + 1..].trim_ascii();
+            if value.len() < 4 {
+                continue;
+            }
+            if value[..4].iter().zip(b"Nego".iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+                || value[..4].iter().zip(b"NTLM".iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// `stats_check_uri`: only GET, HEAD and POST reach the stats applet; any other method
@@ -18645,9 +18693,51 @@ impl EngineDispatcher<'_> {
         let mut pick = || be.pick_and_take(false, || be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap));
         let mut full;
         let mut cookie_server = cookie_server;
+        eprintln!("[DBG-RTS] be={} cookie={} srv={} tsi={:?} srv_backend_idx={} reuse={:?} p401={}", be_idx, cookie_server.is_some(), entry.sess.srv.is_some(), entry.target_server_idx, entry.srv_backend_idx, be.http_reuse, entry.sess.prefer_last_401());
+        // `option prefer-last-server` (and a `401` with `www-authenticate: NTLM|Negotiate`):
+        // prefer the session's own server connection over the balancer, even when that server
+        // is at its `maxconn` (the request then waits in its queue). `HAProxy` does this in
+        // `assign_server` (`src/backend.c:674-690`), after `use-server`/cookie/`stick` have
+        // assigned a server; here that is `cookie_server.is_none()`. The `401` case makes the
+        // connection private and prefers it unconditionally (the `max-keep-alive-queue` limit
+        // does not apply); otherwise the limit bounds the server's queue: `max-keep-alive-queue
+        // <n>` allows at most `n` already-queued requests (`queueslength + 1 < n + 1`; `-1` is
+        // unlimited, stored as `0`).
+        if cookie_server.is_none()
+            && entry.sess.srv.is_some()
+            && entry.srv_backend_idx == be_idx
+            && (entry.sess.flags.has(sess_flags::SEND_PROXY_PREPENDED)
+                || entry.sess.prefer_last_401()
+                || be.http_reuse == alcyon_config::HttpReuse::Never
+                || (be.http_reuse == alcyon_config::HttpReuse::Safe && entry.sess.srv_xprt.is_h2()))
+        {
+            if let Some(idx) = entry.target_server_idx {
+                if be.srv_set().status_at(idx) == Some(ServerStatus::Up as u8) {
+                    eprintln!("[DBG-PREFER] be={} idx={} actconn={} maxconn={:?} queue={} p401={} pps={} reuse={:?} srv_backend_idx={} sess_srv={}", be_idx, idx, be.srv_set().actconn_at(idx), be.srv_set().maxconn_at(idx), be.srv_set().queue_len(idx), entry.sess.prefer_last_401(), be.prefer_last_server, be.http_reuse, entry.srv_backend_idx, entry.sess.srv.is_some());
+                    if entry.sess.prefer_last_401() {
+                        // A `401` with `NTLM`/`Negotiate` always comes back on the same connection.
+                        cookie_server = Some(idx);
+                    } else if be.prefer_last_server {
+                        // `max-keep-alive-queue <n>` allows at most `n` already-queued requests
+                        // (`queueslength + 1 < n + 1`; `-1` is unlimited, stored as `0`).
+                        let max_ka_queue = be.max_ka_queue as u32;
+                        let has_room = be
+                            .srv_set()
+                            .maxconn_at(idx)
+                            .is_none_or(|m| be.srv_set().actconn_at(idx) < m);
+                        let within_limit =
+                            max_ka_queue == 0 || be.srv_set().queue_len(idx).saturating_add(1) < max_ka_queue;
+                        if has_room || within_limit {
+                            cookie_server = Some(idx);
+                        }
+                    }
+                }
+            }
+        }
         let mut target = if let Some(idx) = cookie_server {
             let t = be.take_server_slot(idx, false).map(|counted| ((Some(idx), be.srv_set().addr_at(idx)), counted));
             full = t.is_none();
+            eprintln!("[DBG-PICK] cookie_server={} actconn={} maxconn={:?} t={:?} full={}", idx, be.srv_set().actconn_at(idx), be.srv_set().maxconn_at(idx), t, full);
             t
         } else {
             // No pick while a server looked full, and no longer full when asked, is a slot
@@ -18659,6 +18749,7 @@ impl EngineDispatcher<'_> {
             loop {
                 let t = pick();
                 full = t.is_none() && be.all_servers_full();
+                eprintln!("[DBG-PICK-ALGO] t={:?} full={} actconn0={} actconn1={} max0={:?} max1={:?}", t, full, be.srv_set().actconn_at(0), be.srv_set().actconn_at(1), be.srv_set().maxconn_at(0), be.srv_set().maxconn_at(1));
                 if t.is_some() || full || tries.next().is_none() || !limited() { break t; }
             }
         };
@@ -18735,6 +18826,7 @@ impl EngineDispatcher<'_> {
         // Given a slot: out of the queue.
         entry.sess.queue.leave();
         count_server_session(proxies, be_idx, picked_idx);
+        eprintln!("[DBG-GOT] picked_idx={:?} counted={} srv={} target_addr={:?}", picked_idx, counted, entry.sess.srv.is_some(), target_addr);
 
         // A server with a `redir` prefix answers `GET`/`HEAD` with a `302` to
         // `<prefix><path>` and is never contacted (`http_perform_server_redirect`,
@@ -18805,6 +18897,7 @@ impl EngineDispatcher<'_> {
                 && matches!(entry.sess.srv_state, ScState::Ready | ScState::Established)
                 && entry.sess.rep.is_empty()
             {
+                eprintln!("[DBG-REUSE] be={} same={} alone={} counted={}", be_idx, same, alone, counted);
                 // Its server timer is the last transaction's; this one starts its own.
                 // The connection is already there, so `%Tw` and `%Tc` are both 0, not
                 // -1 and the time from the request to now.
@@ -18825,7 +18918,7 @@ impl EngineDispatcher<'_> {
                 if proxies[be_idx].has_observe {
                     observe_l4_ok(entry, proxies);
                 }
-                entry.sess.bc_idle = false;
+                entry.sess.set_bc_idle(false);
                 if let Some(txn) = entry.sess.strm.txn.as_mut() {
                     txn.srv_reused = true;
                 }
@@ -19003,6 +19096,7 @@ impl EngineDispatcher<'_> {
         // `srv->queueslength`: the request counted on the server it waits for, not only on
         // the backend's queue (`pendconn_add`).
         let srv_q = srv.and_then(|i| proxies[be_idx].srv_set().queue_ref(i));
+        eprintln!("[DBG-QUEUE] be={} srv={:?} actconn={:?} queue_len={:?}", be_idx, srv, srv.map(|i| proxies[be_idx].srv_set().actconn_at(i)), srv.map(|i| proxies[be_idx].srv_set().queue_len(i)));
         entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, deadline);
         entry.sess.strm.log.queue_is_srv = srv.is_some();
         None
