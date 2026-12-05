@@ -613,6 +613,7 @@ mod trailer_values;
 mod tune_maxaccept;
 mod unsafe_request_h1;
 mod unix_bind;
+mod unix_bind_perms;
 mod transport_edges;
 mod txn_log_actions;
 mod txn_variables_race;

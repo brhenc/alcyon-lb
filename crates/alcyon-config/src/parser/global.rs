@@ -1430,6 +1430,78 @@ pub(crate) fn parse_global_directive(
         // here, so an unknown one fails `-c` as well; the ids are applied in `alcyon-rt`
         // (`bin/alcyon/identity.rs`) once every listener is bound.
         "user" | "group" | "uid" | "gid" => parse_identity(global, tokens, kw),
+        // `cfg_parse_global_unix_bind` (src/cfgparse-global.c): the default ownership and
+        // permissions of every UNIX-socket bind, plus an optional path prefix. `mode` is
+        // `strtol(word, NULL, 8)` and `uid`/`gid` are `atol` -- unvalidated, so `mode abc`
+        // (read as 0) or `uid abc` (read as 0) load and mean "not set". `user`/`group` are
+        // resolved with `getpwnam`/`getgrnam` at parse time; an unknown one fails the load.
+        "unix-bind" => {
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let word = tokens[i].text.as_str();
+                let value = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                match word {
+                    "prefix" => {
+                        if global.unix_bind.prefix.is_some() {
+                            global.load_warnings.push(LoadWarning {
+                                line: kw.line,
+                                alert: false,
+                                text: "unix-bind 'prefix' already specified. Continuing.".into(),
+                                style: crate::ast::global::WarnStyle::Spaced,
+                            });
+                        } else if value.is_empty() {
+                            return Err(ConfigError::new(kw.line, kw.col, "unix_bind 'prefix' expects a path as an argument."));
+                        } else {
+                            global.unix_bind.prefix = Some(value.to_string());
+                        }
+                        i += 2;
+                    }
+                    "mode" => {
+                        // `strtol(value, NULL, 8)`: no validation, so a value with no octal
+                        // digits (e.g. `abc`) is 0 and the mode stays unset.
+                        let mode = strtol_octal(value);
+                        if mode != 0 {
+                            global.unix_bind.mode = Some(mode as u32);
+                        }
+                        i += 2;
+                    }
+                    "uid" => {
+                        global.unix_bind.uid = Some(super::server_keywords::atol(value) as i32);
+                        i += 2;
+                    }
+                    "gid" => {
+                        global.unix_bind.gid = Some(super::server_keywords::atol(value) as i32);
+                        i += 2;
+                    }
+                    "user" => {
+                        let found = nix::unistd::User::from_name(value).map(|u| u.map(|u| u.uid.as_raw()));
+                        if let Ok(Some(uid)) = found {
+                            global.unix_bind.uid = Some(uid as i32);
+                        } else {
+                            return Err(ConfigError::new(kw.line, kw.col, format!("'unix-bind' : '{}' unknown user.", value)));
+                        }
+                        i += 2;
+                    }
+                    "group" => {
+                        let found = nix::unistd::Group::from_name(value).map(|g| g.map(|g| g.gid.as_raw()));
+                        if let Ok(Some(gid)) = found {
+                            global.unix_bind.gid = Some(gid as i32);
+                        } else {
+                            return Err(ConfigError::new(kw.line, kw.col, format!("'unix-bind' : '{}' unknown group.", value)));
+                        }
+                        i += 2;
+                    }
+                    _ => {
+                        return Err(ConfigError::new(
+                            kw.line,
+                            kw.col,
+                            "'unix-bind' only supports the 'prefix', 'mode', 'uid', 'gid', 'user' and 'group' options.",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         "chroot" => {
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'chroot' cannot handle unexpected argument '{}'.", extra.text)));
@@ -2022,7 +2094,7 @@ fn parse_debug_panic(tokens: &[Token], kw: &Token, allowed: bool) -> Result<crat
 /// first other byte. `Some(mode)` only when the whole word was consumed and the word is
 /// not empty; overflow saturates like `strtol` (`LONG_MAX`/`LONG_MIN`) and is truncated
 /// the way `HAProxy`'s `mode_t` field takes it.
-fn mode_from_stroct(word: &str) -> Option<u32> {
+pub(crate) fn mode_from_stroct(word: &str) -> Option<u32> {
     if word.is_empty() {
         return None;
     }
@@ -2058,6 +2130,28 @@ fn mode_from_stroct(word: &str) -> Option<u32> {
         return None;
     }
     Some(val as u32)
+}
+
+/// `strtol(word, NULL, 8)` as `cfg_parse_global_unix_bind` uses it: skip leading blanks, take
+/// one optional `+` or `-`, then as many octal digits as there are, stopping at the first
+/// other byte. Returns `0` when there are no digits at all (so `mode abc` is accepted and
+/// means "not set"); overflow saturates like `strtol`. Unlike `mode_from_stroct`, the
+/// trailing bytes are not an error.
+fn strtol_octal(word: &str) -> i64 {
+    let rest = word.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r'));
+    let (neg, rest) = match rest.as_bytes().first() {
+        Some(b'+') => (false, &rest[1..]),
+        Some(b'-') => (true, &rest[1..]),
+        _ => (false, rest),
+    };
+    let mut val: i64 = 0;
+    for &b in rest.as_bytes() {
+        match b {
+            b'0'..=b'7' => val = val.saturating_mul(8).saturating_add((b - b'0') as i64),
+            _ => break,
+        }
+    }
+    if neg { -val } else { val }
 }
 
 /// Classifies the `stats socket` address. `expanded` is the address after `expand_vars`
@@ -2439,5 +2533,26 @@ mod debug_panic_tests {
             let t = toks(bad);
             assert!(parse_debug_panic(&t, &t[0], true).expect_err("usage").to_string().contains("expects"), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod strtol_octal_tests {
+    use super::strtol_octal;
+
+    #[test]
+    fn strtol_octal_mimics_strtol_base8() {
+        // Plain octal and the "no digits -> 0" rule (so `mode abc` is accepted and means unset).
+        assert_eq!(strtol_octal("600"), 0o600);
+        assert_eq!(strtol_octal("0604"), 0o604);
+        assert_eq!(strtol_octal("abc"), 0);
+        assert_eq!(strtol_octal(""), 0);
+        // Leading blanks are skipped.
+        assert_eq!(strtol_octal("  600"), 0o600);
+        // `+`/`-` are accepted, as in `strtol` (`-0` is 0, i.e. "not set").
+        assert_eq!(strtol_octal("+600"), 0o600);
+        assert_eq!(strtol_octal("-0"), 0);
+        // Trailing bytes are ignored (not an error).
+        assert_eq!(strtol_octal("600x"), 0o600);
     }
 }

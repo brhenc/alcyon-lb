@@ -86,6 +86,9 @@ fn test_sni_multi_cert_dispatch() {
         tls_tickets: None,
         no_alpn: false,
         ssl_maxrecord: 0,
+        unix_mode: None,
+        unix_uid: None,
+        unix_gid: None,
     };
     let bind = alcyon_tls::tcp::from_bind_config(&bind).expect("bind");
 

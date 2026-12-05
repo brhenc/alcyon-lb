@@ -532,9 +532,31 @@ pub struct BindConfig {
     /// maximum number of bytes of plaintext in one record, 0 for no limit. The effective limit
     /// is the smaller of the two (the hard cap always applies).
     pub ssl_maxrecord: usize,
+    /// `unix` binds only: `bind <path> mode <mode>`, the UNIX socket file's permission bits
+    /// (octal), applied with `chmod` on the temporary name before the rename. `None` when the
+    /// bind sets none; accepted (and ignored) on inet binds, as in `HAProxy`.
+    pub unix_mode: Option<u32>,
+    /// `unix` binds only: `bind <path> uid <uid>` or `user <user>`, the UNIX socket file's
+    /// owner uid, applied with `chown`. `None` when the bind sets none.
+    pub unix_uid: Option<i32>,
+    /// `unix` binds only: `bind <path> gid <gid>` or `group <group>`, the UNIX socket
+    /// file's owner gid, applied with `chown`. `None` when the bind sets none.
+    pub unix_gid: Option<i32>,
 }
 
 impl BindConfig {
+    /// Effective UNIX socket ownership/permission settings: the bind's own `mode`/`uid`/`gid`
+    /// override the global `unix-bind` settings (`None` when neither sets them). Used at bind
+    /// time to decide the `chown`/`chmod` to apply on the socket file.
+    #[must_use]
+    pub fn effective_unix_opts(&self, global: Option<&GlobalSection>) -> (Option<u32>, Option<i32>, Option<i32>) {
+        (
+            self.unix_mode.or(global.and_then(|g| g.unix_bind.mode)),
+            self.unix_uid.or(global.and_then(|g| g.unix_bind.uid)),
+            self.unix_gid.or(global.and_then(|g| g.unix_bind.gid)),
+        )
+    }
+
     /// Effective client verification mode (`BindVerify::None` when unset).
     #[must_use]
     pub fn verify(&self) -> BindVerify {

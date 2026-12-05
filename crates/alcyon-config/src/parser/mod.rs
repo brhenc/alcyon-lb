@@ -643,7 +643,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     .as_ref()
                     .and_then(|g| g.cookielen)
                     .unwrap_or(crate::parser::logging::DEFAULT_COOKIE_LEN);
-                parse_section_directive(section, tokens, kw, (backends.as_slice(), listens.as_slice()), &mut current_email_alert, cookie_len)?;
+                parse_section_directive(section, tokens, kw, (backends.as_slice(), listens.as_slice()), &mut current_email_alert, cookie_len, global.as_ref().and_then(|g| g.unix_bind.prefix.as_deref()).unwrap_or(""))?;
                 if kw.text == "id" {
                     for (kind, name, id) in section.explicit_id() {
                         if let Some((_, okind, oname, oline)) = explicit_ids.iter().find(|e| e.0 == id) {
@@ -1542,12 +1542,13 @@ pub(crate) fn parse_section_directive(
     others: (&[BackendSection], &[ListenSection]),
     email_alert: &mut EmailAlert,
     cookie_len: usize,
+    prefix: &str,
 ) -> Result<(), ConfigError> {
     match section {
         CurrentSection::Global(g) => parse_global_directive(g, tokens, kw),
         CurrentSection::Defaults(d) => parse_defaults_directive(d, tokens, kw, email_alert),
-        CurrentSection::Listen(l) => parse_listen_directive(l, tokens, kw, others, cookie_len),
-        CurrentSection::Frontend(f) => parse_frontend_directive(f, tokens, kw, cookie_len),
+        CurrentSection::Listen(l) => parse_listen_directive(l, tokens, kw, others, cookie_len, prefix),
+        CurrentSection::Frontend(f) => parse_frontend_directive(f, tokens, kw, cookie_len, prefix),
         CurrentSection::Backend(b) => parse_backend_directive(b, tokens, kw, others, cookie_len),
         CurrentSection::Userlist(u) => parse_userlist_directive(u, tokens, kw),
         CurrentSection::Ring(r) => ring::parse_ring_directive(r, tokens, kw),

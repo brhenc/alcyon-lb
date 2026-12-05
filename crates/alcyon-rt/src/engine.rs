@@ -3624,17 +3624,26 @@ pub fn prebind_unix(config: &Config) -> io::Result<Vec<BindFailure>> {
                 b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0),
                 p_maxconn,
             );
-            let listener = match bind_or_adopt_unix(path, backlog, 0) {
+            // The bind's own `mode`/`uid`/`gid` override the global `unix-bind` settings.
+            let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());
+            let listener = match bind_or_adopt_unix(path, backlog, 0, mode, uid, gid) {
                 Ok(l) => l,
                 Err(e) => {
                     let why = e.to_string();
                     let why = why.split(" (os error").next().unwrap_or(&why);
+                    // A `chown`/`chmod` failure already carries the "cannot change UNIX socket
+                    // ownership" text (the caller adds the path); other failures are wrapped.
+                    let errmsg = if why.starts_with("cannot change UNIX socket ownership") {
+                        format!("{why} [{}]", path.display())
+                    } else {
+                        format!("cannot bind UNIX socket ({why}) [{}]", path.display())
+                    };
                     failures.push(BindFailure {
                         line: b.line,
                         proxy_type: ptype,
                         proxy: name.to_string(),
                         proto: "unix_stream",
-                        errmsg: format!("cannot bind UNIX socket ({why}) [{}]", path.display()),
+                        errmsg,
                     });
                     continue;
                 }
@@ -3655,24 +3664,38 @@ pub fn finish_prebind_unix() {
     }
 }
 
-fn bind_or_adopt_unix(path: &Path, backlog: i32, proxy: u32) -> io::Result<Listener> {
+fn bind_or_adopt_unix(
+    path: &Path,
+    backlog: i32,
+    proxy: u32,
+    mode: Option<u32>,
+    uid: Option<i32>,
+    gid: Option<i32>,
+) -> io::Result<Listener> {
     if let Some(fd) = crate::handover::take_inherited_unix(path) {
         match Listener::adopt_unix(fd, path, backlog, proxy) {
             Ok(l) => return Ok(l),
             Err(e) => crate::stderr_line!("[WARNING] {e}; binding a fresh UNIX socket instead"),
         }
     }
-    Listener::bind_unix(path, backlog, proxy)
+    Listener::bind_unix_with_opts(path, backlog, proxy, mode, uid, gid)
 }
 
-fn listeners_for_unix(path: &Path, proxy: u32, backlog: i32) -> io::Result<Listener> {
+fn listeners_for_unix(
+    path: &Path,
+    proxy: u32,
+    backlog: i32,
+    mode: Option<u32>,
+    uid: Option<i32>,
+    gid: Option<i32>,
+) -> io::Result<Listener> {
     if let Ok(map) = PREBOUND_UNIX.lock() {
         if let Some(fd) = map.get(path) {
             let dup = fd.try_clone()?;
             return Listener::adopt_unix(dup, path, backlog, proxy);
         }
     }
-    let listener = bind_or_adopt_unix(path, backlog, proxy)?;
+    let listener = bind_or_adopt_unix(path, backlog, proxy, mode, uid, gid)?;
     crate::handover::expose_unix(path, listener.borrowed_fd())?;
     Ok(listener)
 }
@@ -6070,6 +6093,9 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 tls_tickets: None,
                 no_alpn: false,
                 ssl_maxrecord: 0,
+                unix_mode: None,
+                unix_uid: None,
+                unix_gid: None,
             });
         }
     }
@@ -7414,6 +7440,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     tls_tickets: None,
                     no_alpn: false,
                     ssl_maxrecord: 0,
+                    unix_mode: None,
+                    unix_uid: None,
+                    unix_gid: None,
                 }]
             } else {
                 listen.binds.clone()
@@ -7426,8 +7455,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
                 let tls = bind_tls_for(&listen.name, b, &stores, config)?;
                 let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), listen.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), listen.maxconn);
+                // The bind's own `mode`/`uid`/`gid` override the global `unix-bind` settings.
+                let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());
                 let bound = if let Some(unix_path) = b.unix_path() {
-                    vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
+                    vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog, mode, uid, gid)?]
                 } else {
                     listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                 };
@@ -7478,8 +7509,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 } else {
                     let tls = bind_tls_for(&frontend.name, b, &stores, config)?;
                     let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), frontend.maxconn);
+                    // The bind's own `mode`/`uid`/`gid` override the global `unix-bind` settings.
+                    let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());
                     let bound = if let Some(unix_path) = b.unix_path() {
-                        vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog)?]
+                        vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog, mode, uid, gid)?]
                     } else {
                         listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                     };
@@ -24798,7 +24831,7 @@ mod inherited_socket_tests {
             crate::handover::Fetched { inet: Vec::new(), unix: vec![(path.clone(), fd)] },
             1,
         );
-        let got = listeners_for_unix(&path, 3, 128).expect("unix listener fallback");
+        let got = listeners_for_unix(&path, 3, 128, None, None, None).expect("unix listener fallback");
         assert!(got.is_unix());
         assert_eq!(got.unix_path(), Some(path.as_path()));
     }

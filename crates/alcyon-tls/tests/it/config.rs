@@ -46,6 +46,9 @@ fn default_bind() -> BindConfig {
         tls_tickets: None,
         no_alpn: false,
         ssl_maxrecord: 0,
+        unix_mode: None,
+        unix_uid: None,
+        unix_gid: None,
     }
 }
 
@@ -263,6 +266,9 @@ mod alpn {
             tls_tickets: None,
             no_alpn: false,
             ssl_maxrecord: 0,
+            unix_mode: None,
+            unix_uid: None,
+            unix_gid: None,
         }
     }
 
@@ -342,6 +348,9 @@ mod versions {
             tls_tickets: None,
             no_alpn: false,
             ssl_maxrecord: 0,
+            unix_mode: None,
+            unix_uid: None,
+            unix_gid: None,
         };
         (dir, b)
     }

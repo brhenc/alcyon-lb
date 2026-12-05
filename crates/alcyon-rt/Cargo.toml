@@ -21,7 +21,7 @@ alcyon-mmsg = { path = "../alcyon-mmsg" }
 alcyon-quic = { path = "../alcyon-quic" }
 alcyon-dns = { path = "../alcyon-dns" }
 ctrlc = "3.5.2"
-nix = { version = "0.31", default-features = false, features = ["net", "user"] }
+nix = { version = "0.31", default-features = false, features = ["net", "user", "fs"] }
 alcyon-regex = { workspace = true }
 signal-hook = "0.3"
 memchr = { workspace = true }
