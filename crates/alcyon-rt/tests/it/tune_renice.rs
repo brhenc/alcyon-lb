@@ -193,6 +193,14 @@ fn check_row(name: &str, global: &str, ops: &[(&str, i32)]) {
     );
 }
 
+/// A startup value below the current nice: an unprivileged user cannot lower it, so the
+/// binary warns "couldn't set the startup nice value to -1: Permission denied" (HAProxy
+/// 3.4.8 prints the same line) and runs at the nice it read back.
+#[test]
+fn n9() {
+    check_row("N9", "  tune.renice.startup -1\n", &[("startup", -1)]);
+}
+
 #[test]
 fn n0() {
     check_row("N0", "", &[]);

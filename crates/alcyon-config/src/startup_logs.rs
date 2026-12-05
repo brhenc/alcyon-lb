@@ -21,9 +21,9 @@ impl StartupLogs {
     /// Allocate the buffer. Returns `None` if the allocation fails, so the caller can skip
     /// recording the line instead of aborting. The global allocator aborts on OOM; under
     /// `-m` the process must still refuse cleanly (print its alert and exit), not crash.
-    fn try_new() -> Option<StartupLogs> {
+    fn try_new(size: usize) -> Option<StartupLogs> {
         let mut data = Vec::new();
-        if data.try_reserve_exact(STARTUP_LOG_SIZE).is_err() {
+        if data.try_reserve_exact(size).is_err() {
             return None;
         }
         Some(StartupLogs { data })
@@ -47,15 +47,21 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 pub fn push(line: &[u8]) {
     if !STARTED.load(Ordering::SeqCst) {
         let mut guard = STARTUP_LOGS.lock().unwrap();
-        if guard.is_none() {
-            match StartupLogs::try_new() {
-                Some(logs) => *guard = Some(logs),
-                None => return,
-            }
+        record(&mut guard, line, STARTUP_LOG_SIZE);
+    }
+}
+
+/// Record `line` in `slot`, allocating a buffer of `size` bytes on the first line. If that
+/// allocation fails the line is dropped and the next line tries again.
+fn record(slot: &mut Option<StartupLogs>, line: &[u8], size: usize) {
+    if slot.is_none() {
+        match StartupLogs::try_new(size) {
+            Some(logs) => *slot = Some(logs),
+            None => return,
         }
-        if let Some(logs) = guard.as_mut() {
-            logs.append(line);
-        }
+    }
+    if let Some(logs) = slot.as_mut() {
+        logs.append(line);
     }
 }
 
@@ -77,6 +83,18 @@ mod tests {
 
     fn contains(data: &[u8], needle: &[u8]) -> bool {
         data.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_failed_allocation_records_nothing_and_the_next_line_retries() {
+        // `usize::MAX` overflows the capacity check, so the reservation fails without
+        // touching the allocator -- the path taken when `-m` leaves no room for the buffer.
+        assert!(StartupLogs::try_new(usize::MAX).is_none());
+        let mut slot = None;
+        super::record(&mut slot, b"dropped\n", usize::MAX);
+        assert!(slot.is_none());
+        super::record(&mut slot, b"kept\n", STARTUP_LOG_SIZE);
+        assert_eq!(slot.as_ref().map(|s| s.data.as_slice()), Some(&b"kept\n"[..]));
     }
 
     #[test]
