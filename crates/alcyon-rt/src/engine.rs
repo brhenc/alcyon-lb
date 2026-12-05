@@ -6845,6 +6845,11 @@ impl Engine {
         config.global.as_ref().and_then(|g| g.ssl_server_verify) == Some(alcyon_config::SslVerify::None),
         Ordering::Relaxed,
     );
+    // `global pp2-never-send-local`: a health check on a `send-proxy-v2` server carries the
+    // `PROXY` command with its addresses instead of the address-less `LOCAL` command.
+    crate::check::set_pp2_never_send_local(
+        config.global.as_ref().is_some_and(|g| g.pp2_never_send_local),
+    );
     // Expressions and ACL files compiled for a previous configuration are not reused.
     alcyon_sample::expr::new_generation();
     // The clock of `lastchg` and `lastsess` (`show stat`) starts with the proxies.

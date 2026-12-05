@@ -1168,6 +1168,22 @@ pub(crate) fn parse_tcp_check_directive(
     }
 }
 
+/// The PROXY protocol header a check's connect sends (`init_srv_check`, src/check.c): for a
+/// server with neither a check port nor a check address, the server's `send-proxy` and
+/// `send-proxy-v2` turn the check's header on, in addition to `check-send-proxy`; the
+/// version is v2 only for a `send-proxy-v2` server.
+fn check_connect_send_proxy(server: &Server) -> CheckSendProxy {
+    let send = server.check_send_proxy
+        || (server.check_port.is_none()
+            && server.check_addr().is_none()
+            && (server.send_proxy || server.send_proxy_v2));
+    if send {
+        CheckSendProxy::version(server.send_proxy_v2)
+    } else {
+        CheckSendProxy::None
+    }
+}
+
 pub(crate) fn build_resolved_http_check(
     httpchk: Option<&HttpChkConfig>,
     http_checks: &[HttpCheckAction],
@@ -1199,7 +1215,7 @@ pub(crate) fn build_resolved_http_check(
             port: server.check_port,
             // The server's `check-send-proxy` applies only to the default (implicit)
             // connect; an explicit `http-check connect` has its own `send-proxy`.
-            send_proxy: server_send_proxy || server.check_send_proxy,
+            send_proxy: check_connect_send_proxy(server),
         });
     }
 
@@ -1303,7 +1319,11 @@ pub(crate) fn build_resolved_http_check(
                 steps.push(ResolvedHttpStep::Connect {
                     addr: *addr,
                     port: port.or(server.check_port),
-                    send_proxy: *sp || server_send_proxy,
+                    send_proxy: if *sp || server_send_proxy {
+                        CheckSendProxy::version(server.send_proxy_v2)
+                    } else {
+                        CheckSendProxy::None
+                    },
                 });
             }
             HttpCheckAction::Comment(c) => {
@@ -1372,7 +1392,7 @@ pub(crate) fn build_resolved_tcp_steps(
             port: server.check_port,
             // The server's `check-send-proxy` applies only to the default (implicit)
             // connect; an explicit `tcp-check connect` has its own `send-proxy`.
-            send_proxy: server.send_proxy || server.send_proxy_v2 || server.check_send_proxy,
+            send_proxy: check_connect_send_proxy(server),
             implicit: true,
             rule_port: None,
             comment: None,
@@ -1384,7 +1404,11 @@ pub(crate) fn build_resolved_tcp_steps(
             TcpCheckAction::Connect { port, send_proxy, comment } => {
                 steps.push(ResolvedTcpStep::Connect {
                     port: port.or(server.check_port),
-                    send_proxy: *send_proxy || server.send_proxy || server.send_proxy_v2,
+                    send_proxy: if *send_proxy || server.send_proxy || server.send_proxy_v2 {
+                        CheckSendProxy::version(server.send_proxy_v2)
+                    } else {
+                        CheckSendProxy::None
+                    },
                     implicit: false,
                     rule_port: *port,
                     comment: comment.clone(),
@@ -1528,9 +1552,10 @@ fn resolve_section_check_parts(
         let chk = build_resolved_http_check(httpchk, http_checks, server);
         ResolvedCheckConfig::Http(Box::new(chk))
     } else {
-        // A plain check: the PROXY protocol is sent only for `check-send-proxy`
-        // (the server's `send-proxy`/`send-proxy-v2` behavior is left untouched).
-        ResolvedCheckConfig::TcpConnect { send_proxy: server.check_send_proxy }
+        // A plain check: the PROXY protocol is sent for `check-send-proxy` and, when there
+        // is neither a check port nor a check address, for the server's `send-proxy` and
+        // `send-proxy-v2` (as in `init_srv_check`).
+        ResolvedCheckConfig::TcpConnect { send_proxy: check_connect_send_proxy(server) }
     }
 }
 

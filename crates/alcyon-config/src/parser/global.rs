@@ -1002,6 +1002,17 @@ pub(crate) fn parse_global_directive(
             global.no_strict_limits = true;
             Ok(())
         }
+        "pp2-never-send-local" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'pp2-never-send-local' cannot handle unexpected argument '{}'.", extra.text),
+                ));
+            }
+            global.pp2_never_send_local = true;
+            Ok(())
+        }
         "maxconn" => {
             if tokens.len() < 2 {
                 return Err(ConfigError::new(
