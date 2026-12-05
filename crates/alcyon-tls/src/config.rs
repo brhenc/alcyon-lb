@@ -370,6 +370,14 @@ impl BindPlan {
         for (certs, _, path) in &pairs {
             register_cert_file(path.clone(), certs.clone());
         }
+        // Complete the chain from `issuers-chain-path` (only when the PEM carries no chain of
+        // its own) and drop self-issued CAs (`ssl-skip-self-issued-ca`). The issuer directory is
+        // read here, once, and the result is baked into the certificate vectors, so nothing runs
+        // per handshake.
+        let issuer_index = bind.issuers_chain_path.as_deref().map(|p| load_issuer_index(std::path::Path::new(p)));
+        for (certs, _, _) in &mut pairs {
+            finish_chain(certs, &issuer_index, bind.skip_self_issued_ca);
+        }
         Ok(Self {
             alpn: supported.iter().map(|s| s.as_bytes().to_vec()).collect(),
             pairs,
@@ -808,6 +816,161 @@ pub fn extract_subject_cn(der: &[u8]) -> Option<String> {
         }
     }
     cn
+}
+
+/// id-ce-subjectKeyIdentifier, 2.5.29.14.
+const OID_SUBJECT_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x0e];
+
+/// id-ce-authorityKeyIdentifier, 2.5.29.35.
+const OID_AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x23];
+
+/// The `extnValue` (the OCTET STRING contents) of the extension with the given OID, if present.
+///
+/// The structure is walked (not searched for the OID bytes) for the same reason `extract_dns_sans`
+/// does: the OID could otherwise fall inside a public key or signature and be parsed out of
+/// context.
+fn extract_ext<'a>(der: &'a [u8], oid: &[u8]) -> Option<&'a [u8]> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let mut cert = Der::new(der).child()?;
+    // TBSCertificate ::= SEQUENCE { [0] version, ..., [3] EXPLICIT extensions OPTIONAL }
+    let mut tbs = cert.child()?;
+    let mut extensions = None;
+    while !tbs.is_empty() {
+        let el = tbs.tlv()?;
+        if el.tag == 0xA3 {
+            extensions = Some(Der::new(el.value));
+            break;
+        }
+    }
+    let mut seq = extensions?.child()?; // Extensions ::= SEQUENCE OF Extension
+    while !seq.is_empty() {
+        let Some(ext) = seq.tlv() else { break };
+        let mut ext = Der::new(ext.value);
+        let Some(oid_tlv) = ext.tlv() else { continue };
+        if oid_tlv.tag != 0x06 || oid_tlv.value != oid {
+            continue;
+        }
+        // `critical` is optional and defaults to false: step past it if present.
+        let Some(mut next) = ext.tlv() else { continue };
+        if next.tag == 0x01 { next = ext.tlv()?; }
+        if next.tag != 0x04 { continue; }
+        return Some(next.value);
+    }
+    None
+}
+
+/// The Subject Key Identifier of a certificate (the SKI bytes), if present.
+fn extract_ski(der: &[u8]) -> Option<Vec<u8>> {
+    // SubjectKeyIdentifier ::= OCTET STRING, so the extnValue wraps one more OCTET STRING.
+    let ext = extract_ext(der, OID_SUBJECT_KEY_IDENTIFIER)?;
+    let mut d = Der::new(ext);
+    let Some(el) = d.tlv() else { return None };
+    (el.tag == 0x04).then(|| el.value.to_vec())
+}
+
+/// The Authority Key Identifier of a certificate (its `keyIdentifier` bytes), if present.
+fn extract_aki_keyid(der: &[u8]) -> Option<Vec<u8>> {
+    // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] OCTET STRING, ... }
+    let ext = extract_ext(der, OID_AUTHORITY_KEY_IDENTIFIER)?;
+    let mut seq = Der::new(ext).child()?;
+    let Some(el) = seq.tlv() else { return None };
+    (el.tag == 0x80).then(|| el.value.to_vec())
+}
+
+/// The raw DER of a certificate's subject or issuer `Name`, for byte comparison.
+fn extract_name(der: &[u8], subject: bool) -> Option<Vec<u8>> {
+    let mut cert = Der::new(der).child()?;
+    let mut tbs = cert.child()?;
+    // TBSCertificate fields after the optional [0] version:
+    // 0=serialNumber, 1=signature, 2=issuer, 3=validity, 4=subject.
+    let first_el = tbs.tlv()?;
+    if first_el.tag == 0xA0 {
+        let _serial = tbs.tlv()?; // serialNumber
+    }
+    let _signature = tbs.tlv()?;
+    let name = if subject {
+        let _issuer = tbs.tlv()?;
+        let _validity = tbs.tlv()?;
+        tbs.tlv()? // subject
+    } else {
+        tbs.tlv()? // issuer
+    };
+    (name.tag == 0x30).then(|| name.value.to_vec())
+}
+
+/// A certificate whose subject is its own issuer (a self-issued root).
+fn is_self_issued(der: &[u8]) -> bool {
+    extract_name(der, true)
+        .zip(extract_name(der, false))
+        .map(|(subject, issuer)| subject == issuer)
+        .unwrap_or(false)
+}
+
+/// An issuer directory loaded once at start: each file's whole chain, indexed by the Subject Key
+/// Identifier of its first certificate.
+struct IssuerIndex {
+    by_ski: std::collections::HashMap<Vec<u8>, Vec<CertificateDer<'static>>>,
+}
+
+/// Read the issuer directory: every file's whole chain, indexed by the SKI of its first
+/// certificate. A file without a Subject Key Identifier is skipped with a warning, as `HAProxy`
+/// does, and does not complete any chain.
+fn load_issuer_index(path: &std::path::Path) -> IssuerIndex {
+    let mut by_ski = std::collections::HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let entry_path = entry.path();
+            if !entry_path.is_file() { continue; }
+            let Ok(file) = std::fs::File::open(&entry_path) else { continue };
+            let mut reader = std::io::BufReader::new(file);
+            let mut certs = Vec::new();
+            for item in rustls_pemfile::read_all(&mut reader) {
+                if let Ok(rustls_pemfile::Item::X509Certificate(cert)) = item {
+                    certs.push(cert);
+                }
+            }
+            if certs.is_empty() { continue; }
+            match extract_ski(certs[0].as_ref()) {
+                Some(ski) => { by_ski.insert(ski, certs); }
+                None => alcyon_config::stderr_line!(
+                    "unable to load issuers-chain {} : SubjectKeyIdentifier not found.",
+                    entry_path.display()
+                ),
+            }
+        }
+    }
+    IssuerIndex { by_ski }
+}
+
+/// Complete a single-certificate (leaf-only) chain from the issuer directory, and drop any
+/// self-issued certificates. Called once at load time; the result is baked into the certificate
+/// vector so nothing runs per handshake.
+fn finish_chain(
+    certs: &mut Vec<CertificateDer<'static>>,
+    index: &Option<IssuerIndex>,
+    skip_self_issued_ca: bool,
+) {
+    if let Some(index) = index {
+        if certs.len() == 1 {
+            let leaf = &certs[0];
+            if let Some(aki) = extract_aki_keyid(leaf.as_ref()) {
+                if let Some(issuer_chain) = index.by_ski.get(&aki) {
+                    // `X509_check_issued`: the issuer's subject must equal the leaf's issuer.
+                    if let Some(issuer_subject) = extract_name(issuer_chain[0].as_ref(), true) {
+                        if let Some(leaf_issuer) = extract_name(leaf.as_ref(), false) {
+                            if leaf_issuer == issuer_subject {
+                                certs.extend(issuer_chain.iter().cloned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if skip_self_issued_ca {
+        certs.retain(|c| !is_self_issued(c.as_ref()));
+    }
 }
 
 #[cfg(test)]

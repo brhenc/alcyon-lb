@@ -498,6 +498,12 @@ pub struct BindConfig {
     pub quic: bool,
     pub ssl: bool,
     pub crt: Vec<String>,
+    /// Global `issuers-chain-path <dir>` (carried over at load): the directory of issuer
+    /// certificates used to complete this bind's chain when a `crt` file carries no chain.
+    pub issuers_chain_path: Option<String>,
+    /// Global `ssl-skip-self-issued-ca` (carried over at load): do not send the self-issued
+    /// certificates of this bind's chain.
+    pub skip_self_issued_ca: bool,
     pub alpn: Vec<String>,
     pub proto: Option<String>,
     pub accept_proxy: bool,

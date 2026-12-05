@@ -1220,6 +1220,8 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
         quic: first.quic,
         ssl: false,
         crt: Vec::new(),
+        issuers_chain_path: None,
+        skip_self_issued_ca: false,
         alpn: Vec::new(),
         proto: None,
         accept_proxy: false,

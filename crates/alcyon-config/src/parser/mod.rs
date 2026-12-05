@@ -720,6 +720,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     if let Some(g) = global.as_ref() {
         apply_ssl_default_versions(g, &mut listens, &mut frontends, &mut backends)?;
         apply_ssl_maxrecord(g, &mut listens, &mut frontends, &mut backends);
+        apply_issuer_chain_globals(g, &mut listens, &mut frontends);
     }
 
     stick::allocate_server_id(&mut listens, &mut frontends, &mut backends);
@@ -1390,6 +1391,16 @@ fn apply_ssl_maxrecord(
     let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
     for ssl in servers.filter_map(|s| s.ssl.as_mut()) {
         ssl.maxrecord = limit;
+/// Global `issuers-chain-path` / `ssl-skip-self-issued-ca`: the certificate-chain options every
+/// `bind` gets (the keywords may come after the bind lines, so this is done once the whole file
+/// is read).
+fn apply_issuer_chain_globals(global: &GlobalSection, listens: &mut [ListenSection], frontends: &mut [FrontendSection]) {
+    let issuers_chain_path = global.issuers_chain_path.as_deref();
+    let skip_self_issued_ca = global.skip_self_issued_ca;
+    let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
+    for bind in binds {
+        bind.issuers_chain_path = issuers_chain_path.map(String::from);
+        bind.skip_self_issued_ca = skip_self_issued_ca;
     }
 }
 
