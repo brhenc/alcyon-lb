@@ -20,6 +20,14 @@ pub enum TcpReqConnAction {
     SetDst { expr: String },
     SetSrcPort { expr: String },
     SetDstPort { expr: String },
+    /// `set-fc-tos <n|expr>`: the client connection's `IP_TOS`, as `HttpReqAction::SetFcTos`.
+    SetFcTos { expr: String },
+    /// `set-fc-mark <n|expr>`: the client connection's `SO_MARK`, as `HttpReqAction::SetFcMark`.
+    SetFcMark { expr: String },
+    /// `set-tos <n|expr>`: deprecated alias for `set-fc-tos`.
+    SetTos { expr: String },
+    /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
+    SetMark { expr: String },
     DoLog,
     /// `expect-proxy layer4`: a PROXY header is expected on the connections the rule matches.
     ExpectProxy,
@@ -48,6 +56,14 @@ pub enum TcpReqSessionAction {
     SetDst { expr: String },
     SetSrcPort { expr: String },
     SetDstPort { expr: String },
+    /// `set-fc-tos <n|expr>`: the client connection's `IP_TOS`, as `HttpReqAction::SetFcTos`.
+    SetFcTos { expr: String },
+    /// `set-fc-mark <n|expr>`: the client connection's `SO_MARK`, as `HttpReqAction::SetFcMark`.
+    SetFcMark { expr: String },
+    /// `set-tos <n|expr>`: deprecated alias for `set-fc-tos`.
+    SetTos { expr: String },
+    /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
+    SetMark { expr: String },
     /// `capture <sample> len <n>`: the sample, cut at `len`, in a slot of its own in the
     /// request captures of the proxy holding the rule. `id` is that slot, assigned when the
     /// proxy is built (`None` until then); a stream whose frontend is another proxy ignores it.
@@ -91,6 +107,18 @@ pub enum TcpReqContentAction {
     SetDst { expr: String },
     SetSrcPort { expr: String },
     SetDstPort { expr: String },
+    /// `set-fc-tos <n|expr>`: the client connection's `IP_TOS`, as `HttpReqAction::SetFcTos`.
+    SetFcTos { expr: String },
+    /// `set-fc-mark <n|expr>`: the client connection's `SO_MARK`, as `HttpReqAction::SetFcMark`.
+    SetFcMark { expr: String },
+    /// `set-tos <n|expr>`: deprecated alias for `set-fc-tos`.
+    SetTos { expr: String },
+    /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
+    SetMark { expr: String },
+    /// `set-bc-tos <n|expr>`: the server connection's `IP_TOS`, as `HttpReqAction::SetBcTos`.
+    SetBcTos { expr: String },
+    /// `set-bc-mark <n|expr>`: the server connection's `SO_MARK`, as `HttpReqAction::SetBcMark`.
+    SetBcMark { expr: String },
     /// `capture <sample> len <n>`: the sample, cut at `len`, in a slot of its own in the
     /// request captures of the proxy holding the rule. `id` is that slot, assigned when the
     /// proxy is built (`None` until then); a stream whose frontend is another proxy ignores it.
@@ -134,6 +162,14 @@ pub enum TcpResAction {
     /// `set-log-level <level>|silent`: the stream's log level from the next line on, as
     /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name.
     SetLogLevel(i8),
+    /// `set-fc-tos <n|expr>`: the client connection's `IP_TOS`, as `HttpReqAction::SetFcTos`.
+    SetFcTos { expr: String },
+    /// `set-fc-mark <n|expr>`: the client connection's `SO_MARK`, as `HttpReqAction::SetFcMark`.
+    SetFcMark { expr: String },
+    /// `set-tos <n|expr>`: deprecated alias for `set-fc-tos`.
+    SetTos { expr: String },
+    /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
+    SetMark { expr: String },
     /// Send the stream's line for the `tcp-res-cont` step.
     DoLog,
     ScIncGpc0 { sc: u8 },

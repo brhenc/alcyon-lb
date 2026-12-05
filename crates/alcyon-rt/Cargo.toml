@@ -13,6 +13,7 @@ alcyon-config = { path = "../alcyon-config" }
 alcyon-sample = { path = "../alcyon-sample" }
 alcyon-tls = { path = "../alcyon-tls" }
 alcyon-alloc = { workspace = true }
+alcyon-sock-opts = { path = "../alcyon-sock-opts" }
 rustls24 = { workspace = true }
 rustls24-ring = { workspace = true }
 alcyon-stick-table = { path = "../alcyon-stick-table" }
@@ -22,6 +23,7 @@ alcyon-quic = { path = "../alcyon-quic" }
 alcyon-dns = { path = "../alcyon-dns" }
 ctrlc = "3.5.2"
 nix = { version = "0.31", default-features = false, features = ["net", "user"] }
+libc = "0.2"
 alcyon-regex = { workspace = true }
 signal-hook = "0.3"
 memchr = { workspace = true }
@@ -35,6 +37,7 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = "3"
 # The TLS test clients (T461: no rustls 0.23 in the binary any more).
 rustls = { workspace = true }

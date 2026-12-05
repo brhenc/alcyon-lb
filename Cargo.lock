@@ -159,9 +159,11 @@ dependencies = [
  "alcyon-regex",
  "alcyon-sample",
  "alcyon-sched",
+ "alcyon-sock-opts",
  "alcyon-stick-table",
  "alcyon-tls",
  "ctrlc",
+ "libc",
  "memchr",
  "nix",
  "quinn-proto",
@@ -204,6 +206,13 @@ dependencies = [
  "alcyon-alloc",
  "ebtree",
  "proptest",
+]
+
+[[package]]
+name = "alcyon-sock-opts"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
