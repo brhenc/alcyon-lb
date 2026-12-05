@@ -501,6 +501,7 @@ mod srv_weights;
 mod ssl_bases;
 mod ssl_capture;
 mod ssl_capture_table;
+mod ssl_chain_keywords;
 mod ssl_fetches;
 mod startup_scaling;
 mod stat_econ;

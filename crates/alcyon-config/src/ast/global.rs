@@ -451,6 +451,12 @@ pub struct GlobalSection {
     pub crt_base: Option<String>,
     /// `ca-base <dir>`: where a relative `ca-file` / `crl-file` path of a `server` is read.
     pub ca_base: Option<String>,
+    /// `issuers-chain-path <dir>`: the directory of issuer certificates used to complete the
+    /// chain of a `bind ... ssl crt` file that carries no chain (indexed by Subject Key
+    /// Identifier, as in `HAProxy`).
+    pub issuers_chain_path: Option<String>,
+    /// `ssl-skip-self-issued-ca`: do not send the self-issued certificates of the chain.
+    pub skip_self_issued_ca: bool,
     /// `ssl-server-verify`: the `verify` of a `server` line that does not say; `None` is
     /// the keyword absent, which is `required`.
     pub ssl_server_verify: Option<crate::SslVerify>,

@@ -1360,6 +1360,47 @@ pub(crate) fn parse_global_directive(
             *slot = Some(dir.text.clone());
             Ok(())
         }
+        "issuers-chain-path" => {
+            let Some(dir) = tokens.get(1) else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "global statement 'issuers-chain-path' expects a directory path as an argument.",
+                ));
+            };
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(
+                    extra.line,
+                    extra.col,
+                    format!("'issuers-chain-path' cannot handle unexpected argument '{}'.", extra.text),
+                ));
+            }
+            // `HAProxy` stats the path at start: a missing path is the same error as a missing
+            // argument, an existing non-directory is a different one.
+            match std::fs::metadata(dir.text.as_str()) {
+                Ok(m) if !m.is_dir() => return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!(
+                        "global statement 'issuers-chain-path': {} is not a directory.",
+                        dir.text
+                    ),
+                )),
+                Ok(_) => {}
+                Err(_) => return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "global statement 'issuers-chain-path' expects a directory path as an argument.",
+                )),
+            }
+            // Re-specifying overwrites the previous value, as `HAProxy` does.
+            global.issuers_chain_path = Some(dir.text.clone());
+            Ok(())
+        }
+        "ssl-skip-self-issued-ca" => {
+            global.skip_self_issued_ca = true;
+            Ok(())
+        }
         "set-var" => {
             if tokens.len() >= 3 {
                 let var_name = tokens[1].text.clone();

@@ -72,6 +72,8 @@ fn test_sni_multi_cert_dispatch() {
         quic: false,
         ssl: true,
         crt,
+        issuers_chain_path: None,
+        skip_self_issued_ca: false,
         alpn: vec![],
         proto: None,
         accept_proxy: false,
