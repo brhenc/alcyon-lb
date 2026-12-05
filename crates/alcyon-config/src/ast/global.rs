@@ -456,6 +456,10 @@ pub struct GlobalSection {
     pub ssl_server_verify: Option<crate::SslVerify>,
     /// Global log tag (`log-tag`). Defaults to "haproxy".
     pub log_tag: Option<std::sync::Arc<str>>,
+    /// `log-send-hostname [<name>]`: the hostname field of the syslog header, as written.
+    /// `None` is the keyword absent; an empty string is the keyword with no argument, and
+    /// the system's hostname is used then (the engine resolves it, as `%H` does).
+    pub log_send_hostname: Option<String>,
     /// `no-memory-trimming`: never call the allocator's `malloc_trim`.
     pub no_memory_trimming: bool,
 }

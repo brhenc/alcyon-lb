@@ -43,6 +43,23 @@ pub(crate) fn parse_global_directive(
             global.log_tag = Some(parse_log_tag(tokens, kw)?);
             Ok(())
         }
+        "log-send-hostname" => {
+            // `HAProxy` keeps the first line and warns on the second (`cfgparse-global.c`);
+            // without a name the system's hostname goes in the header, which the engine
+            // resolves.
+            if global.log_send_hostname.is_some() {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: format!("'{}' already specified. Continuing.", kw.text),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
+            }
+            let name = tokens.get(1).map(|t| t.text.as_str()).filter(|t| !t.is_empty()).unwrap_or("");
+            global.log_send_hostname = Some(name.to_string());
+            Ok(())
+        }
         "stats" => {
             // `HAProxy`'s texts (`cli_parse_global`, src/cli.c): until this arm existed the
             // line was accepted and dropped, and every CLI connection kept 60 s (T226).

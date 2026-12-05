@@ -3024,6 +3024,10 @@ pub struct Engine {
     defaults_sections: Arc<[alcyon_config::DefaultsSection]>,
     /// Value for the syslog TAG field. `HAProxy` uses the program name.
     log_tag: String,
+    /// The hostname field of the syslog header (`log-send-hostname`): the given name, or
+    /// the system's hostname when the keyword has no argument; empty when the keyword is
+    /// absent. Fixed at load; the header is built with it, never re-read.
+    log_send_hostname: String,
     /// Global `tune.bufsize` value, stored per-engine to avoid races in tests that run
     /// multiple engines in the same process against the global `BUFSIZE_STANDARD` atomic.
     global_bufsize: usize,
@@ -5090,6 +5094,8 @@ struct LogEmit<'a> {
     tag: &'a str,
     pid: u32,
     any_connect: bool,
+    /// The hostname field of the syslog header (`log-send-hostname`); empty when unset.
+    hostname: &'a str,
 }
 
 fn target_admits(
@@ -5124,9 +5130,8 @@ fn send_log_targets(
         }
         // Discarded deliberately: syslog over UDP is fire-and-forget, and a
         // collector that is down must not slow or fail the data path.
-        // No hostname in the header: `HAProxy` sends one only with
-        // `log-send-hostname`, which Alcyon does not have.
-        let _ = target.send_sd(level, tag, "", sd, msg);
+        // The hostname field: `log-send-hostname`, empty when the keyword is unset.
+        let _ = target.send_sd(level, tag, emit.hostname, sd, msg);
     }
 }
 
@@ -5363,7 +5368,7 @@ fn send_stream_log_profiled_ctx(
             crate::syslog::StepResolution::Drop => {}
             crate::syslog::StepResolution::Normal => {
                 if !msg.is_empty() {
-                    let _ = target.send_sd(level, tag, "", sd, msg);
+                    let _ = target.send_sd(level, tag, emit.hostname, sd, msg);
                 }
             }
             crate::syslog::StepResolution::Override { format, sd: psd } => {
@@ -5372,7 +5377,7 @@ fn send_stream_log_profiled_ctx(
                 if !msg_bytes.is_empty() {
                     let psd_buf = psd.map(|f| f.render_line(data, sample_registry(), sc));
                     let sd_bytes = psd_buf.as_deref().unwrap_or(sd);
-                    let _ = target.send_sd(level, tag, "", sd_bytes, msg_bytes);
+                    let _ = target.send_sd(level, tag, emit.hostname, sd_bytes, msg_bytes);
                     if let Some(b) = psd_buf { crate::logfmt::recycle_line(b); }
                 }
                 if let Some(b) = pmsg {
@@ -7456,6 +7461,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 Arc::from([])
             },
             log_tag: syslog_tag(config.global.as_ref().and_then(|g| g.log_tag.as_deref()).unwrap_or("haproxy")).to_string(),
+            log_send_hostname: config
+                .global
+                .as_ref()
+                .and_then(|g| g.log_send_hostname.as_deref())
+                .map_or_else(String::new, |h| if h.is_empty() { log_hostname().to_string() } else { h.to_string() }),
             global_bufsize: bufsize,
             ssl_capture_size: config.global.as_ref().map_or(0, |g| g.tune_ssl_capture_buffer_size),
             ssl_ja4_spec: config.global.as_ref().is_some_and(|g| g.alcyon_ja4_compat_spec),
@@ -8057,7 +8067,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 let ql = &mut self.quic_listeners[q_idx];
                 let (peer, local) = (ql.peer_of(conn), ql.addr());
                 let mut tracked: [Option<(usize, StickKey)>; 3] = [None, None, None];
-                let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log };
+                let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
                 let step_emit = self.any_step_log.then_some(&emit_val);
                 let admitted = match eval_tcp_req_conn_rules(&self.proxies[proxy_idx], &self.proxies, sample_registry(), Some(peer), Some(local), None, Some(&mut tracked), step_emit, None) {
                     ConnEvalOutcome::Accept(c, s, fs, fd, _, _) => Some((c, s, fs, fd)),
@@ -8615,7 +8625,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
 
         let mut timer_updates = std::mem::take(&mut self.timer_updates);
         timer_updates.clear();
-        let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid, any_connect: self.any_connect_log };
+        let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
         let step_emit = self.any_step_log.then_some(&emit_val);
 
         let mut dispatcher = EngineDispatcher {
@@ -8645,6 +8655,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             log_targets: &self.log_targets,
             defaults_sections: &self.defaults_sections,
             log_tag: &self.log_tag,
+            log_send_hostname: &self.log_send_hostname,
             step_emit,
             any_connect_log: self.any_connect_log,
             any_log_profile: self.any_log_profile,
@@ -9271,7 +9282,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 self.proxies[proxy_idx].li_counters(luid).map(|li| li.cum_conn.fetch_add(1, Ordering::Relaxed));
             }
             // 2. `tcp-request connection` rules, `track-sc*` among them, in rule order.
-            let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log };
+            let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
             let step_emit = self.any_step_log.then_some(&emit_val);
             let client_fd = (!UNIX).then(|| cli_fd.as_raw_fd());
             let (client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip) = match eval_tcp_req_conn_rules(
@@ -11097,7 +11108,7 @@ fn register_new_session(
             .is_some_and(|l| l.tcp_save_syn != 0))
         .then(|| crate::raw::saved_syn(cli_fd.as_fd()))
         .flatten();
-    let emit_val = LogEmit { targets: &engine.log_targets, tag: &engine.log_tag, pid: engine.pid, any_connect: engine.any_connect_log };
+    let emit_val = LogEmit { targets: &engine.log_targets, tag: &engine.log_tag, pid: engine.pid, any_connect: engine.any_connect_log, hostname: &engine.log_send_hostname };
     let step_emit = engine.any_step_log.then_some(&emit_val);
     let Some((mut sess, target_addr, srv_raw_fd)) = init_client_session(
         &mut engine.proxies,
@@ -12001,6 +12012,7 @@ struct EngineDispatcher<'a> {
     log_targets: &'a [SyslogTarget],
     defaults_sections: &'a [alcyon_config::DefaultsSection],
     log_tag: &'a str,
+    log_send_hostname: &'a str,
     step_emit: Option<&'a LogEmit<'a>>,
     any_connect_log: bool,
     any_log_profile: bool,
@@ -19682,7 +19694,7 @@ impl EngineDispatcher<'_> {
         let Some(proxy) = self.proxies.get(proxy_idx) else {
             return;
         };
-        let emit = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: false };
+        let emit = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: false, hostname: &self.log_send_hostname };
         send_log_targets(proxy, emit, level, sd, msg);
     }
 
@@ -19710,7 +19722,7 @@ impl EngineDispatcher<'_> {
         } else {
             entry.map_or(alcyon_config::ast::logging::LogProfileStepKind::Close, |e| stream_log_origin(e, e.log_err))
         };
-        let emit = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: false };
+        let emit = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: false, hostname: &self.log_send_hostname };
         send_entry_log_profiled(self.proxies, emit, proxy_idx, origin, level, line, sd, entry);
     }
 
