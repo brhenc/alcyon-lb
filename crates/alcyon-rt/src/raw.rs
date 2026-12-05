@@ -212,7 +212,7 @@ pub fn from_any(a: &SocketAddrAny) -> Option<SocketAddr> {
 /// # Errors
 /// Returns an error if socket creation fails or if `connect` fails immediately with an error other than `EINPROGRESS`.
 pub fn connect(addr: SocketAddr) -> io::Result<(OwnedFd, bool)> {
-    connect_opts(addr, false, None)
+    connect_opts(addr, false, None, None, None)
 }
 
 /// [`connect`], with TCP Fast Open when `tfo` (server `tfo`): `TCP_FASTOPEN_CONNECT`, which
@@ -224,7 +224,13 @@ pub fn connect(addr: SocketAddr) -> io::Result<(OwnedFd, bool)> {
 ///
 /// # Errors
 /// As [`connect`].
-pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>) -> io::Result<(OwnedFd, bool)> {
+pub fn connect_opts(
+    addr: SocketAddr,
+    tfo: bool,
+    md5sig: Option<&[u8]>,
+    cc: Option<&str>,
+    tcp_ut: Option<u32>,
+) -> io::Result<(OwnedFd, bool)> {
     let family = match addr {
         SocketAddr::V4(_) => AddressFamily::INET,
         SocketAddr::V6(_) => AddressFamily::INET6,
@@ -250,6 +256,16 @@ pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>) -> io::R
         // Not best effort: `HAProxy` fails the connection when the kernel refuses the
         // key (`proto_tcp.c`, `SF_ERR_SRVCL`), so the error is reported, not dropped.
         alcyon_mmsg::set_tcp_md5sig(fd.as_fd(), addr, key)?;
+    }
+    if let Some(name) = cc {
+        // Best effort, like `HAProxy` (`proto_tcp.c`): the kernel checks the algorithm at
+        // connect time and refuses a name it does not allow; the connection is still made
+        // with the default and no line is logged per connection.
+        let _ = net::sockopt::set_tcp_congestion(&fd, name);
+    }
+    if let Some(ms) = tcp_ut {
+        // Best effort, like `HAProxy` (`proto_tcp.c`): a refused user timeout is minor.
+        let _ = net::sockopt::set_tcp_user_timeout(&fd, ms);
     }
 
     let any = to_any(addr);

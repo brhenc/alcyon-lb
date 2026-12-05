@@ -177,6 +177,18 @@ struct ServerCells {
     /// [`ServerArrays`]) because `ServerArrays` sits inline in `Proxy`, whose size is
     /// bounded in `struct_sizes.rs`.
     md5sig: Option<Box<[Option<Arc<str>>]>>,
+    /// Each server's `cc <algo>`, in `base` order: the TCP congestion control algorithm set
+    /// on the outgoing socket before `connect` (`setsockopt` `TCP_CONGESTION`). Built once at
+    /// load and read plain; absent when no server of the backend has one, so a backend without
+    /// one allocates nothing here (no per-connection `setsockopt`). Like `md5sig`, lives in
+    /// the `Arc`'d cells, not in [`ServerArrays`].
+    cc: Option<Box<[Option<Arc<str>>]>>,
+    /// Each server's `tcp-ut <delay>`, in `base` order: the TCP user timeout, in ms, set on
+    /// the outgoing socket before `connect` (`setsockopt` `TCP_USER_TIMEOUT`). Built once at
+    /// load and read plain; absent when no server of the backend has one, so a backend without
+    /// one allocates nothing here (no per-connection `setsockopt`). Like `md5sig`, lives in
+    /// the `Arc`'d cells, not in [`ServerArrays`].
+    tcp_ut: Option<Box<[Option<u32>]>>,
     /// Each server's `redir <prefix>`, in `base` order: `GET`/`HEAD` requests to such a
     /// server are a `302` to `<prefix><path>`, the server never contacted. Built once at
     /// load and read plain; absent when no server of the backend has a prefix, so a backend
@@ -497,6 +509,28 @@ impl ServerArrays {
             }
             keys.into_boxed_slice()
         });
+        // Each server's `cc` algorithm, in `base` order; `None` when no server has one.
+        // `extras.cc` is sparse (server index, algorithm), as `md5sig` above is.
+        let cc = (!extras.cc.is_empty()).then(|| {
+            let mut algos = vec![None; n];
+            for &(i, ref algo) in &extras.cc {
+                if let Some(slot) = algos.get_mut(i as usize) {
+                    *slot = Some(Arc::from(algo.as_ref()));
+                }
+            }
+            algos.into_boxed_slice()
+        });
+        // Each server's `tcp-ut`, in `base` order; `None` when no server has one.
+        // `extras.tcp_ut` is sparse (server index, ms), as `md5sig` above is.
+        let tcp_ut = (!extras.tcp_ut.is_empty()).then(|| {
+            let mut uts = vec![None; n];
+            for &(i, ms) in &extras.tcp_ut {
+                if let Some(slot) = uts.get_mut(i as usize) {
+                    *slot = Some(ms);
+                }
+            }
+            uts.into_boxed_slice()
+        });
         let queue_max = extras.maxqueue.iter().any(|&(_, m)| m > 0).then(|| {
             let max: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
             for &(i, m) in &extras.maxqueue {
@@ -543,6 +577,8 @@ impl ServerArrays {
             cells: Arc::new(ServerCells {
                 base,
                 md5sig,
+                cc,
+                tcp_ut,
                 redir,
                 marked,
                 queue_max: queue_max.map(OnceLock::from).unwrap_or_default(),
@@ -1773,6 +1809,42 @@ impl<'a> ServerSet<'a> {
             .as_ref()
             .and_then(|v| v.get(i))
             .and_then(Option::as_deref)
+    }
+
+    /// Slot `i`'s server's `cc` algorithm, set on the outgoing socket before `connect`;
+    /// `None` for a server without one (and for a backend whose servers have none, where
+    /// the lookup touches only the empty `Option`). By slot, not by address: two servers
+    /// may share an address with different algorithms, the `use-server` case, and only the
+    /// picked server's slot says which algorithm is its own.
+    #[must_use]
+    pub fn cc_at(&self, i: usize) -> Option<&str> {
+        if matches!(self.0.ids.srv.slot_names.get(i), Some(Some(SlotName::Custom { .. }))) {
+            return None;
+        }
+        self.0
+            .srv
+            .cells
+            .cc
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(Option::as_deref)
+    }
+
+    /// Slot `i`'s server's `tcp-ut`, in ms, set on the outgoing socket before `connect`;
+    /// `None` for a server without one (and for a backend whose servers have none, where
+    /// the lookup touches only the empty `Option`). By slot, not by address, as `md5sig_at`.
+    #[must_use]
+    pub fn tcp_ut_at(&self, i: usize) -> Option<u32> {
+        if matches!(self.0.ids.srv.slot_names.get(i), Some(Some(SlotName::Custom { .. }))) {
+            return None;
+        }
+        self.0
+            .srv
+            .cells
+            .tcp_ut
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(|o| *o)
     }
 
     /// The server in slot `i`; `None` when there is no such slot or it is empty.

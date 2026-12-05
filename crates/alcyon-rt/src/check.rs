@@ -3534,7 +3534,15 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
         c.target = addr;
         c.proxy_addr
     });
-    let (sock, mut immediate) = crate::socks4::connect_opts(addr, proxy, false, None)?;
+    let srv = proxies.get(check.proxy()).map(|p| p.srv_set());
+    let (sock, mut immediate) = crate::socks4::connect_opts(
+        addr,
+        proxy,
+        false,
+        None,
+        srv.as_ref().and_then(|s| s.cc_at(check.server())),
+        srv.as_ref().and_then(|s| s.tcp_ut_at(check.server())),
+    )?;
     if check.run.socks4.is_some() {
         immediate = false;
     }

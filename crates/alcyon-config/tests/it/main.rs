@@ -81,6 +81,7 @@ mod resolvers_config;
 mod ring_sections;
 mod sc_set_gpt0_default;
 mod sc_value_missing;
+mod server_cc_tcp_ut;
 mod server_keywords;
 mod server_state_file;
 mod server_tls;

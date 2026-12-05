@@ -130,6 +130,10 @@ pub struct DefaultServerConfig {
     pub backup: bool,
     /// `tfo` / `no-tfo`: TCP Fast Open on the connection to the server.
     pub tfo: bool,
+    /// `cc <algo>`: the TCP congestion control algorithm, inherited by the backend's servers.
+    /// The `tcp-ut` of a `default-server` line is accepted but dropped (it carries no address,
+    /// so `srv_parse_tcp_ut` stores nothing), and has no field here.
+    pub cc: Option<String>,
     pub cookie: Option<String>,
     /// `redir <prefix>`: `GET`/`HEAD` requests to the servers become a `302` to
     /// `<prefix><path>` instead of reaching them.
@@ -487,6 +491,17 @@ pub struct ServerExtras {
     /// `<prefix><path>` instead of reaching the server. Sparse, as most servers have
     /// none: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
     pub redir: Vec<(u32, Box<str>)>,
+    /// The effective `cc <algo>` of each server that has one (its own or inherited from
+    /// `default-server`): the TCP congestion control algorithm set on the outgoing socket
+    /// before `connect` (`TCP_CONGESTION`). Sparse, as most servers have none: kept here, not
+    /// in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub cc: Vec<(u32, Box<str>)>,
+    /// The `tcp-ut <delay>` of each server that has one: the TCP user timeout (milliseconds)
+    /// set on the outgoing socket before `connect` (`TCP_USER_TIMEOUT`). A `default-server`
+    /// line's `tcp-ut` is accepted but dropped (it has no address), so only the server's own
+    /// value is stored here. Sparse, as most servers have none: kept here, not in `Server`,
+    /// whose size is bounded in `struct_sizes.rs`.
+    pub tcp_ut: Vec<(u32, u32)>,
     /// The port offset of each server whose address has a `+N`/`-N` port (`SRV_F_MAPPORTS`
     /// with an offset): the proxy connects to the client's destination port plus this.
     /// Sparse, as most servers have a fixed port: kept here, not in `Server`, whose size is
@@ -721,6 +736,7 @@ impl Server {
             tfo: self.tfo,
             cookie: self.cookie.as_deref().map(|s| s.to_string()),
             redir: extras.redir.iter().find(|(i, _)| at(*i)).map(|(_, r)| r.to_string()),
+            cc: extras.cc.iter().find(|(i, _)| at(*i)).map(|(_, c)| c.to_string()),
             disabled: self.disabled,
             on_marked_down_shutdown: self.on_marked_down_shutdown,
             on_marked_up_shutdown_backup: self.on_marked_up_shutdown_backup,
