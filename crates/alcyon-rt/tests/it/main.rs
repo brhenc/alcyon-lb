@@ -159,6 +159,7 @@ mod cli_show_sess;
 mod cli_show_stat_end;
 mod cli_show_desc;
 mod cli_show_typed_json;
+mod cli_show_ssl_cert;
 mod cli_full_buffer;
 mod cli_unknown_command;
 mod cli_socket_prebind;
