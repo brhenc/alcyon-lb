@@ -185,10 +185,34 @@ fn settle(sock: &PathBuf) -> Vec<(String, u64, u64, u64)> {
 /// Send 6 requests 50ms apart, read the cells once all 6 are in the backend, assert them, and
 /// then wait for all 6 to answer 200.
 fn run_row(fe_line: &str, be_line: &str, defaults_line: &str, server_opts: &str, want: (u64, u64, u64)) {
+    run_row_cli(fe_line, be_line, defaults_line, server_opts, &[], want);
+}
+
+/// One CLI command on the stats socket; the reply.
+fn cli(sock: &PathBuf, cmd: &str) -> String {
+    let mut c = UnixStream::connect(sock).expect("cli");
+    c.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut out = String::new();
+    let _ = c.read_to_string(&mut out);
+    out
+}
+
+/// [`run_row`] with CLI commands sent before the first request.
+fn run_row_cli(fe_line: &str, be_line: &str, defaults_line: &str, server_opts: &str, pre: &[&str], want: (u64, u64, u64)) {
     let fe = common::reserve_addr();
     let be = common::reserve_addr();
     start_backend(be);
     let p = start(fe, be, fe_line, be_line, defaults_line, server_opts);
+    run_clients(fe, p, pre, want);
+}
+
+/// The 6 requests and the assertions of a row, on a started process.
+fn run_clients(fe: SocketAddr, p: Proc, pre: &[&str], want: (u64, u64, u64)) {
+    for cmd in pre {
+        let r = cli(&p.sock, cmd);
+        assert!(r.trim().is_empty(), "{cmd}: {r}");
+    }
 
     let mut clients = Vec::new();
     for i in 0..6 {
@@ -295,4 +319,53 @@ fn l4_fullconn_in_frontend_is_a_warning() {
         ),
         "{text}"
     );
+}
+
+/// A `listen` section is a backend too: without `fullconn` it derives it from its own
+/// `maxconn` (`proxy_adjust_all_maxconn`), as the F6 backend does.
+#[test]
+fn listen_derives_fullconn_from_its_maxconn() {
+    let fe = common::reserve_addr();
+    let be = common::reserve_addr();
+    start_backend(be);
+    let sock = PathBuf::from(format!("/tmp/alcyon-fullconn-{}.sock", fe.port()));
+    let cfg = format!(
+        "global\n  nbthread 1\n  stats socket {} level admin\n\
+         defaults\n  mode http\n  timeout client 10s\n  timeout server 10s\n  timeout connect 1s\n  timeout queue 10s\n\
+         listen l\n  bind {fe}\n  maxconn 100\n  server s {be} minconn 1 maxconn 4\n",
+        sock.display()
+    );
+    let path = std::env::temp_dir().join(format!("alcyon-fullconn-{}.cfg", fe.port()));
+    std::fs::write(&path, cfg).expect("cfg");
+    let child = Command::new(bin()).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
+    assert!(common::wait_listening(fe), "never listened");
+    let _ = std::fs::remove_file(&path);
+    run_clients(fe, Proc { child, sock }, &[], (2, 4, 10));
+}
+
+/// `set maxconn server` on a static server (no `minconn`) keeps it static: the new value is
+/// both its `minconn` and its `maxconn` (`server_parse_maxconn_change_request`).
+#[test]
+fn set_maxconn_server_keeps_a_static_limit_static() {
+    run_row_cli("", "fullconn 8", "", "maxconn 4", &["set maxconn server b/s 2"], (2, 4, 8));
+}
+
+/// On a dynamic server only its `maxconn` changes: it stays dynamic.
+#[test]
+fn set_maxconn_server_keeps_a_dynamic_limit_dynamic() {
+    run_row_cli("", "fullconn 8", "", "minconn 1 maxconn 4", &["set maxconn server b/s 2"], (1, 5, 8));
+}
+
+/// A server added at run time with `minconn` is refused (`add server` takes no dynamic limit
+/// here); HAProxy accepts it, so this runs on Alcyon only.
+#[test]
+fn add_server_with_minconn_is_refused() {
+    if std::env::var("T281_ORACLE").is_ok() {
+        return;
+    }
+    let fe = common::reserve_addr();
+    let be = common::reserve_addr();
+    let p = start(fe, be, "", "", "", "maxconn 4");
+    let r = cli(&p.sock, "add server b/s2 127.0.0.1:1 minconn 2 maxconn 4");
+    assert!(r.contains("'minconn' is not supported for dynamic server"), "{r}");
 }

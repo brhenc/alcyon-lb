@@ -2263,7 +2263,6 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     let mut ssl = ServerSsl::default();
     let mut ppv2_tlvs = Vec::new();
     let mut maxconn = None;
-    let mut minconn = None;
     let mut maxqueue = None;
     let mut pool_max_conn = -1i32;
     let mut pool_low_conn = 0u32;
@@ -2472,12 +2471,6 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                     maxconn = Some(0);
                 }
             }
-            "minconn" => {
-                let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
-                let mc = server_keywords::atol(&arg.text);
-                minconn = Some(if mc <= 0 { 0 } else { u32::try_from(mc).unwrap_or(u32::MAX) });
-                i += 1;
-            }
             "maxqueue" => {
                 let arg = server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?;
                 let mq = server_keywords::atol(&arg.text);
@@ -2558,11 +2551,6 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     if let Some(mq) = maxqueue {
         if mq > 0 {
             extras.maxqueue.push((0, mq));
-        }
-    }
-    if let Some(mc) = minconn {
-        if mc > 0 {
-            extras.minconn.push((0, mc));
         }
     }
     if puid != 0 {

@@ -628,6 +628,8 @@ impl ServerArrays {
             let _ = self.servers.set(slot, s.addr);
             let _ = self.server_weights.reset(slot, s.weight.unwrap_or(1));
             let _ = self.server_maxconn.set(slot, s.maxconn);
+            // A server added in a reused slot has no `minconn` (static limit).
+            let _ = self.server_minconns.set(slot, s.maxconn.unwrap_or(0));
             if let Some(st) = self.cells.queue_max.get() {
                 st.max[slot].store(maxqueue, Ordering::Relaxed);
                 st.queue[slot].store(0, Ordering::Relaxed);
@@ -1589,14 +1591,21 @@ impl<'a> ServerSet<'a> {
     /// static limit).
     #[inline]
     #[must_use]
-    pub fn dynamic_maxconn(&self, i: usize, beconn: u32) -> Option<u32> {
+    pub fn dynamic_maxconn(&self, i: usize) -> Option<u32> {
         let mc = self.maxconn_at(i)?;
         if mc == 0 {
             return None;
         }
         let minconn = self.minconn_at(i);
         let fullconn = self.0.srv.fullconn;
-        if minconn == 0 || minconn == mc || fullconn == 0 || beconn >= fullconn {
+        // `minconn` unset or equal to `maxconn`: static, and the backend count is not read.
+        if minconn == 0 || minconn == mc || fullconn == 0 {
+            return Some(mc);
+        }
+        // `beconn` counts the backend's streams, queued ones included (`be_streams`, what
+        // `show stat` prints in the BACKEND row's `scur`).
+        let beconn = self.0.counters().be_streams.load(Ordering::Relaxed);
+        if beconn >= fullconn {
             return Some(mc);
         }
         Some(minconn.max(beconn.saturating_mul(mc) / fullconn))

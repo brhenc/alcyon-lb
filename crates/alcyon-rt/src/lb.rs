@@ -102,7 +102,7 @@ pub fn is_server_available(proxy: &Proxy, idx: usize) -> bool {
     }
     // The dynamic limit: with `minconn` set, the server takes its `maxconn` only once the
     // backend's connection count reaches `fullconn` (`srv_dynamic_maxconn`).
-    if let Some(mc) = proxy.srv_set().dynamic_maxconn(idx, proxy.counters().be_streams.load(Ordering::Relaxed)) {
+    if let Some(mc) = proxy.srv_set().dynamic_maxconn(idx) {
         if mc > 0 {
             let act = proxy.srv_set().actconn_at(idx);
             if act >= mc {
@@ -138,7 +138,7 @@ pub fn any_full(proxy: &Proxy) -> bool {
         is_server_up(proxy, idx)
             && !avoided(proxy, idx)
             && proxy.srv_set().weight_at(idx).unwrap_or(1) > 0
-            && proxy.srv_set().dynamic_maxconn(idx, proxy.counters().be_streams.load(Ordering::Relaxed))
+            && proxy.srv_set().dynamic_maxconn(idx)
                 .is_some_and(|mc| mc > 0 && proxy.srv_set().actconn_at(idx) >= mc)
     })
 }

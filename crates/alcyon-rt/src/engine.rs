@@ -2423,7 +2423,7 @@ impl Proxy {
     #[must_use]
     pub fn server_headroom(&self, idx: usize) -> usize {
         self.srv_set()
-            .dynamic_maxconn(idx, self.counters().be_streams.load(Ordering::Relaxed))
+            .dynamic_maxconn(idx)
             .filter(|&mc| mc > 0)
             .map_or(usize::MAX, |mc| mc.saturating_sub(self.srv_set().actconn_at(idx)) as usize)
     }
@@ -2437,7 +2437,7 @@ impl Proxy {
     #[must_use]
     pub fn take_server_slot(&self, idx: usize, count_unlimited: bool) -> Option<bool> {
         let Some(cur) = self.srv_set().actconn_cell(idx) else { return Some(false) };
-        match self.srv_set().maxconn_at(idx).filter(|&mc| mc > 0) {
+        match self.srv_set().dynamic_maxconn(idx).filter(|&mc| mc > 0) {
             None => {
                 if count_unlimited {
                     cur.fetch_add(1, Ordering::Relaxed);
@@ -6006,7 +6006,7 @@ fn socket_stats_rows(socket_stats: bool, binds: &[alcyon_config::ast::BindConfig
     Some(rows.into())
 }
 
-fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, listen: &alcyon_config::ListenSection) -> io::Result<Proxy> {
+fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, listen: &alcyon_config::ListenSection, fullconn: u32) -> io::Result<Proxy> {
     let mut http_req_rules = listen.http_req_rules.clone();
     with_buffered_request(&mut http_req_rules, listen.buffer_request);
     let mut tcp_req_content_rules = listen.tcp_req_content_rules.clone();
@@ -6127,10 +6127,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         cookie: listen.cookie.clone(),
         cliexp,
         srvexp,
-        // A listen without a `fullconn` keeps its static `maxconn` (`fullconn` 0 keeps
-        // `dynamic_maxconn` returning the static limit); one with it applies the dynamic limit
-        // to its servers, as in `HAProxy` (listens are backend-capable).
-        srv: ServerArrays::build(&listen.servers, &listen.server_extras, listen.timeouts.check, listen.fullconn.unwrap_or(0)),
+        srv: ServerArrays::build(&listen.servers, &listen.server_extras, listen.timeouts.check, fullconn),
         next_server_idx: Arc::new(AtomicUsize::new(0)),
         // `be-unpublished` (T637 DYNUSEBE): the flag the `publish backend` command clears.
         unpublished: SharedFlag::new(listen.be_unpublished),
@@ -6908,7 +6905,7 @@ fn backend_fe_maxconn(config: &Config) -> std::collections::HashMap<String, u32>
             }
         }
         for name in &reached {
-            *sums.entry(name.to_string()).or_insert(0) += eff;
+            { let e = sums.entry(name.to_string()).or_insert(0); *e = e.saturating_add(eff); }
         }
     }
     for l in config.listens.iter().filter(|l| !l.disabled) {
@@ -6928,10 +6925,19 @@ fn backend_fe_maxconn(config: &Config) -> std::collections::HashMap<String, u32>
             }
         }
         for name in &reached {
-            *sums.entry(name.to_string()).or_insert(0) += eff;
+            { let e = sums.entry(name.to_string()).or_insert(0); *e = e.saturating_add(eff); }
         }
     }
     sums
+}
+
+/// A backend's `fullconn`: its own when set (not 0), else 10% of the `maxconn` of the frontends
+/// that reach it (`proxy_adjust_all_maxconn`), at least 1.
+fn effective_fullconn(own: Option<u32>, fe_sum: Option<u32>) -> u32 {
+    match own {
+        Some(n) if n > 0 => n,
+        _ => (fe_sum.unwrap_or(0).saturating_add(9) / 10).max(1),
+    }
 }
 
 impl Engine {
@@ -6977,20 +6983,14 @@ impl Engine {
     // before the proxies are built.
     let fe_maxconn = backend_fe_maxconn(config);
     for (i, listen) in config.listens.iter().enumerate().filter(|(_, l)| !l.disabled) {
-        let mut p = init_proxy_from_listen(proxies.len(), ids.listens[i], listen)?;
+        let fullconn = effective_fullconn(listen.fullconn, fe_maxconn.get(&listen.name).copied());
+        let mut p = init_proxy_from_listen(proxies.len(), ids.listens[i], listen, fullconn)?;
         p.srv_set_mut().attach_tls(&listen.servers, listen.mode == Mode::Http, &listen.name)?;
         proxies.push(p);
     }
     for (i, backend) in config.backends.iter().enumerate() {
         if !backend.disabled {
-            // A backend with a `fullconn` of 0 (or none) takes `(sum + 9) / 10`, at least 1.
-            let mut fullconn = backend.fullconn.unwrap_or(0);
-            if fullconn == 0 {
-                fullconn = (fe_maxconn.get(&backend.name).copied().unwrap_or(0) + 9) / 10;
-            }
-            if fullconn < 1 {
-                fullconn = 1;
-            }
+            let fullconn = effective_fullconn(backend.fullconn, fe_maxconn.get(&backend.name).copied());
             let mut p = init_proxy_from_backend(proxies.len(), ids.backends[i], backend, fullconn)?;
             p.srv_set_mut().attach_tls(&backend.servers, backend.mode == Mode::Http, &backend.name)?;
             proxies.push(p);
