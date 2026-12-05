@@ -101,6 +101,7 @@ pub(crate) fn parse_listen_header(
         redisp: defaults.map_or(false, |d| d.redisp),
         redisp_after: defaults.map_or(-1, |d| if d.redisp { d.redisp_after } else { -1 }),
         maxconn: defaults.and_then(|d| d.maxconn).unwrap_or(0),
+        fullconn: defaults.and_then(|d| d.fullconn),
         backlog: defaults.and_then(|d| d.backlog).unwrap_or(0),
         dispatch: None,
         default_server: defaults.and_then(|d| d.default_server.clone()),
@@ -378,6 +379,7 @@ fn backend_from_parts(
         balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
         balance_set: defaults.is_some_and(|d| d.balance.is_some()),
+        fullconn: defaults.and_then(|d| d.fullconn),
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
         contimeout: timeouts.connect,
@@ -514,6 +516,13 @@ pub(crate) fn parse_listen_directive(
         "redisp" => parse_redisp(kw),
         "maxconn" => parse_maxconn(&mut proxy.maxconn, tokens, kw),
         "backlog" => super::parse_backlog(&mut proxy.backlog, tokens, kw),
+        // `fullconn` is the dynamic connection limit of the listen's own servers.
+        "fullconn" => {
+            let mut fc = 0;
+            super::parse_fullconn(&mut fc, tokens, kw)?;
+            proxy.fullconn = Some(fc);
+            Ok(())
+        }
         "grace" => parse_grace(kw),
         "dispatch" => parse_dispatch(kw),
         "default-server" => parse_default_server_in_section(
@@ -773,6 +782,18 @@ pub(crate) fn parse_frontend_directive(
         "srvexp" => parse_srvexp(kw),
         "timeout" => parse_timeout_directive(&mut fe.timeouts, tokens, kw, &TimeoutCap::Frontend(&fe.name)),
         "maxconn" => parse_maxconn(&mut fe.maxconn, tokens, kw),
+        // `fullconn` is a backend keyword; a pure frontend only warns.
+        "fullconn" => {
+            warn::push(
+                kw.line,
+                WarnStyle::Spaced,
+                &format!(
+                    "'fullconn' ignored because frontend '{}' has no backend capability. Maybe you want 'maxconn' instead ?",
+                    fe.name
+                ),
+            );
+            Ok(())
+        }
         "backlog" => super::parse_backlog(&mut fe.backlog, tokens, kw),
         "log" => parse_log(&mut fe.logs, tokens, kw).map(|g| fe.log_global |= g),
         "log-tag" => parse_log_tag(tokens, kw).map(|t| fe.log_tag = Some(t)),
@@ -870,6 +891,12 @@ pub(crate) fn parse_backend_directive(
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => parse_mode(&mut be.mode, tokens, kw),
+        "fullconn" => {
+            let mut fc = be.fullconn.unwrap_or(0);
+            super::parse_fullconn(&mut fc, tokens, kw)?;
+            be.fullconn = Some(fc);
+            Ok(())
+        }
         "description" => {
             be.description = Some(super::global::parse_description(tokens, kw)?);
             Ok(())

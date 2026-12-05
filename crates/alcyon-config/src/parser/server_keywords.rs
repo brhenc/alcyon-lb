@@ -84,7 +84,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("log-bufsize", Arg::Word, Ignore("log servers only")),
     kw!("log-proto", Arg::Word, Ignore("log servers only")),
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),
-    kw!("minconn", Arg::Word, Ignore("the dynamic connection limit")),
     kw!("namespace", Arg::Word, ROUTE),
     kw!("non-stick", Arg::None, ROUTE),
     kw!("pool-conn-name", Arg::Word, Refuse(

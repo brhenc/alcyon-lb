@@ -1235,7 +1235,9 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     r.set("qmax", proxy.stats[0].queue_max.load(Relaxed));
     r.set("scur", scur);
     r.set("smax", c.smax.load(Relaxed).max(scur));
-    r.set("slim", proxy.maxconn.get());
+    // The backend's `fullconn`; a proxy that is not a dynamic backend (a listen) keeps its
+    // static `maxconn`.
+    r.set("slim", if proxy.srv_set().fullconn() > 0 { proxy.srv_set().fullconn() } else { proxy.maxconn.get() });
     r.set("stot", n.stot);
     r.set("dreq", proxy.counters().denied_req.load(Relaxed));
     r.set("dresp", proxy.counters().denied_resp.load(Relaxed));
@@ -1615,7 +1617,7 @@ mod tests {
         let proxy = Proxy {
             id: 0,
             ids: Box::new(crate::engine::ProxyIdInfo { iid: 2, ..Default::default() }),
-            srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None),
+            srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None, 0),
             log_target_idx: Vec::new(),
             log_health_checks: false,
             name: "test_proxy".into(),

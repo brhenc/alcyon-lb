@@ -1404,6 +1404,7 @@ impl CliApplet {
                 0,
                 alcyon_config::ast::ProxyId::default(),
                 &be_section,
+                be_section.fullconn.unwrap_or(0),
             )?;
             px.unpublished = crate::engine::SharedFlag::new(true);
             let live_rows = ctx

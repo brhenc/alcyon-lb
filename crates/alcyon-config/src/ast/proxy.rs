@@ -51,6 +51,8 @@ pub struct DefaultsSection {
     pub redisp_after: i32,
     /// Default maxconn.
     pub maxconn: Option<u32>,
+    /// Default `fullconn` (the backend's dynamic-connection limit; see `BackendSection`).
+    pub fullconn: Option<u32>,
     /// Default `backlog` (the proxy `backlog` keyword).
     pub backlog: Option<u32>,
     /// `default_backend`, inherited by the frontends and listens that name none.
@@ -607,6 +609,8 @@ pub struct ListenSection {
     pub redisp_after: i32,
     /// Maximum concurrent connections for this proxy; 0 when not set, which is the global `maxconn`.
     pub maxconn: u32,
+    /// `fullconn <n>`: the dynamic connection limit (0 when not set; see `BackendSection`).
+    pub fullconn: Option<u32>,
     /// `backlog <n>`: the `listen()` backlog of its binds that set none; 0 when not set.
     pub backlog: u32,
     /// Default dispatch address to connect to.
@@ -921,6 +925,7 @@ impl Default for ListenSection {
             server_state_file_name: None,
             redisp_after: -1,
             maxconn: 0,
+            fullconn: None,
             backlog: 0,
             dispatch: None,
             default_server: None,
@@ -1265,6 +1270,10 @@ pub struct BackendSection {
     /// `be-unpublished`: the backend starts with its `unpublished` flag set, as a
     /// `publish backend` on the stats socket would clear it (`PR_FL_BE_UNPUBLISHED`).
     pub be_unpublished: bool,
+    /// `fullconn <n>`: the dynamic connection limit the backend applies to its servers
+    /// (with `minconn`); `None` when unset, in which case the runtime derives 10% of the
+    /// sum of the frontends' `maxconn` that reach this backend.
+    pub fullconn: Option<u32>,
     /// `description <text>`: free text shown on the stats page above the proxy's table (`px->desc`).
     pub description: Option<String>,
     /// `id <n>`: the proxy's explicit numeric id (`HAProxy` `PR_O_FORCED_ID`); `None` takes the next free one.
@@ -1416,6 +1425,7 @@ impl Default for BackendSection {
             mode: Mode::Tcp,
             disabled: false,
             be_unpublished: false,
+            fullconn: None,
             id: None,
             guid: None,
             description: None,

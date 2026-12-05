@@ -340,6 +340,14 @@ pub struct ServerArrays {
     /// Each server's `maxconn`, shared by every worker: `set maxconn server` changes it in
     /// place (T177).
     server_maxconn: crate::srv_rt::ServerMaxconns,
+    /// Each server's `minconn`, the dynamic connection limit's floor (`srv_dynamic_maxconn`),
+    /// shared by every worker. It is stored post-`srv_minmax_conn_apply` (see [`build`]):
+    /// `0` for a server with no limit, otherwise the limit the dynamic limit grows from.
+    server_minconns: crate::srv_rt::ServerU32s,
+    /// The backend's `fullconn` (`srv_dynamic_maxconn`): the backend connection count at which
+    /// every server takes its full `maxconn`. At least 1 for a backend; `0` for a proxy that is
+    /// not a dynamic backend (a listen keeps its static `maxconn`).
+    fullconn: u32,
     /// Per server `(wretr, wredis, econ)`: retries on it, redispatches away from it, and
     /// streams whose last connect attempt, out of retries, failed on it.
     server_retr: Arc<std::sync::Mutex<RetrCounts>>,
@@ -468,6 +476,8 @@ impl Default for ServerArrays {
             server_backups: Vec::new(),
             server_name_flags: Box::default(),
             server_maxconn: std::iter::empty().collect(),
+            server_minconns: std::iter::empty().collect(),
+            fullconn: 0,
             server_retr: Arc::default(),
             server_check_configs: Vec::new(),
             server_tls: Vec::new(),
@@ -477,9 +487,30 @@ impl Default for ServerArrays {
 }
 
 impl ServerArrays {
-    /// The arrays of a section's `servers`.
-    pub(crate) fn build(servers: &[alcyon_config::Server], extras: &alcyon_config::ast::ServerExtras, check_timeout: Option<Duration>) -> Self {
+    /// The arrays of a section's `servers`. `fullconn` is the backend's `fullconn` (at least 1
+    /// for a backend, `0` for a proxy that is not a dynamic backend).
+    pub(crate) fn build(servers: &[alcyon_config::Server], extras: &alcyon_config::ast::ServerExtras, check_timeout: Option<Duration>, fullconn: u32) -> Self {
         let status = |i: usize, s: &alcyon_config::Server| AtomicU8::new(initial_status(s, extras.unresolved(i)));
+        let n = servers.len();
+        // Each server's `minconn` and post-`srv_minmax_conn_apply` `maxconn`: when the
+        // `minconn` is above the `maxconn` the `maxconn` rises to it; when it is 0 (and there is
+        // a `maxconn`) the `minconn` takes it, so the limit is static, not dynamic. A server
+        // without a `maxconn` takes one equal to its `minconn` (the fix-up sets
+        // `maxconn = minconn`) and keeps no limit when it has no `minconn` either.
+        let mut minconns: Vec<u32> = Vec::with_capacity(n);
+        let mut maxconns: Vec<Option<u32>> = Vec::with_capacity(n);
+        for (i, s) in servers.iter().enumerate() {
+            let mn = extras.minconn.iter().find(|&(idx, _)| *idx == i as u32).map(|&(_, v)| v).unwrap_or(0);
+            let (mn, m) = match s.maxconn {
+                Some(m) if mn > m => (mn, Some(mn)),
+                Some(m) if m > 0 && mn == 0 => (m, Some(m)),
+                Some(m) => (mn, Some(m)),
+                None if mn > 0 => (mn, Some(mn)),
+                None => (0, None),
+            };
+            minconns.push(mn);
+            maxconns.push(m);
+        }
         let base = servers
             .iter()
             .enumerate()
@@ -487,7 +518,6 @@ impl ServerArrays {
             .collect();
         // The `maxqueue` values, when any server has one: built once here, at load. A
         // proxy whose servers have no `maxqueue` and no queueing keeps no arrays at all.
-        let n = servers.len();
         // Each server's `tcp-md5sig` key, in `base` order; `None` when no server has one.
         // `extras.md5sig` is sparse (server index, key), as `maxqueue` above is.
         let md5sig = (!extras.md5sig.is_empty()).then(|| {
@@ -562,7 +592,9 @@ impl ServerArrays {
             server_pp_v2_options: servers.iter().map(|s| s.proxy_v2_options).collect(),
             server_backups: servers.iter().map(|s| s.backup).collect(),
             server_name_flags: Box::default(),
-            server_maxconn: servers.iter().map(|s| s.maxconn).collect(),
+            server_maxconn: maxconns.into_iter().collect(),
+            server_minconns: minconns.into_iter().collect(),
+            fullconn,
             server_retr: Arc::default(),
             server_check_configs: server_check_configs(servers, check_timeout),
             server_tls: Vec::new(),
@@ -596,6 +628,8 @@ impl ServerArrays {
             let _ = self.servers.set(slot, s.addr);
             let _ = self.server_weights.reset(slot, s.weight.unwrap_or(1));
             let _ = self.server_maxconn.set(slot, s.maxconn);
+            // A server added in a reused slot has no `minconn` (static limit).
+            let _ = self.server_minconns.set(slot, s.maxconn.unwrap_or(0));
             if let Some(st) = self.cells.queue_max.get() {
                 st.max[slot].store(maxqueue, Ordering::Relaxed);
                 st.queue[slot].store(0, Ordering::Relaxed);
@@ -1533,6 +1567,50 @@ impl<'a> ServerSet<'a> {
         self.added_maxconn(i)
     }
 
+    /// Slot `i`'s `minconn` (the dynamic connection limit's floor): 0 when the server has no
+    /// limit.
+    #[inline]
+    #[must_use]
+    pub fn minconn_at(&self, i: usize) -> u32 {
+        self.0.srv.server_minconns.get(i).unwrap_or(0)
+    }
+
+    /// The backend's `fullconn` (at least 1 for a dynamic backend; 0 for a proxy that is not
+    /// one, such as a listen).
+    #[inline]
+    #[must_use]
+    pub fn fullconn(&self) -> u32 {
+        self.0.srv.fullconn
+    }
+
+    /// The dynamic connection limit of slot `i` now (`srv_dynamic_maxconn`): with `minconn`
+    /// unset or equal to `maxconn` the limit is the static `maxconn`; otherwise it grows from
+    /// `minconn` toward `maxconn` as the backend's connection count `beconn` approaches
+    /// `fullconn`, reaching `maxconn` once `beconn` is at least `fullconn`. `None` when the
+    /// server has no `maxconn` or the proxy is not a dynamic backend (a listen keeps its
+    /// static limit).
+    #[inline]
+    #[must_use]
+    pub fn dynamic_maxconn(&self, i: usize) -> Option<u32> {
+        let mc = self.maxconn_at(i)?;
+        if mc == 0 {
+            return None;
+        }
+        let minconn = self.minconn_at(i);
+        let fullconn = self.0.srv.fullconn;
+        // `minconn` unset or equal to `maxconn`: static, and the backend count is not read.
+        if minconn == 0 || minconn == mc || fullconn == 0 {
+            return Some(mc);
+        }
+        // `beconn` counts the backend's streams, queued ones included (`be_streams`, what
+        // `show stat` prints in the BACKEND row's `scur`).
+        let beconn = self.0.counters().be_streams.load(Ordering::Relaxed);
+        if beconn >= fullconn {
+            return Some(mc);
+        }
+        Some(minconn.max(beconn.saturating_mul(mc) / fullconn))
+    }
+
     /// Slot `i`'s `maxqueue`: 0 when it is unlimited (the default) or the proxy keeps no
     /// arrays (no server has a `maxqueue` and none of them has queued a request yet).
     #[inline]
@@ -1757,6 +1835,17 @@ impl<'a> ServerSet<'a> {
             self.0.srv.server_maxconn.set(i, v)
         } else {
             self.set_added_maxconn(i, v)
+        }
+    }
+
+    /// Changes slot `i`'s `minconn` (the dynamic limit's floor); false when there is no such
+    /// slot. Only base servers have a `minconn` (it is set at load); a server added at run time
+    /// keeps a static limit, so there is nothing to change on it.
+    pub fn set_minconn(&self, i: usize, v: u32) -> bool {
+        if i < self.base_len() {
+            self.0.srv.server_minconns.set(i, v)
+        } else {
+            i < self.len()
         }
     }
 
