@@ -213,6 +213,10 @@ pub(crate) fn parse_defaults_directive(
             }
             None => Err(ConfigError::new(kw.line, kw.col, "unique-id-header expects an argument.".to_string())),
         },
+        "http-send-name-header" => {
+            defaults.send_name_header = Some(super::proxy::parse_send_name_header(tokens, kw)?);
+            Ok(())
+        }
         "description" => Err(ConfigError::new(kw.line, kw.col, "'description' not allowed in 'defaults' section.")),
         "monitor" => Err(ConfigError::new(kw.line, kw.col, "'monitor' not allowed in 'defaults' section.")),
         // `HAProxy` (`proxy_parse_capture`): a `capture` in `defaults` is refused, naming the

@@ -2265,6 +2265,9 @@ pub struct Proxy {
     /// `unique-id-header`: the request header the unique ID is sent to the server in (a
     /// `Box<str>`: `Proxy` is paid for per backend, T296).
     pub unique_id_header: Option<Box<str>>,
+    /// `http-send-name-header`: the request header the target server's name is sent to the
+    /// server in (a `Box<str>`: `Proxy` is paid for per backend, T281).
+    pub send_name_header: Option<Box<str>>,
     /// Request capture slots as (header name, length): a `capture request header`'s name is
     /// the header, an empty name is a slot only a rule fills (`declare capture request`, or
     /// an `http-request capture` rule's own, which has the rule's `len`).
@@ -6097,6 +6100,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         unique_id_format: listen.unique_id_format.as_deref().and_then(compile_unique_id_format),
         extra_log: extra_log_formats(listen.error_log_format.as_deref(), listen.log_format_sd.as_deref()),
         unique_id_header: listen.unique_id_header.as_deref().map(Box::from),
+        send_name_header: listen.send_name_header.as_deref().map(Box::from),
         req_capture_slots,
         res_capture_slots,
         log_count: Arc::default(),
@@ -6308,6 +6312,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         unique_id_format: fe.unique_id_format.as_deref().and_then(compile_unique_id_format),
         extra_log: extra_log_formats(fe.error_log_format.as_deref(), fe.log_format_sd.as_deref()),
         unique_id_header: fe.unique_id_header.as_deref().map(Box::from),
+        send_name_header: fe.send_name_header.as_deref().map(Box::from),
         req_capture_slots,
         res_capture_slots,
         log_count: Arc::default(),
@@ -6476,6 +6481,7 @@ fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, b
         step_log_flags,
         unique_id_format: be.unique_id_format.as_deref().and_then(compile_unique_id_format),
         unique_id_header: be.unique_id_header.as_deref().map(Box::from),
+        send_name_header: be.send_name_header.as_deref().map(Box::from),
         req_capture_slots: Arc::from([]),
         res_capture_slots: Arc::from([]),
         log_count: Arc::default(),
@@ -12525,6 +12531,9 @@ fn retry_server_connect(
         }
     } else {
         return true;
+    }
+    if let Some(name) = proxies[be_idx].send_name_header.as_deref() {
+        apply_send_name_header(entry, proxies, be_idx, s_idx, name);
     }
     false
 }
@@ -18599,6 +18608,9 @@ impl EngineDispatcher<'_> {
                     txn.srv_reused = true;
                 }
                 count_connect(proxies, be_idx, entry.target_server_idx, true);
+                if let Some(name) = proxies[be_idx].send_name_header.as_deref() {
+                    apply_send_name_header(entry, proxies, be_idx, picked_idx, name);
+                }
                 return None;
             }
             release_server(entry, proxies, fdtab, poller, idle_pool, true);
@@ -18610,6 +18622,9 @@ impl EngineDispatcher<'_> {
         entry.target_server_idx = s_idx;
         entry.srv_backend_idx = be_idx;
         entry.sess.strm.log.server = s_idx.and_then(crate::txnlog::server_slot);
+        if let Some(name) = proxies[be_idx].send_name_header.as_deref() {
+            apply_send_name_header(entry, proxies, be_idx, s_idx, name);
+        }
 
         maybe_prepend_send_proxy(&proxies[entry.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, target_addr);
 
@@ -20139,6 +20154,35 @@ fn add_req_header(sess: &mut TcpSession, name: &str, val: &str) {
 /// made to both. An edited head is the HTX's alone until the send writes it (X2).
 fn req_text_is_htx(sess: &TcpSession) -> bool {
     sess.has_htx && !sess.htx_modified
+}
+
+/// `http-send-name-header`: the header the target server's name is sent in. Applied once the
+/// server is picked: every existing occurrence of the header is removed (compared without
+/// regard to case) and the server's name is written, so a retry or redispatch to another
+/// server names the server actually tried. This is the work for a backend whose `Proxy` has
+/// the keyword set; the callers only reach it through the inline flag test, so a backend
+/// without the keyword pays a single pointer load and a not-taken branch and nothing else.
+#[cold]
+#[inline(never)]
+fn apply_send_name_header(
+    entry: &mut SessionEntry,
+    proxies: &crate::table::Table,
+    be_idx: usize,
+    s_idx: Option<usize>,
+    name: &str,
+) {
+    let Some(s_idx) = s_idx else { return };
+    let Some(srv_name) = proxies[be_idx].srv_set().name_at(s_idx) else { return };
+    // The head is in the request buffer (HTTP/1): inject in place, removing the existing
+    // copies. The byte adjustment is the net change in the buffer's readable length. For
+    // HTTP/2 the head is kept in the HTX and written at the send, after the pick, so it is
+    // not handled here.
+    let s = &mut entry.sess;
+    if s.req_head_deferred.is_none() {
+        let old_len = s.req.len();
+        s.req.inject_http_header(name, srv_name);
+        bump_req_out(s, s.req.len() as i64 - old_len as i64);
+    }
 }
 
 /// What a pass over a list of `http-request` rules came to.
