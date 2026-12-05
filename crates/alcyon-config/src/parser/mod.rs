@@ -1215,6 +1215,7 @@ fn apply_ssl_default_versions(
     backends: &mut [BackendSection],
 ) -> Result<(), ConfigError> {
     let default = global.ssl_default_bind_versions;
+    let no_tls_tickets = global.no_tls_tickets;
     let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
     for bind in binds.filter(|b| b.ssl) {
         let range = crate::ast::TlsRange { min: bind.min_ver, max: bind.max_ver }.or(default);
@@ -1223,6 +1224,10 @@ fn apply_ssl_default_versions(
         }
         bind.min_ver = range.min;
         bind.max_ver = range.max;
+        // The default `no-tls-tickets` applies to the binds that name neither.
+        if bind.tls_tickets.is_none() {
+            bind.tls_tickets = Some(!no_tls_tickets);
+        }
     }
     let default = global.ssl_default_server_versions;
     let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));

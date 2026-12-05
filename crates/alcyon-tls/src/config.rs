@@ -246,6 +246,9 @@ pub(crate) struct BindPlan {
     pub(crate) crt_ignore_err: X509ErrMask,
     pub(crate) ca_ignore_err: X509ErrMask,
     pub(crate) no_ca_names: bool,
+    /// `no-tls-tickets`: issue no TLS 1.2 session tickets (RFC 5077); the session cache is
+    /// kept either way, so session-ID resumption still works.
+    pub(crate) tls_tickets: bool,
 }
 
 impl BindPlan {
@@ -264,6 +267,7 @@ impl BindPlan {
             crt_ignore_err: X509ErrMask::EMPTY,
             ca_ignore_err: X509ErrMask::EMPTY,
             no_ca_names: false,
+            tls_tickets: true,
         }
     }
 
@@ -278,7 +282,10 @@ impl BindPlan {
         //
         // The h2 mux in `alcyon-proto` is wired into the engine, so `h2` is supported
         // alongside `http/1.1` and `http/1.0`.
-        let requested: Vec<String> = if bind.alpn.is_empty() {
+        let requested: Vec<String> = if bind.no_alpn {
+            // `no-alpn`: offer no ALPN at all, even when `alpn` was given.
+            Vec::new()
+        } else if bind.alpn.is_empty() {
             vec!["h2".to_string(), "http/1.1".to_string()]
         } else {
             bind.alpn.clone()
@@ -293,7 +300,7 @@ impl BindPlan {
                 bind.display_addr()
             );
         }
-        if supported.is_empty() {
+        if !bind.no_alpn && supported.is_empty() {
             return Err(format!(
                 "bind {}: none of the requested ALPN protocols ({}) are served by this \
                  build; a client offering only those would have nothing to negotiate",
@@ -318,6 +325,7 @@ impl BindPlan {
             crt_ignore_err: bind.crt_ignore_err(),
             ca_ignore_err: bind.ca_ignore_err(),
             no_ca_names: bind.no_ca_names(),
+            tls_tickets: bind.tls_tickets.unwrap_or(true),
         })
     }
 
@@ -365,7 +373,7 @@ pub(crate) fn cert_names(certs: &[CertificateDer<'static>]) -> Vec<String> {
 pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     use std::fmt::Write as _;
     let mut k = format!(
-        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}",
         bind.crt,
         bind.alpn,
         bind.quic,
@@ -378,6 +386,8 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
         bind.crt_ignore_err(),
         bind.ca_ignore_err(),
         bind.no_ca_names(),
+        bind.tls_tickets,
+        bind.no_alpn,
     );
     for (tag, opt) in [
         ("ca", bind.ca_file()),

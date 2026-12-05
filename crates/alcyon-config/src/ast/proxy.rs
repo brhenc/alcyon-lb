@@ -482,6 +482,13 @@ pub struct BindConfig {
     pub min_ver: Option<TlsVersion>,
     /// `ssl-max-ver`, likewise.
     pub max_ver: Option<TlsVersion>,
+    /// `no-tls-tickets` / `tls-tickets` on the line (`None` when neither): whether the bind
+    /// issues TLS 1.2 session tickets (RFC 5077). The last one given wins; `ssl-default-bind-options`
+    /// fills in the `None` case in `apply_ssl_default_versions`.
+    pub tls_tickets: Option<bool>,
+    /// `no-alpn` on the line: do not offer any ALPN on this bind, even when `alpn` is given
+    /// (`alpn` resets this, the last one wins).
+    pub no_alpn: bool,
 }
 
 impl BindConfig {

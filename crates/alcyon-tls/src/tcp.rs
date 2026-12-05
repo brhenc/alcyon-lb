@@ -421,10 +421,14 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     // Session resumption as `HAProxy` has it by default: stateless
     // tickets, and a session-ID cache of `tune.ssl.cachesize` (20000) entries.
     config.session_storage = Arc::new(ExpiringSessions::new(SESSION_CACHE_SIZE));
-    config.ticketer = Some(Arc::new(Hint(
-        rustls24::TicketRotator::new(Duration::from_secs(u64::from(SESSION_LIFETIME / 2)), ticket_key_of(kind))
-            .map_err(|e| format!("session ticket keys: {e}"))?,
-    )));
+    // `no-tls-tickets` drops the ticketer: no TLS 1.2 session tickets (RFC 5077), while the
+    // session-ID cache above keeps session-ID resumption working.
+    if plan.tls_tickets {
+        config.ticketer = Some(Arc::new(Hint(
+            rustls24::TicketRotator::new(Duration::from_secs(u64::from(SESSION_LIFETIME / 2)), ticket_key_of(kind))
+                .map_err(|e| format!("session ticket keys: {e}"))?,
+        )));
+    }
     let mut no_alpn = config.clone();
     no_alpn.alpn_protocols.clear();
     let mut bind_tls = BindTls::from_parts(Arc::new(config), Arc::new(no_alpn), resolver, kind);

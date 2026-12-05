@@ -442,6 +442,10 @@ pub struct GlobalSection {
     pub ssl_default_bind_versions: TlsRange,
     /// The version bounds `ssl-default-server-options` sets, for `server` lines.
     pub ssl_default_server_versions: TlsRange,
+    /// `ssl-default-bind-options no-tls-tickets`: binds that name neither `tls-tickets` nor
+    /// `no-tls-tickets` issue no TLS 1.2 session tickets (RFC 5077); session-ID resumption
+    /// still works.
+    pub no_tls_tickets: bool,
     /// Syslog targets declared here. Proxy sections inherit these with `log global`,
     /// which is how the canonical `HAProxy` configuration declares logging.
     pub logs: Vec<LogConfig>,
