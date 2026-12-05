@@ -105,6 +105,7 @@ mod check_condition;
 mod check_malformed_replies;
 mod server_check_addr;
 mod server_from;
+mod server_name_from_errors;
 mod server_socks4;
 mod server_state_log;
 mod check_reply_buffer_bound;
