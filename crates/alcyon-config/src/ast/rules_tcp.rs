@@ -34,6 +34,14 @@ pub enum TcpReqConnAction {
     /// `expect-netscaler-cip layer4`: a NetScaler Client IP header is expected on the
     /// connections the rule matches; its magic is the bind's (`0` when the bind sets none).
     ExpectNetscalerCip,
+    ScIncGpc0 { sc: u8 },
+    ScIncGpc1 { sc: u8 },
+    ScSetGpt0 { sc: u8, expr: String },
+    /// `sc-inc-gpc(<idx>,<sc>)`, `sc-add-gpc(<idx>,<sc>) <value>`, `sc-set-gpt(<idx>,<sc>) <value>`:
+    /// the array form of the general purpose storage.
+    ScIncGpc { idx: usize, sc: u8 },
+    ScAddGpc { idx: usize, sc: u8, expr: String },
+    ScSetGpt { idx: usize, sc: u8, expr: String },
 }
 
 /// Rule pairing a TCP-request connection action with an optional condition.

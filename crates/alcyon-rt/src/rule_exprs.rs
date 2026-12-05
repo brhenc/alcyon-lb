@@ -484,6 +484,9 @@ fn tcp_conn(a: &TcpReqConnAction) -> Exprs<'_> {
         TcpReqConnAction::SetDst { expr } => vec![("set-dst".into(), expr, false)],
         TcpReqConnAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
         TcpReqConnAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        TcpReqConnAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
+        TcpReqConnAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
+        TcpReqConnAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -638,12 +641,22 @@ impl Section<'_> {
                     // The `content` checkpoint runs once the request's first bytes are in,
                     // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
                     // fetches are admitted there (measured on the oracle). `session` and
-                    // `connection` have none of it yet.
+                    // `connection` have none of it yet. `set-src`/`set-dst` are the only
+                    // session/connection actions that parse their expression with the request
+                    // available (see `tcp_parse_set_src_dst` in `HAProxy`'s `tcp_act.c`), so
+                    // every other action (`track-sc`, `sc-*`, `set-var`) refuses request
+                    // fetches there.
                     "tcp-request session" | "tcp-request connection" => {
+                        let request = if action == "set-src" || action == "set-dst" {
+                            None
+                        } else {
+                            request_part(fetch, true)
+                        };
                         response_part(fetch)
                             .or_else(|| server_part(fetch))
                             .or_else(|| tcp_request_part(fetch))
                             .or_else(|| if has_backend { None } else { backend_part(fetch) })
+                            .or(request)
                     }
                     "http-response" | "http-after-response" => request_part(fetch, false),
                     _ => request_part(fetch, true), // "tcp-response content", the last of the seven

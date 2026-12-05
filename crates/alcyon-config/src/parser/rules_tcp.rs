@@ -130,6 +130,44 @@ pub(crate) fn parse_tcp_req_connection(
             let (_, cond) = parse_rule_condition(tokens, 3)?;
             rules.push(TcpReqConnRule { action: TcpReqConnAction::DoLog, cond });
         }
+        _ if act_tok.text.starts_with("sc-inc-gpc0") => {
+            // `parse_sc_counter_action` only returns `None` when the prefix is missing; the
+            // guard above implies it is present, so this is always `Some`.
+            let sc = parse_sc_counter_action(act_tok.text.as_str(), "sc-inc-gpc0", act_tok)?.expect("guard");
+            let (_, cond) = parse_rule_condition(tokens, 3)?;
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc0 { sc }, cond });
+        }
+        _ if act_tok.text.starts_with("sc-inc-gpc1") => {
+            let sc = parse_sc_counter_action(act_tok.text.as_str(), "sc-inc-gpc1", act_tok)?.expect("guard");
+            let (_, cond) = parse_rule_condition(tokens, 3)?;
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc1 { sc }, cond });
+        }
+        _ if act_tok.text.starts_with("sc-set-gpt0") => {
+            let sc = parse_sc_counter_action(act_tok.text.as_str(), "sc-set-gpt0", act_tok)?.expect("guard");
+            let (expr, cond) = sc_value_and_cond(tokens)?;
+            // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
+            let expr = if expr.is_empty() { "0".to_string() } else { expr };
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScSetGpt0 { sc, expr }, cond });
+        }
+        _ if act_tok.text.starts_with("sc-inc-gpc") => {
+            let (idx, sc) = parse_gpc_array_action(act_tok.text.as_str(), "sc-inc-gpc", act_tok)?.expect("guard");
+            let (_, cond) = parse_rule_condition(tokens, 3)?;
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc { idx, sc }, cond });
+        }
+        _ if act_tok.text.starts_with("sc-add-gpc") => {
+            let (idx, sc) = parse_gpc_array_action(act_tok.text.as_str(), "sc-add-gpc", act_tok)?.expect("guard");
+            let (expr, cond) = sc_value_and_cond(tokens)?;
+            // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+            let expr = if expr.is_empty() { "0".to_string() } else { expr };
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScAddGpc { idx, sc, expr }, cond });
+        }
+        _ if act_tok.text.starts_with("sc-set-gpt") => {
+            let (idx, sc) = parse_gpc_array_action(act_tok.text.as_str(), "sc-set-gpt", act_tok)?.expect("guard");
+            let (expr, cond) = sc_value_and_cond(tokens)?;
+            // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
+            let expr = if expr.is_empty() { "0".to_string() } else { expr };
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScSetGpt { idx, sc, expr }, cond });
+        }
         other => {
             if other.starts_with("lua.") {
                 return Err(ConfigError::new(

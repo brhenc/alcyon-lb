@@ -725,7 +725,10 @@ pub fn tcp_req_conn(rules: &[alcyon_config::TcpReqConnRule], acls: &Acls) -> Vec
                 | TcpReqConnAction::SetFcTos { expr }
                 | TcpReqConnAction::SetFcMark { expr }
                 | TcpReqConnAction::SetTos { expr }
-                | TcpReqConnAction::SetMark { expr } => Some(expr.as_str()),
+                | TcpReqConnAction::SetMark { expr }
+                | TcpReqConnAction::ScSetGpt0 { expr, .. }
+                | TcpReqConnAction::ScAddGpc { expr, .. }
+                | TcpReqConnAction::ScSetGpt { expr, .. } => Some(expr.as_str()),
                 _ => None,
             };
             Rule::new(r.cond.as_ref(), acls, expr, None)

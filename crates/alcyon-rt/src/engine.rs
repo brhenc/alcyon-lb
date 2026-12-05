@@ -10304,6 +10304,38 @@ fn eval_tcp_req_conn_rules(
                     }
                 }
             }
+            // The same counter actions as `tcp-request session`: they act on the entry a
+            // `track-sc<n>` rule of this connection tracked. The connection runs before any
+            // data is read, so the expression is evaluated against the connection's samples
+            // (`ctx.as_ctx()`), not a live request; a caller that tracks none (QUIC owner)
+            // leaves the slots `None` and these are no-ops.
+            alcyon_config::TcpReqConnAction::ScIncGpc0 { sc } => {
+                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                sc_gpc_rule(proxies, tracked, *sc, Gpc::Zero, GpcOp::Inc);
+            }
+            alcyon_config::TcpReqConnAction::ScIncGpc1 { sc } => {
+                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                sc_gpc_rule(proxies, tracked, *sc, Gpc::One, GpcOp::Inc);
+            }
+            alcyon_config::TcpReqConnAction::ScSetGpt0 { sc, expr } => {
+                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
+                sc_gpc_rule(proxies, tracked, *sc, Gpc::Zero, GpcOp::SetTag(val));
+            }
+            alcyon_config::TcpReqConnAction::ScIncGpc { idx, sc } => {
+                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::Inc);
+            }
+            alcyon_config::TcpReqConnAction::ScAddGpc { idx, sc, expr } => {
+                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let n = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
+                sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::Add(u64::from(n)));
+            }
+            alcyon_config::TcpReqConnAction::ScSetGpt { idx, sc, expr } => {
+                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
+                sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
+            }
             _ => {}
         }
     }
