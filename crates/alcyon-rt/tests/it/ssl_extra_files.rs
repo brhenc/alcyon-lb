@@ -24,6 +24,8 @@
 //! | X5 | `ssl-load-extra-files none` | full.pem  | 0  | |
 //! | L1 | `ssl-load-extra-files foo`  | a.crt     | 1  | `'ssl-load-extra-files' expects one or multiple arguments (none, all, bundle, sctl, ocsp, issuer).` |
 //! | L2 | `ssl-load-extra-files`      | a.crt     | 1  | same as L1 |
+//! | O1 | (none), `full.pem.ocsp` present | full.pem | 0 | a `[WARNING]` naming `<dir>/full.pem.ocsp` (Alcyon: not loaded) |
+//! | O2 | `ssl-load-extra-files none`, `full.pem.ocsp` present | full.pem | 0 | nothing about `ocsp` |
 //!
 //! Set `T281_ORACLE=/path/to/haproxy` to run these tests against `HAProxy`.
 
@@ -331,4 +333,28 @@ fn s3_listen_ssl_crt_no_key_none() {
     assert_ne!(c, Some(0), "{o}");
     assert!(o.contains("a.crt"), "{o}");
     assert!(!o.contains("a.crt.key"), "{o}");
+}
+
+/// O1: an OCSP response next to the certificate (`<crt>.ocsp`) is named in a load warning.
+/// `HAProxy` loads it (here it cannot use it: no issuer, so it warns too); Alcyon does not staple
+/// OCSP responses and says that it ignores the file (`docs/differences.md`).
+#[test]
+fn o1_ocsp_file_is_warned_about() {
+    let dir = extra_files_dir();
+    let d = dir.path().display();
+    std::fs::write(dir.path().join("full.pem.ocsp"), "garbage\n").expect("ocsp");
+    let (c, o) = run(None, &format!("{d}/full.pem"));
+    assert_eq!(c, Some(0), "{o}");
+    assert!(o.contains("[WARNING]") && o.contains(&format!("{d}/full.pem.ocsp")), "{o}");
+}
+
+/// O2: with `ssl-load-extra-files none` the `.ocsp` file is not looked for, so nothing names it.
+#[test]
+fn o2_none_does_not_look_for_ocsp() {
+    let dir = extra_files_dir();
+    let d = dir.path().display();
+    std::fs::write(dir.path().join("full.pem.ocsp"), "garbage\n").expect("ocsp");
+    let (c, o) = run(Some("ssl-load-extra-files none"), &format!("{d}/full.pem"));
+    assert_eq!(c, Some(0), "{o}");
+    assert!(!o.contains("ocsp"), "{o}");
 }

@@ -1166,3 +1166,28 @@ What Alcyon does (all verified against HAProxy 3.5-dev11, `crates/alcyon-rt/test
   `mailers '<name>' is referenced on at least one proxy but Lua mailers are not configured so
   the setting will be ignored. Use 'examples/lua/mailers.lua' file for basic mailers support.`
   (the same warning HAProxy prints).
+
+## `ssl-load-extra-files`: `.sctl` and `.ocsp` files are not loaded
+
+HAProxy looks for `<crt>.sctl` (a Signed Certificate Timestamp list it sends in the handshake)
+and `<crt>.ocsp` (an OCSP response it staples, with `<crt>.issuer` to check it) next to each
+`crt`, unless `ssl-load-extra-files` leaves them out. Alcyon sends no SCT list and staples no
+OCSP response. It accepts the keyword values `sctl`, `ocsp` and `issuer`, and when such a file is
+present, it loads the certificate without it and warns:
+
+    [WARNING]  (<pid>) : '<crt>.ocsp' is present but not loaded: Alcyon does not send OCSP responses.
+
+(`.sctl` the same, "Signed Certificate Timestamp lists"). The file name follows
+`ssl-load-extra-del-ext` as the `.key` lookup does. A file HAProxy cannot parse is an error
+there (`.sctl`) or a warning (`.ocsp`); Alcyon does not read it at all. To silence the warning,
+remove the file or list only what is used (`ssl-load-extra-files key`).
+
+## `tune.ssl.maxrecord`: the record size is a fixed cap, and not exact on TLS 1.2
+
+HAProxy starts a connection with small records and grows them up to `tune.ssl.maxrecord` once the
+connection streams (with `tune.ssl.hard-maxrecord` as the hard cap). Alcyon has no streaming
+stage: `tune.ssl.maxrecord` (and `tune.ssl.hard-maxrecord`) caps every record from the first one.
+The cap is set through the record size on the wire, which is exact for TLS 1.3. On TLS 1.2 the
+plaintext of a record can be 2 bytes under the limit (AES-GCM, whose records carry an explicit
+nonce) or 1 byte over it (ChaCha20-Poly1305). A limit of 1 to 9 gives records of 10 bytes, the
+smallest rustls makes.

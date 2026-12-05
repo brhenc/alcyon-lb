@@ -567,16 +567,16 @@ pub fn load_cert_file(
     del_ext: bool,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
     let (certs, private_key) = load_pem(path)?;
+    // Remove the `.crt` extension first when `ssl-load-extra-del-ext` is set; `HAProxy` only
+    // strips the `.crt` extension (not, e.g., `.pem`). Every extra file is named from this base.
+    let base = if del_ext && path.extension().and_then(|e| e.to_str()).map(|e| e == "crt") == Some(true) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    };
     let key = match private_key {
         Some(key) => key,
         None => {
-            // Remove the `.crt` extension first when `ssl-load-extra-del-ext` is set; `HAProxy`
-            // only strips the `.crt` extension (not, e.g., `.pem`).
-            let base = if del_ext && path.extension().and_then(|e| e.to_str()).map(|e| e == "crt") == Some(true) {
-                path.with_extension("")
-            } else {
-                path.to_path_buf()
-            };
             if !extra_files.key {
                 return Err(format!("No Private Key found in '{}'.", base.display()));
             }
@@ -595,8 +595,32 @@ pub fn load_cert_file(
     if certs.is_empty() {
         return Err(format!("No certificates found in {}", path.display()));
     }
+    warn_unloaded_extra_files(&base, extra_files);
 
     Ok((certs, key))
+}
+
+/// `HAProxy` loads `<crt>.sctl` and `<crt>.ocsp` (and, for the OCSP response, `<crt>.issuer`).
+/// Alcyon sends no SCT list and staples no OCSP response, so it says that it leaves such a file
+/// alone rather than skip it silently (`docs/differences.md`).
+fn warn_unloaded_extra_files(base: &std::path::Path, extra_files: &alcyon_config::SslExtraFiles) {
+    for (wanted, ext, what) in [
+        (extra_files.sctl, "sctl", "Signed Certificate Timestamp lists"),
+        (extra_files.ocsp, "ocsp", "OCSP responses"),
+    ] {
+        let mut file = base.as_os_str().to_owned();
+        file.push(".");
+        file.push(ext);
+        let file = std::path::PathBuf::from(file);
+        if wanted && file.exists() {
+            alcyon_config::stderr_line!(
+                "[WARNING]  ({}) : '{}' is present but not loaded: Alcyon does not send {}.",
+                std::process::id(),
+                file.display(),
+                what
+            );
+        }
+    }
 }
 
 /// Reads the certificates and (optionally) the private key out of one PEM file, without
