@@ -230,7 +230,7 @@ pub fn from_any(a: &SocketAddrAny) -> Option<SocketAddr> {
 /// # Errors
 /// Returns an error if socket creation fails or if `connect` fails immediately with an error other than `EINPROGRESS`.
 pub fn connect(addr: SocketAddr) -> io::Result<(OwnedFd, bool)> {
-    connect_opts(addr, false, None, None)
+    connect_opts(addr, false, None, None, None, None)
 }
 
 /// [`connect`], with TCP Fast Open when `tfo` (server `tfo`): `TCP_FASTOPEN_CONNECT`, which
@@ -242,7 +242,14 @@ pub fn connect(addr: SocketAddr) -> io::Result<(OwnedFd, bool)> {
 ///
 /// # Errors
 /// As [`connect`].
-pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>, source: Option<SocketAddr>) -> io::Result<(OwnedFd, bool)> {
+pub fn connect_opts(
+    addr: SocketAddr,
+    tfo: bool,
+    md5sig: Option<&[u8]>,
+    source: Option<SocketAddr>,
+    cc: Option<&str>,
+    tcp_ut: Option<u32>,
+) -> io::Result<(OwnedFd, bool)> {
     let family = match addr {
         SocketAddr::V4(_) => AddressFamily::INET,
         SocketAddr::V6(_) => AddressFamily::INET6,
@@ -278,6 +285,16 @@ pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>, source: 
         // connection left in `TIME_WAIT` be reused (S5: two connections on the same port).
         net::sockopt::set_socket_reuseaddr(&fd, true)?;
         net::bind(&fd, &src)?;
+    }
+    if let Some(name) = cc {
+        // Best effort, like `HAProxy` (`proto_tcp.c`): the kernel checks the algorithm at
+        // connect time and refuses a name it does not allow; the connection is still made
+        // with the default and no line is logged per connection.
+        let _ = net::sockopt::set_tcp_congestion(&fd, name);
+    }
+    if let Some(ms) = tcp_ut {
+        // Best effort, like `HAProxy` (`proto_tcp.c`): a refused user timeout is minor.
+        let _ = net::sockopt::set_tcp_user_timeout(&fd, ms);
     }
 
     let any = to_any(addr);

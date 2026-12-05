@@ -12136,6 +12136,8 @@ fn init_client_session(
                 srv_set.tfo_of(target),
                 target_slot.and_then(|i| srv_set.md5sig_at(i)).map(str::as_bytes),
                 source,
+                target_slot.and_then(|i| srv_set.cc_at(i)),
+                target_slot.and_then(|i| srv_set.tcp_ut_at(i)),
             )
             .inspect_err(|e| sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)));
             if let Ok((srv_fd, immediate)) = connected {
@@ -13326,6 +13328,8 @@ fn retry_server_connect(
         be_srv.tfo_of(target_addr),
         s_idx.and_then(|i| be_srv.md5sig_at(i)).map(str::as_bytes),
         source,
+        s_idx.and_then(|i| be_srv.cc_at(i)),
+        s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
     )
     .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {
@@ -19796,6 +19800,8 @@ impl EngineDispatcher<'_> {
             // A new connection (no reuse): take the next source port now; a reused connection
             // keeps its already-bound socket and must not advance the counter.
             s_idx.and_then(|i| be_srv.source_addr_at(i)),
+            s_idx.and_then(|i| be_srv.cc_at(i)),
+            s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
         )
         .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {
@@ -20011,6 +20017,8 @@ impl EngineDispatcher<'_> {
             be_srv.tfo_of(target_addr),
             s_idx.and_then(|i| be_srv.md5sig_at(i)).map(str::as_bytes),
             source,
+            s_idx.and_then(|i| be_srv.cc_at(i)),
+            s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
         )
         .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {

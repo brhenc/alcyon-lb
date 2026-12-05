@@ -120,9 +120,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("renegotiate", Arg::None, TLS),
     kw!("sigalgs", Arg::Word, TLS),
     kw!("tls-tickets", Arg::None, TLS),
-    // src/cfgparse-tcp.c
-    kw!("cc", Arg::Word, Ignore("the TCP congestion control algorithm")),
-    kw!("tcp-ut", Arg::Delay, Ignore("the TCP user timeout")),
     // src/tcpcheck.c
     kw!("healthcheck", Arg::Word, CHECK),
 ];

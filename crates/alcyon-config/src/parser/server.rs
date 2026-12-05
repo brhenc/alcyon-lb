@@ -266,6 +266,7 @@ pub(crate) fn parse_server(
     let mut backup = base.is_some_and(|d| d.backup);
     let mut tfo = base.is_some_and(|d| d.tfo);
     let mut non_stick = base.is_some_and(|d| d.non_stick);
+    let mut cc = base.and_then(|d| d.cc.clone());
     let mut cookie = base.and_then(|d| d.cookie.clone());
     let mut redir = base.and_then(|d| d.redir.clone());
     let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
@@ -284,6 +285,10 @@ pub(crate) fn parse_server(
     // no key in the default-server (and nothing inherits one); a server's key comes
     // only from its own `tcp-md5sig`.
     let mut md5sig = None;
+    // Like `tcp-md5sig`: `default-server` carries no address, so HAProxy's `srv_parse_tcp_ut`
+    // stores the value only for servers that have one; a `default-server`'s `tcp-ut` is accepted
+    // and dropped, and nothing inherits it.
+    let mut tcp_ut = None;
     let mut agent = base.map(|d| d.agent.clone()).unwrap_or_default();
     let mut puid = 0u32;
     let index = u32::try_from(servers.len()).unwrap_or(u32::MAX);
@@ -514,6 +519,48 @@ pub(crate) fn parse_server(
             }
             "tfo" => tfo = true,
             "no-tfo" => tfo = false,
+            "cc" => {
+                // `srv_parse_cc`: the algorithm name is stored verbatim (the next token,
+                // whatever it is); the kernel validates it at `connect` time (an unknown
+                // name is refused there, not at load, so a bogus name loads cleanly).
+                // A missing argument is refused here.
+                let kw = &tokens[i];
+                if let Some(arg) = tokens.get(i + 1) {
+                    cc = Some(arg.text.clone());
+                    i += 1;
+                } else {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!(
+                            "'server {proxy}/{}' : 'cc' : missing TCP congestion control algorithm.",
+                            tokens[1].text.as_str()
+                        ),
+                    ));
+                }
+            }
+            "tcp-ut" => {
+                // `srv_parse_tcp_ut`: a delay in milliseconds. A `server` line always
+                // carries an address, so the value is stored here. (`default-server`
+                // carries no address, so its `tcp-ut` is accepted and dropped there.)
+                let kw = &tokens[i];
+                if let Some(arg) = tokens.get(i + 1) {
+                    tcp_ut = Some(parse_tcp_ut(arg, &format!(
+                        "'server {proxy}/{}' : ",
+                        tokens[1].text.as_str()
+                    ))?);
+                    i += 1;
+                } else {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!(
+                            "'server {proxy}/{}' : 'tcp-ut' : missing TCP User Timeout value.",
+                            tokens[1].text.as_str()
+                        ),
+                    ));
+                }
+            }
             "backup" => backup = true,
             "no-backup" => backup = false,
             "disabled" => {
@@ -625,6 +672,12 @@ pub(crate) fn parse_server(
     }
     if let Some(prefix) = redir {
         extras.redir.push((index, prefix.into_boxed_str()));
+    }
+    if let Some(algo) = cc {
+        extras.cc.push((index, algo.into_boxed_str()));
+    }
+    if let Some(ms) = tcp_ut {
+        extras.tcp_ut.push((index, ms));
     }
     if port_ofst != 0 {
         extras.port_ofst.push((index, port_ofst));
@@ -1650,6 +1703,39 @@ fn parse_default_server_settings(
             }
             "tfo" => cfg.tfo = true,
             "no-tfo" => cfg.tfo = false,
+            "cc" => {
+                // `srv_parse_cc`: the algorithm is inherited by the servers it
+                // defines; the kernel validates the name at `connect` time. The name
+                // itself is required.
+                let kw = &tokens[i];
+                if let Some(arg) = tokens.get(i + 1) {
+                    cfg.cc = Some(arg.text.as_str().into());
+                    i += 1;
+                } else {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        "'cc' : missing TCP congestion control algorithm.",
+                    ));
+                }
+            }
+            "tcp-ut" => {
+                // `default-server` has no address, so `srv_parse_tcp_ut` validates the
+                // value but stores nothing (HAProxy stores it only when the server has
+                // an IPv4/IPv6 address). See the test comment on row 5. The value is
+                // still validated, so a bogus one is refused.
+                let kw = &tokens[i];
+                if let Some(arg) = tokens.get(i + 1) {
+                    let _ = parse_tcp_ut(&arg, "")?;
+                    i += 1;
+                } else {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        "'tcp-ut' : missing TCP User Timeout value.",
+                    ));
+                }
+            }
             "backup" => cfg.backup = true,
             "no-backup" => cfg.backup = false,
             "disabled" => cfg.disabled = true,
