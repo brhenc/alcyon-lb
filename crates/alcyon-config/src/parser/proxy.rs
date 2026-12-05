@@ -7,6 +7,30 @@ use super::*;
 use crate::ast::{HttpMode, HttpRestrictReqHdrNames};
 use crate::ast::global::WarnStyle;
 
+// `http-send-name-header <header>`: the request header in which the target server's name is
+// sent to the server. The name is stored as written (Alcyon keeps header case as configured,
+// unlike HAProxy which lowercases it); the forbidden-name check below is case-insensitive,
+// matching HAProxy's `strcasecmp`.
+pub(crate) fn parse_send_name_header(tokens: &[Token], kw: &Token) -> Result<String, ConfigError> {
+    let name = tokens
+        .get(1)
+        .map(|t| t.text.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ConfigError::new(kw.line, kw.col, "'http-send-name-header' requires a header string."))?;
+    if name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+    {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' cannot be used as header name for 'http-send-name-header' directive.", name),
+        ));
+    }
+    Ok(name.to_string())
+}
+
 pub(crate) fn parse_listen_header(
     tokens: &[Token],
     kw: &Token,
@@ -118,6 +142,7 @@ pub(crate) fn parse_listen_header(
         log_format_sd: defaults.and_then(|d| d.log_format_sd.clone()),
         log_steps: None,
         unique_id_header: defaults.and_then(|d| d.unique_id_header.clone()),
+        send_name_header: defaults.and_then(|d| d.send_name_header.clone()),
         req_header_captures: Vec::new(),
         res_header_captures: Vec::new(),
         cookie_capture: None,
@@ -245,6 +270,7 @@ pub(crate) fn parse_frontend_header(
         log_format_sd: defaults.and_then(|d| d.log_format_sd.clone()),
         log_steps: None,
         unique_id_header: defaults.and_then(|d| d.unique_id_header.clone()),
+        send_name_header: defaults.and_then(|d| d.send_name_header.clone()),
         req_header_captures: Vec::new(),
         res_header_captures: Vec::new(),
         cookie_capture: None,
@@ -366,6 +392,7 @@ fn backend_from_parts(
         log_steps: None,
         unique_id_format: defaults.and_then(|d| d.unique_id_format.clone()),
         unique_id_header: defaults.and_then(|d| d.unique_id_header.clone()),
+        send_name_header: defaults.and_then(|d| d.send_name_header.clone()),
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         abortonclose: defaults.and_then(|d| d.abortonclose),
@@ -688,6 +715,10 @@ pub(crate) fn parse_listen_directive(
             }
             None => Err(ConfigError::new(kw.line, kw.col, "unique-id-header expects an argument.".to_string())),
         },
+        "http-send-name-header" => {
+            proxy.send_name_header = Some(parse_send_name_header(tokens, kw)?);
+            Ok(())
+        }
         "capture" => {
             let rule_slots = rule_capture_slots(&proxy.http_req_rules);
             parse_capture(&mut proxy.req_header_captures, &mut proxy.res_header_captures, &mut proxy.cookie_capture, rule_slots, tokens, kw, "proxy", cookie_len)
@@ -880,6 +911,13 @@ pub(crate) fn parse_frontend_directive(
             }
             None => Err(ConfigError::new(kw.line, kw.col, "unique-id-header expects an argument.".to_string())),
         },
+        // A frontend has no backend capability: `HAProxy` warns and ignores the header, but
+        // still validates the line (an invalid name is an ALERT).
+        "http-send-name-header" => {
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'http-send-name-header' ignored because frontend '{}' has no backend capability.", fe.name));
+            fe.send_name_header = Some(parse_send_name_header(tokens, kw)?);
+            Ok(())
+        }
         "capture" => {
             let rule_slots = rule_capture_slots(&fe.http_req_rules);
             parse_capture(&mut fe.req_header_captures, &mut fe.res_header_captures, &mut fe.cookie_capture, rule_slots, tokens, kw, "frontend", cookie_len)
@@ -1092,6 +1130,10 @@ pub(crate) fn parse_backend_directive(
             }
             None => Err(ConfigError::new(kw.line, kw.col, "unique-id-header expects an argument.".to_string())),
         },
+        "http-send-name-header" => {
+            be.send_name_header = Some(parse_send_name_header(tokens, kw)?);
+            Ok(())
+        }
         // `HAProxy`: "'capture' ignored because backend has no frontend capability"; the line
         // is still checked (a `capture cookie` whose length is too long warns of the
         // truncation), then dropped.

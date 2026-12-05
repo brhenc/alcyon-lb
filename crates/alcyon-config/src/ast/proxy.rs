@@ -101,6 +101,8 @@ pub struct DefaultsSection {
     pub log_format_sd: Option<String>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
+    /// `http-send-name-header`: the request header the server's name is sent to it in.
+    pub send_name_header: Option<String>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -715,6 +717,8 @@ pub struct ListenSection {
     pub log_steps: Option<u8>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
+    /// `http-send-name-header`: the request header the server's name is sent to it in.
+    pub send_name_header: Option<String>,
     /// `capture request header`, in declaration order.
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
@@ -1020,6 +1024,7 @@ impl Default for ListenSection {
             log_format_sd: None,
             log_steps: None,
             unique_id_header: None,
+            send_name_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
             cookie_capture: None,
@@ -1162,6 +1167,8 @@ pub struct FrontendSection {
     pub log_steps: Option<u8>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
+    /// `http-send-name-header`: the request header the server's name is sent to it in.
+    pub send_name_header: Option<String>,
     /// `capture request header`, in declaration order.
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
@@ -1270,6 +1277,7 @@ impl Default for FrontendSection {
             log_format_sd: None,
             log_steps: None,
             unique_id_header: None,
+            send_name_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
             cookie_capture: None,
@@ -1333,6 +1341,8 @@ pub struct BackendSection {
     pub unique_id_format: Option<String>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
+    /// `http-send-name-header`: the request header the server's name is sent to it in.
+    pub send_name_header: Option<String>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -1506,6 +1516,7 @@ impl Default for BackendSection {
             log_steps: None,
             unique_id_format: None,
             unique_id_header: None,
+            send_name_header: None,
             log_health_checks: false,
             buffer_request: false,
             abortonclose: None,

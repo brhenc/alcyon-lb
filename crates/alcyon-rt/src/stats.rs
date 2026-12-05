@@ -1701,6 +1701,7 @@ mod tests {
             step_log_flags: 0,
             unique_id_format: None,
             unique_id_header: None,
+            send_name_header: None,
             req_capture_slots: std::sync::Arc::new([]),
             res_capture_slots: std::sync::Arc::new([]),
             log_count: std::sync::Arc::default(),
