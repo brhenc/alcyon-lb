@@ -102,6 +102,9 @@ pub struct BackendTlsOptions {
     pub max_ver: Option<alcyon_config::TlsVersion>,
     /// `no-ssl-reuse`: never resume a session.
     pub no_reuse: bool,
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to the backend's TLS:
+    /// the maximum number of bytes of plaintext in one record, 0 for no limit.
+    pub maxrecord: usize,
 }
 
 impl Default for BackendTlsOptions {
@@ -115,6 +118,7 @@ impl Default for BackendTlsOptions {
             min_ver: None,
             max_ver: None,
             no_reuse: false,
+            maxrecord: 0,
         }
     }
 }
@@ -246,6 +250,9 @@ pub(crate) struct BindPlan {
     pub(crate) crt_ignore_err: X509ErrMask,
     pub(crate) ca_ignore_err: X509ErrMask,
     pub(crate) no_ca_names: bool,
+    /// The maximum number of bytes of plaintext in one record (0 for no limit), from the global
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
+    pub(crate) maxrecord: usize,
 }
 
 impl BindPlan {
@@ -264,6 +271,7 @@ impl BindPlan {
             crt_ignore_err: X509ErrMask::EMPTY,
             ca_ignore_err: X509ErrMask::EMPTY,
             no_ca_names: false,
+            maxrecord: 0,
         }
     }
 
@@ -318,6 +326,7 @@ impl BindPlan {
             crt_ignore_err: bind.crt_ignore_err(),
             ca_ignore_err: bind.ca_ignore_err(),
             no_ca_names: bind.no_ca_names(),
+            maxrecord: bind.ssl_maxrecord,
         })
     }
 

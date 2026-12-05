@@ -296,6 +296,10 @@ pub struct ServerSsl {
     pub min_ver: Option<TlsVersion>,
     /// `ssl-max-ver`, also `force-tlsv1x` / `no-tlsv13`.
     pub max_ver: Option<TlsVersion>,
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to this server's
+    /// TLS: the maximum number of bytes of plaintext in one record, 0 for no limit (the
+    /// smaller of the two limits).
+    pub maxrecord: usize,
     /// `no-ssl-reuse`: no session resumption.
     pub no_reuse: bool,
     /// `check-ssl` (`Some(true)`), `no-check-ssl` (`Some(false)`); `None` follows `ssl`

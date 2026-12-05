@@ -596,6 +596,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
     if let Some(g) = global.as_ref() {
         apply_ssl_default_versions(g, &mut listens, &mut frontends, &mut backends)?;
+        apply_ssl_maxrecord(g, &mut listens, &mut frontends, &mut backends);
     }
 
     stick::allocate_server_id(&mut listens, &mut frontends, &mut backends);
@@ -1232,6 +1233,34 @@ fn apply_ssl_default_versions(
         ssl.max_ver = range.max;
     }
     Ok(())
+}
+
+/// The effective maximum number of bytes of plaintext in one TLS record: the smaller of
+/// `tune.ssl.maxrecord` and `tune.ssl.hard-maxrecord` (0 for either means that one is
+/// unlimited). Alcyon has no streamer flag, so unlike `HAProxy` the maxrecord is not skipped
+/// for large transfers; both limits apply to every record.
+fn ssl_record_limit(maxrecord: usize, hard_maxrecord: usize) -> usize {
+    let max = if maxrecord == 0 { usize::MAX } else { maxrecord };
+    let hard = if hard_maxrecord == 0 { usize::MAX } else { hard_maxrecord };
+    let limit = max.min(hard);
+    if limit == usize::MAX { 0 } else { limit }
+}
+
+fn apply_ssl_maxrecord(
+    global: &GlobalSection,
+    listens: &mut [ListenSection],
+    frontends: &mut [FrontendSection],
+    backends: &mut [BackendSection],
+) {
+    let limit = ssl_record_limit(global.tune_ssl_maxrecord, global.tune_ssl_hard_maxrecord);
+    let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
+    for bind in binds.filter(|b| b.ssl) {
+        bind.ssl_maxrecord = limit;
+    }
+    let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
+    for ssl in servers.filter_map(|s| s.ssl.as_mut()) {
+        ssl.maxrecord = limit;
+    }
 }
 
 /// An unnamed `defaults` section, and what its `http-check` rules need to be resolved.

@@ -81,6 +81,7 @@ fn test_sni_multi_cert_dispatch() {
         id: None,
         min_ver: None,
         max_ver: None,
+        ssl_maxrecord: 0,
     };
     let bind = alcyon_tls::tcp::from_bind_config(&bind).expect("bind");
 

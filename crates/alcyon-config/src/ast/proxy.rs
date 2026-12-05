@@ -482,6 +482,10 @@ pub struct BindConfig {
     pub min_ver: Option<TlsVersion>,
     /// `ssl-max-ver`, likewise.
     pub max_ver: Option<TlsVersion>,
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to this SSL bind: the
+    /// maximum number of bytes of plaintext in one record, 0 for no limit. The effective limit
+    /// is the smaller of the two (the hard cap always applies).
+    pub ssl_maxrecord: usize,
 }
 
 impl BindConfig {

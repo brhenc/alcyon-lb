@@ -5967,6 +5967,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 id: None,
                 min_ver: None,
                 max_ver: None,
+                ssl_maxrecord: 0,
             });
         }
     }
@@ -7127,6 +7128,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     id: None,
                     min_ver: None,
                     max_ver: None,
+                    ssl_maxrecord: 0,
                 }]
             } else {
                 listen.binds.clone()

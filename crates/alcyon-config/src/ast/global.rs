@@ -442,6 +442,13 @@ pub struct GlobalSection {
     pub ssl_default_bind_versions: TlsRange,
     /// The version bounds `ssl-default-server-options` sets, for `server` lines.
     pub ssl_default_server_versions: TlsRange,
+    /// `tune.ssl.maxrecord` (`global_ssl.max_record`): the maximum number of bytes of plaintext
+    /// in a single TLS record; 0 means no limit. Alcyon has no streamer flag, so it is applied
+    /// to every record (HAProxy stops limiting once a stream is detected).
+    pub tune_ssl_maxrecord: usize,
+    /// `tune.ssl.hard-maxrecord` (`global_ssl.hard_max_record`): the maximum number of bytes of
+    /// plaintext in a TLS record that is never exceeded; 0 means no limit.
+    pub tune_ssl_hard_maxrecord: usize,
     /// Syslog targets declared here. Proxy sections inherit these with `log global`,
     /// which is how the canonical `HAProxy` configuration declares logging.
     pub logs: Vec<LogConfig>,
