@@ -28,10 +28,10 @@ OUT = "docs/provenance/LOCAL-MODELS.md"
 SEP = "\x1e"
 
 PATTERNS = [
-    ("trailer", re.compile(r"^(?P<model>[^\n(]+?)\s*(\((?P<case>\w+)|$)")),
+    ("trailer", re.compile(r"^(?P<model>[^\n(]+?)\s*(\((?P<case>C\d{4}-[A-Z0-9]+|\w+)|$)")),
     ("queue", re.compile(r"^(?P<case>[\w.-]+): (?:\w+ )?patch from the (?P<model>[\w. -]+?) queue \(unreviewed\)")),
-    ("as-written", re.compile(r"as written by (?P<model>[\w.-]+) \((?P<case>\w+) case, unmodified\)")),
-    ("body", re.compile(r"^Written by (?P<model>[\w.-]+) \(local, \S+ (?P<case>\w+) run", re.M)),
+    ("as-written", re.compile(r"as written by (?P<model>[\w.-]+) \((?P<case>C\d{4}-[A-Z0-9]+|\w+) case, unmodified\)")),
+    ("body", re.compile(r"^Written by (?P<model>[\w.-]+) \(local, \S+ (?P<case>C\d{4}-[A-Z0-9]+|\w+) run", re.M)),
 ]
 
 # The 2026-10-15 Qwen queue commits did not record the model's version. The queue that day ran
