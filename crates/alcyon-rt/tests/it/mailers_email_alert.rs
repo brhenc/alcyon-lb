@@ -379,3 +379,25 @@ fn m1e_email_alert_in_frontend_loads() {
         "M1e should be quiet: {err}"
     );
 }
+
+/// M11 (measured 12-05 on 3.5-dev11): `email-alert` lines are inherited through named
+/// `defaults` (`from`), chained (`defaults d2 from d1`) and unnamed (`defaults from d1`). A
+/// proxy completed by what it inherits plus its own lines is not warned about; one left
+/// incomplete is, under its own name and kind.
+#[test]
+fn m11_email_alert_inherited_from_named_defaults() {
+    let text = "global\n    thread-groups 1\nmailers m\n    mailer smtp1 127.0.0.1:2525\n\
+        defaults d1\n    mode http\n    timeout client 3s\n    timeout server 3s\n    timeout connect 1s\n\
+        \x20   email-alert mailers m\n    email-alert from a@b\n\
+        defaults d2 from d1\n    email-alert to c@d\n\
+        defaults from d1\n\
+        frontend f\n    bind 127.0.0.1:18183\n    default_backend b\n\
+        backend b from d1\n    email-alert to c@d\n    server s1 127.0.0.1:18184\n\
+        listen l from d1\n    bind 127.0.0.1:18185\n    server s1 127.0.0.1:18184\n\
+        backend b2 from d2\n    server s1 127.0.0.1:18184\n";
+    let (rc, err) = check(&[("m11.cfg", text)]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(err.contains("'email-alert' will be ignored for frontend 'f' ("), "M11 f: {err}");
+    assert!(err.contains("'email-alert' will be ignored for proxy 'l' ("), "M11 l: {err}");
+    assert!(!err.contains("for backend 'b"), "M11: b and b2 are complete: {err}");
+}
