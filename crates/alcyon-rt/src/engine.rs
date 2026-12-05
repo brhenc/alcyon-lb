@@ -3011,6 +3011,9 @@ pub struct Engine {
     maxaccept: u32,
     /// Global HTTP/2 flood mitigation configuration.
     pub global_h2_flood_config: alcyon_proto::H2FloodConfig,
+    /// HTTP/1 frontend glitches threshold (`tune.h1.fe.glitches-threshold`), fixed at load;
+    /// `0` means no limit.
+    pub global_h1_fe_glitches_threshold: u16,
     /// Shared idle backend connection pool across sessions (`http-reuse`).
     pub idle_backend_pool: IdlePool,
     /// The upkeep tasks (L1).
@@ -7370,6 +7373,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     .unwrap_or(0),
                 rxbuf: config.global.as_ref().and_then(|g| g.h2_fe_rxbuf).unwrap_or(0),
             },
+            global_h1_fe_glitches_threshold: config
+                .global
+                .as_ref()
+                .and_then(|g| g.h1_fe_glitches_threshold)
+                .unwrap_or(0),
+
             idle_backend_pool: IdlePool::default(),
             housekeeping,
             lifecycle: None,
@@ -7947,7 +7956,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 };
                 let raw_fd = ql.raw_fd();
                 let (proxies, now) = (&self.proxies, self.now);
-                let (bufsize, maxrewrite, flood) = (self.global_bufsize, self.global_maxrewrite, self.global_h2_flood_config);
+                let (bufsize, maxrewrite, flood, h1_glitch_threshold) = (self.global_bufsize, self.global_maxrewrite, self.global_h2_flood_config, self.global_h1_fe_glitches_threshold);
                 let lb_snap = &mut self.lb_snap;
                 // Refused by a rule, no mux context, or no session: one way out, which gives the
                 // tracked slots back and closes the connection.
@@ -7973,6 +7982,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         bufsize,
                         maxrewrite,
                         flood,
+                        h1_glitch_threshold,
                         false,
                         false,
                         (false, false, None),
@@ -10926,6 +10936,7 @@ fn register_new_session(
         engine.global_bufsize,
         engine.global_maxrewrite,
         engine.global_h2_flood_config,
+        engine.global_h1_fe_glitches_threshold,
         expect_proxy,
         expect_cip,
         listener_idx
@@ -11330,6 +11341,7 @@ fn init_client_session(
     global_bufsize: usize,
     global_maxrewrite: usize,
     global_h2_flood_config: alcyon_proto::H2FloodConfig,
+    global_h1_fe_glitches_threshold: u16,
     expect_proxy: bool,
     expect_cip: bool,
     bind_proxy: (bool, bool, Option<u32>),
@@ -11369,6 +11381,7 @@ fn init_client_session(
     sess.flags.set_to(sess_flags::CLI_UNIX, is_unix);
     sess.tracked_sc = tracked_sc;
     sess.h2_flood_config = global_h2_flood_config;
+    sess.h1_fe_glitches_threshold = global_h1_fe_glitches_threshold;
     let fe = &proxies[proxy_idx];
     sess.accept_unsafe_request = fe.stats_config.accept_unsafe_request;
     sess.flags.set_to(sess_flags::H2_UPGRADE_DISABLED, fe.disable_h2_upgrade);
@@ -12153,7 +12166,7 @@ fn h2_bridge_state(o: &mut SessionEntry, c: &mut SessionEntry, proxies: &crate::
     let Some(h2) = os.h2_ctx.as_deref() else { return false };
     let reset = crate::h2_bridge::stream_is_reset(h2, cs.h2_active().map_or(0, |a| a.id));
     let tx_pending = h2.tx_consumed < h2.tx_buf.len();
-    let glitches = h2.glitch_count as u64;
+    let glitches = h2.glitch_count as u32;
     let Some(crate::proxy::H2Role::Child(ch)) = cs.h2_role.as_deref_mut() else { return false };
     let mut wake = false;
     if reset && !ch.reset {
@@ -12178,7 +12191,7 @@ fn h2_bridge_state(o: &mut SessionEntry, c: &mut SessionEntry, proxies: &crate::
     if glitches > os.glitches_credited {
         let due = glitches - os.glitches_credited;
         os.glitches_credited = glitches;
-        for_tracked(proxies, cs, |data| data.add_glitches(due));
+        for_tracked(proxies, cs, |data| data.add_glitches(due as u64));
     }
     wake
 }
@@ -14708,10 +14721,10 @@ impl EngineDispatcher<'_> {
             // The glitches the HTTP/2 connection counted since the last pass go to the entries
             // its stream counters track (`glitch_cnt`, `glitch_rate`); while a stream is served,
             // the owner pass credits them, to the counters as the stream tracks them.
-            if let Some(n) = entry.sess.h2_ctx.as_ref().map(|h| h.glitch_count as u64).filter(|&n| n > entry.sess.glitches_credited && entry.sess.h2_owner().is_none_or(|o| o.children.is_empty())) {
+            if let Some(n) = entry.sess.h2_ctx.as_ref().map(|h| h.glitch_count as u32).filter(|&n| n > entry.sess.glitches_credited && entry.sess.h2_owner().is_none_or(|o| o.children.is_empty())) {
                 let due = n - entry.sess.glitches_credited;
                 entry.sess.glitches_credited = n;
-                for_tracked(self.proxies, &entry.sess, |data| data.add_glitches(due));
+                for_tracked(self.proxies, &entry.sess, |data| data.add_glitches(due as u64));
             }
             // A TCP stream stores what its `stick` rules took once the server has accepted
             // the connection (`AN_RES_STORE_RULES` runs on the first event of the response

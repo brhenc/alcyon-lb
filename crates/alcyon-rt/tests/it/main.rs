@@ -21,6 +21,7 @@ mod aborted_client_waiting_for_server;
 mod chunked_body_abort;
 mod common_helpers;
 mod abortonclose;
+mod h1_glitches;
 mod h1_lowercase_headers;
 mod http_check_expect_status_code;
 mod http_check_order;

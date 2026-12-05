@@ -715,11 +715,11 @@ pub fn ssl_fc<'a>(xprt: &'a ClientXprt, role: Option<&'a H2Role>) -> alcyon_samp
 ///
 /// For an HTTP/2 child stream, this borrows the connection's owner [`H2MuxContext`] from the
 /// same worker's [`crate::engine::SessionArena`] via its existing `owner` index. On HTTP/1,
-/// it answers `1` / `1` / `None` (no HTTP/1 glitch counter in Alcyon).
+/// it answers `1` / `1` / the HTTP/1 glitch count.
 #[derive(Clone, Copy)]
 pub enum ConnView<'a> {
-    /// HTTP/1 (or non-h2): 1 stream, max 1, no h1 glitch counter.
-    H1,
+    /// HTTP/1 (or non-h2): 1 stream, max 1, and the HTTP/1 glitches counted on the connection.
+    H1 { glitches: u16 },
     /// HTTP/2 connection: borrows the owner's `H2MuxContext`.
     H2(&'a H2MuxContext),
     /// HTTP/3 connection: borrows the owner's `H3MuxContext`.
@@ -737,7 +737,7 @@ impl<'a> ConnView<'a> {
         if sess.is_h2() {
             return None;
         }
-        Some(Self::H1)
+        Some(Self::H1 { glitches: sess.h1_glitches })
     }
 
     /// View for a connection's own [`TcpSession`] (owner or HTTP/1).
@@ -750,7 +750,7 @@ impl<'a> ConnView<'a> {
         } else if matches!(conn.h2_role.as_deref(), Some(H2Role::Child(_))) {
             None
         } else {
-            Some(Self::H1)
+            Some(Self::H1 { glitches: conn.h1_glitches })
         }
     }
 
@@ -758,7 +758,7 @@ impl<'a> ConnView<'a> {
     #[must_use]
     pub fn nb_streams(&self) -> u32 {
         match *self {
-            Self::H1 => 1,
+            Self::H1 { .. } => 1,
             Self::H2(h2) => {
                 use alcyon_proto::h2::H2StreamState::{HalfClosedLocal, HalfClosedRemote, Open};
                 let n = h2.streams.values().filter(|s| matches!(s.state, Open | HalfClosedRemote | HalfClosedLocal)).count();
@@ -772,18 +772,18 @@ impl<'a> ConnView<'a> {
     #[must_use]
     pub fn max_concurrent_streams(&self) -> u32 {
         match *self {
-            Self::H1 => 1,
+            Self::H1 { .. } => 1,
             Self::H2(h2) => h2.max_concurrent_streams,
             Self::H3(_) => 100,
         }
     }
 
-    /// Protocol glitches counted on the connection (`MUX_CTL_GET_GLITCHES`): `None` on HTTP/1
-    /// (not counted in Alcyon), `Some(n)` on HTTP/2 / HTTP/3.
+    /// Protocol glitches counted on the connection (`MUX_CTL_GET_GLITCHES`): the HTTP/1 count
+    /// on HTTP/1, the HTTP/2 / HTTP/3 counts on those.
     #[must_use]
     pub fn glitches(&self) -> Option<u64> {
         match *self {
-            Self::H1 => None,
+            Self::H1 { glitches } => Some(u64::from(glitches)),
             Self::H2(h2) => Some(h2.glitch_count as u64),
             Self::H3(h3) => Some(u64::from(h3.glitch_count)),
         }
@@ -1309,7 +1309,7 @@ pub struct TcpSession {
     /// (`flush_stick_bytes`).
     pub stick_acct_in: u64,
     /// The HTTP/2 glitches already credited to the tracked entries (`glitch_cnt`).
-    pub glitches_credited: u64,
+    pub glitches_credited: u32,
     /// What the servers sent in the requests that are over and not credited yet.
     pub stick_out_pending: u64,
     pub ending: Option<Ending>,
@@ -1396,6 +1396,16 @@ pub struct TcpSession {
     /// its streams' entries, or one of those streams. Boxed, as most sessions are neither.
     pub h2_role: Option<Box<H2Role>>,
     pub h2_flood_config: alcyon_proto::H2FloodConfig,
+    /// The HTTP/1 glitches seen on the client connection's request heads (an `accept-unsafe`
+    /// violation let through): `tune.h1.fe.glitches-threshold` counts these, and `fc_glitches`
+    /// reads them. `0` while the option is off, or none seen yet. `u16`: the counter is killed at
+    /// the threshold (always <= 65535) before it can wrap; without a threshold the count only
+    /// matters for `fc_glitches` and is never expected to exceed 65535.
+    pub h1_glitches: u16,
+    /// The HTTP/1 frontend glitches threshold (`tune.h1.fe.glitches-threshold`), fixed at load.
+    /// `0` means no limit. The backend threshold (`tune.h1.be.glitches-threshold`) is not
+    /// carried here: it only gates the server connection, which Alcyon does not close.
+    pub h1_fe_glitches_threshold: u16,
 }
 
 /// The HTTP/2 stream a session is serving: its id, how much of its request body has been
@@ -2088,6 +2098,8 @@ impl TcpSession {
             // Its fields are the next stream's, set when it starts (`h2_child_init`).
             h2_role: _,
             h2_flood_config: _,
+            h1_glitches,
+            h1_fe_glitches_threshold: _,
         } = self;
         *proxy_hdr_err = None;
         cliexp.clear();
@@ -2123,6 +2135,7 @@ impl TcpSession {
         *bc_err = None;
         *glitches_credited = 0;
         *stick_out_pending = 0;
+        *h1_glitches = 0;
         *ending = None;
         *client_proto = ClientProto::Auto;
         flags.0 = (flags.0 & KEEP_ON_PARK) | sess_flags::RETRY_CONN;
@@ -2368,6 +2381,8 @@ impl TcpSession {
             h2_idle_start: now,
             h2_role: None,
             h2_flood_config: alcyon_proto::H2FloodConfig::default(),
+            h1_glitches: 0,
+            h1_fe_glitches_threshold: 0,
         };
         // The client is not half-closed at the accept, so no `timeout client-fin` yet.
         s.arm_client(now);
@@ -3600,6 +3615,13 @@ impl TcpSession {
         self.htx_head = u32::try_from(head_len).unwrap_or(u32::MAX);
         let raw = self.htx_buf.htx_slice_mut();
         let mut slice = HtxSlice::over_received_with(raw, region, tail, blocks);
+        // A request line the parser let through under `accept_unsafe_request` (`#` or a high
+        // byte in the target) is a glitch (HAProxy `h1_report_glitch`, "ignored parsing
+        // error"): counted on the connection, so it carries over requests (T281 G2). Read before
+        // the mutable borrow below, on the connection so it survives across requests.
+        if h1_parser.glitch {
+            self.h1_glitches = self.h1_glitches.saturating_add(1);
+        }
         let stream: &mut dyn alcyon_proto::parser::HttpStream = &mut h1_parser;
         let mut close = stream.connection_close();
         let head_rewritten = stream.head_rewritten();
@@ -4313,6 +4335,25 @@ impl TcpSession {
                         return Ok(true);
                     }
                 };
+                // The HTTP/1 glitches threshold (`tune.h1.fe.glitches-threshold`), mirroring
+                // HAProxy's `_h1_report_glitch`: close mode once the count reaches 75% of `n`
+                // (the response carries `connection: close`), and the connection is killed --
+                // no answer -- once it reaches `n`. `n` of 0 (unset, or a non-numeric word) is
+                // no limit, so the whole block is skipped. The count was already credited in
+                // `validate_request_head` for this request's head.
+                let glitch_threshold = self.h1_fe_glitches_threshold;
+                if glitch_threshold != 0 {
+                    if self.h1_glitches >= glitch_threshold {
+                        // At the limit: kill the connection with no answer (FIN, no response).
+                        self.reject_client();
+                        return Ok(true);
+                    }
+                    // The 75% limit is computed in `u32` so `n * 3` cannot overflow a `u16`.
+                    if self.h1_glitches as u32 >= (glitch_threshold as u32 * 3 + 1) / 4 {
+                        // 75% of the limit: switch to close mode; this response carries `connection: close`.
+                        close = true;
+                    }
+                }
                 // Where the head's `Connection` headers are, while the facts still say (T439).
                 let mut conn_scan = None;
                 let mut parsed_size: Option<Option<u64>> = None;
@@ -6155,10 +6196,10 @@ mod tests {
     fn conn_view_reads_h1_h2_and_formats_debug() {
         use super::ConnView;
         use alcyon_sample::FrontConnState;
-        let h1 = ConnView::H1;
+        let h1 = ConnView::H1 { glitches: 0 };
         assert_eq!(h1.nb_streams(), 1);
         assert_eq!(h1.max_concurrent_streams(), 1);
-        assert_eq!(h1.glitches(), None);
+        assert_eq!(h1.glitches(), Some(0));
         let mut h2_ctx = alcyon_proto::mux_h2::H2MuxContext::new(alcyon_proto::ConnId(1), true);
         h2_ctx.max_concurrent_streams = 17;
         h2_ctx.glitch_count = 3;
@@ -6181,7 +6222,7 @@ mod tests {
 
         let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
         let mut s = super::TcpSession::new(std::os::fd::OwnedFd::from(a), Default::default(), 0, alcyon_sched::Tick::ETERNITY);
-        assert!(matches!(ConnView::from_conn(&s), Some(ConnView::H1)));
+        assert!(matches!(ConnView::from_conn(&s), Some(ConnView::H1 { .. })));
         s.h2_role = Some(Box::new(super::H2Role::Child(super::H2Child {
             owner: None,
             stream: super::H2ActiveStream { id: 1, body: Default::default(), chunk_out: false },

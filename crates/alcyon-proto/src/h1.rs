@@ -167,6 +167,10 @@ pub struct H1Parser {
     /// `option accept-unsafe-violations-in-http-request`: a `#` in the request target, and
     /// a forbidden character in an authority, are let through. Kept across `reset`.
     pub accept_unsafe_request: bool,
+    /// The request line just indexed carried a glitch let through under
+    /// `accept-unsafe-violations-in-http-request` (a `#` or a forbidden byte in the target).
+    /// Set by [`Self::index_request_line`], read by the connection to count it.
+    pub glitch: bool,
     /// Header lines of the request head so far, against [`MAX_REQUEST_HEADERS`].
     pub header_lines: u16,
     /// The last header line was a `TE` that is not sent on (its continuation lines are not).
@@ -361,6 +365,7 @@ impl H1Parser {
             prev_delim_len: 2,
             head_rewritten: false,
             accept_unsafe_request: false,
+            glitch: false,
             header_lines: 0,
             last_dropped: false,
             seen: 0,
@@ -381,6 +386,7 @@ impl H1Parser {
         self.saw_bare_cr = false;
         self.prev_delim_len = 2;
         self.head_rewritten = false;
+        self.glitch = false;
         self.header_lines = 0;
         self.last_dropped = false;
         self.seen = 0;
@@ -767,6 +773,7 @@ impl H1Parser {
         .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         self.prev_delim_len = span.eol_len;
         self.head_rewritten |= span.eol_len == 1 || !span.canonical;
+        self.glitch = span.glitch;
         self.phase = H1Phase::Headers;
         Ok(span.eol + span.eol_len)
     }
@@ -1345,6 +1352,9 @@ pub struct ReqLineSpan {
     /// The line is `method SP uri SP version` as `HAProxy` writes it to the server: one
     /// space between the parts and a version below 1.1 or exactly `HTTP/1.1`.
     pub canonical: bool,
+    /// `option accept-unsafe-violations-in-http-request` let a `#` or a forbidden byte
+    /// through in the target: one glitch, counted on the connection by the caller.
+    pub glitch: bool,
 }
 
 /// The outcome of [`scan_request_line`].
@@ -1383,11 +1393,13 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool) -> ReqLineScan {
         i += 1;
     }
     let start = i;
+    let mut glitch = false;
     while i < len {
         match buf[i] {
             b'#' if !accept_unsafe => return Invalid,
+            b'#' => glitch = true,
+            0x80.. if accept_unsafe => glitch = true,
             0x21..=0x7e => {}
-            0x80.. if accept_unsafe => {}
             _ => break,
         }
         i += 1;
@@ -1426,7 +1438,7 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool) -> ReqLineScan {
         return Invalid;
     }
     canonical &= !version_is_11(v) || v == b"HTTP/1.1";
-    Complete(ReqLineSpan { method, uri, version: start..i, eol: i, eol_len, canonical })
+    Complete(ReqLineSpan { method, uri, version: start..i, eol: i, eol_len, canonical, glitch })
 }
 
 /// Whether the header lines of a request head not yet whole, from `at` in `buf`, already
