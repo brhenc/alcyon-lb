@@ -1665,6 +1665,7 @@ mod tests {
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),
             h1_lower: false,
+            restrict_req_hdr_names: alcyon_config::HttpRestrictReqHdrNames::Preserve,
             error_files: std::collections::HashMap::new(),
             error_replies: std::collections::HashMap::new(),
             log_tag: None,
