@@ -348,6 +348,10 @@ pub struct ServerArrays {
     /// every server takes its full `maxconn`. At least 1 for a backend; `0` for a proxy that is
     /// not a dynamic backend (a listen keeps its static `maxconn`).
     fullconn: u32,
+    /// Whether any server's limit is dynamic (`minconn` below `maxconn`, with a `fullconn`):
+    /// fixed at load. When it is not, [`ServerSet::dynamic_maxconn`] is `maxconn_at` and reads
+    /// neither `minconn` nor the backend count (ins/req: the limit is read per server per request).
+    any_dynamic: bool,
     /// Per server `(wretr, wredis, econ)`: retries on it, redispatches away from it, and
     /// streams whose last connect attempt, out of retries, failed on it.
     server_retr: Arc<std::sync::Mutex<RetrCounts>>,
@@ -478,6 +482,7 @@ impl Default for ServerArrays {
             server_maxconn: std::iter::empty().collect(),
             server_minconns: std::iter::empty().collect(),
             fullconn: 0,
+            any_dynamic: false,
             server_retr: Arc::default(),
             server_check_configs: Vec::new(),
             server_tls: Vec::new(),
@@ -511,6 +516,7 @@ impl ServerArrays {
             minconns.push(mn);
             maxconns.push(m);
         }
+        let any_dynamic = fullconn > 0 && minconns.iter().zip(&maxconns).any(|(&mn, &m)| mn > 0 && m != Some(mn));
         let base = servers
             .iter()
             .enumerate()
@@ -595,6 +601,7 @@ impl ServerArrays {
             server_maxconn: maxconns.into_iter().collect(),
             server_minconns: minconns.into_iter().collect(),
             fullconn,
+            any_dynamic,
             server_retr: Arc::default(),
             server_check_configs: server_check_configs(servers, check_timeout),
             server_tls: Vec::new(),
@@ -1595,6 +1602,9 @@ impl<'a> ServerSet<'a> {
         let mc = self.maxconn_at(i)?;
         if mc == 0 {
             return None;
+        }
+        if !self.0.srv.any_dynamic {
+            return Some(mc);
         }
         let minconn = self.minconn_at(i);
         let fullconn = self.0.srv.fullconn;
