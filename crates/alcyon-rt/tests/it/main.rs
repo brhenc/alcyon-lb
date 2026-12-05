@@ -626,6 +626,7 @@ mod tcp_response_first_eval;
 mod tcp_response_forward_first;
 mod stats_gaps_1128;
 mod stats_http_bytes;
+mod stats_intercepted;
 mod return_errorfile_status;
 mod server_redir;
 mod server_port_offset;

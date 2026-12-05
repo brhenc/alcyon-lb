@@ -302,7 +302,7 @@ impl StatRow {
     /// The columns `HAProxy` prints for an object and Alcyon does not track: the per-protocol
     /// and TLS module counters (`h1_*`, `h2_*`, `ssl_*`),
     /// the connection-pool gauges of a server, `lastsess`, `srid`, the session and request
-    /// counts by protocol, `intercepted` and the backend's `agg_*`. They get what `HAProxy`
+    /// counts by protocol and the backend's `agg_*`. They get what `HAProxy`
     /// prints for an object that has seen nothing (0, `lastsess` -1), so a consumer that
     /// reads them by name finds them (T245). `obj` is `F`, `B` or `S`.
     fn default_untracked(&mut self, obj: char, http: bool, algo: &str) {
@@ -318,7 +318,6 @@ impl StatRow {
                 }
                 if http {
                     self.default_to("cache_hint_hits", "0");
-                    self.default_to("intercepted", "0");
                 }
             }
             'B' => {
@@ -922,6 +921,9 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     let denied: u64 = proxy.stats.iter().map(|s| s.denied_conn.load(std::sync::atomic::Ordering::Relaxed)).sum();
     r.set("stot", stot.saturating_sub(failed_hs).saturating_sub(denied));
     r.set("dreq", proxy.stats.iter().map(|s| s.denied_req.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
+    // The HTTP requests the frontend answered itself (`http-request return`/`redirect`/`auth`,
+    // a `monitor-uri` hit, the stats page): never the backend's.
+    r.set("intercepted", proxy.stats.iter().map(|s| s.intercepted_req.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("dresp", proxy.stats.iter().map(|s| s.denied_resp.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("dcon", proxy.stats.iter().map(|s| s.denied_conn.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("ereq", n.ereq);
