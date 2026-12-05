@@ -497,6 +497,9 @@ pub struct H2MuxContext {
     pub encoder: HpackEncoder,
     pub is_shut: bool,
     pub reset_count: u32,
+    /// The streams reset before they were dispatched as a request: their RST_STREAM carries
+    /// a stream error that the mux logs (the data path keeps no stream for it).
+    pub reset_undispatched: u32,
     /// Stream ID of the open header block awaiting `CONTINUATION`; `0` means unset
     /// (HTTP/2 stream IDs are 1..=0x7fff_ffff).
     pub continuation_stream: u32,
@@ -623,6 +626,7 @@ impl H2MuxContext {
             encoder: HpackEncoder::new(),
             is_shut: false,
             reset_count: 0,
+            reset_undispatched: 0,
             continuation_stream: 0,
             continuation_flags: 0,
             continuation_buf: Vec::new(),
@@ -868,16 +872,21 @@ impl H2MuxContext {
             error_code,
         };
         self.enqueue_frame(&frame);
-        self.stream_reset(stream_id, error_code);
+        self.stream_reset(stream_id, error_code, true);
     }
 
     /// A stream reset either way: one no transaction has taken is let go at once, as
     /// HAProxy frees an h2s no stream is attached to; the one being served is marked, for
     /// the data path to see. Kept, every reset stream held its decoded request until the
     /// transaction on the connection ended -- rapid reset grew without bound (T235).
-    fn stream_reset(&mut self, stream_id: u32, error_code: H2Error) {
+    /// `proxy_initiated`: a reset the proxy sent (a decode error that refuses a stream's
+    /// head) is a stream error the data path may log; one the client sent is not.
+    fn stream_reset(&mut self, stream_id: u32, error_code: H2Error, proxy_initiated: bool) {
         if self.streams.get(&stream_id).is_some_and(|s| !s.dispatched) {
             self.streams.remove(&stream_id);
+            if proxy_initiated {
+                self.reset_undispatched = self.reset_undispatched.saturating_add(1);
+            }
         } else if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.state = H2StreamState::Reset(error_code);
             stream.reset_reason = Some(error_code);
@@ -2021,7 +2030,7 @@ impl MuxH2 {
                     }
                 }
 
-                ctx.stream_reset(stream_id, error_code);
+                ctx.stream_reset(stream_id, error_code, false);
             }
 
             Frame::GoAway {

@@ -7020,6 +7020,26 @@ pub fn h2_workaround_bogus_websocket_clients() -> bool {
     H2_WORKAROUND_BOGUS_WEBSOCKET_CLIENTS.load(Ordering::Relaxed)
 }
 
+// `tune.h2.log-errors`: which HTTP/2 decoding errors get a log line. `None` (no error),
+// `Connection` (only the errors that kill the connection), `Stream` (the default: both).
+static H2_LOG_ERRORS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
+    alcyon_config::H2LogErrors::Stream as u32,
+);
+
+const H2_LOG_ERRORS_NONE: u32 = alcyon_config::H2LogErrors::None as u32;
+const H2_LOG_ERRORS_CONNECTION: u32 = alcyon_config::H2LogErrors::Connection as u32;
+
+/// Which HTTP/2 decoding errors the loaded configuration logs (`tune.h2.log-errors`,
+/// default `stream`): read in the request path, written once at load.
+#[must_use]
+pub fn h2_log_errors() -> alcyon_config::H2LogErrors {
+    match H2_LOG_ERRORS.load(Ordering::Relaxed) {
+        H2_LOG_ERRORS_NONE => alcyon_config::H2LogErrors::None,
+        H2_LOG_ERRORS_CONNECTION => alcyon_config::H2LogErrors::Connection,
+        _ => alcyon_config::H2LogErrors::Stream,
+    }
+}
+
 impl Engine {
     /// Constructs an `Engine` configured from the given parsed config.
     ///
@@ -7039,6 +7059,10 @@ impl Engine {
     // (it carries it into `H2MuxContext::enable_connect_protocol` at connection setup).
     H2_WORKAROUND_BOGUS_WEBSOCKET_CLIENTS.store(
         config.global.as_ref().map_or(false, |g| g.h2_workaround_bogus_websocket_clients),
+        Ordering::Relaxed,
+    );
+    H2_LOG_ERRORS.store(
+        config.global.as_ref().and_then(|g| g.h2_log_errors).unwrap_or(alcyon_config::H2LogErrors::Stream) as u32,
         Ordering::Relaxed,
     );
     // Expressions and ACL files compiled for a previous configuration are not reused.
@@ -13597,7 +13621,8 @@ impl EngineDispatcher<'_> {
                 // An HTTP/2 connection that never opened a stream has no stream to log or
                 // count: only the protocol errors `HAProxy` logs give a line (T272).
                 if let Some(log) = h2_no_stream_end(&entry.sess, &proxies[entry.proxy_idx]) {
-                    if log {
+                    // A connection error logs a line unless `tune.h2.log-errors` is `none`.
+                    if log && h2_log_errors().logs_connection() {
                         entry.sess.strm.log.status = Some(0);
                         entry.sess.strm.log.term = Some(*b"PR");
                         // No stream: no request, no status counted (measured).
@@ -13617,6 +13642,20 @@ impl EngineDispatcher<'_> {
                 // `option dontlognull`: a connection that sent nothing is not logged, whether
                 // the client left or `timeout client` ran out.
                 let mut quiet = false;
+                // A stream the mux reset before it became a request is a stream error (no
+                // request, no status): `HAProxy` logs it 0 PR--; `tune.h2.log-errors` picks
+                // whether it is logged (T281). It is not a 400 the client aborted.
+                if entry.sess.h2_ctx.as_ref().is_some_and(|h2| h2.reset_undispatched > 0) {
+                    if h2_log_errors().logs_stream() {
+                        entry.sess.strm.log.status = Some(0);
+                        entry.sess.strm.log.term = Some(*b"PR");
+                        // No request: nothing counted (measured).
+                        entry.stats_done = true;
+                        set_stream_log(entry, proxies, pid);
+                    }
+                    close_http_session(entry, proxies, fdtab, poller, idle_pool, true);
+                    return None;
+                }
                 // `timeout client` before a request head is complete: HAProxy answers 408
                 // (`h1_handle_req_tout`, `src/mux_h1.c`) from the frontend's pages, also on
                 // a new connection that sent nothing. Only a keep-alive connection waiting
