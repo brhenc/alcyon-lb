@@ -6096,6 +6096,8 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 unix_mode: None,
                 unix_uid: None,
                 unix_gid: None,
+                ssl_load_extra_files: None,
+                ssl_load_extra_del_ext: None,
             });
         }
     }
@@ -7443,6 +7445,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     unix_mode: None,
                     unix_uid: None,
                     unix_gid: None,
+                    ssl_load_extra_files: None,
+                    ssl_load_extra_del_ext: None,
                 }]
             } else {
                 listen.binds.clone()

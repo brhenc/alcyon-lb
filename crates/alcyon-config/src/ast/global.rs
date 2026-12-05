@@ -268,6 +268,54 @@ pub struct UnixBind {
     pub gid: Option<i32>,
 }
 
+/// The extra files `ssl-load-extra-files` makes `HAProxy` look for when a `crt` PEM has no
+/// private key. The default (keyword absent) is `all`, i.e. `SSL_GF_ALL`. Only `key` is
+/// implemented in Alcyon (it loads `<crt>.key`); the others are accepted so the keyword
+/// parses but load no file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SslExtraFiles {
+    /// `key`: look for the private key in `<crt>.key`.
+    pub key: bool,
+    /// `bundle`: load a `bundle` file (not implemented; accepted).
+    pub bundle: bool,
+    /// `sctl`: load an `sctl` file (not implemented; accepted).
+    pub sctl: bool,
+    /// `ocsp`: load an `ocsp` file (not implemented; accepted).
+    pub ocsp: bool,
+    /// `issuer`: load an `issuer` file (not implemented; accepted).
+    pub issuer: bool,
+}
+
+impl SslExtraFiles {
+    /// `HAProxy`'s `SSL_GF_ALL`: every extra file is looked for.
+    pub fn all() -> Self {
+        Self {
+            key: true,
+            bundle: true,
+            sctl: true,
+            ocsp: true,
+            issuer: true,
+        }
+    }
+
+    /// `none`: look for no extra file.
+    pub fn none() -> Self {
+        Self {
+            key: false,
+            bundle: false,
+            sctl: false,
+            ocsp: false,
+            issuer: false,
+        }
+    }
+}
+
+impl Default for SslExtraFiles {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GlobalSection {
     /// `node <name>`: the name `show info` and the stats page report (`global.node`); `None` is the host name.
@@ -581,6 +629,11 @@ pub struct GlobalSection {
     pub issuers_chain_path: Option<String>,
     /// `ssl-skip-self-issued-ca`: do not send the self-issued certificates of the chain.
     pub skip_self_issued_ca: bool,
+    /// `ssl-load-extra-files`: which extra files are looked for when a `crt` PEM has no
+    /// private key. Defaults to `all`.
+    pub ssl_load_extra_files: SslExtraFiles,
+    /// `ssl-load-extra-del-ext`: remove the `.crt` extension before looking for `<crt>.key`.
+    pub ssl_load_extra_del_ext: bool,
     /// `ssl-server-verify`: the `verify` of a `server` line that does not say; `None` is
     /// the keyword absent, which is `required`.
     pub ssl_server_verify: Option<crate::SslVerify>,

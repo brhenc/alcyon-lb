@@ -21,7 +21,7 @@ use crate::ast::{LogForwardSection, LogProfileSection, MailersSection, RingSecti
     EmailAlert, HeaderCapture, ListenSection, LogConfig, LogFacility, LogFormatSpec, LogLevel, LogTarget, MatchType, Mode,
     MysqlCheckVersion, ProtoCheckConfig, ResolvedCheckConfig, ResolvedHttpCheck,
     HdrPattern, ResolvedHttpExpectRule, ResolvedHttpSend, ResolvedHttpStep, ResolvedTcpStep, SampleRef, SectionKind, Server, ServerSsl,
-    SslVerify, StatsConfig, TlsVersion,
+    SslExtraFiles, SslVerify, StatsConfig, TlsVersion,
     StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern, TcpCheckExpectStatus,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule,
     TcpReqSessionAction, TcpReqSessionRule, TimeoutConfig, UseBackendRule, UseServerRule,
@@ -722,6 +722,9 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         apply_ssl_maxrecord(g, &mut listens, &mut frontends, &mut backends);
         apply_issuer_chain_globals(g, &mut listens, &mut frontends);
     }
+    if let Some(g) = global.as_ref() {
+        apply_ssl_extra_files(g, &mut listens, &mut frontends, &mut backends);
+    }
 
     stick::allocate_server_id(&mut listens, &mut frontends, &mut backends);
     validate_config(global.as_ref(), &listens, &frontends, &backends)?;
@@ -1035,6 +1038,40 @@ fn apply_ssl_bases(
     let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_mut()));
     for ds in defaults {
         rebase_server_ssl(&mut ds.ssl, crt_base, ca_base);
+    }
+}
+
+/// Carry the `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings to every bind and
+/// server, so the loader reads the private key from `<crt>.key` as `HAProxy` does. When the global
+/// section leaves the defaults (`all` extra files, no extension removal), the fields are left
+/// `None` and the loader applies the `HAProxy` defaults.
+fn apply_ssl_extra_files(
+    global: &GlobalSection,
+    listens: &mut [ListenSection],
+    frontends: &mut [FrontendSection],
+    backends: &mut [BackendSection],
+) {
+    let extra_files = global.ssl_load_extra_files;
+    let del_ext = global.ssl_load_extra_del_ext;
+    if extra_files == SslExtraFiles::all() && !del_ext {
+        return;
+    }
+    let binds = listens
+        .iter_mut()
+        .flat_map(|l| l.binds.iter_mut())
+        .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
+    for bind in binds {
+        bind.ssl_load_extra_files = Some(extra_files);
+        bind.ssl_load_extra_del_ext = Some(del_ext);
+    }
+    let mut servers: Vec<&mut Server> = Vec::new();
+    servers.extend(listens.iter_mut().flat_map(|l| l.servers.iter_mut()));
+    servers.extend(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
+    for srv in servers {
+        if let Some(ssl) = srv.ssl.as_mut() {
+            ssl.ssl_load_extra_files = Some(extra_files);
+            ssl.ssl_load_extra_del_ext = Some(del_ext);
+        }
     }
 }
 

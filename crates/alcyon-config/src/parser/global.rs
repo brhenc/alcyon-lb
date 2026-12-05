@@ -1831,6 +1831,94 @@ pub(crate) fn parse_global_directive(
             });
             Ok(())
         }
+        "ssl-load-extra-files" => {
+            // `ssl_parse_global_extra_files` (`src/cfgparse-ssl.c`): one or multiple
+            // arguments (none, all, bundle, sctl, ocsp, issuer); `none`/`all` must be alone.
+            // The default (keyword absent) is `all`.
+            let args: Vec<&str> = tokens.iter().skip(1).map(|t| t.text.as_str()).collect();
+            if args.is_empty() {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "'ssl-load-extra-files' expects one or multiple arguments (none, all, bundle, sctl, ocsp, issuer).",
+                ));
+            }
+            let mut extra_files = SslExtraFiles::none();
+            let mut any = false;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i] {
+                    "key" => {
+                        extra_files.key = true;
+                        any = true;
+                    }
+                    "bundle" => {
+                        extra_files.bundle = true;
+                        any = true;
+                    }
+                    "sctl" => {
+                        extra_files.sctl = true;
+                        any = true;
+                    }
+                    "ocsp" => {
+                        extra_files.ocsp = true;
+                        any = true;
+                    }
+                    "issuer" => {
+                        extra_files.issuer = true;
+                        any = true;
+                    }
+                    "none" => {
+                        if any {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                "'ssl-load-extra-files' 'none' and 'all' can be only used alone",
+                            ));
+                        }
+                        extra_files = SslExtraFiles::none();
+                        any = true;
+                        i += 1;
+                        break;
+                    }
+                    "all" => {
+                        if any {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                "'ssl-load-extra-files' 'none' and 'all' can be only used alone",
+                            ));
+                        }
+                        extra_files = SslExtraFiles::all();
+                        any = true;
+                        i += 1;
+                        break;
+                    }
+                    _ => return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        "'ssl-load-extra-files' expects one or multiple arguments (none, all, bundle, sctl, ocsp, issuer).",
+                    )),
+                }
+                i += 1;
+            }
+            // More arguments after `none`/`all`: they must be alone.
+            if i < args.len() {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "'ssl-load-extra-files' 'none' and 'all' can be only used alone",
+                ));
+            }
+            global.ssl_load_extra_files = extra_files;
+            Ok(())
+        }
+        "ssl-load-extra-del-ext" => {
+            // `ssl_parse_global_extra_noext` (`src/cfgparse-ssl.c`): no argument; any extra
+            // arguments are ignored.
+            global.ssl_load_extra_del_ext = true;
+            Ok(())
+        }
         "crt-base" | "ca-base" => {
             let Some(dir) = tokens.get(1) else {
                 return Err(ConfigError::new(

@@ -334,6 +334,12 @@ pub struct ServerSsl {
     /// TLS: the maximum number of bytes of plaintext in one record, 0 for no limit (the
     /// smaller of the two limits).
     pub maxrecord: usize,
+    /// `ssl-load-extra-files` (global): which extra files are looked for when a `crt` PEM
+    /// has no private key. `None` when the global section did not set it.
+    pub ssl_load_extra_files: Option<SslExtraFiles>,
+    /// `ssl-load-extra-del-ext` (global): remove the `.crt` extension before looking for
+    /// `<crt>.key`. `None` when the global section did not set it.
+    pub ssl_load_extra_del_ext: Option<bool>,
     /// `no-ssl-reuse`: no session resumption.
     pub no_reuse: bool,
     /// `check-ssl` (`Some(true)`), `no-check-ssl` (`Some(false)`); `None` follows `ssl`
