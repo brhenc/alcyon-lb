@@ -582,6 +582,45 @@ enum Start {
     Abort,
 }
 
+/// Applies `tune.renice.startup` and `tune.renice.runtime`, mirroring HAProxy's
+/// `cfg_parse_tune_renice` (src/cfgparse-global.c) and the runtime application in
+/// src/haproxy.c. A failure to set the value is a warning, never fatal (an unprivileged
+/// user cannot lower the nice value). This runs on the main thread before any worker thread
+/// is spawned, so `setpriority(PRIO_PROCESS, ...)`, which only affects the calling thread,
+/// covers every thread the process creates.
+fn apply_renice(global: &alcyon_config::ast::GlobalSection) {
+    // `tune.renice.startup`: set the priority now (while the configuration is known). If it
+    // fails, warn. Then read the priority back and store it as the runtime value unless one
+    // was given explicitly -- the binary stores the `getpriority` result, so with no explicit
+    // runtime value the runtime value becomes the startup value.
+    let mut runtime = global.renice_runtime;
+    if let Some(startup) = global.renice_startup {
+        if let Err(err) = rustix::process::setpriority_process(None, startup) {
+            alcyon_rt::stderr_line!("[WARNING]  ({}) : couldn't set the startup nice value to {}: {}", std::process::id(), startup, strerror_text(&err));
+        }
+        if let Ok(prio) = rustix::process::getpriority_process(None) {
+            if runtime.is_none() {
+                runtime = Some(prio);
+            }
+        }
+    }
+    // `tune.renice.runtime`: applied once, after parsing, before the threads are started.
+    if let Some(r) = runtime {
+        if let Err(err) = rustix::process::setpriority_process(None, r) {
+            let argv0 = env::args().next().unwrap_or_else(|| "<alcyon>".to_string());
+            alcyon_rt::stderr_line!("[WARNING]  ({}) : [{}.main()] couldn't set the runtime nice value to {}: {}", std::process::id(), argv0, r, strerror_text(&err));
+        }
+    }
+}
+
+/// The bare `strerror(errno)` text, without the `" (os error N)"` that `io::Error`'s Display
+/// appends -- HAProxy reports the former.
+fn strerror_text(err: &rustix::io::Errno) -> String {
+    // The part of the `io::Error` display before `" (os error N)"`; the whole text when the
+    // marker is absent.
+    err.to_string().split(" (os error ").next().unwrap_or_default().to_string()
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() {
     alcyon_rt::globalconn::record_inherited_fds();
@@ -973,6 +1012,14 @@ fn main() {
     let identity = identity::Identity::from_config(&config);
     if master_dir.is_none() && (master_sock.is_some() || (opts.master_worker && identity.any())) {
         master::run(master_sock.as_ref(), &raw_args[1..], start_dir, opts.systemd_notify) }
+
+    // `tune.renice.startup` and `tune.renice.runtime`: applied on the main thread before any
+    // worker thread is spawned, so `setpriority(PRIO_PROCESS, ...)` (which only affects the
+    // calling thread) covers every thread the process creates (src/cfgparse-global.c,
+    // src/haproxy.c).
+    if let Some(global) = config.global.as_ref() {
+        apply_renice(global);
+    }
 
     // 9b. The ACL and map files the configuration reads become the objects `show map`,
     //     `add acl` and the other runtime commands work on, numbered in the order written.
