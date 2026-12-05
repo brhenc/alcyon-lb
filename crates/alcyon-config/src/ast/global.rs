@@ -315,6 +315,10 @@ pub struct GlobalSection {
     /// `tune.http.cookielen <n>`: the longest `capture cookie <name> len <len>` allowed; a
     /// longer `len` is cut to `<n>` with a warning. `None` is the default, 63.
     pub cookielen: Option<usize>,
+    /// `tune.http.maxhdr`: how many header lines a request or response head may carry, plus
+    /// one (a head may hold the value minus one; the default is 101, so 100 lines). `None`
+    /// is the default.
+    pub max_http_hdr: Option<u16>,
     /// `tune.quic.fe.sec.retry-threshold`: half-open QUIC connections past which a new one
     /// is answered by a Retry; `None` is the default, 100.
     pub quic_retry_threshold: Option<u64>,

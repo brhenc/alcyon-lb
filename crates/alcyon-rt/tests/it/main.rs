@@ -24,6 +24,7 @@ mod abortonclose;
 mod h1_lowercase_headers;
 mod http_check_expect_status_code;
 mod http_check_order;
+mod http_maxhdr;
 mod http_response_set_timeout;
 mod smax_beconn;
 mod fullconn_minconn;

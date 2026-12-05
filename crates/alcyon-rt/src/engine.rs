@@ -7260,6 +7260,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // Both off unless configured (the user, 2026-10-24: comparisons with HAProxy stay fair).
         alcyon_alloc::set_zero_buffers(config.global.as_ref().and_then(|g| g.zero_buffers).unwrap_or(false));
         alcyon_alloc::set_ssl_zero_on_free(config.global.as_ref().is_some_and(|g| g.ssl_zero_on_free));
+        // `tune.http.maxhdr`: the keyword's value (a head may carry it minus one lines,
+        // default 101, so 100). Set once when the engine loads the configuration; left at
+        // `0` when unset, which the parsers read as the default. The H1 parser, the H2
+        // scanner and the response-head check read it write-free (see `MAX_HTTP_HDR`).
+        if let Some(raw) = config.global.as_ref().and_then(|g| g.max_http_hdr) {
+            alcyon_proto::h1::set_max_headers(raw);
+        }
         alcyon_alloc::set_ssl_zero_buffers(config.global.as_ref().and_then(|g| g.ssl_zero_buffers).unwrap_or(true));
         alcyon_alloc::set_zero_spares(config.global.as_ref().and_then(|g| g.zero_spares).unwrap_or(false));
         // `tune.alcyon.zero-on-free` (T459, off unless configured): read by the binary's allocator
