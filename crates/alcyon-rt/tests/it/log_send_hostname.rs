@@ -111,15 +111,19 @@ fn run_row(global: &str, target: &str, fmt: &str) -> (String, String, u32) {
 }
 
 /// The rfc3164/local datagram: `<134>MMM DD HH:MM:SS [host] haproxy[pid]: <msg>\n`, with the
-/// priority glued to the date.
+/// priority glued to the date. The date is 15 bytes wide: a day below 10 is padded with a
+/// space (`Dec  5`), so it is read by position, not split on spaces.
 fn check_legacy(line: &str, pid: u32, host: Option<&str>, msg: &str) {
     let line = line.strip_suffix('\n').expect("line feed");
     assert!(line.starts_with("<134>"), "no <134>: {line}");
-    let parts: Vec<&str> = line[5..].split(' ').collect();
-    assert_eq!(parts[0].len(), 3, "month: {line}");
-    assert!(parts[1].chars().all(|c| c.is_ascii_digit()) && (1..=2).contains(&parts[1].len()), "day: {line}");
-    assert_eq!(parts[2].len(), 8, "time: {line}");
-    let mut rest = parts.iter().skip(3).copied();
+    let date = line.get(5..20).expect("date");
+    assert!(date.get(0..3).is_some_and(|m| m.chars().all(|c| c.is_ascii_alphabetic())), "month: {line}");
+    let day = date.get(4..6).map(str::trim_start).unwrap_or_default();
+    assert!(!day.is_empty() && day.chars().all(|c| c.is_ascii_digit()) && date.get(3..4) == Some(" "), "day: {line}");
+    assert!(date.get(6..7) == Some(" ") && date.get(7..).is_some_and(|t| t.len() == 8), "time: {line}");
+    assert_eq!(line.get(20..21), Some(" "), "after the date: {line}");
+    let parts: Vec<&str> = line.get(21..).unwrap_or_default().split(' ').collect();
+    let mut rest = parts.iter().copied();
     if let Some(h) = host {
         assert_eq!(rest.next(), Some(h), "hostname: {line}");
     }
