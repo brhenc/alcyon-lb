@@ -395,6 +395,13 @@ pub struct GlobalSection {
     /// `maxsslrate`: the per-process SSL-session rate ceiling per second (`global.ssl_lim`);
     /// it applies to `ssl` binds only, stored and limited as `maxconnrate`.
     pub maxsslrate: Option<i32>,
+    /// `fd-hard-limit <n>`: the cap on the descriptors the process plans for when computing
+    /// `maxsock` and the automatic `maxconn` (only when no `maxconn` is given); the soft limit
+    /// is also refused above it (`global.fd_hard_limit`).
+    pub fd_hard_limit: Option<u32>,
+    /// `ulimit-n <n>`: the soft `RLIMIT_NOFILE` to set at start (`global.rlimit_nofile`);
+    /// `show info` `Ulimit-n` reports it. Startup fails when the hard limit is lower.
+    pub rlimit_nofile: Option<u32>,
     /// The memory budget in megabytes, `-m` on the command line (`global.rlimit_memmax`): it
     /// sizes `maxconn` and is what `Memmax_MB` shows; it is not a limit on the process.
     pub memmax_mb: Option<u32>,
