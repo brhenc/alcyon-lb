@@ -2617,43 +2617,41 @@ fn parse_renice(word: &str) -> Option<i32> {
 /// check. Returns the value, or an error reporting the unexpected text the way HAProxy does:
 /// `unexpected '<text>' after size passed to '<name>'`.
 fn parse_tune_size(text: &str, name: &str, line: usize, col: usize) -> Result<usize, ConfigError> {
+    // Ported from `parse_size_ui`: the value is an `unsigned int`, and an error names the text
+    // from the character that could not be taken (the digit that overflowed, the multiplier
+    // that overflowed, or whatever follows the number).
+    let unexpected = |at: usize| {
+        Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[at..], name)))
+    };
     let b = text.as_bytes();
+    if b.first().is_none_or(|c| !c.is_ascii_digit()) {
+        return unexpected(0);
+    }
+    let mut value: u32 = 0;
     let mut i = 0;
     while i < b.len() && b[i].is_ascii_digit() {
+        match value.checked_mul(10).and_then(|v| v.checked_add(u32::from(b[i] - b'0'))) {
+            Some(v) => value = v,
+            None => return unexpected(i),
+        }
         i += 1;
-    }
-    if i == 0 {
-        // Not a digit: HAProxy reports the whole token as unexpected.
-        return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", text, name)));
-    }
-    let mut value: usize = 0;
-    for &c in &b[..i] {
-        let d = (c - b'0') as usize;
-        value = match value.checked_mul(10).and_then(|v| v.checked_add(d)) {
-            Some(v) => v,
-            None => return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[i..], name))),
-        };
     }
     if i < b.len() {
         let shift = match b[i] {
             b'K' | b'k' => 10,
             b'M' | b'm' => 20,
             b'G' | b'g' => 30,
-            _ => return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[i..], name))),
+            _ => return unexpected(i),
         };
-        // Overflow test: `value << shift` must stay within `usize`. An explicit comparison is
-        // used (rather than `checked_shl`) so the check does not depend on the shifting not
-        // wrapping.
-        if value > usize::MAX >> shift {
-            return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[i..], name)));
+        if value > u32::MAX >> shift {
+            return unexpected(i);
         }
-        value = value << shift;
-        // A suffix must be the last character; anything after it is unexpected.
+        value <<= shift;
         if i + 1 != b.len() {
-            return Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[i + 1..], name)));
+            return unexpected(i + 1);
         }
     }
-    Ok(value)
+    Ok(value as usize)
 }
 
 enum TimeMsErr {

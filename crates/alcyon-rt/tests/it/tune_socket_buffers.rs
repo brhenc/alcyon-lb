@@ -518,6 +518,31 @@ fn negative_size_is_refused() {
     );
 }
 
+/// `parse_size_ui` reads into an `unsigned int`: a size past `u32::MAX` is refused, naming
+/// the text from the digit or the multiplier that overflowed (measured on the oracle 12-05).
+#[test]
+fn size_past_u32_is_refused() {
+    for (size, unexpected) in [
+        ("4294967296", "6"),
+        ("99999999999", "99"),
+        ("4g", "g"),
+        ("4194304k", "k"),
+        ("4096m", "m"),
+    ] {
+        assert_parse_error(
+            parse_cfg(&format!("tune.rcvbuf.client {size}")),
+            &format!("unexpected '{unexpected}' after size passed to 'tune.rcvbuf.client'"),
+        );
+    }
+}
+
+#[test]
+fn largest_u32_sizes_load() {
+    assert_parse_ok(parse_cfg(
+        "tune.rcvbuf.client 4294967295\n  tune.sndbuf.client 3g\n  tune.rcvbuf.server 4194303k\n  tune.sndbuf.server 4095m",
+    ));
+}
+
 #[test]
 fn duplicate_keyword_warns_and_keeps_first() {
     assert_parse_warning(
