@@ -1092,8 +1092,10 @@ pub mod sess_flags {
     pub const SOCKS4_ALL: u32 = SOCKS4_SEND | SOCKS4_RECV | SOCKS4_FAILED | SOCKS4_SENT_MASK;
     /// Client connection was accepted on an `AF_UNIX` stream bind (`bind unix@` or `/path`).
     pub const CLI_UNIX: u32 = 1 << 27;
-    /// A backend's `tcp-request content reject` ended the stream: the backend had been chosen,
-    /// so it counts the stream although its termination state is `PR`.
+    /// The backend had been chosen and its rules answered the request (a `http-request`
+    /// `return`/`redirect`/`auth`/`deny`/`reject`/`silent-drop`, its `stats uri` page, or a
+    /// `tcp-request content` reject): the stream counts on the backend row although its
+    /// termination state is `LR` or `PR` and no server was ever contacted.
     pub const BE_REJECTED: u32 = 1 << 28;
     /// The client's timer was armed this pass while its write side is shut (`ScState::ShutW`),
     /// on `timeout client`: the engine applies the frontend's `timeout client-fin` over it
