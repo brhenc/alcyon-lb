@@ -12,7 +12,8 @@
 //! against the oracle too):
 //!
 //! * C1-C4 (no keyword): the PEM's chain is sent as written.
-//! * S1-S3 (`ssl-skip-self-issued-ca`): the self-issued root is dropped from the sent chain.
+//! * S1-S3 (`ssl-skip-self-issued-ca`): the self-issued root is dropped from the sent chain;
+//!   S4: a self-signed leaf stays (it is the certificate, not part of the chain).
 //! * I1-I6 (`issuers-chain-path`): a single-cert PEM gets the issuer's whole chain appended,
 //!   unless the PEM already carries a chain or the issuer is not in the directory.
 //! * L1-L4: config-check (`-c`) exit codes and messages.
@@ -411,4 +412,19 @@ fn w1_issuers_chain_path_no_ski() {
     );
     let _ = std::fs::remove_dir_all(&cdir);
     assert_eq!(chain, vec!["leaf".to_string()], "expected the chain to be not completed, got {chain:?}");
+}
+
+/// S4: a self-signed leaf is the certificate itself, not part of the chain:
+/// `ssl-skip-self-issued-ca` (`SSL_BUILD_CHAIN_FLAG_NO_ROOT`) leaves it in place.
+#[test]
+fn s4_skip_self_issued_ca_self_signed_leaf() {
+    use rcgen::{CertificateParams, DnType, KeyPair};
+    let dir = tmp_dir();
+    let mut p = CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+    p.distinguished_name.push(DnType::CommonName, "self");
+    let k = KeyPair::generate().expect("key");
+    let c = p.self_signed(&k).expect("cert");
+    let pem = dir.path().join("self.pem");
+    write_pem(&pem, &[c.pem().as_str(), k.serialize_pem().as_str()]);
+    run_runtime("  ssl-skip-self-issued-ca", &pem, &["self"]);
 }

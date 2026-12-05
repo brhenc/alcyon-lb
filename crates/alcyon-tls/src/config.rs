@@ -1017,7 +1017,7 @@ fn load_issuer_index(path: &std::path::Path) -> IssuerIndex {
 }
 
 /// Complete a single-certificate (leaf-only) chain from the issuer directory, and drop any
-/// self-issued certificates. Called once at load time; the result is baked into the certificate
+/// self-issued certificates from the chain (never the leaf). Called once at load time; the result is baked into the certificate
 /// vector so nothing runs per handshake.
 fn finish_chain(
     certs: &mut Vec<CertificateDer<'static>>,
@@ -1041,8 +1041,12 @@ fn finish_chain(
             }
         }
     }
-    if skip_self_issued_ca {
+    if skip_self_issued_ca && certs.len() > 1 {
+        // Only the chain: `SSL_BUILD_CHAIN_FLAG_NO_ROOT` never drops the certificate itself, so a
+        // self-signed leaf stays.
+        let leaf = certs.remove(0);
         certs.retain(|c| !is_self_issued(c.as_ref()));
+        certs.insert(0, leaf);
     }
 }
 
