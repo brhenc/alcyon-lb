@@ -1272,6 +1272,25 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                 bind.sock.get_or_insert_with(Default::default).congestion = Some(arg(i, "expects a congestion control algorithm")?.text.clone());
                 i += 1;
             }
+            // Socket options applied by `Listener::bind_tuned`: `defer-accept` sets
+            // `TCP_DEFER_ACCEPT` before `listen()`, `tfo` sets `TCP_FASTOPEN` to the
+            // effective backlog before `listen()`, `transparent` sets `IP_TRANSPARENT`
+            // (falling back to `IP_FREEBIND`) before `bind()`, and `interface` sets
+            // `SO_BINDTODEVICE` before `bind()`.
+            "defer-accept" => {
+                bind.sock.get_or_insert_with(Default::default).defer_accept = true;
+            }
+            "tfo" => {
+                bind.sock.get_or_insert_with(Default::default).tfo = true;
+            }
+            "transparent" => {
+                bind.sock.get_or_insert_with(Default::default).transparent = true;
+            }
+            "interface" => {
+                let a = arg(i, "missing interface name")?;
+                bind.sock.get_or_insert_with(Default::default).interface = Some(a.text.clone());
+                i += 1;
+            }
             // RFC 2385 signatures for the listening socket (`bind_parse_md5sig`): the key
             // is stored on the socket tuning and `Listener::bind_tuned` sets it. A key
             // longer than 80 characters is an alert, not an error: `HAProxy` keeps

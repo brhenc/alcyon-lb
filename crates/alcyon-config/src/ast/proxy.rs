@@ -266,6 +266,17 @@ pub struct SocketTuning {
     /// (`QuicEndpoint`'s Retry policy). Accepted on a TCP bind, where it does nothing, as
     /// `HAProxy` accepts it.
     pub quic_force_retry: bool,
+    /// `defer-accept`: `TCP_DEFER_ACCEPT = 1` on the listening socket (before `listen()`).
+    pub defer_accept: bool,
+    /// `tfo`: `TCP_FASTOPEN` = the bind's effective backlog on the listening socket
+    /// (before `listen()`).
+    pub tfo: bool,
+    /// `transparent`: `IP_TRANSPARENT = 1` on the listening socket; if the kernel refuses
+    /// it, `IP_FREEBIND = 1` (before `bind()`).
+    pub transparent: bool,
+    /// `interface <name>`: `SO_BINDTODEVICE = <name>` on the listening socket (before
+    /// `bind()`).
+    pub interface: Option<String>,
 }
 
 /// Maximum OpenSSL `X509_V_ERR_*` code accepted by `HAProxy`'s `crt-ignore-err` and
