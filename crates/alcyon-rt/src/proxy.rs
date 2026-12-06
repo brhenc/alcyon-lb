@@ -4116,7 +4116,7 @@ impl TcpSession {
                     h2.local_initial_window = flood.initial_window_size as i32;
                     h2.local_max_frame_size = flood.max_frame_size;
                     h2.header_table_size = flood.header_table_size;
-                    h2.decoder.set_max_allowed_table_size(flood.header_table_size as usize);
+                    h2.decoder.set_advertised_table_size(flood.header_table_size as usize);
                     h2.relaxed_path = self.accept_unsafe_request;
                     // The request heads go into the buffers their streams adopt (CP2a).
                     h2.take_rx_head = Buf::take_rx_head;

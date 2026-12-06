@@ -309,3 +309,68 @@ fn l3_initial_window_size_negative() {
 fn l4_initial_window_size_too_big() {
     load_row("l4", "\ttune.h2.initial-window-size 2147483648\n", "expects a positive numeric value.");
 }
+
+/// Literal header field with incremental indexing, new name (RFC 7541 section 6.2.1), with
+/// both strings raw (no Huffman).
+fn indexed_literal(name: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x40];
+    for s in [name, value] {
+        let mut n = s.len();
+        if n < 127 {
+            v.push(n as u8);
+        } else {
+            v.push(0x7f);
+            n -= 127;
+            while n >= 128 {
+                v.push((n as u8 & 0x7f) | 0x80);
+                n >>= 7;
+            }
+            v.push(n as u8);
+        }
+        v.extend_from_slice(s);
+    }
+    v
+}
+
+/// Review fix (H2SETTINGS): the advertised `SETTINGS_HEADER_TABLE_SIZE` is the decoder's table
+/// size from the start (RFC 7541 section 4.2, HAProxy's `hpack_dht_alloc`). A client may fill
+/// the larger table without sending a size update: stream 1 indexes two 2500-byte headers
+/// (2535 bytes each in the table: they only fit together in more than 4096 bytes), and
+/// stream 3 references the older one (index 63; 62 is the newer one). The oracle answers
+/// stream 3; a decoder left at 4096 has evicted it and closes with `COMPRESSION_ERROR`.
+#[test]
+fn h5_client_fills_an_8192_table_without_a_size_update() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let port = common::reserve_port();
+    let cfg = write_cfg("h5", &cfg_with("\ttune.h2.header-table-size 8192\n", port));
+    let _d = start(&cfg);
+    assert!(wait_for_port(port), "the daemon never listened on {port} (config was rejected?)");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").expect("preface");
+    s.write_all(&frame(0x04, 0, 0, &[])).expect("settings");
+    // GET, http, /, then authority x without indexing (`01 01 78`), so the table holds only
+    // the two big headers.
+    let request = [0x82u8, 0x86, 0x84, 0x01, 0x01, 0x78];
+    let mut block1 = request.to_vec();
+    block1.extend(indexed_literal(b"x-a", &[b'a'; 2500]));
+    block1.extend(indexed_literal(b"x-b", &[b'b'; 2500]));
+    s.write_all(&frame(0x01, 0x05, 1, &block1)).expect("stream 1");
+    let mut block3 = request.to_vec();
+    block3.push(0x80 | 63);
+    s.write_all(&frame(0x01, 0x05, 3, &block3)).expect("stream 3");
+    let got = loop {
+        let Some((ftype, _flags, sid, payload)) = read_frame(&mut s) else {
+            break "connection closed".to_string();
+        };
+        if ftype == 0x07 {
+            let err = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            break format!("GOAWAY(err={err})");
+        }
+        if ftype == 0x01 && sid == 3 {
+            break format!("HEADERS(sid=3, first_byte=0x{:02x})", payload[0]);
+        }
+    };
+    assert_eq!(got, "HEADERS(sid=3, first_byte=0x88)");
+    let _ = std::fs::remove_file(&cfg);
+}
