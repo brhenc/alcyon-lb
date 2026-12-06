@@ -3442,14 +3442,17 @@ impl CliApplet {
     /// `ts`, `epoch`, `calls`, `rate`, `cpu`, `lat`, the channel and stream-connector flag
     /// words and analysers, `ax`, the server side's `wex` -- are printed in their place with a neutral value.
     fn sess_line(s: &SessSnap, opts: &SessOpts, ctx: &AppletContext, now: Instant, anon_key: u32) -> String {
-        let name = |i: Option<usize>, none: &str| {
-            i.and_then(|i| ctx.proxies.get(i)).map_or_else(|| none.to_string(), |p| p.name.clone())
+        // A name that resolves is hashed under `set anon`; the placeholder for a missing one
+        // (`<NONE>`, `<none>`) never is.
+        let anon = |n: Option<&str>, none: &str| match n {
+            Some(n) if anon_key != 0 => hash_anon(anon_key, n),
+            n => n.unwrap_or(none).to_string(),
         };
-        let srv_raw = s
-            .srv
-            .and_then(|sv| s.be.and_then(|b| ctx.proxies.get(b)).and_then(|p| p.srv_set().at(sv)))
-            .map_or("<none>", |s| s.name());
-        let srv = if s.srv.is_some() && anon_key != 0 { hash_anon(anon_key, &srv_raw) } else { srv_raw.to_string() };
+        let name = |i: Option<usize>, none: &str| anon(i.and_then(|i| ctx.proxies.get(i)).map(|p| p.name.as_str()), none);
+        let srv = anon(
+            s.srv.and_then(|sv| s.be.and_then(|b| ctx.proxies.get(b)).and_then(|p| p.srv_set().at(sv))).map(|s| s.name()),
+            "<none>",
+        );
         // `addr_to_str` (src/tools.c): the address text, no brackets for IPv6, hashed with the
         // CLI's key; the port is printed in clear.
         let src = s.src.map_or_else(|| format!("unix:{}", s.so_id.max(1)), |a| {
@@ -3459,10 +3462,9 @@ impl CliApplet {
         });
         let age = i64::try_from(now.saturating_duration_since(s.since).as_secs()).unwrap_or(i64::MAX);
         let scb_state = if s.srv_fd >= 0 || s.fe.is_none() { 8 } else { 0 };
-        let fe_raw = name(s.fe, "GLOBAL");
-        let fe = if anon_key != 0 { hash_anon(anon_key, &fe_raw) } else { fe_raw };
-        let be_raw = name(s.be, "<NONE>");
-        let be = if s.be.is_some() && anon_key != 0 { hash_anon(anon_key, &be_raw) } else { be_raw };
+        // The CLI's own stream has no frontend: HAProxy names it after its `GLOBAL` proxy, hashed too.
+        let fe = anon(Some(s.fe.and_then(|i| ctx.proxies.get(i)).map_or("GLOBAL", |p| p.name.as_str())), "");
+        let be = name(s.be, "<NONE>");
         let mut l = format!(
             "0x{:x}: proto={} src={src} fe={} be={} srv={srv} ts=00 epoch=0 age={} calls=0 rate=0 cpu=0 lat=0 \
              rq[f=000000h,i={},an=00h,ax=] rp[f=000000h,i={},an=00h,ax=] \
