@@ -3266,7 +3266,7 @@ impl CliApplet {
                     {
                         continue;
                     }
-                    let line = Self::sess_line(snap, &opts, ctx, now);
+                    let line = Self::sess_line(snap, &opts, ctx, now, self.anon_key);
                     self.out_buf.extend_from_slice(line.as_bytes());
                 }
                 self.finish_msg("");
@@ -3441,25 +3441,36 @@ impl CliApplet {
     /// One stream as HAProxy's `show sess` prints it. The fields Alcyon has no value for --
     /// `ts`, `epoch`, `calls`, `rate`, `cpu`, `lat`, the channel and stream-connector flag
     /// words and analysers, `ax`, the server side's `wex` -- are printed in their place with a neutral value.
-    fn sess_line(s: &SessSnap, opts: &SessOpts, ctx: &AppletContext, now: Instant) -> String {
+    fn sess_line(s: &SessSnap, opts: &SessOpts, ctx: &AppletContext, now: Instant, anon_key: u32) -> String {
         let name = |i: Option<usize>, none: &str| {
             i.and_then(|i| ctx.proxies.get(i)).map_or_else(|| none.to_string(), |p| p.name.clone())
         };
-        let srv = s
+        let srv_raw = s
             .srv
             .and_then(|sv| s.be.and_then(|b| ctx.proxies.get(b)).and_then(|p| p.srv_set().at(sv)))
             .map_or("<none>", |s| s.name());
-        let src = s.src.map_or_else(|| format!("unix:{}", s.so_id.max(1)), |a| a.to_string());
+        let srv = if s.srv.is_some() && anon_key != 0 { hash_anon(anon_key, &srv_raw) } else { srv_raw.to_string() };
+        // `addr_to_str` (src/tools.c): the address text, no brackets for IPv6, hashed with the
+        // CLI's key; the port is printed in clear.
+        let src = s.src.map_or_else(|| format!("unix:{}", s.so_id.max(1)), |a| {
+            let addr = a.ip().to_string();
+            let addr = if anon_key != 0 { hash_anon(anon_key, &addr) } else { addr };
+            format!("{addr}:{}", a.port())
+        });
         let age = i64::try_from(now.saturating_duration_since(s.since).as_secs()).unwrap_or(i64::MAX);
         let scb_state = if s.srv_fd >= 0 || s.fe.is_none() { 8 } else { 0 };
+        let fe_raw = name(s.fe, "GLOBAL");
+        let fe = if anon_key != 0 { hash_anon(anon_key, &fe_raw) } else { fe_raw };
+        let be_raw = name(s.be, "<NONE>");
+        let be = if s.be.is_some() && anon_key != 0 { hash_anon(anon_key, &be_raw) } else { be_raw };
         let mut l = format!(
             "0x{:x}: proto={} src={src} fe={} be={} srv={srv} ts=00 epoch=0 age={} calls=0 rate=0 cpu=0 lat=0 \
              rq[f=000000h,i={},an=00h,ax=] rp[f=000000h,i={},an=00h,ax=] \
              scf=[8,0h,fd=1/{},rex={},wex={}] scb=[{scb_state},0h,fd=1/{},rex={},wex=] exp={} rc={} c_exp={}",
             s.id,
             s.proto,
-            name(s.fe, "GLOBAL"),
-            name(s.be, "<NONE>"),
+            fe,
+            be,
             crate::mailbox::human_time(age),
             s.req_in,
             s.rep_in,
