@@ -487,6 +487,8 @@ fn tcp_conn(a: &TcpReqConnAction) -> Exprs<'_> {
         TcpReqConnAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         TcpReqConnAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         TcpReqConnAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        TcpReqConnAction::SetVar { var_name, expr } => vec![(format!("set-var({var_name})"), expr, false)],
+        TcpReqConnAction::SetVarFmt { .. } => Vec::new(),
         _ => Vec::new(),
     }
 }
@@ -652,11 +654,20 @@ impl Section<'_> {
                         } else {
                             request_part(fetch, true)
                         };
+                        // The connection checkpoint runs before the session exists and
+                        // before any request: client-side connection fetches are refused
+                        // there (measured on the oracle). `session` accepts them.
+                        let client_side = if *kw == "tcp-request connection" {
+                            client_side_connection_part(fetch)
+                        } else {
+                            None
+                        };
                         response_part(fetch)
                             .or_else(|| server_part(fetch))
                             .or_else(|| tcp_request_part(fetch))
                             .or_else(|| if has_backend { None } else { backend_part(fetch) })
                             .or(request)
+                            .or(client_side)
                     }
                     "http-response" | "http-after-response" => request_part(fetch, false),
                     _ => request_part(fetch, true), // "tcp-response content", the last of the seven
@@ -768,6 +779,21 @@ pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), S
         }
     }
     sections.iter().try_for_each(|s| s.check(config, registry))
+}
+
+/// The client-side connection fetches: `HAProxy`'s `tcp-request connection` refuses them
+/// (`SMP_VAL_FE_CON_ACC` carries none of them; `ssl_fc_*` is `SMP_USE_L5CLI`,
+/// `src/sample.c`). Measured on 3.5-dev11: `ssl_fc` refuses with "client-side connection".
+#[must_use]
+pub fn client_side_connection_part(fetch: &str) -> Option<&'static str> {
+    match fetch {
+        "ssl_fc" | "ssl_fc_alpn" | "ssl_fc_cipher" | "ssl_fc_cipherlist_bin" | "ssl_fc_cipherlist_hex"
+        | "ssl_fc_cipherlist_str" | "ssl_fc_cipherlist_xxh" | "ssl_fc_ecformats_bin"
+        | "ssl_fc_eclist_bin" | "ssl_fc_err" | "ssl_fc_err_str" | "ssl_fc_extlist_bin"
+        | "ssl_fc_is_resumed" | "ssl_fc_protocol" | "ssl_fc_protocol_hello_id"
+        | "ssl_fc_sigalgs_bin" | "ssl_fc_sni" | "ssl_fc_supported_versions_bin" => Some("client-side connection"),
+        _ => None,
+    }
 }
 
 /// What a `tcp-check expect status-code` expression cannot read: `parse_tcpcheck_expect`

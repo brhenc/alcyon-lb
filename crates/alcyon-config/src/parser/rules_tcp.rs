@@ -130,6 +130,30 @@ pub(crate) fn parse_tcp_req_connection(
             let (_, cond) = parse_rule_condition(tokens, 3)?;
             rules.push(TcpReqConnRule { action: TcpReqConnAction::DoLog, cond });
         }
+        _ if act_tok.text.starts_with("set-var(") || act_tok.text.starts_with("set-var-fmt(") => {
+            let is_fmt = act_tok.text.starts_with("set-var-fmt(");
+            let var_name = act_tok.text
+                .trim_start_matches("set-var(")
+                .trim_start_matches("set-var-fmt(")
+                .trim_end_matches(')')
+                .to_string();
+            check_set_var_conds(&tokens[2], &var_name)?;
+            let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+            let action = if is_fmt {
+                TcpReqConnAction::SetVarFmt { var_name, fmt: expr }
+            } else {
+                TcpReqConnAction::SetVar { var_name, expr }
+            };
+            rules.push(TcpReqConnRule { action, cond });
+        }
+        _ if act_tok.text.starts_with("unset-var(") => {
+            let var_name = act_tok.text
+                .trim_start_matches("unset-var(")
+                .trim_end_matches(')')
+                .to_string();
+            let (_, cond) = parse_rule_condition(tokens, 3)?;
+            rules.push(TcpReqConnRule { action: TcpReqConnAction::UnsetVar { var_name }, cond });
+        }
         _ if act_tok.text.starts_with("sc-inc-gpc0") => {
             // `parse_sc_counter_action` only returns `None` when the prefix is missing; the
             // guard above implies it is present, so this is always `Some`.

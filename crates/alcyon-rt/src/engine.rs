@@ -8320,7 +8320,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
                 let step_emit = self.any_step_log.then_some(&emit_val);
                 let admitted = match eval_tcp_req_conn_rules(&self.proxies[proxy_idx], &self.proxies, sample_registry(), Some(peer), Some(local), None, Some(&mut tracked), step_emit, None) {
-                    ConnEvalOutcome::Accept(c, s, fs, fd, _, _) => Some((c, s, fs, fd)),
+                    ConnEvalOutcome::Accept(c, s, fs, fd, _, _, sess_vars) => Some((c, s, fs, fd, sess_vars)),
                     ConnEvalOutcome::Reject | ConnEvalOutcome::SilentDrop(_) => {
                         self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
                         None
@@ -8332,7 +8332,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 let lb_snap = &mut self.lb_snap;
                 // Refused by a rule, no mux context, or no session: one way out, which gives the
                 // tracked slots back and closes the connection.
-                let admitted = admitted.and_then(|(client_addr, server_addr, fc_src, fc_dst)| {
+                let admitted = admitted.and_then(|(client_addr, server_addr, fc_src, fc_dst, sess_vars)| {
                     let mut mux = alcyon_proto::mux_h3::H3MuxContext::take()?;
                     mux.relaxed_path = proxies[proxy_idx].stats_config.accept_unsafe_request;
                     // The request heads go into the buffers their streams adopt (CP2b).
@@ -8363,6 +8363,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         false,
                         lb_snap,
                         step_emit,
+                        sess_vars,
                     )
                     .map(|(sess, _, _)| (sess, mux))
                 });
@@ -9562,7 +9563,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
             let step_emit = self.any_step_log.then_some(&emit_val);
             let client_fd = (!UNIX).then(|| cli_fd.as_raw_fd());
-            let (client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip) = match eval_tcp_req_conn_rules(
+            let (client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip, pending_sess_vars) = match eval_tcp_req_conn_rules(
                 &self.proxies[proxy_idx],
                 &self.proxies,
                 sample_registry(),
@@ -9573,7 +9574,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 step_emit,
                 client_fd,
             ) {
-                ConnEvalOutcome::Accept(c, s, fs, fd, ep, ec) => (c, s, fs, fd, ep, ec),
+                ConnEvalOutcome::Accept(c, s, fs, fd, ep, ec, sess_vars) => (c, s, fs, fd, ep, ec, sess_vars),
                 ConnEvalOutcome::Reject => {
                     raw::abort_with_rst(cli_fd.as_fd());
                     self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
@@ -9668,6 +9669,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 expect_cip,
                 quic_ack,
                 UNIX,
+                pending_sess_vars,
             );
         }
     }
@@ -10071,8 +10073,9 @@ fn with_port(addr: Option<SocketAddr>, port: u16) -> SocketAddr {
 #[derive(Debug)]
 enum ConnEvalOutcome {
     /// Client, server, `fc_src`, `fc_dst`, and whether `expect-proxy` or
-    /// `expect-netscaler-cip` matched.
-    Accept(Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>, bool, bool),
+    /// `expect-netscaler-cip` matched. The last field carries the `sess.` variables the
+    /// connection rules set, which the session adopts at creation (`init_client_session`).
+    Accept(Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>, bool, bool, alcyon_sample::VarStore),
     Reject,
     /// `silent-drop`; the TTL of the RST (`rst-ttl`, 0 without it: `TCP_REPAIR` first, then 1).
     SilentDrop(u8),
@@ -10209,6 +10212,9 @@ fn eval_tcp_req_conn_rules(
     let mut fc_dst = local_addr;
     let mut expect_proxy = false;
     let mut expect_cip = false;
+    // `sess.` variables set by the connection rules, carried to the session at creation.
+    // Empty unless a rule sets one: no allocation on a connection that sets nothing.
+    let mut pending = alcyon_sample::VarStore::empty();
 
     let stick = StickView::new(proxies, tracked.as_deref().unwrap_or(&[None, None, None]));
     let mut ctx = alcyon_sample::PhaseCtx {
@@ -10358,10 +10364,31 @@ fn eval_tcp_req_conn_rules(
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
             }
-            _ => {}
+            alcyon_config::TcpReqConnAction::SetVar { var_name, expr: _ } => {
+                // The session rules' `SetVar` arm, against the connection's context: a
+                // sample that cannot be fetched sets nothing. The value goes to `pending`
+                // (the session's store, at creation); a `proc.` name goes to the process
+                // store directly, as the session rules do.
+                let e = rc.expr.as_ref();
+                if let Some(c) = e.and_then(|e| e.constant(registry)) {
+                    store_var_in(&mut pending, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
+                } else {
+                    let sc = ctx.as_ctx();
+                    if let Some(val) = e.and_then(|e| e.eval_smp(registry, &sc)) {
+                        rc.var(var_name).store_smp(&mut pending, val);
+                    }
+                }
+            }
+            alcyon_config::TcpReqConnAction::SetVarFmt { var_name, fmt: _ } => {
+                let val = render_rule_fmt(rc, &ctx.as_ctx(), registry);
+                store_var(&mut pending, &rc.var(var_name), val);
+            }
+            alcyon_config::TcpReqConnAction::UnsetVar { var_name } => {
+                unset_var(&mut pending, &rc.var(var_name));
+            }
         }
     }
-    ConnEvalOutcome::Accept(client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip)
+    ConnEvalOutcome::Accept(client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip, pending)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -11431,6 +11458,7 @@ fn register_new_session(
     expect_cip: bool,
     quic_ack: Option<crate::proxy::QuicAckSrc>,
     is_unix: bool,
+    sess_vars: VarStore,
 ) {
     // Cloned out before `proxies` is borrowed mutably. TLS belongs to the bind that
     // accepted, not to the proxy, so it is read from the listener.
@@ -11483,6 +11511,7 @@ fn register_new_session(
         is_unix,
         &mut engine.lb_snap,
         step_emit,
+        sess_vars,
     ) else {
         // TLS setup failed; the fd is dropped with the session and the connection closes.
         return;
@@ -11951,6 +11980,7 @@ fn init_client_session(
     is_unix: bool,
     lb_snap: &mut crate::lb::LbSnapCache,
     step_emit: Option<&LogEmit<'_>>,
+    sess_vars: VarStore,
 ) -> Option<(TcpSession, Option<SocketAddr>, Option<RawFd>)> {
     let mode = proxies[proxy_idx].mode;
     let timeouts = proxies[proxy_idx].timeouts;
@@ -12185,6 +12215,11 @@ fn init_client_session(
         } else {
             sess.srv_state = ScState::Error;
         }
+    }
+    // `sess.` variables the connection rules set (`tcp-request connection set-var`),
+    // adopted by the session at creation. Empty unless a rule set one.
+    if !sess_vars.is_empty() {
+        sess.strm.vars.copy_scope_from(&sess_vars, alcyon_sample::vars::Scope::Sess);
     }
     // In Mode::Http (or Mode::Tcp when accept_proxy is true or has_inspect is true), target connect is deferred
     Some((sess, target_addr, srv_raw_fd))

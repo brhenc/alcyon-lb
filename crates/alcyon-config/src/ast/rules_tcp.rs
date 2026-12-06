@@ -42,6 +42,9 @@ pub enum TcpReqConnAction {
     ScIncGpc { idx: usize, sc: u8 },
     ScAddGpc { idx: usize, sc: u8, expr: String },
     ScSetGpt { idx: usize, sc: u8, expr: String },
+    SetVar { var_name: String, expr: String },
+    SetVarFmt { var_name: String, fmt: String },
+    UnsetVar { var_name: String },
 }
 
 /// Rule pairing a TCP-request connection action with an optional condition.
