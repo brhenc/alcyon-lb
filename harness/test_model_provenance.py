@@ -49,5 +49,24 @@ class TestCaseNames(unittest.TestCase):
                          "C0191-FOO")
 
 
+class TestSupervisorMessages(unittest.TestCase):
+    """`Supervisor-Messages: <n>` on the model's commit: how many supervisor messages the harness
+    passed to the model during the run (result.json `supervisor_message_count`, since 2026-12-06)."""
+
+    def test_a_recorded_count_is_shown(self) -> None:
+        self.assertEqual(model_provenance.supervisor_cell("3"), "3")
+        self.assertEqual(model_provenance.supervisor_cell("0"), "0")
+
+    def test_a_commit_without_the_trailer_is_not_recorded(self) -> None:
+        self.assertEqual(model_provenance.supervisor_cell(""), "not recorded")
+
+    def test_a_value_that_is_not_a_count_is_shown_as_written(self) -> None:
+        self.assertEqual(model_provenance.supervisor_cell(" 2 (1 nudge) "), "2 (1 nudge)")
+
+    def test_the_commits_table_has_the_column(self) -> None:
+        text = model_provenance.render([])
+        self.assertIn("| Supervisor messages |", text)
+
+
 if __name__ == "__main__":
     unittest.main()
