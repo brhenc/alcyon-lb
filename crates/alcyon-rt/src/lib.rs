@@ -81,6 +81,7 @@ pub mod table;
 pub mod srv_h2;
 pub mod srv_tls;
 pub mod stats;
+pub mod stats_file;
 pub mod promex;
 mod promex_tables;
 pub mod statcnt;

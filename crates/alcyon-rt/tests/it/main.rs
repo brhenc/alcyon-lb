@@ -107,6 +107,7 @@ mod server_check_addr;
 mod server_from;
 mod server_socks4;
 mod server_state_log;
+mod stats_file;
 mod check_reply_buffer_bound;
 mod check_rules;
 mod tcp_check_send_lf;
