@@ -439,9 +439,9 @@ class TestCheckinDriver(DriverCase):
 
 class TestCarryFromParent(DriverCase):
     """T608: a child whose diff from the parent is only crates/*/tests/** carries the stages
-    that read no test file (smoke, diff-fuzz, surface) from the parent's full gate."""
+    that read no test file (smoke, diff-fuzz, surface, measure) and passed on the parent."""
 
-    CARRIED = ["smoke", "diff-fuzz", "surface"]
+    CARRIED = ["smoke", "diff-fuzz", "surface", "measure"]
 
     def setUp(self) -> None:
         super().setUp()
@@ -468,7 +468,7 @@ class TestCarryFromParent(DriverCase):
         self.r.commit("test-only fix")
         _rc, out, ran = self.run_gate()
         for s in ("tripwire", "suite", "covercheck", "lint", "findings", "harness-tests",
-                  "oracles", "haproxy", "measure", "stray"):
+                  "oracles", "haproxy", "stray"):
             self.assertIn(s, ran, out)
 
     def test_a_src_change_carries_nothing(self):
@@ -498,16 +498,45 @@ class TestCarryFromParent(DriverCase):
         self.assertEqual(ran, self.all_stages(), out)
         self.assertNotIn("carried", out)
 
-    def test_a_parent_with_a_failed_stage_carries_nothing(self):
+    def test_a_parent_that_failed_on_covercheck_still_carries_its_passed_stages(self):
+        # 12-05: the measuring gate failed on covercheck alone; the test-only fix must not
+        # pay for a second measurement.
         self.r.write("crates/x/src/lib.rs", "fn a() {}\nfn b() {}\n")
         self.r.commit("src")
-        self.stage("suite", "exit 1\n")
+        self.stage("covercheck", "exit 1\n")
         self.run_gate()
-        os.unlink(os.path.join(self.fake, "suite"))
+        os.unlink(os.path.join(self.fake, "covercheck"))
+        self.r.write("crates/x/tests/it/a.rs", "// t\n")
+        self.r.commit("test-only fix")
+        rc, out, ran = self.run_gate()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(ran, self.rest(), out)
+        self.assertRegex(out, r"measure\s+PASS \(carried from [0-9a-f]+\)")
+
+    def test_a_stage_that_failed_on_the_parent_is_not_carried(self):
+        self.r.write("crates/x/src/lib.rs", "fn a() {}\nfn b() {}\n")
+        self.r.commit("src")
+        self.stage("smoke", "exit 1\n")
+        self.run_gate()
+        os.unlink(os.path.join(self.fake, "smoke"))
         self.r.write("crates/x/tests/it/a.rs", "// t\n")
         self.r.commit("test-only fix")
         _rc, out, ran = self.run_gate()
-        self.assertEqual(ran, self.all_stages(), out)
+        self.assertIn("smoke", ran, out)
+        self.assertNotIn("measure", ran, out)
+
+    def test_a_measure_skipped_on_the_parent_is_not_carried(self):
+        # A non-exclusive gate skips measure; that is no measurement to carry.
+        self.r.write("crates/x/src/lib.rs", "fn a() {}\nfn b() {}\n")
+        self.r.commit("src")
+        self.stage("measure", 'echo "non-exclusive" > "$ALCYON_CHECKIN_SKIP_FILE"\n')
+        self.run_gate()
+        os.unlink(os.path.join(self.fake, "measure"))
+        self.r.write("crates/x/tests/it/a.rs", "// t\n")
+        self.r.commit("test-only fix")
+        _rc, out, ran = self.run_gate()
+        self.assertIn("measure", ran, out)
+        self.assertNotIn("smoke", ran, out)
 
     def test_a_failure_in_a_rerun_stage_still_fails_the_verdict(self):
         self.r.write("crates/x/tests/it/a.rs", "// t\n")

@@ -160,6 +160,13 @@ impl Added {
 struct ServerQueueState {
     max: Box<[AtomicU32]>,
     queue: Box<[AtomicU32]>,
+    /// Each server's `minconn` (the dynamic connection limit's floor, `srv_dynamic_maxconn`),
+    /// post-`srv_minmax_conn_apply`: present only when some server's limit is dynamic
+    /// (`minconn` below `maxconn`, with a `fullconn`), and then the state is made at load.
+    /// Every other proxy's `minconn` is its `maxconn`, kept nowhere: a field of its own in
+    /// `ServerArrays` cost 16 bytes a backend, over the 60,000-backend bound
+    /// (`request_allocations.rs`).
+    min: Option<Box<[AtomicU32]>>,
 }
 
 /// The cells of the servers of the configuration (`base`). Later slices add the servers
@@ -177,6 +184,18 @@ struct ServerCells {
     /// [`ServerArrays`]) because `ServerArrays` sits inline in `Proxy`, whose size is
     /// bounded in `struct_sizes.rs`.
     md5sig: Option<Box<[Option<Arc<str>>]>>,
+    /// Each server's `cc <algo>`, in `base` order: the TCP congestion control algorithm set
+    /// on the outgoing socket before `connect` (`setsockopt` `TCP_CONGESTION`). Built once at
+    /// load and read plain; absent when no server of the backend has one, so a backend without
+    /// one allocates nothing here (no per-connection `setsockopt`). Like `md5sig`, lives in
+    /// the `Arc`'d cells, not in [`ServerArrays`].
+    cc: Option<Box<[Option<Arc<str>>]>>,
+    /// Each server's `tcp-ut <delay>`, in `base` order: the TCP user timeout, in ms, set on
+    /// the outgoing socket before `connect` (`setsockopt` `TCP_USER_TIMEOUT`). Built once at
+    /// load and read plain; absent when no server of the backend has one, so a backend without
+    /// one allocates nothing here (no per-connection `setsockopt`). Like `md5sig`, lives in
+    /// the `Arc`'d cells, not in [`ServerArrays`].
+    tcp_ut: Option<Box<[Option<u32>]>>,
     /// Each server's `redir <prefix>`, in `base` order: `GET`/`HEAD` requests to such a
     /// server are a `302` to `<prefix><path>`, the server never contacted. Built once at
     /// load and read plain; absent when no server of the backend has a prefix, so a backend
@@ -194,6 +213,12 @@ struct ServerCells {
     base_renames: OnceLock<Box<[BaseRename]>>,
     /// Segments for servers added after startup (`idx >= base.len()`).
     more: OnceLock<Box<Added>>,
+    /// The backend's `fullconn` (`srv_dynamic_maxconn`): the backend connection count at which
+    /// every server takes its full `maxconn`. At least 1 for a backend; `0` for a proxy that is
+    /// not a dynamic backend (a listen keeps its static `maxconn`). Kept here, not in
+    /// `ServerArrays`, whose growth moved every `Proxy` to a larger allocation (60,000-backend
+    /// bound, `request_allocations.rs`).
+    fullconn: u32,
 }
 
 impl ServerCells {
@@ -275,6 +300,7 @@ impl SrvQueue {
                     Box::new(ServerQueueState {
                         max: (0..n).map(|_| AtomicU32::new(0)).collect(),
                         queue: (0..n).map(|_| AtomicU32::new(0)).collect(),
+                        min: None,
                     })
                 });
             &st.queue[self.idx]
@@ -303,6 +329,9 @@ pub const NAME_REFD: u8 = 0x1;
 /// A `resolvers` section resolves the slot's address at run time (HAProxy
 /// `SRV_F_NON_PURGEABLE`). `del server` refuses it, but a rename is allowed. Load-only.
 pub const NON_PURGEABLE: u8 = 0x2;
+/// A server marked `non-stick` (HAProxy `SRV_F_NON_STICK`): a request it serves is never written
+/// to a stick table, so the next one is load-balanced again. Load-only: set once, never cleared.
+pub const NON_STICK: u8 = 0x4;
 
 /// The per-server arrays of a [`Proxy`], private to this module (T637, section 4.2): the only
 /// way to a server is [`ServerSet`].
@@ -378,6 +407,37 @@ enum SlotName {
     Custom { name: Box<str>, rename_gen: u64 },
 }
 
+/// The `source` of a server (`srv->conn_src`): the address, and either a single port or a port
+/// range, the proxy binds to on the connections it opens to the server. The port is taken in
+/// turn from the range with a round-robin counter shared across the proxy's clones (an `Arc`),
+/// so every connection to the server gets the next port and cycles through the range; a single
+/// port (`port` non-zero, `range_count` 0) is always reused, with `SO_REUSEADDR` so the closed
+/// connection's port comes back (S5).
+#[derive(Debug, Clone)]
+struct ServerSource {
+    /// The address to bind to.
+    addr: IpAddr,
+    /// The single source port; 0 when the source is a range.
+    port: u16,
+    /// The low end of the range; 0 when not a range.
+    range_low: u16,
+    /// The number of ports in the range; 0 when not a range.
+    range_count: u16,
+    /// The round-robin counter, shared by every clone of this proxy; `None` when not a range.
+    counter: Option<Arc<AtomicU32>>,
+}
+
+impl ServerSource {
+    /// The source port for the next connection to this server, cycling through the range; or
+    /// the single port.
+    fn next_port(&self) -> u16 {
+        match self.range_count {
+            0 => self.port,
+            n => self.range_low + (self.counter.as_ref().unwrap().fetch_add(1, Ordering::Relaxed) as u16 % n),
+        }
+    }
+}
+
 /// The per-server arrays of a [`ProxyIdInfo`], private to this module for the same reason.
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Default)]
@@ -424,6 +484,13 @@ pub struct ServerIdArrays {
     /// server; empty when no server has a tunnel (kept off `Proxy`'s inline size,
     /// `struct_sizes.rs`).
     server_socks4: Vec<Option<SocketAddr>>,
+    /// Each server's `source <addr>[:<port>]`: the address (and port or range) the proxy binds
+    /// to on the connections to the server; empty when no server has one (kept off `Proxy`'s
+    /// inline size, `struct_sizes.rs`).
+    server_source: Vec<Option<ServerSource>>,
+    /// The proxy's own `source` (`px->conn_src`, `ServerExtras::proxy_source`): the servers
+    /// with no `source` of their own bind to it, including those added on the CLI.
+    proxy_source: Option<SocketAddr>,
     /// Each server's `check-via-socks4`: the health checks ride the tunnel; empty when none.
     server_check_via_socks4: Vec<bool>,
     /// Per-server `observe` state; `None` when no server enables `observe`.
@@ -450,6 +517,9 @@ pub struct ServerIdArrays {
     server_port_ofst: Vec<i32>,
     /// Sparse `(slot, guid)` for servers configured with `guid <val>` (Decision P3).
     server_guids: Vec<(u32, Box<str>)>,
+    /// Each server's consistent-hash ring key (`hash-key`); empty when every server uses the
+    /// default (`id`), else one per server (read with [`Proxy::server_hash_key`]).
+    server_hash_keys: Vec<alcyon_config::ast::HashKey>,
 }
 
 impl Default for ServerArrays {
@@ -477,9 +547,31 @@ impl Default for ServerArrays {
 }
 
 impl ServerArrays {
-    /// The arrays of a section's `servers`.
-    pub(crate) fn build(servers: &[alcyon_config::Server], extras: &alcyon_config::ast::ServerExtras, check_timeout: Option<Duration>) -> Self {
+    /// The arrays of a section's `servers`. `fullconn` is the backend's `fullconn` (at least 1
+    /// for a backend, `0` for a proxy that is not a dynamic backend).
+    pub(crate) fn build(servers: &[alcyon_config::Server], extras: &alcyon_config::ast::ServerExtras, check_timeout: Option<Duration>, fullconn: u32) -> Self {
         let status = |i: usize, s: &alcyon_config::Server| AtomicU8::new(initial_status(s, extras.unresolved(i)));
+        let n = servers.len();
+        // Each server's `minconn` and post-`srv_minmax_conn_apply` `maxconn`: when the
+        // `minconn` is above the `maxconn` the `maxconn` rises to it; when it is 0 (and there is
+        // a `maxconn`) the `minconn` takes it, so the limit is static, not dynamic. A server
+        // without a `maxconn` takes one equal to its `minconn` (the fix-up sets
+        // `maxconn = minconn`) and keeps no limit when it has no `minconn` either.
+        let mut minconns: Vec<u32> = Vec::with_capacity(n);
+        let mut maxconns: Vec<Option<u32>> = Vec::with_capacity(n);
+        for (i, s) in servers.iter().enumerate() {
+            let mn = extras.minconn.iter().find(|&(idx, _)| *idx == i as u32).map(|&(_, v)| v).unwrap_or(0);
+            let (mn, m) = match s.maxconn {
+                Some(m) if mn > m => (mn, Some(mn)),
+                Some(m) if m > 0 && mn == 0 => (m, Some(m)),
+                Some(m) => (mn, Some(m)),
+                None if mn > 0 => (mn, Some(mn)),
+                None => (0, None),
+            };
+            minconns.push(mn);
+            maxconns.push(m);
+        }
+        let any_dynamic = fullconn > 0 && minconns.iter().zip(&maxconns).any(|(&mn, &m)| mn > 0 && m != Some(mn));
         let base = servers
             .iter()
             .enumerate()
@@ -487,7 +579,6 @@ impl ServerArrays {
             .collect();
         // The `maxqueue` values, when any server has one: built once here, at load. A
         // proxy whose servers have no `maxqueue` and no queueing keeps no arrays at all.
-        let n = servers.len();
         // Each server's `tcp-md5sig` key, in `base` order; `None` when no server has one.
         // `extras.md5sig` is sparse (server index, key), as `maxqueue` above is.
         let md5sig = (!extras.md5sig.is_empty()).then(|| {
@@ -499,7 +590,30 @@ impl ServerArrays {
             }
             keys.into_boxed_slice()
         });
-        let queue_max = extras.maxqueue.iter().any(|&(_, m)| m > 0).then(|| {
+        let dyn_min: Option<Box<[AtomicU32]>> = any_dynamic.then(|| minconns.iter().map(|&m| AtomicU32::new(m)).collect());
+        // Each server's `cc` algorithm, in `base` order; `None` when no server has one.
+        // `extras.cc` is sparse (server index, algorithm), as `md5sig` above is.
+        let cc = (!extras.cc.is_empty()).then(|| {
+            let mut algos = vec![None; n];
+            for &(i, ref algo) in &extras.cc {
+                if let Some(slot) = algos.get_mut(i as usize) {
+                    *slot = Some(Arc::from(algo.as_ref()));
+                }
+            }
+            algos.into_boxed_slice()
+        });
+        // Each server's `tcp-ut`, in `base` order; `None` when no server has one.
+        // `extras.tcp_ut` is sparse (server index, ms), as `md5sig` above is.
+        let tcp_ut = (!extras.tcp_ut.is_empty()).then(|| {
+            let mut uts = vec![None; n];
+            for &(i, ms) in &extras.tcp_ut {
+                if let Some(slot) = uts.get_mut(i as usize) {
+                    *slot = Some(ms);
+                }
+            }
+            uts.into_boxed_slice()
+        });
+        let queue_max = (extras.maxqueue.iter().any(|&(_, m)| m > 0) || dyn_min.is_some()).then(|| {
             let max: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
             for &(i, m) in &extras.maxqueue {
                 if let Some(slot) = max.get(i as usize) {
@@ -509,6 +623,7 @@ impl ServerArrays {
             Box::new(ServerQueueState {
                 max,
                 queue: (0..n).map(|_| AtomicU32::new(0)).collect(),
+                min: dyn_min,
             })
         });
         // Each server's `redir` prefix, in `base` order; `None` when no server has one.
@@ -541,15 +656,30 @@ impl ServerArrays {
                     })
                     .collect()
             });
+        // Each server's `non-stick` bit (`SRV_F_NON_STICK`), set in `server_name_flags` when any
+        // server has one; the empty box means no server is non-stick. `extras.non_stick` is
+        // sparse (server index), as `maxqueue` and `redir` above are.
+        let name_flags = (!extras.non_stick.is_empty()).then(|| {
+            let mut flags = vec![0u8; n];
+            for &i in &extras.non_stick {
+                if let Some(slot) = flags.get_mut(i as usize) {
+                    *slot |= NON_STICK;
+                }
+            }
+            flags.into_boxed_slice()
+        });
         Self {
             cells: Arc::new(ServerCells {
                 base,
                 md5sig,
+                cc,
+                tcp_ut,
                 redir,
                 marked,
                 queue_max: queue_max.map(OnceLock::from).unwrap_or_default(),
                 base_renames: OnceLock::new(),
                 more: OnceLock::new(),
+                fullconn,
             }),
             servers: servers.iter().map(|s| s.addr).collect(),
             server_ids: servers.iter().map(|s| s.id.clone()).collect(),
@@ -561,8 +691,8 @@ impl ServerArrays {
             server_send_proxy_v2: servers.iter().map(|s| s.send_proxy_v2).collect(),
             server_pp_v2_options: servers.iter().map(|s| s.proxy_v2_options).collect(),
             server_backups: servers.iter().map(|s| s.backup).collect(),
-            server_name_flags: Box::default(),
-            server_maxconn: servers.iter().map(|s| s.maxconn).collect(),
+            server_name_flags: name_flags.unwrap_or_default(),
+            server_maxconn: maxconns.into_iter().collect(),
             server_retr: Arc::default(),
             server_check_configs: server_check_configs(servers, check_timeout),
             server_tls: Vec::new(),
@@ -597,6 +727,10 @@ impl ServerArrays {
             let _ = self.server_weights.reset(slot, s.weight.unwrap_or(1));
             let _ = self.server_maxconn.set(slot, s.maxconn);
             if let Some(st) = self.cells.queue_max.get() {
+                // A server added in a reused slot has no `minconn` (static limit).
+                if let Some(m) = st.min.as_deref().and_then(|m| m.get(slot)) {
+                    m.store(s.maxconn.unwrap_or(0), Ordering::Relaxed);
+                }
                 st.max[slot].store(maxqueue, Ordering::Relaxed);
                 st.queue[slot].store(0, Ordering::Relaxed);
             } else if maxqueue > 0 {
@@ -604,6 +738,7 @@ impl ServerArrays {
                     Box::new(ServerQueueState {
                         max: (0..base_len).map(|_| AtomicU32::new(0)).collect(),
                         queue: (0..base_len).map(|_| AtomicU32::new(0)).collect(),
+                        min: None,
                     })
                 });
                 st.max[slot].store(maxqueue, Ordering::Relaxed);
@@ -725,6 +860,7 @@ impl ServerIdArrays {
         puid: Option<u32>,
         fqdn: Option<&str>,
         socks4: Option<SocketAddr>,
+        source: Option<alcyon_config::ast::ServerSource>,
         check_via_socks4: bool,
         agent_check: Option<alcyon_config::ast::AgentCheckConfig>,
         init_health: u32,
@@ -767,6 +903,7 @@ impl ServerIdArrays {
         set_or_push_sparse(&mut self.server_check_ports, slot, s.check_port.unwrap_or(0), 0, s.check_port.is_some());
         set_or_push_sparse(&mut self.server_check_addrs, slot, s.check_addr(), None, s.check_addr().is_some());
         set_or_push_sparse(&mut self.server_socks4, slot, socks4, None, socks4.is_some());
+        set_or_push_sparse(&mut self.server_source, slot, source.map(ServerSource::from_config), None, source.is_some());
         set_or_push_sparse(&mut self.server_check_via_socks4, slot, check_via_socks4, false, check_via_socks4);
         self.server_agent_checks.retain(|(i, _)| *i as usize != slot);
         if let Some(cfg) = agent_check {
@@ -802,6 +939,8 @@ impl ServerIdArrays {
             server_check_ports: server_check_ports(servers),
             server_check_addrs: server_check_addrs(servers),
             server_socks4: server_socks4(servers.len(), extras),
+            server_source: server_source(servers.len(), extras),
+            proxy_source: extras.proxy_source.map(|s| SocketAddr::new(s.addr, s.port)),
             server_check_via_socks4: server_check_via_socks4(servers.len(), extras),
             server_observe: server_observe(servers),
             server_agent_checks: extras.agent_checks.clone(),
@@ -822,6 +961,19 @@ impl ServerIdArrays {
                 ofst
             },
             server_guids: extras.guid.clone(),
+            // `extras.hash_key` is sparse (server index, key); the set keeps one per server, or
+            // none when no server of the section sets a non-default key.
+            server_hash_keys: if extras.hash_key.is_empty() {
+                Vec::new()
+            } else {
+                let mut keys = vec![alcyon_config::ast::HashKey::Id; servers.len()];
+                for &(i, k) in &extras.hash_key {
+                    if let Some(slot) = keys.get_mut(i as usize) {
+                        *slot = k;
+                    }
+                }
+                keys
+            },
         }
     }
 
@@ -980,6 +1132,38 @@ fn server_socks4(count: usize, extras: &alcyon_config::ast::ServerExtras) -> Vec
     slots
 }
 
+/// Each server's `source`, from the sparse `ServerExtras::source`: the runtime [`ServerSource`],
+/// with the range's round-robin counter allocated here, once, at load. `None` for a server
+/// without a source; empty when no server has one.
+fn server_source(count: usize, extras: &alcyon_config::ast::ServerExtras) -> Vec<Option<ServerSource>> {
+    if extras.source.is_empty() {
+        return Vec::new();
+    }
+    let mut slots = vec![None; count];
+    for &(idx, src) in &extras.source {
+        let idx = idx as usize;
+        if idx < count {
+            slots[idx] = Some(ServerSource::from_config(src));
+        }
+    }
+    slots
+}
+
+impl ServerSource {
+    /// The runtime source of a parsed one, with the range's round-robin counter allocated
+    /// here, at load (or at `add server`), never per connection.
+    fn from_config(src: alcyon_config::ast::ServerSource) -> Self {
+        let is_range = src.range_low != 0;
+        Self {
+            addr: src.addr,
+            port: src.port,
+            range_low: src.range_low,
+            range_count: if is_range { src.range_high - src.range_low + 1 } else { 0 },
+            counter: is_range.then(|| Arc::new(AtomicU32::new(0))),
+        }
+    }
+}
+
 /// Each server's `check-via-socks4`, from the sparse `ServerExtras::check_via_socks4`;
 /// empty when no server sets it.
 fn server_check_via_socks4(count: usize, extras: &alcyon_config::ast::ServerExtras) -> Vec<bool> {
@@ -1114,10 +1298,29 @@ impl Proxy {
         self.ids.srv.server_puids.get(idx).copied().unwrap_or_else(|| u32::try_from(idx + 1).unwrap_or(u32::MAX))
     }
 
+    /// The server's consistent-hash ring key (`hash-key`), defaulting to `Id` when not set.
+    #[must_use]
+    pub fn server_hash_key(&self, idx: usize) -> alcyon_config::ast::HashKey {
+        self.ids.srv.server_hash_keys.get(idx).copied().unwrap_or(alcyon_config::ast::HashKey::Id)
+    }
+
+    /// The server's guid at `idx`, if configured.
+    #[must_use]
+    pub fn server_guid(&self, idx: usize) -> Option<&str> {
+        self.ids.srv.server_guid(idx)
+    }
+
     /// Whether the configuration disabled the server at `idx` (`SRV_ADMF_CMAINT`).
     #[must_use]
     pub fn server_cmaint(&self, idx: usize) -> bool {
         self.ids.srv.server_cmaint.get(idx).copied().unwrap_or(false)
+    }
+
+    /// Whether the server at `idx` is `non-stick` (`SRV_F_NON_STICK`): a request it serves is
+    /// never written to a stick table.
+    #[must_use]
+    pub fn server_non_stick(&self, idx: usize) -> bool {
+        self.srv.server_name_flags.get(idx).copied().unwrap_or(0) & NON_STICK != 0
     }
 
     fn rmaint_cell(&self, idx: usize) -> Option<&AtomicU8> {
@@ -1533,6 +1736,63 @@ impl<'a> ServerSet<'a> {
         self.added_maxconn(i)
     }
 
+    /// Slot `i`'s `minconn` (the dynamic connection limit's floor): 0 when the server has no
+    /// limit.
+    #[inline]
+    #[must_use]
+    pub fn minconn_at(&self, i: usize) -> u32 {
+        match self.dyn_minconns().and_then(|m| m.get(i)) {
+            Some(m) => m.load(Ordering::Relaxed),
+            // No dynamic limit: `minconn` is the `maxconn` (`srv_minmax_conn_apply`).
+            None => self.maxconn_at(i).unwrap_or(0),
+        }
+    }
+
+    /// The `minconn` array of a proxy with a dynamic limit ([`ServerQueueState::min`]).
+    #[inline]
+    fn dyn_minconns(&self) -> Option<&[AtomicU32]> {
+        self.0.srv.cells.queue_max.get().and_then(|st| st.min.as_deref())
+    }
+
+    /// The backend's `fullconn` (at least 1 for a dynamic backend; 0 for a proxy that is not
+    /// one, such as a listen).
+    #[inline]
+    #[must_use]
+    pub fn fullconn(&self) -> u32 {
+        self.0.srv.cells.fullconn
+    }
+
+    /// The dynamic connection limit of slot `i` now (`srv_dynamic_maxconn`): with `minconn`
+    /// unset or equal to `maxconn` the limit is the static `maxconn`; otherwise it grows from
+    /// `minconn` toward `maxconn` as the backend's connection count `beconn` approaches
+    /// `fullconn`, reaching `maxconn` once `beconn` is at least `fullconn`. `None` when the
+    /// server has no `maxconn` or the proxy is not a dynamic backend (a listen keeps its
+    /// static limit).
+    #[inline]
+    #[must_use]
+    pub fn dynamic_maxconn(&self, i: usize) -> Option<u32> {
+        let mc = self.maxconn_at(i)?;
+        if mc == 0 {
+            return None;
+        }
+        let Some(mins) = self.dyn_minconns() else {
+            return Some(mc);
+        };
+        let minconn = mins.get(i).map_or(mc, |m| m.load(Ordering::Relaxed));
+        let fullconn = self.0.srv.cells.fullconn;
+        // `minconn` unset or equal to `maxconn`: static, and the backend count is not read.
+        if minconn == 0 || minconn == mc || fullconn == 0 {
+            return Some(mc);
+        }
+        // `beconn` counts the backend's streams, queued ones included (`be_streams`, what
+        // `show stat` prints in the BACKEND row's `scur`).
+        let beconn = self.0.counters().be_streams.load(Ordering::Relaxed);
+        if beconn >= fullconn {
+            return Some(mc);
+        }
+        Some(minconn.max(beconn.saturating_mul(mc) / fullconn))
+    }
+
     /// Slot `i`'s `maxqueue`: 0 when it is unlimited (the default) or the proxy keeps no
     /// arrays (no server has a `maxqueue` and none of them has queued a request yet).
     #[inline]
@@ -1692,6 +1952,17 @@ impl<'a> ServerSet<'a> {
         self.0.ids.srv.server_socks4.get(i).copied().flatten()
     }
 
+    /// Slot `i`'s `source` address (and port), the local address to bind before connecting to
+    /// the server: `None` for a server without one. For a port range the next port is taken in
+    /// turn (round-robin); for a single port the same port is returned every time.
+    #[must_use]
+    pub fn source_addr_at(&self, i: usize) -> Option<SocketAddr> {
+        match self.0.ids.srv.server_source.get(i) {
+            Some(Some(s)) => Some(SocketAddr::new(s.addr, s.next_port())),
+            _ => self.0.ids.srv.proxy_source,
+        }
+    }
+
     /// Whether slot `i`'s health checks ride its SOCKS4 tunnel (`check-via-socks4`).
     #[must_use]
     pub fn check_via_socks4_at(&self, i: usize) -> bool {
@@ -1760,6 +2031,21 @@ impl<'a> ServerSet<'a> {
         }
     }
 
+    /// Changes slot `i`'s `minconn` (the dynamic limit's floor); false when there is no such
+    /// slot. Only base servers have a `minconn` (it is set at load); a server added at run time
+    /// keeps a static limit, so there is nothing to change on it.
+    pub fn set_minconn(&self, i: usize, v: u32) -> bool {
+        if i < self.base_len() {
+            // A proxy with no dynamic limit keeps none: its `minconn` follows its `maxconn`.
+            if let Some(m) = self.dyn_minconns().and_then(|m| m.get(i)) {
+                m.store(v, Ordering::Relaxed);
+            }
+            true
+        } else {
+            i < self.len()
+        }
+    }
+
     /// The `observe` slot for server `i`, or `None` if `observe` is disabled.
     #[inline]
     #[must_use]
@@ -1800,6 +2086,42 @@ impl<'a> ServerSet<'a> {
             .as_ref()
             .and_then(|v| v.get(i))
             .and_then(Option::as_deref)
+    }
+
+    /// Slot `i`'s server's `cc` algorithm, set on the outgoing socket before `connect`;
+    /// `None` for a server without one (and for a backend whose servers have none, where
+    /// the lookup touches only the empty `Option`). By slot, not by address: two servers
+    /// may share an address with different algorithms, the `use-server` case, and only the
+    /// picked server's slot says which algorithm is its own.
+    #[must_use]
+    pub fn cc_at(&self, i: usize) -> Option<&str> {
+        if matches!(self.0.ids.srv.slot_names.get(i), Some(Some(SlotName::Custom { .. }))) {
+            return None;
+        }
+        self.0
+            .srv
+            .cells
+            .cc
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(Option::as_deref)
+    }
+
+    /// Slot `i`'s server's `tcp-ut`, in ms, set on the outgoing socket before `connect`;
+    /// `None` for a server without one (and for a backend whose servers have none, where
+    /// the lookup touches only the empty `Option`). By slot, not by address, as `md5sig_at`.
+    #[must_use]
+    pub fn tcp_ut_at(&self, i: usize) -> Option<u32> {
+        if matches!(self.0.ids.srv.slot_names.get(i), Some(Some(SlotName::Custom { .. }))) {
+            return None;
+        }
+        self.0
+            .srv
+            .cells
+            .tcp_ut
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(|o| *o)
     }
 
     /// The server in slot `i`; `None` when there is no such slot or it is empty.
@@ -2285,6 +2607,7 @@ impl ServerSetMut<'_> {
         }
         let fqdn = extras.fqdn(0).filter(|f| !f.starts_with('_'));
         let socks4 = extras.socks4.first().map(|&(_, a)| a);
+        let source = extras.source.first().map(|&(_, s)| s);
         let check_via_socks4 = !extras.check_via_socks4.is_empty();
         let mut agent_check = extras.agent_checks.first().map(|(_, a)| a.clone());
         if dynamic {
@@ -2307,6 +2630,7 @@ impl ServerSetMut<'_> {
             puid,
             fqdn,
             socks4,
+            source,
             check_via_socks4,
             agent_check,
             init_health,
@@ -2707,6 +3031,7 @@ mod tests {
             last_addr: None,
             fqdn_changed: false,
             template: None,
+            family: None,
         });
 
         let slot = p.srv_set_mut().push(&s1, &extras, true, Some(Duration::from_secs(2)), Some(77), None, None);

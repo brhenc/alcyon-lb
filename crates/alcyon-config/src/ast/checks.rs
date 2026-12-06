@@ -192,6 +192,8 @@ pub enum TcpCheckExpectPattern {
     String(String),
     Binary(Vec<u8>),
     RString(String),
+    /// `rbinary`: a regex matched against the reply dumped as uppercase hexadecimal.
+    RBinary(String),
     /// `string-lf`: the pattern is a log-format, rendered when the rule runs.
     StringLf(String),
     /// `binary-lf`: the pattern is a log-format whose result is parsed as hex digits when
@@ -226,12 +228,46 @@ pub enum ProtoCheckConfig {
     SslHello,
 }
 
+/// The PROXY protocol header a check's connect sends, resolved at load time
+/// (`init_srv_check`): the server's `send-proxy`/`send-proxy-v2` turn the header on for
+/// checks (when there is neither a check port nor a check address), in addition to
+/// `check-send-proxy`, and the version is v2 only for `send-proxy-v2` servers. A v2 check
+/// header is the `LOCAL` command (no addresses); with the global `pp2-never-send-local` it
+/// carries the `PROXY` command and the check connection's addresses instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckSendProxy {
+    /// No PROXY header on the check connection.
+    #[default]
+    None,
+    /// A PROXY protocol v1 line (`PROXY TCP4 ...`).
+    V1,
+    /// A PROXY protocol v2 header.
+    V2,
+}
+
+impl CheckSendProxy {
+    /// The version a check sends: v2 for a `send-proxy-v2` server, v1 otherwise.
+    #[must_use]
+    pub const fn version(v2: bool) -> Self {
+        if v2 {
+            Self::V2
+        } else {
+            Self::V1
+        }
+    }
+
+    /// Whether the check sends a PROXY header (in any version).
+    #[must_use]
+    pub const fn is_some(self) -> bool {
+        matches!(self, Self::V1 | Self::V2)
+    }
+}
+
 /// Fully resolved health check configuration for a backend server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedCheckConfig {
-    /// A plain connect: `send_proxy` is the server's `check-send-proxy`, which makes the
-    /// check send a PROXY protocol v1 header right after connecting.
-    TcpConnect { send_proxy: bool },
+    /// A plain connect: `send_proxy` is the header the check sends right after connecting.
+    TcpConnect { send_proxy: CheckSendProxy },
     Http(Box<ResolvedHttpCheck>),
     TcpSteps(Vec<ResolvedTcpStep>),
     Redis,
@@ -263,7 +299,7 @@ pub enum ResolvedHttpStep {
     Connect {
         addr: Option<SocketAddr>,
         port: Option<u16>,
-        send_proxy: bool,
+        send_proxy: CheckSendProxy,
     },
     Send(ResolvedHttpSend),
     Expect(ResolvedHttpExpectRule),
@@ -321,7 +357,7 @@ pub struct ResolvedHttpExpectRule {
 pub enum ResolvedTcpStep {
     Connect {
         port: Option<u16>,
-        send_proxy: bool,
+        send_proxy: CheckSendProxy,
         /// The `connect` HAProxy adds when the rules do not start with one: it is step 0
         /// in the failure messages and the rules after it are numbered from 1.
         implicit: bool,
@@ -374,6 +410,8 @@ pub enum ResolvedTcpExpectPattern {
     String(String),
     Binary(Vec<u8>),
     RString(String),
+    /// `rbinary`: a regex matched against the bytes dumped as uppercase hexadecimal.
+    RBinary(String),
     /// `string-lf`: the format text; the check renders it and matches the result.
     StringLf(String),
     /// `binary-lf`: the format text; the check renders it, parses the result as hex
@@ -387,6 +425,7 @@ impl From<&TcpCheckExpectPattern> for ResolvedTcpExpectPattern {
             TcpCheckExpectPattern::String(s) => Self::String(s.clone()),
             TcpCheckExpectPattern::Binary(b) => Self::Binary(b.clone()),
             TcpCheckExpectPattern::RString(r) => Self::RString(r.clone()),
+            TcpCheckExpectPattern::RBinary(r) => Self::RBinary(r.clone()),
             TcpCheckExpectPattern::StringLf(s) => Self::StringLf(s.clone()),
             TcpCheckExpectPattern::BinaryLf(s) => Self::BinaryLf(s.clone()),
         }
@@ -415,6 +454,19 @@ impl ResolvedTcpExpectPattern {
             ResolvedTcpExpectPattern::RString(pattern) => {
                 let data_str = String::from_utf8_lossy(data);
                 alcyon_regex::UserRegex::new_nocapture(pattern).is_ok_and(|re| re.is_match(&data_str))
+            }
+            ResolvedTcpExpectPattern::RBinary(pattern) => {
+                // `tcpcheck_eval_expect` dumps the received bytes with `dump_binary`
+                // (`src/tools.c`): two uppercase hex digits per byte, then runs the regex on
+                // that text.
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                let mut hex = String::with_capacity(data.len() * 2);
+                for &b in data {
+                    hex.push(HEX[(b >> 4) as usize] as char);
+                    hex.push(HEX[(b & 0xf) as usize] as char);
+                }
+                alcyon_regex::UserRegex::new_nocapture(pattern)
+                    .is_ok_and(|re| re.is_match(&hex))
             }
             // The check renders the format first and matches the result with
             // `alcyon_rt::check_reply::tcp_expect_lf`; matching the raw text would be

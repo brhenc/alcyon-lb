@@ -117,7 +117,9 @@ impl Default for StickTableConfig {
             name: "default_table".to_string(),
             key_type: KeyType::Ip,
             max_size: 100_000,
-            expire: Duration::from_secs(300),
+            // No `expire` means the entries never expire (`HAProxy` shows `exp=0` and keeps
+            // them); keep it consistent with the config parser's default.
+            expire: Duration::ZERO,
             flags: TrackFlags {
                 conn_cnt: true,
                 conn_cur: true,

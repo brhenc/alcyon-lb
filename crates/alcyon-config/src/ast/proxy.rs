@@ -32,6 +32,20 @@ pub enum LoadServerState {
     Local,
 }
 
+/// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+/// character other than a letter, a digit or `-` (as in `x_y` or `x.c`): `preserve` (the
+/// default) forwards it, `delete` removes it, `reject` answers the request with `403`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpRestrictReqHdrNames {
+    /// Forward the header as is.
+    #[default]
+    Preserve,
+    /// Remove the header from the request.
+    Delete,
+    /// Answer the request with `403`.
+    Reject,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DefaultsSection {
     /// Operating mode (tcp, http).
@@ -51,6 +65,8 @@ pub struct DefaultsSection {
     pub redisp_after: i32,
     /// Default maxconn.
     pub maxconn: Option<u32>,
+    /// Default `fullconn` (the backend's dynamic-connection limit; see `BackendSection`).
+    pub fullconn: Option<u32>,
     /// Default `backlog` (the proxy `backlog` keyword).
     pub backlog: Option<u32>,
     /// `default_backend`, inherited by the frontends and listens that name none.
@@ -63,6 +79,9 @@ pub struct DefaultsSection {
     pub cookie: Option<CookieConfig>,
     /// Default server options.
     pub default_server: Option<DefaultServerConfig>,
+    /// `source <addr>[:<port>]`: the proxies' own source (`px->conn_src`), inherited by the
+    /// backends and listens as their `ServerExtras::proxy_source`.
+    pub source: Option<crate::ast::ServerSource>,
     /// Default stats configuration.
     pub stats: StatsConfig,
     /// Whether syslog logging is forwarded to global targets.
@@ -82,6 +101,8 @@ pub struct DefaultsSection {
     pub log_format_sd: Option<String>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
+    /// `http-send-name-header`: the request header the server's name is sent to it in.
+    pub send_name_header: Option<String>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -93,6 +114,9 @@ pub struct DefaultsSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-`.
+    pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
@@ -122,10 +146,17 @@ pub struct DefaultsSection {
     pub tcp_req_inspect_delay: Option<Duration>,
     /// Default HTTP connection reuse strategy (`http-reuse`).
     pub http_reuse: Option<HttpReuse>,
+    /// `option prefer-last-server` in `defaults`.
+    pub prefer_last_server: bool,
+    /// `max-keep-alive-queue <n>` in `defaults`; `None` is not set (no limit).
+    pub max_keep_alive_queue: Option<i32>,
     /// Default hashing method for hash-based balancing algorithms (`hash-type`).
     pub hash_type: Option<HashType>,
     /// Default affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
     pub hash_preserve_affinity: Option<HashPreserveAffinity>,
+    /// Default `hash-balance-factor`: the maximum number of connections one server of a
+    /// consistent-hash backend may hold. `0` is the default (no bound).
+    pub hash_balance_factor: u32,
     /// Default HTTP check configuration (`option httpchk`).
     pub httpchk: Option<HttpChkConfig>,
     /// This section has an `option httpchk` line of its own (so far): that is what
@@ -227,6 +258,10 @@ pub struct TimeoutConfig {
     pub connect: Option<Duration>,
     pub client: Option<Duration>,
     pub client_fin: Option<Duration>,
+    /// `timeout client-hs`: the timeout of a connection's handshake (the PROXY or NetScaler
+    /// header, or the TLS accept) before its session begins. The handshake runs under
+    /// `timeout client` when unset.
+    pub client_hs: Option<Duration>,
     pub server: Option<Duration>,
     pub server_fin: Option<Duration>,
     pub http_request: Option<Duration>,
@@ -266,6 +301,17 @@ pub struct SocketTuning {
     /// (`QuicEndpoint`'s Retry policy). Accepted on a TCP bind, where it does nothing, as
     /// `HAProxy` accepts it.
     pub quic_force_retry: bool,
+    /// `defer-accept`: `TCP_DEFER_ACCEPT = 1` on the listening socket (before `listen()`).
+    pub defer_accept: bool,
+    /// `tfo`: `TCP_FASTOPEN` = the bind's effective backlog on the listening socket
+    /// (before `listen()`).
+    pub tfo: bool,
+    /// `transparent`: `IP_TRANSPARENT = 1` on the listening socket; if the kernel refuses
+    /// it, `IP_FREEBIND = 1` (before `bind()`).
+    pub transparent: bool,
+    /// `interface <name>`: `SO_BINDTODEVICE = <name>` on the listening socket (before
+    /// `bind()`).
+    pub interface: Option<String>,
 }
 
 /// Maximum OpenSSL `X509_V_ERR_*` code accepted by `HAProxy`'s `crt-ignore-err` and
@@ -465,6 +511,12 @@ pub struct BindConfig {
     pub quic: bool,
     pub ssl: bool,
     pub crt: Vec<String>,
+    /// Global `issuers-chain-path <dir>` (carried over at load): the directory of issuer
+    /// certificates used to complete this bind's chain when a `crt` file carries no chain.
+    pub issuers_chain_path: Option<String>,
+    /// Global `ssl-skip-self-issued-ca` (carried over at load): do not send the self-issued
+    /// certificates of this bind's chain.
+    pub skip_self_issued_ca: bool,
     pub alpn: Vec<String>,
     pub proto: Option<String>,
     pub accept_proxy: bool,
@@ -482,9 +534,49 @@ pub struct BindConfig {
     pub min_ver: Option<TlsVersion>,
     /// `ssl-max-ver`, likewise.
     pub max_ver: Option<TlsVersion>,
+    /// `no-tls-tickets` / `tls-tickets` on the line (`None` when neither): whether the bind
+    /// issues TLS 1.2 session tickets (RFC 5077). The last one given wins; `ssl-default-bind-options`
+    /// fills in the `None` case in `apply_ssl_default_versions`.
+    pub tls_tickets: Option<bool>,
+    /// `no-alpn` on the line: do not offer any ALPN on this bind, even when `alpn` is given
+    /// (`alpn` resets this, the last one wins).
+    pub no_alpn: bool,
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to this SSL bind: the
+    /// maximum number of bytes of plaintext in one record, 0 for no limit. The effective limit
+    /// is the smaller of the two (the hard cap always applies).
+    pub ssl_maxrecord: usize,
+    /// `unix` binds only: `bind <path> mode <mode>`, the UNIX socket file's permission bits
+    /// (octal), applied with `chmod` on the temporary name before the rename. `None` when the
+    /// bind sets none; accepted (and ignored) on inet binds, as in `HAProxy`.
+    pub unix_mode: Option<u32>,
+    /// `unix` binds only: `bind <path> uid <uid>` or `user <user>`, the UNIX socket file's
+    /// owner uid, applied with `chown`. `None` when the bind sets none.
+    pub unix_uid: Option<i32>,
+    /// `unix` binds only: `bind <path> gid <gid>` or `group <group>`, the UNIX socket
+    /// file's owner gid, applied with `chown`. `None` when the bind sets none.
+    pub unix_gid: Option<i32>,
+    /// `ssl-load-extra-files` (global): which extra files are looked for when a `crt` PEM
+    /// has no private key. `None` when the global section did not set it (the loader then
+    /// uses the `HAProxy` default of `all`).
+    pub ssl_load_extra_files: Option<SslExtraFiles>,
+    /// `ssl-load-extra-del-ext` (global): remove the `.crt` extension before looking for
+    /// `<crt>.key`. `None` when the global section did not set it.
+    pub ssl_load_extra_del_ext: Option<bool>,
 }
 
 impl BindConfig {
+    /// Effective UNIX socket ownership/permission settings: the bind's own `mode`/`uid`/`gid`
+    /// override the global `unix-bind` settings (`None` when neither sets them). Used at bind
+    /// time to decide the `chown`/`chmod` to apply on the socket file.
+    #[must_use]
+    pub fn effective_unix_opts(&self, global: Option<&GlobalSection>) -> (Option<u32>, Option<i32>, Option<i32>) {
+        (
+            self.unix_mode.or(global.and_then(|g| g.unix_bind.mode)),
+            self.unix_uid.or(global.and_then(|g| g.unix_bind.uid)),
+            self.unix_gid.or(global.and_then(|g| g.unix_bind.gid)),
+        )
+    }
+
     /// Effective client verification mode (`BindVerify::None` when unset).
     #[must_use]
     pub fn verify(&self) -> BindVerify {
@@ -555,6 +647,8 @@ impl BindConfig {
 pub struct ListenSection {
     /// Proxy name / identifier.
     pub name: String,
+    /// The `email-alert` setting.
+    pub email_alert: EmailAlert,
     /// Address of the first `bind` line (what the proxy reports as its address).
     pub addr: SocketAddr,
     /// Every `bind` line, with its TLS settings. Empty only for a section built in code
@@ -601,6 +695,8 @@ pub struct ListenSection {
     pub redisp_after: i32,
     /// Maximum concurrent connections for this proxy; 0 when not set, which is the global `maxconn`.
     pub maxconn: u32,
+    /// `fullconn <n>`: the dynamic connection limit (0 when not set; see `BackendSection`).
+    pub fullconn: Option<u32>,
     /// `backlog <n>`: the `listen()` backlog of its binds that set none; 0 when not set.
     pub backlog: u32,
     /// Default dispatch address to connect to.
@@ -632,6 +728,8 @@ pub struct ListenSection {
     pub log_steps: Option<u8>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
+    /// `http-send-name-header`: the request header the server's name is sent to it in.
+    pub send_name_header: Option<String>,
     /// `capture request header`, in declaration order.
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
@@ -650,10 +748,17 @@ pub struct ListenSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-`.
+    pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,
+    /// `option prefer-last-server`: see [`BackendSection::prefer_last_server`].
+    pub prefer_last_server: bool,
+    /// `max-keep-alive-queue <n>`: see [`BackendSection::max_keep_alive_queue`].
+    pub max_keep_alive_queue: Option<i32>,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
     /// `option socket-stats`: the listeners of the section that sets it count for themselves
@@ -737,6 +842,9 @@ pub struct ListenSection {
     pub hash_type: Option<HashType>,
     /// Affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
     pub hash_preserve_affinity: Option<HashPreserveAffinity>,
+    /// `hash-balance-factor`: the maximum number of connections one server of a consistent-hash
+    /// backend may hold. `0` is the default (no bound).
+    pub hash_balance_factor: u32,
     /// Stats applet and dashboard configuration.
     pub stats: StatsConfig,
     /// HTTP check configuration (`option httpchk`).
@@ -889,6 +997,7 @@ impl Default for ListenSection {
     fn default() -> Self {
         Self {
             name: String::new(),
+            email_alert: EmailAlert::default(),
             addr: SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
             binds: Vec::new(),
             mode: Mode::Tcp,
@@ -910,6 +1019,7 @@ impl Default for ListenSection {
             server_state_file_name: None,
             redisp_after: -1,
             maxconn: 0,
+            fullconn: None,
             backlog: 0,
             dispatch: None,
             default_server: None,
@@ -925,6 +1035,7 @@ impl Default for ListenSection {
             log_format_sd: None,
             log_steps: None,
             unique_id_header: None,
+            send_name_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
             cookie_capture: None,
@@ -933,8 +1044,11 @@ impl Default for ListenSection {
             abortonclose: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
+            restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
             checkcache: false,
+            prefer_last_server: false,
+            max_keep_alive_queue: None,
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,
@@ -967,6 +1081,7 @@ impl Default for ListenSection {
             http_reuse: None,
             hash_type: None,
             hash_preserve_affinity: None,
+            hash_balance_factor: 0,
             forwardfor: None,
             forwardfor_if_none: false,
             forwarded: None,
@@ -1000,6 +1115,8 @@ impl Default for ListenSection {
 pub struct FrontendSection {
     /// Frontend name / identifier.
     pub name: String,
+    /// The `email-alert` setting.
+    pub email_alert: EmailAlert,
     /// Listening socket address (primary/legacy).
     pub bind: Option<SocketAddr>,
     /// Multiple bind listeners with SSL/ALPN/PROXY protocol options.
@@ -1061,6 +1178,8 @@ pub struct FrontendSection {
     pub log_steps: Option<u8>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
+    /// `http-send-name-header`: the request header the server's name is sent to it in.
+    pub send_name_header: Option<String>,
     /// `capture request header`, in declaration order.
     pub req_header_captures: Vec<HeaderCapture>,
     /// `capture response header`, in declaration order.
@@ -1074,6 +1193,9 @@ pub struct FrontendSection {
     pub buffer_request: bool,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-`.
+    pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
     /// `option socket-stats`: the listeners of the section that sets it count for themselves
@@ -1139,6 +1261,7 @@ impl Default for FrontendSection {
     fn default() -> Self {
         Self {
             name: String::new(),
+            email_alert: EmailAlert::default(),
             bind: None,
             binds: Vec::new(),
             mode: Mode::Tcp,
@@ -1165,12 +1288,14 @@ impl Default for FrontendSection {
             log_format_sd: None,
             log_steps: None,
             unique_id_header: None,
+            send_name_header: None,
             req_header_captures: Vec::new(),
             res_header_captures: Vec::new(),
             cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
             http_mode: HttpMode::KeepAlive,
+            restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,
@@ -1208,6 +1333,8 @@ impl Default for FrontendSection {
 pub struct BackendSection {
     /// Backend name / identifier.
     pub name: String,
+    /// The `email-alert` setting.
+    pub email_alert: EmailAlert,
     /// Syslog targets. `log` is valid in every proxy section, backends included.
     pub logs: Vec<LogConfig>,
     /// `log global`: inherit the targets declared in the `global` section.
@@ -1225,6 +1352,8 @@ pub struct BackendSection {
     pub unique_id_format: Option<String>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
+    /// `http-send-name-header`: the request header the server's name is sent to it in.
+    pub send_name_header: Option<String>,
     pub log_health_checks: bool,
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
@@ -1236,6 +1365,9 @@ pub struct BackendSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
+    /// character other than a letter, a digit or `-`.
+    pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
@@ -1247,6 +1379,10 @@ pub struct BackendSection {
     /// `be-unpublished`: the backend starts with its `unpublished` flag set, as a
     /// `publish backend` on the stats socket would clear it (`PR_FL_BE_UNPUBLISHED`).
     pub be_unpublished: bool,
+    /// `fullconn <n>`: the dynamic connection limit the backend applies to its servers
+    /// (with `minconn`); `None` when unset, in which case the runtime derives 10% of the
+    /// sum of the frontends' `maxconn` that reach this backend.
+    pub fullconn: Option<u32>,
     /// `description <text>`: free text shown on the stats page above the proxy's table (`px->desc`).
     pub description: Option<String>,
     /// `id <n>`: the proxy's explicit numeric id (`HAProxy` `PR_O_FORCED_ID`); `None` takes the next free one.
@@ -1329,10 +1465,21 @@ pub struct BackendSection {
     pub originalto: Option<String>,
     /// HTTP connection reuse strategy (`http-reuse`).
     pub http_reuse: Option<HttpReuse>,
+    /// `option prefer-last-server`: a request may go to the server the client's session
+    /// already holds a private connection to, even when that server is full (the request
+    /// then waits in its queue).
+    pub prefer_last_server: bool,
+    /// `max-keep-alive-queue <n>`: the maximum number of keep-alive requests that may already
+    /// be queued on the last server before `HAProxy` gives up on it and load-balances instead.
+    /// The user-facing value (`-1` is no limit); `None` is not set (no limit).
+    pub max_keep_alive_queue: Option<i32>,
     /// Hashing method for hash-based balancing algorithms (`hash-type`).
     pub hash_type: Option<HashType>,
     /// Affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
     pub hash_preserve_affinity: Option<HashPreserveAffinity>,
+    /// `hash-balance-factor`: the maximum number of connections one server of a consistent-hash
+    /// backend may hold. `0` is the default (no bound).
+    pub hash_balance_factor: u32,
     /// Stats applet and dashboard configuration.
     pub stats: StatsConfig,
     /// HTTP check configuration (`option httpchk`).
@@ -1373,22 +1520,26 @@ impl Default for BackendSection {
     fn default() -> Self {
         Self {
             name: String::new(),
+            email_alert: EmailAlert::default(),
             logs: Vec::new(),
             log_global: false,
             log_format: None,
             log_steps: None,
             unique_id_format: None,
             unique_id_header: None,
+            send_name_header: None,
             log_health_checks: false,
             buffer_request: false,
             abortonclose: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
+            restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
             checkcache: false,
             mode: Mode::Tcp,
             disabled: false,
             be_unpublished: false,
+            fullconn: None,
             id: None,
             guid: None,
             description: None,
@@ -1428,8 +1579,11 @@ impl Default for BackendSection {
             forwarded: None,
             originalto: None,
             http_reuse: None,
+            prefer_last_server: false,
+            max_keep_alive_queue: None,
             hash_type: None,
             hash_preserve_affinity: None,
+            hash_balance_factor: 0,
             stats: StatsConfig::default(),
             httpchk: None,
             proto_check: None,

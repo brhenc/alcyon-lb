@@ -37,7 +37,7 @@ backend be
 /// list and the scrape disagree, so docs/differences.md cannot drift from the code.
 const OMITTED: &[&str] = &[
     // counted by nothing in Alcyon: connection pool gauges, last session age, bytes by direction,
-    // the interception counter, the cache hint counter
+    // the cache hint counter
     "haproxy_backend_http_cache_hint_hits_total",
     "haproxy_backend_last_session_seconds",
     "haproxy_backend_req_bytes_in_total",
@@ -45,7 +45,6 @@ const OMITTED: &[&str] = &[
     "haproxy_backend_res_bytes_in_total",
     "haproxy_backend_res_bytes_out_total",
     "haproxy_frontend_http_cache_hint_hits_total",
-    "haproxy_frontend_intercepted_requests_total",
     "haproxy_frontend_req_bytes_in_total",
     "haproxy_frontend_req_bytes_out_total",
     "haproxy_frontend_res_bytes_in_total",

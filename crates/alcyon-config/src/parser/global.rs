@@ -20,7 +20,71 @@ pub(crate) fn parse_global_directive(
                     "<nbthread> expects an integer.",
                 ));
             }
-            global.nbthread = Some(parse_u32(&tokens[1], "nbthread")?);
+            let n = parse_u32(&tokens[1], "nbthread")?;
+            // `HAProxy` cuts `nbthread` to `thread-hard-limit` in `check_config_validity`
+            // (`src/cfgparse.c`), so the order of the lines does not matter.
+            if let Some(limit) = global.thread_hard_limit {
+                if n > limit {
+                    warn::push(kw.line, crate::ast::global::WarnStyle::Bare, &format!(
+                        "nbthread forced to a higher value ({n}) than the configured thread-hard-limit ({limit}), enforcing the limit. Please fix either value to remove this warning."
+                    ));
+                    global.nbthread = Some(limit);
+                    return Ok(());
+                }
+            }
+            global.nbthread = Some(n);
+            Ok(())
+        }
+        "thread-hard-limit" => {
+            if tokens.len() > 2 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'thread-hard-limit' cannot handle unexpected argument '{}'.", tokens[2].text),
+                ));
+            }
+            // `HAProxy` runs `strtol(args[1], &errptr, 10)` (`src/thread.c`): an optional
+            // leading sign followed by digits. An empty argument, a bare sign, or trailing
+            // garbage is "unparsable"; overflow clamps to `LONG_MAX`/`LONG_MIN`; the result
+            // is then range-checked to [1, MAX_THREADS].
+            let arg = tokens.get(1).map_or("", |t| t.text.as_str());
+            let (sign, digits) = if let Some(d) = arg.strip_prefix('+') {
+                (1i64, d)
+            } else if let Some(d) = arg.strip_prefix('-') {
+                (-1i64, d)
+            } else {
+                (1i64, arg)
+            };
+            let n = if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'thread-hard-limit' passed a missing or unparsable integer value in '{arg}'"),
+                ))
+            } else {
+                Ok(match digits.parse::<i64>() {
+                    Ok(v) => sign * v,
+                    Err(_) => if sign > 0 { i64::MAX } else { i64::MIN },
+                })
+            };
+            let n = n?;
+            if n < 1 || n > 1024 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'thread-hard-limit' value must be at least 1 (was {n})"),
+                ));
+            }
+            global.thread_hard_limit = Some(n as u32);
+            // The same cut as the `nbthread` arm, for when this line comes later in the file.
+            if let Some(nb) = global.nbthread {
+                if nb > n as u32 {
+                    warn::push(kw.line, crate::ast::global::WarnStyle::Bare, &format!(
+                        "nbthread forced to a higher value ({nb}) than the configured thread-hard-limit ({n}), enforcing the limit. Please fix either value to remove this warning."
+                    ));
+                    global.nbthread = Some(n as u32);
+                }
+            }
             Ok(())
         }
         "log" => {
@@ -41,6 +105,57 @@ pub(crate) fn parse_global_directive(
                 return Err(ConfigError::new(kw.line, kw.col, "'log-tag' cannot handle unexpected argument"));
             }
             global.log_tag = Some(parse_log_tag(tokens, kw)?);
+            Ok(())
+        }
+        "log-send-hostname" => {
+            // `HAProxy` keeps the first line and warns on the second (`cfgparse-global.c`);
+            // without a name the system's hostname goes in the header, which the engine
+            // resolves.
+            if global.log_send_hostname.is_some() {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: format!("'{}' already specified. Continuing.", kw.text),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
+            }
+            let name = tokens.get(1).map(|t| t.text.as_str()).filter(|t| !t.is_empty()).unwrap_or("");
+            global.log_send_hostname = Some(name.to_string());
+            Ok(())
+        }
+        // `cfg_parse_global_anonkey` (src/cfgparse-global.c): one argument, the key. A
+        // non-numeric word is read as 0 (`atoll`), so `anonkey abc` sets no global key. The
+        // range check sees the full value, so 4294967296 is rejected rather than wrapped.
+        "anonkey" => {
+            if tokens.len() > 2 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'anonkey' cannot handle unexpected argument '{}'.", tokens[2].text),
+                ));
+            }
+            if tokens.len() < 2 {
+                return Err(ConfigError::new(kw.line, kw.col, "a key is expected after 'anonkey'."));
+            }
+            let text: &str = &tokens[1].text;
+            let (neg, digits) = match text.as_bytes().first() {
+                Some(b'-') => (true, &text[1..]),
+                Some(b'+') => (false, &text[1..]),
+                _ => (false, text),
+            };
+            let mut n: u128 = 0;
+            for d in digits.bytes().take_while(u8::is_ascii_digit) {
+                n = n.saturating_mul(10).saturating_add(u128::from(d - b'0'));
+            }
+            if neg || n > u32::MAX as u128 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'anonkey' value must be within range 0-4294967295 (was '{}').", text),
+                ));
+            }
+            global.anon_key = n as u32;
             Ok(())
         }
         "stats" => {
@@ -274,6 +389,34 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        // `tune.http.maxhdr` (src/cfgparse-global.c): `atoi`, range 1..=32767. A head may carry
+        // the value minus one lines (default 101, so 100); the parsers read it through
+        // `alcyon_proto::h1::MAX_HTTP_HDR`, set once when the engine loads this.
+        "tune.http.maxhdr" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects an integer argument.", kw.text)));
+            };
+            let n = c_atoi(&arg.text);
+            if n < 1 || n > 32767 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects a numeric value between 1 and 32767", kw.text)));
+            }
+            global.max_http_hdr = Some(n as u16);
+            Ok(())
+        }
+        // `check_parse_global_max_checks` (src/check.c): `too_many_args(1, ...)`, then `atoi`
+        // into an `unsigned int` (so `-1` wraps to `u32::MAX`, and non-numeric text is 0).
+        "tune.max-checks-per-thread" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let n = tokens.get(1).map_or(0, |t| c_atoi(&t.text)) as u32;
+            global.max_checks_per_thread = Some(n);
+            Ok(())
+        }
         // `cfg_parse_quic_tune_setting` (src/cfgparse-quic.c, QUIC oracle 3.5-dev7): one
         // argument, `atoi` into an `unsigned int`, at least 1. So `-1` is 4294967295 and
         // `abc` is refused. Reaches `QuicEndpoint`'s Retry policy through `QuicConfig`.
@@ -431,6 +574,34 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        "tune.renice.startup" | "tune.renice.runtime" => {
+            // `cfg_parse_tune_renice` (src/cfgparse-global.c): `too_many_args(1)`, then
+            // `strtol(args[1], &stop, 10)`; the whole word must parse and lie in -20..=19, and
+            // a missing word is read as 0. Only the value is stored here; `startup` is applied
+            // while parsing and `runtime` after parsing, both in `alcyon.rs` before the worker
+            // threads start.
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            match parse_renice(word) {
+                Some(p) if p < -20 || p > 19 => {
+                    return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' only supports values between -20 and 19 inclusive (was given {word})")));
+                }
+                Some(p) => {
+                    if name == "tune.renice.startup" {
+                        global.renice_startup = Some(p);
+                    } else {
+                        global.renice_runtime = Some(p);
+                    }
+                    Ok(())
+                }
+                None => {
+                    return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' only supports values between -20 and 19 inclusive (was given {word})")));
+                }
+            }
+        }
         "tune.vars.global-max-size"
         | "tune.vars.proc-max-size"
         | "tune.vars.sess-max-size"
@@ -478,6 +649,30 @@ pub(crate) fn parse_global_directive(
                 return Err(ConfigError::new(at.line, at.col, "'tune.memory.hot-size' expects a strictly positive value."));
             }
             global.hot_size = Some(usize::try_from(n).unwrap_or(usize::MAX));
+            Ok(())
+        }
+        "tune.http.logurilen" => {
+            // `cfgparse-global.c`: `too_many_args(1)`, then `atol` for the kept request-line
+            // length (`requri_len = atol + 1`; the parser keeps `requri_len - 1`).
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.http.logurilen' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(v) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.http.logurilen' expects an integer argument."));
+            };
+            global.logurilen = Some(usize::try_from(super::server_keywords::atol(&v.text)).unwrap_or(0));
+            Ok(())
+        }
+        "tune.http.cookielen" => {
+            // `cfgparse-global.c`: `too_many_args(1)`, then `atol` for the max capture length
+            // (`cookie_len = atol + 1`; the capture length is cut to `cookie_len - 1`).
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.http.cookielen' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(v) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.http.cookielen' expects an integer argument."));
+            };
+            global.cookielen = Some(usize::try_from(super::server_keywords::atol(&v.text)).unwrap_or(0));
             Ok(())
         }
         "tune.fail-alloc" => {
@@ -761,6 +956,44 @@ pub(crate) fn parse_global_directive(
             global.bufsize_large = Some(rounded);
             Ok(())
         }
+        // `tune.{rcvbuf,sndbuf,notsent-lowat}.{client,server}`: HAProxy sets one socket option
+        // on every TCP connection of that side (`session.c` for the client side, `proto_tcp.c`
+        // for the server side) -- `SO_RCVBUF`/`SO_SNDBUF` on each accepted client connection and
+        // on each connection to a server (before `connect()`), plus `TCP_NOTSENT_LOWAT` on the
+        // same connections (IPv4/IPv6 only). `0` means "not set" (no option applied). The size is
+        // parsed with `parse_size_ui`, so it accepts a trailing `k`/`m`/`g` multiplier. A second
+        // specification only warns and keeps the first value, but only when the first value was
+        // non-zero (`if (global.tune.client_rcvbuf != 0)`).
+        "tune.rcvbuf.client" | "tune.sndbuf.client" | "tune.notsent-lowat.client"
+        | "tune.rcvbuf.server" | "tune.sndbuf.server" | "tune.notsent-lowat.server" => {
+            let slot = match kw.text.as_str() {
+                "tune.rcvbuf.client" => &mut global.rcvbuf_client,
+                "tune.sndbuf.client" => &mut global.sndbuf_client,
+                "tune.notsent-lowat.client" => &mut global.notsent_lowat_client,
+                "tune.rcvbuf.server" => &mut global.rcvbuf_server,
+                "tune.sndbuf.server" => &mut global.sndbuf_server,
+                _ => &mut global.notsent_lowat_server,
+            };
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' expects an integer argument.", kw.text),
+                ));
+            };
+            let v = parse_tune_size(&arg.text, &kw.text, arg.line, arg.col)?;
+            if slot.is_some_and(|cur| cur != 0) {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: format!("'{}' already specified. Continuing.", kw.text),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
+            }
+            *slot = Some(v);
+            Ok(())
+        }
         // `h2_parse_max_concurrent_streams` (mux_h2.c): `atoi` (text is 0, a long wraps to int),
         // negative refused; 0 means "the other level" (fe -> global) at run time. Reaches
         // the data path as the SETTINGS value and the cap on the connection's streams
@@ -894,6 +1127,55 @@ pub(crate) fn parse_global_directive(
             global.h2_glitches_threshold = Some(val);
             Ok(())
         }
+        // `h2_parse_log_errors` (mux_h2.c): one of 'none', 'connection', or 'stream' (the
+        // default); it picks which HTTP/2 decoding errors get a log line.
+        "tune.h2.log-errors" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.h2.log-errors' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.h2.log-errors' expects 'none', 'connection', or 'stream'"));
+            };
+            let v = match arg.text.as_str() {
+                "none" => crate::ast::H2LogErrors::None,
+                "connection" => crate::ast::H2LogErrors::Connection,
+                "stream" => crate::ast::H2LogErrors::Stream,
+                _ => return Err(ConfigError::new(kw.line, kw.col, "'tune.h2.log-errors' expects 'none', 'connection', or 'stream'")),
+            };
+            global.h2_log_errors = Some(v);
+            Ok(())
+        }
+        // `cfg_parse_h1_glitches_threshold` (src/mux_h1.c): one argument, `atoi`, and a
+        // negative value is refused. `abc` reads as 0, so it is no limit (T281).
+        "tune.h1.fe.glitches-threshold" | "tune.h1.be.glitches-threshold" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            let n = tokens.get(1).map_or(0, |t| c_atoi(&t.text));
+            if n < 0 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects a positive numeric value.", kw.text)));
+            }
+            // The threshold only needs to compare against the per-connection glitch count (a
+            // `u16`), so a value above `u16::MAX` is capped at `u16::MAX`.
+            let capped = if n >= u16::MAX as i64 { u16::MAX } else { n as u16 };
+            if kw.text == "tune.h1.fe.glitches-threshold" {
+                global.h1_fe_glitches_threshold = Some(capped);
+            } else if n > 0 {
+                // Rule 5: Alcyon counts no glitches on server connections yet (H1GLITCHBE, part
+                // 2), so a backend threshold would be accepted and do nothing.
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!(
+                        "'{}' {n} is not implemented in Alcyon (Alcyon counts no HTTP/1 glitches on server connections yet; only 0 is accepted)",
+                        kw.text
+                    ),
+                ));
+            } else {
+                global.h1_be_glitches_threshold = Some(capped);
+            }
+            Ok(())
+        }
         "tune.glitches.kill.cpu-usage" => {
             Err(ConfigError::new(
                 kw.line,
@@ -1002,6 +1284,60 @@ pub(crate) fn parse_global_directive(
             global.no_strict_limits = true;
             Ok(())
         }
+        // `cfg_parse_global_bool_opts` (src/cfgparse-global.c): argument-less switch; any extra
+        // argument is refused (`cannot handle unexpected argument`). Sets
+        // `GTUNE_DISABLE_H2_WEBSOCKET`, which hides `SETTINGS_ENABLE_CONNECT_PROTOCOL` and
+        // refuses an extended `CONNECT` on HTTP/2 frontends.
+        "h2-workaround-bogus-websocket-clients" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text),
+                ));
+            }
+            global.h2_workaround_bogus_websocket_clients = true;
+            Ok(())
+        }
+        // `zero-warning` (cfg_parse_global_mode, src/cfgparse-global.c): set once, at load.
+        "zero-warning" => {
+            global.zero_warning = true;
+            Ok(())
+        }
+        // `quiet` (cfg_parse_global_mode, src/cfgparse-global.c): set once, at load; the same
+        // effect as the `-q` command-line option.
+        "quiet" => {
+            global.quiet = true;
+            Ok(())
+        }
+        // `h1-accept-payload-with-any-method` and `h1-do-not-close-on-insecure-transfer-encoding`
+        // are argument-less switches (`too_many_args(0, ...)` in `mux_h1.c` / `h1.c`); they set a
+        // process-wide flag once, at load.
+        "h1-accept-payload-with-any-method" | "h1-do-not-close-on-insecure-transfer-encoding" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text),
+                ));
+            }
+            match kw.text.as_str() {
+                "h1-accept-payload-with-any-method" => global.h1_accept_payload_with_any_method = true,
+                _ => global.h1_do_not_close_on_insecure_t_e = true,
+            }
+            Ok(())
+        }
+        "pp2-never-send-local" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'pp2-never-send-local' cannot handle unexpected argument '{}'.", extra.text),
+                ));
+            }
+            global.pp2_never_send_local = true;
+            Ok(())
+        }
         "maxconn" => {
             if tokens.len() < 2 {
                 return Err(ConfigError::new(
@@ -1018,6 +1354,44 @@ pub(crate) fn parse_global_directive(
                 )
             })?;
             global.maxconn = Some(val);
+            Ok(())
+        }
+        // `fd-hard-limit` and `ulimit-n` (src/cfgparse-global.c, `cfg_parse_global_limits`):
+        // each takes one integer argument and may be specified once. `fd-hard-limit` caps the
+        // descriptors planned for `maxsock` and the automatic `maxconn`, and the soft limit is
+        // refused above it; `ulimit-n` is the soft `RLIMIT_NOFILE` to set at start.
+        "fd-hard-limit" | "ulimit-n" => {
+            let slot = match kw.text.as_str() {
+                "fd-hard-limit" => &mut global.fd_hard_limit,
+                _ => &mut global.rlimit_nofile,
+            };
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text),
+                ));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' expects an integer argument.", kw.text),
+                ));
+            };
+            // `atol` (src/cfgparse-global.c): any non-empty argument loads, and the value is
+            // kept truncated to 32 bits like `HAProxy`'s `int` (e.g. `fd-hard-limit abc` is 0).
+            let v = super::server_keywords::atol(&arg.text) as u32;
+            if slot.is_some_and(|cur| cur != 0) {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: format!("'{}' already specified. Continuing.", kw.text),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
+            }
+            *slot = Some(v);
             Ok(())
         }
         // `maxconnrate`, `maxsessrate`, `maxsslrate` (src/cfgparse-global.c,
@@ -1105,6 +1479,78 @@ pub(crate) fn parse_global_directive(
         // here, so an unknown one fails `-c` as well; the ids are applied in `alcyon-rt`
         // (`bin/alcyon/identity.rs`) once every listener is bound.
         "user" | "group" | "uid" | "gid" => parse_identity(global, tokens, kw),
+        // `cfg_parse_global_unix_bind` (src/cfgparse-global.c): the default ownership and
+        // permissions of every UNIX-socket bind, plus an optional path prefix. `mode` is
+        // `strtol(word, NULL, 8)` and `uid`/`gid` are `atol` -- unvalidated, so `mode abc`
+        // (read as 0) or `uid abc` (read as 0) load and mean "not set". `user`/`group` are
+        // resolved with `getpwnam`/`getgrnam` at parse time; an unknown one fails the load.
+        "unix-bind" => {
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let word = tokens[i].text.as_str();
+                let value = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                match word {
+                    "prefix" => {
+                        if global.unix_bind.prefix.is_some() {
+                            global.load_warnings.push(LoadWarning {
+                                line: kw.line,
+                                alert: false,
+                                text: "unix-bind 'prefix' already specified. Continuing.".into(),
+                                style: crate::ast::global::WarnStyle::Spaced,
+                            });
+                        } else if value.is_empty() {
+                            return Err(ConfigError::new(kw.line, kw.col, "unix_bind 'prefix' expects a path as an argument."));
+                        } else {
+                            global.unix_bind.prefix = Some(value.to_string());
+                        }
+                        i += 2;
+                    }
+                    "mode" => {
+                        // `strtol(value, NULL, 8)`: no validation, so a value with no octal
+                        // digits (e.g. `abc`) is 0 and the mode stays unset.
+                        let mode = strtol_octal(value);
+                        if mode != 0 {
+                            global.unix_bind.mode = Some(mode as u32);
+                        }
+                        i += 2;
+                    }
+                    "uid" => {
+                        global.unix_bind.uid = Some(super::server_keywords::atol(value) as i32);
+                        i += 2;
+                    }
+                    "gid" => {
+                        global.unix_bind.gid = Some(super::server_keywords::atol(value) as i32);
+                        i += 2;
+                    }
+                    "user" => {
+                        let found = nix::unistd::User::from_name(value).map(|u| u.map(|u| u.uid.as_raw()));
+                        if let Ok(Some(uid)) = found {
+                            global.unix_bind.uid = Some(uid as i32);
+                        } else {
+                            return Err(ConfigError::new(kw.line, kw.col, format!("'unix-bind' : '{}' unknown user.", value)));
+                        }
+                        i += 2;
+                    }
+                    "group" => {
+                        let found = nix::unistd::Group::from_name(value).map(|g| g.map(|g| g.gid.as_raw()));
+                        if let Ok(Some(gid)) = found {
+                            global.unix_bind.gid = Some(gid as i32);
+                        } else {
+                            return Err(ConfigError::new(kw.line, kw.col, format!("'unix-bind' : '{}' unknown group.", value)));
+                        }
+                        i += 2;
+                    }
+                    _ => {
+                        return Err(ConfigError::new(
+                            kw.line,
+                            kw.col,
+                            "'unix-bind' only supports the 'prefix', 'mode', 'uid', 'gid', 'user' and 'group' options.",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         "chroot" => {
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'chroot' cannot handle unexpected argument '{}'.", extra.text)));
@@ -1232,6 +1678,32 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        // `proxy_parse_grace` (src/proxy.c): a time in ms (a bare number is milliseconds, and
+        // `grace 0` is no grace). The overflow text is the full timer limit.
+        "grace" => {
+            let name = "grace";
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects <time> as argument.")));
+            };
+            let ms = match parse_time_ms_err(&arg.text) {
+                Ok(ms) => ms,
+                Err(TimeMsErr::Over) => {
+                    return Err(ConfigError::new(
+                        arg.line,
+                        arg.col,
+                        format!(
+                            "timer overflow in argument '{}' to '{name}' (maximum value is 2147483647 ms or ~24.8 days)",
+                            arg.text
+                        ),
+                    ));
+                }
+                Err(TimeMsErr::Char(c)) => {
+                    return Err(ConfigError::new(arg.line, arg.col, format!("unexpected character '{c}' in argument to <{name}>.")));
+                }
+            };
+            global.grace = Some(Duration::from_millis(ms.into()));
+            Ok(())
+        }
         // `HAProxy` limits concurrent TLS connections with it; Alcyon has no such count, so a
         // limit is refused (T240). 0 (`atol`, so also a word) is no limit and loads.
         "maxsslconn" => {
@@ -1280,6 +1752,73 @@ pub(crate) fn parse_global_directive(
             global.tune_ssl_capture_configured = true;
             Ok(())
         }
+        // `ssl_parse_global_int` (src/cfgparse-ssl.c): both keywords share one parser. An extra
+        // argument is refused, an empty argument is refused, and a negative value is refused.
+        // Unlike the capture size there is no "already configured" check: a second occurrence
+        // simply overwrites (the last one wins).
+        "tune.ssl.maxrecord" | "tune.ssl.hard-maxrecord" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects an integer argument.")));
+            };
+            let Ok(size) = usize::try_from(c_atoi(&arg.text)) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
+            };
+            if name == "tune.ssl.maxrecord" {
+                global.tune_ssl_maxrecord = size;
+            } else {
+                global.tune_ssl_hard_maxrecord = size;
+            }
+            Ok(())
+        }
+        // `ssl_parse_global_int` over `ssl_parse_global_cachesize` (src/cfgparse-ssl.c): the
+        // argument is read `atoi`-style (a non-numeric word is 0), a missing argument and a
+        // negative value are refused; a second occurrence overwrites the value, like HAProxy.
+        "tune.ssl.cachesize" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects an integer argument.")));
+            };
+            let Ok(size) = usize::try_from(c_atoi(&arg.text)) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
+            };
+            global.tune_ssl_cachesize = Some(size);
+            Ok(())
+        }
+        // `ssl_parse_global_lifetime` over `parse_time_err(.., TIME_UNIT_S)` (src/cfgparse-ssl.c):
+        // a time in seconds; a missing argument, a non-numeric character, or an overflow are
+        // refused; a second occurrence overwrites the value, like HAProxy. `0` loads and keeps
+        // the default.
+        "tune.ssl.lifetime" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects ssl sessions <lifetime> in seconds as argument.")));
+            };
+            let lifetime = match parse_time_secs(&arg.text) {
+                Ok(l) => l,
+                Err(TimeErr::Char(c)) => {
+                    return Err(ConfigError::new(kw.line, kw.col, format!("unexpected character '{c}' in argument to <{name}>.")));
+                }
+                Err(TimeErr::Over) => {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!("timer overflow in argument '{}' to <{}> (maximum value is 2147483647 s or ~68 years).", arg.text, name),
+                    ));
+                }
+            };
+            global.tune_ssl_lifetime = Some(lifetime);
+            Ok(())
+        }
         "alcyon.ja4-compat" => {
             let name = kw.text.as_str();
             if let Some(extra) = tokens.get(2) {
@@ -1314,11 +1853,14 @@ pub(crate) fn parse_global_directive(
         )),
         // The version words reach `apply_ssl_default_versions` (`mod.rs`) and from there every bind / server.
         "ssl-default-bind-options" => {
-            global.ssl_default_bind_versions = super::tls_versions::default_options_range(tokens, "ssl-default-bind-options")?;
+            let (range, no_tls_tickets) = super::tls_versions::default_options_range(tokens, "ssl-default-bind-options")?;
+            global.ssl_default_bind_versions = range;
+            global.no_tls_tickets = no_tls_tickets;
             Ok(())
         }
         "ssl-default-server-options" => {
-            global.ssl_default_server_versions = super::tls_versions::default_options_range(tokens, "ssl-default-server-options")?;
+            let (range, _no_tls_tickets) = super::tls_versions::default_options_range(tokens, "ssl-default-server-options")?;
+            global.ssl_default_server_versions = range;
             Ok(())
         }
         // Options that switch a poller or a kernel feature off. Alcyon always polls with epoll and
@@ -1356,6 +1898,94 @@ pub(crate) fn parse_global_directive(
             });
             Ok(())
         }
+        "ssl-load-extra-files" => {
+            // `ssl_parse_global_extra_files` (`src/cfgparse-ssl.c`): one or multiple
+            // arguments (none, all, bundle, sctl, ocsp, issuer); `none`/`all` must be alone.
+            // The default (keyword absent) is `all`.
+            let args: Vec<&str> = tokens.iter().skip(1).map(|t| t.text.as_str()).collect();
+            if args.is_empty() {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "'ssl-load-extra-files' expects one or multiple arguments (none, all, bundle, sctl, ocsp, issuer).",
+                ));
+            }
+            let mut extra_files = SslExtraFiles::none();
+            let mut any = false;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i] {
+                    "key" => {
+                        extra_files.key = true;
+                        any = true;
+                    }
+                    "bundle" => {
+                        extra_files.bundle = true;
+                        any = true;
+                    }
+                    "sctl" => {
+                        extra_files.sctl = true;
+                        any = true;
+                    }
+                    "ocsp" => {
+                        extra_files.ocsp = true;
+                        any = true;
+                    }
+                    "issuer" => {
+                        extra_files.issuer = true;
+                        any = true;
+                    }
+                    "none" => {
+                        if any {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                "'ssl-load-extra-files' 'none' and 'all' can be only used alone",
+                            ));
+                        }
+                        extra_files = SslExtraFiles::none();
+                        any = true;
+                        i += 1;
+                        break;
+                    }
+                    "all" => {
+                        if any {
+                            return Err(ConfigError::new(
+                                kw.line,
+                                kw.col,
+                                "'ssl-load-extra-files' 'none' and 'all' can be only used alone",
+                            ));
+                        }
+                        extra_files = SslExtraFiles::all();
+                        any = true;
+                        i += 1;
+                        break;
+                    }
+                    _ => return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        "'ssl-load-extra-files' expects one or multiple arguments (none, all, bundle, sctl, ocsp, issuer).",
+                    )),
+                }
+                i += 1;
+            }
+            // More arguments after `none`/`all`: they must be alone.
+            if i < args.len() {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "'ssl-load-extra-files' 'none' and 'all' can be only used alone",
+                ));
+            }
+            global.ssl_load_extra_files = extra_files;
+            Ok(())
+        }
+        "ssl-load-extra-del-ext" => {
+            // `ssl_parse_global_extra_noext` (`src/cfgparse-ssl.c`): no argument; any extra
+            // arguments are ignored.
+            global.ssl_load_extra_del_ext = true;
+            Ok(())
+        }
         "crt-base" | "ca-base" => {
             let Some(dir) = tokens.get(1) else {
                 return Err(ConfigError::new(
@@ -1376,6 +2006,47 @@ pub(crate) fn parse_global_directive(
                 return Err(ConfigError::new(kw.line, kw.col, format!("'{}' already specified.", kw.text)));
             }
             *slot = Some(dir.text.clone());
+            Ok(())
+        }
+        "issuers-chain-path" => {
+            let Some(dir) = tokens.get(1) else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "global statement 'issuers-chain-path' expects a directory path as an argument.",
+                ));
+            };
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(
+                    extra.line,
+                    extra.col,
+                    format!("'issuers-chain-path' cannot handle unexpected argument '{}'.", extra.text),
+                ));
+            }
+            // `HAProxy` stats the path at start: a missing path is the same error as a missing
+            // argument, an existing non-directory is a different one.
+            match std::fs::metadata(dir.text.as_str()) {
+                Ok(m) if !m.is_dir() => return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!(
+                        "global statement 'issuers-chain-path': {} is not a directory.",
+                        dir.text
+                    ),
+                )),
+                Ok(_) => {}
+                Err(_) => return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    "global statement 'issuers-chain-path' expects a directory path as an argument.",
+                )),
+            }
+            // Re-specifying overwrites the previous value, as `HAProxy` does.
+            global.issuers_chain_path = Some(dir.text.clone());
+            Ok(())
+        }
+        "ssl-skip-self-issued-ca" => {
+            global.skip_self_issued_ca = true;
             Ok(())
         }
         "set-var" => {
@@ -1578,7 +2249,7 @@ fn parse_debug_panic(tokens: &[Token], kw: &Token, allowed: bool) -> Result<crat
 /// first other byte. `Some(mode)` only when the whole word was consumed and the word is
 /// not empty; overflow saturates like `strtol` (`LONG_MAX`/`LONG_MIN`) and is truncated
 /// the way `HAProxy`'s `mode_t` field takes it.
-fn mode_from_stroct(word: &str) -> Option<u32> {
+pub(crate) fn mode_from_stroct(word: &str) -> Option<u32> {
     if word.is_empty() {
         return None;
     }
@@ -1614,6 +2285,28 @@ fn mode_from_stroct(word: &str) -> Option<u32> {
         return None;
     }
     Some(val as u32)
+}
+
+/// `strtol(word, NULL, 8)` as `cfg_parse_global_unix_bind` uses it: skip leading blanks, take
+/// one optional `+` or `-`, then as many octal digits as there are, stopping at the first
+/// other byte. Returns `0` when there are no digits at all (so `mode abc` is accepted and
+/// means "not set"); overflow saturates like `strtol`. Unlike `mode_from_stroct`, the
+/// trailing bytes are not an error.
+fn strtol_octal(word: &str) -> i64 {
+    let rest = word.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r'));
+    let (neg, rest) = match rest.as_bytes().first() {
+        Some(b'+') => (false, &rest[1..]),
+        Some(b'-') => (true, &rest[1..]),
+        _ => (false, rest),
+    };
+    let mut val: i64 = 0;
+    for &b in rest.as_bytes() {
+        match b {
+            b'0'..=b'7' => val = val.saturating_mul(8).saturating_add((b - b'0') as i64),
+            _ => break,
+        }
+    }
+    if neg { -val } else { val }
 }
 
 /// Classifies the `stats socket` address. `expanded` is the address after `expand_vars`
@@ -1925,6 +2618,60 @@ fn c_atoi(s: &str) -> i64 {
     i64::from((if neg { -n } else { n }) as i32)
 }
 
+/// A nice value the way `cfg_parse_tune_renice` (src/cfgparse-global.c) reads it:
+/// `strtol(args[1], &stop, 10)` -- an optional sign, then digits, with no remainder. An
+/// empty word is `0`. Returns `None` when the word does not fully parse as a decimal integer.
+fn parse_renice(word: &str) -> Option<i32> {
+    if word.is_empty() {
+        return Some(0);
+    }
+    // `word` is a single whitespace-delimited token, so an optional sign followed by digits and
+    // nothing else parses exactly as strtol would.
+    word.parse().ok()
+}
+
+/// A size as HAProxy's `parse_size_ui` (src/tools.c:3030) reads it for the `tune.*` buffer
+/// keywords: a run of digits followed by at most one `k`/`m`/`g` multiplier, with an overflow
+/// check. Returns the value, or an error reporting the unexpected text the way HAProxy does:
+/// `unexpected '<text>' after size passed to '<name>'`.
+fn parse_tune_size(text: &str, name: &str, line: usize, col: usize) -> Result<usize, ConfigError> {
+    // Ported from `parse_size_ui`: the value is an `unsigned int`, and an error names the text
+    // from the character that could not be taken (the digit that overflowed, the multiplier
+    // that overflowed, or whatever follows the number).
+    let unexpected = |at: usize| {
+        Err(ConfigError::new(line, col, format!("unexpected '{}' after size passed to '{}'", &text[at..], name)))
+    };
+    let b = text.as_bytes();
+    if b.first().is_none_or(|c| !c.is_ascii_digit()) {
+        return unexpected(0);
+    }
+    let mut value: u32 = 0;
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        match value.checked_mul(10).and_then(|v| v.checked_add(u32::from(b[i] - b'0'))) {
+            Some(v) => value = v,
+            None => return unexpected(i),
+        }
+        i += 1;
+    }
+    if i < b.len() {
+        let shift = match b[i] {
+            b'K' | b'k' => 10,
+            b'M' | b'm' => 20,
+            b'G' | b'g' => 30,
+            _ => return unexpected(i),
+        };
+        if value > u32::MAX >> shift {
+            return unexpected(i);
+        }
+        value <<= shift;
+        if i + 1 != b.len() {
+            return unexpected(i + 1);
+        }
+    }
+    Ok(value as usize)
+}
+
 enum TimeMsErr {
     Over,
     Char(char),
@@ -1983,5 +2730,26 @@ mod debug_panic_tests {
             let t = toks(bad);
             assert!(parse_debug_panic(&t, &t[0], true).expect_err("usage").to_string().contains("expects"), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod strtol_octal_tests {
+    use super::strtol_octal;
+
+    #[test]
+    fn strtol_octal_mimics_strtol_base8() {
+        // Plain octal and the "no digits -> 0" rule (so `mode abc` is accepted and means unset).
+        assert_eq!(strtol_octal("600"), 0o600);
+        assert_eq!(strtol_octal("0604"), 0o604);
+        assert_eq!(strtol_octal("abc"), 0);
+        assert_eq!(strtol_octal(""), 0);
+        // Leading blanks are skipped.
+        assert_eq!(strtol_octal("  600"), 0o600);
+        // `+`/`-` are accepted, as in `strtol` (`-0` is 0, i.e. "not set").
+        assert_eq!(strtol_octal("+600"), 0o600);
+        assert_eq!(strtol_octal("-0"), 0);
+        // Trailing bytes are ignored (not an error).
+        assert_eq!(strtol_octal("600x"), 0o600);
     }
 }

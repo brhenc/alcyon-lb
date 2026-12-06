@@ -670,3 +670,22 @@ class ScopedMode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HungOnAHost(unittest.TestCase):
+    """A test binary that hung fails covercheck (its profile is lost), except on a host that is
+    not the gate's with ALCYON_SUITE_HOST_FLAKES=warn: there the suite section's alone reruns
+    judge the hang, and a parallel-only one is the host's."""
+
+    def test_a_hang_fails_covercheck_by_default(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"ALCYON_SUITE_HOST_FLAKES": ""}):
+            self.assertTrue(covercheck.hung_fails({"it": {"<hung>", "m::t"}}))
+
+    def test_a_hang_is_reported_not_fatal_with_host_flakes_warn(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"ALCYON_SUITE_HOST_FLAKES": "warn"}):
+            self.assertFalse(covercheck.hung_fails({"it": {"<hung>", "m::t"}}))
+
+    def test_no_hang_never_fails(self):
+        self.assertFalse(covercheck.hung_fails({"it": {"m::t"}}))

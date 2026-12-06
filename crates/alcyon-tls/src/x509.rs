@@ -9,7 +9,7 @@
 //! gap (see `tradeoff.md`): an attribute or algorithm OID missing here is shown dotted, or as
 //! `UNDEF`.
 
-use crate::config::Der;
+use crate::config::{Der, OID_SUBJECT_ALT_NAME};
 use std::fmt::Write as _;
 
 /// The parts of a certificate the `ssl_*_` fetches read. Everything borrows from the DER.
@@ -131,6 +131,321 @@ pub fn key_alg_name(oid: &[u8]) -> &'static str {
     }
 }
 
+/// The decimal value of `d`, or `None` when a byte is not an ASCII digit.
+fn digits(d: &[u8]) -> Option<u32> {
+    d.iter().try_fold(0u32, |a, &b| b.is_ascii_digit().then(|| a * 10 + u32::from(b - b'0')))
+}
+
+/// `ASN1_TIME_print`: the date in OpenSSL's `Mon DD HH:MM:SS YYYY GMT` form, e.g.
+/// `Dec 19 09:31:12 2019 GMT`. `None` for a time that is not a `UTCTime` or
+/// `GeneralizedTime`.
+#[must_use]
+pub fn asn1_time_text(time: (u8, &[u8])) -> Option<String> {
+    const MONTHS: &[&str] = &[
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // `UTCTime` (0x17) is `YYMMDDHHMMSSZ`; `GeneralizedTime` (0x18) is `YYYYMMDDHHMMSSZ`.
+    let (year, month, day, hour, minute, second) = match time.0 {
+        0x17 => {
+            let d = time.1;
+            if d.len() != 13 || d[12] != b'Z' {
+                return None;
+            }
+            let yy = digits(&d[0..2])?;
+            let year = if yy < 50 { 2000 + yy } else { 1900 + yy };
+            let month = digits(&d[2..4])?;
+            let day = digits(&d[4..6])?;
+            let hour = digits(&d[6..8])?;
+            let minute = digits(&d[8..10])?;
+            let second = digits(&d[10..12])?;
+            (year, month, day, hour, minute, second)
+        }
+        0x18 => {
+            let d = time.1;
+            if d.len() != 15 || d[14] != b'Z' {
+                return None;
+            }
+            let year = digits(&d[0..4])?;
+            let month = digits(&d[4..6])?;
+            let day = digits(&d[6..8])?;
+            let hour = digits(&d[8..10])?;
+            let minute = digits(&d[10..12])?;
+            let second = digits(&d[12..14])?;
+            (year, month, day, hour, minute, second)
+        }
+        _ => return None,
+    };
+    if month < 1 || month > 12 {
+        return None;
+    }
+    let month = MONTHS.get((month - 1) as usize)?;
+    let mut out = String::new();
+    let _ = write!(out, "{} {:2} {:02}:{:02}:{:02} {} GMT", month, day, hour, minute, second, year);
+    Some(out)
+}
+
+/// The serial number in upper-case hex, the raw ASN.1 integer octets (sign padding included),
+/// as `dump_binary` prints them.
+#[must_use]
+pub fn serial_hex(serial: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(serial.len() * 2);
+    for &b in serial {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// `ssl_sock_get_san_oneline`: the subjectAltName extension as a one-line string,
+/// `DNS:a, DNS:b`. Only the dNSName entries are shown, in the order they appear in the
+/// extension; a `", "` separator precedes every entry after the first, exactly as HAProxy
+/// does it.
+#[must_use]
+pub fn san_oneline(der: &[u8]) -> Option<String> {
+    // Certificate ::= SEQUENCE { tbsCertificate, ... }
+    let mut cert = Der::new(der).child()?;
+    // TBSCertificate ::= SEQUENCE { ... [3] EXPLICIT extensions OPTIONAL }
+    let mut tbs = cert.child()?;
+    let mut extensions = None;
+    while !tbs.is_empty() {
+        let el = tbs.tlv()?;
+        if el.tag == 0xA3 {
+            extensions = Some(Der::new(el.value));
+            break;
+        }
+    }
+    let mut seq = extensions?.child()?; // Extensions ::= SEQUENCE OF Extension
+    let mut out = String::new();
+    let mut i = 0;
+    while !seq.is_empty() {
+        // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN, extnValue OCTET STRING }
+        let Some(ext) = seq.tlv() else { break };
+        let mut ext = Der::new(ext.value);
+        let Some(oid) = ext.tlv() else { continue };
+        if oid.value != OID_SUBJECT_ALT_NAME {
+            continue;
+        }
+        // `critical` is optional and defaults to false, so take whichever comes next and
+        // step past it if it turns out to be the boolean.
+        let Some(mut next) = ext.tlv() else { continue };
+        if next.tag == 0x01 {
+            let Some(after) = ext.tlv() else { continue };
+            next = after;
+        }
+        if next.tag != 0x04 {
+            continue;
+        }
+        let mut names = Der::new(next.value).child()?; // SEQUENCE OF GeneralName
+        while !names.is_empty() {
+            let Some(gn) = names.tlv() else { break };
+            if i > 0 {
+                out.push_str(", ");
+            }
+            if gn.tag == 0x82 { // GENERAL_NAME dNSName
+                if let Ok(name) = std::str::from_utf8(gn.value) {
+                    out.push_str("DNS:");
+                    out.push_str(name);
+                }
+            }
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// `cert_get_pkey_algo`: the key type and size, e.g. `RSA2048` or `EC384`.
+#[must_use]
+pub fn key_algo(der: &[u8]) -> Option<String> {
+    // Certificate ::= SEQUENCE { tbsCertificate, ... }
+    let mut cert = Der::new(der).child()?;
+    // TBSCertificate ::= SEQUENCE { ... subjectPublicKeyInfo, ... }
+    let mut tbs = cert.child()?;
+    while !tbs.is_empty() {
+        let el = tbs.tlv()?;
+        if el.tag != 0x30 {
+            continue;
+        }
+        // subjectPublicKeyInfo ::= SEQUENCE { algorithm, publicKey BIT STRING }
+        let mut spki = Der::new(el.value);
+        let Some(alg) = spki.tlv() else { continue };
+        let Some(pubkey) = spki.tlv() else { continue };
+        if alg.tag != 0x30 || pubkey.tag != 0x03 {
+            continue;
+        }
+        // The public key is a BIT STRING; its first byte is the number of unused bits.
+        let key = if pubkey.value.len() > 1 && pubkey.value[0] == 0 {
+            &pubkey.value[1..]
+        } else {
+            &pubkey.value
+        };
+        // The algorithm OID is the first element of the SPKI algorithm sequence.
+        let mut alg = Der::new(alg.value);
+        let Some(oid_tlv) = alg.tlv() else { continue };
+        return match oid_tlv.value {
+            // rsaEncryption
+            [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01] => {
+                // RSA: SEQUENCE { modulus INTEGER, exponent INTEGER }
+                let mut rsa = Der::new(key).child()?;
+                let Some(modulus) = rsa.tlv() else { continue };
+                let m = if modulus.value.first() == Some(&0x00) {
+                    &modulus.value[1..]
+                } else {
+                    modulus.value
+                };
+                Some(format!("RSA{}", bit_length(m)))
+            }
+            // id-ecPublicKey
+            [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01] => {
+                // EC: public key is an uncompressed point 0x04 || X || Y
+                if key.len() < 2 {
+                    None
+                } else {
+                    Some(format!("EC{}", (key.len() - 1) * 4))
+                }
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+/// The number of bits in the big-endian integer `m`.
+fn bit_length(m: &[u8]) -> u32 {
+    if m.is_empty() {
+        return 0;
+    }
+    ((m.len() - 1) as u32 * 8 + (8 - m[0].leading_zeros()))
+}
+
+/// The bit length of a DER `INTEGER`'s value (`EVP_PKEY_bits` equivalent): the content bytes,
+/// with the leading sign byte (a single `0x00`) dropped, then the high bits counted.
+#[must_use]
+fn int_bit_len(bytes: &[u8]) -> usize {
+    let b = if bytes.first() == Some(&0x00) && bytes.len() > 1 { &bytes[1..] } else { bytes };
+    if b.is_empty() {
+        return 0;
+    }
+    (b.len() - 1) * 8 + (8 - b[0].leading_zeros() as usize)
+}
+
+/// `cert_get_pkey_algo`: the key's type and size in bits, as HAProxy reports it in the `SSL`
+/// PROXY v2 TLV (`"RSA2048"`, `"EC256"`, `"DSA1024"`). Written into `out` (which must be at
+/// least 16 bytes) and the length written is returned, so the caller allocates nothing;
+/// `None` for what the table lacks.
+///
+/// The size comes from the public key embedded in the certificate (the modulus for RSA and DSA,
+/// the curve for EC), not from the algorithm OID alone.
+#[must_use]
+pub fn pkey_algo(der: &[u8], out: &mut [u8]) -> Option<usize> {
+    const RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+    const EC: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    const DSA: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x38, 0x04, 0x01];
+
+    // Reach the SPKI public key (the BIT STRING after the AlgorithmIdentifier).
+    let mut cert = Der::new(der).child()?;
+    let mut tbs = cert.child()?;
+    let first = tbs.tlv()?;
+    if first.tag == 0xA0 {
+        tbs.tlv()?; // serial
+    }
+    tbs.tlv()?; // signature
+    tbs.tlv()?; // issuer
+    tbs.child()?; // validity
+    tbs.tlv()?; // subject
+    let mut spki = tbs.child()?;
+    let alg = spki.tlv()?;
+    let key_oid = Der::new(alg.value).tlv()?.value;
+    let pk = spki.tlv()?;
+    let pk_content = pk.value.get(1..)?;
+
+    // Format `name{bits}` into `out` and return the length, allocating nothing.
+    let mut write = |name: &str, bits: usize| -> Option<usize> {
+        let mut pos = 0usize;
+        for b in name.as_bytes() {
+            if pos >= out.len() {
+                return None;
+            }
+            out[pos] = *b;
+            pos += 1;
+        }
+        // The digits of `bits` most-significant first.
+        let mut digits = [0u8; 10];
+        let mut d = bits;
+        let mut n = 0usize;
+        if d == 0 {
+            digits[n] = b'0';
+            n += 1;
+        }
+        while d > 0 {
+            digits[n] = b'0' + (d % 10) as u8;
+            n += 1;
+            d /= 10;
+        }
+        for i in (0..n).rev() {
+            if pos >= out.len() {
+                return None;
+            }
+            out[pos] = digits[i];
+            pos += 1;
+        }
+        Some(pos)
+    };
+
+    match key_oid {
+        RSA => {
+            // RSAPublicKey SEQUENCE { modulus, exponent }: the modulus gives the size.
+            let mut rsa = Der::new(pk_content).child()?;
+            let modulus = rsa.tlv()?;
+            write("RSA", int_bit_len(modulus.value))
+        }
+        EC => {
+            // The EC public key is a point; the size is the curve, from the SPKI parameters
+            // (the AlgorithmIdentifier's second TLV, an OID).
+            let mut alg = Der::new(alg.value);
+            alg.tlv()?; // the key OID
+            let params = alg.tlv()?;
+            let curve = params.value;
+            let bits = match curve {
+                // The named curve (RFC 5480), as `EVP_PKEY_bits` sizes it.
+                [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07] => 256, // prime256v1
+                [0x2B, 0x81, 0x04, 0x00, 0x22] => 384,                   // secp384r1
+                [0x2B, 0x81, 0x04, 0x00, 0x23] => 521,                   // secp521r1
+                [0x2B, 0x81, 0x04, 0x00, 0x21] => 224,                   // secp224r1
+                [0x2B, 0x81, 0x04, 0x00, 0x0A] => 256,                   // secp256k1
+                [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x01] => 192, // prime192v1
+                _ => return None,
+            };
+            write("EC", bits)
+        }
+        DSA => {
+            // DSAPublicKey SEQUENCE { p, q, g }: the prime p gives the size.
+            let mut dsa = Der::new(pk_content).child()?;
+            let p = dsa.tlv()?;
+            write("DSA", int_bit_len(p.value))
+        }
+        _ => None,
+    }
+}
+
+/// `ssl_sock_get_cert_sig` for the `SSL` PROXY v2 sub-TLV: the signature algorithm's name
+/// (`"RSA-SHA256"`, `"ecdsa-with-SHA256"`), from the certificate's signature algorithm.
+/// Zero-copy: walks the TBS DER without allocating.
+#[must_use]
+pub fn cert_sig_alg(der: &[u8]) -> Option<&'static str> {
+    let mut cert = Der::new(der).child()?;
+    let mut tbs = cert.child()?;
+    let first = tbs.tlv()?;
+    // A v3 certificate starts with the version (0xA0): skip it to reach the signature.
+    if first.tag == 0xA0 {
+        tbs.tlv()?; // serial
+    }
+    let sig = tbs.tlv()?;
+    let sig_oid = Der::new(sig.value).tlv()?.value;
+    Some(sig_alg_name(&sig_oid))
+}
+
 /// The short name `OBJ_nid2sn` gives an attribute type, or its dotted form (`i2t_ASN1_OBJECT`).
 fn attr_name(oid: &[u8]) -> String {
     let known = match oid {
@@ -199,6 +514,30 @@ struct Entry<'a> {
     oid: &'a [u8],
     tag: u8,
     value: &'a [u8],
+}
+
+/// The certificate's common name: the first `CN` in the subject, as the `cert-cn` PROXY v2
+/// sub-TLV reports it (`ssl_sock_get_remote_common_name`). Zero-copy: walks the subject DER
+/// without allocating, so the caller can copy the value into its own buffer; `None` when there
+/// is no CN.
+#[must_use]
+pub fn cn_bytes(der: &[u8]) -> Option<&[u8]> {
+    const CN_OID: &[u8] = &[0x55, 0x04, 0x03];
+    let subject = Cert::parse(der)?.subject;
+    let mut rdns = Der::new(subject);
+    while !rdns.is_empty() {
+        let set = rdns.tlv()?;
+        let mut set = Der::new(set.value);
+        while !set.is_empty() {
+            let mut atv = set.child()?;
+            let oid = atv.tlv()?;
+            let val = atv.tlv()?;
+            if oid.value == CN_OID {
+                return nul_checked(val.value);
+            }
+        }
+    }
+    None
 }
 
 /// The entries of a `Name`, in order; `None` when it is malformed.
@@ -422,6 +761,273 @@ mod tests {
     }
 
     #[test]
+    fn asn1_time_text_is_openssl_formatted() {
+        // UTCTime: YYMMDDHHMMSSZ, year 2000+YY for YY < 50.
+        assert_eq!(asn1_time_text((0x17, b"191219093112Z")), Some("Dec 19 09:31:12 2019 GMT".to_string()));
+        assert_eq!(asn1_time_text((0x17, b"230920162600Z")), Some("Sep 20 16:26:00 2023 GMT".to_string()));
+        assert_eq!(asn1_time_text((0x17, b"330917162600Z")), Some("Sep 17 16:26:00 2033 GMT".to_string()));
+        // UTCTime from 1950 on: 1900+YY.
+        assert_eq!(asn1_time_text((0x17, b"500917162600Z")), Some("Sep 17 16:26:00 1950 GMT".to_string()));
+        // GeneralizedTime: CCYYMMDDHHMMSSZ.
+        assert_eq!(asn1_time_text((0x18, b"20230920162600Z")), Some("Sep 20 16:26:00 2023 GMT".to_string()));
+        // Not a valid time: wrong length, missing Z, wrong tag, invalid month.
+        assert_eq!(asn1_time_text((0x17, b"3309")), None);
+        assert_eq!(asn1_time_text((0x17, b"330917162600")), None);
+        assert_eq!(asn1_time_text((0x18, b"20230920162600")), None);
+        assert_eq!(asn1_time_text((0x19, b"330917162600Z")), None);
+        assert_eq!(asn1_time_text((0x17, b"991317162600Z")), None); // month 13
+        assert_eq!(asn1_time_text((0x17, b"990017162600Z")), None); // month 00
+    }
+
+    /// A byte that is not a digit is not a time: no underflow on `b - b'0'` (a panic in a debug
+    /// build, a wrapped number in a release one), and no colon or slash read as a digit.
+    #[test]
+    fn asn1_time_text_refuses_non_digits() {
+        assert_eq!(asn1_time_text((0x17, b"33 917162600Z")), None);
+        assert_eq!(asn1_time_text((0x17, b"3309171626:0Z")), None);
+        assert_eq!(asn1_time_text((0x18, b"2023/920162600Z")), None);
+        assert_eq!(asn1_time_text((0x18, b"2023092016260\xffZ")), None);
+    }
+
+    #[test]
+    fn serial_hex_is_upper_case() {
+        assert_eq!(serial_hex(&[0x45, 0xb6, 0xc7]), "45B6C7");
+        assert_eq!(serial_hex(&[]), "");
+    }
+
+    #[test]
+    fn bit_length_matches_the_key_size() {
+        assert_eq!(bit_length(&[]), 0);
+        assert_eq!(bit_length(&[0x00, 0x01]), 8);
+        assert_eq!(bit_length(&[0x01]), 1);
+        assert_eq!(bit_length(&[0x80]), 8);
+        assert_eq!(bit_length(&[0x00, 0xff]), 8);
+    }
+
+    /// Build a v1 certificate DER whose TBS carries the given `[3]` extensions, so
+    /// `san_oneline` can be exercised with controlled extensions.
+    fn cert_with_extensions(exts: &[u8]) -> Vec<u8> {
+        let alg = |oid: &[u8]| tlv(0x30, &tlv(0x06, oid));
+        let mut tbs = tlv(0x02, &[0x01, 0x02]);
+        tbs.extend(alg(&[0x2B, 0x65, 0x70]));
+        tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"i")]])));
+        tbs.extend(tlv(0x30, &[tlv(0x17, b"330917162600Z"), tlv(0x17, b"430917162600Z")].concat()));
+        tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"s")]])));
+        tbs.extend(tlv(0x30, &alg(&[0x2B, 0x65, 0x6E])));
+        tbs.extend(tlv(0xA3, exts));
+        tlv(0x30, &tlv(0x30, &tbs))
+    }
+
+    #[test]
+    fn san_oneline_is_dns_entries_comma_separated() {
+        let san_oid: &[u8] = &[0x55, 0x1d, 0x11];
+        // A critical extension with two dNSName entries.
+        let gns = [tlv(0x82, b"localhost"), tlv(0x82, b"example.com")].concat();
+        let extn_value = tlv(0x04, &tlv(0x30, &gns));
+        let critical = tlv(0x01, &[0x01]);
+        let ext = tlv(0x30, &[tlv(0x06, san_oid), critical, extn_value].concat());
+        let exts = tlv(0x30, &ext);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_oneline(&der), Some("DNS:localhost, DNS:example.com".to_string()));
+    }
+
+    #[test]
+    fn san_oneline_skips_other_extensions() {
+        let san_oid: &[u8] = &[0x55, 0x1d, 0x11];
+        // A non-critical SAN plus one other (basicConstraints) extension.
+        let gns = tlv(0x82, b"localhost");
+        let san = tlv(0x30, &[tlv(0x06, san_oid), tlv(0x04, &tlv(0x30, &gns))].concat());
+        let other = tlv(0x30, &[tlv(0x06, &[0x55, 0x1d, 0x0f]), tlv(0x04, b"xx")].concat());
+        let exts = tlv(0x30, &[san, other].concat());
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_oneline(&der), Some("DNS:localhost".to_string()));
+    }
+
+    #[test]
+    fn san_oneline_returns_empty_without_a_san() {
+        // Only a basicConstraints extension: no subjectAltName at all.
+        let other = tlv(0x30, &[tlv(0x06, &[0x55, 0x1d, 0x0f]), tlv(0x04, b"xx")].concat());
+        let exts = tlv(0x30, &other);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_oneline(&der), Some("".to_string()));
+    }
+
+    #[test]
+    fn san_oneline_ignores_a_non_octet_string_value() {
+        // The SAN OID is present but the value is not an OCTET STRING: skip it.
+        let san_oid: &[u8] = &[0x55, 0x1d, 0x11];
+        let bad = tlv(0x30, &[tlv(0x06, san_oid), tlv(0x30, b"xx")].concat());
+        let exts = tlv(0x30, &bad);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_oneline(&der), Some("".to_string()));
+    }
+
+    #[test]
+    fn pkey_algo_reports_the_key_type_and_size() {
+        const RSA_OID: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+        const EC_OID: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+        const DSA_OID: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x38, 0x04, 0x01];
+        const NULL: &[u8] = &[0x05, 0x00];
+
+        fn bit_string(content: &[u8]) -> Vec<u8> {
+            let mut b = vec![0x00];
+            b.extend(content);
+            b
+        }
+        fn spki(key_oid: &[u8], params: &[u8], public_key: &[u8]) -> Vec<u8> {
+            let alg = tlv(0x30, &[tlv(0x06, key_oid), params.to_vec()].concat());
+            tlv(0x30, &[alg, tlv(0x03, &bit_string(public_key))].concat())
+        }
+        // A v3 certificate (with the version field, so `pkey_algo`'s `0xA0` branch is taken)
+        // carrying the given SPKI.
+        fn cert_with_spki(spki: &[u8]) -> Vec<u8> {
+            let mut tbs = tlv(0xA0, &tlv(0x02, &[0x02]));
+            tbs.extend(tlv(0x02, &[0x01, 0x02]));
+            tbs.extend(tlv(0x30, &tlv(0x06, &[0x2B, 0x65, 0x70])));
+            tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"i")]])));
+            tbs.extend(tlv(0x30, &[tlv(0x17, b"330917162600Z"), tlv(0x17, b"430917162600Z")].concat()));
+            tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"s")]])));
+            tbs.extend(spki);
+            tlv(0x30, &tlv(0x30, &tbs))
+        }
+        fn algo(der: &[u8]) -> Option<String> {
+            let mut out = [0u8; 16];
+            let n = pkey_algo(der, &mut out)?;
+            Some(String::from_utf8_lossy(&out[..n]).into_owned())
+        }
+
+        // RSA: the modulus gives the size.
+        let mut modulus = vec![0x00];
+        modulus.extend_from_slice(&[0xFF; 32]);
+        let rsa_pk = tlv(0x30, &[tlv(0x02, &modulus), tlv(0x02, &[0x01, 0x00, 0x01])].concat());
+        assert_eq!(algo(&cert_with_spki(&spki(RSA_OID, NULL, &rsa_pk))), Some("RSA256".to_string()));
+        // An empty modulus (zero bits) is still reported, with a zero size.
+        let rsa_pk_zero = tlv(0x30, &[tlv(0x02, &[]), tlv(0x02, &[0x01, 0x00, 0x01])].concat());
+        assert_eq!(algo(&cert_with_spki(&spki(RSA_OID, NULL, &rsa_pk_zero))), Some("RSA0".to_string()));
+
+        // EC: the curve from the SPKI parameters gives the size.
+        let point = &[0x04, 0x00, 0x00];
+        for (curve, want) in [
+            (&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x01][..], "EC192"),
+            (&[0x2B, 0x81, 0x04, 0x00, 0x21][..], "EC224"),
+            (&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07][..], "EC256"),
+            (&[0x2B, 0x81, 0x04, 0x00, 0x0A][..], "EC256"),
+            (&[0x2B, 0x81, 0x04, 0x00, 0x22][..], "EC384"),
+            (&[0x2B, 0x81, 0x04, 0x00, 0x23][..], "EC521"),
+        ] {
+            assert_eq!(algo(&cert_with_spki(&spki(EC_OID, &tlv(0x06, curve), point))), Some(want.to_string()));
+        }
+        // An unknown curve is not reported.
+        assert_eq!(
+            algo(&cert_with_spki(&spki(EC_OID, &tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]), point))),
+            None
+        );
+
+        // DSA: the prime p gives the size.
+        let mut p = vec![0x00];
+        p.extend_from_slice(&[0xFF; 128]);
+        let dsa_pk = tlv(0x30, &[tlv(0x02, &p), tlv(0x02, &[0x01, 0x02]), tlv(0x02, &[0x01, 0x03])].concat());
+        assert_eq!(algo(&cert_with_spki(&spki(DSA_OID, NULL, &dsa_pk))), Some("DSA1024".to_string()));
+
+        // A key type the table lacks is not reported.
+        assert_eq!(algo(&cert_with_spki(&spki(&[0x2B, 0x65, 0x70], NULL, point))), None);
+
+        // An output buffer too small for the name is refused (the name loop's overflow guard).
+        let mut out = [0u8; 2];
+        assert_eq!(pkey_algo(&cert_with_spki(&spki(RSA_OID, NULL, &rsa_pk)), &mut out), None);
+        // A buffer that fits the name but not the digits is refused (the digits loop's guard).
+        let mut out = [0u8; 4];
+        assert_eq!(pkey_algo(&cert_with_spki(&spki(RSA_OID, NULL, &rsa_pk)), &mut out), None);
+    }
+
+    #[test]
+    fn cert_sig_alg_reads_the_signature_algorithm() {
+        const RSA_OID: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+        const EC_OID: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+        const NULL: &[u8] = &[0x05, 0x00];
+
+        fn bit_string(content: &[u8]) -> Vec<u8> {
+            let mut b = vec![0x00];
+            b.extend(content);
+            b
+        }
+        fn spki(key_oid: &[u8], params: &[u8], public_key: &[u8]) -> Vec<u8> {
+            let alg = tlv(0x30, &[tlv(0x06, key_oid), params.to_vec()].concat());
+            tlv(0x30, &[alg, tlv(0x03, &bit_string(public_key))].concat())
+        }
+        // A v3 certificate (with the version field, so `cert_sig_alg`'s `0xA0` branch is
+        // taken) carrying the given signature algorithm and SPKI.
+        fn cert_with_sig(sig_oid: &[u8], spki: &[u8]) -> Vec<u8> {
+            let mut tbs = tlv(0xA0, &tlv(0x02, &[0x02]));
+            tbs.extend(tlv(0x02, &[0x01, 0x02]));
+            tbs.extend(tlv(0x30, &tlv(0x06, sig_oid)));
+            tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"i")]])));
+            tbs.extend(tlv(0x30, &[tlv(0x17, b"330917162600Z"), tlv(0x17, b"430917162600Z")].concat()));
+            tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"s")]])));
+            tbs.extend(spki);
+            tlv(0x30, &tlv(0x30, &tbs))
+        }
+
+        let rsa_pk = tlv(0x30, &[tlv(0x02, &vec![0x00, 0xFF, 0xFF]), tlv(0x02, &[0x01, 0x00, 0x01])].concat());
+        let point = &[0x04, 0x00, 0x00];
+
+        // RSA-SHA256 (the frontend's certificate).
+        assert_eq!(
+            cert_sig_alg(&cert_with_sig(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 11], &spki(RSA_OID, NULL, &rsa_pk))),
+            Some("RSA-SHA256")
+        );
+        // ECDSA-SHA256.
+        assert_eq!(
+            cert_sig_alg(&cert_with_sig(
+                &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 3, 2],
+                &spki(EC_OID, &tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01]), point),
+            )),
+            Some("ecdsa-with-SHA256")
+        );
+        // Ed25519.
+        assert_eq!(
+            cert_sig_alg(&cert_with_sig(&[0x2B, 0x65, 0x70], &spki(&[0x2B, 0x65, 0x6E], NULL, point))),
+            Some("ED25519")
+        );
+        // A signature algorithm the table lacks is reported as UNDEF.
+        assert_eq!(
+            cert_sig_alg(&cert_with_sig(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 99], &spki(RSA_OID, NULL, &rsa_pk))),
+            Some("UNDEF")
+        );
+        // A v1 certificate (no version field) also works.
+        let mut tbs = tlv(0x02, &[0x01, 0x02]);
+        tbs.extend(tlv(0x30, &tlv(0x06, &[0x2B, 0x65, 0x70])));
+        tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"i")]])));
+        tbs.extend(tlv(0x30, &[tlv(0x17, b"330917162600Z"), tlv(0x17, b"430917162600Z")].concat()));
+        tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"s")]])));
+        tbs.extend(spki(&[0x2B, 0x65, 0x6E], NULL, point));
+        assert_eq!(cert_sig_alg(&tlv(0x30, &tlv(0x30, &tbs))), Some("ED25519"));
+        // A malformed certificate is not reported.
+        assert_eq!(cert_sig_alg(&[]), None);
+    }
+
+    #[test]
+    fn cn_bytes_reads_the_common_name() {
+        // A v3 certificate: the parser reads the fields in order (version, serial,
+        // signature algorithm, issuer, validity, subject, public key), so the subject is the
+        // sixth field and the SPKI the seventh.
+        let cert = |subject: &[(&[u8], u8, &[u8])]| -> Vec<u8> {
+            let mut tbs = tlv(0xA0, &tlv(0x02, &[0x02]));
+            tbs.extend(tlv(0x02, &[0x01, 0x02]));
+            tbs.extend(tlv(0x30, &tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 11])));
+            tbs.extend(tlv(0x30, &name(&[&[(CN, 0x0C, b"s")]])));
+            tbs.extend(tlv(0x30, &[tlv(0x17, b"330917162600Z"), tlv(0x17, b"430917162600Z")].concat()));
+            tbs.extend(tlv(0x30, &name(&[subject])));
+            tbs.extend(tlv(0x30, &tlv(0x30, &tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]))));
+            tlv(0x30, &tlv(0x30, &tbs))
+        };
+        // A subject with a CN reports it.
+        assert_eq!(cn_bytes(&cert(&[(CN, 0x0C, b"v3-client-valid")])), Some(b"v3-client-valid".as_slice()));
+        // A subject without a CN (only the organisation) reports nothing.
+        assert_eq!(cn_bytes(&cert(&[(O, 0x0C, b"Acme")])), None);
+    }
+
+    #[test]
     fn algorithm_tables() {
         let rsa = |n: u8| [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, n];
         for (n, want) in [
@@ -463,6 +1069,42 @@ mod tests {
         ] {
             assert_eq!(key_alg_name(oid), want);
         }
+    }
+
+    // A certificate whose TBSCertificate contains only the given SPKI, so `key_algo`'s
+    // scan finds it directly.
+    fn cert_with_spki(spki: &[u8]) -> Vec<u8> {
+        // Certificate ::= SEQUENCE { tbsCertificate }, TBSCertificate ::= SEQUENCE { spki }
+        tlv(0x30, &tlv(0x30, spki))
+    }
+
+    // The SPKI for an algorithm OID and a public-key bit string whose content is `key`.
+    fn spki(oid: &[u8], key: &[u8]) -> Vec<u8> {
+        let alg = tlv(0x30, &tlv(0x06, oid));
+        tlv(0x30, &[alg, tlv(0x03, key)].concat())
+    }
+
+    #[test]
+    fn key_algo_reports_the_key_type_and_size() {
+        let rsa_oid = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+        let ec_oid = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+        // RSA: public key is SEQUENCE { modulus INTEGER, exponent INTEGER }; strip the
+        // leading 0x00 that marks a positive integer whose top bit is set.
+        let rsa = |modulus: &[u8]| {
+            let inner = tlv(0x30, &[tlv(0x02, modulus), tlv(0x02, &[0x01, 0x00, 0x01])].concat());
+            spki(&rsa_oid, &inner)
+        };
+        assert_eq!(key_algo(&cert_with_spki(&rsa(&[0x00, 0x01]))), Some("RSA1".to_string()));
+        // No leading 0x00: the modulus is used as-is.
+        assert_eq!(key_algo(&cert_with_spki(&rsa(&[0xff]))), Some("RSA8".to_string()));
+        // EC: public key is an uncompressed point 0x04 || X || Y.
+        let ec = |point: &[u8]| spki(&ec_oid, point);
+        assert_eq!(key_algo(&cert_with_spki(&ec(&[0x04, 0x01, 0x02]))), Some("EC8".to_string()));
+        // Defensive paths: an EC point too short, an unknown algorithm OID, and an RSA
+        // public key that is not a SEQUENCE of a modulus.
+        assert_eq!(key_algo(&cert_with_spki(&ec(&[0x04]))), None);
+        assert_eq!(key_algo(&cert_with_spki(&spki(&[0x2B, 0x65, 0x70], &[0x04]))), None);
+        assert_eq!(key_algo(&cert_with_spki(&spki(&rsa_oid, &tlv(0x30, &[])))), None);
     }
 
     #[test]

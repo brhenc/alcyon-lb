@@ -76,9 +76,20 @@ fn response_actions_haproxy_refuses_or_alcyon_does_not_run_are_refused() {
         assert!(backend_rule(action).is_err(), "HAProxy refuses tcp-response content {action}");
     }
     // HAProxy accepts these; Alcyon does not run them on the response yet.
-    for action in ["set-nice", "set-tos"] {
+    for action in ["set-nice"] {
         let err = backend_rule(action).expect_err(action);
         assert!(err.message.contains("not implemented"), "{action}: {}", err.message);
+    }
+}
+
+#[test]
+fn set_fc_tos_and_mark_run_on_the_response() {
+    // TOSMARK: `set-fc-tos`/`set-fc-mark` and their old names are implemented on the response
+    // side. Without an argument HAProxy says only "expects an argument" (3.5-dev11, 12-05).
+    for action in ["set-tos", "set-fc-tos", "set-mark", "set-fc-mark"] {
+        let err = backend_rule(action).expect_err(action);
+        assert_eq!(err.message, "expects an argument", "{action}");
+        backend_rule(&format!("{action} 4")).unwrap_or_else(|e| panic!("{action} 4: {}", e.message));
     }
 }
 

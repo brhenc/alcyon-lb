@@ -8,7 +8,8 @@
 
 use super::ConfigError;
 use crate::ast::{
-    BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, ListenSection, ProxyKind,
+    BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, ListenSection, MailersSection,
+    ProxyKind,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, UseBackendRule,
 };
 
@@ -23,6 +24,12 @@ struct View<'a> {
     /// The `track-sc<N>` rules: the counter, the `table` written if any, and the line.
     tracks: Vec<(u8, Option<&'a str>, Option<u32>)>,
     has_table: bool,
+    /// The `email-alert mailers <name>` reference, if any.
+    email_alert_mailers: Option<&'a str>,
+    /// Whether the proxy's `email-alert` is complete (`from`, `mailers` and `to` present).
+    /// Incomplete alerts are dropped by `HAProxy` before the mailers reference is resolved,
+    /// so they never produce the "unable to find mailers" alert.
+    email_alert_complete: bool,
 }
 
 fn tracks<'a>(
@@ -97,6 +104,7 @@ pub(crate) fn validate_references(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
     defaults: &[DefaultsSection],
+    mailers: &[MailersSection],
 ) -> Result<(), ConfigError> {
     let views: Vec<View<'_>> = order
         .iter()
@@ -112,6 +120,8 @@ pub(crate) fn validate_references(
                         use_backends: &p.use_backends,
                         tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
+                        email_alert_mailers: p.email_alert.mailers.as_deref(),
+                        email_alert_complete: p.email_alert.is_complete(),
                     }
                 }
                 ProxyKind::Frontend => {
@@ -124,6 +134,8 @@ pub(crate) fn validate_references(
                         use_backends: &p.use_backends,
                         tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
+                        email_alert_mailers: p.email_alert.mailers.as_deref(),
+                        email_alert_complete: p.email_alert.is_complete(),
                     }
                 }
                 ProxyKind::Backend => {
@@ -136,6 +148,8 @@ pub(crate) fn validate_references(
                         use_backends: &[],
                         tracks: tracks(&[], &[], &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
+                        email_alert_mailers: p.email_alert.mailers.as_deref(),
+                        email_alert_complete: p.email_alert.is_complete(),
                     }
                 }
             })
@@ -143,6 +157,7 @@ pub(crate) fn validate_references(
         .collect();
     let backend_exists = |n: &str| views.iter().any(|v| v.is_backend && v.name == n);
     let table_exists = |n: &str| views.iter().any(|v| v.has_table && v.name == n);
+    let mailers_exists = |n: &str| mailers.iter().any(|m| m.name == n);
 
     // The `defaults` sections, in the order they were written. None of them can hold a
     // `stick-table` (`stick-table` is refused in a `defaults`), so a `track-sc` naming no
@@ -177,6 +192,13 @@ pub(crate) fn validate_references(
         }
         for r in v.use_backends.iter().filter(|r| !r.backend.contains('%') && !backend_exists(&r.backend)) {
             proxy_alerts.push((0, format!("Proxy '{}': unable to find required use_backend: '{}'.", v.name, r.backend)));
+        }
+        // `email-alert mailers <name>`: the reference is resolved only for a complete alert;
+        // an incomplete one is already warned about (and dropped) by `check_warnings`.
+        if v.email_alert_complete {
+            if let Some(m) = v.email_alert_mailers.filter(|m| !mailers_exists(m)) {
+                proxy_alerts.push((0, format!("Proxy '{}': unable to find mailers '{}'.", v.name, m)));
+            }
         }
         for &(n, table, line) in &v.tracks {
             // Written in a `defaults`, which was answered for above: `HAProxy` holds the

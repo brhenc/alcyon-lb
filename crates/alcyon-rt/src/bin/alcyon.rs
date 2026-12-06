@@ -582,6 +582,45 @@ enum Start {
     Abort,
 }
 
+/// Applies `tune.renice.startup` and `tune.renice.runtime`, mirroring HAProxy's
+/// `cfg_parse_tune_renice` (src/cfgparse-global.c) and the runtime application in
+/// src/haproxy.c. A failure to set the value is a warning, never fatal (an unprivileged
+/// user cannot lower the nice value). This runs on the main thread before any worker thread
+/// is spawned, so `setpriority(PRIO_PROCESS, ...)`, which only affects the calling thread,
+/// covers every thread the process creates.
+fn apply_renice(global: &alcyon_config::ast::GlobalSection) {
+    // `tune.renice.startup`: set the priority now (while the configuration is known). If it
+    // fails, warn. Then read the priority back and store it as the runtime value unless one
+    // was given explicitly -- the binary stores the `getpriority` result, so with no explicit
+    // runtime value the runtime value becomes the startup value.
+    let mut runtime = global.renice_runtime;
+    if let Some(startup) = global.renice_startup {
+        if let Err(err) = rustix::process::setpriority_process(None, startup) {
+            alcyon_rt::stderr_line!("[WARNING]  ({}) : couldn't set the startup nice value to {}: {}", std::process::id(), startup, strerror_text(&err));
+        }
+        if let Ok(prio) = rustix::process::getpriority_process(None) {
+            if runtime.is_none() {
+                runtime = Some(prio);
+            }
+        }
+    }
+    // `tune.renice.runtime`: applied once, after parsing, before the threads are started.
+    if let Some(r) = runtime {
+        if let Err(err) = rustix::process::setpriority_process(None, r) {
+            let argv0 = env::args().next().unwrap_or_else(|| "<alcyon>".to_string());
+            alcyon_rt::stderr_line!("[WARNING]  ({}) : [{}.main()] couldn't set the runtime nice value to {}: {}", std::process::id(), argv0, r, strerror_text(&err));
+        }
+    }
+}
+
+/// The bare `strerror(errno)` text, without the `" (os error N)"` that `io::Error`'s Display
+/// appends -- HAProxy reports the former.
+fn strerror_text(err: &rustix::io::Errno) -> String {
+    // The part of the `io::Error` display before `" (os error N)"`; the whole text when the
+    // marker is absent.
+    err.to_string().split(" (os error ").next().unwrap_or_default().to_string()
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() {
     alcyon_rt::globalconn::record_inherited_fds();
@@ -715,12 +754,22 @@ fn main() {
     // and of the children it starts. No thread exists yet, which `set_var` needs.
     alcyon_config::env::apply_to_process(&config.env_ops);
 
+    // The startup switches, read once from the global section: `quiet` (or the `-q`
+    // command-line option) silences everything the configuration load prints on stderr, as
+    // `HAProxy`'s `MODE_QUIET` does -- alerts included, which is why `zero-warning` and
+    // `quiet` together exit 1 with an empty stderr. `zero_warning` makes any warning fatal,
+    // decided below, after the whole file is parsed.
+    let global = config.global.as_ref();
+    let quiet = opts.quiet || global.map(|g| g.quiet).unwrap_or(false);
+    let zero_warning = global.map(|g| g.zero_warning).unwrap_or(false);
+
     // 5-bis. `.warning` and `.notice` lines of the configuration, as HAProxy prints them
     //     while it loads (`.alert` has failed the parse).
+    // Under `quiet` they still go into the startup log (`show startup-logs`).
     for m in &config.directive_messages {
         let file = if config_files.len() == 1 { config_files[0].display().to_string() } else { "<config>".to_string() };
         let (sev, pad) = if m.warning { ("WARNING", " ") } else { ("NOTICE", "  ") };
-        alcyon_rt::stderr_line!("[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
+        alcyon_rt::startup_line!(quiet, "[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
     }
 
     // 5-ter. What the keywords printed while they were parsed and went on (a second `user`,
@@ -738,18 +787,28 @@ fn main() {
         let pid = process::id();
         match w.style {
             WarnStyle::Bare | WarnStyle::Notice => {
-                alcyon_rt::stderr_line!("{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
+                alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
             }
-            WarnStyle::Spaced => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
-            WarnStyle::SpacedBlank => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
-            WarnStyle::Tight => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
-            WarnStyle::At => alcyon_rt::stderr_line!("{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
+            WarnStyle::Spaced => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
+            WarnStyle::SpacedBlank => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
+            WarnStyle::Tight => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
+            WarnStyle::At => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
         }
         warned |= !w.alert && w.style != WarnStyle::Notice;
     }
     for text in config.check_warnings() {
-        alcyon_rt::stderr_line!("[WARNING]  ({}) : {text}", process::id());
+        alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
         warned = true;
+    }
+
+    // `zero-warning`: any warning at load is fatal. Decided here, after the whole file is
+    // parsed, so a warning emitted by a frontend or backend (not the global section) counts.
+    // The alert goes through the same startup log, so `quiet` silences it too.
+    if warned && zero_warning {
+        if !quiet {
+            config_alert_plain("Some warnings were found and 'zero-warning' is set. Aborting.");
+        }
+        process::exit(1);
     }
 
     // 5a. Every rule action's expression must name fetches and converters that exist.
@@ -880,6 +939,20 @@ fn main() {
         process::exit(0);
     }
 
+    // M1. A `mailers` section referenced by at least one proxy's complete `email-alert`:
+    // `HAProxy` warns, at start-up (not under `-c`), that the mailers are ignored because Lua
+    // mailers are not configured. Alcyon has no Lua, so this always applies. `HAProxy` warns
+    // once, for the first such section.
+    for m in &config.mailers {
+        if config.mailers_referenced(&m.name) {
+            alcyon_rt::stderr_line!(
+                "[WARNING]  ({}) : mailers '{}' is referenced on at least one proxy but Lua mailers are not configured so the setting will be ignored. Use 'examples/lua/mailers.lua' file for basic mailers support.",
+                process::id(), m.name
+            );
+            break;
+        }
+    }
+
     // A `log ... profile <name>` is resolved at startup, not under `-c`: the oracle starts,
     // prints one alert per unresolvable profile and exits 1 (`postresolve_loggers`).
     {
@@ -940,6 +1013,14 @@ fn main() {
     if master_dir.is_none() && (master_sock.is_some() || (opts.master_worker && identity.any())) {
         master::run(master_sock.as_ref(), &raw_args[1..], start_dir, opts.systemd_notify) }
 
+    // `tune.renice.startup` and `tune.renice.runtime`: applied on the main thread before any
+    // worker thread is spawned, so `setpriority(PRIO_PROCESS, ...)` (which only affects the
+    // calling thread) covers every thread the process creates (src/cfgparse-global.c,
+    // src/haproxy.c).
+    if let Some(global) = config.global.as_ref() {
+        apply_renice(global);
+    }
+
     // 9b. The ACL and map files the configuration reads become the objects `show map`,
     //     `add acl` and the other runtime commands work on, numbered in the order written.
     alcyon_sample::patref::scan_config(&combined_config, &|line| {
@@ -981,13 +1062,17 @@ fn main() {
     let capacity = opts.maxconn.unwrap_or(65536) as usize;
     // HAProxy: without `nbthread`, one thread per CPU in the affinity mask, capped at
     // MAX_THREADS_DEFAULT (64); an explicit value is taken as is. `available_parallelism`
-    // reads sched_getaffinity on Linux (also cgroup quotas).
+    // reads sched_getaffinity on Linux (also cgroup quotas). `thread-hard-limit` cuts both
+    // (an explicit `nbthread` higher than the limit was already cut at load, with a
+    // warning; the automatic count here).
+    let auto_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 64);
     let nbthread = config
         .global
         .as_ref()
         .and_then(|g| g.nbthread)
         .map(|n| n as usize)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 64));
+        .unwrap_or(auto_threads)
+        .min(config.global.as_ref().and_then(|g| g.thread_hard_limit).map_or(usize::MAX, |l| l as usize));
     alcyon_rt::stats::set_identity(
         config.global.as_ref().and_then(|g| g.node.as_deref()),
         config.global.as_ref().and_then(|g| g.description.as_deref()),
@@ -996,12 +1081,23 @@ fn main() {
 
     // The soft limit on open files goes up to `maxsock` before any socket is opened;
     // `maxsock` counts `maxconn`, settled first.
-    // A `maxconn` computed from the hard limit fits it: only a configured one is refused.
-    let strict = config.global.as_ref().is_some_and(|g| g.maxconn.is_some() && !g.no_strict_limits);
+    // `strict-limits` (`HAProxy`'s `GTUNE_STRICT_LIMITS`, on by default; `no strict-limits`
+    // clears it) only makes the failed raise fatal when an explicit limit that can be too high
+    // was given: `maxconn` (its `maxsock` may overshoot the hard limit) or `ulimit-n` (it may
+    // exceed the hard limit). Without one, an overshoot from the automatic `maxconn` is only a
+    // warning, as `HAProxy` never has it (its `maxsock` always fits the hard limit).
+    let strict = config.global.as_ref().is_some_and(|g| (g.maxconn.is_some() || g.rlimit_nofile.is_some()) && !g.no_strict_limits);
     if let Err(alert) = alcyon_rt::engine::apply_memmax(&mut config) {
         config_alert_plain(&alert);
         process::exit(1);
     }
+    // One configuration for every worker, as the proxies are (T160): a worker reads it while
+    // it starts, and a copy each held it for the life of the process. It is moved into an
+    // `Arc` *before* the `-m` limit is applied, so the config's own size never counts against
+    // the budget: it is loaded at startup and the limit is for the runtime (`maxconn`,
+    // connections), as in HAProxy. An allocation that fails after the limit is set aborts the
+    // process (T557); the config must not be one of them.
+    let config = std::sync::Arc::new(config);
     if let Some(Err(alert)) = opts.memory_limit_mb.map(alcyon_rt::globalconn::apply_memmax_rlimit) {
         config_alert_plain(&alert);
         process::exit(1);
@@ -1016,7 +1112,12 @@ fn main() {
     alcyon_rt::engine::configure_maxconn(&config);
     alcyon_rt::engine::configure_rate_limits(&config);
     let maxsock = alcyon_rt::engine::config_maxsock(&config, nbthread);
-    match alcyon_rt::globalconn::apply_nofile_limit(u64::try_from(maxsock).unwrap_or(u64::MAX), strict) {
+    match alcyon_rt::globalconn::apply_nofile_limit(
+        u64::try_from(maxsock).unwrap_or(u64::MAX),
+        config.global.as_ref().and_then(|g| g.rlimit_nofile).map(u64::from),
+        config.global.as_ref().and_then(|g| g.fd_hard_limit).map(u64::from),
+        strict,
+    ) {
         Ok(None) => {}
         Ok(Some(warning)) => alcyon_rt::stderr_line!("[WARNING]  ({}) : {warning}", process::id()),
         Err(alert) => {
@@ -1286,9 +1387,6 @@ fn main() {
     if let Ok(boxes) = &mailboxes {
         lifecycle.attach_workers(boxes);
     }
-    // One configuration for every worker, as the proxies are (T160): a worker reads it
-    // while it starts, and a copy each held it for the life of the process.
-    let config = std::sync::Arc::new(config);
     alcyon_rt::watchdog::init(nbthread);
     // What the first worker cost under `-m` (`VmData` growth while it started), the measure of
     // what each later one needs (T557).
@@ -1466,6 +1564,10 @@ fn main() {
     let respawn = Respawn { args: raw_args[1..].to_vec(), dir: start_dir };
     // A master's worker leaves reloads to the master, and goes when the master does.
     let master_ppid = master_dir.as_ref().map(|_| rustix::process::Pid::as_raw(rustix::process::getppid()));
+    // Every worker has finished its setup and the main thread has finished its own: freeze the
+    // startup log, so the messages recorded by `show startup-logs` are exactly the ones printed
+    // while the process was starting (the ring is frozen after startup, as in HAProxy).
+    alcyon_config::startup_logs::mark_started();
     supervise(threads, &lifecycle, opts.master_worker && master_ppid.is_none(), &respawn, opts.quiet, master_ppid);
 }
 

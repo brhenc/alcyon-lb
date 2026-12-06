@@ -19,7 +19,7 @@
 use crate::client_verify::{BindClientVerifier, BindClientVerifyOpts};
 use crate::config::{
     cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, shared_key, spoken_versions, unix_now,
-    versions_between, wrong_tag, BackendTlsOptions, BindPlan, SESSION_CACHE_SIZE, SESSION_LIFETIME,
+    versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
 use crate::provider;
 use crate::resolver::AlcyonCertResolver;
@@ -75,32 +75,37 @@ fn ticket_key_of(kind: TlsCryptoProvider) -> fn() -> Result<Box<dyn TicketProduc
     }
 }
 
-/// The rotator, advertising `SESSION_LIFETIME` as the ticket lifetime hint, as 0.23 did
+/// The rotator, advertising the session lifetime as the ticket lifetime hint, as 0.23 did
 /// (rustls 0.24's rotator advertises its rotation period, half of it).
 #[derive(Debug)]
-struct Hint(rustls24::TicketRotator);
+struct Hint {
+    rotator: rustls24::TicketRotator,
+    lifetime: u32,
+}
 
 impl TicketProducer for Hint {
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
-        self.0.encrypt(plain)
+        self.rotator.encrypt(plain)
     }
     fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
-        self.0.decrypt(cipher)
+        self.rotator.decrypt(cipher)
     }
     fn lifetime(&self) -> Duration {
-        Duration::from_secs(u64::from(SESSION_LIFETIME))
+        Duration::from_secs(u64::from(self.lifetime))
     }
 }
 
-/// The session-ID cache: at most `cap` entries, oldest evicted first, entries refused once
-/// `SESSION_LIFETIME` old. It grows as sessions are stored and every growth is fallible: when
-/// memory (`-m`, `RLIMIT_DATA`) is short a session is simply not cached, never an abort (T507;
-/// rustls's `ServerSessionMemoryCache` reserves its whole capacity up front and aborts).
+/// The session-ID cache: at most `cap` entries, oldest evicted first, entries refused once the
+/// configured `lifetime` is reached. It grows as sessions are stored and every growth is
+/// fallible: when memory (`-m`, `RLIMIT_DATA`) is short a session is simply not cached, never an
+/// abort (T507; rustls's `ServerSessionMemoryCache` reserves its whole capacity up front and
+/// aborts).
 /// Not an `alcyon_alloc::Pool`: entries are variable-sized and live behind rustls's
 /// `StoresServerSessions` API (handshake path, not the request path), and the bound is `cap`.
 #[derive(Debug)]
 struct ExpiringSessions {
     cap: usize,
+    lifetime: u32,
     inner: std::sync::Mutex<SessionMap>,
 }
 
@@ -120,14 +125,14 @@ fn try_copy(src: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl ExpiringSessions {
-    fn new(cap: usize) -> Self {
-        Self { cap, inner: std::sync::Mutex::new(SessionMap::default()) }
+    fn new(cap: usize, lifetime: u32) -> Self {
+        Self { cap, lifetime, inner: std::sync::Mutex::new(SessionMap::default()) }
     }
 
-    fn fresh(stored: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    fn fresh(&self, stored: Option<Vec<u8>>) -> Option<Vec<u8>> {
         let mut v = stored?;
         let born = u64::from_be_bytes(v.get(..8)?.try_into().ok()?);
-        if unix_now().saturating_sub(born) > u64::from(SESSION_LIFETIME) {
+        if unix_now().saturating_sub(born) > u64::from(self.lifetime) {
             return None;
         }
         v.drain(..8);
@@ -177,11 +182,11 @@ impl StoresServerSessions for ExpiringSessions {
     }
     fn get(&self, key: ServerSessionKey<'_>) -> Option<Vec<u8>> {
         let stored = self.lock().map.get(key.as_ref()).and_then(|v| try_copy(v, &[]));
-        Self::fresh(stored)
+        self.fresh(stored)
     }
     fn take(&self, key: ServerSessionKey<'_>) -> Option<Vec<u8>> {
         let stored = self.lock().map.remove(key.as_ref());
-        Self::fresh(stored)
+        self.fresh(stored)
     }
     fn can_cache(&self) -> bool {
         true
@@ -222,17 +227,25 @@ pub struct BindTls {
     pub client_verifier: Option<Arc<BindClientVerifier>>,
     /// The crypto provider both configurations run on (T460).
     pub provider: TlsCryptoProvider,
+    /// The session-ID cache size (`tune.ssl.cachesize`; 20000 by default, 0 disables the cache).
+    session_cache_size: usize,
+    /// The session/ticket lifetime in seconds (`tune.ssl.lifetime`; 7200 by default).
+    session_lifetime: u32,
     /// The line it was built from, for a swap to build it again (`None`: built in memory).
     source: Option<BindConfig>,
     /// The same bind on the other provider, once a swap built it.
     other: std::sync::OnceLock<Arc<BindTls>>,
+    /// The `crt-store` this bind resolved its `crt @<store>/<name>` references against, so a
+    /// provider swap can rebuild the same references. `Arc`-shared with every bind of the same
+    /// config, so the loaded certificates are held once, not once per bind.
+    store_map: Arc<CrtStoreMap>,
 }
 
 impl BindTls {
     /// A bind of these parts, which a swap does not build again.
     #[must_use]
     pub fn from_parts(config: Arc<ServerConfig>, no_alpn: Arc<ServerConfig>, resolver: Arc<CertResolver>, provider: TlsCryptoProvider) -> Self {
-        Self { config, no_alpn, resolver, client_verifier: None, provider, source: None, other: std::sync::OnceLock::new() }
+        Self { config, no_alpn, resolver, client_verifier: None, provider, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, other: std::sync::OnceLock::new(), store_map: Arc::new(CrtStoreMap::new()) }
     }
 
     /// What a handshake starting now uses: this bind, or its build on the provider a swap made
@@ -254,7 +267,7 @@ impl provider::Rebuild for BindTls {
         let Some(source) = self.source.as_ref().filter(|_| p != self.provider && self.other.get().is_none()) else {
             return Ok(None);
         };
-        let built = Arc::new(build_bind(source, p).map_err(|e| format!("bind {} ssl: {e}", source.addr))?);
+        let built = Arc::new(build_bind(source, p, &self.store_map, self.session_cache_size, self.session_lifetime).map_err(|e| format!("bind {} ssl: {e}", source.addr))?);
         Ok(Some(Box::new(move || {
             let _ = self.other.set(built);
         })))
@@ -269,23 +282,66 @@ impl provider::Rebuild for BindTls {
 /// A certificate that cannot be loaded, a missing private key, a key that does not match its
 /// certificate, an ALPN list with nothing servable, or a version range with nothing in it.
 pub fn from_bind_config(bind: &BindConfig) -> Result<Arc<BindTls>, String> {
-    from_bind_config_with(bind, provider::active())
+    from_bind_config_with(bind, provider::active(), None, None)
 }
 
-/// [`from_bind_config`] on provider `kind`.
+/// [`from_bind_config`] on provider `kind`, with the global `tune.ssl.cachesize` and
+/// `tune.ssl.lifetime` (each `None` means the default).
 ///
 /// # Errors
 /// As [`from_bind_config`].
-pub fn from_bind_config_with(bind: &BindConfig, kind: TlsCryptoProvider) -> Result<Arc<BindTls>, String> {
+pub fn from_bind_config_with(bind: &BindConfig, kind: TlsCryptoProvider, session_cache_size: Option<usize>, session_lifetime: Option<u32>) -> Result<Arc<BindTls>, String> {
+    from_bind_config_with_stores(bind, kind, &empty_stores(), session_cache_size, session_lifetime)
+}
+
+static EMPTY_STORES: std::sync::OnceLock<Arc<CrtStoreMap>> = std::sync::OnceLock::new();
+
+/// The empty `crt-store` for builds that have no `crt-store` sections (built in memory, or by
+/// callers that do not load stores).
+fn empty_stores() -> Arc<CrtStoreMap> {
+    EMPTY_STORES.get_or_init(|| Arc::new(CrtStoreMap::new())).clone()
+}
+
+/// [`from_bind_config_with`] that resolves `crt @<store>/<name>` references against the given
+/// `crt-store` (built once at config load, see [`crate::config::build_crt_store_map`]).
+///
+/// # Errors
+/// As [`from_bind_config_with`].
+pub fn from_bind_config_with_stores(
+    bind: &BindConfig,
+    kind: TlsCryptoProvider,
+    stores: &Arc<CrtStoreMap>,
+    session_cache_size: Option<usize>,
+    session_lifetime: Option<u32>,
+) -> Result<Arc<BindTls>, String> {
     type Cache = std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<BindTls>>>;
     static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    // Binds alike on two providers are two configurations.
-    let key = format!("{}\0{}", kind.name(), shared_key(bind).unwrap_or_default());
+    // Binds alike on two providers are two configurations. A store reference has no file to stat
+    // (so `shared_key` cannot see it), so each `crt` is folded into the key with a marker that
+    // distinguishes a store reference from a file path -- keeping two binds that name different
+    // store entries distinct, and a store reference distinct from a file of the same name.
+    let mut key = format!("{}\0{}", kind.name(), shared_key(bind).unwrap_or_default());
+    for crt in &bind.crt {
+        let part = if stores.get(crt).is_some() {
+            format!("s:{crt}")
+        } else {
+            format!("f:{crt}")
+        };
+        key.push_str(&part);
+        key.push('|');
+    }
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(live) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
         return Ok(live);
     }
-    let mut built = build_bind(bind, kind)?;
+    // A lifetime of 0 keeps the default (like `if (global_ssl.life_time)` in HAProxy).
+    let cache_size = session_cache_size.unwrap_or(SESSION_CACHE_SIZE);
+    let lifetime = match session_lifetime {
+        Some(0) => SESSION_LIFETIME,
+        Some(l) => l,
+        None => SESSION_LIFETIME,
+    };
+    let mut built = build_bind(bind, kind, stores, cache_size, lifetime)?;
     built.source = Some(bind.clone());
     let built = Arc::new(built);
     cache.retain(|_, w| w.strong_count() > 0);
@@ -294,10 +350,12 @@ pub fn from_bind_config_with(bind: &BindConfig, kind: TlsCryptoProvider) -> Resu
     Ok(built)
 }
 
-fn build_bind(bind: &BindConfig, kind: TlsCryptoProvider) -> Result<BindTls, String> {
-    let plan = BindPlan::of(bind)?;
+fn build_bind(bind: &BindConfig, kind: TlsCryptoProvider, stores: &Arc<CrtStoreMap>, session_cache_size: usize, session_lifetime: u32) -> Result<BindTls, String> {
+    let plan = BindPlan::of(bind, stores, session_cache_size, session_lifetime)?;
     let v = plan.versions(bind)?;
-    build(&plan, kind, v.tls12, v.tls13)
+    let mut built = build(&plan, kind, v.tls12, v.tls13)?;
+    built.store_map = Arc::clone(stores);
+    Ok(built)
 }
 
 impl BindTls {
@@ -338,6 +396,26 @@ impl BindTls {
         alpn: Vec<Vec<u8>>,
     ) -> Result<Arc<Self>, String> {
         build(&BindPlan::single(certs, key, alpn), provider::active(), false, true).map(Arc::new)
+    }
+}
+
+/// The rustls `max_fragment_size` for a plaintext limit, or `None` for no limit.
+///
+/// rustls's `max_fragment_size` is the largest record on the wire, including the five-byte
+/// record header; when the record is encrypted it caps the plaintext at
+/// `max_fragment_size - 5 - encryption_overhead`, and for TLS 1.3 (AES-GCM / ChaCha20-Poly1305)
+/// that overhead is 17 (one content-type byte plus the 16-byte AEAD tag). So a plaintext limit
+/// of `n` maps to `n + 5 + 17`. The accepted range is 32..=16389, which expresses plaintext
+/// limits of 10..=16367; below 10 rustls floors at its minimum (10 bytes), and above 16367 the
+/// natural maximum record already fits, so both map to no explicit limit. (For TLS 1.2 the
+/// overhead is larger, so the effective limit is a touch tighter, which still never lets a
+/// record exceed the limit.)
+fn max_fragment_size_for(plaintext_limit: usize) -> Option<usize> {
+    match plaintext_limit {
+        0 => None,
+        n if n < 10 => Some(32),
+        n if n <= 16367 => Some(n + 22),
+        _ => None,
     }
 }
 
@@ -418,17 +496,34 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
         .with_server_credential_resolver(Arc::clone(&resolver) as Arc<dyn ServerCredentialResolver>)
         .map_err(|e| format!("Protocol version error: {e:?}"))?;
     config.alpn_protocols = plan.alpn.iter().map(|p| p.clone().into()).collect();
+    // Cap the size of the records the server sends (and thus of the plaintext each carries),
+    // from the global `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
+    config.max_fragment_size = max_fragment_size_for(plan.maxrecord);
     // Session resumption as `HAProxy` has it by default: stateless
-    // tickets, and a session-ID cache of `tune.ssl.cachesize` (20000) entries.
-    config.session_storage = Arc::new(ExpiringSessions::new(SESSION_CACHE_SIZE));
-    config.ticketer = Some(Arc::new(Hint(
-        rustls24::TicketRotator::new(Duration::from_secs(u64::from(SESSION_LIFETIME / 2)), ticket_key_of(kind))
+    // tickets, and a session-ID cache of `tune.ssl.cachesize` (20000) entries. A cache size of
+    // 0 disables the session-ID cache entirely (no session ID is offered).
+    config.session_storage = if plan.session_cache_size == 0 {
+        Arc::new(rustls24::server::NoServerSessionStorage {})
+    } else {
+        Arc::new(ExpiringSessions::new(plan.session_cache_size, plan.session_lifetime))
+    };
+    // `no-tls-tickets` drops the ticketer: no TLS 1.2 session tickets (RFC 5077), while the
+    // session-ID cache above keeps session-ID resumption working.
+    // The keys rotate every half lifetime, at least every second: a period of 0 would rotate on
+    // every ticket and leave none decryptable (`tune.ssl.lifetime 1`).
+    if plan.tls_tickets {
+    config.ticketer = Some(Arc::new(Hint {
+        rotator: rustls24::TicketRotator::new(Duration::from_secs(u64::from((plan.session_lifetime / 2).max(1))), ticket_key_of(kind))
             .map_err(|e| format!("session ticket keys: {e}"))?,
-    )));
+        lifetime: plan.session_lifetime,
+    }));
+    }
     let mut no_alpn = config.clone();
     no_alpn.alpn_protocols.clear();
     let mut bind_tls = BindTls::from_parts(Arc::new(config), Arc::new(no_alpn), resolver, kind);
     bind_tls.client_verifier = client_verifier;
+    bind_tls.session_cache_size = plan.session_cache_size;
+    bind_tls.session_lifetime = plan.session_lifetime;
     Ok(bind_tls)
 }
 
@@ -595,7 +690,9 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
     };
     let builder = ClientConfig::builder(provider).dangerous().with_custom_certificate_verifier(verifier);
     let mut config = if let Some(ref crt_path) = options.client_crt {
-        let (certs, key) = crate::config::load_cert_file(crt_path)?;
+        let extra_files = options.ssl_load_extra_files.unwrap_or_default();
+        let del_ext = options.ssl_load_extra_del_ext.unwrap_or(false);
+        let (certs, key) = crate::config::load_cert_file(crt_path, &extra_files, del_ext)?;
         let bad = |e: String| format!("unable to load SSL certificate from file '{}': {e}", crt_path.display());
         let identity = Arc::new(Identity::from_cert_chain(certs).map_err(|e| bad(format!("{e:?}")))?);
         builder.with_client_auth_cert(identity, key).map_err(|e| bad(e.to_string()))?
@@ -603,6 +700,9 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
         builder.with_no_client_auth().map_err(|e| format!("Protocol version error: {e:?}"))?
     };
     config.alpn_protocols = options.alpn.iter().map(|p| p.clone().into()).collect();
+    // Cap the size of the records this backend's TLS sends, from the global
+    // `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
+    config.max_fragment_size = max_fragment_size_for(options.maxrecord);
     if options.no_reuse {
         config.resumption = rustls24::client::Resumption::disabled();
     }
@@ -621,12 +721,13 @@ mod tests {
 
     #[test]
     fn a_cached_session_is_returned_until_it_is_older_than_its_lifetime() {
+        let c = ExpiringSessions::new(0, SESSION_LIFETIME);
         let now = unix_now();
-        assert_eq!(ExpiringSessions::fresh(Some(stamped(now, b"state"))), Some(b"state".to_vec()));
-        assert_eq!(ExpiringSessions::fresh(Some(stamped(now - u64::from(SESSION_LIFETIME) - 5, b"state"))), None);
+        assert_eq!(c.fresh(Some(stamped(now, b"state"))), Some(b"state".to_vec()));
+        assert_eq!(c.fresh(Some(stamped(now - u64::from(SESSION_LIFETIME) - 5, b"state"))), None);
         // No entry, and an entry too short to hold its date.
-        assert_eq!(ExpiringSessions::fresh(None), None);
-        assert_eq!(ExpiringSessions::fresh(Some(vec![1, 2, 3])), None);
+        assert_eq!(c.fresh(None), None);
+        assert_eq!(c.fresh(Some(vec![1, 2, 3])), None);
     }
 
     /// The only lib test that changes the active provider (others read it through
@@ -654,7 +755,7 @@ mod tests {
 
     #[test]
     fn the_ticket_hint_is_twice_the_rotation_period_and_tickets_round_trip() {
-        let hint = Hint(rustls24::TicketRotator::new(Duration::from_secs(u64::from(SESSION_LIFETIME / 2)), ticket_key::<false>).expect("rotator"));
+        let hint = Hint { rotator: rustls24::TicketRotator::new(Duration::from_secs(u64::from(SESSION_LIFETIME / 2)), ticket_key::<false>).expect("rotator"), lifetime: SESSION_LIFETIME };
         assert_eq!(hint.lifetime(), Duration::from_secs(u64::from(SESSION_LIFETIME)));
         assert!(ticket_key::<true>().expect("key").lifetime() > Duration::ZERO);
         let ticket = hint.encrypt(b"resume me").expect("encrypt");
@@ -692,13 +793,13 @@ mod session_cache_tests {
 
     #[test]
     fn put_get_take_and_expiry() {
-        let c = ExpiringSessions::new(4);
+        let c = ExpiringSessions::new(4, SESSION_LIFETIME);
         let born = unix_now().to_be_bytes();
         assert!(c.lock().insert(4, b"k", try_copy(b"v", &born).unwrap()));
-        assert_eq!(ExpiringSessions::fresh(c.lock().map.get(&b"k"[..]).cloned()), Some(b"v".to_vec()));
+        assert_eq!(c.fresh(c.lock().map.get(&b"k"[..]).cloned()), Some(b"v".to_vec()));
         let old = (unix_now() - u64::from(SESSION_LIFETIME) - 10).to_be_bytes();
-        assert_eq!(ExpiringSessions::fresh(try_copy(b"v", &old)), None);
-        assert_eq!(ExpiringSessions::fresh(Some(vec![1, 2])), None, "too short");
+        assert_eq!(c.fresh(try_copy(b"v", &old)), None);
+        assert_eq!(c.fresh(Some(vec![1, 2])), None, "too short");
         assert!(c.can_cache());
     }
 }

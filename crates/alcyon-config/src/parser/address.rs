@@ -72,7 +72,7 @@ pub(crate) fn bind_listener_count(el: &ParsedBindAddr) -> usize {
 /// `stream+/<path>`, `quic+`, `quic4@`/`quic6@`, and the `ipv4@`/`ipv6@` family prefixes,
 /// while keeping `abns@`, `abnsz@`, `uxdg@`, `unix@@`, and QUIC-on-unix refused with
 /// `HAProxy`'s measured messages where it has one.
-pub(crate) fn parse_bind_addr(token: &Token) -> Result<Vec<ParsedBindAddr>, ConfigError> {
+pub(crate) fn parse_bind_addr(token: &Token, prefix: &str) -> Result<Vec<ParsedBindAddr>, ConfigError> {
     let expanded = expand_vars(token.text.as_str());
     if expanded.is_empty() && token.text.contains("${") {
         return Err(ConfigError::new(
@@ -85,17 +85,17 @@ pub(crate) fn parse_bind_addr(token: &Token) -> Result<Vec<ParsedBindAddr>, Conf
         ));
     }
     if !expanded.contains(',') {
-        return Ok(vec![parse_bind_element(expanded.as_str(), token, true)?]);
+        return Ok(vec![parse_bind_element(expanded.as_str(), token, true, prefix)?]);
     }
     let mut out = Vec::new();
     let mut rest = expanded.as_str();
     while !rest.is_empty() {
         let Some(comma) = rest.find(',') else {
-            out.push(parse_bind_element(rest, token, false)?);
+            out.push(parse_bind_element(rest, token, false, prefix)?);
             break;
         };
         let (elem, tail) = rest.split_at(comma);
-        out.push(parse_bind_element(elem, token, false)?);
+        out.push(parse_bind_element(elem, token, false, prefix)?);
         rest = &tail[1..];
     }
     Ok(out)
@@ -104,7 +104,7 @@ pub(crate) fn parse_bind_addr(token: &Token) -> Result<Vec<ParsedBindAddr>, Conf
 /// One element of the list: the prefixes and the unix path are per element, the inet part
 /// through [`parse_bind_inet`]. `whole` is the element that is the entire token (the empty
 /// case keeps the historical acceptance instead of the list's "empty address" refusal).
-fn parse_bind_element(s0: &str, token: &Token, whole: bool) -> Result<ParsedBindAddr, ConfigError> {
+fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str) -> Result<ParsedBindAddr, ConfigError> {
     if s0.is_empty() {
         if whole {
             // `${UNDEF}` without braces and the like: what the single-address path kept.
@@ -157,6 +157,15 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool) -> Result<ParsedBind
                 format!("'bind' : unsupported stream protocol for datagram family 1 address '{s0}'"),
             ));
         }
+        // `unix-bind prefix` is a plain string prepend to the unix path, no slash added, and it
+        // applies to both `unix@` and absolute-path binds (src/tools.c). The prefixed path is
+        // subject to the same length limit as the path alone.
+        let prefixed = if prefix.is_empty() {
+            None
+        } else {
+            Some(format!("{prefix}{path}"))
+        };
+        let path = prefixed.as_deref().unwrap_or(path);
         if path.is_empty() {
             return Err(ConfigError::new(
                 token.line,
@@ -212,13 +221,31 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
     } else if let Some(stripped) = s.strip_prefix("ipv6@") {
         s = stripped;
         family = Some(6);
+    } else if let Some(stripped) = s.strip_prefix("tcp@") {
+        s = stripped;
+    } else if let Some(stripped) = s.strip_prefix("tcp4@") {
+        s = stripped;
+        family = Some(4);
+    } else if let Some(stripped) = s.strip_prefix("tcp6@") {
+        s = stripped;
+        family = Some(6);
+    } else if let Some(stripped) = s.strip_prefix("ip@") {
+        s = stripped;
+    }
+
+    // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which `bind` does not accept.
+    if s.starts_with("udp@") || s.starts_with("udp4@") || s.starts_with("udp6@") {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("'bind' : dgram-type address not acceptable in '{s0}'"),
+        ));
     }
 
     let unsupported_prefixes = [
         "dgram+", "quic4+", "quic6+", "backend@", "ring@",
-        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@", "ip@",
-        "tcp4@", "mptcp4@", "udp4@", "tcp6@", "mptcp6@", "udp6@",
-        "tcp@", "mptcp@", "udp@", "sockpair@", "rhttp@",
+        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@",
+        "mptcp4@", "mptcp6@", "mptcp@", "sockpair@", "rhttp@",
     ];
     for prefix in unsupported_prefixes {
         if s.starts_with(prefix) {
@@ -257,7 +284,7 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
                 return Err(ConfigError::new(
                     token.line,
                     token.col,
-                    format!("missing port in address '{s}'"),
+                    format!("'bind' : missing port specification in '{s0}'"),
                 ));
             };
             let ip = parse_ip(ip_str, token.line, token.col)?;
@@ -285,7 +312,7 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
         Err(ConfigError::new(
             token.line,
             token.col,
-            format!("missing port in address '{s}'"),
+            format!("'bind' : missing port specification in '{s0}'"),
         ))
     }
 }
@@ -343,7 +370,7 @@ fn range_port(part: &str, elem: &str, line: usize, col: usize) -> Result<u32, Co
 }
 
 pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool), ConfigError> {
-    parse_addr(token, default_port, false, false).map(|(a, q, _, _)| (a, q))
+    parse_addr(token, default_port, false, false).map(|(a, q, _, _, _, _)| (a, q))
 }
 
 /// A `server` line's address: as [`parse_socket_addr`], and a host that is not an IP
@@ -353,7 +380,7 @@ pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Res
 /// `-` is a port offset (`PA_O_PORT_OFS`): the address is stored with port 0 and the
 /// offset is returned fourth; at connect time the proxy adds it to the port the client
 /// connected to (`SRV_F_MAPPORTS`).
-pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool, Option<String>, i32), ConfigError> {
+pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
     parse_addr(token, default_port, true, true)
 }
 
@@ -361,7 +388,90 @@ pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Res
 /// `str2sa_range` without `PA_O_PORT_OFS` (`srv_parse_socks4`), so a port offset is
 /// refused with `port offset not permitted here`.
 pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool, Option<String>), ConfigError> {
-    parse_addr(token, None, true, false).map(|(a, q, n, _)| (a, q, n))
+    parse_addr(token, None, true, false).map(|(a, q, n, _, _, _)| (a, q, n))
+}
+
+/// The address (and optionally the port, or a port range on a `server` line) of a `source
+/// <addr>[:<port>]` keyword (`srv_parse_source`, `str2sa_range` with `PA_O_PORT_RANGE` on the
+/// server line only, not set on a section line). The returned errors carry `HAProxy`'s text
+/// but not the `'source <arg>' :` prefix and not the trailing period a server line adds —
+/// `parse_source_arg` in `server.rs` formats those.
+pub(crate) fn parse_source_addr(token: &Token, allow_range: bool) -> Result<ServerSource, ConfigError> {
+    let full = &token.text;
+    // The port separator: the last `]` or `:`, never the first byte (`str2sa_range`).
+    let mut separator: Option<(usize, char)> = None;
+    for i in (1..full.len()).rev() {
+        let ch = full.as_bytes()[i];
+        if ch == b']' || ch == b':' {
+            separator = Some((i, ch as char));
+            break;
+        }
+    }
+    let (host, port_str) = match separator {
+        Some((i, ':')) => (full[..i].to_owned(), full[i + 1..].to_owned()),
+        // A `]` separator (bracketed address) or none: the whole string is the address.
+        _ => (full.to_owned(), String::new()),
+    };
+
+    // The port: a single port, or a range (server line only).
+    let (port, range_low, range_high): (u16, u16, u16) = if port_str.is_empty() {
+        (0, 0, 0)
+    } else if port_str.starts_with('-') || port_str.starts_with('+') {
+        return Err(ConfigError::new(token.line, token.col, format!("port offset not permitted here in '{full}'")));
+    } else if port_str.as_bytes()[0].is_ascii_digit() {
+        if port_str.contains('-') {
+            if !allow_range {
+                return Err(ConfigError::new(token.line, token.col, format!("port range not permitted here in '{full}'")));
+            }
+            let (low_s, high_s) = port_str.split_once('-').unwrap();
+            let low = parse_port_value(token, low_s, full)?;
+            let high = parse_port_value(token, high_s, full)?;
+            if low > high {
+                return Err(ConfigError::new(token.line, token.col, format!("invalid port range '{port_str}'")));
+            }
+            (0, low, high)
+        } else {
+            let port = parse_port_value(token, &port_str, full)?;
+            (port, 0, 0)
+        }
+    } else {
+        return Err(ConfigError::new(token.line, token.col, format!(
+            "invalid character '{}' in port number '{port_str}' in '{full}'",
+            port_str.chars().next().unwrap()
+        )));
+    };
+
+    // The host: a literal or a name resolved at load. `parse_check_addr_host` ends its
+    // "invalid address" text with a period; strip it, the caller adds the level's period.
+    let ip = match parse_check_addr_host(&host, 0, token.line, token.col, full) {
+        Ok(ip) => ip,
+        Err(e) => {
+            let msg = e.message.trim_end_matches('.').to_string();
+            return Err(ConfigError::new(token.line, token.col, msg));
+        }
+    };
+    Ok(ServerSource { addr: ip, port, range_low, range_high })
+}
+
+/// One port of a `source` value: `strtol` into an `int` (the digits up to the first non-digit,
+/// clamped), then the range check — `70000` and the like are an "invalid port", and a
+/// non-digit is an "invalid character", as `str2sa_range` reports.
+fn parse_port_value(token: &Token, port_str: &str, full: &str) -> Result<u16, ConfigError> {
+    let mut n: i64 = 0;
+    for c in port_str.chars() {
+        if let Some(d) = c.to_digit(10) {
+            n = n.saturating_mul(10).saturating_add(d as i64);
+        } else {
+            return Err(ConfigError::new(token.line, token.col, format!(
+                "invalid character '{c}' in port number '{port_str}' in '{full}'",
+            )));
+        }
+    }
+    if (0..=65535).contains(&n) {
+        Ok(n as u16)
+    } else {
+        Err(ConfigError::new(token.line, token.col, format!("invalid port '{port_str}'")))
+    }
 }
 
 /// `localhost` is a name like any other on a server line (libc gives `::1` first on most
@@ -431,7 +541,7 @@ fn parse_addr(
     default_port: Option<u16>,
     allow_name: bool,
     allow_offset: bool,
-) -> Result<(SocketAddr, bool, Option<String>, i32), ConfigError> {
+) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
     let mut name = None;
     let expanded = expand_vars(token.text.as_str());
 
@@ -458,6 +568,8 @@ fn parse_addr(
 
     let mut is_quic = false;
     let mut is_inet_quic = false;
+    let mut family = None;
+    let mut is_udp = false;
     if let Some(stripped) = s.strip_prefix("stream+") {
         s = stripped;
     } else if let Some(stripped) = s.strip_prefix("quic+") {
@@ -471,13 +583,40 @@ fn parse_addr(
         s = stripped;
         is_quic = true;
         is_inet_quic = true;
+    } else if let Some(stripped) = s.strip_prefix("tcp@") {
+        s = stripped;
+    } else if let Some(stripped) = s.strip_prefix("tcp4@") {
+        s = stripped;
+        family = Some(4);
+    } else if let Some(stripped) = s.strip_prefix("tcp6@") {
+        s = stripped;
+        family = Some(6);
+    } else if let Some(stripped) = s.strip_prefix("ip@") {
+        s = stripped;
+    } else if let Some(stripped) = s.strip_prefix("ipv4@") {
+        s = stripped;
+        family = Some(4);
+    } else if let Some(stripped) = s.strip_prefix("ipv6@") {
+        s = stripped;
+        family = Some(6);
+    } else if let Some(stripped) = s.strip_prefix("udp@") {
+        s = stripped;
+        is_udp = true;
+    } else if let Some(stripped) = s.strip_prefix("udp4@") {
+        s = stripped;
+        is_udp = true;
+        family = Some(4);
+    } else if let Some(stripped) = s.strip_prefix("udp6@") {
+        s = stripped;
+        is_udp = true;
+        family = Some(6);
     }
 
     let unsupported_prefixes = [
         "dgram+", "quic4+", "quic6+", "backend@", "ring@",
-        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@", "ip@", "ipv4@",
-        "ipv6@", "tcp4@", "mptcp4@", "udp4@", "tcp6@", "mptcp6@", "udp6@",
-        "tcp@", "mptcp@", "udp@", "sockpair@", "rhttp@",
+        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@",
+        "mptcp4@", "mptcp6@", "mptcp@",
+        "sockpair@", "rhttp@",
     ];
     for prefix in unsupported_prefixes {
         if s.starts_with(prefix) {
@@ -534,7 +673,7 @@ fn parse_addr(
                 ));
             };
             let ip = parse_ip(ip_str, token.line, token.col)?;
-            return Ok((SocketAddr::new(ip, port), is_quic, name, ofst));
+            return Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp));
         }
     }
 
@@ -565,13 +704,13 @@ fn parse_addr(
             )
         };
         let ip = host_ip(host_part, allow_name, &mut name, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, port), is_quic, name, ofst))
+        Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp))
     } else if let Some(port) = default_port {
         let ip = host_ip(s, allow_name, &mut name, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, port), is_quic, name, 0))
+        Ok((SocketAddr::new(ip, port), is_quic, name, 0, family, is_udp))
     } else if s.is_empty() {
         let ip = parse_ip(s, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, 0), is_quic, name, 0))
+        Ok((SocketAddr::new(ip, 0), is_quic, name, 0, family, is_udp))
     } else {
         Err(ConfigError::new(
             token.line,
@@ -673,6 +812,19 @@ pub(crate) fn parse_check_addr_kw(token: &Token) -> Result<(IpAddr, u16), Config
     } else if let Some(rest) = s.strip_prefix("ipv6@") {
         s = rest;
         family = 6;
+    } else if let Some(rest) = s.strip_prefix("tcp4@") {
+        s = rest;
+        family = 4;
+    } else if let Some(rest) = s.strip_prefix("tcp6@") {
+        s = rest;
+        family = 6;
+    } else if s.starts_with("tcp@") || s.starts_with("ip@") {
+        // `tcp@`/`ip@` only select the stream protocol, not the family.
+        s = if s.starts_with("tcp@") {
+            &s["tcp@".len()..]
+        } else {
+            &s["ip@".len()..]
+        };
     }
 
     // `str2sa_range` searches for the port separator backwards: the last `]` or `:`,
@@ -857,11 +1009,22 @@ fn valid_hostname(name: &str) -> bool {
 /// `str2ip2(name, .., 1)`: the first address `getaddrinfo` gives for a valid host name
 /// (`srv_set_addr_via_libc`). Called while the configuration loads, never after.
 pub(crate) fn libc_resolve(name: &str) -> Option<IpAddr> {
+    libc_resolve_family(name, None)
+}
+
+/// [`libc_resolve`] limited to one family (`4` or `6`), as `str2ip2` asks `getaddrinfo` for
+/// the family a `tcp4@`/`tcp6@` prefix set; `None` takes the first answer of any family.
+pub(crate) fn libc_resolve_family(name: &str, family: Option<u8>) -> Option<IpAddr> {
     use std::net::ToSocketAddrs;
     if !valid_hostname(name) {
         return None;
     }
-    (name, 0).to_socket_addrs().ok()?.next().map(|a| a.ip())
+    let wanted = |ip: &IpAddr| match family {
+        Some(4) => ip.is_ipv4(),
+        Some(6) => ip.is_ipv6(),
+        _ => true,
+    };
+    (name, 0).to_socket_addrs().ok()?.map(|a| a.ip()).find(wanted)
 }
 
 /// `resolv_str_to_dn_label` fails on an empty label (`a..b`, `.a`); a final dot is allowed.

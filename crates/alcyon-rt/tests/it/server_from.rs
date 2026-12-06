@@ -8,8 +8,9 @@
 //! `T281_ORACLE=/path/to/haproxy` to run these tests against `HAProxy`: they pass.
 //!
 //! The oracle prefixes a server's load error with `'server be/s'` (backend and name);
-//! Alcyon prefixes it with `'server s'` (name only). The assertions therefore check the
-//! part of the message that comes after that prefix, which is identical for both.
+//! Alcyon does the same now (a `default-server` line carries no prefix). The assertions
+//! therefore check the part of the message that comes after that prefix, which is identical
+//! for both.
 
 use crate::common;
 

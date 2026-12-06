@@ -55,12 +55,24 @@ fn the_ttl_is_checked_as_haproxy_checks_it() {
 }
 
 #[test]
-fn the_response_forms_still_refuse_it() {
-    for rule in ["http-response silent-drop rst-ttl 5", "tcp-response content silent-drop rst-ttl 5"] {
-        let cfg = format!(
-            "defaults\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nbackend b\n  mode tcp\n  {rule}\n  server s 127.0.0.1:1\n"
-        );
-        let err = parse_str(&cfg).expect_err(rule);
-        assert!(err.message.contains("not implemented"), "{rule}: {}", err.message);
-    }
+fn the_response_forms_take_it() {
+    let c = parse_str(
+        "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n\
+         frontend f\n  bind 127.0.0.1:29002\n  default_backend b\nbackend b\n  http-response silent-drop rst-ttl 5\n  server s 127.0.0.1:1\n"
+    )
+    .expect("http-response");
+    assert_eq!(c.backends[0].http_res_rules[0].action, alcyon_config::HttpResAction::SilentDropTtl(5));
+    let c = parse_str(
+        "defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n\
+         backend b\n  tcp-response content silent-drop rst-ttl 5\n  server s 127.0.0.1:1\n"
+    )
+    .expect("tcp-response");
+    assert_eq!(c.backends[0].tcp_res_content_rules[0].action, alcyon_config::TcpResAction::SilentDropTtl(5));
+    // Without the option the actions stay the plain ones.
+    let c = parse_str(
+        "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n\
+         frontend f\n  bind 127.0.0.1:29002\n  default_backend b\nbackend b\n  http-response silent-drop\n  server s 127.0.0.1:1\n"
+    )
+    .expect("http-response plain");
+    assert_eq!(c.backends[0].http_res_rules[0].action, alcyon_config::HttpResAction::SilentDrop);
 }

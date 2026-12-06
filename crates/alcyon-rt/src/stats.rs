@@ -302,7 +302,7 @@ impl StatRow {
     /// The columns `HAProxy` prints for an object and Alcyon does not track: the per-protocol
     /// and TLS module counters (`h1_*`, `h2_*`, `ssl_*`),
     /// the connection-pool gauges of a server, `lastsess`, `srid`, the session and request
-    /// counts by protocol, `intercepted` and the backend's `agg_*`. They get what `HAProxy`
+    /// counts by protocol and the backend's `agg_*`. They get what `HAProxy`
     /// prints for an object that has seen nothing (0, `lastsess` -1), so a consumer that
     /// reads them by name finds them (T245). `obj` is `F`, `B` or `S`.
     fn default_untracked(&mut self, obj: char, http: bool, algo: &str) {
@@ -318,7 +318,6 @@ impl StatRow {
                 }
                 if http {
                     self.default_to("cache_hint_hits", "0");
-                    self.default_to("intercepted", "0");
                 }
             }
             'B' => {
@@ -922,6 +921,9 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     let denied: u64 = proxy.stats.iter().map(|s| s.denied_conn.load(std::sync::atomic::Ordering::Relaxed)).sum();
     r.set("stot", stot.saturating_sub(failed_hs).saturating_sub(denied));
     r.set("dreq", proxy.stats.iter().map(|s| s.denied_req.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
+    // The HTTP requests the frontend answered itself (`http-request return`/`redirect`/`auth`,
+    // a `monitor-uri` hit, the stats page): never the backend's.
+    r.set("intercepted", proxy.stats.iter().map(|s| s.intercepted_req.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("dresp", proxy.stats.iter().map(|s| s.denied_resp.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("dcon", proxy.stats.iter().map(|s| s.denied_conn.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>());
     r.set("ereq", n.ereq);
@@ -1235,7 +1237,9 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     r.set("qmax", proxy.stats[0].queue_max.load(Relaxed));
     r.set("scur", scur);
     r.set("smax", c.smax.load(Relaxed).max(scur));
-    r.set("slim", proxy.maxconn.get());
+    // The backend's `fullconn`; a proxy that is not a dynamic backend (a listen) keeps its
+    // static `maxconn`.
+    r.set("slim", if proxy.srv_set().fullconn() > 0 { proxy.srv_set().fullconn() } else { proxy.maxconn.get() });
     r.set("stot", n.stot);
     r.set("dreq", proxy.counters().denied_req.load(Relaxed));
     r.set("dresp", proxy.counters().denied_resp.load(Relaxed));
@@ -1615,7 +1619,7 @@ mod tests {
         let proxy = Proxy {
             id: 0,
             ids: Box::new(crate::engine::ProxyIdInfo { iid: 2, ..Default::default() }),
-            srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None),
+            srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None, 0),
             log_target_idx: Vec::new(),
             log_health_checks: false,
             name: "test_proxy".into(),
@@ -1661,16 +1665,20 @@ mod tests {
             http_res_rules: Vec::new(),
             http_after_res_rules: Vec::new(),
             http_reuse: alcyon_config::HttpReuse::default(),
+            prefer_last_server: false,
+            max_ka_queue: 0,
             abortonclose: true,
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),
             h1_lower: false,
+            restrict_req_hdr_names: alcyon_config::HttpRestrictReqHdrNames::Preserve,
             error_files: std::collections::HashMap::new(),
             error_replies: std::collections::HashMap::new(),
             log_tag: None,
             log_cursors: std::sync::Arc::default(),
             hash_type: alcyon_config::HashType::default(),
             hash_preserve_affinity: alcyon_config::HashPreserveAffinity::default(),
+            hash_balance_factor: 0,
             chash: std::sync::Arc::default(),
             fwrr: std::sync::Arc::default(),
             clitcpka: false,
@@ -1693,6 +1701,7 @@ mod tests {
             step_log_flags: 0,
             unique_id_format: None,
             unique_id_header: None,
+            send_name_header: None,
             req_capture_slots: std::sync::Arc::new([]),
             res_capture_slots: std::sync::Arc::new([]),
             log_count: std::sync::Arc::default(),

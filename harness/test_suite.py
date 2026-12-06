@@ -190,3 +190,59 @@ class KnownFlaky(unittest.TestCase):
     def test_another_tests_flaky_entry_excuses_nothing(self):
         rc, out = self.run_main(1, "alcyon-rt/lib::proxy::tests::other")
         self.assertEqual(rc, 1, out)
+
+
+class HostWaivers(unittest.TestCase):
+    """`ALCYON_SUITE_HOST_FLAKES=warn` and `ALCYON_SUITE_HOST_FAILURES=<keys>`: on a host that is
+    not the gate's (a local model's sandbox, a smaller machine), failures that belong to the host
+    are reported, not counted. The gate unsets both (tools/gate.sh)."""
+
+    def run_main(self, bad_runs: int, env: dict):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        job = ("alcyon-rt", "it", "m::t", ["/fake/bin", "--exact", "m::t"], "/", None)
+
+        def confirm(cmd, runs, cwd=None, env=None, test=None):
+            n = min(runs, bad_runs)
+            return ({test} if n else set()), n
+        out = io.StringIO()
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("ALCYON_SUITE_HOST_")}
+        with mock.patch.object(suite, "BASELINE", "/nonexistent.json"), \
+                mock.patch.object(suite, "instrument", return_value=None), \
+                mock.patch.object(suite, "run_parallel", return_value=([job], {"it": {"m::t"}}, 10, 1)), \
+                mock.patch.object(suite, "confirm_cmd", side_effect=confirm), \
+                mock.patch.dict(os.environ, {**clean, "SUITE_SERIAL": "0", **env}, clear=True), \
+                redirect_stdout(out):
+            rc = suite.main()
+        return rc, out.getvalue()
+
+    def test_a_parallel_only_flake_fails_by_default_and_says_to_lower_suite_jobs(self):
+        rc, out = self.run_main(0, {})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("SUITE_JOBS=8", out)
+
+    def test_a_parallel_only_flake_is_reported_not_counted_with_host_flakes_warn(self):
+        rc, out = self.run_main(0, {"ALCYON_SUITE_HOST_FLAKES": "warn"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("not counted on this host", out)
+        self.assertIn("alcyon-rt/it::m::t", out)
+
+    def test_host_flakes_warn_does_not_excuse_a_test_that_fails_alone(self):
+        rc, out = self.run_main(3, {"ALCYON_SUITE_HOST_FLAKES": "warn"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NEW FAILURES", out)
+        self.assertNotIn("SUITE_JOBS=8", out)
+
+    def test_a_named_host_failure_is_reported_not_counted(self):
+        rc, out = self.run_main(3, {"ALCYON_SUITE_HOST_FAILURES": "x/y::z, alcyon-rt/it::m::t"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("not counted on this host", out)
+
+    def test_a_host_failure_list_excuses_only_the_tests_it_names(self):
+        rc, out = self.run_main(3, {"ALCYON_SUITE_HOST_FAILURES": "alcyon-rt/it::m::other"})
+        self.assertEqual(rc, 1, out)
+
+    def test_the_gate_unsets_both(self):
+        gate = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "gate.sh")).read()
+        self.assertIn("unset ALCYON_SUITE_HOST_FLAKES ALCYON_SUITE_HOST_FAILURES", gate)

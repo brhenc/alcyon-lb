@@ -21,6 +21,9 @@ pub struct RustlsTlsInfo {
     pub peer_issuer_dn: Option<String>,
     pub peer_not_after: Option<i64>,
     pub peer_has_cert: bool,
+    /// The DER of the certificate the client presented (its CN feeds the `cert-cn` PROXY v2
+    /// sub-TLV). `None` when the client sent no certificate.
+    pub client_cert: Option<Vec<u8>>,
     /// The certificate this side presented (server side: the one the resolver picked for the
     /// `ClientHello`), for the `ssl_f_*` fetches. A shared handle: nothing is copied per connection.
     pub local_cert: Option<LocalCert>,
@@ -61,6 +64,7 @@ impl Default for RustlsTlsInfo {
             peer_issuer_dn: None,
             peer_not_after: None,
             peer_has_cert: false,
+            client_cert: None,
             local_cert: None,
             capture: None,
         }

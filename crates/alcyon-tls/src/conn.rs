@@ -521,6 +521,14 @@ impl TlsCtx {
             matches!(outputs.handshake_kind(), Some(HandshakeKind::Resumed | HandshakeKind::ResumedWithHelloRetryRequest));
         let has_peer = outputs.peer_identity().is_some();
         info.peer_has_cert = has_peer;
+        // The client certificate the client presented (`cert-cn` PROXY v2 sub-TLV): keep the
+        // DER at the handshake, so the header build later only reads it (the CN is derived from
+        // it, zero-copy, only when the server asks for it).
+        if let Some(identity) = outputs.peer_identity() {
+            if let rustls24::crypto::Identity::X509(x) = identity.identity() {
+                info.client_cert = Some(x.end_entity.as_ref().to_vec());
+            }
+        }
         if info.peer_verify == VerifyResult::NotRequested {
             info.peer_verify = if has_peer { VerifyResult::Ok } else { VerifyResult::NotRequested };
         }

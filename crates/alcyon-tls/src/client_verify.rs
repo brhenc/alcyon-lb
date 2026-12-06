@@ -1463,7 +1463,7 @@ mod tests {
         let roots = crate::config::load_ca_file(&fx.join("ca-auth.crt")).expect("ca-auth.crt is v3");
         let prov = provider::of(TlsCryptoProvider::Ring, true, true);
         let v = BindClientVerifier::new(Arc::new(roots), true, TlsCryptoProvider::Ring, &prov);
-        let (chain, _key) = crate::config::load_cert_file(&fx.join("client1.pem")).expect("load client1");
+        let (chain, _key) = crate::config::load_cert_file(&fx.join("client1.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("load client1");
         let (res, codes) = check(&v, chain);
         assert!(matches!(res, Err(Error::InvalidCertificate(CertificateError::Other(_)))), "{res:?}");
         assert_eq!(codes, ClientVerifyCodes { verify: 1, crt_err: 1, ca_err: 0 });
@@ -1586,11 +1586,11 @@ mod tests {
             TlsCryptoProvider::Ring,
             &prov,
         );
-        let (ok_chain, _) = crate::config::load_cert_file(&fx.join("crl-direct-ok.pem")).expect("ok");
+        let (ok_chain, _) = crate::config::load_cert_file(&fx.join("crl-direct-ok.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("ok");
         let (res, codes) = check(&v_exp_crl, ok_chain);
         assert!(res.is_ok(), "ignored expired CRL must allow valid leaf: {res:?}");
         assert_eq!(codes, ClientVerifyCodes { verify: 12, crt_err: 12, ca_err: 0 });
-        let (rev_chain, _) = crate::config::load_cert_file(&fx.join("crl-direct-revoked.pem")).expect("rev");
+        let (rev_chain, _) = crate::config::load_cert_file(&fx.join("crl-direct-revoked.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("rev");
         let (res, codes) = check(&v_exp_crl, rev_chain);
         assert!(matches!(res, Err(Error::InvalidCertificate(CertificateError::Revoked))), "{res:?}");
         assert_eq!(codes, ClientVerifyCodes { verify: 23, crt_err: 12, ca_err: 0 });
@@ -1616,7 +1616,7 @@ mod tests {
             TlsCryptoProvider::Ring,
             &prov,
         );
-        let (mut rev_leaf, _) = crate::config::load_cert_file(&fx.join("crl-leaf-revoked.pem")).expect("lr");
+        let (mut rev_leaf, _) = crate::config::load_cert_file(&fx.join("crl-leaf-revoked.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("lr");
         let inter1_pem = std::fs::read(fx.join("crl-inter1.crt")).expect("i1");
         let mut rdr = std::io::BufReader::new(inter1_pem.as_slice());
         for item in rustls_pemfile::read_all(&mut rdr) {
@@ -1650,7 +1650,7 @@ mod tests {
         };
 
         // Load untrusted disjoint-expired leaf (2024) + untrusted self-signed inter (2010..2011).
-        let (mut evil_chain, _) = crate::config::load_cert_file(&fx.join("crl-evil-leaf.pem")).expect("evil leaf");
+        let (mut evil_chain, _) = crate::config::load_cert_file(&fx.join("crl-evil-leaf.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("evil leaf");
         let inter_pem = std::fs::read(fx.join("crl-evil-inter.crt")).expect("evil inter");
         for item in rustls_pemfile::read_all(&mut std::io::BufReader::new(inter_pem.as_slice())) {
             if let Ok(rustls_pemfile::Item::X509Certificate(c)) = item {
@@ -1677,7 +1677,7 @@ mod tests {
 
         // 3. Leaf parse error (`UnsupportedCertVersion` = 1) with ONLY code 1 ignored (NOT 20)
         //    must reject with UnknownIssuer; with `all` (includes 20) it returns Ok with err=1.
-        let (v1_chain, _) = crate::config::load_cert_file(&fx.join("client1.pem")).expect("v1");
+        let (v1_chain, _) = crate::config::load_cert_file(&fx.join("client1.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("v1");
         let mut mask_unspec = X509ErrMask::EMPTY;
         mask_unspec.insert(1);
         let (res, codes) = check(&make_v(mask_unspec, X509ErrMask::EMPTY), v1_chain.clone());
@@ -1693,7 +1693,7 @@ mod tests {
 
         // 4. Untrusted self-signed cert with notBefore > notAfter under exp_both -> UnknownIssuer (18);
         //    under crt-ignore-err 18 only -> Expired (14); under all -> Ok with crt_err=18.
-        let (inv_chain, _) = crate::config::load_cert_file(&fx.join("crl-evil-inverted.pem")).expect("inv");
+        let (inv_chain, _) = crate::config::load_cert_file(&fx.join("crl-evil-inverted.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("inv");
         let (res, codes) = check(&make_v(mask_exp, mask_exp), inv_chain.clone());
         assert!(matches!(res, Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))), "{res:?}");
         assert_eq!(codes, ClientVerifyCodes { verify: 18, crt_err: 18, ca_err: 0 });
@@ -1808,7 +1808,7 @@ mod tests {
         // v1 leaf parse error with crt 1,20 (missing 21) must still reject with UnknownIssuer;
         // plus `has_candidate_trust_path` edge-case coverage.
         let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alcyon-rt/tests/data/client_auth");
-        let (v1_chain, _) = crate::config::load_cert_file(&fx.join("client1.pem")).expect("v1");
+        let (v1_chain, _) = crate::config::load_cert_file(&fx.join("client1.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("v1");
         let v_1_20 = make_verifier_with_masks(&ca, &[1, 20], &[]);
         let (res, codes) = check(&v_1_20, v1_chain);
         assert!(matches!(res, Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))), "{res:?}");

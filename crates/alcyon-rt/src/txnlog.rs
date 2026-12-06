@@ -11,7 +11,7 @@
 //! there, as `HAProxy` measures it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::proxy::{Ending, Which};
 
@@ -189,6 +189,34 @@ pub fn loop_now() -> Instant {
     })
 }
 
+/// The process-start clock: the reference for `TcpSession::created_at` (nanoseconds since this).
+/// Captured on the first connection's creation; by then no session or applet exists yet.
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// The connection's creation time, as nanoseconds since the process-start clock.
+///
+/// Read directly (not the per-loop-iteration `loop_now` cache): it is only called when a
+/// connection (or an H2 child stream) is created, never on the hot path. Returns a `u64` so
+/// the time fits a single 64-bit field (see `TcpSession::created_at`). The reference is the
+/// clock at the first such call; the value is monotonic and comparable with the applet's
+/// `Instant`-based `created` when both are mapped back to the same start (see
+/// `created_at_from_ns`).
+#[must_use]
+pub fn created_at_ns() -> u64 {
+    let start = START.get_or_init(Instant::now);
+    Instant::now().duration_since(*start).as_nanos() as u64
+}
+
+/// The reverse of [`created_at_ns`]: a `u64` of nanoseconds since the process-start clock back
+/// into an `Instant`, so the connection's creation time can be sorted with the applet's
+/// monotonic `Instant` (`SessSnap::created`).
+#[must_use]
+pub fn created_at_from_ns(ns: u64) -> Instant {
+    START
+        .get()
+        .map(|start| *start + Duration::from_nanos(ns))
+        .unwrap_or_else(Instant::now)
+}
 thread_local! {
     /// A wall-clock reading and the monotonic instant it was taken at, renewed once a second.
     static WALL_BASE: std::cell::Cell<Option<(Instant, SystemTime)>> = const { std::cell::Cell::new(None) };

@@ -1634,9 +1634,9 @@ pub fn check_response_fields<'a>(fields: impl IntoIterator<Item = (&'a str, &'a 
 /// `tune.maxrewrite` (1024), the room `HAProxy`'s request buffer gives a head (T242).
 const MAX_HEAD_BYTES: usize = 16384 - 1024;
 
-/// Header fields a request may carry once converted, the `host` made from `:authority`
-/// counted: `tune.http.maxhdr` (101) less one (measured: `host` + 99 pass, + 100 are refused).
-const MAX_HEAD_FIELDS: usize = 100;
+/// The header-field limit a request may carry once converted (the `host` made from
+/// `:authority` counted) is [`crate::h1::max_headers`]: `tune.http.maxhdr` (101) less one.
+/// Measured: `host` + 99 pass, + 100 are refused.
 
 /// Why [`write_request_htx`] wrote no head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1736,6 +1736,8 @@ struct Scan<'a> {
 
 /// Checks the fields as `h2_make_htx_request` does and reads what both writers need of them.
 fn scan_request(fields: &DecodedFields, relaxed: bool) -> Result<Scan<'_>, HeadError> {
+    // The effective header-field limit (`tune.http.maxhdr` minus one), read once per head.
+    let max_headers = usize::from(crate::h1::max_headers());
     // Every field is checked before any block is written from it (T449).
     let bad_request = check_request_fields(fields.iter(), relaxed).map_err(|_| HeadError::Refused("malformed field"))?;
     let (mut method, mut path, mut authority, mut host, mut scheme, mut protocol) = (None, None, None, None, None, None);
@@ -1789,7 +1791,7 @@ fn scan_request(fields: &DecodedFields, relaxed: bool) -> Result<Scan<'_>, HeadE
     let protocol = protocol.map(pseudo_text).transpose()?;
     // A `host` made from `:authority` when the request has no `host` field.
     let made_host = authority.filter(|_| !exact_host);
-    if regular + usize::from(made_host.is_some()) > MAX_HEAD_FIELDS {
+    if regular + usize::from(made_host.is_some()) > max_headers {
         return Err(HeadError::Refused("too many header fields"));
     }
     if bytes > MAX_HEAD_BYTES {

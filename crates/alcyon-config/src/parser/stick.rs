@@ -13,7 +13,9 @@ pub(crate) fn parse_stick_table(
     let mut key_type: Option<String> = None;
     let mut key_len = None;
     let mut size = 0usize;
-    let mut expire = Duration::from_secs(300);
+    // `HAProxy` leaves `t->expire` at 0 when `expire` is absent, and `!t->expire` means the
+    // entries never expire (it shows `exp=0` and keeps them); 0 here matches that default.
+    let mut expire = Duration::ZERO;
     let mut store_fields = Vec::new();
 
     let mut i = 1;
