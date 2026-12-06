@@ -180,19 +180,30 @@ fn unix_proxy_socket_opts(child: &Child) -> Option<(usize, usize, usize)> {
     None
 }
 
-/// Poll for the accepted UNIX-domain socket for up to two seconds.
-fn wait_unix_socket_opts(child: &Child) -> (usize, usize, usize) {
+/// Poll for the accepted UNIX-domain socket to reach `expected` options for up to two seconds
+/// (the proxy applies `setsockopt` after `accept()`, so an early poll can observe the kernel
+/// defaults).
+fn wait_unix_socket_opts(child: &Child, expected: (usize, usize, usize)) -> (usize, usize, usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut last = None;
     loop {
         if let Some(opts) = unix_proxy_socket_opts(child) {
-            return opts;
+            if opts == expected {
+                return opts;
+            }
+            last = Some(opts);
         }
         if Instant::now() > deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("no accepted UNIX socket found");
+    match last {
+        Some(opts) => {
+            panic!("accepted UNIX socket options stayed {opts:?}, expected {expected:?}");
+        }
+        None => panic!("no accepted UNIX socket found (expected {expected:?})"),
+    }
 }
 
 /// A keep-alive origin: reads one request, answers `200`, and keeps the connection open until the
@@ -255,17 +266,23 @@ fn request(fe: SocketAddr) -> TcpStream {
     s
 }
 
-fn start(cfg: &str, first: SocketAddr) -> (Child, NamedTempFile) {
+fn start(cfg: &str, first: SocketAddr) -> (common::Alcyon, NamedTempFile) {
     let mut f = NamedTempFile::new().expect("tmp");
     f.write_all(cfg.as_bytes()).expect("write cfg");
-    let child = Command::new(bin())
-        .arg("-f")
-        .arg(f.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn");
-    assert!(common::wait_listening(first), "never listened on {first} with:\n{cfg}");
+    let err_file = NamedTempFile::new().expect("stderr tmp");
+    let child = common::Alcyon(
+        Command::new(bin())
+            .arg("-f")
+            .arg(f.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(err_file.reopen().expect("reopen stderr")))
+            .spawn()
+            .expect("spawn"),
+    );
+    if !common::wait_listening(first) {
+        let stderr = std::fs::read_to_string(err_file.path()).unwrap_or_default();
+        panic!("never listened on {first} with:\n{cfg}\nstderr:\n{stderr}");
+    }
     (child, f)
 }
 
@@ -474,9 +491,10 @@ fn unix_bind_applies_buffers_but_not_notsent_lowat() {
     let (mut child, _f) = start(&cfg, f1);
     // Connect to the unix bind and keep it open (no request, so no server connection).
     let cli = UnixStream::connect(&unix).expect("connect unix");
+    let expected = (100_000, 80_000, 0);
     assert_eq!(
-        wait_unix_socket_opts(&child),
-        (100000, 80000, 0),
+        wait_unix_socket_opts(&child, expected),
+        expected,
         "accepted unix socket: buffers set, TCP_NOTSENT_LOWAT not set (IPv4/IPv6 only)"
     );
     drop(cli); // before the soft stop, as above
