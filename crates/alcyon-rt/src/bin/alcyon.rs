@@ -772,12 +772,31 @@ fn main() {
         alcyon_rt::startup_line!(quiet, "[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
     }
 
+    // A `tcp-request`/`tcp-response` condition that can never match in this rule set: `HAProxy`
+    // warns from `tcp_parse_tcp_req`/`tcp_parse_tcp_rep` while it reads the rule, so its message
+    // goes out with the load ones, in the order of the lines, and `zero-warning` refuses it.
+    let cond_msgs: Vec<alcyon_config::ast::global::LoadWarning> = alcyon_rt::cond_warnings(&config)
+        .into_iter()
+        .map(|(line, text)| alcyon_config::ast::global::LoadWarning {
+            line: line as usize,
+            text,
+            style: alcyon_config::ast::global::WarnStyle::Spaced,
+            alert: false,
+        })
+        .collect();
+
     // 5-ter. What the keywords printed while they were parsed and went on (a second `user`,
     //     a `uid` that is not a number, `cookie` in a frontend), in the order of the lines,
     //     each in the frame HAProxy gives it; then what it finds once everything is read
     //     (no `bind`, missing timeouts).
     let mut load_msgs: Vec<&alcyon_config::ast::global::LoadWarning> =
-        config.global.iter().flat_map(|g| &g.load_warnings).chain(&config.proxy_warnings).collect();
+        config
+            .global
+            .iter()
+            .flat_map(|g| &g.load_warnings)
+            .chain(&config.proxy_warnings)
+            .chain(cond_msgs.iter())
+            .collect();
     load_msgs.sort_by_key(|w| w.line);
     let mut warned = config.directive_messages.iter().any(|m| m.warning);
     for w in load_msgs {
@@ -814,8 +833,11 @@ fn main() {
     // 5a. Every rule action's expression must name fetches and converters that exist.
     //     `HAProxy` refuses the configuration otherwise; checked here so that `-c` reports
     //     it and a start fails before anything is daemonized, signalled or bound.
-    if let Err(e) = alcyon_rt::rule_exprs::validate_config(&config) {
-        config_failed(&config_starts, None, &e);
+    //     A refusal of a `tcp-*` rule carries the line the rule is on, and `HAProxy` puts the
+    //     file and the line in front of it ("parsing [t.cfg:10] : ...").
+    if let Err(e) = alcyon_rt::rule_exprs::validate_config_line(&config) {
+        let at = if e.line == 0 { None } else { Some(e.line as usize) };
+        config_failed(&config_starts, at, &e.text);
     }
 
     // 5a-bis. `default_backend`, `use_backend` and `track-sc` tables that name nothing: what
