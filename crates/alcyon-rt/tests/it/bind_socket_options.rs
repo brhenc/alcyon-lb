@@ -49,17 +49,46 @@ struct SocketOpts {
     bindtodevice: String,
 }
 
+/// Result of inspecting all listening sockets on `port` in `child`, plus diagnostic info
+/// for any skipped fds and child state if none are found.
+struct InspectResult {
+    opts: Vec<SocketOpts>,
+    seen_ports: Vec<u16>,
+    skipped: Vec<String>,
+}
+
 /// All listening sockets (one per thread, `SO_REUSEPORT`) on `port`, their options.
-fn listening_socket_opts(child: &Child, port: u16) -> Vec<SocketOpts> {
+fn listening_socket_opts(child: &Child, port: u16) -> InspectResult {
+    let mut skipped = Vec::new();
+    let mut seen_ports = Vec::new();
     let pid = child.id() as i32;
-    let pidfd = rustix::process::pidfd_open(
+    let pidfd = match rustix::process::pidfd_open(
         rustix::process::Pid::from_raw(pid).expect("pid"),
         rustix::process::PidfdFlags::empty(),
-    )
-    .expect("pidfd_open");
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            skipped.push(format!("pidfd_open({pid}): {e}"));
+            return InspectResult { opts: Vec::new(), seen_ports, skipped };
+        }
+    };
     let dir = format!("/proc/{}/fd", child.id());
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) => {
+            skipped.push(format!("read_dir({dir}): {e}"));
+            return InspectResult { opts: Vec::new(), seen_ports, skipped };
+        }
+    };
     let mut opts = Vec::new();
-    for entry in std::fs::read_dir(&dir).expect("read_dir /proc/fd").flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                skipped.push(format!("read_dir entry: {e}"));
+                continue;
+            }
+        };
         let name = entry.file_name().to_string_lossy().to_string();
         let rawfd: i32 = match name.parse() {
             Ok(n) => n,
@@ -67,7 +96,10 @@ fn listening_socket_opts(child: &Child, port: u16) -> Vec<SocketOpts> {
         };
         let link = match std::fs::read_link(format!("{dir}/{name}")) {
             Ok(l) => l,
-            Err(_) => continue,
+            Err(e) => {
+                skipped.push(format!("fd {rawfd} read_link: {e}"));
+                continue;
+            }
         };
         if !link.to_string_lossy().starts_with("socket:") {
             continue;
@@ -78,18 +110,28 @@ fn listening_socket_opts(child: &Child, port: u16) -> Vec<SocketOpts> {
             rustix::process::PidfdGetfdFlags::empty(),
         ) {
             Ok(d) => d,
-            Err(_) => continue,
+            Err(e) => {
+                skipped.push(format!("fd {rawfd} pidfd_getfd: {e}"));
+                continue;
+            }
         };
         // The listening socket has no peer (`getpeername` fails with `ENOTCONN`).
         if rustix::net::getpeername(&dup).is_ok() {
             continue;
         }
-        let Some(addr) = rustix::net::getsockname(&dup).ok() else {
-            continue;
+        let addr = match rustix::net::getsockname(&dup) {
+            Ok(a) => a,
+            Err(e) => {
+                skipped.push(format!("fd {rawfd} getsockname: {e}"));
+                continue;
+            }
         };
         let Some(local_addr) = to_addr(addr) else {
             continue;
         };
+        if !seen_ports.contains(&local_addr.port()) {
+            seen_ports.push(local_addr.port());
+        }
         if local_addr.port() != port {
             continue;
         }
@@ -112,7 +154,8 @@ fn listening_socket_opts(child: &Child, port: u16) -> Vec<SocketOpts> {
             bindtodevice: alcyon_mmsg::get_bindtodevice(raw).unwrap_or_default(),
         });
     }
-    opts
+    seen_ports.sort_unstable();
+    InspectResult { opts, seen_ports, skipped }
 }
 
 /// A started proxy with the given configuration, keeping its temp files alive.
@@ -186,6 +229,12 @@ impl Proxy {
     }
 }
 
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// A small origin that answers `200 OK` for any request on `port`.
 struct Origin {
     port: u16,
@@ -224,7 +273,7 @@ fn request(fe: SocketAddr) -> String {
 
 /// Assert every listening socket on `port` carries the expected options.
 fn assert_opts(
-    opts: &[SocketOpts],
+    proxy: &mut Proxy,
     port: u16,
     defer_accept: i32,
     tfo: i32,
@@ -232,8 +281,21 @@ fn assert_opts(
     freebind: i32,
     bindtodevice: &str,
 ) {
-    assert!(!opts.is_empty(), "no listening socket on port {port}");
-    for o in opts {
+    let res = listening_socket_opts(&proxy.child, port);
+    if res.opts.is_empty() {
+        let alive = match proxy.child.try_wait() {
+            Ok(None) => "alive".to_string(),
+            Ok(Some(st)) => format!("exited({st})"),
+            Err(e) => format!("try_wait err({e})"),
+        };
+        panic!(
+            "no listening socket on port {port} (child={alive}, seen_ports={:?}, skipped={:?}, stderr={:?})",
+            res.seen_ports,
+            res.skipped,
+            proxy.stderr()
+        );
+    }
+    for o in &res.opts {
         assert_eq!(o.defer_accept, defer_accept, "port {port} TCP_DEFER_ACCEPT");
         assert_eq!(o.tfo, tfo, "port {port} TCP_FASTOPEN");
         assert_eq!(o.transparent, transparent, "port {port} IP_TRANSPARENT");
@@ -288,21 +350,23 @@ backend b
 "
     );
     let mut proxy = Proxy::start(&config);
-    assert!(
-        common::wait_listening(format!("127.0.0.1:{p1}").parse().unwrap()),
-        "never listened on p1 with:\n{config}"
-    );
+    for p in [p1, p2, p3, p4, p5, p6, p7, p8, p9] {
+        assert!(
+            common::wait_listening(format!("127.0.0.1:{p}").parse().unwrap()),
+            "never listened on 127.0.0.1:{p} with:\n{config}"
+        );
+    }
 
     // Table of expected options, as measured on the oracle (an ordinary user).
-    assert_opts(&listening_socket_opts(&proxy.child, p1), p1, 1, 0, 0, 0, "");
-    assert_opts(&listening_socket_opts(&proxy.child, p2), p2, 0, 4096, 0, 0, "");
-    assert_opts(&listening_socket_opts(&proxy.child, p3), p3, 0, 0, 0, 0, "");
-    assert_opts(&listening_socket_opts(&proxy.child, p4), p4, 0, 0, 0, 0, "lo");
-    assert_opts(&listening_socket_opts(&proxy.child, p5), p5, 0, 100, 0, 0, "");
-    assert_opts(&listening_socket_opts(&proxy.child, p6), p6, 0, 0, 0, 1, "");
-    assert_opts(&listening_socket_opts(&proxy.child, p7), p7, 1, 4096, 0, 0, "lo");
-    assert_opts(&listening_socket_opts(&proxy.child, p8), p8, 0, 50, 0, 0, "");
-    assert_opts(&listening_socket_opts(&proxy.child, p9), p9, 1, 0, 0, 0, "");
+    assert_opts(&mut proxy, p1, 1, 0, 0, 0, "");
+    assert_opts(&mut proxy, p2, 0, 4096, 0, 0, "");
+    assert_opts(&mut proxy, p3, 0, 0, 0, 0, "");
+    assert_opts(&mut proxy, p4, 0, 0, 0, 0, "lo");
+    assert_opts(&mut proxy, p5, 0, 100, 0, 0, "");
+    assert_opts(&mut proxy, p6, 0, 0, 0, 1, "");
+    assert_opts(&mut proxy, p7, 1, 4096, 0, 0, "lo");
+    assert_opts(&mut proxy, p8, 0, 50, 0, 0, "");
+    assert_opts(&mut proxy, p9, 1, 0, 0, 0, "");
 
     // Every bind serves: one request through each, expecting a 200.
     for p in [p1, p2, p3, p4, p5, p6, p7, p8, p9] {
@@ -424,8 +488,7 @@ backend b
         common::wait_listening(format!("[::1]:{p}").parse().unwrap()),
         "never listened on [::1]:{p} with:\n{config}"
     );
-    let opts = listening_socket_opts(&proxy.child, p);
-    assert_opts(&opts, p, 0, 4096, 0, 1, "");
+    assert_opts(&mut proxy, p, 0, 4096, 0, 1, "");
     let resp = request(format!("[::1]:{p}").parse().unwrap());
     assert!(resp.contains("200"), "no 200 on IPv6 bind: {resp}");
     proxy.stop();
@@ -472,16 +535,23 @@ backend b
 "
     );
     let mut proxy = Proxy::start(&config);
-    assert!(
-        common::wait_listening(format!("127.0.0.1:{p1}").parse().unwrap()),
-        "never listened on 127.0.0.1:{p1} with:\n{config}"
-    );
+    for addr in [
+        format!("127.0.0.1:{p1}"),
+        format!("[::1]:{p2}"),
+        format!("127.0.0.1:{p3}"),
+        format!("127.0.0.1:{p4}"),
+    ] {
+        assert!(
+            common::wait_listening(addr.parse().unwrap()),
+            "never listened on {addr} with:\n{config}"
+        );
+    }
     // Address list: both the IPv4 and the IPv6 socket carry `tfo` (backlog); no transparent.
-    assert_opts(&listening_socket_opts(&proxy.child, p1), p1, 0, 4096, 0, 0, "");
-    assert_opts(&listening_socket_opts(&proxy.child, p2), p2, 0, 4096, 0, 0, "");
+    assert_opts(&mut proxy, p1, 0, 4096, 0, 0, "");
+    assert_opts(&mut proxy, p2, 0, 4096, 0, 0, "");
     // Port range: every port in the range carries `transparent` (=> freebind as non-root).
-    assert_opts(&listening_socket_opts(&proxy.child, p3), p3, 0, 0, 0, 1, "");
-    assert_opts(&listening_socket_opts(&proxy.child, p4), p4, 0, 0, 0, 1, "");
+    assert_opts(&mut proxy, p3, 0, 0, 0, 1, "");
+    assert_opts(&mut proxy, p4, 0, 0, 0, 1, "");
     let resp = request(format!("127.0.0.1:{p1}").parse().unwrap());
     assert!(resp.contains("200"), "no 200: {resp}");
     proxy.stop();
@@ -516,7 +586,7 @@ backend b
         "never listened on 127.0.0.1:{p1} with:\n{config}"
     );
     // Baseline: `tfo` with the default backlog.
-    assert_opts(&listening_socket_opts(&proxy.child, p1), p1, 0, 4096, 0, 0, "");
+    assert_opts(&mut proxy, p1, 0, 4096, 0, 0, "");
 
     // `disable frontend f` pauses the listener; confirm it reports PAUSED.
     let _ = proxy.cli("disable frontend f");
@@ -534,7 +604,7 @@ backend b
         !stat.contains("PAUSED"),
         "frontend still paused after 'enable frontend f'; show stat:\n{stat}"
     );
-    assert_opts(&listening_socket_opts(&proxy.child, p1), p1, 0, 4096, 0, 0, "");
+    assert_opts(&mut proxy, p1, 0, 4096, 0, 0, "");
     let resp = request(format!("127.0.0.1:{p1}").parse().unwrap());
     assert!(resp.contains("200"), "no 200 after enable: {resp}");
     proxy.stop();
@@ -568,7 +638,7 @@ backend b
     );
     // `tfo` uses the effective backlog; with no bind-level backlog it is inherited from
     // `defaults` (`backlog 500`), so `TCP_FASTOPEN` is 500.
-    assert_opts(&listening_socket_opts(&proxy.child, p1), p1, 0, 500, 0, 0, "");
+    assert_opts(&mut proxy, p1, 0, 500, 0, 0, "");
     let resp = request(format!("127.0.0.1:{p1}").parse().unwrap());
     assert!(resp.contains("200"), "no 200: {resp}");
     proxy.stop();
