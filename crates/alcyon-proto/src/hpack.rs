@@ -1020,6 +1020,15 @@ impl HpackDecoder {
         }
     }
 
+    /// Sets the table size this side advertises in its `SETTINGS_HEADER_TABLE_SIZE`: the
+    /// table's size from the start, which the peer may fill without a size update (RFC 7541
+    /// section 4.2; HAProxy allocates its decoder table at `tune.h2.header-table-size`), and
+    /// the ceiling for size updates. For a connection's setup, before any header block.
+    pub fn set_advertised_table_size(&mut self, max_size: usize) {
+        self.max_allowed_table_size = max_size;
+        self.dynamic_table.set_max_size(max_size);
+    }
+
     /// Decodes an HPACK-encoded header block into a list of [`HeaderField`]s.
     ///
     /// # Errors

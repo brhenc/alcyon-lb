@@ -1044,6 +1044,56 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        // `h2_parse_header_table_size` (mux_h2.c): a size between 4096 and 65536. The HPACK
+        // dynamic table the frontend advertises and that its decoder accepts.
+        "tune.h2.header-table-size" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let v = c_atoi(tokens.get(1).map_or("", |t| t.text.as_str()));
+            if v < 4096 || v > 65536 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a numeric value between 4096 and 65536.")));
+            }
+            // `c_atoi` is an `int` (i32) value, so past the range check `v` fits in a `u32`.
+            global.h2_header_table_size = Some(v as u32);
+            Ok(())
+        }
+        // `h2_parse_initial_window_size` (mux_h2.c): a non-negative number (a 0 is "unset",
+        // the default 16384 applies). The frontend value wins over the common one.
+        "tune.h2.initial-window-size" | "tune.h2.fe.initial-window-size" => {
+            let name = kw.text.as_str();
+            let fe = name == "tune.h2.fe.initial-window-size";
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let v = c_atoi(tokens.get(1).map_or("", |t| t.text.as_str()));
+            if v < 0 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
+            }
+            // `c_atoi` is an `int` (i32) value, so past the check `v` fits in a `u32`.
+            if fe {
+                global.h2_fe_initial_window_size = Some(v as u32);
+            } else {
+                global.h2_initial_window_size = Some(v as u32);
+            }
+            Ok(())
+        }
+        // `h2_parse_max_frame_size` (mux_h2.c): a size between 16384 and 16777215. Advertised
+        // capped at `tune.bufsize` (`engine.rs` `global_h2_flood_config.max_frame_size`).
+        "tune.h2.max-frame-size" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let v = c_atoi(tokens.get(1).map_or("", |t| t.text.as_str()));
+            if v < 16384 || v > 16777215 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a numeric value between 16384 and 16777215.")));
+            }
+            // `c_atoi` is an `int` (i32) value, so past the range check `v` fits in a `u32`.
+            global.h2_max_frame_size = Some(v as u32);
+            Ok(())
+        }
         // `h2_parse_rxbuf` (mux_h2.c): a size. The budget of what a frontend connection holds
         // for its streams (`engine.rs` `global_h2_flood_config.rxbuf`, `H2MuxContext::rx_budget`).
         "tune.h2.fe.rxbuf" => {

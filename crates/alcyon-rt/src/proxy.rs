@@ -1399,7 +1399,11 @@ pub struct TcpSession {
     /// The session's part in an HTTP/2 connection (T280): the owner of the connection, with
     /// its streams' entries, or one of those streams. Boxed, as most sessions are neither.
     pub h2_role: Option<Box<H2Role>>,
-    pub h2_flood_config: alcyon_proto::H2FloodConfig,
+    /// Shared by value from the engine's `global_h2_flood_config` (`Arc`), so this stays an 8-byte
+    /// `Option<Arc<..>>` instead of copying the whole config by value (which would grow the
+    /// per-connection `TcpSession` past its size bound). `None` in the constructor; the engine sets
+    /// it when it admits a connection.
+    pub h2_flood_config: Option<Arc<alcyon_proto::H2FloodConfig>>,
     /// The HTTP/1 glitches seen on the client connection's request heads (an `accept-unsafe`
     /// violation let through): `tune.h1.fe.glitches-threshold` counts these, and `fc_glitches`
     /// reads them. `0` while the option is off, or none seen yet. `u16`: the counter is killed at
@@ -1867,7 +1871,6 @@ impl TcpSession {
         c.fc_dst = owner.fc_dst;
         c.bufsize = owner.bufsize;
         c.maxrewrite = owner.maxrewrite;
-        c.h2_flood_config = owner.h2_flood_config;
         c.accept_unsafe_request = owner.accept_unsafe_request;
         c.flags.set(owner.flags.0 & INHERIT_CONN_FLAGS);
         c.h2_child_init(owner, owner_ref, stream);
@@ -2384,7 +2387,7 @@ impl TcpSession {
             h2_ctx: None,
             h2_idle_start: now,
             h2_role: None,
-            h2_flood_config: alcyon_proto::H2FloodConfig::default(),
+            h2_flood_config: None,
             h1_glitches: 0,
             h1_fe_glitches_threshold: 0,
         };
@@ -4189,7 +4192,23 @@ impl TcpSession {
                     // streams are created from it and clone the owner log.
                     self.strm.log.first_byte_now();
                     let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
-                    h2.flood_config = self.h2_flood_config;
+                    // The global H2 tunables are fixed at load and shared through the engine's
+                    // `Arc`; the engine set `self.h2_flood_config` when it admitted this
+                    // connection. A session built without the engine (unit tests) falls back to
+                    // the defaults, as the by-value field used to. `H2FloodConfig` is `Copy`, so
+                    // this reads the value with no allocation.
+                    let flood = match self.h2_flood_config.as_ref() {
+                        Some(a) => a.as_ref().clone(),
+                        None => alcyon_proto::H2FloodConfig::default(),
+                    };
+                    h2.flood_config = flood;
+                    // The global H2 tunables, fixed at load, reach the frontend's SETTINGS
+                    // frame and the HPACK decoder here (the peer SETTINGS at parse time still
+                    // apply to the encoder).
+                    h2.local_initial_window = flood.initial_window_size as i32;
+                    h2.local_max_frame_size = flood.max_frame_size;
+                    h2.header_table_size = flood.header_table_size;
+                    h2.decoder.set_advertised_table_size(flood.header_table_size as usize);
                     h2.relaxed_path = self.accept_unsafe_request;
                     // The global `h2-workaround-bogus-websocket-clients` is fixed at load
                     // (`crate::engine::h2_workaround_bogus_websocket_clients`); when set, the
@@ -4200,7 +4219,7 @@ impl TcpSession {
                     h2.take_rx_head = Buf::take_rx_head;
                     // An extended CONNECT to a websocket gets the key an HTTP/2 client does not send.
                     h2.ws_key = crate::websocket::fresh_key;
-                    if let Some(m) = self.h2_flood_config.max_concurrent_streams {
+                    if let Some(m) = flood.max_concurrent_streams {
                         h2.max_concurrent_streams = m;
                     }
                     let to_parse = self.req.readable().to_vec();

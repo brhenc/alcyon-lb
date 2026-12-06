@@ -25,7 +25,7 @@ use crate::h2::{
     DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN, H2_CONN_PREFACE,
     MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
-use crate::hpack::{DecodedFields, HpackDecoder, HpackEncoder};
+use crate::hpack::{DecodedFields, DEFAULT_DYNAMIC_TABLE_MAX_SIZE, HpackDecoder, HpackEncoder};
 use crate::h2::TextHead;
 use crate::htx::{HeaderField, HttpVersion, Htx, HtxBlock, RxHead};
 use crate::mux::{mux_flags, Mux, MuxFlags, MuxOps, ShutMode};
@@ -453,7 +453,7 @@ impl H2StreamCtx {
 }
 
 /// Configuration for HTTP/2 flood mitigation knobs matching HAProxy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct H2FloodConfig {
     /// Caps total streams per connection (`tune.h2.fe.max-total-streams`). Default: 0 (unlimited).
     pub max_total_streams: usize,
@@ -466,6 +466,30 @@ pub struct H2FloodConfig {
     /// The connection's receive budget in bytes (`tune.h2.fe.rxbuf`); 0 is the default, one
     /// buffer per allowed stream ([`H2MuxContext::rx_budget`]).
     pub rxbuf: usize,
+    /// The HPACK dynamic table size announced in `SETTINGS` and accepted by the decoder
+    /// (`tune.h2.header-table-size`). Default: 4096 (the protocol default).
+    pub header_table_size: u32,
+    /// The initial window size announced by the frontend (`tune.h2.{,fe.}initial-window-size`);
+    /// the frontend value wins over the common one. Default: 16384.
+    pub initial_window_size: u32,
+    /// The maximum frame size announced in `SETTINGS` (`tune.h2.max-frame-size`), capped at
+    /// `tune.bufsize`. Default: 16384 (the protocol default; Alcyon does not change the
+    /// announcement with `tune.bufsize`).
+    pub max_frame_size: u32,
+}
+
+impl Default for H2FloodConfig {
+    fn default() -> Self {
+        Self {
+            max_total_streams: 0,
+            glitches_threshold: 0,
+            max_concurrent_streams: None,
+            rxbuf: 0,
+            header_table_size: 4096,
+            initial_window_size: 16384,
+            max_frame_size: 16384,
+        }
+    }
 }
 
 /// HTTP/2 Connection Context.
@@ -487,7 +511,16 @@ pub struct H2MuxContext {
     /// advertised (`SETTINGS_MAX_CONCURRENT_STREAMS`); on a client connection ours, as the
     /// server's SETTINGS say.
     pub max_concurrent_streams: u32,
+    /// The maximum frame size this connection sends: the peer's `SETTINGS_MAX_FRAME_SIZE`,
+    /// which starts at the protocol default (16384) and is updated by the peer's SETTINGS.
     pub max_frame_size: u32,
+    /// The maximum frame size the frontend advertises in `SETTINGS` and accepts from the
+    /// peer (`tune.h2.max-frame-size`, capped at `tune.bufsize`); default 16384 (the protocol
+    /// default, and the same as `max_frame_size` until the peer's SETTINGS say otherwise).
+    pub local_max_frame_size: u32,
+    /// The HPACK dynamic table size the frontend announces and the decoder accepts
+    /// (`tune.h2.header-table-size`); default 4096.
+    pub header_table_size: u32,
     pub last_client_stream_id: u32,
     pub last_server_stream_id: u32,
     pub settings_ack_received: bool,
@@ -617,6 +650,8 @@ impl H2MuxContext {
             local_initial_window: if is_server { LOCAL_INITIAL_WINDOW } else { DEFAULT_INITIAL_WINDOW_SIZE },
             max_concurrent_streams: 100,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            local_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            header_table_size: DEFAULT_DYNAMIC_TABLE_MAX_SIZE as u32,
             last_client_stream_id: 0,
             last_server_stream_id: 0,
             settings_ack_received: false,
@@ -1266,18 +1301,26 @@ impl Mux for MuxH2 {
 
             // Server immediately replies with its own initial SETTINGS frame, as
             // `h2c_send_settings` writes it (measured on 3.5-dev8: 8=1, 4=16384, 3=100):
-            // extended CONNECT (RFC 8441), the initial window when it is not the protocol's
-            // default, the stream limit. A limit of 0 is not advertised (HAProxy sends no
-            // MAX_CONCURRENT_STREAMS then), yet every stream is refused.
-            let mut settings = Vec::with_capacity(3);
+            // extended CONNECT (RFC 8441), the header table size when it is not the protocol's
+            // default, the initial window when it is not the protocol's default, the stream
+            // limit, then the frame size when it is not the protocol's default. A limit of 0
+            // is not advertised (HAProxy sends no MAX_CONCURRENT_STREAMS then), yet every
+            // stream is refused.
+            let mut settings = Vec::with_capacity(5);
             if ctx.enable_connect_protocol {
                 settings.push((SettingsParameter::EnableConnectProtocol, 1));
+            }
+            if ctx.header_table_size != DEFAULT_DYNAMIC_TABLE_MAX_SIZE as u32 {
+                settings.push((SettingsParameter::HeaderTableSize, ctx.header_table_size));
             }
             if ctx.local_initial_window != DEFAULT_INITIAL_WINDOW_SIZE {
                 settings.push((SettingsParameter::InitialWindowSize, ctx.local_initial_window as u32));
             }
             if ctx.max_concurrent_streams > 0 {
                 settings.push((SettingsParameter::MaxConcurrentStreams, ctx.max_concurrent_streams));
+            }
+            if ctx.local_max_frame_size != DEFAULT_MAX_FRAME_SIZE {
+                settings.push((SettingsParameter::MaxFrameSize, ctx.local_max_frame_size));
             }
             let server_settings = Frame::Settings {
                 flags: 0,
@@ -1299,10 +1342,11 @@ impl Mux for MuxH2 {
             }
             let slice = &ctx.rx_buf[consumed..];
             let header = FrameHeader::decode(slice)?;
-            if header.length > DEFAULT_MAX_FRAME_SIZE {
-                // Longer than the SETTINGS_MAX_FRAME_SIZE we advertise (we send none, so the
-                // default 16384): refused on its header, before the payload is buffered
-                // (RFC 9113 section 4.2; HAProxy: GOAWAY FRAME_SIZE_ERROR, last stream processed).
+            if header.length > ctx.local_max_frame_size {
+                // Longer than the SETTINGS_MAX_FRAME_SIZE we advertise (the protocol default
+                // 16384 unless `tune.h2.max-frame-size` raises it): refused on its header,
+                // before the payload is buffered (RFC 9113 section 4.2; HAProxy: GOAWAY
+                // FRAME_SIZE_ERROR, last stream processed).
                 ctx.send_goaway(ctx.last_client_stream_id, H2Error::FrameSizeError, b"frame too large");
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP/2 frame larger than max frame size"));
             }

@@ -534,6 +534,16 @@ pub struct GlobalSection {
     pub h2_max_total_streams: Option<usize>,
     /// Glitches threshold before graceful GOAWAY and hard close (`tune.h2.fe.glitches-threshold`). Default: 0 (disabled).
     pub h2_glitches_threshold: Option<usize>,
+    /// `tune.h2.header-table-size`: the HPACK dynamic table size (4096..=65536). Default: 4096.
+    pub h2_header_table_size: Option<u32>,
+    /// `tune.h2.initial-window-size`: the common initial window size (default: 16384).
+    pub h2_initial_window_size: Option<u32>,
+    /// `tune.h2.fe.initial-window-size`: the frontend's initial window size, over the common one.
+    pub h2_fe_initial_window_size: Option<u32>,
+    /// `tune.h2.max-frame-size`: the advertised maximum frame size (16384..=16777215),
+    /// advertised capped at `tune.bufsize`. Default: 16384 (the protocol default; Alcyon does not
+    /// change the announcement with `tune.bufsize`).
+    pub h2_max_frame_size: Option<u32>,
     /// Which HTTP/2 decoding errors get a log line (`tune.h2.log-errors`): `None` (unset,
     /// the default is `stream`), `connection` (only the connection errors), `none` (no error).
     pub h2_log_errors: Option<H2LogErrors>,

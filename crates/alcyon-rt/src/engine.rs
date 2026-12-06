@@ -3080,8 +3080,10 @@ pub struct Engine {
     /// being polled level-triggered. `u32::MAX` is no limit (`-1`, and the default:
     /// `docs/differences.md`).
     maxaccept: u32,
-    /// Global HTTP/2 flood mitigation configuration.
-    pub global_h2_flood_config: alcyon_proto::H2FloodConfig,
+    /// Global HTTP/2 flood mitigation configuration. Shared by every session it serves, so it is
+    /// an `Arc` (built once at load) rather than copied by value into the per-connection
+    /// `TcpSession`, which would grow it past its size bound.
+    pub global_h2_flood_config: Arc<alcyon_proto::H2FloodConfig>,
     /// HTTP/1 frontend glitches threshold (`tune.h1.fe.glitches-threshold`), fixed at load;
     /// `0` means no limit.
     pub global_h1_fe_glitches_threshold: u16,
@@ -7705,7 +7707,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 .and_then(|g| g.maxaccept)
                 .filter(|&n| n > 0)
                 .map_or(u32::MAX, |n| n.unsigned_abs()),
-            global_h2_flood_config: alcyon_proto::H2FloodConfig {
+            global_h2_flood_config: Arc::new(alcyon_proto::H2FloodConfig {
                 // HAProxy's `h2c_max_concurrent_streams`: the frontend value when not 0,
                 // else the global one (default 100, and 0 when set to 0).
                 max_concurrent_streams: config.global.as_ref().and_then(|g| {
@@ -7722,7 +7724,25 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     .and_then(|g| g.h2_glitches_threshold)
                     .unwrap_or(0),
                 rxbuf: config.global.as_ref().and_then(|g| g.h2_fe_rxbuf).unwrap_or(0),
-            },
+                // `tune.h2.header-table-size`: default 4096 (the protocol default).
+                header_table_size: config.global.as_ref().and_then(|g| g.h2_header_table_size).unwrap_or(4096),
+                // `tune.h2.{,fe.}initial-window-size`: the frontend value wins over the common one; a 0
+                // value is "unset" (HAProxy's `init_h2` also defaults the common one to 16384).
+                initial_window_size: config
+                    .global
+                    .as_ref()
+                    .and_then(|g| {
+                        g.h2_fe_initial_window_size.filter(|&v| v != 0).or(g.h2_initial_window_size.filter(|&v| v != 0))
+                    })
+                    .unwrap_or(16384),
+                // `tune.h2.max-frame-size`: advertised capped at `tune.bufsize`; unset advertises
+                // the protocol default (16384), not `tune.bufsize` (Alcyon does not change its
+                // SETTINGS with `tune.bufsize`).
+                max_frame_size: match config.global.as_ref().and_then(|g| g.h2_max_frame_size) {
+                    Some(v) => v.min(bufsize as u32),
+                    None => 16384,
+                },
+            }),
             global_h1_fe_glitches_threshold: config
                 .global
                 .as_ref()
@@ -8308,7 +8328,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 };
                 let raw_fd = ql.raw_fd();
                 let (proxies, now) = (&self.proxies, self.now);
-                let (bufsize, maxrewrite, flood, h1_glitch_threshold) = (self.global_bufsize, self.global_maxrewrite, self.global_h2_flood_config, self.global_h1_fe_glitches_threshold);
+                let (bufsize, maxrewrite, flood, h1_glitch_threshold) = (self.global_bufsize, self.global_maxrewrite, Arc::clone(&self.global_h2_flood_config), self.global_h1_fe_glitches_threshold);
                 let lb_snap = &mut self.lb_snap;
                 // Refused by a rule, no mux context, or no session: one way out, which gives the
                 // tracked slots back and closes the connection.
@@ -11451,7 +11471,7 @@ fn register_new_session(
         tracked_sc,
         engine.global_bufsize,
         engine.global_maxrewrite,
-        engine.global_h2_flood_config,
+        Arc::clone(&engine.global_h2_flood_config),
         engine.global_h1_fe_glitches_threshold,
         expect_proxy,
         expect_cip,
@@ -11921,7 +11941,7 @@ fn init_client_session(
     tracked_sc: [Option<(usize, StickKey)>; 3],
     global_bufsize: usize,
     global_maxrewrite: usize,
-    global_h2_flood_config: alcyon_proto::H2FloodConfig,
+    global_h2_flood_config: Arc<alcyon_proto::H2FloodConfig>,
     global_h1_fe_glitches_threshold: u16,
     expect_proxy: bool,
     expect_cip: bool,
@@ -11961,7 +11981,7 @@ fn init_client_session(
     sess.so_name = so_name;
     sess.flags.set_to(sess_flags::CLI_UNIX, is_unix);
     sess.tracked_sc = tracked_sc;
-    sess.h2_flood_config = global_h2_flood_config;
+    sess.h2_flood_config = Some(global_h2_flood_config);
     sess.h1_fe_glitches_threshold = global_h1_fe_glitches_threshold;
     let fe = &proxies[proxy_idx];
     sess.accept_unsafe_request = fe.stats_config.accept_unsafe_request;
