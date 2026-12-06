@@ -259,7 +259,29 @@ stage_tripwire() {
 
 stage_harness-tests() {
   # The gate's verdicts come from harness/*.py; their tests ran only when someone remembered
-  # (T254 found test_covercheck.py half-skipped). A few seconds.
+  # (T254 found test_covercheck.py half-skipped). When running on a branch (or with an explicit
+  # base ref) that has not touched harness/, tools/measure/, tools/findings.py, or the findings
+  # ledgers, skip unless --only harness-tests was requested explicitly.
+  if [ "$MODE" != only ]; then
+    local hbase=${ALCYON_COVERCHECK_BASE:-${ALCYON_MEASURE_REF:-}}
+    if [ -z "$hbase" ] && git rev-parse --verify -q main >/dev/null 2>&1; then
+      local head_sha main_sha
+      head_sha=$(git rev-parse HEAD 2>/dev/null || true)
+      main_sha=$(git rev-parse main 2>/dev/null || true)
+      if [ -n "$head_sha" ] && [ "$head_sha" != "$main_sha" ]; then
+        hbase=$(git merge-base main HEAD 2>/dev/null || true)
+      fi
+    fi
+    if [ -n "$hbase" ] && git rev-parse --verify -q "$hbase^{commit}" >/dev/null 2>&1; then
+      local hpaths=(harness tools/measure tools/findings.py data/findings.csv data/verification_runs.csv)
+      if git diff --quiet "$hbase" -- "${hpaths[@]}" && \
+         [ -z "$(git ls-files --others --exclude-standard -- "${hpaths[@]}")" ]; then
+        echo "skipped: no harness/measure/findings changes since ${hbase:0:8}"
+        note_skip "no harness/measure/findings changes since ${hbase:0:8}"
+        return 0
+      fi
+    fi
+  fi
   python3 -m unittest discover -s harness -p 'test_*.py' 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
   check "${PIPESTATUS[0]}" "harness tests"
   (cd tools/measure && python3 -m unittest test_measure 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"; exit "${PIPESTATUS[0]}")
