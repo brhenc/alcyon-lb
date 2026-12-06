@@ -248,3 +248,27 @@ fn l3_a_client_side_connection_fetch_is_refused() {
         "fetch method 'set-var(sess.a)' extracts information from 'client-side connection', none of which is available here",
     );
 }
+
+/// Every client-side connection fetch (`SMP_USE_L5CLI`) Alcyon knows. HAProxy 3.5-dev11
+/// refuses each of the 92 such fetches in `tcp-request connection` with "client-side
+/// connection" (measured 12-06); `fc_settings_streams_limit` is refused by Alcyon with its
+/// own "not implemented" text and is left out.
+const CLIENT_SIDE: &[&str] = &[
+    "ssl_c_ca_err", "ssl_c_err", "ssl_c_used", "ssl_c_verify", "ssl_fc", "ssl_fc_alpn", "ssl_fc_cipher",
+    "ssl_fc_cipherlist_bin", "ssl_fc_cipherlist_hex", "ssl_fc_cipherlist_str", "ssl_fc_cipherlist_xxh",
+    "ssl_fc_ecformats_bin", "ssl_fc_eclist_bin", "ssl_fc_err", "ssl_fc_err_str", "ssl_fc_extlist_bin",
+    "ssl_fc_is_resumed", "ssl_fc_protocol", "ssl_fc_protocol_hello_id", "ssl_fc_sigalgs_bin", "ssl_fc_sni",
+    "ssl_fc_supported_versions_bin", "ssl_f_der", "ssl_f_i_dn", "ssl_f_key_alg", "ssl_f_notafter",
+    "ssl_f_notbefore", "ssl_f_s_dn", "ssl_f_serial", "ssl_f_sha1", "ssl_f_sig_alg", "ssl_f_version",
+];
+
+#[test]
+fn l3_every_client_side_connection_fetch_is_refused() {
+    for f in CLIENT_SIDE {
+        assert_refused(
+            "L3",
+            &format!("tcp-request connection set-var(sess.a) {f}"),
+            "fetch method 'set-var(sess.a)' extracts information from 'client-side connection', none of which is available here",
+        );
+    }
+}

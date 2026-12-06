@@ -781,17 +781,40 @@ pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), S
     sections.iter().try_for_each(|s| s.check(config, registry))
 }
 
-/// The client-side connection fetches: `HAProxy`'s `tcp-request connection` refuses them
-/// (`SMP_VAL_FE_CON_ACC` carries none of them; `ssl_fc_*` is `SMP_USE_L5CLI`,
-/// `src/sample.c`). Measured on 3.5-dev11: `ssl_fc` refuses with "client-side connection".
+/// The client-side connection fetches (`SMP_USE_L5CLI`, `src/ssl_sample.c`, `src/connection.c`,
+/// `src/mux_*.c`): every one of the 92 is refused with "client-side connection" by
+/// `tcp-request connection` (`SMP_VAL_FE_CON_ACC` carries none of them) and by `tcp-check
+/// expect status-code` (measured on 3.5-dev11, 12-06). Names Alcyon does not implement yet are
+/// listed too, so a fetch added later is refused where `HAProxy` refuses it.
 #[must_use]
 pub fn client_side_connection_part(fetch: &str) -> Option<&'static str> {
     match fetch {
-        "ssl_fc" | "ssl_fc_alpn" | "ssl_fc_cipher" | "ssl_fc_cipherlist_bin" | "ssl_fc_cipherlist_hex"
-        | "ssl_fc_cipherlist_str" | "ssl_fc_cipherlist_xxh" | "ssl_fc_ecformats_bin"
-        | "ssl_fc_eclist_bin" | "ssl_fc_err" | "ssl_fc_err_str" | "ssl_fc_extlist_bin"
-        | "ssl_fc_is_resumed" | "ssl_fc_protocol" | "ssl_fc_protocol_hello_id"
-        | "ssl_fc_sigalgs_bin" | "ssl_fc_sni" | "ssl_fc_supported_versions_bin" => Some("client-side connection"),
+        "fc_pp_tlv" | "fc_settings_streams_limit" | "fs.aborted" | "fs.debug_str" | "fs.id"
+        | "fs.rst_code" | "ssl_bc_client_early_traffic_secret"
+        | "ssl_bc_client_handshake_traffic_secret" | "ssl_bc_client_traffic_secret_0"
+        | "ssl_bc_early_exporter_secret" | "ssl_bc_exporter_secret"
+        | "ssl_bc_server_handshake_traffic_secret" | "ssl_bc_server_traffic_secret_0"
+        | "ssl_c_ca_err" | "ssl_c_ca_err_depth" | "ssl_c_chain_der" | "ssl_c_der" | "ssl_c_err"
+        | "ssl_c_i_dn" | "ssl_c_key_alg" | "ssl_c_notafter" | "ssl_c_notbefore" | "ssl_c_policies"
+        | "ssl_c_r_dn" | "ssl_c_san" | "ssl_c_s_dn" | "ssl_c_serial" | "ssl_c_sha1"
+        | "ssl_c_sig_alg" | "ssl_c_used" | "ssl_c_verify" | "ssl_c_version" | "ssl_fc"
+        | "ssl_fc_alg_keysize" | "ssl_fc_alpn" | "ssl_fc_cipher" | "ssl_fc_cipherlist_bin"
+        | "ssl_fc_cipherlist_hex" | "ssl_fc_cipherlist_str" | "ssl_fc_cipherlist_xxh"
+        | "ssl_fc_client_early_traffic_secret" | "ssl_fc_client_handshake_traffic_secret"
+        | "ssl_fc_client_random" | "ssl_fc_client_traffic_secret_0" | "ssl_fc_crtname"
+        | "ssl_fc_curve" | "ssl_fc_early_exporter_secret" | "ssl_fc_early_rcvd"
+        | "ssl_fc_ecformats_bin" | "ssl_fc_eclist_bin" | "ssl_fc_err" | "ssl_fc_err_str"
+        | "ssl_fc_exporter_secret" | "ssl_fc_extlist_bin" | "ssl_fc_has_crt" | "ssl_fc_has_early"
+        | "ssl_fc_has_sni" | "ssl_fc_is_resumed" | "ssl_fc_npn" | "ssl_fc_protocol"
+        | "ssl_fc_protocol_hello_id" | "ssl_fc_server_handshake_traffic_secret"
+        | "ssl_fc_server_random" | "ssl_fc_server_traffic_secret_0" | "ssl_fc_session_id"
+        | "ssl_fc_session_key" | "ssl_fc_sigalgs_bin" | "ssl_fc_sni"
+        | "ssl_fc_supported_versions_bin" | "ssl_fc_unique_id" | "ssl_fc_use_keysize"
+        | "ssl_f_der" | "ssl_f_i_dn" | "ssl_f_key_alg" | "ssl_f_notafter" | "ssl_f_notbefore"
+        | "ssl_f_s_dn" | "ssl_f_serial" | "ssl_f_sha1" | "ssl_f_sig_alg" | "ssl_f_version"
+        | "ssl_s_chain_der" | "ssl_s_der" | "ssl_s_i_dn" | "ssl_s_key_alg" | "ssl_s_notafter"
+        | "ssl_s_notbefore" | "ssl_s_s_dn" | "ssl_s_serial" | "ssl_s_sha1" | "ssl_s_sig_alg"
+        | "ssl_s_version" => Some("client-side connection"),
         _ => None,
     }
 }
@@ -808,7 +831,10 @@ pub fn client_side_connection_part(fetch: &str) -> Option<&'static str> {
 /// `req.timer.queue` load.
 #[must_use]
 pub fn tcp_check_unavailable(fetch: &str) -> Option<&'static str> {
-    if let Some(part) = request_part(fetch, true).or_else(|| tcp_request_part(fetch)) {
+    if let Some(part) = request_part(fetch, true)
+        .or_else(|| tcp_request_part(fetch))
+        .or_else(|| client_side_connection_part(fetch))
+    {
         return Some(part);
     }
     match fetch {
@@ -818,12 +844,6 @@ pub fn tcp_check_unavailable(fetch: &str) -> Option<&'static str> {
         "req.bytes_in" | "req.bytes_out" => Some("request buffer statistics"),
         // `SMP_USE_FTEND`.
         "fe_name" | "fe_id" | "fe_conn" | "fe_sess_rate" => Some("frontend"),
-        // `SMP_USE_L5CLI`.
-        "ssl_fc_alpn" | "ssl_fc_cipher" | "ssl_fc_cipherlist_bin" | "ssl_fc_cipherlist_hex"
-        | "ssl_fc_cipherlist_str" | "ssl_fc_cipherlist_xxh" | "ssl_fc_ecformats_bin"
-        | "ssl_fc_eclist_bin" | "ssl_fc_err" | "ssl_fc_err_str" | "ssl_fc_extlist_bin"
-        | "ssl_fc_is_resumed" | "ssl_fc_protocol" | "ssl_fc_protocol_hello_id"
-        | "ssl_fc_sigalgs_bin" | "ssl_fc_sni" | "ssl_fc_supported_versions_bin" => Some("client-side connection"),
         _ => None,
     }
 }
