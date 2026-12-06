@@ -198,7 +198,7 @@ fn spawn(cfg: &str) -> TestProxy {
     let child = Command::new(bin())
         .args(["-f", cfg_path.to_str().unwrap()])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn proxy");
     let proc = Proc(child);
@@ -368,7 +368,7 @@ fn h9_up_to_down_sequence() {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = serve(addr);
     let cfg = format!(
-        "global\n  stats socket @SOCK@ level admin\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nbackend b\n  server up 127.0.0.1:{port} check inter 200ms rise 2 fall 3\n",
+        "global\n  stats socket @SOCK@ level admin\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nbackend b\n  server up 127.0.0.1:{port} check inter 500ms rise 2 fall 3\n",
         port = port,
     );
     let dir = tempfile::tempdir().expect("tempdir");
@@ -379,11 +379,13 @@ fn h9_up_to_down_sequence() {
     let child = Command::new(bin())
         .args(["-f", cfg_path.to_str().unwrap()])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn proxy");
     let _proc = Proc(child);
     wait_ready(&sock);
+    // Each health value lasts one `inter` (500 ms) while the rows are polled every 50 ms:
+    // with 200 ms a slow `show stat` under load could miss a step.
 
     let health_status = |sock: &Path| -> (String, String) {
         let rows = stat_rows(sock);

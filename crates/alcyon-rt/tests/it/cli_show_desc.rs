@@ -142,7 +142,7 @@ fn csv_data_cols(out: &str) -> Vec<(String, String, String)> {
 #[test]
 fn show_info_desc_appends_the_description_of_each_field() {
     let out = answers(&["show info desc"]);
-    assert_masked(&&out[0], EXP_INFO_DESC_PLAIN, mask_plain, "show info desc");
+    assert_masked(&out[0], EXP_INFO_DESC_PLAIN, mask_plain, "show info desc");
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn show_info_typed_desc_and_the_word_orders() {
     assert_masked(&typed, EXP_INFO_TYPED_DESC, mask_typed, "show info typed desc");
     assert_eq!(masked(&typed, mask_typed), masked(&typed2, mask_typed), "show info desc typed must equal show info typed desc");
     // The last format word wins: `json typed` is typed, without descriptions.
-    assert_masked(&&out[2], EXP_INFO_TYPED, mask_typed, "show info json typed (last format word wins)");
+    assert_masked(&out[2], EXP_INFO_TYPED, mask_typed, "show info json typed (last format word wins)");
     // and `typed json` is JSON. Trailing newlines are trimmed: Alcyon ends every CLI
     // answer with an empty line, the oracle does not (see cli_show_typed_json.rs).
     assert_eq!(
