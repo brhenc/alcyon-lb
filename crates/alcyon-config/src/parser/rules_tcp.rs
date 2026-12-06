@@ -16,6 +16,15 @@ pub(crate) fn parse_tcp_req_connection(
         ));
     }
     let act_tok = &tokens[2];
+    if let Some((var, cond)) = parse_tcp_var(tokens)? {
+        let action = match var {
+            TcpVarAction::Set { var_name, expr } => TcpReqConnAction::SetVar { var_name, expr },
+            TcpVarAction::SetFmt { var_name, fmt } => TcpReqConnAction::SetVarFmt { var_name, fmt },
+            TcpVarAction::Unset { var_name } => TcpReqConnAction::UnsetVar { var_name },
+        };
+        rules.push(TcpReqConnRule { action, cond });
+        return Ok(());
+    }
     match act_tok.text.as_str() {
         _ if act_tok.text.starts_with("track-sc") => {
             // `track-sc<n>`: any `n`, read as in `cfg_parse_track_sc_num`; the error puts the
@@ -130,30 +139,6 @@ pub(crate) fn parse_tcp_req_connection(
             let (_, cond) = parse_rule_condition(tokens, 3)?;
             rules.push(TcpReqConnRule { action: TcpReqConnAction::DoLog, cond });
         }
-        _ if act_tok.text.starts_with("set-var(") || act_tok.text.starts_with("set-var-fmt(") => {
-            let is_fmt = act_tok.text.starts_with("set-var-fmt(");
-            let var_name = act_tok.text
-                .trim_start_matches("set-var(")
-                .trim_start_matches("set-var-fmt(")
-                .trim_end_matches(')')
-                .to_string();
-            check_set_var_conds(&tokens[2], &var_name)?;
-            let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-            let action = if is_fmt {
-                TcpReqConnAction::SetVarFmt { var_name, fmt: expr }
-            } else {
-                TcpReqConnAction::SetVar { var_name, expr }
-            };
-            rules.push(TcpReqConnRule { action, cond });
-        }
-        _ if act_tok.text.starts_with("unset-var(") => {
-            let var_name = act_tok.text
-                .trim_start_matches("unset-var(")
-                .trim_end_matches(')')
-                .to_string();
-            let (_, cond) = parse_rule_condition(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::UnsetVar { var_name }, cond });
-        }
         _ if act_tok.text.starts_with("sc-inc-gpc0") => {
             // `parse_sc_counter_action` only returns `None` when the prefix is missing; the
             // guard above implies it is present, so this is always `Some`.
@@ -225,28 +210,13 @@ pub(crate) fn parse_tcp_req_session(
     }
     let act_tok = &tokens[2];
     let act_str = &act_tok.text;
-    if act_str.starts_with("set-var(") || act_str.starts_with("set-var-fmt(") {
-        let is_fmt = act_str.starts_with("set-var-fmt(");
-        let var_name = act_str
-            .trim_start_matches("set-var(")
-            .trim_start_matches("set-var-fmt(")
-            .trim_end_matches(')')
-            .to_string();
-        check_set_var_conds(&tokens[2], &var_name)?;
-        let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-        let action = if is_fmt {
-            TcpReqSessionAction::SetVarFmt { var_name, fmt: expr }
-        } else {
-            TcpReqSessionAction::SetVar { var_name, expr }
+    if let Some((var, cond)) = parse_tcp_var(tokens)? {
+        let action = match var {
+            TcpVarAction::Set { var_name, expr } => TcpReqSessionAction::SetVar { var_name, expr },
+            TcpVarAction::SetFmt { var_name, fmt } => TcpReqSessionAction::SetVarFmt { var_name, fmt },
+            TcpVarAction::Unset { var_name } => TcpReqSessionAction::UnsetVar { var_name },
         };
         rules.push(TcpReqSessionRule { action, cond });
-    } else if act_str.starts_with("unset-var(") {
-        let var_name = act_str
-            .trim_start_matches("unset-var(")
-            .trim_end_matches(')')
-            .to_string();
-        let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpReqSessionRule { action: TcpReqSessionAction::UnsetVar { var_name }, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc0", act_tok)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
         rules.push(TcpReqSessionRule { action: TcpReqSessionAction::ScIncGpc0 { sc }, cond });
@@ -400,39 +370,44 @@ pub(crate) fn parse_tcp_req_session(
     Ok(())
 }
 
-pub(crate) fn parse_tcp_content_var(
-    tokens: &[Token],
-    act_str: &str,
-) -> Result<Option<TcpReqContentRule>, ConfigError> {
-    if act_str.starts_with("set-var(") || act_str.starts_with("set-var-fmt(") {
-        let is_fmt = act_str.starts_with("set-var-fmt(");
-        let var_name = act_str
-            .trim_start_matches("set-var(")
-            .trim_start_matches("set-var-fmt(")
-            .trim_end_matches(')')
-            .to_string();
-        check_set_var_conds(&tokens[2], &var_name)?;
+/// The variable actions every `tcp-request` rule set shares: `set-var(<name>[,<cond>...])
+/// <expr>`, `set-var-fmt(<name>[,<cond>...]) <fmt>` and `unset-var(<name>)`, each followed by
+/// an optional `if`/`unless` condition. `None` when the action (`tokens[2]`) is none of them.
+pub(crate) enum TcpVarAction {
+    Set { var_name: String, expr: String },
+    SetFmt { var_name: String, fmt: String },
+    Unset { var_name: String },
+}
+
+pub(crate) fn parse_tcp_var(tokens: &[Token]) -> Result<Option<(TcpVarAction, Option<AclCondition>)>, ConfigError> {
+    let act = &tokens[2];
+    let spec = |prefix: &str| act.text.strip_prefix(prefix).map(|n| n.trim_end_matches(')').to_string());
+    if let Some(var_name) = spec("set-var(").or_else(|| spec("set-var-fmt(")) {
+        check_set_var_conds(act, &var_name)?;
         let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-        let action = if is_fmt {
-            TcpReqContentAction::SetVarFmt { var_name, fmt: expr }
+        let action = if act.text.starts_with("set-var-fmt(") {
+            TcpVarAction::SetFmt { var_name, fmt: expr }
         } else {
-            TcpReqContentAction::SetVar { var_name, expr }
+            TcpVarAction::Set { var_name, expr }
         };
-        Ok(Some(TcpReqContentRule { action, cond, line: 0 }))
-    } else if act_str.starts_with("unset-var(") {
-        let var_name = act_str
-            .trim_start_matches("unset-var(")
-            .trim_end_matches(')')
-            .to_string();
+        Ok(Some((action, cond)))
+    } else if let Some(var_name) = spec("unset-var(") {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        Ok(Some(TcpReqContentRule {
-            action: TcpReqContentAction::UnsetVar { var_name },
-            cond,
-            line: 0,
-        }))
+        Ok(Some((TcpVarAction::Unset { var_name }, cond)))
     } else {
         Ok(None)
     }
+}
+
+pub(crate) fn parse_tcp_content_var(tokens: &[Token]) -> Result<Option<TcpReqContentRule>, ConfigError> {
+    Ok(parse_tcp_var(tokens)?.map(|(var, cond)| {
+        let action = match var {
+            TcpVarAction::Set { var_name, expr } => TcpReqContentAction::SetVar { var_name, expr },
+            TcpVarAction::SetFmt { var_name, fmt } => TcpReqContentAction::SetVarFmt { var_name, fmt },
+            TcpVarAction::Unset { var_name } => TcpReqContentAction::UnsetVar { var_name },
+        };
+        TcpReqContentRule { action, cond, line: 0 }
+    }))
 }
 
 pub(crate) fn parse_tcp_content_switch_mode(
@@ -578,7 +553,7 @@ fn parse_tcp_req_content_at(
     if act_str == "do-resolve" || act_str.starts_with("do-resolve(") {
         let (dr, cond) = super::resolvers::parse_do_resolve("tcp-request content", tokens, 3)?;
         rules.push(TcpReqContentRule { action: TcpReqContentAction::DoResolve(dr), cond, line: 0 });
-    } else if let Some(rule) = parse_tcp_content_var(tokens, act_str)? {
+    } else if let Some(rule) = parse_tcp_content_var(tokens)? {
         rules.push(rule);
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc0", act_tok)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;

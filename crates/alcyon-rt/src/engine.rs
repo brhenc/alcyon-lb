@@ -10365,19 +10365,10 @@ fn eval_tcp_req_conn_rules(
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
             }
             alcyon_config::TcpReqConnAction::SetVar { var_name, expr: _ } => {
-                // The session rules' `SetVar` arm, against the connection's context: a
-                // sample that cannot be fetched sets nothing. The value goes to `pending`
-                // (the session's store, at creation); a `proc.` name goes to the process
-                // store directly, as the session rules do.
-                let e = rc.expr.as_ref();
-                if let Some(c) = e.and_then(|e| e.constant(registry)) {
-                    store_var_in(&mut pending, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
-                } else {
-                    let sc = ctx.as_ctx();
-                    if let Some(val) = e.and_then(|e| e.eval_smp(registry, &sc)) {
-                        rc.var(var_name).store_smp(&mut pending, val);
-                    }
-                }
+                // Against the connection's context. The value goes to `pending` (the
+                // session's store, at creation); a `proc.` name goes to the process store
+                // directly, as the session rules do.
+                tcp_set_var(&mut pending, rc, var_name, registry, &ctx.as_ctx());
             }
             alcyon_config::TcpReqConnAction::SetVarFmt { var_name, fmt: _ } => {
                 let val = render_rule_fmt(rc, &ctx.as_ctx(), registry);
@@ -10545,24 +10536,12 @@ fn eval_tcp_req_session_rules(
                 }
             }
             alcyon_config::TcpReqSessionAction::SetVar { var_name, expr: _ } => {
-                // A sample that cannot be fetched sets nothing (`action_store`, src/vars.c).
-                // The expression is a sample fetch, checked at load; one that cannot be parsed or
-                // fetched sets nothing.
-                // A constant (`str(hello)`) is copied in, with no allocation (T364 S6).
-                let e = rc.expr.as_ref();
-                if let Some(c) = e.and_then(|e| e.constant(registry)) {
-                    store_var_in(&mut sess.strm.vars, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
-                } else {
-                    // The value borrows the session through the live context: the stream's
-                    // variables are taken out for the store (a swap of an empty `Vec`, no
-                    // allocation) and put back, as the `http-request` arm does.
-                    let mut vars = std::mem::take(&mut sess.strm.vars);
-                    let sc = SampleContext::live(&ctx, &*sess);
-                    if let Some(val) = e.and_then(|e| e.eval_smp(registry, &sc)) {
-                        rc.var(var_name).store_smp(&mut vars, val);
-                    }
-                    sess.strm.vars = vars;
-                }
+                // The value borrows the session through the live context: the stream's
+                // variables are taken out for the store (a swap of an empty `Vec`, no
+                // allocation) and put back, as the `http-request` arm does.
+                let mut vars = std::mem::take(&mut sess.strm.vars);
+                tcp_set_var(&mut vars, rc, var_name, registry, &SampleContext::live(&ctx, &*sess));
+                sess.strm.vars = vars;
             }
             alcyon_config::TcpReqSessionAction::SetVarFmt { var_name, fmt: _ } => {
                 let val = render_rule_fmt(rc, &SampleContext::live(&ctx, &*sess), registry);
@@ -10839,17 +10818,7 @@ fn eval_tcp_req_content_rules(
                 }
             }
             alcyon_config::TcpReqContentAction::SetVar { var_name, expr: _ } => {
-                // A sample that cannot be fetched sets nothing (`action_store`, src/vars.c).
-                // The expression is a sample fetch, checked at load; one that cannot be parsed or
-                // fetched sets nothing.
-                // A constant (`str(hello)`) is copied in, with no allocation (T364 S6).
-                let e = rc.expr.as_ref();
-                let sc = ctx.as_ctx();
-                if let Some(c) = e.and_then(|e| e.constant(registry)) {
-                    store_var_in(&mut sess.strm.vars, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
-                } else if let Some(val) = e.and_then(|e| e.eval_smp(registry, &sc)) {
-                    rc.var(var_name).store_smp(&mut sess.strm.vars, val);
-                }
+                tcp_set_var(&mut sess.strm.vars, rc, var_name, registry, &ctx.as_ctx());
             }
             alcyon_config::TcpReqContentAction::DoResolve(d) => {
                 // T489: as `http-request do-resolve`, within the `inspect-delay`: at its end
@@ -11235,6 +11204,18 @@ fn store_var_smp(vars: &mut VarStore, spec: &alcyon_sample::vars::VarRef, val: S
 
 /// [`store_var_smp`] of a sample to keep or to copy. `vars` is the session's store; while the
 /// stream runs its variables are the thread's (`alcyon_sample::vars::with_stream`).
+/// `set-var(<name>) <expr>` of every `tcp-request` rule set (`action_store`, src/vars.c): a
+/// constant (`str(hello)`) is copied in with no allocation (T364 S6); an expression that cannot
+/// be fetched sets nothing. The expression is a sample fetch, checked at load.
+fn tcp_set_var(vars: &mut VarStore, rc: &crate::rule_compiled::Rule, var_name: &str, registry: &Registry, sc: &SampleContext) {
+    let e = rc.expr.as_ref();
+    if let Some(c) = e.and_then(|e| e.constant(registry)) {
+        store_var_in(vars, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
+    } else if let Some(val) = e.and_then(|e| e.eval_smp(registry, sc)) {
+        rc.var(var_name).store_smp(vars, val);
+    }
+}
+
 fn store_var_in(vars: &mut VarStore, var: &alcyon_sample::vars::VarRef, val: alcyon_sample::vars::In<'_>) {
     var.store(vars, val);
 }
