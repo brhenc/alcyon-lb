@@ -259,15 +259,52 @@ stage_tripwire() {
 
 stage_harness-tests() {
   # The gate's verdicts come from harness/*.py; their tests ran only when someone remembered
-  # (T254 found test_covercheck.py half-skipped). A few seconds.
-  python3 -m unittest discover -s harness -p 'test_*.py' 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
-  check "${PIPESTATUS[0]}" "harness tests"
-  (cd tools/measure && python3 -m unittest test_measure 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"; exit "${PIPESTATUS[0]}")
-  check "$?" "measure.py tests"
+  # (T254 found test_covercheck.py half-skipped).
+  # Always run test_layout.py (checks the REAL repo: AGENTS rule 6 undeclared tests/it/*.rs
+  # files and data/suite_baseline.json entries) and findings.py --check (~1s total).
+  python3 -m unittest harness.test_layout 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
+  check "${PIPESTATUS[0]}" "harness layout tests (rule 6 / baseline)"
   # The findings ledger (T292): a malformed data/findings.csv or verification_runs.csv fails the
   # gate; an open finding does not.
   python3 tools/findings.py --check
   check "$?" "findings ledger parses"
+
+  # The remaining harness + measure unit tests test fixtures and tools/ scripts. Skip them
+  # only on a non-main branch (never when HEAD == main, whatever the env says, and never on
+  # --only harness-tests) when none of the harness/tools/ledger paths changed since base.
+  local skip_fixtures=0
+  local head_sha main_sha hbase=""
+  head_sha=$(git rev-parse HEAD 2>/dev/null || true)
+  main_sha=$(git rev-parse --verify -q main 2>/dev/null || true)
+  if [ "$MODE" != only ] && [ -n "$head_sha" ] && [ "$head_sha" != "$main_sha" ]; then
+    hbase=${ALCYON_COVERCHECK_BASE:-${ALCYON_MEASURE_REF:-}}
+    if [ -z "$hbase" ] && [ -n "$main_sha" ]; then
+      hbase=$(git merge-base main HEAD 2>/dev/null || true)
+    fi
+    if [ -n "$hbase" ] && git rev-parse --verify -q "$hbase^{commit}" >/dev/null 2>&1; then
+      local hpaths=(
+        harness
+        tools/measure
+        tools/findings.py
+        tools/checkin.sh
+        tools/gate.sh
+        tools/model_provenance.py
+        data/findings.csv
+        data/verification_runs.csv
+      )
+      if git diff --quiet "$hbase" -- "${hpaths[@]}" && \
+         [ -z "$(git ls-files --others --exclude-standard -- "${hpaths[@]}")" ]; then
+        echo "fixture tests skipped: no harness/measure/tools/ledger changes since ${hbase:0:8} (test_layout + findings ran)"
+        skip_fixtures=1
+      fi
+    fi
+  fi
+  if [ "$skip_fixtures" = 0 ]; then
+    python3 -m unittest discover -s harness -p 'test_*.py' 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
+    check "${PIPESTATUS[0]}" "harness tests"
+    (cd tools/measure && python3 -m unittest test_measure 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"; exit "${PIPESTATUS[0]}")
+    check "$?" "measure.py tests"
+  fi
 }
 
 stage_findings() {
