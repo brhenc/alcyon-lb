@@ -67,6 +67,20 @@ class TestSupervisorMessages(unittest.TestCase):
         text = model_provenance.render([])
         self.assertIn("| Supervisor messages |", text)
 
+    def test_an_unnumbered_hyphenated_case_name_reads_whole(self) -> None:
+        # STATSFILE-LOAD (12-06) was recorded as STATSFILE: only C<NNNN>- names read past the "-".
+        self.assertEqual(case("trailer", f"{MODEL} (STATSFILE-LOAD, STATSFILE-LOAD-bonsai25-x)"),
+                         "STATSFILE-LOAD")
+        self.assertEqual(case("as-written", f"x, as written by {MODEL} (STATSFILE-LOAD case, unmodified)"),
+                         "STATSFILE-LOAD")
+        self.assertEqual(case("body", f"Written by {MODEL} (local, bonsai STATSFILE-LOAD run x)"),
+                         "STATSFILE-LOAD")
+
+
+    def test_a_numbered_slice_suffix_is_not_part_of_the_case(self) -> None:
+        # T644's slices were committed as T644-15, T644-33, ...: one case in the ledger.
+        self.assertEqual(case("trailer", "gemini-4-hydrogen-high (T644-33, r1)"), "T644")
+
 
 if __name__ == "__main__":
     unittest.main()
