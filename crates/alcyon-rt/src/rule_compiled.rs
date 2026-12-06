@@ -714,7 +714,7 @@ pub fn tcp_req_conn(rules: &[alcyon_config::TcpReqConnRule], acls: &Acls) -> Vec
     rules
         .iter()
         .map(|r| {
-            let expr = match &r.action {
+            let (expr, fmt) = match &r.action {
                 TcpReqConnAction::TrackSc0 { expr, .. }
                 | TcpReqConnAction::TrackSc1 { expr, .. }
                 | TcpReqConnAction::TrackSc2 { expr, .. }
@@ -728,10 +728,16 @@ pub fn tcp_req_conn(rules: &[alcyon_config::TcpReqConnRule], acls: &Acls) -> Vec
                 | TcpReqConnAction::SetMark { expr }
                 | TcpReqConnAction::ScSetGpt0 { expr, .. }
                 | TcpReqConnAction::ScAddGpc { expr, .. }
-                | TcpReqConnAction::ScSetGpt { expr, .. } => Some(expr.as_str()),
-                _ => None,
+                | TcpReqConnAction::ScSetGpt { expr, .. }
+                | TcpReqConnAction::SetVar { expr, .. } => (Some(expr.as_str()), None),
+                TcpReqConnAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
+                _ => (None, None),
             };
-            Rule::new(r.cond.as_ref(), acls, expr, None)
+            let rule = Rule::new(r.cond.as_ref(), acls, expr, fmt);
+            match &r.action {
+                TcpReqConnAction::SetVar { var_name, .. } | TcpReqConnAction::SetVarFmt { var_name, .. } | TcpReqConnAction::UnsetVar { var_name } => rule.with_var(var_name),
+                _ => rule,
+            }
         })
         .collect()
 }
