@@ -828,6 +828,7 @@ fn fill_info_pairs(
     p.put("PatternsFreed", format_args!("{}", "0"));
     p.put("NbThreadGroups", format_args!("{}", "1"));
     p.put("Worker_id", format_args!("{}", worker_id()));
+    p.put("FipsMode", format_args!("{}", "0"));
 }
 
 /// Generates the full `show stat` CSV text for all configured proxies and servers.
@@ -1182,6 +1183,11 @@ pub(crate) fn write_server_row(
         r.set("agent_rise", 1);
         r.set("agent_fall", 1);
         r.set("agent_health", a.health);
+    }
+    if let Some(c) = &check_state {
+        r.set("check_rise", c.rise);
+        r.set("check_fall", c.fall);
+        r.set("check_health", c.health);
     }
     // No address: the column is empty, as `HAProxy`'s for `AF_UNSPEC`.
     // The stats page gives the address only under `stats show-legends` (`STAT_F_SHLGNDS`);

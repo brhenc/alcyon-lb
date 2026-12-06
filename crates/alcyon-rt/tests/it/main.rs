@@ -131,6 +131,7 @@ mod check_send_proxy;
 mod check_proxy_header;
 mod check_columns_workers;
 mod check_stats_columns;
+mod cli_stat_check_health;
 mod tcp_check_expect_messages;
 mod check_status_word;
 mod check_verdicts;

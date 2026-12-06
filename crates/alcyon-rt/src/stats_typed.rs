@@ -257,6 +257,7 @@ pub(crate) static INFO_TAGS: &[(u32, &str, &str, &str, &str)] = &[
     (81, "NbThreadGroups", "CGSV", "u32", "Number of started thread groups (global.thread-groups)"),
     (82, "Master_id", "COSV", "str", "Unique identifier of the master process, preserved across reloads (master-worker mode only)"),
     (83, "Worker_id", "COSV", "str", "Unique identifier of this worker process, renewed on each reload unless set with global 'worker-id'"),
+    (84, "FipsMode", "SGPV", "u32", "1 if the loaded SSL library is currently running in FIPS mode, otherwise zero"),
 ];
 
 /// Tags, type and description of a `show stat` field. `HAProxy` tags three fields
