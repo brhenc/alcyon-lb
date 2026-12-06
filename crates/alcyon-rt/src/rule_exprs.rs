@@ -19,10 +19,11 @@
 //! here; ACLs and the log-format family in [`crate::proxy_state::check_sample_refs`] (T343).
 
 use alcyon_config::{
-    Config, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
+    Config, AclCondition, AclRule, AclTerm, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
     HttpResRule, RetriesValue, TcpReqConnAction, TcpReqConnRule, TcpReqContentAction,
     TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, TcpResAction, TcpResContentRule,
 };
+use std::cell::Cell;
 use crate::proxy_state::{check_expr, Where};
 use alcyon_config::SectionKind;
 use alcyon_sample::Registry;
@@ -402,6 +403,23 @@ fn is_tos_mark_action(action: &str) -> bool {
 /// The expressions one rule carries, with the action keyword `HAProxy` names in its error.
 type Exprs<'a> = Vec<(String, &'a str, bool)>;
 
+/// One rule's expressions together with the configuration line the rule was written on (`0`
+/// for the rules that carry none). `HAProxy` prints `parsing [<file>:<line>] : ` for every
+/// refusal and warning it reports from a `tcp-*` rule (`tcp_parse_tcp_req`, `tcp_parse_tcp_rep`),
+/// and only those: the HTTP rules are reported as `error detected in ...` without a line.
+type Located<'a> = (Exprs<'a>, u32);
+
+/// A refusal of a rule, with the line it is about. `HAProxy` prefixes its alert with
+/// `parsing [<file>:<line>] : `; the file is resolved by the caller, which knows the
+/// configuration's line-to-file map.
+#[derive(Debug, Clone)]
+pub struct RuleError {
+    /// The line of the joined configuration, or `0` when the rule carries none.
+    pub line: u32,
+    /// The sentence that follows the `parsing [<file>:<line>] : ` prefix.
+    pub text: String,
+}
+
 fn track(n: u8, expr: &str) -> (String, &str, bool) {
     (format!("track-sc{n}"), expr, false)
 }
@@ -573,132 +591,187 @@ struct Section<'a> {
 }
 
 impl Section<'_> {
-    fn check(&self, config: &Config, registry: &Registry) -> Result<(), String> {
-        let lists: [(&str, Vec<Exprs<'_>>); 7] = [
-            ("http-request", self.http_req.iter().map(|r| http_req(&r.action)).collect()),
-            ("http-response", self.http_res.iter().map(|r| http_res(&r.action)).collect()),
-            ("http-after-response", self.http_after_res.iter().map(|r| http_after_res(&r.action)).collect()),
-            ("tcp-request connection", self.tcp_conn.iter().map(|r| tcp_conn(&r.action)).collect()),
-            ("tcp-request session", self.tcp_session.iter().map(|r| tcp_session(&r.action)).collect()),
-            ("tcp-request content", self.tcp_content.iter().map(|r| tcp_content(&r.action)).collect()),
-            ("tcp-response content", self.tcp_res_content.iter().map(|r| tcp_res(&r.action)).collect()),
+    fn check(&self, config: &Config, registry: &Registry, line: &Cell<u32>) -> Result<(), String> {
+        let lists: [(&str, Vec<Located<'_>>); 7] = [
+            ("http-request", self.http_req.iter().map(|r| (http_req(&r.action), r.line)).collect()),
+            (
+                "http-response",
+                self.http_res.iter().map(|r| (http_res(&r.action), r.line)).collect(),
+            ),
+            (
+                "http-after-response",
+                self.http_after_res.iter().map(|r| (http_after_res(&r.action), 0)).collect(),
+            ),
+            (
+                "tcp-request connection",
+                self.tcp_conn
+                    .iter()
+                    .map(|r| (tcp_conn(&r.action), r.line))
+                    .collect(),
+            ),
+            (
+                "tcp-request session",
+                self.tcp_session
+                    .iter()
+                    .map(|r| (tcp_session(&r.action), r.line))
+                    .collect(),
+            ),
+            (
+                "tcp-request content",
+                self.tcp_content
+                    .iter()
+                    .map(|r| (tcp_content(&r.action), r.line))
+                    .collect(),
+            ),
+            (
+                "tcp-response content",
+                self.tcp_res_content
+                    .iter()
+                    .map(|r| (tcp_res(&r.action), r.line))
+                    .collect(),
+            ),
         ];
         for (kw, rules) in &lists {
-            for (action, expr, int_ok) in rules.iter().flatten() {
-                // The `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/`set-bc-mark` value (and the
-                // deprecated `set-tos`/`set-mark`) is an integer read in base 0 or an
-                // expression; the other integer-able actions read a decimal integer only.
-                let is_int = if *int_ok {
-                    if is_tos_mark_action(action) {
-                        parse_int_const(expr).is_some()
-                    } else {
-                        let digits = expr.trim().strip_prefix(['-', '+']).unwrap_or(expr.trim());
-                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                    }
-                } else {
-                    false
-                };
-                let res = if is_int {
-                    Ok(())
-                } else {
-                    (if *int_ok {
-                        check_int_or_expr(expr, registry)
-                    } else {
-                        check_sample_expr(expr, registry)
-                    })
-                    .and_then(|()| check_expr(config, registry, self.at, expr, false))
-                };
-                res.map_err(|e| {
-                    // `parse_http_pause` reports any expression it cannot parse by its first
-                    // character.
-                    let e = if action == "pause" {
-                        format!("unexpected character '{}' in rule 'pause'.", expr.chars().next().unwrap_or('\0'))
-                    } else {
-                        e
-                    };
-                    // The `http-*` parsers end the text with a full stop (`memprintf("%s.")`).
-                    let stop = if kw.starts_with("http-") && !e.ends_with('.') { "." } else { "" };
-                    format!("error detected in {} while parsing '{kw} {action}' rule : {e}{stop}", self.what)
-                })?;
-                // A request rule has no response to read: its fetches would read the one of
-                // whatever stream ran last on the thread (T156); a response rule has no
-                // request headers left, and a `tcp-response` no request at all. `HAProxy`
-                // names the action for `set-var`, the expression for the others.
-                let fetch = leading_fetch(expr);
-                check_fc_glitches(config, self.at.section, self.at.proxy, kw, fetch).map_err(|e| {
-                    let stop = if kw.starts_with("http-") && !e.ends_with('.') { "." } else { "" };
-                    format!("error detected in {} while parsing '{kw} {action}' rule : {e}{stop}", self.what)
-                })?;
-                // A section without backend capability (a frontend) cannot read the backend's
-                // data in a request rule: "fetch method ... extracts information from 'backend',
-                // none of which is available here". A response rule may read it even in a
-                // frontend, because the response comes from a backend.
-                let has_backend = self.at.section.has_backend();
-                let part = match *kw {
-                    "http-request" | "tcp-request content" => {
-                        response_part(fetch)
-                            .or_else(|| server_part(fetch))
-                            .or_else(|| if has_backend { None } else { backend_part(fetch) })
-                    }
-                    // The `content` checkpoint runs once the request's first bytes are in,
-                    // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
-                    // fetches are admitted there (measured on the oracle). `session` and
-                    // `connection` have none of it yet. `set-src`/`set-dst` are the only
-                    // session/connection actions that parse their expression with the request
-                    // available (see `tcp_parse_set_src_dst` in `HAProxy`'s `tcp_act.c`), so
-                    // every other action (`track-sc`, `sc-*`, `set-var`) refuses request
-                    // fetches there.
-                    "tcp-request session" | "tcp-request connection" => {
-                        let request = if action == "set-src" || action == "set-dst" {
-                            None
+            for (exprs, rule_line) in rules {
+                for (action, expr, int_ok) in exprs {
+                    // The `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/`set-bc-mark` value (and the
+                    // deprecated `set-tos`/`set-mark`) is an integer read in base 0 or an
+                    // expression; the other integer-able actions read a decimal integer only.
+                    let is_int = if *int_ok {
+                        if is_tos_mark_action(action) {
+                            parse_int_const(expr).is_some()
                         } else {
-                            request_part(fetch, true)
-                        };
-                        // The connection checkpoint runs before the session exists and
-                        // before any request: client-side connection fetches are refused
-                        // there (measured on the oracle). `session` accepts them.
-                        let client_side = if *kw == "tcp-request connection" {
-                            client_side_connection_part(fetch)
-                        } else {
-                            None
-                        };
-                        response_part(fetch)
-                            .or_else(|| server_part(fetch))
-                            .or_else(|| tcp_request_part(fetch))
-                            .or_else(|| if has_backend { None } else { backend_part(fetch) })
-                            .or(request)
-                            .or(client_side)
-                    }
-                    "http-response" | "http-after-response" => request_part(fetch, false),
-                    _ => request_part(fetch, true), // "tcp-response content", the last of the seven
-                };
-                if let Some(part) = part {
-                    // `set-var` names itself, and so do `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/
-                    // `set-bc-mark` (and their deprecated `set-tos`/`set-mark`): the value is an
-                    // integer or expression, and `HAProxy` reports the action, not the
-                    // expression, as the "fetch method" (`tcp_parse_set_tos`/`set_mark`).
-                    let name = if action.starts_with("set-var(")
-                        || action == "set-fc-tos"
-                        || action == "set-bc-tos"
-                        || action == "set-fc-mark"
-                        || action == "set-bc-mark"
-                        || action == "set-tos"
-                        || action == "set-mark"
-                    {
-                        action.as_str()
+                            let digits = expr.trim().strip_prefix(['-', '+']).unwrap_or(expr.trim());
+                            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                        }
                     } else {
-                        split_top_level(expr.trim(), char::is_whitespace).into_iter().next().unwrap_or("")
+                        false
                     };
-                    let msg = format!("fetch method '{name}' extracts information from '{part}', none of which is available here");
-                    return Err(if kw.starts_with("http-") {
-                        format!("error detected in {} while parsing '{kw} {action}' rule : {msg}.", self.what)
+
+                    // How this rule's refusal reads. An `http-*` rule is reported as
+                    // `error detected in <where> while parsing '<keyword> <action>' rule :
+                    // <text>.`. A `tcp-*` rule is reported without that wrapper: `HAProxy`
+                    // names the file and the line in front of it instead
+                    // (`parsing [t.cfg:10] : `, added by the caller from `rule_line`, which is
+                    // what it is set to here), and names the rule itself only for `track-sc`
+                    // (`tcp_parse_request_rule`, `tcp_parse_response_rule`).
+                    let wrap = |e: String| -> String {
+                        line.set(*rule_line);
+                        if kw.starts_with("http-") {
+                            let stop = if e.ends_with('.') { "" } else { "." };
+                            format!("error detected in {} while parsing '{kw} {action}' rule : {e}{stop}", self.what)
+                        } else {
+                            tcp_named(kw, action, &e)
+                        }
+                    };
+                    let res = if is_int {
+                        Ok(())
                     } else {
-                        msg
-                    });
+                        (if *int_ok {
+                            check_int_or_expr(expr, registry)
+                        } else {
+                            check_sample_expr(expr, registry)
+                        })
+                        .and_then(|()| check_expr(config, registry, self.at, expr, false))
+                    };
+                    res.map_err(|e| {
+                        // `parse_http_pause` reports any expression it cannot parse by its first
+                        // character.
+                        let e = if action == "pause" {
+                            format!("unexpected character '{}' in rule 'pause'.", expr.chars().next().unwrap_or('\0'))
+                        } else {
+                            e
+                        };
+                        // The `http-*` parsers end the text with a full stop and name the rule
+                        // (`memprintf("%s.")`); a `tcp-*` rule gets `wrap` instead.
+                        wrap(e)
+                    })?;
+                    // A request rule has no response to read: its fetches would read the one of
+                    // whatever stream ran last on the thread (T156); a response rule has no
+                    // request headers left, and a `tcp-response` no request at all. `HAProxy`
+                    // names the action for `set-var`, the expression for the others.
+                    let fetch = leading_fetch(expr);
+                    check_fc_glitches(config, self.at.section, self.at.proxy, kw, fetch).map_err(|e| {
+                        wrap(e)
+                    })?;
+                    // A section without backend capability (a frontend) cannot read the backend's
+                    // data in a request rule: "fetch method ... extracts information from 'backend',
+                    // none of which is available here". A response rule may read it even in a
+                    // frontend, because the response comes from a backend.
+                    let has_backend = self.at.section.has_backend();
+                    let part = match *kw {
+                        "http-request" | "tcp-request content" => {
+                            response_part(fetch)
+                                .or_else(|| server_part(fetch))
+                                .or_else(|| if has_backend { None } else { backend_part(fetch) })
+                        }
+                        // The `content` checkpoint runs once the request's first bytes are in,
+                        // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
+                        // fetches are admitted there (measured on the oracle). `session` and
+                        // `connection` have none of it yet. `set-src`/`set-dst` are the only
+                        // session/connection actions that parse their expression with the request
+                        // available (see `tcp_parse_set_src_dst` in `HAProxy`'s `tcp_act.c`), so
+                        // every other action (`track-sc`, `sc-*`, `set-var`) refuses request
+                        // fetches there.
+                        "tcp-request session" | "tcp-request connection" => {
+                            let request = if action == "set-src" || action == "set-dst" {
+                                None
+                            } else {
+                                request_part(fetch, true)
+                            };
+                            // The connection checkpoint runs before the session exists and
+                            // before any request: client-side connection fetches are refused
+                            // there (measured on the oracle). `session` accepts them.
+                            let client_side = if *kw == "tcp-request connection" {
+                                client_side_connection_part(fetch)
+                            } else {
+                                None
+                            };
+                            response_part(fetch)
+                                .or_else(|| server_part(fetch))
+                                .or_else(|| tcp_request_part(fetch))
+                                .or_else(|| if has_backend { None } else { backend_part(fetch) })
+                                .or(request)
+                                .or(client_side)
+                        }
+                        "http-response" | "http-after-response" => request_part(fetch, false),
+                        _ => request_part(fetch, true), // "tcp-response content", the last of the seven
+                    };
+                    if let Some(part) = part {
+                        // `set-var` names itself, and so do `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/
+                        // `set-bc-mark` (and their deprecated `set-tos`/`set-mark`): the value is an
+                        // integer or expression, and `HAProxy` reports the action, not the
+                        // expression, as the "fetch method" (`tcp_parse_set_tos`/`set_mark`).
+                        let name = if action.starts_with("set-var(")
+                            || action == "set-fc-tos"
+                            || action == "set-bc-tos"
+                            || action == "set-fc-mark"
+                            || action == "set-bc-mark"
+                            || action == "set-tos"
+                            || action == "set-mark"
+                        {
+                            action.as_str()
+                        } else {
+                            split_top_level(expr.trim(), char::is_whitespace).into_iter().next().unwrap_or("")
+                        };
+                        let msg = format!("fetch method '{name}' extracts information from '{part}', none of which is available here");
+                        return Err(wrap(msg));
+                    }
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// How `HAProxy` reports a refusal of a `tcp-*` rule: the rule's own name in front for a
+/// `track-sc*` (`"'tcp-request connection track-sc0' : unknown fetch method 'nosuchfetch'"`) and
+/// the sentence alone for every other action.
+fn tcp_named(kw: &str, action: &str, text: &str) -> String {
+    if action.starts_with("track-sc") {
+        format!("'{kw} {action}' : {text}")
+    } else {
+        text.to_string()
     }
 }
 
@@ -711,6 +784,15 @@ impl Section<'_> {
 /// `HAProxy` names them: "error detected in backend 'be' while parsing 'http-request
 /// set-retries' rule : unknown fetch method 'nosuch'".
 pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), String> {
+    validate_rule_exprs_line(config, registry, &Cell::new(0))
+}
+
+/// As [`validate_rule_exprs`], but also reports the line the first refusal is about.
+fn validate_rule_exprs_line(
+    config: &Config,
+    registry: &Registry,
+    line: &Cell<u32>,
+) -> Result<(), String> {
     let mut sections = Vec::new();
     if let Some(d) = &config.defaults {
         sections.push(Section {
@@ -778,7 +860,7 @@ pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), S
                 .map_err(|e| format!("{what}: failed to parse 'option forwarded' expression '{expr}' in : {e}"))?;
         }
     }
-    sections.iter().try_for_each(|s| s.check(config, registry))
+    sections.iter().try_for_each(|s| s.check(config, registry, line))
 }
 
 /// The client-side connection fetches (`SMP_USE_L5CLI`, `src/ssl_sample.c`, `src/connection.c`,
@@ -927,13 +1009,172 @@ pub fn validate_stick_rules(config: &Config, registry: &Registry) -> Result<(), 
 /// # Errors
 /// As [`validate_rule_exprs`].
 pub fn validate_config(config: &Config) -> Result<(), String> {
+    validate_config_line(config).map_err(|e| e.text)
+}
+
+/// As [`validate_config`], but a refusal of a `tcp-*` rule also carries the line the rule is on.
+///
+/// # Errors
+/// The first refusal, with its line (`0` when it is about a rule that carries none).
+pub fn validate_config_line(config: &Config) -> Result<(), RuleError> {
+    let line = Cell::new(0);
     let registry = crate::engine::sample_registry();
-    crate::proxy_state::check_sample_refs(config, registry)?;
-    validate_acls(config)?;
-    validate_rule_exprs(config, registry)?;
-    validate_tcp_check_status_codes(config, registry)?;
-    validate_stick_rules(config, registry)?;
-    validate_formats(config, registry)
+    let run = || -> Result<(), String> {
+        crate::proxy_state::check_sample_refs(config, registry)?;
+        validate_acls(config)?;
+        validate_rule_exprs_line(config, registry, &line)?;
+        validate_tcp_check_status_codes(config, registry)?;
+        validate_stick_rules(config, registry)?;
+        validate_formats(config, registry)
+    };
+    run().map_err(|text| RuleError { line: line.get(), text })
+}
+
+/// Where a `tcp-request`/`tcp-response` condition is evaluated, which is what
+/// `acl_cond_kw_conflicts` is given in `HAProxy`: the rule set's `SMP_VAL_*`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CondWhere {
+    /// `tcp-request connection`: only the L4 connection is known.
+    ConnAcc,
+    /// `tcp-request session`: the request head is still on its way.
+    SesAcc,
+    /// `tcp-request content`: the request head is in, none of the response's.
+    ReqCnt,
+    /// `tcp-response content`: the response's headers are in, the request is gone.
+    ResCnt,
+}
+
+/// Whether this fetch conflicts with `where`, i.e. whether `!(fetch->val & where)` in
+/// `acl_cond_kw_conflicts`. Measured on the oracle, one fetch per rule set.
+fn cond_fetch_conflicts(fetch: &str, where_: CondWhere) -> bool {
+    match where_ {
+        // `SMP_VAL_FE_CON_ACC`/`SMP_VAL_FE_SES_ACC` carry neither the request's headers nor the
+        // response's, so anything but the connection and the request line's facts conflicts.
+        // `req.ver` is deliberately outside [`request_part`] -- a response rule still has it --
+        // and a `tcp-request connection` rule has it not either.
+        CondWhere::ConnAcc | CondWhere::SesAcc => {
+            matches!(fetch, "method" | "req.ver" | "req.proto_http")
+                || request_part(fetch, true).is_some()
+                || response_part(fetch).is_some()
+        }
+        // `SMP_VAL_FE_REQ_CNT` carries `SMP_USE_HRQHV`: only the response's samples conflict.
+        CondWhere::ReqCnt => response_part(fetch).is_some(),
+        // `SMP_VAL_BE_RES_CNT` carries the response headers only. The request's are gone -- and
+        // the request line's facts survive, as they do in a response rule, so `method` and
+        // `req.ver` are the two that stay.
+        CondWhere::ResCnt => {
+            !matches!(fetch, "method" | "req.ver" | "req.proto_http")
+                && request_part(fetch, true).is_some()
+        }
+    }
+}
+
+/// The fetch of an ACL term's expression, for [`cond_fetch_conflicts`]: an inline `{ ... }`
+/// term's own, or the named ACL's.
+fn cond_term_fetch<'b>(term: &'b AclTerm, acls: &'b [AclRule]) -> Option<&'b str> {
+    let expr = if term.name.starts_with('{') {
+        term.name.trim().trim_start_matches('{').trim_end_matches('}')
+    } else {
+        acls.iter().find(|a| a.name == term.name)?.expr.as_str()
+    };
+    let word = split_top_level(expr.trim(), char::is_whitespace)
+        .into_iter()
+        .next()
+        .unwrap_or("");
+    let fetch = leading_name(
+        split_top_level(word, |c| c == ',').into_iter().next().unwrap_or(""),
+    );
+    // An empty fetch is not a fetch: a term that holds no sample expression at all
+    // (`-m found` with nothing to test) cannot conflict with anything.
+    (!fetch.is_empty()).then_some(fetch)
+}
+
+/// One section's condition warnings, as `(line, text)`: a condition that can never match in
+/// the rule set, which `HAProxy` warns about from `tcp_parse_tcp_req`/`tcp_parse_tcp_rep` and
+/// `warnif_misplaced_{conn,ses,req}_cond`.
+fn section_cond_warnings(
+    kind: &str,
+    acls: &[AclRule],
+    conn: &[TcpReqConnRule],
+    session: &[TcpReqSessionRule],
+    content: &[TcpReqContentRule],
+    rep_content: &[TcpResContentRule],
+) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let rules: Vec<(&str, &str, u32, Option<&AclCondition>)> = conn
+        .iter()
+        .map(|r| ("tcp-request", "connection", r.line, r.cond.as_ref()))
+        .chain(session.iter().map(|r| ("tcp-request", "session", r.line, r.cond.as_ref())))
+        .chain(content.iter().map(|r| ("tcp-request", "content", r.line, r.cond.as_ref())))
+        .chain(rep_content.iter().map(|r| ("tcp-response", "content", r.line, r.cond.as_ref())))
+        .collect();
+    for (directive, action, line, cond) in rules {
+        let cond = match cond {
+            Some(c) => c,
+            None => continue,
+        };
+        let where_ = match (directive, action) {
+            ("tcp-request", "connection") => CondWhere::ConnAcc,
+            ("tcp-request", "session") => CondWhere::SesAcc,
+            ("tcp-request", "content") => CondWhere::ReqCnt,
+            _ => CondWhere::ResCnt,
+        };
+        for suite in cond.suites() {
+            for term in suite {
+                let fetch = match cond_term_fetch(term, acls) {
+                    Some(f) if cond_fetch_conflicts(f, where_) => f,
+                    _ => continue,
+                };
+                let named = !term.name.starts_with('{');
+                out.push((
+                    line,
+                    if named {
+                        format!(
+                            "acl '{name}' will never match in '{directive} {action}' because it only \
+                             involves keywords that are incompatible with '{kind} {directive} {action} rule'",
+                            name = term.name
+                        )
+                    } else {
+                        format!(
+                            "anonymous acl will never match in '{directive} {action}' because it uses \
+                             keyword '{fetch}' which is incompatible with '{kind} {directive} {action} rule'"
+                        )
+                    },
+                ));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Every proxy's [`section_cond_warnings`], in configuration order: the warnings `HAProxy`
+/// prints while it reads the file, so that they come before the errors and `zero-warning`
+/// refuses a configuration that carries one.
+#[must_use]
+pub fn cond_warnings(config: &Config) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for f in &config.frontends {
+        out.extend(section_cond_warnings(
+            "frontend",
+            &f.acls,
+            &f.tcp_req_conn_rules,
+            &f.tcp_req_session_rules,
+            &f.tcp_req_content_rules,
+            &[],
+        ));
+    }
+    for b in &config.backends {
+        out.extend(section_cond_warnings(
+            "backend",
+            &b.acls,
+            &[],
+            &[],
+            &b.tcp_req_content_rules,
+            &b.tcp_res_content_rules,
+        ));
+    }
+    out
 }
 
 /// Compiles every `acl` line. An ACL that does not compile is left out when its proxy is

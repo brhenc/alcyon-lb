@@ -446,6 +446,7 @@ fn sc_inc_gpc0_increments_counter_and_reports_via_show_table() {
                 table: None,
             },
             cond: None,
+            line: 0,
         }],
         tcp_req_content_rules: vec![TcpReqContentRule {
             action: TcpReqContentAction::ScIncGpc0 { sc: 0 },
@@ -488,6 +489,7 @@ fn without_sc_inc_gpc0_gpc0_remains_zero() {
                 table: None,
             },
             cond: None,
+            line: 0,
         }],
         tcp_req_content_rules: Vec::new(),
         ..Default::default()
@@ -526,6 +528,7 @@ fn session_scope_tracking_populates_stick_table() {
                 table: None,
             },
             cond: None,
+            line: 0,
         }],
         ..Default::default()
     };
@@ -827,6 +830,7 @@ fn test_tcp_request_connection_reject_and_silent_drop() {
             tcp_req_conn_rules: vec![TcpReqConnRule {
                 action: TcpReqConnAction::Reject,
                 cond: None,
+                line: 0,
             }],
             ..Default::default()
         }],
@@ -852,6 +856,7 @@ fn test_tcp_request_connection_reject_and_silent_drop() {
             tcp_req_conn_rules: vec![TcpReqConnRule {
                 action: TcpReqConnAction::SilentDrop,
                 cond: None,
+                line: 0,
             }],
             ..Default::default()
         }],
@@ -880,6 +885,7 @@ fn test_tcp_request_session_reject_and_silent_drop() {
             tcp_req_session_rules: vec![TcpReqSessionRule {
                 action: TcpReqSessionAction::Reject,
                 cond: None,
+                line: 0,
             }],
             ..Default::default()
         }],
@@ -909,6 +915,7 @@ fn test_tcp_request_session_reject_and_silent_drop() {
             tcp_req_session_rules: vec![TcpReqSessionRule {
                 action: TcpReqSessionAction::SilentDrop,
                 cond: None,
+                line: 0,
             }],
             ..Default::default()
         }],
