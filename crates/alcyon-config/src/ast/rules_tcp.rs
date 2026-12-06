@@ -52,10 +52,6 @@ pub enum TcpReqConnAction {
 pub struct TcpReqConnRule {
     pub action: TcpReqConnAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on: a refused fetch method names it
-    /// ("parsing [t.cfg:10] : ..."), as `HAProxy`'s `tcp_parse_tcp_req` does with its `file`
-    /// and `line`.
-    pub line: u32,
 }
 
 /// Modern TCP-request session action.
@@ -105,8 +101,6 @@ pub enum TcpReqSessionAction {
 pub struct TcpReqSessionRule {
     pub action: TcpReqSessionAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, as [`TcpReqConnRule::line`].
-    pub line: u32,
 }
 
 /// Modern TCP-request content action.
@@ -205,8 +199,6 @@ pub enum TcpResAction {
 pub struct TcpResContentRule {
     pub action: TcpResAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 
 /// Rule pairing a TCP-request content action with an optional condition.
@@ -214,7 +206,5 @@ pub struct TcpResContentRule {
 pub struct TcpReqContentRule {
     pub action: TcpReqContentAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 

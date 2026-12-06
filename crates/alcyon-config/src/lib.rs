@@ -49,7 +49,7 @@ macro_rules! stderr_line {
 
 pub use ast::{
     AclCondition, AclRule, AclTerm, BackendSection, BalanceAlgorithm, Config, CookieConfig, DefaultsSection,
-    PersistRule,
+    Located, PersistRule,
     ErrorPageSource, Forwarded, ForwardedValue, FrontendSection, GlobalSection, GlobalSetVar, StatsAddr, StatsSocket,
     HashFunction, HashMethod, HashPreserveAffinity, HashType, UriHash,
     HeaderExp, HeadersBinOp, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction, HttpRestrictReqHdrNames, RedirectCookie, RedirectKind, RedirectRule, DirectiveMessage,

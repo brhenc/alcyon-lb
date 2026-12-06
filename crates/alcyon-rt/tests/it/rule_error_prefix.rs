@@ -237,6 +237,29 @@ fn e12_unknown_fetch_in_track_sc() {
     );
 }
 
+/// E13: an unknown fetch in `http-after-response` gets the line and wrapper.
+#[test]
+fn e13_http_after_response_unknown_fetch() {
+    expect_alert(
+        "http-after-response set-var(txn.a) nosuchfetch",
+        "#",
+        "parsing [t.cfg:10] : error detected in frontend 'f' while parsing \
+         'http-after-response set-var(txn.a)' rule : unknown fetch method 'nosuchfetch'.",
+    );
+}
+
+/// E14: an unavailable fetch in `http-after-response` gets the line and wrapper.
+#[test]
+fn e14_http_after_response_unavailable_fetch() {
+    expect_alert(
+        "http-after-response set-var(txn.a) req.hdr(host)",
+        "#",
+        "parsing [t.cfg:10] : error detected in frontend 'f' while parsing \
+         'http-after-response set-var(txn.a)' rule : fetch method 'set-var(txn.a)' extracts \
+         information from 'HTTP request headers', none of which is available here.",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The warnings: a condition that can never match.
 // ---------------------------------------------------------------------------

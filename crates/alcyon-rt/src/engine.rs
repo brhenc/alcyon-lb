@@ -2241,15 +2241,15 @@ pub struct Proxy {
     pub acls: alcyon_sample::Acls,
     pub stick_table: Option<Arc<StickTable>>,
     pub stick_rules: Vec<StickRule>,
-    pub tcp_req_conn_rules: Vec<alcyon_config::TcpReqConnRule>,
-    pub tcp_req_session_rules: Vec<alcyon_config::TcpReqSessionRule>,
-    pub tcp_req_content_rules: Vec<alcyon_config::TcpReqContentRule>,
+    pub tcp_req_conn_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqConnRule>>,
+    pub tcp_req_session_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqSessionRule>>,
+    pub tcp_req_content_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqContentRule>>,
     pub tcp_req_inspect_delay: Option<Duration>,
-    pub tcp_res_content_rules: Vec<alcyon_config::TcpResContentRule>,
+    pub tcp_res_content_rules: Vec<alcyon_config::Located<alcyon_config::TcpResContentRule>>,
     pub tcp_res_inspect_delay: Option<Duration>,
-    pub http_req_rules: Vec<alcyon_config::HttpReqRule>,
-    pub http_res_rules: Vec<alcyon_config::HttpResRule>,
-    pub http_after_res_rules: Vec<alcyon_config::HttpAfterResRule>,
+    pub http_req_rules: Vec<alcyon_config::Located<alcyon_config::HttpReqRule>>,
+    pub http_res_rules: Vec<alcyon_config::Located<alcyon_config::HttpResRule>>,
+    pub http_after_res_rules: Vec<alcyon_config::Located<alcyon_config::HttpAfterResRule>>,
     /// The three HTTP rule lists' conditions, expressions (`capture`, `set-var`) and formats,
     /// compiled when the proxy is built.
     pub rules: Box<crate::rule_compiled::Rules>,
@@ -3841,17 +3841,20 @@ fn compile_log_format(spec: Option<&alcyon_config::LogFormatSpec>, mode_http: bo
 /// as the rule's `len`, which a later rule writing it by `id` is cut to.
 /// `option http-buffer-request` is a `wait-for-body` ahead of the proxy's request rules
 /// (`time` unset: the wait `wait_for_request_body` gives it).
-fn with_buffered_request(rules: &mut Vec<alcyon_config::HttpReqRule>, on: bool) {
+fn with_buffered_request(rules: &mut Vec<alcyon_config::Located<alcyon_config::HttpReqRule>>, on: bool) {
     if on {
+        // Synthetic rule for `option http-buffer-request`: identified by `time_ms: None`
+        // (an explicit `http-request wait-for-body` always has `time_ms: Some(_)`), so its
+        // `line` is never reported as `last_rule_line` or `waiting_entity`.
         let action = alcyon_config::HttpReqAction::WaitForBody { time_ms: None, at_least: 0 };
-        rules.insert(0, alcyon_config::HttpReqRule { action, cond: None, line: 0 });
+        rules.insert(0, alcyon_config::Located::new(std::num::NonZeroU32::MIN, alcyon_config::HttpReqRule { action, cond: None }));
     }
 }
 
 fn capture_slots(
     headers: &[alcyon_config::HeaderCapture],
-    rules: &mut [alcyon_config::HttpReqRule],
-    tcp_rules: &mut [alcyon_config::TcpReqContentRule],
+    rules: &mut [alcyon_config::Located<alcyon_config::HttpReqRule>],
+    tcp_rules: &mut [alcyon_config::Located<alcyon_config::TcpReqContentRule>],
 ) -> Arc<[(String, usize)]> {
     let rule_slots = rules
         .iter()
@@ -4020,7 +4023,7 @@ fn note_last_rule(sess: &mut TcpSession, line: u32) {
 /// where no `waiting_entity` is set; and this codebase has no stream filters, so
 /// `STRM_ENTITY_FILTER` is a claim the fetch never makes. `rules` is the list the wait's
 /// `rule` indexes and `stage` its stage, as `w.backend` says.
-fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::HttpReqRule], stage: bool) -> Option<alcyon_sample::WaitEntity<'static>> {
+fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], stage: bool) -> Option<alcyon_sample::WaitEntity<'static>> {
     if w.inspect || w.backend != stage {
         return None;
     }
@@ -4029,16 +4032,16 @@ fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::HttpReqRu
         // `pause` yields, so the rule is the entity; `tarpit` denies and holds the
         // client in its own analyser, where `HAProxy` sets no `waiting_entity`.
         return matches!(rule.action, alcyon_config::HttpReqAction::Pause { .. })
-            .then(|| last_rule_at(rule.line))
+            .then(|| last_rule_at(rule.line.get()))
             .flatten()
             .map(|(file, line)| alcyon_sample::WaitEntity::Rule(file, line));
     }
-    if rule.line == 0 {
+    if matches!(rule.action, alcyon_config::HttpReqAction::WaitForBody { time_ms: None, .. }) {
         // The implicit `option http-buffer-request` wait is not a rule in `HAProxy`
         // (`http_wait_for_request_body`); it is named for the option.
         return Some(alcyon_sample::WaitEntity::Body);
     }
-    last_rule_at(rule.line).map(|(file, line)| alcyon_sample::WaitEntity::Rule(file, line))
+    last_rule_at(rule.line.get()).map(|(file, line)| alcyon_sample::WaitEntity::Rule(file, line))
 }
 
 /// What `when()` reads of a stream (`sample_conv_when`): an error is a 5xx status; a
@@ -4917,13 +4920,13 @@ const STEP_LOG_ANY_DO_LOG: u8 = 1 << 6;
 const STEP_LOG_STREAM_LINE: u8 = 1 << 7;
 
 fn rule_step_log_flags(
-    http_req: &[alcyon_config::HttpReqRule],
-    http_res: &[alcyon_config::HttpResRule],
-    http_after_res: &[alcyon_config::HttpAfterResRule],
-    tcp_conn: &[alcyon_config::TcpReqConnRule],
-    tcp_sess: &[alcyon_config::TcpReqSessionRule],
-    tcp_cont: &[alcyon_config::TcpReqContentRule],
-    tcp_res: &[alcyon_config::TcpResContentRule],
+    http_req: &[alcyon_config::Located<alcyon_config::HttpReqRule>],
+    http_res: &[alcyon_config::Located<alcyon_config::HttpResRule>],
+    http_after_res: &[alcyon_config::Located<alcyon_config::HttpAfterResRule>],
+    tcp_conn: &[alcyon_config::Located<alcyon_config::TcpReqConnRule>],
+    tcp_sess: &[alcyon_config::Located<alcyon_config::TcpReqSessionRule>],
+    tcp_cont: &[alcyon_config::Located<alcyon_config::TcpReqContentRule>],
+    tcp_res: &[alcyon_config::Located<alcyon_config::TcpResContentRule>],
 ) -> u8 {
     let res_do_log = http_res.iter().any(|r| matches!(r.action, alcyon_config::HttpResAction::DoLog))
         || http_after_res.iter().any(|r| matches!(r.action, alcyon_config::HttpAfterResAction::DoLog))
@@ -10698,19 +10701,19 @@ fn eval_tcp_req_content_rules(
         }
         match &rule.action {
             alcyon_config::TcpReqContentAction::SilentDrop => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::SilentDrop(0);
             }
             alcyon_config::TcpReqContentAction::SilentDropTtl(ttl) => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::SilentDrop(*ttl);
             }
             alcyon_config::TcpReqContentAction::Reject => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Reject;
             }
             alcyon_config::TcpReqContentAction::Accept => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Done;
             }
             alcyon_config::TcpReqContentAction::TrackSc0 { table, expr: _ } => {
@@ -11035,26 +11038,26 @@ fn eval_tcp_res_content_rules(
         }
         match &rule.action {
             alcyon_config::TcpResAction::Accept => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Done;
             }
             alcyon_config::TcpResAction::Reject => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Reject;
             }
             alcyon_config::TcpResAction::SilentDrop => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::SilentDrop(0);
             }
             alcyon_config::TcpResAction::SilentDropTtl(ttl) => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::SilentDrop(*ttl);
             }
             // Final, like `accept`: the analyzer is done and later rules do not run. The
             // server-side close is performed by the caller (Step 3.45), which sees the
             // `Close` result the same way it sees `Reject`.
             alcyon_config::TcpResAction::Close => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Close;
             }
             alcyon_config::TcpResAction::SetVar { var_name, expr: _ } => {
@@ -14097,7 +14100,10 @@ impl EngineDispatcher<'_> {
                     } else {
                         Some(&proxies[entry.proxy_idx].http_req_rules)
                     };
-                    rules.and_then(|r| r.get(w.rule)).map(|rule| rule.line)
+                    rules
+                        .and_then(|r| r.get(w.rule))
+                        .filter(|rule| !matches!(rule.action, alcyon_config::HttpReqAction::WaitForBody { time_ms: None, .. }))
+                        .map(|rule| rule.line.get())
                 })
             {
                 note_last_rule(&mut entry.sess, line);
@@ -16919,9 +16925,7 @@ impl EngineDispatcher<'_> {
                 }
                 match &rule.action {
                     alcyon_config::TcpResAction::Accept => {
-                        if rule.line != 0 {
-                            entry.sess.strm.log.last_rule = rule.line;
-                        }
+                        entry.sess.strm.log.last_rule = rule.line.get();
                         break;
                     }
                     // `close` is terminal and drops the response like `reject` here (the mode
@@ -16929,17 +16933,13 @@ impl EngineDispatcher<'_> {
                     // RST-server / clean-client of Step 3.45); this path does not count a deny.
                     alcyon_config::TcpResAction::Reject | alcyon_config::TcpResAction::SilentDrop
                     | alcyon_config::TcpResAction::Close => {
-                        if rule.line != 0 {
-                            entry.sess.strm.log.last_rule = rule.line;
-                        }
+                        entry.sess.strm.log.last_rule = rule.line.get();
                         rejected = true;
                         break 'tcp true;
                     }
                     // `silent-drop rst-ttl <n>`: the client connection is reset with the TTL.
                     alcyon_config::TcpResAction::SilentDropTtl(ttl) => {
-                        if rule.line != 0 {
-                            entry.sess.strm.log.last_rule = rule.line;
-                        }
+                        entry.sess.strm.log.last_rule = rule.line.get();
                         rejected = true;
                         rejected_ttl = Some(*ttl);
                         break 'tcp true;
@@ -17027,7 +17027,7 @@ impl EngineDispatcher<'_> {
                     continue;
                 }
                 let start = resume.filter(|w| w.list == list).map_or(0, |w| w.rule);
-                let rules = proxies[px].http_res_rules.iter().zip(&proxies[px].rules.http_res).map(|(r, rc)| (ResOp::of_res(&r.action, rc), rc.cond.as_ref(), r.line));
+                let rules = proxies[px].http_res_rules.iter().zip(&proxies[px].rules.http_res).map(|(r, rc)| (ResOp::of_res(&r.action, rc), rc.cond.as_ref(), r.line.get()));
                 let caps = (!fe_res_slots.is_empty()).then_some((&mut res_caps, &fe_res_slots[..]));
                 let mut check = |rule: usize, time_ms: u32, at_least: u32| -> BodyWait {
                     let here = resume.filter(|w| w.list == list && w.rule == rule);
@@ -18124,7 +18124,7 @@ impl EngineDispatcher<'_> {
         let act_conn = proxies[proxy_idx].counters().act_conn.load(Ordering::Relaxed);
         // The stream a `do-resolve` wakes (T489).
         let my_task = entry.task;
-        let eval_http_rules_held = |rules: &[alcyon_config::HttpReqRule], compiled: &[crate::rule_compiled::Rule], acls: &alcyon_sample::Acls, sess: &mut TcpSession, be_retries: u16, fe_name: Option<&str>, be_name: Option<&str>, pages_idx: usize, be_stage: bool, start: usize| -> Result<RuleFlow, u16> {
+        let eval_http_rules_held = |rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], compiled: &[crate::rule_compiled::Rule], acls: &alcyon_sample::Acls, sess: &mut TcpSession, be_retries: u16, fe_name: Option<&str>, be_name: Option<&str>, pages_idx: usize, be_stage: bool, start: usize| -> Result<RuleFlow, u16> {
             // CP4a-2: what does not change while the rules run, once for the phase; each rule's
             // context is this and the live session, read at the fetch (`LiveReq`).
             let (fc_fd, bc_fd, tcp_info_reader) = tcp_info_from_sess(sess);
@@ -18198,7 +18198,7 @@ impl EngineDispatcher<'_> {
                         | alcyon_config::HttpReqAction::SilentDrop
                         | alcyon_config::HttpReqAction::SilentDropTtl(_)
                 ) {
-                    note_last_rule(sess, rule.line);
+                    note_last_rule(sess, rule.line.get());
                 }
 
 
@@ -18255,7 +18255,7 @@ impl EngineDispatcher<'_> {
                         // `http_req_get_intercept_rule` sets `last_entity` once `http_action_return`
                         // returns, so `http-after-response` inside `return` sees nothing, while the
                         // log line sees the rule.
-                        note_last_rule(sess, rule.line);
+                        note_last_rule(sess, rule.line.get());
                         return Ok(RuleFlow::Replied);
                     }
                     // `use-service prometheus-exporter`: the metrics page answers the request and
@@ -18937,7 +18937,9 @@ impl EngineDispatcher<'_> {
                             BodyWait::TimedOut => {
                                 // The wait ended in `ACT_RET_ABRT`, so the rule is the
                                 // entity that ended the rule set: `last_entity` names it.
-                                note_last_rule(sess, rule.line);
+                                if time_ms.is_some() {
+                                    note_last_rule(sess, rule.line.get());
+                                }
                                 sess.strm.log.term.get_or_insert(*b"cR");
                                 return Err(408);
                             }
@@ -18960,7 +18962,9 @@ impl EngineDispatcher<'_> {
                             // A broken `at_least` expression is an `ACT_RET_INV`: the rule
                             // is the one that ended the set, so `last_entity` names it.
                             BodyWait::Malformed => {
-                                note_last_rule(sess, rule.line);
+                                if time_ms.is_some() {
+                                    note_last_rule(sess, rule.line.get());
+                                }
                                 return Err(400);
                             }
                         }

@@ -836,7 +836,7 @@ fn main() {
     //     A refusal of a `tcp-*` rule carries the line the rule is on, and `HAProxy` puts the
     //     file and the line in front of it ("parsing [t.cfg:10] : ...").
     if let Err(e) = alcyon_rt::rule_exprs::validate_config_line(&config) {
-        let at = if e.line == 0 { None } else { Some(e.line as usize) };
+        let at = e.line.map(|n| n.get() as usize);
         config_failed(&config_starts, at, &e.text);
     }
 

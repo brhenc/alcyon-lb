@@ -364,8 +364,6 @@ pub enum RetriesValue {
 pub struct HttpReqRule {
     pub action: HttpReqAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 
 /// Modern HTTP-response action.
@@ -529,8 +527,6 @@ pub enum RedirectCookie {
 pub struct HttpResRule {
     pub action: HttpResAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 
 /// Modern HTTP-after-response action.

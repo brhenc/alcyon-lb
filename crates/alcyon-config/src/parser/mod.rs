@@ -19,7 +19,7 @@ use crate::ast::{LogForwardSection, LogProfileSection, MailersSection, RingSecti
     GlobalSetVar, HashFunction, HashMethod, HashPreserveAffinity, HashType, UriHash, HttpAfterResAction, HttpAfterResRule, HttpCheckAction, HttpCheckExpectPattern,
     HttpChkConfig, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, HttpReuse, RedirectCookie, RedirectKind, RedirectRule, RetriesValue,
     CheckSendProxy,
-    EmailAlert, HeaderCapture, ListenSection, LogConfig, LogFacility, LogFormatSpec, LogLevel, LogTarget, MatchType, Mode,
+    EmailAlert, HeaderCapture, ListenSection, Located, LogConfig, LogFacility, LogFormatSpec, LogLevel, LogTarget, MatchType, Mode,
     MysqlCheckVersion, ProtoCheckConfig, ResolvedCheckConfig, ResolvedHttpCheck,
     HdrPattern, ResolvedHttpExpectRule, ResolvedHttpSend, ResolvedHttpStep, ResolvedTcpStep, SampleRef, SectionKind, Server, ServerSsl,
     SslExtraFiles, SslVerify, StatsConfig, TlsVersion,
@@ -2459,7 +2459,7 @@ pub(crate) fn validate_config(
         // (`proto h2`, `switch-mode http proto h2`) with a buffer a frame does not fit in.
         // `HAProxy` then fails every HTTP/2 request on that bind (T223); Alcyon does not start
         // a listener that cannot serve.
-        let switch_h2 = |rules: &[TcpReqContentRule]| {
+        let switch_h2 = |rules: &[Located<TcpReqContentRule>]| {
             rules.iter().any(|r| matches!(&r.action, TcpReqContentAction::SwitchModeHttp { proto: Some(p) } if p == "h2"))
         };
         let cleartext = listens.iter().any(|l| l.binds.iter().any(|b| b.proto.as_deref() == Some("h2")) || switch_h2(&l.tcp_req_content_rules))
