@@ -38,7 +38,8 @@ use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The binary under test: the oracle when `T281_ORACLE` is set, alcyon otherwise.
@@ -48,6 +49,19 @@ fn bin() -> String {
 
 struct Holding {
     addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Holding {
+    /// Stop accepting: set the flag, then wake the blocked `accept` with one connection.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Holding {
@@ -55,8 +69,13 @@ impl Holding {
     fn start() -> Holding {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind holding listener");
         let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
             for conn in listener.incoming() {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
                 let Ok(mut conn) = conn else { continue };
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 1024];
@@ -64,7 +83,7 @@ impl Holding {
                 });
             }
         });
-        Holding { addr }
+        Holding { addr, stop, thread: Some(thread) }
     }
 }
 
@@ -106,7 +125,7 @@ fn start(global_line: &str, holding: SocketAddr) -> Proxy {
         q = holding,
     );
     std::fs::write(&cfg, &conf).expect("cfg");
-    let mut child = Command::new(bin())
+    let child = Command::new(bin())
         .args(["-f", &cfg.to_string_lossy(), "-db"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
