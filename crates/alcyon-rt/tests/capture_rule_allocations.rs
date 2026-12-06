@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use alcyon_alloc::CountingAllocator;
-use alcyon_config::ast::{BackendSection, Config, FrontendSection, HttpReqAction, HttpReqRule, Mode, Server};
+use alcyon_config::ast::{Located, BackendSection, Config, FrontendSection, HttpReqAction, HttpReqRule, Mode, Server};
 use alcyon_rt::engine::Engine;
 
 #[global_allocator]
@@ -52,7 +52,7 @@ fn drive(fe: SocketAddr, e: &mut Engine) {
     assert!(text.starts_with("HTTP/1.1 200"), "the request must succeed to be measured, got {text:?}");
 }
 
-fn allocations_of_one_request(rules: Vec<HttpReqRule>) -> usize {
+fn allocations_of_one_request(rules: Vec<Located<HttpReqRule>>) -> usize {
     let sl = TcpListener::bind("127.0.0.1:0").expect("bind");
     let sa = sl.local_addr().expect("addr");
     let fa = common::reserve_addr();
@@ -102,11 +102,10 @@ fn allocations_of_one_request(rules: Vec<HttpReqRule>) -> usize {
 
 #[test]
 fn a_capture_rule_does_not_parse_its_expression_per_request() {
-    let capture = |expr: &str| HttpReqRule {
+    let capture = |expr: &str| Located::new(std::num::NonZeroU32::MIN, HttpReqRule {
         action: HttpReqAction::Capture { expr: expr.into(), len: Some(20), id: None },
         cond: None,
-        line: 0,
-    };
+    });
     let without = allocations_of_one_request(Vec::new());
     let with = allocations_of_one_request(vec![capture("req.hdr(host)")]);
     // What evaluating the sample and storing the capture costs is a few allocations

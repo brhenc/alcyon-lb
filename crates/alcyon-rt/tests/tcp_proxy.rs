@@ -10,7 +10,7 @@
 
 mod common;
 
-use alcyon_config::ast::{
+use alcyon_config::ast::{Located, 
     BackendSection, Config, FrontendSection, Mode, Server, StickTableConfigAst,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule,
     TcpReqSessionAction, TcpReqSessionRule,
@@ -440,19 +440,17 @@ fn sc_inc_gpc0_increments_counter_and_reports_via_show_table() {
             expire: Duration::from_secs(60),
             store_fields: vec!["gpc0".into()],
         }),
-        tcp_req_session_rules: vec![TcpReqSessionRule {
+        tcp_req_session_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqSessionRule {
             action: TcpReqSessionAction::TrackSc0 {
                 expr: "src".into(),
                 table: None,
             },
             cond: None,
-            line: 0,
-        }],
-        tcp_req_content_rules: vec![TcpReqContentRule {
+        })],
+        tcp_req_content_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqContentRule {
             action: TcpReqContentAction::ScIncGpc0 { sc: 0 },
             cond: None,
-            line: 0,
-        }],
+        })],
         ..Default::default()
     };
 
@@ -483,14 +481,13 @@ fn without_sc_inc_gpc0_gpc0_remains_zero() {
             expire: Duration::from_secs(60),
             store_fields: vec!["gpc0".into()],
         }),
-        tcp_req_session_rules: vec![TcpReqSessionRule {
+        tcp_req_session_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqSessionRule {
             action: TcpReqSessionAction::TrackSc0 {
                 expr: "src".into(),
                 table: None,
             },
             cond: None,
-            line: 0,
-        }],
+        })],
         tcp_req_content_rules: Vec::new(),
         ..Default::default()
     };
@@ -522,14 +519,13 @@ fn session_scope_tracking_populates_stick_table() {
             expire: Duration::from_secs(60),
             store_fields: vec!["conn_cnt".into()],
         }),
-        tcp_req_session_rules: vec![TcpReqSessionRule {
+        tcp_req_session_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqSessionRule {
             action: TcpReqSessionAction::TrackSc0 {
                 expr: "src".into(),
                 table: None,
             },
             cond: None,
-            line: 0,
-        }],
+        })],
         ..Default::default()
     };
 
@@ -827,11 +823,10 @@ fn test_tcp_request_connection_reject_and_silent_drop() {
             bind: Some(fe_addr1),
             mode: Mode::Tcp,
             clitimeout: Some(Duration::from_secs(3)),
-            tcp_req_conn_rules: vec![TcpReqConnRule {
+            tcp_req_conn_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqConnRule {
                 action: TcpReqConnAction::Reject,
                 cond: None,
-                line: 0,
-            }],
+            })],
             ..Default::default()
         }],
         ..Default::default()
@@ -853,11 +848,10 @@ fn test_tcp_request_connection_reject_and_silent_drop() {
             bind: Some(fe_addr2),
             mode: Mode::Tcp,
             clitimeout: Some(Duration::from_secs(3)),
-            tcp_req_conn_rules: vec![TcpReqConnRule {
+            tcp_req_conn_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqConnRule {
                 action: TcpReqConnAction::SilentDrop,
                 cond: None,
-                line: 0,
-            }],
+            })],
             ..Default::default()
         }],
         ..Default::default()
@@ -882,11 +876,10 @@ fn test_tcp_request_session_reject_and_silent_drop() {
             bind: Some(fe_addr1),
             mode: Mode::Tcp,
             clitimeout: Some(Duration::from_secs(3)),
-            tcp_req_session_rules: vec![TcpReqSessionRule {
+            tcp_req_session_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqSessionRule {
                 action: TcpReqSessionAction::Reject,
                 cond: None,
-                line: 0,
-            }],
+            })],
             ..Default::default()
         }],
         ..Default::default()
@@ -912,11 +905,10 @@ fn test_tcp_request_session_reject_and_silent_drop() {
             bind: Some(fe_addr2),
             mode: Mode::Tcp,
             clitimeout: Some(Duration::from_secs(3)),
-            tcp_req_session_rules: vec![TcpReqSessionRule {
+            tcp_req_session_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqSessionRule {
                 action: TcpReqSessionAction::SilentDrop,
                 cond: None,
-                line: 0,
-            }],
+            })],
             ..Default::default()
         }],
         ..Default::default()
@@ -942,11 +934,10 @@ fn test_tcp_request_content_reject_and_silent_drop() {
             mode: Mode::Tcp,
             clitimeout: Some(Duration::from_secs(3)),
             tcp_req_inspect_delay: Some(Duration::from_millis(500)),
-            tcp_req_content_rules: vec![TcpReqContentRule {
+            tcp_req_content_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqContentRule {
                 action: TcpReqContentAction::Reject,
                 cond: None,
-                line: 0,
-            }],
+            })],
             ..Default::default()
         }],
         ..Default::default()
@@ -969,11 +960,10 @@ fn test_tcp_request_content_reject_and_silent_drop() {
             mode: Mode::Tcp,
             clitimeout: Some(Duration::from_secs(3)),
             tcp_req_inspect_delay: Some(Duration::from_millis(500)),
-            tcp_req_content_rules: vec![TcpReqContentRule {
+            tcp_req_content_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqContentRule {
                 action: TcpReqContentAction::SilentDrop,
                 cond: None,
-                line: 0,
-            }],
+            })],
             ..Default::default()
         }],
         ..Default::default()

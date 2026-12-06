@@ -178,21 +178,21 @@ pub struct DefaultsSection {
     /// Default TCP check mode enabled (`option tcp-check`).
     pub tcp_check: bool,
     /// Default HTTP request rules (`http-request`).
-    pub http_req_rules: Vec<HttpReqRule>,
+    pub http_req_rules: Vec<Located<HttpReqRule>>,
     /// Default HTTP response rules (`http-response`).
-    pub http_res_rules: Vec<HttpResRule>,
+    pub http_res_rules: Vec<Located<HttpResRule>>,
     /// Default HTTP after-response rules (`http-after-response`).
-    pub http_after_res_rules: Vec<HttpAfterResRule>,
+    pub http_after_res_rules: Vec<Located<HttpAfterResRule>>,
     /// Default TCP request connection rules (`tcp-request connection`).
-    pub tcp_req_conn_rules: Vec<TcpReqConnRule>,
+    pub tcp_req_conn_rules: Vec<Located<TcpReqConnRule>>,
     /// Default TCP request session rules (`tcp-request session`).
-    pub tcp_req_session_rules: Vec<TcpReqSessionRule>,
+    pub tcp_req_session_rules: Vec<Located<TcpReqSessionRule>>,
     /// Default TCP request content rules (`tcp-request content`).
-    pub tcp_req_content_rules: Vec<TcpReqContentRule>,
+    pub tcp_req_content_rules: Vec<Located<TcpReqContentRule>>,
     /// Default TCP response inspection delay.
     pub tcp_res_inspect_delay: Option<Duration>,
     /// Default TCP response content rules (`tcp-response content`).
-    pub tcp_res_content_rules: Vec<TcpResContentRule>,
+    pub tcp_res_content_rules: Vec<Located<TcpResContentRule>>,
     /// Default custom error pages (`errorfile`/`errorfiles`), keyed by status code.
     pub error_files: HashMap<u16, Vec<u8>>,
     /// Default `http-error` overrides, keyed by status code.
@@ -803,21 +803,21 @@ pub struct ListenSection {
     /// TCP-request inspect delay.
     pub tcp_req_inspect_delay: Option<Duration>,
     /// Modern TCP-request connection rules.
-    pub tcp_req_conn_rules: Vec<TcpReqConnRule>,
+    pub tcp_req_conn_rules: Vec<Located<TcpReqConnRule>>,
     /// Modern TCP-request session rules.
-    pub tcp_req_session_rules: Vec<TcpReqSessionRule>,
+    pub tcp_req_session_rules: Vec<Located<TcpReqSessionRule>>,
     /// Modern TCP-request content rules.
-    pub tcp_req_content_rules: Vec<TcpReqContentRule>,
+    pub tcp_req_content_rules: Vec<Located<TcpReqContentRule>>,
     /// TCP-response inspect delay.
     pub tcp_res_inspect_delay: Option<Duration>,
     /// Modern TCP-response content rules.
-    pub tcp_res_content_rules: Vec<TcpResContentRule>,
+    pub tcp_res_content_rules: Vec<Located<TcpResContentRule>>,
     /// Modern HTTP-request rules.
-    pub http_req_rules: Vec<HttpReqRule>,
+    pub http_req_rules: Vec<Located<HttpReqRule>>,
     /// Modern HTTP-response rules.
-    pub http_res_rules: Vec<HttpResRule>,
+    pub http_res_rules: Vec<Located<HttpResRule>>,
     /// Modern HTTP-after-response rules.
-    pub http_after_res_rules: Vec<HttpAfterResRule>,
+    pub http_after_res_rules: Vec<Located<HttpAfterResRule>>,
     /// Whether this listen section accepts PROXY protocol (v1 or v2).
     pub accept_proxy: bool,
     /// Whether this listen section strictly requires PROXY protocol v2.
@@ -934,12 +934,14 @@ pub struct StatsConfig {
 pub struct StatsAuth {
     /// `stats auth <user>:<password>`, in the order written (a repeated user is ignored).
     pub users: Vec<(Box<str>, Box<str>)>,
+    /// Line of the first `stats auth` directive, for the synthesized auth rule.
+    pub auth_line: Option<std::num::NonZeroU32>,
     /// `stats realm`.
     pub realm: Option<Box<str>>,
     /// `stats show-version` (and not `hide-version` after it): the page names the build.
     pub show_version: bool,
     /// `stats http-request`, then the rule `stats auth` becomes (see `finish_stats_auth`).
-    pub http_req_rules: Vec<HttpReqRule>,
+    pub http_req_rules: Vec<Located<HttpReqRule>>,
     /// `stats scope <proxy>`, in the order written (a repeated name is ignored, as in
     /// HAProxy's `stats_add_scope`). `.` names the proxy serving the page. The stats page
     /// shows a proxy only when its name is here, or when the list is empty (no scope line).
@@ -967,7 +969,7 @@ impl StatsConfig {
 
     /// The `stats http-request` rules, `stats auth`'s included.
     #[must_use]
-    pub fn http_req_rules(&self) -> &[HttpReqRule] {
+    pub fn http_req_rules(&self) -> &[Located<HttpReqRule>] {
         self.auth.as_deref().map_or(&[], |a| &a.http_req_rules)
     }
 
@@ -1218,17 +1220,17 @@ pub struct FrontendSection {
     /// TCP-request inspect delay.
     pub tcp_req_inspect_delay: Option<Duration>,
     /// Modern TCP-request connection rules.
-    pub tcp_req_conn_rules: Vec<TcpReqConnRule>,
+    pub tcp_req_conn_rules: Vec<Located<TcpReqConnRule>>,
     /// Modern TCP-request session rules.
-    pub tcp_req_session_rules: Vec<TcpReqSessionRule>,
+    pub tcp_req_session_rules: Vec<Located<TcpReqSessionRule>>,
     /// Modern TCP-request content rules.
-    pub tcp_req_content_rules: Vec<TcpReqContentRule>,
+    pub tcp_req_content_rules: Vec<Located<TcpReqContentRule>>,
     /// Modern HTTP-request rules.
-    pub http_req_rules: Vec<HttpReqRule>,
+    pub http_req_rules: Vec<Located<HttpReqRule>>,
     /// Modern HTTP-response rules.
-    pub http_res_rules: Vec<HttpResRule>,
+    pub http_res_rules: Vec<Located<HttpResRule>>,
     /// Modern HTTP-after-response rules.
-    pub http_after_res_rules: Vec<HttpAfterResRule>,
+    pub http_after_res_rules: Vec<Located<HttpAfterResRule>>,
     /// Whether this frontend accepts PROXY protocol (v1 or v2).
     pub accept_proxy: bool,
     /// Whether this frontend strictly requires PROXY protocol v2.
@@ -1444,17 +1446,17 @@ pub struct BackendSection {
     /// TCP-request inspect delay.
     pub tcp_req_inspect_delay: Option<Duration>,
     /// Modern TCP-request content rules.
-    pub tcp_req_content_rules: Vec<TcpReqContentRule>,
+    pub tcp_req_content_rules: Vec<Located<TcpReqContentRule>>,
     /// TCP-response inspect delay.
     pub tcp_res_inspect_delay: Option<Duration>,
     /// Modern TCP-response content rules.
-    pub tcp_res_content_rules: Vec<TcpResContentRule>,
+    pub tcp_res_content_rules: Vec<Located<TcpResContentRule>>,
     /// Modern HTTP-request rules.
-    pub http_req_rules: Vec<HttpReqRule>,
+    pub http_req_rules: Vec<Located<HttpReqRule>>,
     /// Modern HTTP-response rules.
-    pub http_res_rules: Vec<HttpResRule>,
+    pub http_res_rules: Vec<Located<HttpResRule>>,
     /// Modern HTTP-after-response rules.
-    pub http_after_res_rules: Vec<HttpAfterResRule>,
+    pub http_after_res_rules: Vec<Located<HttpAfterResRule>>,
     /// Forwardfor header options.
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).

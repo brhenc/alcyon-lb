@@ -419,7 +419,7 @@ pub(crate) fn parse_capture(
 }
 
 /// The request capture slots `http-request capture` rules (without `id`) have taken.
-pub(crate) fn rule_capture_slots(rules: &[HttpReqRule]) -> usize {
+pub(crate) fn rule_capture_slots(rules: &[Located<HttpReqRule>]) -> usize {
     rules.iter().filter(|r| matches!(r.action, HttpReqAction::Capture { id: None, .. })).count()
 }
 

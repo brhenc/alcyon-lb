@@ -20,10 +20,11 @@
 
 use alcyon_config::{
     Config, AclCondition, AclRule, AclTerm, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
-    HttpResRule, RetriesValue, TcpReqConnAction, TcpReqConnRule, TcpReqContentAction,
+    HttpResRule, Located, RetriesValue, TcpReqConnAction, TcpReqConnRule, TcpReqContentAction,
     TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, TcpResAction, TcpResContentRule,
 };
 use std::cell::Cell;
+use std::num::NonZeroU32;
 use crate::proxy_state::{check_expr, Where};
 use alcyon_config::SectionKind;
 use alcyon_sample::Registry;
@@ -403,19 +404,16 @@ fn is_tos_mark_action(action: &str) -> bool {
 /// The expressions one rule carries, with the action keyword `HAProxy` names in its error.
 type Exprs<'a> = Vec<(String, &'a str, bool)>;
 
-/// One rule's expressions together with the configuration line the rule was written on (`0`
-/// for the rules that carry none). `HAProxy` prints `parsing [<file>:<line>] : ` for every
-/// refusal and warning it reports from a `tcp-*` rule (`tcp_parse_tcp_req`, `tcp_parse_tcp_rep`),
-/// and only those: the HTTP rules are reported as `error detected in ...` without a line.
-type Located<'a> = (Exprs<'a>, u32);
+/// One rule's expressions together with the 1-based configuration line the rule was written on.
+type LocatedExprs<'a> = (Exprs<'a>, NonZeroU32);
 
 /// A refusal of a rule, with the line it is about. `HAProxy` prefixes its alert with
 /// `parsing [<file>:<line>] : `; the file is resolved by the caller, which knows the
 /// configuration's line-to-file map.
 #[derive(Debug, Clone)]
 pub struct RuleError {
-    /// The line of the joined configuration, or `0` when the rule carries none.
-    pub line: u32,
+    /// The 1-based line of the joined configuration, or `None` for checks that have no rule line.
+    pub line: Option<NonZeroU32>,
     /// The sentence that follows the `parsing [<file>:<line>] : ` prefix.
     pub text: String,
 }
@@ -581,18 +579,18 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
 struct Section<'a> {
     what: String,
     at: Where<'a>,
-    http_req: &'a [HttpReqRule],
-    http_res: &'a [HttpResRule],
-    http_after_res: &'a [HttpAfterResRule],
-    tcp_conn: &'a [TcpReqConnRule],
-    tcp_session: &'a [TcpReqSessionRule],
-    tcp_content: &'a [TcpReqContentRule],
-    tcp_res_content: &'a [TcpResContentRule],
+    http_req: &'a [Located<HttpReqRule>],
+    http_res: &'a [Located<HttpResRule>],
+    http_after_res: &'a [Located<HttpAfterResRule>],
+    tcp_conn: &'a [Located<TcpReqConnRule>],
+    tcp_session: &'a [Located<TcpReqSessionRule>],
+    tcp_content: &'a [Located<TcpReqContentRule>],
+    tcp_res_content: &'a [Located<TcpResContentRule>],
 }
 
 impl Section<'_> {
-    fn check(&self, config: &Config, registry: &Registry, line: &Cell<u32>) -> Result<(), String> {
-        let lists: [(&str, Vec<Located<'_>>); 7] = [
+    fn check(&self, config: &Config, registry: &Registry, line: &Cell<Option<NonZeroU32>>) -> Result<(), String> {
+        let lists: [(&str, Vec<LocatedExprs<'_>>); 7] = [
             ("http-request", self.http_req.iter().map(|r| (http_req(&r.action), r.line)).collect()),
             (
                 "http-response",
@@ -600,7 +598,7 @@ impl Section<'_> {
             ),
             (
                 "http-after-response",
-                self.http_after_res.iter().map(|r| (http_after_res(&r.action), 0)).collect(),
+                self.http_after_res.iter().map(|r| (http_after_res(&r.action), r.line)).collect(),
             ),
             (
                 "tcp-request connection",
@@ -656,7 +654,7 @@ impl Section<'_> {
                     // what it is set to here), and names the rule itself only for `track-sc`
                     // (`tcp_parse_request_rule`, `tcp_parse_response_rule`).
                     let wrap = |e: String| -> String {
-                        line.set(*rule_line);
+                        line.set(Some(*rule_line));
                         if kw.starts_with("http-") {
                             let stop = if e.ends_with('.') { "" } else { "." };
                             format!("error detected in {} while parsing '{kw} {action}' rule : {e}{stop}", self.what)
@@ -784,14 +782,14 @@ fn tcp_named(kw: &str, action: &str, text: &str) -> String {
 /// `HAProxy` names them: "error detected in backend 'be' while parsing 'http-request
 /// set-retries' rule : unknown fetch method 'nosuch'".
 pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), String> {
-    validate_rule_exprs_line(config, registry, &Cell::new(0))
+    validate_rule_exprs_line(config, registry, &Cell::new(None))
 }
 
 /// As [`validate_rule_exprs`], but also reports the line the first refusal is about.
 fn validate_rule_exprs_line(
     config: &Config,
     registry: &Registry,
-    line: &Cell<u32>,
+    line: &Cell<Option<NonZeroU32>>,
 ) -> Result<(), String> {
     let mut sections = Vec::new();
     if let Some(d) = &config.defaults {
@@ -1017,7 +1015,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 /// # Errors
 /// The first refusal, with its line (`0` when it is about a rule that carries none).
 pub fn validate_config_line(config: &Config) -> Result<(), RuleError> {
-    let line = Cell::new(0);
+    let line = Cell::new(None);
     let registry = crate::engine::sample_registry();
     let run = || -> Result<(), String> {
         crate::proxy_state::check_sample_refs(config, registry)?;
@@ -1095,18 +1093,18 @@ fn cond_term_fetch<'b>(term: &'b AclTerm, acls: &'b [AclRule]) -> Option<&'b str
 fn section_cond_warnings(
     kind: &str,
     acls: &[AclRule],
-    conn: &[TcpReqConnRule],
-    session: &[TcpReqSessionRule],
-    content: &[TcpReqContentRule],
-    rep_content: &[TcpResContentRule],
+    conn: &[Located<TcpReqConnRule>],
+    session: &[Located<TcpReqSessionRule>],
+    content: &[Located<TcpReqContentRule>],
+    rep_content: &[Located<TcpResContentRule>],
 ) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     let rules: Vec<(&str, &str, u32, Option<&AclCondition>)> = conn
         .iter()
-        .map(|r| ("tcp-request", "connection", r.line, r.cond.as_ref()))
-        .chain(session.iter().map(|r| ("tcp-request", "session", r.line, r.cond.as_ref())))
-        .chain(content.iter().map(|r| ("tcp-request", "content", r.line, r.cond.as_ref())))
-        .chain(rep_content.iter().map(|r| ("tcp-response", "content", r.line, r.cond.as_ref())))
+        .map(|r| ("tcp-request", "connection", r.line.get(), r.cond.as_ref()))
+        .chain(session.iter().map(|r| ("tcp-request", "session", r.line.get(), r.cond.as_ref())))
+        .chain(content.iter().map(|r| ("tcp-request", "content", r.line.get(), r.cond.as_ref())))
+        .chain(rep_content.iter().map(|r| ("tcp-response", "content", r.line.get(), r.cond.as_ref())))
         .collect();
     for (directive, action, line, cond) in rules {
         let cond = match cond {

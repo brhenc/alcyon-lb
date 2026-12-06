@@ -346,8 +346,8 @@ impl Rules {
     #[must_use]
     pub fn with_res_actions(
         mut self,
-        http_res: &[alcyon_config::HttpResRule],
-        http_after_res: &[alcyon_config::HttpAfterResRule],
+        http_res: &[alcyon_config::Located<alcyon_config::HttpResRule>],
+        http_after_res: &[alcyon_config::Located<alcyon_config::HttpAfterResRule>],
     ) -> Self {
         self.res_uses_log_level = http_res.iter().any(|r| {
             matches!(r.action, HttpResAction::SetLogLevel(_) | HttpResAction::DoLog)
@@ -479,7 +479,7 @@ use alcyon_sample::patref;
 
 /// The `http-request` rules', in their order.
 #[must_use]
-pub fn http_req(rules: &[alcyon_config::HttpReqRule], acls: &Acls) -> Vec<Rule> {
+pub fn http_req(rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
@@ -571,7 +571,7 @@ fn res_header(cond: Option<&AclCondition>, acls: &Acls, name: &str, fmt: &str) -
 
 /// The `http-response` rules', in their order.
 #[must_use]
-pub fn http_res(rules: &[alcyon_config::HttpResRule], acls: &Acls) -> Vec<Rule> {
+pub fn http_res(rules: &[alcyon_config::Located<alcyon_config::HttpResRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| match &r.action {
@@ -600,7 +600,7 @@ pub fn http_res(rules: &[alcyon_config::HttpResRule], acls: &Acls) -> Vec<Rule> 
 
 /// The `http-after-response` rules', in their order.
 #[must_use]
-pub fn http_after_res(rules: &[alcyon_config::HttpAfterResRule], acls: &Acls) -> Vec<Rule> {
+pub fn http_after_res(rules: &[alcyon_config::Located<alcyon_config::HttpAfterResRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| match &r.action {
@@ -710,7 +710,7 @@ pub fn stick(rules: &[alcyon_config::StickRule], acls: &Acls) -> Vec<Rule> {
 /// The `tcp-request connection` rules', in their order: the condition, and the expression of
 /// `track-sc`, `set-src`, `set-dst` and their ports.
 #[must_use]
-pub fn tcp_req_conn(rules: &[alcyon_config::TcpReqConnRule], acls: &Acls) -> Vec<Rule> {
+pub fn tcp_req_conn(rules: &[alcyon_config::Located<alcyon_config::TcpReqConnRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
@@ -744,7 +744,7 @@ pub fn tcp_req_conn(rules: &[alcyon_config::TcpReqConnRule], acls: &Acls) -> Vec
 
 /// The `tcp-request session` rules', in their order.
 #[must_use]
-pub fn tcp_req_session(rules: &[alcyon_config::TcpReqSessionRule], acls: &Acls) -> Vec<Rule> {
+pub fn tcp_req_session(rules: &[alcyon_config::Located<alcyon_config::TcpReqSessionRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
@@ -778,7 +778,7 @@ pub fn tcp_req_session(rules: &[alcyon_config::TcpReqSessionRule], acls: &Acls) 
 
 /// The `tcp-request content` rules', in their order.
 #[must_use]
-pub fn tcp_req_content(rules: &[alcyon_config::TcpReqContentRule], acls: &Acls) -> Vec<Rule> {
+pub fn tcp_req_content(rules: &[alcyon_config::Located<alcyon_config::TcpReqContentRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
@@ -816,7 +816,7 @@ pub fn tcp_req_content(rules: &[alcyon_config::TcpReqContentRule], acls: &Acls) 
 
 /// The `tcp-response content` rules', in their order.
 #[must_use]
-pub fn tcp_res_content(rules: &[alcyon_config::TcpResContentRule], acls: &Acls) -> Vec<Rule> {
+pub fn tcp_res_content(rules: &[alcyon_config::Located<alcyon_config::TcpResContentRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| match &r.action {
