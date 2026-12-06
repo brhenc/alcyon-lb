@@ -1135,3 +1135,14 @@ Deliberate security difference at bind time (stricter than HAProxy):
   binding and uses `RENAME_NOREPLACE` when the target was absent; it refuses to start and
   leaves any existing non-socket untouched. Existing stale or live UNIX sockets are replaced
   atomically.
+
+## `stats-file`: only some counters are preloaded (STATSFILE-LOAD, until C0197)
+
+HAProxy preloads every generic counter column its `dump stats-file` writes (about 40 per
+row: `dreq`, `ereq`, `eresp`, `wretr`, `wredis`, `srv_abrt`, `comp_*`, `conn_tot`, `intercepted`,
+`dcon`, `dses`, `wrew`, `connect`, `reuse`, `cache_*`, `eint`, `h1/h2/h3sess`, `h1/h2/h3req`,
+`req_other`, `reqbin`/`reqbout`/`resbin`/`resbout` and others). Its `bin`/`bout` come from
+`reqbin`/`resbin`, and a frontend's `req_tot` is `h1req + h2req + h3req + req_other`.
+
+Alcyon preloads `stot`, `bin`, `bout`, `hrsp_*`, `lbtot`, `econ` and `cli_abrt`. The other
+columns are skipped without a warning and start at 0. Case C0197-STATSFILE-COLS wires them.
