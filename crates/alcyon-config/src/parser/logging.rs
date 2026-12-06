@@ -333,9 +333,9 @@ pub(crate) fn parse_log_option(tokens: &[Token], kw: &Token) -> Option<Result<Lo
     Some(Ok(if name == "httplog" { LogFormatSpec::Http { clf } } else { LogFormatSpec::Tcp { clf } }))
 }
 
-/// `tune.http.cookielen`: the capture length of a `capture cookie` is cut at one less,
-/// unless the tune sets it; 64 is the default.
-const COOKIE_LEN_TUNE: usize = 64;
+/// `tune.http.cookielen`: the longest `capture cookie <name> len <len>` allowed; a longer
+/// `len` is cut to this with a warning. The default when the tune is unset.
+pub(crate) const DEFAULT_COOKIE_LEN: usize = 63;
 
 /// `HAProxy`'s `atol`: an optional sign, then the digits, stopping at the first other byte
 /// (0 without any). `i64` so a value past `INT_MAX` is detected, not wrapped.
@@ -375,6 +375,7 @@ pub(crate) fn parse_capture(
     tokens: &[Token],
     kw: &Token,
     px_word: &'static str,
+    cookie_len: usize,
 ) -> Result<(), ConfigError> {
     let word = |i: usize| tokens.get(i).map_or("", |t| t.text.as_str());
     if word(1) == "cookie" {
@@ -389,9 +390,9 @@ pub(crate) fn parse_capture(
             return Err(ConfigError::new(kw.line, kw.col, format!("'capture cookie': invalid length '{raw}'.")));
         }
         let mut len = len as usize;
-        if len >= COOKIE_LEN_TUNE {
-            warn::push(kw.line, WarnStyle::Bare, &format!("truncating capture length to {} bytes for {px_word} '{{px}}'.", COOKIE_LEN_TUNE - 1));
-            len = COOKIE_LEN_TUNE - 1;
+        if len > cookie_len {
+            warn::push(kw.line, WarnStyle::Bare, &format!("truncating capture length to {} bytes for {px_word} '{{px}}'.", cookie_len));
+            len = cookie_len;
         }
         *cookie = Some(CookieCapture { name: word(2).to_string(), len });
         return Ok(());

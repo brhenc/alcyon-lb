@@ -215,6 +215,8 @@ run_closed() {
 
 # --- run ------------------------------------------------------------------------------
 export CARGO_TARGET_DIR ALCYON_GATE_SLOT CARGO_INCREMENTAL
+# A gate counts every suite failure: the host waivers are for runs on other hosts (harness/suite.py).
+unset ALCYON_SUITE_HOST_FLAKES ALCYON_SUITE_HOST_FAILURES
 CARGO_INCREMENTAL=0
 CARGO_TARGET_DIR=$(slot_target "$SLOT")
 # Per-slot ports for stages with fixed ones (diff-fuzz): two gates side by side collided on

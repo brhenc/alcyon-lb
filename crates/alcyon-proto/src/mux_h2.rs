@@ -530,6 +530,9 @@ pub struct H2MuxContext {
     pub encoder: HpackEncoder,
     pub is_shut: bool,
     pub reset_count: u32,
+    /// The streams reset before they were dispatched as a request: their RST_STREAM carries
+    /// a stream error that the mux logs (the data path keeps no stream for it).
+    pub reset_undispatched: u32,
     /// Stream ID of the open header block awaiting `CONTINUATION`; `0` means unset
     /// (HTTP/2 stream IDs are 1..=0x7fff_ffff).
     pub continuation_stream: u32,
@@ -542,6 +545,11 @@ pub struct H2MuxContext {
     /// The frontend's `option accept-unsafe-violations-in-http-request`: a request's
     /// `:path` gets the relaxed check of `h2_make_htx_request(.., relaxed)` (T451).
     pub relaxed_path: bool,
+    /// Whether this HTTP/2 frontend announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441,
+    /// id 8) and accepts an extended `CONNECT` from the client. Off when the global
+    /// `h2-workaround-bogus-websocket-clients` is set: the setting is omitted from the first
+    /// `SETTINGS` and an extended `CONNECT` is refused with a stream `PROTOCOL_ERROR`.
+    pub enable_connect_protocol: bool,
     pub total_streams: usize,
     pub glitch_count: usize,
     pub graceful_goaway_sent: bool,
@@ -653,6 +661,7 @@ impl H2MuxContext {
             encoder: HpackEncoder::new(),
             is_shut: false,
             reset_count: 0,
+            reset_undispatched: 0,
             continuation_stream: 0,
             continuation_flags: 0,
             continuation_buf: Vec::new(),
@@ -660,6 +669,7 @@ impl H2MuxContext {
             rx_frame_len: 0,
             flood_config: H2FloodConfig::default(),
             relaxed_path: false,
+            enable_connect_protocol: true,
             total_streams: 0,
             glitch_count: 0,
             graceful_goaway_sent: false,
@@ -897,16 +907,21 @@ impl H2MuxContext {
             error_code,
         };
         self.enqueue_frame(&frame);
-        self.stream_reset(stream_id, error_code);
+        self.stream_reset(stream_id, error_code, true);
     }
 
     /// A stream reset either way: one no transaction has taken is let go at once, as
     /// HAProxy frees an h2s no stream is attached to; the one being served is marked, for
     /// the data path to see. Kept, every reset stream held its decoded request until the
     /// transaction on the connection ended -- rapid reset grew without bound (T235).
-    fn stream_reset(&mut self, stream_id: u32, error_code: H2Error) {
+    /// `proxy_initiated`: a reset the proxy sent (a decode error that refuses a stream's
+    /// head) is a stream error the data path may log; one the client sent is not.
+    fn stream_reset(&mut self, stream_id: u32, error_code: H2Error, proxy_initiated: bool) {
         if self.streams.get(&stream_id).is_some_and(|s| !s.dispatched) {
             self.streams.remove(&stream_id);
+            if proxy_initiated {
+                self.reset_undispatched = self.reset_undispatched.saturating_add(1);
+            }
         } else if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.state = H2StreamState::Reset(error_code);
             stream.reset_reason = Some(error_code);
@@ -1292,7 +1307,9 @@ impl Mux for MuxH2 {
             // is not advertised (HAProxy sends no MAX_CONCURRENT_STREAMS then), yet every
             // stream is refused.
             let mut settings = Vec::with_capacity(5);
-            settings.push((SettingsParameter::EnableConnectProtocol, 1));
+            if ctx.enable_connect_protocol {
+                settings.push((SettingsParameter::EnableConnectProtocol, 1));
+            }
             if ctx.header_table_size != DEFAULT_DYNAMIC_TABLE_MAX_SIZE as u32 {
                 settings.push((SettingsParameter::HeaderTableSize, ctx.header_table_size));
             }
@@ -1662,6 +1679,13 @@ impl MuxH2 {
         // the stream's buffer adopts (CP2a), checked and limited as it is written; asked for
         // before the stream is made, so that with no memory to be had nothing is (T615).
         let head = if ctx.is_server {
+            // An extended CONNECT (RFC 8441) is refused with a stream protocol error when the
+            // frontend did not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` (the global
+            // `h2-workaround-bogus-websocket-clients`): it never reaches the backend.
+            if !ctx.enable_connect_protocol && decoded.iter().any(|(n, _)| n == b":protocol") {
+                ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
+                return;
+            }
             let head = write_head(decoded, HeadHooks { take_rx, ws_key }, relaxed);
             if matches!(head, HeadOut::NoMemory) {
                 ctx.head_wait = Some((stream_id, flags));
@@ -2050,7 +2074,7 @@ impl MuxH2 {
                     }
                 }
 
-                ctx.stream_reset(stream_id, error_code);
+                ctx.stream_reset(stream_id, error_code, false);
             }
 
             Frame::GoAway {

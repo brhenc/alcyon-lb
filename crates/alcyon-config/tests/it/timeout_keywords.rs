@@ -28,10 +28,14 @@ fn an_unknown_word_is_refused_with_the_list() {
 }
 
 #[test]
-fn the_unimplemented_timeout_is_refused_not_dropped() {
-    // `client-fin`/`server-fin` are implemented for `mode tcp`; only `client-hs` is refused.
-    let m = refusal("defaults\n timeout client-hs 5s\n");
-    assert_eq!(m, "'timeout client-hs' is not implemented in Alcyon");
+fn the_client_hs_timeout_loads() {
+    // `client-hs` is the handshake's timeout (the PROXY or NetScaler header, or the TLS
+    // accept); like `client-fin` it is frontend-capability only and loads quietly in a
+    // `defaults` section.
+    let c = parse_str("defaults\n timeout client-hs 5s\n").expect("loads");
+    let t = &c.defaults.expect("defaults").timeouts;
+    assert_eq!(t.client_hs, Some(std::time::Duration::from_secs(5)));
+    assert!(c.proxy_warnings.is_empty(), "unexpected warnings: {:?}", c.proxy_warnings.iter().map(|w| &w.text).collect::<Vec<_>>());
 }
 
 #[test]

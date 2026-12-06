@@ -112,8 +112,6 @@ const MATRIX: &[(&str, &str, &str)] = &[
 const ALCYON_REFUSES: &[(&str, &str)] = &[
     // Checks Alcyon cannot run: the server would get a bare TCP connect and be reported UP.
     ("spop-check", "bld"),
-    // What reaches the server or the client.
-    ("http-restrict-req-hdr-names reject", "fbld"),
     // Which server is used.
     ("allbackups", "bld"),
 ];
@@ -205,12 +203,14 @@ fn forwardfor_and_originalto_arguments() {
     }
 }
 
-/// `option http-restrict-req-hdr-names preserve` is the default and is accepted; `reject`
-/// and `delete` are refused (Alcyon forwards such names). No argument: "missing parameter".
+/// `option http-restrict-req-hdr-names` accepts `preserve` (the default), `reject` and
+/// `delete`; no argument or an unknown value is refused.
 #[test]
 fn http_restrict_req_hdr_names_values() {
-    assert!(config('b', "option http-restrict-req-hdr-names preserve").is_ok());
-    for v in ["reject", "delete", "", "bogus"] {
+    for v in ["preserve", "reject", "delete"] {
+        assert!(config('b', &format!("option http-restrict-req-hdr-names {v}")).is_ok(), "{v:?}");
+    }
+    for v in ["", "bogus"] {
         assert!(config('b', &format!("option http-restrict-req-hdr-names {v}")).is_err(), "{v:?}");
     }
 }

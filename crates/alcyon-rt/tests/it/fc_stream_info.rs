@@ -2,11 +2,10 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 //! T331 / G3 CONNVIEW: `fc_nb_streams` (HTTP/1, HTTP/2, HTTP/3), `fc_settings_streams_limit`
-//! (HTTP/1 and HTTP/2) and `fc_glitches` (HTTP/2 only; HTTP/1 stays refused at load because
-//! Alcyon counts no HTTP/1 glitches) read the connection through `ConnView`. `HAProxy` 3.5-dev8,
-//! three HEADERS frames in one write on a `proto h2` bind:
-//! `fc_nb_streams|fc_settings_streams_limit|fc_glitches` gives `3|100|0`, `2|100|0`, `1|100|0`,
-//! and `3|7|0`, `2|7|0`, `1|7|0` with `tune.h2.fe.max-concurrent-streams 7`.
+//! (HTTP/1 and HTTP/2) and `fc_glitches` (HTTP/1, HTTP/2 and HTTP/3) read the connection
+//! through `ConnView`. `HAProxy` 3.5-dev8, three HEADERS frames in one write on a `proto h2`
+//! bind: `fc_nb_streams|fc_settings_streams_limit|fc_glitches` gives `3|100|0`, `2|100|0`,
+//! `1|100|0`, and `3|7|0`, `2|7|0`, `1|7|0` with `tune.h2.fe.max-concurrent-streams 7`.
 //! Set `T281_ORACLE=/path/to/haproxy` to run the wire tests against `HAProxy`.
 
 use crate::common;
@@ -46,7 +45,9 @@ fn check(tag: &str, line: &str) -> (Option<i32>, String) {
 }
 
 #[test]
-fn fc_stream_fetches_are_refused_with_a_reason() {
+fn fc_glitches_is_accepted_in_http_request_rules() {
+    // `fc_glitches` is read from the connection on every protocol (HTTP/1, HTTP/2, HTTP/3),
+    // so it loads in `http-request` rules on an HTTP/1 bind (the old HTTP/1 refusal is gone).
     for (i, f) in ["fc_glitches"].into_iter().enumerate() {
         for (j, line) in [
             format!("http-request return status 200 content-type text/plain lf-string \"%[{f}]\""),
@@ -57,11 +58,10 @@ fn fc_stream_fetches_are_refused_with_a_reason() {
         .enumerate()
         {
             let (code, out) = check(&format!("{i}-{j}"), line);
-            assert_ne!(code, Some(0), "{line:?} loaded: {out}");
-            assert!(out.contains(&format!("'{f}' : not implemented in Alcyon")), "{line:?}: {out}");
+            assert_eq!(code, Some(0), "{line:?} refused: {out}");
         }
     }
-    // `listen` section with an HTTP/1 bind also refuses `fc_glitches`.
+    // `listen` section with an HTTP/1 bind accepts `fc_glitches` too.
     let dir = std::env::temp_dir().join(format!("fc-stream-info-listen-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("c.cfg");
@@ -72,9 +72,7 @@ fn fc_stream_fetches_are_refused_with_a_reason() {
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&path).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    assert_ne!(out.status.code(), Some(0));
-    let txt = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(txt.contains("'fc_glitches' : not implemented in Alcyon"), "{txt}");
+    assert_eq!(out.status.code(), Some(0), "listen fc_glitches refused");
 
     // `backend` section with `fc_glitches` loads (checked against frontend at runtime/bind).
     let dir = std::env::temp_dir().join(format!("fc-stream-info-be-{}", std::process::id()));

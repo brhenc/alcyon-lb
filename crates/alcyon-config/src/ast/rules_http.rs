@@ -333,6 +333,22 @@ pub enum HttpReqAction {
     /// `set-nice <n>`: the stream's task nice, clamped to -1024..=1024 at load, as
     /// `s->task->nice`.
     SetNice(i16),
+    /// `set-fc-tos <n|expr>`: the client connection's `IP_TOS`, set on the client socket
+    /// when the rule runs; an integer (decimal or `0x` hex) or a sample expression that
+    /// must convert to an integer.
+    SetFcTos { expr: String },
+    /// `set-bc-tos <n|expr>`: the server connection's `IP_TOS`; the value is kept on the
+    /// stream and applied to the server socket when the connection is made.
+    SetBcTos { expr: String },
+    /// `set-fc-mark <n|expr>`: the client connection's `SO_MARK` (needs `CAP_NET_ADMIN`;
+    /// a refused `setsockopt` is ignored).
+    SetFcMark { expr: String },
+    /// `set-bc-mark <n|expr>`: the server connection's `SO_MARK` (see `SetFcMark`).
+    SetBcMark { expr: String },
+    /// `set-tos <n|expr>`: deprecated alias for `set-fc-tos`.
+    SetTos { expr: String },
+    /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
+    SetMark { expr: String },
 }
 
 /// The argument of `set-retries`: an integer from 0 to 100, or an expression evaluated per
@@ -397,12 +413,24 @@ pub enum HttpResAction {
         lf_string: Option<String>,
         error_page: Option<ErrorPageSource>,
     },
+    /// `silent-drop`: the client is not told (no FIN, an RST that does not reach it).
+    SilentDrop,
+    /// `silent-drop rst-ttl <1-255>`: the RST is sent with that TTL (`SilentDrop` is a TTL of 1).
+    SilentDropTtl(u8),
     /// `do-log`: send the stream's log line for the `http-res` step, with no argument.
     DoLog,
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`].
     SetLogLevel(i8),
     /// `set-nice <n>`, as [`HttpReqAction::SetNice`].
     SetNice(i16),
+    /// `set-fc-tos <n|expr>`: the client connection's `IP_TOS`, as [`HttpReqAction::SetFcTos`].
+    SetFcTos { expr: String },
+    /// `set-fc-mark <n|expr>`: the client connection's `SO_MARK`, as [`HttpReqAction::SetFcMark`].
+    SetFcMark { expr: String },
+    /// `set-tos <n|expr>`: deprecated alias for `set-fc-tos`.
+    SetTos { expr: String },
+    /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
+    SetMark { expr: String },
     /// `http-response set-timeout <timeout-type> <delay>`: as [`HttpReqAction::SetTimeout`],
     /// once the response head is in; a `server` one then governs reading the rest of the body.
     SetTimeout {

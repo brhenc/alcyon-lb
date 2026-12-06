@@ -165,6 +165,9 @@ const IMPLEMENTED: &[&str] = &[
     "httpclose",
     // A server a cookie or stick table names is used when it is down (T149b).
     "persist",
+    // A session's own (private) server connection is reused for the next request, even when the
+    // server is full (the request then waits in its queue) (T281).
+    "prefer-last-server",
     // A cacheable response that sets a cookie is answered 502 (T388).
     "checkcache",
     "log-health-checks",
@@ -262,7 +265,8 @@ pub(crate) fn check_option(section: OptSection, tokens: &[Token], kw: &Token) ->
     }
     refuse_if_check_option(name, kw)?;
     if name == "http-restrict-req-hdr-names" {
-        return http_restrict_req_hdr_names(tokens, kw).map(|()| false);
+        http_restrict_req_hdr_names(tokens, kw)?;
+        return Ok(true);
     }
     if let Some((_, why)) = OPTIONS_THAT_MUST_NOT_BE_IGNORED.iter().find(|(o, _)| *o == name) {
         return Err(err(kw, format!("'option {name}' is not supported: {why}.")));
@@ -271,18 +275,17 @@ pub(crate) fn check_option(section: OptSection, tokens: &[Token], kw: &Token) ->
     Ok(false)
 }
 
-/// `preserve` is what Alcyon does; `reject` and `delete` change what reaches the server.
-fn http_restrict_req_hdr_names(tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+/// `option http-restrict-req-hdr-names`: `preserve` is what Alcyon does; `reject` and
+/// `delete` change what reaches the server.
+pub(crate) fn http_restrict_req_hdr_names(
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<crate::ast::HttpRestrictReqHdrNames, ConfigError> {
     const NAME: &str = "http-restrict-req-hdr-names";
     match tokens.get(2).map(|t| t.text.as_str()) {
-        Some("preserve") => Ok(()),
-        Some(v @ ("reject" | "delete")) => Err(err(
-            kw,
-            format!(
-                "'option {NAME} {v}' is not supported: Alcyon forwards header names with characters \
-                 other than letters, digits and '-', and the server would receive them."
-            ),
-        )),
+        Some("preserve") => Ok(crate::ast::HttpRestrictReqHdrNames::Preserve),
+        Some("reject") => Ok(crate::ast::HttpRestrictReqHdrNames::Reject),
+        Some("delete") => Ok(crate::ast::HttpRestrictReqHdrNames::Delete),
         None | Some("") => Err(err(
             kw,
             format!("missing parameter. option '{NAME}' expects 'preserve', 'reject' or 'delete' option."),

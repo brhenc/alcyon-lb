@@ -622,6 +622,18 @@ def main() -> int:
 
     new = sorted(k for k in confirmed if k not in base)
     new_flaky = sorted(k for k in flaky if k not in base_flaky and k not in base)
+    # On a host that is not the gate's (a local model's sandbox, a machine with fewer cores),
+    # some failures belong to the host and not to the tree: tests the sandbox cannot run
+    # (`ALCYON_SUITE_HOST_FAILURES`, a comma-separated list of keys) and tests that fail only
+    # in the parallel run (`ALCYON_SUITE_HOST_FLAKES=warn`). They are listed, not counted, so
+    # the run's author is not pushed into the baseline to get a green stage. A test that fails
+    # alone is still a failure unless it is named. tools/gate.sh unsets both: a gate counts all.
+    host_named = {k.strip() for k in os.environ.get("ALCYON_SUITE_HOST_FAILURES", "").split(",") if k.strip()}
+    host = [k for k in new if k in host_named]
+    new = [k for k in new if k not in host_named]
+    host_flaky = new_flaky if os.environ.get("ALCYON_SUITE_HOST_FLAKES") == "warn" else []
+    if host_flaky:
+        new_flaky = []
     fixed = sorted(k for k in base if k not in confirmed)
 
     if accept:
@@ -639,12 +651,24 @@ def main() -> int:
     for k in fixed:
         print(f"   now passing (tighten the baseline): {k}")
     # A known-flaky test that passed this time proves nothing, so it is not reported as fixed.
+    if host or host_flaky:
+        print("suite: not counted on this host (ALCYON_SUITE_HOST_FAILURES / ALCYON_SUITE_HOST_FLAKES; "
+              "a gate counts them):")
+        for k in host:
+            print(f"   {k} (named host failure)")
+        for k in host_flaky:
+            print(f"   {k} (flaky: parallel run only)")
     if new or new_flaky:
         print("suite: NEW FAILURES")
         for k in new:
             print(f"   {k}")
         for k in new_flaky:
             print(f"   {k} (flaky: parallel run only)")
+        if new_flaky and not new:
+            # Every new failure passed alone: the parallel run was too much for this host.
+            print(f"suite: every new failure passes alone: this host may be too busy for {JOBS} tests at "
+                  "once. Run the gate again with fewer, e.g. SUITE_JOBS=8 ./tools/checkin.sh, before "
+                  "you look for a cause in your change; do not add these tests to data/suite_baseline.json.")
         return 1
     print("suite: clean" + (" (baselined failures unchanged)" if base else ""))
     return 0

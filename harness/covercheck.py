@@ -271,6 +271,20 @@ def suite_run_reusable(tdir: str, suite) -> dict | None:
     return rec
 
 
+def hung_fails(failed_tests: dict) -> bool:
+    """Whether a hung test binary fails covercheck. It does, except with
+    ALCYON_SUITE_HOST_FLAKES=warn (a host that is not the gate's, harness/suite.py): there the
+    suite section's alone reruns judge the hang, and one seen only in the parallel run is the
+    host's. The lines only that test runs may then show as not executed."""
+    if not any("<hung>" in t for t in failed_tests.values()):
+        return False
+    if os.environ.get("ALCYON_SUITE_HOST_FLAKES") == "warn":
+        print("covercheck: a test binary hung in the parallel run; not counted on this host "
+              "(ALCYON_SUITE_HOST_FLAKES=warn: the suite section judges it alone)")
+        return False
+    return True
+
+
 def run_pooled() -> bool:
     """The tests, instrumented, through suite.py's pool (T116): `cargo llvm-cov` runs the
     workspace's 130 test binaries one after another, which made this the slowest section
@@ -314,7 +328,7 @@ def run_pooled() -> bool:
     print(f"covercheck: {passed} tests passed, {failed_n} failed (the suite section judges those)")
     for target, names in sorted(failed_tests.items()):
         print(f"   instrumented, failed: {target}: {', '.join(sorted(names))}")
-    if any("<hung>" in t for t in failed_tests.values()):
+    if hung_fails(failed_tests):
         print("covercheck: a test binary hung (SUITE_TIMEOUT)")
         return False
     stale = prune_stale_binaries(os.path.join(tdir, "debug", "deps"), suite.built_executables)

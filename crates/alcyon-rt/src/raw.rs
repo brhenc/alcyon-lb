@@ -15,6 +15,24 @@ use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+/// Set the `IP_TOS` option on `fd` (`HAProxy`'s `conn_set_tos`/`sock_set_tos`, i.e. `set-fc-tos`/
+/// `set-bc-tos`): `IP_TOS` for an IPv4 socket, `IPV6_TCLASS` for an IPv6 one; a socket whose
+/// family is unknown (`addr` is `None`) is left alone. `HAProxy` passes the value to the kernel
+/// unmodified: it clears the two ECN bits and, for `IP_TOS`, keeps the low eight bits. A failed
+/// `setsockopt` is ignored, as `HAProxy` does. `fd` is the raw socket descriptor.
+pub fn set_tos(fd: i32, addr: Option<SocketAddr>, tos: i32) {
+    if let Some(a) = addr {
+        alcyon_mmsg::set_tos(fd, a.is_ipv6(), tos);
+    }
+}
+
+/// Set the `SO_MARK` option on `fd` (`HAProxy`'s `conn_set_mark`/`sock_set_mark`, i.e.
+/// `set-fc-mark`/`set-bc-mark`). Without `CAP_NET_ADMIN` the kernel refuses it (`EPERM`); a
+/// refused `setsockopt` is ignored, as `HAProxy` does. `fd` is the raw socket descriptor.
+pub fn set_mark(fd: i32, mark: i32) {
+    alcyon_mmsg::set_mark(fd, mark);
+}
+
 /// Outcome of a transport read or write.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Io {
@@ -212,7 +230,7 @@ pub fn from_any(a: &SocketAddrAny) -> Option<SocketAddr> {
 /// # Errors
 /// Returns an error if socket creation fails or if `connect` fails immediately with an error other than `EINPROGRESS`.
 pub fn connect(addr: SocketAddr) -> io::Result<(OwnedFd, bool)> {
-    connect_opts(addr, false, None)
+    connect_opts(addr, false, None, None, None, None)
 }
 
 /// [`connect`], with TCP Fast Open when `tfo` (server `tfo`): `TCP_FASTOPEN_CONNECT`, which
@@ -224,7 +242,14 @@ pub fn connect(addr: SocketAddr) -> io::Result<(OwnedFd, bool)> {
 ///
 /// # Errors
 /// As [`connect`].
-pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>) -> io::Result<(OwnedFd, bool)> {
+pub fn connect_opts(
+    addr: SocketAddr,
+    tfo: bool,
+    md5sig: Option<&[u8]>,
+    source: Option<SocketAddr>,
+    cc: Option<&str>,
+    tcp_ut: Option<u32>,
+) -> io::Result<(OwnedFd, bool)> {
     let family = match addr {
         SocketAddr::V4(_) => AddressFamily::INET,
         SocketAddr::V6(_) => AddressFamily::INET6,
@@ -242,6 +267,9 @@ pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>) -> io::R
 
     // Disable Nagle's algorithm matching HAProxy
     let _ = net::sockopt::set_tcp_nodelay(&fd, true);
+    // `tune.{rcvbuf,sndbuf,notsent-lowat}.server`: socket options set on every connection to a
+    // server, before `connect()` (`proto_tcp.c`, `tcp_connect`). No-op when none are set.
+    crate::tune::apply_server_tuning(&fd);
     if tfo {
         // Best effort, like HAProxy: without kernel support the connect is a plain one.
         let _ = nix::sys::socket::setsockopt(&fd, nix::sys::socket::sockopt::TcpFastOpenConnect, &true);
@@ -250,6 +278,23 @@ pub fn connect_opts(addr: SocketAddr, tfo: bool, md5sig: Option<&[u8]>) -> io::R
         // Not best effort: `HAProxy` fails the connection when the kernel refuses the
         // key (`proto_tcp.c`, `SF_ERR_SRVCL`), so the error is reported, not dropped.
         alcyon_mmsg::set_tcp_md5sig(fd.as_fd(), addr, key)?;
+    }
+    if let Some(src) = source {
+        // `source`: bind the connection to the given local address before the `connect`
+        // (`tcp_bind_socket` in `src/proto_tcp.c`). `SO_REUSEADDR` lets a port the previous
+        // connection left in `TIME_WAIT` be reused (S5: two connections on the same port).
+        net::sockopt::set_socket_reuseaddr(&fd, true)?;
+        net::bind(&fd, &src)?;
+    }
+    if let Some(name) = cc {
+        // Best effort, like `HAProxy` (`proto_tcp.c`): the kernel checks the algorithm at
+        // connect time and refuses a name it does not allow; the connection is still made
+        // with the default and no line is logged per connection.
+        let _ = net::sockopt::set_tcp_congestion(&fd, name);
+    }
+    if let Some(ms) = tcp_ut {
+        // Best effort, like `HAProxy` (`proto_tcp.c`): a refused user timeout is minor.
+        let _ = net::sockopt::set_tcp_user_timeout(&fd, ms);
     }
 
     let any = to_any(addr);

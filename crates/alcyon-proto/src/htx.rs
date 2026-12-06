@@ -896,6 +896,9 @@ impl<'a> HtxSliceRef<'a> {
 
     /// [`Self::req_line`] as bytes: the same words, not read as UTF-8 when the line is
     /// ASCII (every line the parser takes without `accept-unsafe-violations-in-http-request`).
+    /// A non-ASCII line that is not valid UTF-8 (only such one does the parser take with the
+    /// option) is split on whitespace bytes, as is: those bytes cannot be Unicode blanks, so
+    /// the word boundaries are the ASCII ones.
     #[must_use]
     pub fn req_line_bytes(&self) -> Option<RequestLineBytes<'a>> {
         let desc = (0..self.num_blocks).map(|i| self.read_desc(i)).find(|d| d.blk_type == HtxBlockType::ReqLine)?;
@@ -903,8 +906,10 @@ impl<'a> HtxSliceRef<'a> {
         let raw = &self.buf[start..start + desc.value_len as usize];
         let [method, uri, version] = if raw.is_ascii() {
             ascii_words3_bytes(raw)
+        } else if let Ok(s) = utf8(raw) {
+            words3(s).map(|w| w.map(str::as_bytes))
         } else {
-            words3(utf8(raw).ok()?).map(|w| w.map(str::as_bytes))
+            ascii_words3_bytes(raw)
         };
         Some(RequestLineBytes { method: method?, uri: uri?, version: version.unwrap_or(b"HTTP/1.1") })
     }
@@ -1754,6 +1759,13 @@ impl<'a> HtxSlice<'a> {
     /// they are, with no UTF-8 check.
     pub fn push_req_line_ascii(&mut self, method: &[u8], uri: &[u8], version: &[u8]) -> Result<(), HtxError> {
         debug_assert!(method.is_ascii() && uri.is_ascii() && version.is_ascii(), "a request line past ASCII goes in as text");
+        push_req_line_raw(self.buf, &mut self.tail_addr, &mut self.num_blocks, method, uri, version)
+    }
+
+    /// [`Self::push_req_line_ascii`] of a line the parser took past ASCII with
+    /// `accept-unsafe-violations-in-http-request`: it is not valid UTF-8, so it goes in as its
+    /// bytes, as it came (it is the only kind of line the parser takes that way).
+    pub fn push_req_line_bytes(&mut self, method: &[u8], uri: &[u8], version: &[u8]) -> Result<(), HtxError> {
         push_req_line_raw(self.buf, &mut self.tail_addr, &mut self.num_blocks, method, uri, version)
     }
 

@@ -617,11 +617,13 @@ fn sixty_thousand_backends_with_checks_memory_bounded() {
     // HAProxy baseline for 60,000 backends: 3,456 bytes/server = 207 MB.
     // Alcyon measured (with active health checks enabled on all 60k servers):
     // 29.75 MB (31,195,964 bytes, 120,033 allocations, ~520 bytes/server).
-    // Bound pinned to <= 35 MB (7x smaller than HAProxy's 207 MB).
-    let max_bound_bytes: usize = 35 * 1024 * 1024;
+    // Bound pinned to <= 35 MB (7x smaller than HAProxy's 207 MB), raised to 36 MB on 12-05 by
+    // the user for FULLCONN's ~12 bytes a backend (34.73 -> 35.41 MB; a follow-up in
+    // challenges/C-BATCH1205-challenge-insreq-share.md). The tripwire below still holds +5%.
+    let max_bound_bytes: usize = 36 * 1024 * 1024;
     assert!(
         diff.bytes_allocated <= max_bound_bytes,
-        "60,000 backends with checks allocated {} bytes (> {} bytes / 35 MB)",
+        "60,000 backends with checks allocated {} bytes (> {} bytes / 36 MB)",
         diff.bytes_allocated,
         max_bound_bytes
     );

@@ -19,6 +19,8 @@ fn bind(crt: Vec<String>) -> BindConfig {
         quic: false,
         ssl: true,
         crt,
+        issuers_chain_path: None,
+        skip_self_issued_ca: false,
         alpn: vec![],
         proto: None,
         accept_proxy: false,
@@ -28,6 +30,14 @@ fn bind(crt: Vec<String>) -> BindConfig {
         id: None,
         min_ver: None,
         max_ver: None,
+        tls_tickets: None,
+        no_alpn: false,
+        ssl_maxrecord: 0,
+        unix_mode: None,
+        unix_uid: None,
+        unix_gid: None,
+        ssl_load_extra_files: None,
+        ssl_load_extra_del_ext: None,
     }
 }
 

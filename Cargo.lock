@@ -162,6 +162,7 @@ dependencies = [
  "alcyon-stick-table",
  "alcyon-tls",
  "ctrlc",
+ "libc",
  "memchr",
  "nix",
  "quinn-proto",

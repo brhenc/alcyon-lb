@@ -219,7 +219,7 @@ pub(crate) fn parse_log_forward_directive(
                 }
                 lf.binds.push(LogForwardBind::Unix { path: path.to_string(), mode });
             } else {
-                let binds = super::proxy::parse_bind(tokens, kw, "log-forward")?;
+                let binds = super::proxy::parse_bind(tokens, kw, "log-forward", "")?;
                 // Refused above: no comma, no range, so the line is one listener.
                 let bind = binds.into_iter().next().expect("one listener: lists and ranges are refused");
                 if bind.quic {

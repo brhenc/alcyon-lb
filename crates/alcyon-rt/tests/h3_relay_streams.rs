@@ -76,7 +76,7 @@ impl Rig {
     fn build_stop(setup: impl FnOnce(&mut QuicListener), guard: Option<std::sync::RwLockReadGuard<'static, ()>>, stop_after_initial: bool) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let crt = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/certs/localhost.pem"));
-        let (certs, key) = alcyon_tls::config::load_cert_file(crt).expect("cert");
+        let (certs, key) = alcyon_tls::config::load_cert_file(crt, &alcyon_config::SslExtraFiles::all(), false).expect("cert");
         let tls = alcyon_tls::tcp::BindTls::single_tls13(certs, key, vec![b"h3".to_vec()]).expect("tls");
         let mut server = QuicListener::bind("127.0.0.1:0".parse().expect("addr"), &tls, None).expect("bind");
         setup(&mut server);
@@ -634,7 +634,7 @@ fn a_headers_frame_just_under_the_cap_still_works() {
 fn a_listener_without_a_frontend_refuses_to_run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let crt = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/certs/localhost.pem"));
-    let (certs, key) = alcyon_tls::config::load_cert_file(crt).expect("cert");
+    let (certs, key) = alcyon_tls::config::load_cert_file(crt, &alcyon_config::SslExtraFiles::all(), false).expect("cert");
     let tls = alcyon_tls::tcp::BindTls::single_tls13(certs, key, vec![b"h3".to_vec()]).expect("tls");
     let mut server = QuicListener::bind("127.0.0.1:0".parse().expect("addr"), &tls, None).expect("bind");
     let err = server.pump(Instant::now()).expect_err("no frontend");
@@ -726,7 +726,7 @@ fn a_datagram_queued_on_a_pinned_socket_before_its_connect_is_dropped() {
     let _guard = FDS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = rustls::crypto::ring::default_provider().install_default();
     let crt = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/certs/localhost.pem"));
-    let (certs, key) = alcyon_tls::config::load_cert_file(crt).expect("cert");
+    let (certs, key) = alcyon_tls::config::load_cert_file(crt, &alcyon_config::SslExtraFiles::all(), false).expect("cert");
     let tls = alcyon_tls::tcp::BindTls::single_tls13(certs, key, vec![b"h3".to_vec()]).expect("tls");
     let mut server = QuicListener::bind("0.0.0.0:0".parse().expect("addr"), &tls, None).expect("bind");
     server.set_frontend(0);

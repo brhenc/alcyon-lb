@@ -49,7 +49,10 @@ impl Built {
             alpn: alpn.iter().map(|p| p.as_bytes().to_vec()).collect(),
             min_ver: ssl.min_ver,
             max_ver: ssl.max_ver,
+            ssl_load_extra_files: ssl.ssl_load_extra_files,
+            ssl_load_extra_del_ext: ssl.ssl_load_extra_del_ext,
             no_reuse: ssl.no_reuse,
+            maxrecord: ssl.maxrecord,
         };
         let with_sni = alcyon_tls::tcp::build_backend_client_config_with(&opts, provider)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{who} : {e}")))?;

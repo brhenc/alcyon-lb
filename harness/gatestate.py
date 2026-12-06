@@ -50,13 +50,19 @@ GATE_WRITES = {"data/measurements.jsonl"}
 # when PROFILES_MARK says the suite wrote them for this key and suite-run.json is still the
 # one it wrote; otherwise the suite runs with it.
 DEPS = {"covercheck": "suite"}
-# T608: stages carried from the parent's full gate when the diff is only crates/*/tests/**.
+# T608: stages carried from the parent's gate when the diff is only crates/*/tests/**.
 # Each one runs no file under crates/*/tests/ (checked by reading it): smoke runs the built
-# alcyon on reg-test configs, diff-fuzz the built alcyon against HAProxy, surface prints counts.
+# alcyon on reg-test configs, diff-fuzz the built alcyon against HAProxy, surface prints counts,
+# measure builds the release alcyon and its bench tools and runs them (tools/measure/; 12-05:
+# a covercheck fix in a test file no longer costs a second 13-minute measurement).
 # Not carried, whatever the diff: tripwire (hashes protected tests), suite, covercheck, oracles,
 # findings, haproxy (these run cargo test), lint (--all-targets compiles tests), harness-tests,
-# measure, stray.
-CARRY = ["smoke", "diff-fuzz", "surface"]
+# stray.
+# A stage is carried when its last attempt on the parent PASSED, whatever the parent's other
+# stages did: the result does not depend on them, and the common case is a gate that failed
+# on covercheck alone, fixed by a test-only commit. A skip is not carried (a measure skipped
+# by a non-exclusive gate is no measurement).
+CARRY = ["smoke", "diff-fuzz", "surface", "measure"]
 TESTS_ONLY = re.compile(r"^crates/[^/]+/tests/.+")
 PROFILES_MARK = "gate-tree.json"
 SUITE_RUN = "suite-run.json"
@@ -236,7 +242,8 @@ def with_deps(selected: list[str], stages: list[str], key: str | None,
 def carry(repo: str, sdir: str, key: str, stages: list[str],
           env: dict | None = None) -> tuple[list[str], str]:
     """T608: records and returns the CARRY stages that need no run on tree `key`, and why not
-    when there are none ("" when the diff simply is not tests-only). Only HEAD^ is looked at, never further back."""
+    when there are none ("" when the diff simply is not tests-only). Only HEAD^ is looked at,
+    never further back; a stage is carried only when its last attempt there passed."""
     pkey, why = tree_key(repo, env, "HEAD^")
     if pkey is None:
         return [], f"no parent tree key: {why}"
@@ -247,13 +254,13 @@ def carry(repo: str, sdir: str, key: str, stages: list[str],
     if outside:
         return [], ""  # the ordinary case: say nothing
     pst = load(sdir, pkey)
-    missing = plan_rerun(pst, stages)
-    if missing:
-        return [], f"the parent {pkey} was not gated in full (not passed: {', '.join(missing)})"
+    passed = [c for c in CARRY if c in stages and (_last(pst, c) or {}).get("status") == "pass"]
+    if not passed:
+        return [], f"the parent {pkey} has no passed stage to carry"
     carried = []
     with _locked(sdir, key):
         st = load(sdir, key)
-        for s in (c for c in CARRY if c in stages):
+        for s in passed:
             mine = _last(st, s)
             if mine is not None and not mine.get("carried_from"):
                 continue  # this tree has a result of its own
@@ -320,7 +327,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("key", help="print the tree key (exit 1 and why, when there is none)")
-    for name in ("plan", "deps", "verdict", "record", "mark-profiles", "carry"):
+    for name in ("plan", "deps", "verdict", "record", "mark-profiles", "carry", "status"):
         p = sub.add_parser(name)
         p.add_argument("--key", required=True)
         p.add_argument("--stages", default="")
@@ -356,6 +363,10 @@ def main() -> int:
         record(sdir, a.key, a.stage, a.status, a.secs, a.log, a.fail)
     elif a.cmd == "mark-profiles":
         mark_profiles(a.key, a.tdir)
+    elif a.cmd == "status":
+        # The last attempt's status of one stage on this tree (pass, fail, skip), or none;
+        # a carried result counts (tools/gate-split.sh: is measure still to run?).
+        print((_last(load(sdir, a.key), a.stage) or {}).get("status", "none"))
     elif a.cmd == "verdict":
         ok, lines = verdict(load(sdir, a.key), split(a.stages), split(a.ran))
         print("\n".join(lines))

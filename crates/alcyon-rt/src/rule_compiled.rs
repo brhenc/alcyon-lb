@@ -502,7 +502,13 @@ pub fn http_req(rules: &[alcyon_config::HttpReqRule], acls: &Acls) -> Vec<Rule> 
                 | HttpReqAction::ScSetGpt { expr, .. }
                 | HttpReqAction::Pause { expr: Some(expr), .. }
                 | HttpReqAction::HeadersBin { expr, .. }
-                | HttpReqAction::SetTimeout { timeout_val: expr, .. } => (Some(expr.as_str()), None),
+                | HttpReqAction::SetTimeout { timeout_val: expr, .. }
+                | HttpReqAction::SetFcTos { expr }
+                | HttpReqAction::SetBcTos { expr }
+                | HttpReqAction::SetFcMark { expr }
+                | HttpReqAction::SetBcMark { expr }
+                | HttpReqAction::SetTos { expr }
+                | HttpReqAction::SetMark { expr } => (Some(expr.as_str()), None),
                 HttpReqAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
                 HttpReqAction::ReplaceHeader { repl, .. }
                 | HttpReqAction::ReplaceValue { repl, .. }
@@ -575,6 +581,7 @@ pub fn http_res(rules: &[alcyon_config::HttpResRule], acls: &Acls) -> Vec<Rule> 
                 Rule::new(r.cond.as_ref(), acls, Some(expr), None)
             }
             HttpResAction::Capture { expr, .. } | HttpResAction::Pause { expr: Some(expr), .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            HttpResAction::SetFcTos { expr } | HttpResAction::SetFcMark { expr } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
             // `set-timeout`: the rule's expression is the timeout value, evaluated at fire.
             HttpResAction::SetTimeout { timeout_val, .. } => Rule::new(r.cond.as_ref(), acls, Some(timeout_val), None),
             HttpResAction::Return { lf_string, error_page, .. }
@@ -714,7 +721,14 @@ pub fn tcp_req_conn(rules: &[alcyon_config::TcpReqConnRule], acls: &Acls) -> Vec
                 | TcpReqConnAction::SetSrc { expr }
                 | TcpReqConnAction::SetDst { expr }
                 | TcpReqConnAction::SetSrcPort { expr }
-                | TcpReqConnAction::SetDstPort { expr } => Some(expr.as_str()),
+                | TcpReqConnAction::SetDstPort { expr }
+                | TcpReqConnAction::SetFcTos { expr }
+                | TcpReqConnAction::SetFcMark { expr }
+                | TcpReqConnAction::SetTos { expr }
+                | TcpReqConnAction::SetMark { expr }
+                | TcpReqConnAction::ScSetGpt0 { expr, .. }
+                | TcpReqConnAction::ScAddGpc { expr, .. }
+                | TcpReqConnAction::ScSetGpt { expr, .. } => Some(expr.as_str()),
                 _ => None,
             };
             Rule::new(r.cond.as_ref(), acls, expr, None)
@@ -739,7 +753,11 @@ pub fn tcp_req_session(rules: &[alcyon_config::TcpReqSessionRule], acls: &Acls) 
                 | TcpReqSessionAction::SetDstPort { expr }
                 | TcpReqSessionAction::ScSetGpt0 { expr, .. }
                 | TcpReqSessionAction::ScAddGpc { expr, .. }
-                | TcpReqSessionAction::ScSetGpt { expr, .. } => (Some(expr.as_str()), None),
+                | TcpReqSessionAction::ScSetGpt { expr, .. }
+                | TcpReqSessionAction::SetFcTos { expr }
+                | TcpReqSessionAction::SetFcMark { expr }
+                | TcpReqSessionAction::SetTos { expr }
+                | TcpReqSessionAction::SetMark { expr } => (Some(expr.as_str()), None),
                 TcpReqSessionAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
                 _ => (None, None),
             };
@@ -771,7 +789,13 @@ pub fn tcp_req_content(rules: &[alcyon_config::TcpReqContentRule], acls: &Acls) 
                 | TcpReqContentAction::Capture { expr, .. }
                 | TcpReqContentAction::ScSetGpt0 { expr, .. }
                 | TcpReqContentAction::ScAddGpc { expr, .. }
-                | TcpReqContentAction::ScSetGpt { expr, .. } => (Some(expr.as_str()), None),
+                | TcpReqContentAction::ScSetGpt { expr, .. }
+                | TcpReqContentAction::SetFcTos { expr }
+                | TcpReqContentAction::SetFcMark { expr }
+                | TcpReqContentAction::SetTos { expr }
+                | TcpReqContentAction::SetMark { expr }
+                | TcpReqContentAction::SetBcTos { expr }
+                | TcpReqContentAction::SetBcMark { expr } => (Some(expr.as_str()), None),
                 TcpReqContentAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
                 _ => (None, None),
             };
@@ -796,7 +820,11 @@ pub fn tcp_res_content(rules: &[alcyon_config::TcpResContentRule], acls: &Acls) 
             // The value is compiled once, as `tcp_req_content` does for its twins.
             TcpResAction::ScSetGpt0 { expr, .. }
             | TcpResAction::ScAddGpc { expr, .. }
-            | TcpResAction::ScSetGpt { expr, .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            | TcpResAction::ScSetGpt { expr, .. }
+            | TcpResAction::SetFcTos { expr }
+            | TcpResAction::SetFcMark { expr }
+            | TcpResAction::SetTos { expr }
+            | TcpResAction::SetMark { expr } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
             _ => Rule::new(r.cond.as_ref(), acls, None, None),
         })
         .collect()

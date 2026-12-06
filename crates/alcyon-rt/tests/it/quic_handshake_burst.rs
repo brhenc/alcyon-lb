@@ -163,7 +163,7 @@ fn a_connection_deferred_across_a_soft_stop_is_accepted_and_pinned() {
     const N: usize = 40;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let crt = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/certs/localhost.pem"));
-    let (certs, key) = alcyon_tls::config::load_cert_file(crt).expect("cert");
+    let (certs, key) = alcyon_tls::config::load_cert_file(crt, &alcyon_config::SslExtraFiles::all(), false).expect("cert");
     let tls = alcyon_tls::tcp::BindTls::single_tls13(certs, key, vec![b"h3".to_vec()]).expect("tls");
     let mut server = alcyon_rt::quic_listener::QuicListener::bind("127.0.0.1:0".parse().expect("addr"), &tls, None).expect("bind");
     server.set_frontend(0);
@@ -216,7 +216,7 @@ fn a_connection_deferred_across_a_soft_stop_is_accepted_and_pinned() {
 fn a_refused_deferred_accept_closes_its_client_and_is_no_longer_half_open() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let crt = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/certs/localhost.pem"));
-    let (certs, key) = alcyon_tls::config::load_cert_file(crt).expect("cert");
+    let (certs, key) = alcyon_tls::config::load_cert_file(crt, &alcyon_config::SslExtraFiles::all(), false).expect("cert");
     let tls = alcyon_tls::tcp::BindTls::single_tls13(certs, key, vec![b"h3".to_vec()]).expect("tls");
     let qc = alcyon_quic::QuicConfig::new().with_retry_threshold(1);
     let mut server = alcyon_rt::quic_listener::QuicListener::bind("127.0.0.1:0".parse().expect("addr"), &tls, Some(qc)).expect("bind");
