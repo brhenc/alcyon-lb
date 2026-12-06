@@ -1590,6 +1590,24 @@ pub(crate) fn parse_global_directive(
                 None => Err(ConfigError::new(kw.line, kw.col, "'server-state-base' expects one argument: a directory path.")),
             }
         }
+        "stats-file" => {
+            if global.stats_file.is_some() {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: format!("'{}' already specified. Continuing.", kw.text),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
+            }
+            match tokens.get(1).map(|t| t.text.as_str()).filter(|t| !t.is_empty()) {
+                Some(path) => {
+                    global.stats_file = Some(path.to_string());
+                    Ok(())
+                }
+                None => Err(ConfigError::new(kw.line, kw.col, "'stats-file' expects one argument: a file path.")),
+            }
+        }
         "pidfile" => {
             if tokens.len() >= 2 {
                 global.pidfile = Some(tokens[1].text.clone());

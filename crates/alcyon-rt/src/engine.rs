@@ -7243,6 +7243,8 @@ impl Engine {
     }
     // T490: the servers start where the server-state file says, before any check or request.
     crate::server_state::apply(config, &mut proxies);
+    // T281: the `global stats-file` counters preload here, before any traffic.
+    crate::stats_file::apply(config, &mut proxies);
     let disabled: Arc<Vec<String>> = Arc::new(
         config.listens.iter().map(|l| (l.disabled, &l.name))
             .chain(config.backends.iter().map(|b| (b.disabled, &b.name)))

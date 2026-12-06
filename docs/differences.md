@@ -1191,3 +1191,14 @@ The cap is set through the record size on the wire, which is exact for TLS 1.3. 
 plaintext of a record can be 2 bytes under the limit (AES-GCM, whose records carry an explicit
 nonce) or 1 byte over it (ChaCha20-Poly1305). A limit of 1 to 9 gives records of 10 bytes, the
 smallest rustls makes.
+
+## `stats-file`: only some counters are preloaded (STATSFILE-LOAD, until C0197)
+
+HAProxy preloads every generic counter column its `dump stats-file` writes (about 40 per
+row: `dreq`, `ereq`, `eresp`, `wretr`, `wredis`, `srv_abrt`, `comp_*`, `conn_tot`, `intercepted`,
+`dcon`, `dses`, `wrew`, `connect`, `reuse`, `cache_*`, `eint`, `h1/h2/h3sess`, `h1/h2/h3req`,
+`req_other`, `reqbin`/`reqbout`/`resbin`/`resbout` and others). Its `bin`/`bout` come from
+`reqbin`/`resbin`, and a frontend's `req_tot` is `h1req + h2req + h3req + req_other`.
+
+Alcyon preloads `stot`, `bin`, `bout`, `hrsp_*`, `lbtot`, `econ` and `cli_abrt`. The other
+columns are skipped without a warning and start at 0. Case C0197-STATSFILE-COLS wires them.

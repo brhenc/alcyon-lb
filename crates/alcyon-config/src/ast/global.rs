@@ -590,6 +590,9 @@ pub struct GlobalSection {
     /// `server-state-base` (T490): the directory of the server-state files whose name does
     /// not start with `/`.
     pub server_state_base: Option<String>,
+    /// `stats-file` (T281): the file whose counters are preloaded at startup for the
+    /// frontends, backends and servers that have a `guid`.
+    pub stats_file: Option<String>,
     /// Hard stop timeout on reload/exit.
     pub hard_stop_after: Option<Duration>,
     /// `grace`: how long to keep accepting and serving connections after a soft stop, before
