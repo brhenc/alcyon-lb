@@ -246,6 +246,7 @@ mod h2_idle_timers;
 mod h2_large_request_body;
 mod h2_multiplexing;
 mod h2_no_frames_after_rst;
+mod h2_settings_tunables;
 mod h2_request_body;
 mod h2_request_gaps;
 mod h2_reset_branches;
