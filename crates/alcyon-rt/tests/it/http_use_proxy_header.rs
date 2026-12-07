@@ -36,17 +36,17 @@ fn start(tag: &str, cfg: &str, addrs: &[SocketAddr]) -> (Alcyon, String) {
     std::fs::write(&path, cfg.replace("{sock}", &sock).replace("{dir}", &dir.display().to_string())).unwrap();
     let err_path = dir.join("stderr.log");
     let err_file = std::fs::File::create(&err_path).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::from(err_file)).spawn().unwrap();
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let child = Command::new(bin).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::from(err_file)).spawn().unwrap();
     let alcyon = Alcyon(child, dir);
     for a in addrs {
-        assert!(common::wait_listening(*a), "alcyon did not listen on {a}");
+        assert!(common::wait_listening(*a), "alcyon did not listen on {a}\n--- stderr ---\n{}", stderr_of(&alcyon.1));
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while !std::path::Path::new(&sock).exists() {
-        assert!(Instant::now() < deadline, "no stats socket");
+        assert!(Instant::now() < deadline, "no stats socket\n--- stderr ---\n{}", stderr_of(&alcyon.1));
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(2200));
     (alcyon, sock)
 }
 
@@ -118,10 +118,10 @@ fn test_http_use_proxy_header_rows() {
     let cred = "Basic Ym9iOnB3";
     let mut bad = Vec::new();
 
-    // U1: absolute URI, no credentials -> 407 + proxy-authenticate.
+    // U1: absolute URI, no credentials -> 407 Unauthorized + proxy-authenticate.
     let r = get(a, b"GET http://x/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     let s = String::from_utf8_lossy(&r);
-    if !s.starts_with("HTTP/1.1 407") || !s.to_ascii_lowercase().contains("proxy-authenticate: basic realm=\"r\"") {
+    if !s.starts_with("HTTP/1.1 407 Unauthorized\r\n") || !s.to_ascii_lowercase().contains("proxy-authenticate: basic realm=\"r\"") {
         bad.push(format!("U1: got {s:?}"));
     }
 
@@ -161,14 +161,19 @@ fn test_http_use_proxy_header_rows() {
         bad.push(format!("U5: got {s:?}"));
     }
 
-    // U6: CONNECT -> 407.
+    // U6: CONNECT -> 407 Unauthorized + proxy-authenticate.
     let r = get(a, b"CONNECT x:443 HTTP/1.1\r\nHost: x:443\r\nConnection: close\r\n\r\n");
     let s = String::from_utf8_lossy(&r);
-    if !s.starts_with("HTTP/1.1 407") {
+    if !s.starts_with("HTTP/1.1 407 Unauthorized\r\n") || !s.to_ascii_lowercase().contains("proxy-authenticate: basic realm=\"r\"") {
         bad.push(format!("U6: got {s:?}"));
     }
 
-    assert!(bad.is_empty(), "{}\n--- stderr ---\n{}", bad.join("\n"), stderr_of(&dir));
+    let stderr = stderr_of(&dir);
+    if stderr.contains("not implemented") {
+        bad.push(format!("unexpected 'not implemented' warning in stderr: {stderr:?}"));
+    }
+
+    assert!(bad.is_empty(), "{}\n--- stderr ---\n{}", bad.join("\n"), stderr);
 }
 
 /// P1/P2: no auth rule; `Proxy-Connection` is ignored with or without the option.
@@ -229,4 +234,37 @@ fn test_http_use_proxy_header_auth_fetches() {
     let s = String::from_utf8_lossy(&r);
     let body = s.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
     assert!(s.starts_with("HTTP/1.1 200") && body == "grp=bob user=bob auth=1", "got {s:?}\n--- stderr ---\n{}", stderr_of(&dir));
+}
+
+/// `http_auth_bearer` with no argument calls `get_http_auth`, so under `option
+/// http-use-proxy-header` on an absolute URI it reads `Proxy-Authorization` (confirmed on
+/// HAProxy 3.5-dev11); with an explicit header argument it reads that header. `no option
+/// http-use-proxy-header` in a `listen` clears the defaults option and yields 401.
+#[test]
+fn test_http_use_proxy_header_bearer_and_negation() {
+    let a = common::reserve_addr();
+    let b = common::reserve_addr();
+    let cfg = format!(
+        "global\n  stats socket {{sock}} level admin\nuserlist u\n  user bob insecure-password pw\ndefaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 1s\n  option http-use-proxy-header\nfrontend f\n  bind {a}\n  http-request return status 200 content-type text/plain lf-string \"bearer=%[http_auth_bearer] explicit=%[http_auth_bearer(Authorization)]\"\nlisten l\n  no option http-use-proxy-header\n  bind {b}\n  http-request auth realm R if !{{ http_auth(u) }}\n  http-request return status 200 content-type text/plain string ok\n",
+        a = a,
+        b = b,
+    );
+    let (alcyon, _sock) = start("t-use-px-hdr-bearer", &cfg, &[a, b]);
+    let dir = alcyon.1.clone();
+
+    // `http_auth_bearer` reads `Proxy-Authorization` on an absolute URI under the option;
+    // explicit `http_auth_bearer(Authorization)` still reads `Authorization`.
+    let r = get(a, b"GET http://x/a HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok123\r\nProxy-Authorization: Bearer px999\r\nConnection: close\r\n\r\n");
+    let s = String::from_utf8_lossy(&r);
+    let body = s.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+    assert!(s.starts_with("HTTP/1.1 200") && body == "bearer=px999 explicit=tok123", "bearer got {s:?}\n--- stderr ---\n{}", stderr_of(&dir));
+
+    // `no option http-use-proxy-header` in `listen` clears the defaults option -> 401.
+    let r = get(b, b"GET http://x/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let s = String::from_utf8_lossy(&r);
+    assert!(
+        s.starts_with("HTTP/1.1 401 Unauthorized\r\n") && s.to_ascii_lowercase().contains("www-authenticate: basic realm=\"r\""),
+        "negated listen got {s:?}\n--- stderr ---\n{}",
+        stderr_of(&dir)
+    );
 }

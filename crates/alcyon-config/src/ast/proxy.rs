@@ -1373,9 +1373,6 @@ pub struct BackendSection {
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
     pub buffer_request: bool,
-    /// `option http-use-proxy-header`: a request whose target is not origin-form (an
-    /// absolute URI or a `CONNECT`) is treated as a forward-proxy request.
-    pub use_proxy_header: bool,
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
@@ -1548,7 +1545,6 @@ impl Default for BackendSection {
             send_name_header: None,
             log_health_checks: false,
             buffer_request: false,
-            use_proxy_header: false,
             abortonclose: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,

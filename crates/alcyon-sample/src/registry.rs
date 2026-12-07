@@ -2961,8 +2961,9 @@ impl Registry {
             name: "http_auth_bearer",
             out_type: SampleType::Str,
             func: |ctx, args| {
-                let name = args.first().map_or("authorization", String::as_str);
-                let name = if name.is_empty() { "authorization" } else { name };
+                let default_hdr = if ctx.phase.use_proxy_header { "proxy-authorization" } else { "authorization" };
+                let name = args.first().map_or(default_hdr, String::as_str);
+                let name = if name.is_empty() { default_hdr } else { name };
                 let hdrs = get_all_req_headers(ctx, name);
                 let value = hdrs.first()?;
                 let (scheme, rest) = value.split_at_checked(6)?;

@@ -397,7 +397,6 @@ fn backend_from_parts(
         send_name_header: defaults.and_then(|d| d.send_name_header.clone()),
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
-        use_proxy_header: defaults.is_some_and(|d| d.use_proxy_header),
         abortonclose: defaults.and_then(|d| d.abortonclose),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_SERVER | crate::ast::H1_DROP_REQ_TRAILERS)),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
@@ -1930,6 +1929,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
     match check_no_option(OptSection::Listen, tokens, kw)? {
         Some("redispatch") => (proxy.redisp, proxy.redisp_after) = (false, -1),
         Some("http-buffer-request") => proxy.buffer_request = false,
+        Some("http-use-proxy-header") => proxy.use_proxy_header = false,
         Some("abortonclose") => proxy.abortonclose = Some(false),
         Some("http-server-close") if proxy.http_mode == HttpMode::ServerClose => proxy.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if proxy.http_mode == HttpMode::Close => proxy.http_mode = HttpMode::KeepAlive,
