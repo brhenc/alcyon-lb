@@ -25,7 +25,6 @@ fn bin() -> String {
 struct Proxy {
     child: Child,
     logs: mpsc::Receiver<String>,
-    fe: SocketAddr,
     _cfg: NamedTempFile,
 }
 
@@ -103,7 +102,7 @@ fn spawn_proxy(cfg: &str, fe: SocketAddr) -> Proxy {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(listened, "proxy never listened");
-    Proxy { child, logs: rx, fe, _cfg: f }
+    Proxy { child, logs: rx, _cfg: f }
 }
 
 /// What the peer saw when the proxy closed its socket: `FIN` or `RST`.
@@ -129,11 +128,12 @@ fn spawn_backend(addr: SocketAddr, seen: Arc<Mutex<Option<Close>>>) -> SocketAdd
                     return;
                 }
                 Err(e) => {
-                    *seen.lock().unwrap() = Some(if e.kind() == std::io::ErrorKind::ConnectionReset {
-                        Close::Rst
-                    } else {
-                        Close::Fin
-                    });
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset,
+                        "backend unexpected read error: {e}"
+                    );
+                    *seen.lock().unwrap() = Some(Close::Rst);
                     return;
                 }
                 Ok(n) => {
@@ -153,11 +153,12 @@ fn spawn_backend(addr: SocketAddr, seen: Arc<Mutex<Option<Close>>>) -> SocketAdd
                     return;
                 }
                 Err(e) => {
-                    *seen.lock().unwrap() = Some(if e.kind() == std::io::ErrorKind::ConnectionReset {
-                        Close::Rst
-                    } else {
-                        Close::Fin
-                    });
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset,
+                        "backend unexpected read error: {e}"
+                    );
+                    *seen.lock().unwrap() = Some(Close::Rst);
                     return;
                 }
                 Ok(_) => {}
@@ -193,11 +194,12 @@ fn client_close_observed(fe: SocketAddr) -> Close {
             Ok(0) => return Close::Fin,
             Ok(_) => {}
             Err(e) => {
-                return if e.kind() == std::io::ErrorKind::ConnectionReset {
-                    Close::Rst
-                } else {
-                    Close::Fin
-                }
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset,
+                    "client unexpected read error: {e}"
+                );
+                return Close::Rst;
             }
         }
     }
@@ -306,6 +308,20 @@ fn n5_listen_nolinger() {
 }
 
 #[test]
+fn n5_listen_direct_server_nolinger() {
+    let fe = common::reserve_addr();
+    let be = common::reserve_addr();
+    let cfg = format!(
+        "global\n  nbthread 1\ndefaults\n  mode tcp\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+         listen li\n  bind {fe}\n  option nolinger\n  server srv 127.0.0.1:{}\n",
+        be.port()
+    );
+    let (client, backend) = check_close(&cfg, fe, be);
+    assert_eq!(client, Close::Rst, "client");
+    assert_eq!(backend, Close::Rst, "backend");
+}
+
+#[test]
 fn n5_defaults_nolinger() {
     let fe = common::reserve_addr();
     let be = common::reserve_addr();
@@ -411,8 +427,13 @@ fn n8_http_no_truncation() {
     loop {
         match s.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(_) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.ends_with(b"\r\n\r\nok") {
+                    break;
+                }
+            }
+            Err(e) => panic!("client unexpected read error: {e}"),
         }
     }
     let text = String::from_utf8_lossy(&out);
@@ -458,11 +479,12 @@ fn n9_http_keep_fails_closes_with_rst() {
                     return;
                 }
                 Err(e) => {
-                    *seen_clone.lock().unwrap() = Some(if e.kind() == std::io::ErrorKind::ConnectionReset {
-                        Close::Rst
-                    } else {
-                        Close::Fin
-                    });
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset,
+                        "backend unexpected read error: {e}"
+                    );
+                    *seen_clone.lock().unwrap() = Some(Close::Rst);
                     return;
                 }
                 Ok(_) => {}
@@ -484,8 +506,13 @@ fn n9_http_keep_fails_closes_with_rst() {
     loop {
         match s.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(_) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.ends_with(b"\r\n\r\nok") {
+                    break;
+                }
+            }
+            Err(e) => panic!("client unexpected read error: {e}"),
         }
     }
     let text = String::from_utf8_lossy(&out);

@@ -1323,7 +1323,7 @@ pub struct TcpSession {
     pub accept_proxy: AcceptProxy,
     /// Forced client HTTP protocol (`proto h2` or HTTP/3).
     pub client_proto: ClientProto,
-/// Packed boolean session flags (`HAProxy`'s `s->flags`, less frequent bits).
+    /// Packed boolean session flags (`HAProxy`'s `s->flags`, less frequent bits).
     pub flags: SessFlags,
     /// HTX buffer holds a parsed request head.
     pub has_htx: bool,
@@ -2255,11 +2255,15 @@ impl TcpSession {
     /// connection that ended after its GOAWAY, or a backend connection that ended, is a finished
     /// stream and not a cut one. Already sent, or a failed socket: nothing.
     pub fn close_notify_both(&mut self) {
-        if let Some(fd) = self.cli.fd().filter(|_| !self.flags.has(sess_flags::CLI_FAILED) && matches!(&self.cli_xprt, ClientXprt::Tls(t) if t.handshake_done())) {
-            self.cli_xprt.send_close_notify(fd);
+        if !self.nolinger_cli() || self.flags.has(sess_flags::CLI_UNIX) {
+            if let Some(fd) = self.cli.fd().filter(|_| !self.flags.has(sess_flags::CLI_FAILED) && matches!(&self.cli_xprt, ClientXprt::Tls(t) if t.handshake_done())) {
+                self.cli_xprt.send_close_notify(fd);
+            }
         }
-        if let Some(sfd) = self.srv.as_ref().map(AsFd::as_fd) {
-            self.srv_xprt.send_close_notify(sfd);
+        if !self.nolinger_srv() {
+            if let Some(sfd) = self.srv.as_ref().map(AsFd::as_fd) {
+                self.srv_xprt.send_close_notify(sfd);
+            }
         }
     }
 
@@ -4775,7 +4779,11 @@ impl TcpSession {
                 );
                 if srv_done_sending && self.rep.is_empty() && self.pending_resp.is_none() && !self.res_inspect_pending() {
                     self.shutw_cli();
-                    self.cli_state = ScState::ShutW;
+                    self.cli_state = if self.nolinger_cli() && !self.flags.has(sess_flags::CLI_UNIX) {
+                        ScState::Closed
+                    } else {
+                        ScState::ShutW
+                    };
                     changed = true;
                 } else {
                     let srv_done_receiving = matches!(
@@ -5176,7 +5184,11 @@ impl TcpSession {
                 );
                 if cli_done_sending && self.req.is_empty() {
                     self.shutw_srv();
-                    self.srv_state = ScState::ShutW;
+                    self.srv_state = if self.nolinger_srv() {
+                        ScState::Closed
+                    } else {
+                        ScState::ShutW
+                    };
                     changed = true;
                 } else {
                     let cli_done_receiving = matches!(
