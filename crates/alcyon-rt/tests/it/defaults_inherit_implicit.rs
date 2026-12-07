@@ -12,25 +12,12 @@
 
 use std::process::Command;
 
-static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 fn bin() -> String {
     std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())
 }
 
 fn header(rule: &str) -> String {
     format!("defaults a\n  mode http\n  timeout client 1s\n  timeout server 1s\n  timeout connect 1s\n  {rule}\n")
-}
-
-fn dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "defaults-inherit-implicit-{}-{}-{}",
-        std::process::id(),
-        tag,
-        RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&d).unwrap();
-    d
 }
 
 fn alerts(out: &std::process::Output) -> Vec<String> {
@@ -42,13 +29,13 @@ fn alerts(out: &std::process::Output) -> Vec<String> {
 }
 
 fn run_one(cfg: &str) -> (bool, Vec<String>) {
-    let d = dir("t");
-    std::fs::write(d.join("t.cfg"), cfg).unwrap();
+    let d = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(d.path().join("t.cfg"), cfg).unwrap();
     let out = Command::new(bin())
         .arg("-c")
         .arg("-f")
         .arg("t.cfg")
-        .current_dir(&d)
+        .current_dir(d.path())
         .output()
         .unwrap();
     (out.status.success(), alerts(&out))
@@ -161,10 +148,10 @@ fn c4_anonymous_defaults_rule() {
 
 #[test]
 fn include_style_second_file() {
-    let d = dir("inc");
-    std::fs::write(d.join("a.cfg"), header("http-request set-header x y")).unwrap();
+    let d = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(d.path().join("a.cfg"), header("http-request set-header x y")).unwrap();
     std::fs::write(
-        d.join("b.cfg"),
+        d.path().join("b.cfg"),
         "frontend f\n  bind 127.0.0.1:1\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
     )
     .unwrap();
@@ -174,7 +161,7 @@ fn include_style_second_file() {
         .arg("a.cfg")
         .arg("-f")
         .arg("b.cfg")
-        .current_dir(&d)
+        .current_dir(d.path())
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -182,6 +169,35 @@ fn include_style_second_file() {
         alerts(&out),
         vec![
             "parsing [b.cfg:4]: frontends and backends cannot inherit from the same defaults section if it defines TCP/HTTP rules (defaults section at a.cfg:1).",
+            "Error(s) found in configuration file : b.cfg",
+        ]
+    );
+}
+
+#[test]
+fn defaults_in_second_file_reports_file_local_line() {
+    let d = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(d.path().join("a.cfg"), "global\n  maxconn 100\n").unwrap();
+    std::fs::write(
+        d.path().join("b.cfg"),
+        header("http-request set-header x y")
+            + "frontend f\n  bind 127.0.0.1:1\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .arg("-c")
+        .arg("-f")
+        .arg("a.cfg")
+        .arg("-f")
+        .arg("b.cfg")
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(
+        alerts(&out),
+        vec![
+            "parsing [b.cfg:10]: frontends and backends cannot inherit from the same defaults section if it defines TCP/HTTP rules (defaults section at b.cfg:1).",
             "Error(s) found in configuration file : b.cfg",
         ]
     );

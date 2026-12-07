@@ -1495,12 +1495,12 @@ fn check_inheritance(
         let Some(name_tok) = tokens.get(at + 2) else { return Ok(()) };
         let Some(def) = named.get(&name_tok.text) else { return Ok(()) };
         let def_at = lines.get(&name_tok.text).copied().unwrap_or(0);
-        (def, Some(name_tok.text.clone()), Some(def_at))
+        (def, name_tok.text.clone(), def_at)
     } else {
         let Some(def) = current else { return Ok(()) };
         let Some(name) = def.name.clone() else { return Ok(()) };
         let def_at = lines.get(&name).copied().unwrap_or(0);
-        (def, Some(name), Some(def_at))
+        (def, name, def_at)
     };
     let l4_l5 = !def.tcp_req_conn_rules.is_empty() || !def.tcp_req_session_rules.is_empty();
     let inspect_res = !def.tcp_res_content_rules.is_empty();
@@ -1514,32 +1514,27 @@ fn check_inheritance(
         return Ok(());
     }
     let (line, col) = (tokens[0].line, tokens[0].col);
-    let def_at = def_at.unwrap_or(0);
     let err = |msg: String| Err(ConfigError::new(line, col, msg).with_defaults_line(def_at));
     match kind {
         Inheritor::Defaults => {
-            return err(format!("a defaults section cannot inherit from a defaults section defining TCP/HTTP rules (defaults section at {{file}}:{def_at})."));
+            return err("a defaults section cannot inherit from a defaults section defining TCP/HTTP rules (defaults section at {defaults_at}).".to_string());
         }
         Inheritor::Listen => {
             return err("a listen section cannot inherit from a defaults section defining TCP/HTTP rules.".to_string());
         }
         Inheritor::Frontend | Inheritor::Backend => {
-            if let Some(name) = def_name.as_ref() {
-                if users.get(name).is_some_and(|first| *first != kind) {
-                    return err(format!("frontends and backends cannot inherit from the same defaults section if it defines TCP/HTTP rules (defaults section at {{file}}:{def_at})."));
-                }
+            if users.get(&def_name).is_some_and(|first| *first != kind) {
+                return err("frontends and backends cannot inherit from the same defaults section if it defines TCP/HTTP rules (defaults section at {defaults_at}).".to_string());
             }
             if kind == Inheritor::Backend && l4_l5 {
-                return err(format!("a backend section cannot inherit from a defaults section defining 'tcp-request connection' or 'tcp-request session' rules (defaults section at {{file}}:{def_at})."));
+                return err("a backend section cannot inherit from a defaults section defining 'tcp-request connection' or 'tcp-request session' rules (defaults section at {defaults_at}).".to_string());
             }
             if kind == Inheritor::Frontend && inspect_res {
-                return err(format!("a frontend section cannot inherit from a defaults section defining 'tcp-response content' rules (defaults section at {{file}}:{def_at})."));
+                return err("a frontend section cannot inherit from a defaults section defining 'tcp-response content' rules (defaults section at {defaults_at}).".to_string());
             }
         }
     }
-    if let Some(name) = def_name {
-        users.entry(name).or_insert(kind);
-    }
+    users.entry(def_name).or_insert(kind);
     Ok(())
 }
 
