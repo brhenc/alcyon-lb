@@ -265,7 +265,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
-                check_inheritance(Inheritor::Defaults, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
+                check_inheritance(Inheritor::Defaults, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 if tokens.len() >= 2 && !tokens[1].text.is_empty() && tokens[1].text != "from" {
                     defaults_lines.insert(tokens[1].text.clone(), kw.line);
                 } else {
@@ -344,7 +344,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
-                check_inheritance(Inheritor::Listen, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
+                check_inheritance(Inheritor::Listen, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 proxy_order.push((ProxyKind::Listen, listens.len()));
                 cur_section = Some(CurrentSection::Listen(parse_listen_header(
                     tokens,
@@ -374,7 +374,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
-                check_inheritance(Inheritor::Frontend, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
+                check_inheritance(Inheritor::Frontend, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 proxy_order.push((ProxyKind::Frontend, frontends.len()));
                 cur_section = Some(CurrentSection::Frontend(parse_frontend_header(
                     tokens,
@@ -404,7 +404,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
-                check_inheritance(Inheritor::Backend, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
+                check_inheritance(Inheritor::Backend, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 if !tokens.iter().any(|t| t.text == "from") {
                     if let Some(d) = anon_defaults.last_mut() {
                         d.backend_user = true;
@@ -1481,10 +1481,27 @@ fn check_inheritance(
     named: &std::collections::HashMap<String, DefaultsSection>,
     lines: &std::collections::HashMap<String, usize>,
     users: &mut std::collections::HashMap<String, Inheritor>,
+    current: Option<&DefaultsSection>,
 ) -> Result<(), ConfigError> {
-    let Some(at) = tokens.iter().skip(1).position(|t| t.text == "from") else { return Ok(()) };
-    let Some(name_tok) = tokens.get(at + 2) else { return Ok(()) };
-    let Some(def) = named.get(&name_tok.text) else { return Ok(()) };
+    // A section with no `from` inherits the last `defaults` section above it, and `HAProxy`
+    // checks it just the same (`proxy_ref_defaults`, `src/proxy.c`).
+    let at = tokens.iter().skip(1).position(|t| t.text == "from");
+    // A `defaults` section with no `from` inherits nothing (`HAProxy` checks it only when it
+    // names its parent), so it is never refused here.
+    if kind == Inheritor::Defaults && at.is_none() {
+        return Ok(());
+    }
+    let (def, def_name, def_at) = if let Some(at) = at {
+        let Some(name_tok) = tokens.get(at + 2) else { return Ok(()) };
+        let Some(def) = named.get(&name_tok.text) else { return Ok(()) };
+        let def_at = lines.get(&name_tok.text).copied().unwrap_or(0);
+        (def, Some(name_tok.text.clone()), Some(def_at))
+    } else {
+        let Some(def) = current else { return Ok(()) };
+        let Some(name) = def.name.clone() else { return Ok(()) };
+        let def_at = lines.get(&name).copied().unwrap_or(0);
+        (def, Some(name), Some(def_at))
+    };
     let l4_l5 = !def.tcp_req_conn_rules.is_empty() || !def.tcp_req_session_rules.is_empty();
     let inspect_res = !def.tcp_res_content_rules.is_empty();
     let defines_rules = l4_l5
@@ -1497,28 +1514,32 @@ fn check_inheritance(
         return Ok(());
     }
     let (line, col) = (tokens[0].line, tokens[0].col);
-    let def_at = lines.get(&name_tok.text).copied().unwrap_or(0);
-    let err = |msg: String| Err(ConfigError::new(line, col, msg));
+    let def_at = def_at.unwrap_or(0);
+    let err = |msg: String| Err(ConfigError::new(line, col, msg).with_defaults_line(def_at));
     match kind {
         Inheritor::Defaults => {
-            return err(format!("a defaults section cannot inherit from a defaults section defining TCP/HTTP rules (defaults section at line {def_at})"));
+            return err(format!("a defaults section cannot inherit from a defaults section defining TCP/HTTP rules (defaults section at {{file}}:{def_at})."));
         }
         Inheritor::Listen => {
-            return err("a listen section cannot inherit from a defaults section defining TCP/HTTP rules".to_string());
+            return err("a listen section cannot inherit from a defaults section defining TCP/HTTP rules.".to_string());
         }
         Inheritor::Frontend | Inheritor::Backend => {
-            if users.get(&name_tok.text).is_some_and(|first| *first != kind) {
-                return err(format!("frontends and backends cannot inherit from the same defaults section if it defines TCP/HTTP rules (defaults section at line {def_at})"));
+            if let Some(name) = def_name.as_ref() {
+                if users.get(name).is_some_and(|first| *first != kind) {
+                    return err(format!("frontends and backends cannot inherit from the same defaults section if it defines TCP/HTTP rules (defaults section at {{file}}:{def_at})."));
+                }
             }
             if kind == Inheritor::Backend && l4_l5 {
-                return err(format!("a backend section cannot inherit from a defaults section defining 'tcp-request connection' or 'tcp-request session' rules (defaults section at line {def_at})"));
+                return err(format!("a backend section cannot inherit from a defaults section defining 'tcp-request connection' or 'tcp-request session' rules (defaults section at {{file}}:{def_at})."));
             }
             if kind == Inheritor::Frontend && inspect_res {
-                return err(format!("a frontend section cannot inherit from a defaults section defining 'tcp-response content' rules (defaults section at line {def_at})"));
+                return err(format!("a frontend section cannot inherit from a defaults section defining 'tcp-response content' rules (defaults section at {{file}}:{def_at})."));
             }
         }
     }
-    users.entry(name_tok.text.clone()).or_insert(kind);
+    if let Some(name) = def_name {
+        users.entry(name).or_insert(kind);
+    }
     Ok(())
 }
 

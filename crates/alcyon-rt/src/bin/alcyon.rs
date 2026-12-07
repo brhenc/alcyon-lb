@@ -745,6 +745,16 @@ fn main() {
             }
             process::exit(1);
         }
+        Err(err) if err.defaults_line.is_some() => {
+            // An inheritance refusal: `HAProxy` prints `parsing [file:line]: <text>.` and
+            // `Error(s) found` with no `Fatal errors` line (`ERR_ALERT | ERR_ABORT`).
+            let (file, line) = locate(&config_starts, err.line);
+            let (dfile, _) = locate(&config_starts, err.defaults_line.unwrap());
+            let text = err.message.replace("{file}", &dfile);
+            config_alert(&format!("parsing [{file}:{line}]: {text}"));
+            config_alert(&format!("Error(s) found in configuration file : {file}"));
+            process::exit(1);
+        }
         Err(err) => {
             config_failed(&config_starts, Some(err.line), &err.message);
         }
