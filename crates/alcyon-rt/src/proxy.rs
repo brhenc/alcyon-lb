@@ -1414,6 +1414,10 @@ pub struct TcpSession {
     /// `0` means no limit. The backend threshold (`tune.h1.be.glitches-threshold`) is not
     /// carried here: it only gates the server connection, which Alcyon does not close.
     pub h1_fe_glitches_threshold: u16,
+    /// `option http-use-proxy-header` on the frontend: a request whose target is not origin-form
+    /// (an absolute URI or a `CONNECT`) is treated as a forward-proxy request. Fixed at load;
+    /// `HttpTxn::use_px_conn` is set once per request from the start line.
+    pub use_proxy_header: bool,
 }
 
 /// The HTTP/2 stream a session is serving: its id, how much of its request body has been
@@ -2107,6 +2111,7 @@ impl TcpSession {
             h2_flood_config: _,
             h1_glitches,
             h1_fe_glitches_threshold: _,
+            use_proxy_header: _,
         } = self;
         *proxy_hdr_err = None;
         cliexp.clear();
@@ -2390,6 +2395,7 @@ impl TcpSession {
             h2_flood_config: None,
             h1_glitches: 0,
             h1_fe_glitches_threshold: 0,
+            use_proxy_header: false,
         };
         // The client is not half-closed at the accept, so no `timeout client-fin` yet.
         s.arm_client(now);
@@ -4604,6 +4610,10 @@ impl TcpSession {
                 // `Connection` says (`H1_MF_CONN_CLO`; measured on 3.5-dev8, T430 row 2).
                 let chunked10 = framing == txn::Framing::Chunked && !alcyon_proto::h1::version_is_11(ver);
                 let mut txn = HttpTxn::new(framing, close || self.flags.has(sess_flags::CLOSE_CLIENT) || chunked10);
+                // `option http-use-proxy-header`: a request whose target is not origin-form
+                // (an absolute URI or a `CONNECT`) is a forward-proxy request (`TX_USE_PX_CONN`).
+                let target = self.req_uri.as_deref().unwrap_or("");
+                txn.use_px_conn = self.use_proxy_header && !target.starts_with('/') && !target.starts_with('*');
                 txn.close_opt = self.flags.has(sess_flags::CLOSE_CLIENT) && !self.flags.has(sess_flags::STOPPING) && !close && !chunked10;
                 let req_head = parsed_size.unwrap_or(req_htx);
                 txn.req_htx = req_head.unwrap_or(crate::txn::HTX_NONE);

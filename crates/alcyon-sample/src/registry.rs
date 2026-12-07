@@ -479,6 +479,10 @@ pub struct PhaseCtx<'a> {
     /// its own analyser, an `inspect-delay` data wait holds no rule, no stream filters
     /// exist), and the fetch then gives no sample.
     pub waiting_entity: Option<WaitEntity<'a>>,
+    /// `option http-use-proxy-header` (`TX_USE_PX_CONN`): the request's target is not
+    /// origin-form, so it is treated as a forward-proxy request; basic auth then reads
+    /// `Proxy-Authorization` instead of `Authorization`.
+    pub use_proxy_header: bool,
 }
 
 
@@ -553,6 +557,7 @@ impl PhaseCtx<'_> {
         clones: crate::work::CloneCount,
         uniq_id: None,
         waiting_entity: None,
+        use_proxy_header: false,
     };
 }
 

@@ -2306,6 +2306,11 @@ pub struct Proxy {
     /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on a plain HTTP/1
     /// listener; a preface is answered with `405` instead. Set at load; read only.
     pub disable_h2_upgrade: bool,
+    /// `option http-use-proxy-header`: a request whose target is not origin-form (an
+    /// absolute URI, or `CONNECT x:443`) is treated as a forward-proxy request
+    /// (`TX_USE_PX_CONN`): basic auth reads `Proxy-Authorization` and the auth reply is
+    /// `407` with `Proxy-Authenticate`. Set at load; read only.
+    pub use_proxy_header: bool,
     /// `option dontlog-normal`, `option log-separate-errors`, `option logasap`: the
     /// `alcyon_config::LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -4199,6 +4204,9 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
             let (rules, stage) = if w.backend { (&be.http_req_rules, true) } else { (&fe.http_req_rules, false) };
             waiting_entity_of(&w, rules, stage)
         }),
+        // `option http-use-proxy-header`: set once from the start line; the auth fetches
+        // read it to pick `Proxy-Authorization` over `Authorization`.
+        use_proxy_header: s.strm.txn.as_ref().is_some_and(|t| t.use_px_conn),
         ..Default::default()
     }
 }
@@ -6316,6 +6324,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         dont_log_null: listen.dontlognull,
         ignore_probes: listen.http_ignore_probes,
         disable_h2_upgrade: listen.disable_h2_upgrade,
+        use_proxy_header: listen.use_proxy_header,
         log_opts: listen.log_opts,
         log_steps: listen.log_steps,
         any_log_profile: false,
@@ -6534,6 +6543,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         dont_log_null: fe.dontlognull,
         ignore_probes: fe.http_ignore_probes,
         disable_h2_upgrade: fe.disable_h2_upgrade,
+        use_proxy_header: fe.use_proxy_header,
         log_opts: fe.log_opts,
         log_steps: fe.log_steps,
         any_log_profile: false,
@@ -6719,6 +6729,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         dont_log_null: false,
         ignore_probes: false,
         disable_h2_upgrade: false,
+        use_proxy_header: false,
         log_opts: 0,
         log_steps: be.log_steps,
         any_log_profile: false,
@@ -11999,6 +12010,7 @@ fn init_client_session(
     sess.h1_fe_glitches_threshold = global_h1_fe_glitches_threshold;
     let fe = &proxies[proxy_idx];
     sess.accept_unsafe_request = fe.stats_config.accept_unsafe_request;
+    sess.use_proxy_header = fe.use_proxy_header;
     sess.flags.set_to(sess_flags::H2_UPGRADE_DISABLED, fe.disable_h2_upgrade);
     sess.http_request_ms = fe.stats_config.raw_timeouts.http_request.map_or(0, millis_to_u32);
     sess.keep_alive_ms = fe.stats_config.raw_timeouts.http_keep_alive.map_or(0, millis_to_u32);
@@ -17564,7 +17576,8 @@ impl EngineDispatcher<'_> {
                     if serving == entry.proxy_idx {
                         proxies[serving].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                     }
-                    (401, Some(realm.as_deref().unwrap_or("HAProxy Statistics")))
+                    let use_px_conn = sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn);
+                    (if use_px_conn { 407 } else { 401 }, Some(realm.as_deref().unwrap_or("HAProxy Statistics")))
                 }
                 // `allow` (the parser lets nothing else in): the page follows.
                 _ => return false,
@@ -17583,7 +17596,9 @@ impl EngineDispatcher<'_> {
                 }
             };
             if let Some(realm) = realm {
-                resp = with_header_at_end_of_head(&resp, &format!("www-authenticate: Basic realm=\"{realm}\""));
+                let use_px_conn = sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn);
+                let header = if use_px_conn { "proxy-authenticate" } else { "www-authenticate" };
+                resp = with_header_at_end_of_head(&resp, &format!("{header}: Basic realm=\"{realm}\""));
             }
             send_proxy_reply(sess, &*proxies, fe_idx, serving, &resp, step_emit);
             return true;
@@ -18168,6 +18183,7 @@ impl EngineDispatcher<'_> {
                 // names it: `rules` is the list its `rule` indexes and `be_stage` its
                 // stage, so the two never disagree.
                 waiting_entity: sess.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| waiting_entity_of(&w, rules, be_stage)),
+                use_proxy_header: sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn),
                 ..Default::default()
             };
             macro_rules! make_ctx {
@@ -18393,16 +18409,21 @@ impl EngineDispatcher<'_> {
                         if !be_stage {
                             proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                         }
-                        // The 401 page of the proxy with `WWW-Authenticate` added; with no
-                        // realm, the name of the proxy the rule is in (`http_action_auth`).
+                        // The 401 page of the proxy with `WWW-Authenticate` added (a `407`
+                        // page with `Proxy-Authenticate` when the request is a forward-proxy
+                        // one: `TX_USE_PX_CONN`, `http_action_auth`); with no realm, the name
+                        // of the proxy the rule is in.
+                        let use_px_conn = sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn);
+                        let status = if use_px_conn { 407 } else { 401 };
                         let realm = realm.as_deref().or(if be_stage { be_name } else { fe_name }).unwrap_or_default();
-                        let page = match resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], 401, Some(&alcyon_config::ErrorPageSource::DefaultErrorfiles), None, None, None) {
+                        let page = match resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], status, Some(&alcyon_config::ErrorPageSource::DefaultErrorfiles), None, None, None) {
                             ResolvedErrorBody::Raw(bytes) => bytes.to_vec(),
                             ResolvedErrorBody::Custom { content_type, reply } => {
-                                build_templated_error_response(401, content_type, reply, None, &make_ctx!(sess), registry)
+                                build_templated_error_response(status, content_type, reply, None, &make_ctx!(sess), registry)
                             }
                         };
-                        let resp = with_header_at_end_of_head(&page, &format!("www-authenticate: Basic realm=\"{realm}\""));
+                        let header = if use_px_conn { "proxy-authenticate" } else { "www-authenticate" };
+                        let resp = with_header_at_end_of_head(&page, &format!("{header}: Basic realm=\"{realm}\""));
                         for_tracked(proxies, sess, |data| data.count_err());
                         send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
                         return Ok(RuleFlow::Replied);
