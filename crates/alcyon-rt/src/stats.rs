@@ -1668,6 +1668,7 @@ mod tests {
             prefer_last_server: false,
             max_ka_queue: 0,
             abortonclose: true,
+            nolinger: false,
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),
             h1_lower: false,

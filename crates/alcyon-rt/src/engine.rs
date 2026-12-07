@@ -1448,6 +1448,7 @@ fn attach_server_to(
     srv_fd: OwnedFd,
     now: Tick,
 ) {
+    sess.set_nolinger_srv(proxies[be_idx].nolinger);
     // `option srvtcpka` (src/proto_tcp.c, `tcp_connect_server`): the keepalive options are
     // set on the freshly connected socket, so a connection later reused from the idle pool
     // keeps them.
@@ -2273,6 +2274,10 @@ pub struct Proxy {
     /// connecting (`option abortonclose`, on for HTTP unless `no option abortonclose`). A
     /// backend's: the stream's backend decides, as `proxy_abrt_close(s->be)`.
     pub abortonclose: bool,
+    /// `option nolinger`: close sockets with `SO_LINGER { l_onoff = 1, l_linger = 0 }` instead
+    /// of a FIN, so the kernel sends a TCP RST (`PR_O_TCP_NOLING`). Off unless the section
+    /// says so.
+    pub nolinger: bool,
     /// `option h1-case-adjust-bogus-client` / `-server` ([`alcyon_config::H1_ADJ_CLIENT`], `_SERVER`).
     pub h1_adjust: u8,
     /// The global `h1-case-adjust` table: lower-case name to the name to write. Set on every
@@ -6305,6 +6310,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         prefer_last_server: listen.prefer_last_server,
         max_ka_queue: listen.max_keep_alive_queue.unwrap_or(0),
         abortonclose: listen.abortonclose.unwrap_or(true),
+        nolinger: listen.nolinger.unwrap_or(false),
         h1_adjust: listen.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -6523,6 +6529,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         prefer_last_server: false,
         max_ka_queue: 0,
         abortonclose: true,
+        nolinger: fe.nolinger.unwrap_or(false),
         h1_adjust: fe.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -6707,6 +6714,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         prefer_last_server: be.prefer_last_server,
         max_ka_queue: be.max_keep_alive_queue.unwrap_or(0),
         abortonclose: be.abortonclose.unwrap_or(true),
+        nolinger: be.nolinger.unwrap_or(false),
         h1_adjust: be.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -11999,6 +12007,7 @@ fn init_client_session(
     sess.h1_fe_glitches_threshold = global_h1_fe_glitches_threshold;
     let fe = &proxies[proxy_idx];
     sess.accept_unsafe_request = fe.stats_config.accept_unsafe_request;
+    sess.set_nolinger_cli(fe.nolinger);
     sess.flags.set_to(sess_flags::H2_UPGRADE_DISABLED, fe.disable_h2_upgrade);
     sess.http_request_ms = fe.stats_config.raw_timeouts.http_request.map_or(0, millis_to_u32);
     sess.keep_alive_ms = fe.stats_config.raw_timeouts.http_keep_alive.map_or(0, millis_to_u32);
@@ -12621,6 +12630,9 @@ fn release_server(
             if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: entry.sess.bc_src }, safe, cfg, used, crate::txnlog::loop_now()) {
                 // Closing its only descriptor takes it out of the epoll set.
                 fdtab.remove(sfd);
+                if entry.sess.nolinger_srv() {
+                    raw::abort_with_rst(conn.fd.as_fd());
+                }
                 conn.close();
             }
         } else {
@@ -12628,7 +12640,12 @@ fn release_server(
             fdtab.remove(sfd);
             entry.srv_interest = Interest::NONE;
             let mut xprt = xprt;
-            xprt.send_close_notify(srv_fd.as_fd());
+            if entry.sess.nolinger_srv() {
+                // `PR_O_TCP_NOLING`: close with SO_LINGER {1,0}, no close_notify (SE_SHW_SILENT).
+                raw::abort_with_rst(srv_fd.as_fd());
+            } else {
+                xprt.send_close_notify(srv_fd.as_fd());
+            }
         }
     }
     entry.srv_raw_fd = None;
@@ -15773,6 +15790,24 @@ impl EngineDispatcher<'_> {
         // once (this one is among its children still).
         if close_notify && self.park_in_place(session_idx, now) {
             return;
+        }
+        // `option nolinger` on the frontend/listen: close the client socket with
+        // SO_LINGER {1,0} (TCP only, not Unix domain sockets). Done before the session is
+        // freed, which is what closes the descriptor.
+        if let Some(e) = self.sessions.get(session_idx) {
+            if e.sess.nolinger_cli() && !e.sess.flags.has(sess_flags::CLI_UNIX) {
+                if let Some(fd) = e.sess.cli_fd() {
+                    raw::abort_with_rst(fd);
+                }
+            }
+            // `option nolinger` on the backend/listen: close the server socket the same way.
+            // The server socket is dropped when the session is freed, so the flag must be
+            // set before the free.
+            if e.sess.nolinger_srv() {
+                if let Some(fd) = e.sess.srv.as_ref() {
+                    raw::abort_with_rst(fd.as_fd());
+                }
+            }
         }
         let Some(mut entry) = self.sessions.free(session_idx) else { return };
         if entry.buf_wait.queued() {
@@ -19796,6 +19831,7 @@ impl EngineDispatcher<'_> {
         if let Some((IdleConn { fd: srv_fd, xprt, src }, registered)) = reused {
             let sfd = srv_fd.as_raw_fd();
             entry.srv_raw_fd = Some(sfd);
+            entry.sess.set_nolinger_srv(proxies[be_idx].nolinger);
             entry.sess.attach_server_from(srv_fd, xprt, src, now);
             entry.sess.server_connected(now);
             if proxies[be_idx].has_observe {

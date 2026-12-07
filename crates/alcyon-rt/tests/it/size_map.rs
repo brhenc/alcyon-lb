@@ -429,6 +429,7 @@ fn print_size_map() {
             field!(Proxy, log_health_checks),
             field!(Proxy, http_reuse),
             field!(Proxy, abortonclose),
+            field!(Proxy, nolinger),
             field!(Proxy, h1_adjust),
             field!(Proxy, h1_case),
             field!(Proxy, h1_lower),

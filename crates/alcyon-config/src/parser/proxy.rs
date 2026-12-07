@@ -149,6 +149,7 @@ pub(crate) fn parse_listen_header(
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         abortonclose: defaults.and_then(|d| d.abortonclose),
+        nolinger: defaults.and_then(|d| d.nolinger),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
@@ -283,6 +284,7 @@ pub(crate) fn parse_frontend_header(
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
+        nolinger: defaults.and_then(|d| d.nolinger),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         stick_table: None,
         stick_rules: Vec::new(),
@@ -396,6 +398,7 @@ fn backend_from_parts(
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         abortonclose: defaults.and_then(|d| d.abortonclose),
+        nolinger: defaults.and_then(|d| d.nolinger),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_SERVER | crate::ast::H1_DROP_REQ_TRAILERS)),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
@@ -1725,6 +1728,7 @@ pub(crate) fn parse_option_listen(
         "redispatch" => set_redispatch(&mut proxy.redisp, &mut proxy.redisp_after, tokens),
         "http-buffer-request" => proxy.buffer_request = true,
         "abortonclose" => proxy.abortonclose = Some(true),
+        "nolinger" => proxy.nolinger = Some(true),
         "http-server-close" => proxy.http_mode = HttpMode::ServerClose,
         "httpclose" => proxy.http_mode = HttpMode::Close,
         "persist" => proxy.persist = true,
@@ -1794,6 +1798,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "http-buffer-request" {
         fe.buffer_request = true;
+        return Ok(());
+    }
+    if tokens[1].text == "nolinger" {
+        fe.nolinger = Some(true);
         return Ok(());
     }
     if tokens[1].text == "abortonclose" {
@@ -1880,6 +1888,7 @@ pub(crate) fn parse_option_backend(
         "redispatch" => set_redispatch(&mut be.redisp, &mut be.redisp_after, tokens),
         "http-buffer-request" => be.buffer_request = true,
         "abortonclose" => be.abortonclose = Some(true),
+        "nolinger" => be.nolinger = Some(true),
         "http-server-close" => be.http_mode = HttpMode::ServerClose,
         "httpclose" => be.http_mode = HttpMode::Close,
         "persist" => be.persist = true,
@@ -1923,6 +1932,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("redispatch") => (proxy.redisp, proxy.redisp_after) = (false, -1),
         Some("http-buffer-request") => proxy.buffer_request = false,
         Some("abortonclose") => proxy.abortonclose = Some(false),
+        Some("nolinger") => proxy.nolinger = Some(false),
         Some("http-server-close") if proxy.http_mode == HttpMode::ServerClose => proxy.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if proxy.http_mode == HttpMode::Close => proxy.http_mode = HttpMode::KeepAlive,
         Some("persist") => proxy.persist = false,
@@ -1960,6 +1970,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
     match check_no_option(OptSection::Frontend, tokens, kw)? {
         Some("accept-unsafe-violations-in-http-request") => fe.stats.accept_unsafe_request = false,
         Some("http-buffer-request") => fe.buffer_request = false,
+        Some("nolinger") => fe.nolinger = Some(false),
         Some("http-server-close") if fe.http_mode == HttpMode::ServerClose => fe.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if fe.http_mode == HttpMode::Close => fe.http_mode = HttpMode::KeepAlive,
         Some("dontlognull") => fe.dontlognull = false,
@@ -1988,6 +1999,7 @@ pub(crate) fn parse_no_backend(be: &mut BackendSection, tokens: &[Token], kw: &T
         Some("redispatch") => (be.redisp, be.redisp_after) = (false, -1),
         Some("http-buffer-request") => be.buffer_request = false,
         Some("abortonclose") => be.abortonclose = Some(false),
+        Some("nolinger") => be.nolinger = Some(false),
         Some("http-server-close") if be.http_mode == HttpMode::ServerClose => be.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if be.http_mode == HttpMode::Close => be.http_mode = HttpMode::KeepAlive,
         Some("persist") => be.persist = false,

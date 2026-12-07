@@ -1192,6 +1192,11 @@ pub enum ClientProto {
     H3,
 }
 
+/// Bit 2 of `TcpSession::bc_flags`: the client side closes with RST (`option nolinger`).
+pub const NOLINGER_CLI: u8 = 4;
+/// Bit 3 of `TcpSession::bc_flags`: the server side closes with RST (`option nolinger`).
+pub const NOLINGER_SRV: u8 = 8;
+
 pub struct TcpSession {
     /// The client's socket, none for a stream of an HTTP/2 connection (T280). Outside this
     /// module it is reached through `cli_fd` only.
@@ -1318,7 +1323,7 @@ pub struct TcpSession {
     pub accept_proxy: AcceptProxy,
     /// Forced client HTTP protocol (`proto h2` or HTTP/3).
     pub client_proto: ClientProto,
-    /// Packed boolean session flags (`HAProxy`'s `s->flags`, less frequent bits).
+/// Packed boolean session flags (`HAProxy`'s `s->flags`, less frequent bits).
     pub flags: SessFlags,
     /// HTX buffer holds a parsed request head.
     pub has_htx: bool,
@@ -1343,7 +1348,9 @@ pub struct TcpSession {
     /// Kept server connection: bit 0 is idle between transactions, bit 1 means the last
     /// server response was a `401` with `WWW-Authenticate` of `NTLM` or `Negotiate`, so the
     /// next request must go back on this connection (T281). Packed in one byte: a session is
-    /// held per connection (`struct_sizes`).
+    /// held per connection (`struct_sizes`). Bits 2 and 3 are `option nolinger`: the client
+    /// and server sides close with RST instead of FIN (`PR_O_TCP_NOLING`), set once at accept
+    /// and connect from the proxy.
     pub bc_flags: u8,
     pub proxy_info: Option<Box<alcyon_proto::ProxyInfo>>,
     pub server_addr: Option<SocketAddr>,
@@ -2269,10 +2276,27 @@ impl TcpSession {
             }
             return;
         };
+        if self.bc_flags & NOLINGER_CLI != 0 && !self.flags.has(sess_flags::CLI_UNIX) {
+            // `PR_O_TCP_NOLING`: close with SO_LINGER {1,0}, no close_notify (SE_SHW_SILENT).
+            raw::abort_with_rst(fd);
+            return;
+        }
         if matches!(&self.cli_xprt, ClientXprt::Tls(t) if t.handshake_done()) {
             self.cli_xprt.send_close_notify(fd);
         }
         raw::shutdown_write(fd);
+    }
+
+    /// Ends what is sent to the server: `close_notify` first on a TLS connection whose
+    /// handshake is done, then the FIN. `option nolinger` on the backend closes with
+    /// SO_LINGER {1,0} instead: no close_notify, no FIN, the socket is reset (`PR_O_TCP_NOLING`).
+    fn shutw_srv(&mut self) {
+        let Some(sfd) = self.srv.as_ref().map(AsFd::as_fd) else { return };
+        if self.bc_flags & NOLINGER_SRV != 0 {
+            return;
+        }
+        self.srv_xprt.send_close_notify(sfd);
+        raw::shutdown_write(sfd);
     }
 
     #[must_use]
@@ -3046,6 +3070,30 @@ impl TcpSession {
     #[inline(always)]
     pub fn set_prefer_last_401(&mut self, set: bool) {
         self.bc_flags = if set { self.bc_flags | 2 } else { self.bc_flags & !2 };
+    }
+
+    /// The client side closes with RST instead of FIN (`option nolinger` on the frontend).
+    #[inline(always)]
+    pub fn nolinger_cli(&self) -> bool {
+        self.bc_flags & NOLINGER_CLI != 0
+    }
+
+    /// Set or clear the client-side nolinger bit.
+    #[inline(always)]
+    pub fn set_nolinger_cli(&mut self, set: bool) {
+        self.bc_flags = if set { self.bc_flags | NOLINGER_CLI } else { self.bc_flags & !NOLINGER_CLI };
+    }
+
+    /// The server side closes with RST instead of FIN (`option nolinger` on the backend).
+    #[inline(always)]
+    pub fn nolinger_srv(&self) -> bool {
+        self.bc_flags & NOLINGER_SRV != 0
+    }
+
+    /// Set or clear the server-side nolinger bit.
+    #[inline(always)]
+    pub fn set_nolinger_srv(&mut self, set: bool) {
+        self.bc_flags = if set { self.bc_flags | NOLINGER_SRV } else { self.bc_flags & !NOLINGER_SRV };
     }
 
     /// Rewrites each trailer line of the request in `req` ended by a lone LF to end by
@@ -5127,10 +5175,7 @@ impl TcpSession {
                     ScState::ShutR | ScState::Closed | ScState::Error
                 );
                 if cli_done_sending && self.req.is_empty() {
-                    if let Some(sfd) = self.srv.as_ref().map(AsFd::as_fd) {
-                        self.srv_xprt.send_close_notify(sfd);
-                        raw::shutdown_write(sfd);
-                    }
+                    self.shutw_srv();
                     self.srv_state = ScState::ShutW;
                     changed = true;
                 } else {
@@ -5153,10 +5198,7 @@ impl TcpSession {
                     ScState::ShutR | ScState::Closed | ScState::Error
                 );
                 if cli_done_sending && self.req.is_empty() {
-                    if let Some(sfd) = self.srv.as_ref().map(AsFd::as_fd) {
-                        self.srv_xprt.send_close_notify(sfd);
-                        raw::shutdown_write(sfd);
-                    }
+                    self.shutw_srv();
                     self.srv_state = ScState::Closed;
                     changed = true;
                 }

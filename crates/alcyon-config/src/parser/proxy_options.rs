@@ -211,6 +211,8 @@ const IMPLEMENTED: &[&str] = &[
     "srvtcpka",
     // Both of the above, on the sides the section has the capability for.
     "tcpka",
+    // `option nolinger`: close sockets with SO_LINGER {1,0} instead of a FIN (T281).
+    "nolinger",
 ];
 
 fn find(name: &str) -> Option<&'static OptSpec> {

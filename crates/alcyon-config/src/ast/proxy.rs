@@ -110,6 +110,9 @@ pub struct DefaultsSection {
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
+    /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
+    /// neither (`None`): on for neither side, as `HAProxy` has it.
+    pub nolinger: Option<bool>,
     /// `option h1-case-adjust-bogus-client` ([`H1_ADJ_CLIENT`]) and `-server` ([`H1_ADJ_SERVER`]).
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
@@ -744,6 +747,9 @@ pub struct ListenSection {
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
+    /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
+    /// neither (`None`): off, as `HAProxy` has it.
+    pub nolinger: Option<bool>,
     /// `option h1-case-adjust-bogus-client` ([`H1_ADJ_CLIENT`]) and `-server` ([`H1_ADJ_SERVER`]).
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
@@ -1044,6 +1050,7 @@ impl Default for ListenSection {
             log_health_checks: false,
             buffer_request: false,
             abortonclose: None,
+            nolinger: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
@@ -1210,6 +1217,9 @@ pub struct FrontendSection {
     pub disable_h2_upgrade: bool,
     /// `option h1-case-adjust-bogus-client` ([`H1_ADJ_CLIENT`]).
     pub h1_adjust: u8,
+    /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
+    /// neither (`None`): off, as `HAProxy` has it.
+    pub nolinger: Option<bool>,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -1303,6 +1313,7 @@ impl Default for FrontendSection {
             http_ignore_probes: false,
             disable_h2_upgrade: false,
             h1_adjust: 0,
+            nolinger: None,
             log_opts: 0,
             stick_table: None,
             stick_rules: Vec::new(),
@@ -1363,6 +1374,9 @@ pub struct BackendSection {
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
+    /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
+    /// neither (`None`): off, as `HAProxy` has it.
+    pub nolinger: Option<bool>,
     /// `option h1-case-adjust-bogus-client` ([`H1_ADJ_CLIENT`]) and `-server` ([`H1_ADJ_SERVER`]).
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
@@ -1533,6 +1547,7 @@ impl Default for BackendSection {
             log_health_checks: false,
             buffer_request: false,
             abortonclose: None,
+            nolinger: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
