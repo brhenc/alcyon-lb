@@ -26,12 +26,14 @@ const SHOW_NOSUCH_ADMIN: &str = include_str!("fixtures/show_nosuch_admin.txt");
 struct Spawned {
     child: common::Alcyon,
     sock: std::path::PathBuf,
-    dir: tempfile::TempDir,
+    stderr_path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 fn spawn(level: &str) -> Spawned {
     let dir = tempfile::TempDir::new().expect("tmp");
     let sock = dir.path().join("stats.sock");
+    let stderr_path = dir.path().join("stderr.log");
     let port = common::reserve_port();
     let cfg = dir.path().join("alcyon.cfg");
     std::fs::write(
@@ -44,12 +46,13 @@ fn spawn(level: &str) -> Spawned {
         ),
     )
     .expect("cfg");
+    let stderr_file = std::fs::File::create(&stderr_path).expect("stderr.log");
     let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
     let child = Command::new(bin)
         .arg("-f")
         .arg(&cfg)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .map(common::Alcyon)
         .expect("spawn");
@@ -57,8 +60,11 @@ fn spawn(level: &str) -> Spawned {
     while !sock.exists() && start.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(sock.exists(), "stats socket did not appear");
-    Spawned { child, sock, dir }
+    if !sock.exists() {
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        panic!("stats socket did not appear; stderr:\n{stderr}");
+    }
+    Spawned { child, sock, stderr_path, _dir: dir }
 }
 
 fn read_all(s: &mut UnixStream) -> String {
@@ -140,13 +146,19 @@ fn help_in_prompt_mode_is_wrapped_in_the_prompt() {
     loop {
         match s.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Ok(n) => {
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if got.ends_with("\n> ") {
+                    break;
+                }
+            }
             Err(_) => break,
         }
     }
     drop(s);
     common::stop(&mut sp.child);
-    assert_eq!(got, HELP_PROMPT_ADMIN);
+    let stderr = std::fs::read_to_string(&sp.stderr_path).unwrap_or_default();
+    assert_eq!(got, HELP_PROMPT_ADMIN, "stderr:\n{stderr}");
 }
 
 #[test]
