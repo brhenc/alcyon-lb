@@ -200,7 +200,7 @@ const CASES: &[Case] = &[
     Case {
         name: "status_2digit",
         sent: b"HTTP/1.1 20 OK\r\nContent-Length: 2\r\n\r\nok",
-        strict: Pass(b"HTTP/1.1 20 OK\r\ncontent-length: 2\r\n\r\nok"),
+        strict: Bad,
         unsafe_ok: Pass(b"HTTP/1.1 20 OK\r\ncontent-length: 2\r\n\r\nok"),
     },
     Case {
