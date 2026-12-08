@@ -226,6 +226,11 @@ enum Pending {
     /// A command that found the change guard held (P2: it waits, as in `HAProxy`); the
     /// guard's release wakes the connection, and the command runs again.
     Wait(String),
+    /// `set dynamic-cookie-key` / `enable|disable dynamic-cookie`: waiting for every worker
+    /// to swap to the table carrying the recomputed values before answering an empty line.
+    DynCookie {
+        published: Arc<Gather<u64>>,
+    },
     /// `disable`/`enable`/`shutdown frontend`: every worker has paused, resumed, or stopped
     /// the target proxy's listeners; the reply is a single empty line.
     FrontendControl(Arc<Gather<()>>),
@@ -1275,6 +1280,23 @@ impl CliApplet {
             self.handle_get_weight(rest.trim(), ctx);
         } else if let Some(rest) = cmd.strip_prefix("set weight").filter(|r| r.is_empty() || r.starts_with(' ')) {
             self.handle_set_weight(rest.trim(), ctx);
+        } else if let Some(rest) = cmd.strip_prefix("set dynamic-cookie-key").filter(|r| {
+            // The command is `set dynamic-cookie-key backend <bk> <key>`: anything else is an
+            // unknown command (`cli_find_kw` requires the `backend` word).
+            let r = r.trim();
+            r == "backend" || r.starts_with("backend ")
+        }) {
+            self.handle_set_dynamic_cookie_key(rest.trim(), ctx);
+        } else if let Some(target) = cmd.strip_prefix("enable dynamic-cookie").filter(|r| {
+            let r = r.trim();
+            r == "backend" || r.starts_with("backend ")
+        }) {
+            self.handle_dynamic_cookie_toggle(target.trim(), true, ctx);
+        } else if let Some(target) = cmd.strip_prefix("disable dynamic-cookie").filter(|r| {
+            let r = r.trim();
+            r == "backend" || r.starts_with("backend ")
+        }) {
+            self.handle_dynamic_cookie_toggle(target.trim(), false, ctx);
         } else if cmd == "set severity-output" || cmd.starts_with("set severity-output ") {
             self.handle_set_severity_output(cmd);
         } else if let Some(rest) = cmd.strip_prefix("set maxconn ") {
@@ -3284,6 +3306,14 @@ impl CliApplet {
                 self.finish_msg(if by_id && !hit { "No such session (use 'show sess')." } else { "" });
                 true
             }
+            Pending::DynCookie { published } => {
+                if published.take().is_none() {
+                    self.pending = Some(Pending::DynCookie { published });
+                    return false;
+                }
+                self.finish_msg("");
+                true
+            }
             Pending::FrontendControl(g) => {
                 let Some(_) = g.take() else {
                     self.pending = Some(Pending::FrontendControl(g));
@@ -4341,6 +4371,52 @@ impl CliApplet {
         }
     }
 
+    /// `set dynamic-cookie-key backend <bk> <key>` (`cli_parse_set_dyncookie_key_backend`,
+    /// `src/proxy.c`): the secret the dynamic cookie values are computed from. Empty answer.
+    fn handle_set_dynamic_cookie_key(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        // The dispatch required the `backend` word, so `parts[0]` is it.
+        let Some(bk) = parts.get(1).copied() else {
+            self.finish_err("A backend name is expected.");
+            return;
+        };
+        let Some((px, _)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == bk) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        let Some(key) = parts.get(2).copied() else {
+            self.finish_err("String value expected.");
+            return;
+        };
+        let mut next_px = ctx.proxies[px].clone();
+        next_px.set_dynamic_cookie_key(Some(key));
+        let next = Arc::new(ctx.proxies.table().replace(px, next_px));
+        let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        self.pending = Some(Pending::DynCookie { published });
+    }
+
+    /// `enable dynamic-cookie backend <bk>` / `disable dynamic-cookie backend <bk>`
+    /// (`cli_parse_enable_dyncookie_backend` / `cli_parse_disable_dyncookie_backend`,
+    /// `src/proxy.c`): turn the dynamic cookie on or off, recomputing every server's value.
+    /// Empty answer.
+    fn handle_dynamic_cookie_toggle(&mut self, rest: &str, enable: bool, ctx: &mut AppletContext) {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        // The dispatch required the `backend` word, so `parts[0]` is it.
+        let Some(bk) = parts.get(1).copied() else {
+            self.finish_err("A backend name is expected.");
+            return;
+        };
+        let Some((px, _)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == bk) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        let mut next_px = ctx.proxies[px].clone();
+        next_px.set_dynamic_cookie_enabled(enable);
+        let next = Arc::new(ctx.proxies.table().replace(px, next_px));
+        let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        self.pending = Some(Pending::DynCookie { published });
+    }
+
     fn handle_help(&mut self, cmd: &str) {
         // `help` and `help <words>` (src/cli.c `cli_parse_simple` / `cli_gen_usage_msg`):
         // the oracle's usage list for the current level, sorted, plus the `help`/`prompt`/`quit`
@@ -4807,6 +4883,93 @@ mod rv_d_tests {
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "\n");
         assert_eq!(proxies[0].frontend_state.state(), crate::engine::FrontendState::PAUSED);
+    }
+
+    /// `set dynamic-cookie-key` parks until every worker has published the new table, then
+    /// answers with the empty line `HAProxy` prints.
+    #[test]
+    fn dynamic_cookie_key_waits_for_the_workers_before_answering() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(2).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_set_dynamic_cookie_key("backend be other", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::DynCookie { .. })), "parked");
+        let p = applet.pending.take().expect("pending");
+        assert!(!applet.resume_pending(p, &mut ctx), "no replies yet");
+        assert!(matches!(&applet.pending, Some(Pending::DynCookie { .. })), "kept pending");
+        let mut gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(_, g) = m {
+                gather = Some(g);
+            }
+        }
+        let gather = gather.expect("no Table");
+        gather.reply(0, 1);
+        gather.reply(1, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "\n");
+    }
+
+    /// The error paths of the two dynamic-cookie commands answer HAProxy's messages.
+    #[test]
+    fn dynamic_cookie_errors_answer_haproxy_messages() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        for (rest, enable, want) in [
+            ("backend", true, "A backend name is expected."),
+            ("backend nosuch", true, "No such backend."),
+            ("backend nosuch x", true, "No such backend."),
+            ("backend be", true, "String value expected."),
+            ("backend nosuch", false, "No such backend."),
+            ("backend", false, "A backend name is expected."),
+        ] {
+            applet.out_buf.clear();
+            applet.is_done = false;
+            if enable {
+                applet.handle_set_dynamic_cookie_key(rest, &mut ctx);
+            } else {
+                applet.handle_dynamic_cookie_toggle(rest, false, &mut ctx);
+            }
+            let out = std::str::from_utf8(&applet.out_buf).expect("utf8");
+            assert_eq!(out.trim(), want, "{rest:?}");
+            assert!(applet.is_done, "the command closed the connection");
+        }
+    }
+
+    /// `enable dynamic-cookie` parks the same way.
+    #[test]
+    fn dynamic_cookie_toggle_waits_for_the_workers_before_answering() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(2).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_dynamic_cookie_toggle("backend be", true, &mut ctx);
+        let p = applet.pending.take().expect("pending");
+        assert!(!applet.resume_pending(p, &mut ctx), "no replies yet");
+        let mut gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(_, g) = m {
+                gather = Some(g);
+            }
+        }
+        let gather = gather.expect("no Table");
+        gather.reply(0, 1);
+        gather.reply(1, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(applet.resume_pending(p, &mut ctx));
     }
 
     /// P2: a change that finds the guard held waits, as in `HAProxy`, and runs when it is released.

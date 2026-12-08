@@ -1625,7 +1625,7 @@ mod tests {
         let proxy = Proxy {
             id: 0,
             ids: Box::new(crate::engine::ProxyIdInfo { iid: 2, ..Default::default() }),
-            srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None, 0),
+            srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None, 0, None, false),
             log_target_idx: Vec::new(),
             log_health_checks: false,
             name: "test_proxy".into(),
@@ -1641,6 +1641,8 @@ mod tests {
             maxconn: 1000.into(),
             dispatch: None,
             cookie: None,
+            dynamic_cookie_key: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            dynamic_cookie_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cliexp: Vec::new(),
             srvexp: Vec::new(),
             next_server_idx: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),

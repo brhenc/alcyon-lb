@@ -626,8 +626,6 @@ fn cookie_options_haproxy_refuses_are_refused() {
         ("cookie S insert maxidle 5x", "unexpected character 'x' in argument to <maxidle>"),
         ("cookie S insert maxlife", "'maxlife' expects <lifetime> in seconds as argument"),
         ("cookie S insert maxlife 100000d", "timer overflow in argument <100000d> to <maxlife>, maximum value is 2147483647 s (~68 years)"),
-        // HAProxy accepts this; Alcyon has no dynamic cookies (AGENTS.md section 5).
-        ("cookie S insert dynamic", "'cookie ... dynamic' is not implemented"),
     ];
     for (line, msg) in cases {
         let (ok, out) = check(&fe_be(line, SERVERS));

@@ -237,6 +237,9 @@ pub struct CookieConfig {
     pub preserve: bool,
     pub httponly: bool,
     pub secure: bool,
+    /// `dynamic`: a server without a `cookie` value of its own gets one computed from the
+    /// backend's `dynamic-cookie-key` and its address and port (`PR_CK_DYNAMIC`).
+    pub dynamic: bool,
     /// Every `domain`, joined as HAProxy joins them: `a; domain=b`.
     pub domain: Option<String>,
     /// Every `attr`, joined with `; `.
@@ -700,6 +703,9 @@ pub struct ListenSection {
     /// `server-state-file-name` (T490): the file `load-server-state-from-file local` reads,
     /// relative to `server-state-base`; `None` is the section's name.
     pub server_state_file_name: Option<String>,
+    /// `dynamic-cookie-key`: the secret the dynamic cookie values are computed from.
+    /// `None`: no dynamic cookies.
+    pub dynamic_cookie_key: Option<Box<str>>,
     /// `option redispatch <interval>`: retries between redispatches (`redispatch_after`);
     /// negative counts back from the last retry, the default `-1` redispatches on it.
     pub redisp_after: i32,
@@ -1035,6 +1041,7 @@ impl Default for ListenSection {
             redisp: false,
             load_server_state: LoadServerState::None,
             server_state_file_name: None,
+            dynamic_cookie_key: None,
             redisp_after: -1,
             maxconn: 0,
             fullconn: None,
@@ -1449,6 +1456,8 @@ pub struct BackendSection {
     /// `server-state-file-name` (T490): the file `load-server-state-from-file local` reads,
     /// relative to `server-state-base`; `None` is the section's name.
     pub server_state_file_name: Option<String>,
+    /// `dynamic-cookie-key <secret>`: the secret the dynamic cookie values are computed from.
+    pub dynamic_cookie_key: Option<Box<str>>,
     /// `option redispatch <interval>`: retries between redispatches (`redispatch_after`);
     /// negative counts back from the last retry, the default `-1` redispatches on it.
     pub redisp_after: i32,
@@ -1590,6 +1599,7 @@ impl Default for BackendSection {
             redisp: false,
             load_server_state: LoadServerState::None,
             server_state_file_name: None,
+            dynamic_cookie_key: None,
             redisp_after: -1,
             dispatch: None,
             default_server: None,
