@@ -72,6 +72,9 @@ pub struct AppletContext<'a> {
     /// worker has answered.
     pub worker_id: usize,
     pub task: TaskRef,
+    /// The idle server connections of every worker (`show servers conn` reads them). None in
+    /// the unit tests, which have no pools.
+    pub idle_pools: Option<&'a Arc<crate::engine::IdlePools>>,
 }
 
 /// The change guard (T637 S4, S6a): held by every command that changes the set of servers or
@@ -1019,6 +1022,9 @@ impl CliApplet {
             self.handle_be_publish(target.trim(), false, ctx);
         } else if let Some(target) = cmd.strip_prefix("publish backend") {
             self.handle_be_publish(target.trim(), true, ctx);
+        } else if cmd == "show servers conn" || cmd.starts_with("show servers conn ") {
+            let be_filter = cmd.strip_prefix("show servers conn").map(str::trim).filter(|s| !s.is_empty());
+            self.handle_show_servers_conn(be_filter, ctx);
         } else if cmd == "show servers state" || cmd.starts_with("show servers state ") {
             let be_filter = cmd.strip_prefix("show servers state").map(str::trim).filter(|s| !s.is_empty());
             if let Some(target) = be_filter {
@@ -2257,6 +2263,86 @@ impl CliApplet {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
             self.out_buf.push(b'\n');
+            self.is_done = true;
+        }
+    }
+
+    /// `show servers conn [<backend>]`: the connection-reuse counters of every server, one
+    /// row per server, as `HAProxy` prints them (`cli_parse_show_servers`).
+    fn handle_show_servers_conn(&mut self, be_filter: Option<&str>, ctx: &AppletContext) {
+        if let Some(target) = be_filter {
+            if !ctx.proxies.iter().any(|p| p.has_backend && (p.name == target || p.ids.iid.to_string() == target)) {
+                self.out_buf.extend_from_slice(b"Can't find backend.\n");
+                if self.interactive {
+                    self.out_buf.extend_from_slice(b"\n> ");
+                } else {
+                    self.is_done = true;
+                }
+                return;
+            }
+        }
+        let nbthread = ctx.idle_pools.map(|p| p.workers()).unwrap_or(1);
+        self.out_buf.extend_from_slice(
+            format!("# bkname/svname bkid/svid addr port - purge_delay served used_cur used_max need_est idle_sess unsafe_nb safe_nb idle_lim idle_cur idle_per_thr[{}]\n", nbthread).as_bytes(),
+        );
+        // `HAProxy` lists the proxies in the order the sections were written.
+        let mut order: Vec<usize> = (0..ctx.proxies.len()).collect();
+        order.sort_by_key(|&i| ctx.proxies[i].ids.decl);
+        for p_idx in order {
+            let p = &ctx.proxies[p_idx];
+            if let Some(target) = be_filter {
+                if !p.has_backend || (p.name != target && p.ids.iid.to_string() != target) { continue; }
+            }
+            for srv in p.srv_set().live() {
+                let s_idx = srv.index();
+                let addr = srv.addr();
+                let addr_str = addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "-".to_string());
+                let port_str = addr.map(|a| a.port().to_string()).unwrap_or_else(|| "-".to_string());
+                let purge_delay = p.ids.server_pool(s_idx).purge_delay_ms;
+                // `served` and `used_cur` both read the number of streams in flight on the
+                // server (`actconn`): `served` is the stream count, `used_cur` the connection
+                // count, and both are 1 on the oracle while a request is held open.
+                let served = p.srv_set().actconn_at(s_idx);
+                let used_cur = served;
+                let (idle_cur, used_max, need_est): (usize, u32, u32) = match ctx.idle_pools {
+                    Some(pools) => {
+                        let (idle, peak, est) = pools.srv_need_read(Some(&ctx.proxies), (p_idx, s_idx), used_cur);
+                        (idle, peak, est)
+                    }
+                    None => (0, used_cur, used_cur),
+                };
+                let (unsafe_nb, safe_nb) = match ctx.idle_pools {
+                    Some(pools) => {
+                        let safe: usize = pools.per_thread_safe((p_idx, s_idx)).iter().sum();
+                        (idle_cur.saturating_sub(safe), safe)
+                    }
+                    None => (idle_cur, 0),
+                };
+                let idle_lim = p.ids.server_pool(s_idx).max_conn;
+                let idle_per_thr = match ctx.idle_pools {
+                    Some(pools) => pools.per_thread_idle((p_idx, s_idx)),
+                    None => vec![0; nbthread],
+                };
+                let mut row = format!(
+                    "{}/{} {}/{} {} {} - {} {} {} {} {} 0 {} {} {} {}",
+                    p.name, srv.name(), p.ids.iid, s_idx + 1, addr_str, port_str,
+                    purge_delay, served, used_cur, used_max, need_est,
+                    unsafe_nb, safe_nb, idle_lim, idle_cur,
+                );
+                if idle_lim != 0 {
+                    for v in &idle_per_thr {
+                        row.push(' ');
+                        row.push_str(&v.to_string());
+                    }
+                }
+                self.out_buf.extend_from_slice(row.as_bytes());
+                self.out_buf.push(b'\n');
+            }
+        }
+        self.out_buf.push(b'\n');
+        if self.interactive {
+            self.out_buf.extend_from_slice(b"> ");
+        } else {
             self.is_done = true;
         }
     }
@@ -4254,6 +4340,7 @@ impl CliApplet {
                       show schema json                        : report schema used for stats\n\
                       show sess [help|<id>|all] [opts...]     : report the list of current streams or dump this exact stream\n\
                       show stat [<iid> <type> <sid>]             : Dump CSV proxies and servers statistics\n\
+                      show servers conn [<backend>]              : dump server connections status (all or for a single backend)\
                       show table [<name>]                        : Dump stick table contents\n\
                       shutdown sessions server <backend>/<server>: Terminate active sessions on server\n\
                       shutdown sessions backend <backend>        : Terminate active sessions on backend\n\
@@ -4580,6 +4667,7 @@ mod rv_d_tests {
             defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
+            idle_pools: None,
         }
     }
 
@@ -4627,6 +4715,7 @@ mod rv_d_tests {
             defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
+            idle_pools: None,
         };
         for step in [
             |a: &mut CliApplet, c: &mut AppletContext| a.handle_enable_server("be/s1", c),
@@ -4684,6 +4773,7 @@ mod rv_d_tests {
             defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
+            idle_pools: None,
         };
         assert!(!applet.resume_pending(pending, &mut ctx));
         counts.reply(0, 1);
@@ -5006,6 +5096,7 @@ mod rv_d_tests {
             defaults_sections: &cfg.defaults_sections,
             worker_id: 0,
             task: TaskRef::NONE,
+            idle_pools: None,
         };
         // `srv-unknown`: a server in retirement is not yet unknown -> wait; otherwise it is
         // not scheduled for purge.
@@ -5060,6 +5151,7 @@ mod rv_d_tests {
             defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
+            idle_pools: None,
         };
 
         // A condition that already holds answers `Done.` (a server in maintenance is removable).
@@ -5100,6 +5192,35 @@ mod rv_d_tests {
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Wait delay expired. (null)\n\n");
+    }
+
+    /// `show servers conn` without a pool (the unit-test shape): the row is printed with the
+    /// zeroed idle counters, and the interactive prompt is appended.
+    #[test]
+    fn show_servers_conn_without_pools_and_interactive() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        applet.interactive = true;
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_show_servers_conn(None, &mut ctx);
+        let out = std::str::from_utf8(&applet.out_buf).expect("utf8").to_string();
+        assert!(out.contains("be/s1"), "out: {out:?}");
+        assert!(out.ends_with("\n> "), "out: {out:?}");
+
+        // A backend name that is not a backend: the refusal, with the prompt too.
+        applet.out_buf.clear();
+        applet.handle_show_servers_conn(Some("nope"), &mut ctx);
+        let out = std::str::from_utf8(&applet.out_buf).expect("utf8").to_string();
+        assert_eq!(out, "Can't find backend.\n\n> ", "out: {out:?}");
+
+        // A frontend name is not a backend either.
+        applet.out_buf.clear();
+        applet.handle_show_servers_conn(Some("f"), &mut ctx);
+        let out = std::str::from_utf8(&applet.out_buf).expect("utf8").to_string();
+        assert_eq!(out, "Can't find backend.\n\n> ", "out: {out:?}");
     }
 }
 

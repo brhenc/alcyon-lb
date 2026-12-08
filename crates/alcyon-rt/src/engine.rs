@@ -257,6 +257,22 @@ struct WorkerPool {
 
 impl WorkerPool {
     /// Server `srv`'s lists, if it has any: by index, hashed only for a server the pool was
+    /// not sized for. Read-only, for the CLI's `show servers conn` dump.
+    fn srv_ref(&self, srv: (usize, usize)) -> Option<&SrvIdle> {
+        if let Some(d) = self.dense.as_ref() {
+            if let Some(i) = d.at(srv) {
+                let k = *self.slot.get(i)?;
+                return self.slab.get(k as usize).map(|e| &e.1);
+            }
+            if let Some(off) = d.added_offset(srv) {
+                let k = *self.added_slots.get(srv.0)?.get(off)?;
+                return self.slab.get(k as usize).map(|e| &e.1);
+            }
+        }
+        self.servers.get(&srv)
+    }
+
+    /// Server `srv`'s lists, if it has any: by index, hashed only for a server the pool was
     /// not sized for.
     fn srv_mut(&mut self, srv: (usize, usize)) -> Option<&mut SrvIdle> {
         if let Some(d) = self.dense.as_ref() {
@@ -537,6 +553,10 @@ impl SrvIdleCount {
 }
 
 impl IdlePools {
+    /// The number of workers (`nbthread`); the header prints `idle_per_thr[%d]`.
+    #[must_use]
+    pub fn workers(&self) -> usize { self.slots.len() }
+
     /// The pools of `workers` workers, `tune.idle-pool.shared` read from `config`, with
     /// `tune.pool-low-fd-ratio` and `tune.pool-high-fd-ratio` of the `maxsock` the
     /// configuration gives (`global maxconn` as [`crate::globalconn`] settled it).
@@ -601,9 +621,17 @@ impl IdlePools {
         (idle, peak)
     }
 
+    /// Read-only [`IdlePools::srv_need`]: the same three values, without raising the
+    /// server's peak and estimate (the dump must not move the counters it prints).
+    pub fn srv_need_read(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
+        self.with_count(proxies, srv, |n| {
+            (n.idle.load(Ordering::Relaxed), n.peak.load(Ordering::Relaxed).max(used), n.est_need.load(Ordering::Relaxed).max(used))
+        })
+    }
+
     /// [`IdlePools::srv_seen`], with the server's estimated need, also raised to `used`
     /// (`srv_use_conn`).
-    fn srv_need(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
+    pub fn srv_need(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
         self.with_count(proxies, srv, |n| {
             let peak = n.peak.fetch_max(used, Ordering::Relaxed).max(used);
             let est = n.est_need.fetch_max(used, Ordering::Relaxed).max(used);
@@ -620,6 +648,24 @@ impl IdlePools {
             n.idle.fetch_add(added, Ordering::Relaxed);
             let _ = n.idle.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(removed)));
         });
+    }
+
+    /// Per-worker idle connection counts for server `srv` (`idle_per_thr[thr]`), read at
+    /// dump time: one entry per worker, zero where the pool has no lists for the server.
+    pub fn per_thread_idle(&self, srv: (usize, usize)) -> Vec<usize> {
+        self.slots.iter().map(|slot| {
+            let pool = Self::lock(slot);
+            pool.srv_ref(srv).map_or(0, |s| s.conns.len())
+        }).collect()
+    }
+
+    /// Per-worker safe idle connection counts for server `srv` (`safe_nb`): the connections
+    /// that carried two or more requests, summed over the workers.
+    pub fn per_thread_safe(&self, srv: (usize, usize)) -> Vec<usize> {
+        self.slots.iter().map(|slot| {
+            let pool = Self::lock(slot);
+            pool.srv_ref(srv).map_or(0, |s| s.safe)
+        }).collect()
     }
 
     /// Worker `wid`'s handle.
@@ -20384,6 +20430,7 @@ impl EngineDispatcher<'_> {
             defaults_sections: self.defaults_sections,
             worker_id: self.worker_id,
             task: applet.task,
+            idle_pools: Some(&self.idle_backend_pool.pools),
         };
 
         applet.process_commands(&mut applet_ctx);
