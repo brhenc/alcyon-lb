@@ -479,6 +479,10 @@ pub struct PhaseCtx<'a> {
     /// its own analyser, an `inspect-delay` data wait holds no rule, no stream filters
     /// exist), and the fetch then gives no sample.
     pub waiting_entity: Option<WaitEntity<'a>>,
+    /// `option http-use-proxy-header` (`TX_USE_PX_CONN`): the request's target is not
+    /// origin-form, so it is treated as a forward-proxy request; basic auth then reads
+    /// `Proxy-Authorization` instead of `Authorization`.
+    pub use_proxy_header: bool,
 }
 
 
@@ -553,6 +557,7 @@ impl PhaseCtx<'_> {
         clones: crate::work::CloneCount,
         uniq_id: None,
         waiting_entity: None,
+        use_proxy_header: false,
     };
 }
 
@@ -2956,8 +2961,9 @@ impl Registry {
             name: "http_auth_bearer",
             out_type: SampleType::Str,
             func: |ctx, args| {
-                let name = args.first().map_or("authorization", String::as_str);
-                let name = if name.is_empty() { "authorization" } else { name };
+                let default_hdr = if ctx.phase.use_proxy_header { "proxy-authorization" } else { "authorization" };
+                let name = args.first().map_or(default_hdr, String::as_str);
+                let name = if name.is_empty() { default_hdr } else { name };
                 let hdrs = get_all_req_headers(ctx, name);
                 let value = hdrs.first()?;
                 let (scheme, rest) = value.split_at_checked(6)?;

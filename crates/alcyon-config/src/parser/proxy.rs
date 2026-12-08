@@ -148,6 +148,7 @@ pub(crate) fn parse_listen_header(
         cookie_capture: None,
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
+        use_proxy_header: defaults.is_some_and(|d| d.use_proxy_header),
         abortonclose: defaults.and_then(|d| d.abortonclose),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
@@ -276,6 +277,7 @@ pub(crate) fn parse_frontend_header(
         cookie_capture: None,
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
+        use_proxy_header: defaults.is_some_and(|d| d.use_proxy_header),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
@@ -1724,6 +1726,7 @@ pub(crate) fn parse_option_listen(
         "forwarded" => proxy.forwarded = Some(Box::new(parse_forwarded_option(tokens)?)),
         "redispatch" => set_redispatch(&mut proxy.redisp, &mut proxy.redisp_after, tokens),
         "http-buffer-request" => proxy.buffer_request = true,
+        "http-use-proxy-header" => proxy.use_proxy_header = true,
         "abortonclose" => proxy.abortonclose = Some(true),
         "http-server-close" => proxy.http_mode = HttpMode::ServerClose,
         "httpclose" => proxy.http_mode = HttpMode::Close,
@@ -1794,6 +1797,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "http-buffer-request" {
         fe.buffer_request = true;
+        return Ok(());
+    }
+    if tokens[1].text == "http-use-proxy-header" {
+        fe.use_proxy_header = true;
         return Ok(());
     }
     if tokens[1].text == "abortonclose" {
@@ -1922,6 +1929,7 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
     match check_no_option(OptSection::Listen, tokens, kw)? {
         Some("redispatch") => (proxy.redisp, proxy.redisp_after) = (false, -1),
         Some("http-buffer-request") => proxy.buffer_request = false,
+        Some("http-use-proxy-header") => proxy.use_proxy_header = false,
         Some("abortonclose") => proxy.abortonclose = Some(false),
         Some("http-server-close") if proxy.http_mode == HttpMode::ServerClose => proxy.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if proxy.http_mode == HttpMode::Close => proxy.http_mode = HttpMode::KeepAlive,
@@ -1960,6 +1968,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
     match check_no_option(OptSection::Frontend, tokens, kw)? {
         Some("accept-unsafe-violations-in-http-request") => fe.stats.accept_unsafe_request = false,
         Some("http-buffer-request") => fe.buffer_request = false,
+        Some("http-use-proxy-header") => fe.use_proxy_header = false,
         Some("http-server-close") if fe.http_mode == HttpMode::ServerClose => fe.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if fe.http_mode == HttpMode::Close => fe.http_mode = HttpMode::KeepAlive,
         Some("dontlognull") => fe.dontlognull = false,

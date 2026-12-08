@@ -107,6 +107,9 @@ pub struct DefaultsSection {
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
     pub buffer_request: bool,
+    /// `option http-use-proxy-header`: a request whose target is not origin-form (an
+    /// absolute URI or a `CONNECT`) is treated as a forward-proxy request.
+    pub use_proxy_header: bool,
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
@@ -741,6 +744,9 @@ pub struct ListenSection {
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
     pub buffer_request: bool,
+    /// `option http-use-proxy-header`: a request whose target is not origin-form (an
+    /// absolute URI or a `CONNECT`) is treated as a forward-proxy request.
+    pub use_proxy_header: bool,
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
@@ -1043,6 +1049,7 @@ impl Default for ListenSection {
             cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
+            use_proxy_header: false,
             abortonclose: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
@@ -1193,6 +1200,11 @@ pub struct FrontendSection {
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
     pub buffer_request: bool,
+    /// `option http-use-proxy-header`: a request whose target is not origin-form (an
+    /// absolute URI or `CONNECT x:443`) is treated as a forward-proxy request: basic
+    /// auth reads `Proxy-Authorization`, and `http-request auth` answers 407 with
+    /// `Proxy-Authenticate`.
+    pub use_proxy_header: bool,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
@@ -1296,6 +1308,7 @@ impl Default for FrontendSection {
             cookie_capture: None,
             log_health_checks: false,
             buffer_request: false,
+            use_proxy_header: false,
             http_mode: HttpMode::KeepAlive,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             dontlognull: false,

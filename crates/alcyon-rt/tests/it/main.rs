@@ -39,6 +39,7 @@ mod idle_wakeups;
 mod post_during_connect;
 mod stalled_upload_linger;
 mod absolute_uri;
+mod http_use_proxy_header;
 mod use_server_log_format;
 mod use_server_unresolved;
 mod table_swap;

@@ -1711,6 +1711,7 @@ mod tests {
             req_capture_slots: std::sync::Arc::new([]),
             res_capture_slots: std::sync::Arc::new([]),
             log_count: std::sync::Arc::default(),
+            use_proxy_header: false,
         };
 
         let csv = format_show_stat(&crate::table::Table::new(vec![proxy]), &[], 9999);

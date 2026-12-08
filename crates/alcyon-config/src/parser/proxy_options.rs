@@ -191,6 +191,8 @@ const IMPLEMENTED: &[&str] = &[
     "redis-check",
     "mysql-check",
     "ldap-check",
+    // Read by the request parser (T101).
+    "http-use-proxy-header",
     // Read by the HTTP/1 request parser (T101).
     "accept-unsafe-violations-in-http-request",
     // Read by the response head check, `alcyon_proto::response_head` (T275).
