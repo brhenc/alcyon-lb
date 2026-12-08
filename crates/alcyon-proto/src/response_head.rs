@@ -367,7 +367,8 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Hea
         i += 1;
     }
     // The status: digits, then a blank or the line end. More than three digits only under
-    // the option, and not past what `uint16_t` takes.
+    // the option, and not past what `uint16_t` takes. Fewer than three digits is refused
+    // the same way (`HTTP_VIO_STATUS_SHORT`): a 502 unless the option allows it.
     let c0 = i;
     let mut status: u32 = 0;
     while let Some(&c) = h.get(i).filter(|c| c.is_ascii_digit()) {
@@ -378,6 +379,9 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Hea
         i += 1;
     }
     if i == c0 {
+        return None;
+    }
+    if i - c0 < 3 && !accept_unsafe {
         return None;
     }
     let code = &h[c0..i];
