@@ -3106,6 +3106,21 @@ impl TcpSession {
         self.bc_flags = if set { self.bc_flags | NOLINGER_SRV } else { self.bc_flags & !NOLINGER_SRV };
     }
 
+    /// The client half-closed the connection while the request body was still coming: the body
+    /// cannot complete and `client_left` aborts the stream, so the server's response must not be
+    /// forwarded to the client (`HAProxy` sends nothing, measured on the oracle). A local answer
+    /// (e.g. the 400 the proxy generates for an abandoned buffered body) is still sent, so this
+    /// only suppresses the server's response. The `local` part is checked at send time because
+    /// the local answer is generated after the client has half-closed.
+    #[inline(always)]
+    fn req_body_abandoned(&self) -> bool {
+        self.cli_state == ScState::ShutR
+            && (match self.strm.txn.as_ref() {
+                Some(t) => !t.req.is_done() && !t.local,
+                None => false,
+            })
+    }
+
     /// Rewrites each trailer line of the request in `req` ended by a lone LF to end by
     /// CRLF, before any of it is forwarded (see [`txn::MsgState::trailer_bare_lf`]).
     fn end_req_trailer_lines_with_crlf(&mut self) {
@@ -4740,8 +4755,11 @@ impl TcpSession {
         }
 
         // Write response data back to the client while writing is permitted: in HTTP, the
-        // current response's bytes and no more.
-        let window = self.rep_window();
+        // current response's bytes and no more. A request body the client abandoned (it half
+        // closed while it was still coming) is not forwarded a response: the request cannot
+        // be completed, so `HAProxy` sends nothing (measured on the oracle). An abandoned body
+        // therefore contributes no send window, which the `window > 0` test below honors.
+        let window = if self.req_body_abandoned() { 0 } else { self.rep_window() };
         if !self.is_h2() && self.cli_state.can_write() && window > 0 && !self.res_inspect_pending() {
             match self.cli.send(&mut self.cli_xprt, &self.rep.readable()[..window])? {
                 Io::Done(n) if n > 0 => {
