@@ -604,6 +604,7 @@ mod tcp_request_reject;
 mod tcp_request_rules;
 mod tcp_request_tracking;
 mod tcp_check_expect_status_code;
+mod expect_no_pattern;
 mod tcp_conn_sc_actions;
 mod tcp_reject_log;
 mod tcp_conn_set_var;
