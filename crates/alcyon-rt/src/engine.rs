@@ -4478,11 +4478,23 @@ fn add_out_diffs<W: crate::statcnt::Write>(w: W, row: &crate::statcnt::HotRow, (
     }
 }
 
-/// A request that never parsed counts nothing (`HAProxy`: `U=0` with `<BADREQ>`).
+/// A request that never parsed counts nothing (`HAProxy`: `U=0` with `<BADREQ>`). A request
+/// refused by a `tcp-request content` rule was never taken in either, but it did cross the
+/// wire, so it counts what the mux parsed of it: the HTX message size, as `HAProxy` counts
+/// it (`U=<htx>` with `<BADREQ>`). A parse failure has a transaction whose `req_htx` is
+/// `HTX_NONE`; a `tcp-request content` reject has no transaction at all.
 fn stream_bytes_in(s: &TcpSession) -> u64 {
     let l = &s.strm.log;
     if s.mode == Mode::Http && l.request.is_none() {
-        0
+        match s.strm.txn.as_ref() {
+            Some(t) if t.req_htx == crate::txn::HTX_NONE => 0,
+            _ => {
+                let data = s.req.readable();
+                let head_len = s.req.eoh().map_or(data.len(), |(h, e)| h + e);
+                crate::txn::htx_head_size(&data[..head_len], true)
+                    .unwrap_or_else(|| s.bytes_in.saturating_sub(l.bytes_in_at_start))
+            }
+        }
     } else {
         s.strm.txn.as_ref().map(|t| t.req_htx).filter(|n| *n != crate::txn::HTX_NONE).unwrap_or_else(|| s.bytes_in.saturating_sub(l.bytes_in_at_start))
     }
@@ -15479,6 +15491,17 @@ impl EngineDispatcher<'_> {
                             // not it was set already.
                             entry.sess.reject_client();
                             entry.sess.strm.log.term.get_or_insert(*b"PR");
+                            // The request is refused before the HTTP analysers take it in:
+                            // `txn->uri` is never set, so the request line and the header
+                            // captures are empty (`<BADREQ>`, `{}`), whatever the parser
+                            // recorded. The rules' own captures stay.
+                            entry.sess.strm.log.request = None;
+                            entry.sess.strm.log.request_line.reset();
+                            let slots = self.proxies[proxy_idx].req_capture_slots.len();
+                            let caps = &mut entry.sess.strm.log.req_captures;
+                            if caps.len() < slots {
+                                caps.resize(slots, None);
+                            }
                             self.proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                             self.proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                             entry.sess.cli_state = ScState::Closed;
@@ -15489,6 +15512,14 @@ impl EngineDispatcher<'_> {
                             let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
                             entry.sess.silent_drop_client(is_ipv6, ttl);
                             entry.sess.strm.log.term.get_or_insert(*b"PR");
+                            // As the reject above: refused before the analysers take the request in.
+                            entry.sess.strm.log.request = None;
+                            entry.sess.strm.log.request_line.reset();
+                            let slots = self.proxies[proxy_idx].req_capture_slots.len();
+                            let caps = &mut entry.sess.strm.log.req_captures;
+                            if caps.len() < slots {
+                                caps.resize(slots, None);
+                            }
                             self.proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                             self.proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                             entry.sess.cli_state = ScState::Closed;
