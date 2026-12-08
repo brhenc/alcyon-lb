@@ -673,6 +673,7 @@ mod thread_hard_limit;
 
 mod rate_limit;
 mod dynamic_cookie;
+mod rate_limit_sessions;
 mod size_map;
 mod server_observe;
 mod del_server_gaps;
