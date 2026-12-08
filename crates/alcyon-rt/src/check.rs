@@ -3341,7 +3341,7 @@ fn progress_tcp_check(
                         check.run.scratch = scratch;
                         d
                     }
-                    _ => check_reply::tcp_expect(pattern, *min_recv, &recv_buf, last_read),
+                    p => check_reply::tcp_expect(p, *min_recv, &recv_buf, last_read),
                 };
                 if let Some(info) = lf_error {
                     cleanup_check_socket(check, fdtab, poller);

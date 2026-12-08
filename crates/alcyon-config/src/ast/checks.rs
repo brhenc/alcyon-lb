@@ -44,7 +44,10 @@ pub enum HttpCheckAction {
         body_lf: bool,
     },
     Expect {
-        pattern: HttpCheckExpectPattern,
+        /// `None` when the rule defers its `pattern not found` refusal to the load-time
+        /// validation (`rule_exprs`), because a `status-code`/`on-success`/`on-error` option
+        /// must be validated first.
+        pattern: Option<HttpCheckExpectPattern>,
         negate: bool,
         /// `min-recv`; -1 when not given.
         min_recv: i64,
@@ -65,6 +68,8 @@ pub enum HttpCheckAction {
         /// result, cast to an integer, overrides the reported status code, as `HAProxy`'s
         /// `tcpcheck_expect_on{success,error}_message` do.
         status_code: Option<String>,
+        /// The 1-based line of the `http-check expect` directive, for the load-time refusal.
+        line: usize,
     },
     Comment(String),
     SendState,
@@ -159,7 +164,10 @@ pub enum TcpCheckAction {
         comment: Option<String>,
     },
     Expect {
-        pattern: TcpCheckExpectPattern,
+        /// `None` when the rule defers its `pattern not found` refusal to the load-time
+        /// validation (`rule_exprs`), because a `status-code`/`on-success`/`on-error` option
+        /// must be validated first.
+        pattern: Option<TcpCheckExpectPattern>,
         negate: bool,
         min_recv: Option<i64>,
         comment: Option<String>,
@@ -182,6 +190,8 @@ pub enum TcpCheckAction {
         /// `on-error <fmt>`: the log-format string reported as the check's `info` when the
         /// check fails on this rule (a timeout keeps its own info).
         on_error: Option<String>,
+        /// The 1-based line of the `tcp-check expect` directive, for the load-time refusal.
+        line: usize,
     },
     Comment(String),
 }
@@ -376,6 +386,9 @@ pub enum ResolvedTcpStep {
         comment: Option<String>,
     },
     Expect {
+        /// The pattern is always present in a resolved step: a rule that defers its
+        /// `pattern not found` refusal to the load-time validation (`rule_exprs`) carries
+        /// a placeholder that is never evaluated, because that validation refuses it.
         pattern: ResolvedTcpExpectPattern,
         negate: bool,
         /// `min-recv`; -1 when not given: a mismatch is then never conclusive before the

@@ -176,7 +176,7 @@ fn tcp_check_expect_lf_patterns_keep_the_format() {
         };
         assert_eq!(*n, negate, "`{rule}`");
         assert!(min_recv.is_none() || min_recv == &Some(-1), "`{rule}`");
-        assert_eq!(*pattern, want, "`{rule}`");
+        assert_eq!(*pattern, Some(want), "`{rule}`");
     }
 }
 
@@ -190,6 +190,8 @@ fn tcp_check_rules_haproxy_refuses() {
         "tcp-check expect min-recv -2 string a",
         "tcp-check expect",
         "tcp-check expect string",
+        "tcp-check expect binary",
+        "tcp-check expect rstring",
         "tcp-check expect rstring (",
         "tcp-check expect binary zz",
         "tcp-check expect string a rstring b",

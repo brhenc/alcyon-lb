@@ -928,6 +928,24 @@ pub fn tcp_check_unavailable(fetch: &str) -> Option<&'static str> {
     }
 }
 
+/// The `on-success` / `on-error` log-format of a `tcp-check expect` / `http-check expect`
+/// rule: `parse_tcpcheck_expect` compiles it with `SMP_VAL_BE_CHK_RUL` and refuses a fetch
+/// the check rule cannot read (`add_sample_to_logformat_list`).
+///
+/// # Errors
+/// `'<directive>' : '<fmt>' invalid log-format string (<inner>).`, the outer text of
+/// `parse_tcpcheck_expect`'s refusal.
+fn check_expect_fmt(directive: &str, fmt: &str, registry: &Registry) -> Result<(), String> {
+    crate::logfmt::LogFormat::check_check_rule(fmt, registry, tcp_check_unavailable).map_err(|e| {
+        let inner = e
+            .strip_prefix("failed to parse sample expression <")
+            .and_then(|rest| rest.split_once("> :"))
+            .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
+            .unwrap_or(e);
+        format!("'{directive}' : '{fmt}' invalid log-format string ({inner}).")
+    })
+}
+
 /// The `status-code` expression of every `tcp-check expect` rule: `parse_tcpcheck_expect`
 /// refuses an unknown fetch or converter, an expression that does not parse, and a fetch
 /// whose sources do not carry `SMP_VAL_BE_CHK_RUL`.
@@ -946,28 +964,48 @@ pub fn validate_tcp_check_status_codes(config: &Config, registry: &Registry) -> 
         .chain(config.backends.iter().map(|b| &b.tcp_checks));
     for rules in rules {
         for rule in rules {
-            let (expr, line) = match rule {
-                TcpCheckAction::Expect { status_code: Some((expr, line)), .. } => (expr.as_str(), *line),
+            let (line, expr, pattern, on_success, on_error) = match rule {
+                TcpCheckAction::Expect { pattern, status_code, line, on_success, on_error, .. } => {
+                    (*line, status_code.as_ref().map(|(e, _)| e.as_str()), pattern, on_success.as_deref(), on_error.as_deref())
+                }
                 _ => continue,
             };
-            let e = match check_sample_expr(expr, registry) {
-                Err(e) => e,
-                Ok(_) => match tcp_check_unavailable(leading_fetch(expr)) {
-                    Some(part) => format!(
-                        " fetch method '{expr}' extracts information from '{part}', none of \
-                         which is available here."
-                    ),
-                    None => continue,
-                },
-            };
-            let mut e = e;
-            if !e.ends_with('.') {
-                e.push_str(".");
+            if let Some(expr) = expr {
+                let e = match check_sample_expr(expr, registry) {
+                    Err(e) => e,
+                    Ok(_) => match tcp_check_unavailable(leading_fetch(expr)) {
+                        Some(part) => format!(
+                            " fetch method '{expr}' extracts information from '{part}', none of \
+                             which is available here."
+                        ),
+                        None => {
+                            if pattern.is_none() {
+                                return Err(format!(
+                                    "parsing [line {line}]: 'tcp-check expect' : pattern not found."
+                                ));
+                            }
+                            continue;
+                        }
+                    },
+                };
+                let mut e = e;
+                if !e.ends_with('.') {
+                    e.push_str(".");
+                }
+                return Err(format!(
+                    "parsing [line {line}]: 'tcp-check expect' : error detected while parsing \
+                     status-code expression : {e}"
+                ));
             }
-            return Err(format!(
-                "parsing [line {line}]: 'tcp-check expect' : error detected while parsing \
-                 status-code expression : {e}"
-            ));
+            for fmt in [on_success, on_error].into_iter().flatten() {
+                check_expect_fmt("tcp-check expect", fmt, registry)
+                    .map_err(|e| format!("parsing [line {line}]: {e}"))?;
+            }
+            if pattern.is_none() {
+                return Err(format!(
+                    "parsing [line {line}]: 'tcp-check expect' : pattern not found."
+                ));
+            }
         }
     }
     Ok(())
@@ -1327,15 +1365,41 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
                 check_sample_expr(expr, registry)
                     .map_err(|e| format!("{what} '{name}': error detected while parsing http-check set-var({var_name}) : {e}"))?;
             }
-            if let alcyon_config::ast::HttpCheckAction::Expect { status_code: Some(expr), .. } = act {
+            if let alcyon_config::ast::HttpCheckAction::Expect { pattern, status_code, on_success, on_error, .. } = act {
                 // `HAProxy` parses the `status-code` expression at load (`sample_parse_expr`):
                 // `'http-check expect' : error detected while parsing status-code expression : unknown fetch method 'bogus'.`
-                check_sample_expr(expr, registry)
-                    .map_err(|e| format!("{what} '{name}': error detected while parsing status-code expression : {e}"))?;
-            }
-            if let alcyon_config::ast::HttpCheckAction::Expect { pattern, .. } = act {
+                if let Some(expr) = status_code {
+                    let e = match check_sample_expr(expr, registry) {
+                        Err(e) => e,
+                        Ok(_) => match tcp_check_unavailable(leading_fetch(expr)) {
+                            Some(part) => format!(
+                                " fetch method '{expr}' extracts information from '{part}', none of \
+                                 which is available here."
+                            ),
+                            None => String::new(),
+                        },
+                    };
+                    if !e.is_empty() {
+                        let mut e = e;
+                        if !e.ends_with('.') {
+                            e.push_str(".");
+                        }
+                        return Err(format!(
+                            "{what} '{name}': error detected while parsing status-code expression : {e}"
+                        ));
+                    }
+                }
+                // `on-success` / `on-error` log-formats, after the token loop, before the
+                // `pattern not found` refusal.
+                for fmt in [on_success.as_deref(), on_error.as_deref()].into_iter().flatten() {
+                    check_expect_fmt("http-check expect", fmt, registry)
+                        .map_err(|e| format!("{what} '{name}': {e}"))?;
+                }
+                if pattern.is_none() {
+                    return Err(format!("{what} '{name}': 'http-check expect' : pattern not found."));
+                }
                 use alcyon_config::ast::HttpCheckExpectPattern as P;
-                let lfs: Vec<&str> = match pattern {
+                let lfs: Vec<&str> = match pattern.as_ref().unwrap() {
                     P::StringLf(t) => vec![t.as_str()],
                     P::Hdr { name, value, .. } => [Some(name), value.as_ref()]
                         .into_iter()
@@ -1386,5 +1450,22 @@ mod tests {
         assert_eq!(check_sample_expr("%[src]", &reg), Err("missing fetch method".into()));
         assert_eq!(check_int_or_expr("-1", &reg), Ok(()));
         assert_eq!(check_int_or_expr("0x10", &reg), Err("unknown fetch method '0x10'".into()));
+    }
+
+    /// The `on-success` / `on-error` refusal text: `parse_tcpcheck_expect` wraps the
+    /// log-format error in `'<directive>' : '<fmt>' invalid log-format string (<inner>).`,
+    /// and the sample-expression error is rewritten to HAProxy's `<sample]>` form.
+    #[test]
+    fn expect_log_format_refusal_text_matches_haproxy() {
+        let reg = Registry::new();
+        assert_eq!(
+            check_expect_fmt("tcp-check expect", "%[bogus]", &reg),
+            Err("'tcp-check expect' : '%[bogus]' invalid log-format string (failed to parse sample expression <bogus]> : unknown fetch method 'bogus').".into())
+        );
+        assert_eq!(
+            check_expect_fmt("http-check expect", "%[ssl_fc]", &reg),
+            Err("'http-check expect' : '%[ssl_fc]' invalid log-format string (sample fetch <ssl_fc> may not be reliably used here because it needs 'client-side connection' which is not available here).".into())
+        );
+        assert_eq!(check_expect_fmt("tcp-check expect", "ok", &reg), Ok(()));
     }
 }
