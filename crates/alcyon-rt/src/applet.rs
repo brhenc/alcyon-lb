@@ -1310,8 +1310,8 @@ impl CliApplet {
             self.finish_msg("This command is restricted to experimental mode only.");
         } else if let Some(target) = cmd.strip_prefix("set var ") {
             self.handle_set_var(&cli_words(target).join(" "));
-        } else if cmd == "help" {
-            self.handle_help();
+        } else if cmd == "help" || cmd.starts_with("help ") {
+            self.handle_help(cmd);
         } else if cmd == "echo" || cmd.starts_with("echo ") {
             self.handle_echo(cmd.strip_prefix("echo").unwrap_or("").trim());
         } else if cmd == "wait" || cmd.starts_with("wait ") {
@@ -1350,6 +1350,7 @@ impl CliApplet {
         if self.interactive {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
+            self.out_buf.extend_from_slice(b"\n");
             self.is_done = true;
         }
     }
@@ -4254,39 +4255,20 @@ impl CliApplet {
         }
     }
 
-    fn handle_help(&mut self) {
-        let help = "Available commands:\n\
-                      help                                       : Show this help message\n\
-                      prompt                                     : Switch session to interactive prompt mode\n\
-                      quit                                       : Disconnect CLI session\n\
-                      set timeout cli <sec>                      : Set CLI session idle timeout\n\
-                      show events [-0rsn] [<sink>]               : List the event sinks, or dump a ring\n\
-                      show info                                  : Dump system statistics\n\
-                      show pools                                 : Report information about the memory pools usage\n\
-                      show quic [help|<format>] [<filter>]       : Dump information about QUIC connections\n\
-                      show schema json                        : report schema used for stats\n\
-                      show sess [help|<id>|all] [opts...]     : report the list of current streams or dump this exact stream\n\
-                      show stat [<iid> <type> <sid>]             : Dump CSV proxies and servers statistics\n\
-                      show table [<name>]                        : Dump stick table contents\n\
-                      shutdown sessions server <backend>/<server>: Terminate active sessions on server\n\
-                      shutdown sessions backend <backend>        : Terminate active sessions on backend\n\
-                      shutdown session [id]                   : kill a specific session\n\
-                      clear counters [all|server <bk>/<sv> [force]]: Clear accumulated statistics counters (all, or one server's)\n\
-                      enable health <backend>/<server>           : Resume active health check\n\
-                      disable health <backend>/<server>          : Pause active health check\n\
-                      enable server <backend>/<server>           : Resume traffic to server\n\
-                      disable server <backend>/<server>          : Put server in maintenance mode\n\
-                      set server <backend>/<server> state ...    : Set server state (ready, maint, drain)\n\
-                      set server <backend>/<server> maxconn <n>  : Set server maxconn\n\
-                      set maxconn server <backend>/<server> <n>  : Set server maxconn\n\
-                      set maxconn global <value>                : Set the process maxconn\n\
-                      set maxconn frontend <frontend> <n>        : Set frontend maxconn\n\
-                      set maxconn backend <backend> <n>          : Set backend maxconn\n\
-                      set weight <backend>/<server> <weight>     : Set server weight\n";
-        self.out_buf.extend_from_slice(help.as_bytes());
+    fn handle_help(&mut self, cmd: &str) {
+        // `help` and `help <words>` (src/cli.c `cli_parse_simple` / `cli_gen_usage_msg`):
+        // the oracle's usage list for the current level, sorted, plus the `help`/`prompt`/`quit`
+        // tail. The words after `help` pick the prefix matches or the nearest ones.
+        let words = cli_words(cmd.strip_prefix("help").unwrap_or(cmd));
+        let msg = crate::cli_unknown::help_answer(&words);
+        // `cli_parse_request` answers with `cli_msg`, an info message (`[6]:` under
+        // `set severity-output number`, measured).
+        self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
+        self.out_buf.extend_from_slice(msg.as_bytes());
         if self.interactive {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
+            self.out_buf.extend_from_slice(b"\n");
             self.is_done = true;
         }
     }

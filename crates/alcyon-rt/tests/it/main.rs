@@ -185,6 +185,7 @@ mod cli_show_desc;
 mod cli_show_typed_json;
 mod cli_show_ssl_cert;
 mod cli_full_buffer;
+mod cli_help_text;
 mod cli_unknown_command;
 mod cli_startup_logs;
 mod cli_socket_prebind;

@@ -48,6 +48,7 @@ const CASES: &[(&str, &str)] = &[
   set anon off                            : deactivate the anonymized mode
   set anon on [value]                     : activate the anonymized mode
   set dynamic-cookie-key backend <bk> <k> : change a backend secret key for dynamic cookies
+  set http-hardening <name> <opt> on|off : enable or disable an option of a profile
   set map <map> [<key>|#<ref>] <value>    : modify a map entry
   set maxconn frontend <frontend> <value> : change a frontend's maxconn setting
   set maxconn global <value>              : change the per-process maxconn setting

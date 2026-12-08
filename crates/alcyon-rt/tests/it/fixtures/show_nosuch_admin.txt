@@ -1,0 +1,10 @@
+Unknown command: 'show', but maybe one of the following ones is a better match:
+  show anon                               : display the current state of anonymized mode
+  show cache                              : show cache status
+  show env [var]                          : dump environment variables known to the process
+  show fd [-!plcfbs]* [num]               : dump list of file descriptors in use or a specific one
+  show sess [help|<id>|all] [opts...]     : report the list of current streams or dump this exact stream
+  help [<command>]                        : list matching or all commands
+  prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt
+  quit                                    : disconnect
+

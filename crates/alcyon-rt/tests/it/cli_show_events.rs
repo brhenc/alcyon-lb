@@ -62,7 +62,7 @@ fn show_events_lists_the_sinks_and_dumps_a_ring_one_shot_and_at_the_prompt() {
     let text = String::from_utf8_lossy(&got);
     assert!(text.contains("cli_ring   : type=buffer, 0 dropped, for the CLI"), "{text}");
     let got = ask(&mut e, &mut c, "help", |g| g.ends_with(b"\n> "));
-    assert!(String::from_utf8_lossy(&got).contains("show events [-0rsn] [<sink>]"));
+    assert!(String::from_utf8_lossy(&got).contains("show events [-0hnrsw]* [<sink>]"));
     let got = ask(&mut e, &mut c, "show events -w cli_ring", |g| g.ends_with(b"\n> "));
     assert!(String::from_utf8_lossy(&got).contains("not implemented"));
     let _ = std::fs::remove_file(&sock);
