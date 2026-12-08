@@ -571,11 +571,29 @@ struct Payload {
 /// Where a `show table` is: the filters, the proxy and the slot of its table to read next.
 struct TableDump {
     target: Option<String>,
-    filter: Option<(String, String, u64)>,
+    filter: Vec<(String, String, u64)>,
+    /// The single key to show (the `key` path); all other entries are skipped.
+    key: Option<alcyon_stick_table::entry::StickKey>,
+    /// Whether entry lines may be dumped (operator level or higher).
+    dump_entries: bool,
     proxy: usize,
     slot: usize,
     /// The `# table:` line of the current table is out.
     header: bool,
+}
+
+impl TableDump {
+    /// A dump from the first proxy's table.
+    fn new(target: Option<String>, filter: Vec<(String, String, u64)>, key: Option<alcyon_stick_table::entry::StickKey>, dump_entries: bool) -> Self {
+        Self { target, filter, key, dump_entries, proxy: 0, slot: 0, header: false }
+    }
+}
+
+/// The way a `show table` key lookup fails, so `show_table_key` can answer the two different
+/// messages (`Invalid key` vs the note for binary tables).
+enum ShowKeyError {
+    Invalid,
+    Binary,
 }
 
 /// About how much of a `show table` is put in the output buffer at a time.
@@ -2784,49 +2802,201 @@ impl CliApplet {
             None
         };
 
-        let mut filter_field = None;
-        let mut filter_op = None;
-        let mut filter_val = None;
+        // The action after the (optional) table name: `key`, `ptr`, a `data.<type>` filter, or
+        // nothing (a bare dump). `HAProxy`'s `cli_parse_table_req` dispatches on it.
+        let action = if parts.len() >= 4 { Some(parts[3]) } else { None };
 
-        if parts.len() >= 6 && parts[3].starts_with("data.") {
-            filter_field = parts[3].strip_prefix("data.");
-            let op = parts[4];
-            let allowed_ops = ["eq", "ne", "le", "ge", "lt", "gt"];
-            if !allowed_ops.contains(&op) {
-                self.out_buf.extend_from_slice(b"Filter entry #1: Require and operator among \"eq\", \"ne\", \"le\", \"ge\", \"lt\", \"gt\"\n");
-                if self.interactive {
-                    self.out_buf.extend_from_slice(b"\n> ");
-                } else {
-                    self.is_done = true;
-                }
+        // No name: `show table` dumps every table. `HAProxy` returns before dispatching on the
+        // action for the show action, so the (absent) action is ignored here.
+        let Some(table_name) = table_name else {
+            self.table_dump = Some(TableDump::new(None, Vec::new(), None, self.level >= CliLevel::Operator));
+            return;
+        };
+        // A named table must exist (T149); the table drives the key and filter checks below.
+        let table = match ctx.proxies.iter().find_map(|p| {
+            p.stick_table
+                .as_ref()
+                .filter(|t| t.config().name == table_name || p.name == table_name)
+                .map(|t| t.as_ref())
+        }) {
+            Some(t) => t,
+            None => {
+                self.finish_msg("No such table");
                 return;
             }
-            filter_op = Some(op);
-            if let Ok(v) = parts[5].parse::<u64>() {
-                filter_val = Some(v);
+        };
+
+        match action {
+            Some("key") => self.show_table_key(table, parts.get(4).map(|s| *s)),
+            Some("ptr") => self.show_table_ptr(parts.get(4).map(|s| *s)),
+            Some(a) if a.starts_with("data.") => {
+                // Up to four filters, each validated against the table (T6-T8).
+                let filters = match self.parse_table_filters(table, &parts) {
+                    Ok(f) => f,
+                    Err(msg) => {
+                        self.finish_msg(&msg);
+                        return;
+                    }
+                };
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), filters, None, self.level >= CliLevel::Operator));
+            }
+            Some(_) => {
+                self.finish_msg("Optional argument only supports \"data.<store_data_type>\" <operator> <value> or key <key> or ptr <ptr>");
+            }
+            None => {
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), None, self.level >= CliLevel::Operator));
             }
         }
+    }
 
-        let found = ctx
-            .proxies
-            .iter()
-            .any(|p| p.stick_table.as_ref().is_some_and(|t| table_name.is_none_or(|n| t.config().name == n || p.name == n)));
-        if table_name.is_some() && !found {
-            // An answer ends with an empty line (HAProxy); the prompt carries it.
-            self.finish_msg("No such table");
-            return;
+    /// The `key <key>` path (`table_process_entry_per_key`): a single entry, or an error. The
+    /// level check happens only for a found entry (`table_process_entry`), matching `HAProxy`.
+    fn show_table_key(
+        &mut self,
+        table: &alcyon_stick_table::table::StickTable,
+        key: Option<&str>,
+    ) {
+        // `key` with no value.
+        let key = match key {
+            Some(k) if !k.is_empty() => k,
+            _ => {
+                self.finish_msg("Key value expected");
+                return;
+            }
+        };
+        // `smp_to_stkey`: the key is cast to the table's type; a bad cast is "Invalid key", and
+        // binary tables cannot be looked up by key.
+        let key = match self.parse_show_key(table.config().key_type, key) {
+            Ok(k) => k,
+            Err(ShowKeyError::Binary) => {
+                self.finish_msg("Showing keys from tables of type other than ip, ipv6, string and integer is not supported");
+                return;
+            }
+            Err(ShowKeyError::Invalid) => {
+                self.finish_msg("Invalid key");
+                return;
+            }
+        };
+        match table.get_entry(&key) {
+            Ok(Some(_)) => {
+                // Only `operator` or higher may see an entry.
+                if self.level < CliLevel::Operator {
+                    self.finish_msg("Permission denied");
+                    return;
+                }
+                // One entry: the dump streams it with the `key` filter.
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), Some(key), true));
+            }
+            Ok(None) | Err(_) => self.finish_msg(""),
         }
-        // The dump is written in chunks by `pump_table` (T250), not built here.
-        self.table_dump = Some(TableDump {
-            target: table_name.map(str::to_string),
-            filter: match (filter_field, filter_op, filter_val) {
-                (Some(f), Some(o), Some(v)) => Some((f.to_string(), o.to_string(), v)),
-                _ => None,
-            },
-            proxy: 0,
-            slot: 0,
-            header: false,
-        });
+    }
+
+    /// The `ptr <ptr>` path (`table_process_entry_per_ptr`): Alcyon does not expose raw C
+    /// pointers, so a syntactically valid `0x<hex>` always misses (like `clear table`/`set
+    /// table` today).
+    fn show_table_ptr(&mut self, ptr: Option<&str>) {
+        let ptr = match ptr {
+            Some(p) if p.starts_with("0x") => p,
+            _ => {
+                self.finish_msg("Pointer expected (0xffff notation)");
+                return;
+            }
+        };
+        if !ptr[2..].is_empty() && ptr[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.finish_msg("No entry can be found matching ptr.");
+        } else {
+            self.finish_msg("Malformed ptr.");
+        }
+    }
+
+    /// Parse and validate up to four `data.<type> <op> <value>` filters (
+    /// `table_prepare_data_request`); each error is returned for `finish_msg`.
+    fn parse_table_filters(
+        &self,
+        table: &alcyon_stick_table::table::StickTable,
+        parts: &[&str],
+    ) -> Result<Vec<(String, String, u64)>, String> {
+        const FILTER_LEN: usize = 4; // `STKTABLE_FILTER_LEN`
+        // The data types this table stores, computed once (`data_ofs` in `HAProxy`).
+        let stored: Vec<String> = table
+            .data_fields(&alcyon_stick_table::entry::StickEntryData::default())
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
+        let mut filters = Vec::new();
+        let mut i = 0usize;
+        // Parse up to four filters; the loop stops at the first missing filter position.
+        while i < FILTER_LEN && 3 + 3 * i < parts.len() {
+            let fi = 3 + 3 * i;
+            let name = parts[fi].strip_prefix("data.").ok_or_else(|| {
+                format!("Filter entry #{}: Unknown data type", i + 1)
+            })?;
+            // Unknown data type (`stktable_get_data_type_idx` returns -1).
+            if Self::parse_set_data_type(name).is_none() {
+                return Err(format!("Filter entry #{}: Unknown data type", i + 1));
+            }
+            // Not stored in this table (`data_ofs`).
+            if !stored.iter().any(|s| s.as_str() == name) {
+                return Err(format!("Filter entry #{}: Data type not stored in this table", i + 1));
+            }
+            let op = parts.get(fi + 1).copied().unwrap_or("");
+            let allowed_ops = ["eq", "ne", "le", "ge", "lt", "gt"];
+            if !allowed_ops.contains(&op) {
+                return Err(format!(
+                    "Filter entry #{}: Require and operator among \"eq\", \"ne\", \"le\", \"ge\", \"lt\", \"gt\"",
+                    i + 1
+                ));
+            }
+            let val = Self::parse_set_value(parts.get(fi + 2).copied().unwrap_or("")).ok_or_else(|| {
+                format!("Filter entry #{}: Require a valid integer value to compare against", i + 1)
+            })?;
+            filters.push((name.to_string(), op.to_string(), val as u64));
+            i += 1;
+        }
+        // An extra filter: `Detected extra data in filter, Nth word of input, after '<v>'`.
+        // The loop left `i` at the first un-parsed filter; a non-empty type there is extra data.
+        let fi = 3 + 3 * i;
+        if fi < parts.len() && !parts[fi].is_empty() {
+            let after = parts[2 + 3 * i];
+            return Err(format!(
+                "Detected extra data in filter, {}th word of input, after '{}'",
+                3 + 3 * i + 1, after
+            ));
+        }
+        Ok(filters)
+    }
+
+    /// Parse a `key` value into the table's key type, as `HAProxy`'s `smp_to_stkey` does: the
+    /// value is cast to the table's type, and a cast that fails (or a binary table) is
+    /// rejected. Returns [`ShowKeyError::Invalid`] on "Invalid key" and [`ShowKeyError::Binary`]
+    /// for binary tables.
+    fn parse_show_key(
+        &self,
+        key_type: alcyon_stick_table::table::KeyType,
+        key: &str,
+    ) -> Result<alcyon_stick_table::entry::StickKey, ShowKeyError> {
+        use alcyon_stick_table::entry::StickKey;
+        match key_type {
+            // `HAProxy`'s `smp_to_stkey` uses `inet_pton` per the table's type: the IPv4 table
+            // only accepts IPv4 literals, the IPv6 table only IPv6 literals.
+            alcyon_stick_table::table::KeyType::Ip => {
+                key.parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .map(|a| StickKey::Ip(a.into()))
+                    .ok_or(ShowKeyError::Invalid)
+            }
+            alcyon_stick_table::table::KeyType::Ipv6 => {
+                key.parse::<std::net::Ipv6Addr>()
+                    .ok()
+                    .map(|a| StickKey::Ip(a.into()))
+                    .ok_or(ShowKeyError::Invalid)
+            }
+            // `atoi` (`sample_convert` for the integer type): the leading integer, the rest of
+            // the string ignored (`"42xyz"` -> 42, `"abc"` -> 0); a negative one wraps.
+            alcyon_stick_table::table::KeyType::Integer => Ok(StickKey::Integer(atoi(key).cast_unsigned())),
+            alcyon_stick_table::table::KeyType::String => Ok(StickKey::String(key.to_string())),
+            alcyon_stick_table::table::KeyType::Binary => Err(ShowKeyError::Binary),
+        }
     }
 
     /// Writes the next chunk of a `show table` into `out_buf`, until about `budget` bytes are
@@ -2862,6 +3032,10 @@ impl CliApplet {
                     alcyon_stick_table::table::KeyType::Binary => "binary",
                 };
                 let _ = writeln!(out, "# table: {}, type: {}, size:{}, used:{}", cfg.name, key_type_str, cfg.max_size, table.len());
+                // A target table below `operator` level shows the header only.
+                if dump.target.is_some() && !dump.dump_entries {
+                    let _ = writeln!(out, "# contents not dumped due to insufficient privileges");
+                }
                 dump.header = true;
             }
             let (entries, next) = table.dump_from(dump.slot, 64);
@@ -2877,25 +3051,43 @@ impl CliApplet {
             }
             scanned += 64;
             for (k, v) in entries {
-                let fields = table.data_fields(&v);
-                if let Some((ff, fo, fv)) = dump.filter.as_ref().map(|(f, o, v)| (f.as_str(), o.as_str(), *v)) {
-                    // An entry of a table that does not store the type has no value
-                    // to compare: it is left out.
-                    let Some(field_val) = fields.iter().find(|(n, _, _)| n == ff).map(|(_, _, x)| *x) else {
-                        continue;
-                    };
-                    let keep = match fo {
-                        "eq" => field_val == fv,
-                        "ne" => field_val != fv,
-                        "le" => field_val <= fv,
-                        "ge" => field_val >= fv,
-                        "lt" => field_val < fv,
-                        "gt" => field_val > fv,
-                        _ => true,
-                    };
-                    if !keep {
+                // Entry lines are only shown at operator level or higher.
+                if !dump.dump_entries {
+                    continue;
+                }
+                // The `key` path shows a single entry; skip everything else.
+                if let Some(key) = dump.key.as_ref() {
+                    if *key != k {
                         continue;
                     }
+                }
+                // Every filter is ANDed. The field was validated against the table's stored
+                // fields at parse time, so it is present on every entry (mirrors HAProxy's
+                // `BUG_ON(!ptr)`).
+                let fields = table.data_fields(&v);
+                let mut keep = true;
+                for (ff, fo, fv) in &dump.filter {
+                    let field_val = fields
+                        .iter()
+                        .find(|(n, _, _)| n == ff)
+                        .map(|(_, _, x)| *x)
+                        .expect("filter field must be stored in the table; validated at parse time");
+                    let ok = match fo.as_str() {
+                        "eq" => field_val == *fv,
+                        "ne" => field_val != *fv,
+                        "le" => field_val <= *fv,
+                        "ge" => field_val >= *fv,
+                        "lt" => field_val < *fv,
+                        "gt" => field_val > *fv,
+                        _ => true,
+                    };
+                    if !ok {
+                        keep = false;
+                        break;
+                    }
+                }
+                if !keep {
+                    continue;
                 }
                 let key_str = match k {
                     alcyon_stick_table::entry::StickKey::Ip(ip) => ip.to_string(),
