@@ -695,19 +695,19 @@ pub(crate) fn parse_listen_directive(
             parse_proxy_error_page(&mut proxy.error_files, &mut proxy.error_replies, tokens, kw)
         }
         "log-format" => {
-            proxy.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?));
+            proxy.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "log-format-sd" => {
-            proxy.log_format_sd = Some(parse_format_arg(tokens, kw)?);
+            proxy.log_format_sd = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "error-log-format" => {
-            proxy.error_log_format = Some(parse_format_arg(tokens, kw)?);
+            proxy.error_log_format = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "unique-id-format" => {
-            proxy.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            proxy.unique_id_format = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {
@@ -891,19 +891,19 @@ pub(crate) fn parse_frontend_directive(
             parse_proxy_error_page(&mut fe.error_files, &mut fe.error_replies, tokens, kw)
         }
         "log-format" => {
-            fe.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?));
+            fe.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "log-format-sd" => {
-            fe.log_format_sd = Some(parse_format_arg(tokens, kw)?);
+            fe.log_format_sd = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "error-log-format" => {
-            fe.error_log_format = Some(parse_format_arg(tokens, kw)?);
+            fe.error_log_format = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "unique-id-format" => {
-            fe.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            fe.unique_id_format = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {
@@ -1122,7 +1122,7 @@ pub(crate) fn parse_backend_directive(
         // in backends"): a backend's transactions log through their frontend.
         "log-format" | "error-log-format" | "log-format-sd" => parse_format_arg(tokens, kw).map(|_| ()),
         "unique-id-format" => {
-            be.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            be.unique_id_format = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {

@@ -10,7 +10,9 @@ use super::*;
 /// Common Log Format variant). The last of these in a section wins, as in `HAProxy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogFormatSpec {
-    Custom(String),
+    /// A `log-format` written verbatim, with the line of the directive that wrote it
+    /// (`HAProxy` reports the error against that line).
+    Custom(String, u32),
     Http { clf: bool },
     /// `option httpslog`: `httplog` and the TLS fields.
     Https,

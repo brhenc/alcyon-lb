@@ -407,6 +407,16 @@ type Exprs<'a> = Vec<(String, &'a str, bool)>;
 /// One rule's expressions together with the 1-based configuration line the rule was written on.
 type LocatedExprs<'a> = (Exprs<'a>, NonZeroU32);
 
+/// How a refusal is printed: a rule's (`config : parsing [<file>:<line>] : <text>`) or a
+/// log-format/unique-id's (`Parsing [<file>:<line>]: <text>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleErrorKind {
+    /// A rule's refusal: the caller prints `config : parsing [<file>:<line>] : <text>`.
+    Rule,
+    /// A `log-format`/`unique-id-format` refusal: the caller prints `Parsing [<file>:<line>]: <text>`.
+    Format,
+}
+
 /// A refusal of a rule, with the line it is about. `HAProxy` prefixes its alert with
 /// `parsing [<file>:<line>] : `; the file is resolved by the caller, which knows the
 /// configuration's line-to-file map.
@@ -416,6 +426,8 @@ pub struct RuleError {
     pub line: Option<NonZeroU32>,
     /// The sentence that follows the `parsing [<file>:<line>] : ` prefix.
     pub text: String,
+    /// Which of the two alert styles prints this refusal.
+    pub kind: RuleErrorKind,
 }
 
 fn track(n: u8, expr: &str) -> (String, &str, bool) {
@@ -1016,16 +1028,17 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 /// The first refusal, with its line (`0` when it is about a rule that carries none).
 pub fn validate_config_line(config: &Config) -> Result<(), RuleError> {
     let line = Cell::new(None);
+    let kind = Cell::new(RuleErrorKind::Rule);
     let registry = crate::engine::sample_registry();
     let run = || -> Result<(), String> {
-        crate::proxy_state::check_sample_refs(config, registry)?;
+        crate::proxy_state::check_sample_refs(config, registry, &line)?;
         validate_acls(config)?;
         validate_rule_exprs_line(config, registry, &line)?;
         validate_tcp_check_status_codes(config, registry)?;
         validate_stick_rules(config, registry)?;
-        validate_formats(config, registry)
+        validate_formats(config, registry, &line, &kind)
     };
-    run().map_err(|text| RuleError { line: line.get(), text })
+    run().map_err(|text| RuleError { line: line.get(), text, kind: kind.get() })
 }
 
 /// Where a `tcp-request`/`tcp-response` condition is evaluated, which is what
@@ -1204,8 +1217,29 @@ pub fn validate_acls(config: &Config) -> Result<(), String> {
 ///
 /// # Errors
 /// The first format that does not compile.
-pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), String> {
+pub fn validate_formats(
+    config: &Config,
+    registry: &Registry,
+    line: &std::cell::Cell<Option<std::num::NonZeroU32>>,
+    kind_cell: &std::cell::Cell<RuleErrorKind>,
+) -> Result<(), String> {
     use crate::logfmt::{format_string, LogFormat};
+    // `HAProxy` reports a bad `log-format`/`unique-id-format` as
+    // `Parsing [<file>:<line>]: failed to parse <kind> : <text>.`, with the line of the
+    // directive that wrote it and no proxy name.
+    let check_fmt = |kind: &str, _fmt: &str, l: u32, e: String| {
+        line.set(std::num::NonZeroU32::new(l));
+        kind_cell.set(RuleErrorKind::Format);
+        // `HAProxy` names the failed expression with its closing `]` and ends the
+        // sentence with `.`.
+        let e = e
+            .strip_prefix("failed to parse sample expression <")
+            .and_then(|rest| rest.split_once("> :"))
+            .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
+            .unwrap_or(e);
+        let stop = if e.ends_with('.') { "" } else { "." };
+        format!("failed to parse {kind} : {e}{stop}")
+    };
     let check = |what: &str, name: &str, kind: &str, fmt: &str| {
         LogFormat::check(fmt, registry).map_err(|e| format!("{what} '{name}': failed to parse {kind} : {e}"))
     };
@@ -1215,22 +1249,26 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
         .map(|f| ("frontend", &f.name, f.mode, &f.log_format, &f.unique_id_format, &f.error_log_format, &f.log_format_sd))
         .chain(config.listens.iter().map(|l| ("proxy", &l.name, l.mode, &l.log_format, &l.unique_id_format, &l.error_log_format, &l.log_format_sd)));
     for (what, name, mode, log_format, unique_id_format, error_log_format, log_format_sd) in sections {
-        if let Some(fmt) = error_log_format {
-            check(what, name, "error-log-format", fmt)?;
+        if let Some((fmt, l)) = error_log_format {
+            LogFormat::check(fmt, registry).map_err(|e| check_fmt("error-log-format", fmt, *l, e))?;
         }
-        if let Some(fmt) = log_format_sd {
-            check(what, name, "log-format-sd", fmt)?;
+        if let Some((fmt, l)) = log_format_sd {
+            LogFormat::check(fmt, registry).map_err(|e| check_fmt("log-format-sd", fmt, *l, e))?;
         }
         if let Some(spec) = log_format {
-            check(what, name, "log-format", format_string(spec, mode == alcyon_config::Mode::Http))?;
+            let (fmt, l) = match spec {
+                alcyon_config::LogFormatSpec::Custom(s, l) => (s.as_str(), *l),
+                _ => (format_string(spec, mode == alcyon_config::Mode::Http), 0),
+            };
+            LogFormat::check(fmt, registry).map_err(|e| check_fmt("log-format", fmt, l, e))?;
         }
-        if let Some(fmt) = unique_id_format {
-            check(what, name, "unique-id", fmt)?;
+        if let Some((fmt, l)) = unique_id_format {
+            LogFormat::check(fmt, registry).map_err(|e| check_fmt("unique-id", fmt, *l, e))?;
         }
     }
     for b in &config.backends {
-        if let Some(fmt) = &b.unique_id_format {
-            check("backend", &b.name, "unique-id", fmt)?;
+        if let Some((fmt, l)) = &b.unique_id_format {
+            LogFormat::check(fmt, registry).map_err(|e| check_fmt("unique-id", fmt, *l, e))?;
         }
     }
     for lp in &config.log_profiles {

@@ -931,7 +931,7 @@ global
 
     // `log-format` is implemented since T53, `log-format-sd` since T303.
     let sd = parse_config("frontend fe\n\tbind 127.0.0.1:80\n\tlog-format-sd %ci:%cp\n").expect("log-format-sd loads");
-    assert_eq!(sd.frontends[0].log_format_sd.as_deref(), Some("%ci:%cp"));
+    assert_eq!(sd.frontends[0].log_format_sd.as_ref().map(|(f, _)| f.as_str()), Some("%ci:%cp"));
 }
 
 

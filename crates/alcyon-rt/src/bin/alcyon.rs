@@ -493,6 +493,19 @@ fn locate(starts: &[(u32, String)], line: usize) -> (&str, usize) {
 /// Reports a configuration that does not load as `HAProxy` does and exits 1: the alerts, then
 /// the file the errors are in.
 fn config_failed(starts: &[(u32, String)], at: Option<usize>, msg: &str) -> ! {
+    config_failed_kind(starts, at, msg, false)
+}
+
+/// `config_failed`, with `format` true for a `log-format`/`unique-id-format` refusal:
+/// `HAProxy` prints `Parsing [<file>:<line>]: <text>.` and nothing else.
+fn config_failed_kind(starts: &[(u32, String)], at: Option<usize>, msg: &str, format: bool) -> ! {
+    if format {
+        // A format refusal always carries its line (`validate_formats` sets it with the
+        // error), so the file is always resolved.
+        let (file, line) = at.map(|line| locate(starts, line)).unwrap();
+        config_alert_plain(&format!("Parsing [{file}:{line}]: {msg}"));
+        process::exit(1);
+    }
     match at.map(|line| locate(starts, line)) {
         Some((file, line)) => {
             config_alert(&format!("parsing [{file}:{line}] : {msg}"));
@@ -837,7 +850,8 @@ fn main() {
     //     file and the line in front of it ("parsing [t.cfg:10] : ...").
     if let Err(e) = alcyon_rt::rule_exprs::validate_config_line(&config) {
         let at = e.line.map(|n| n.get() as usize);
-        config_failed(&config_starts, at, &e.text);
+        let format = e.kind == alcyon_rt::rule_exprs::RuleErrorKind::Format;
+        config_failed_kind(&config_starts, at, &e.text, format);
     }
 
     // 5a-bis. `default_backend`, `use_backend` and `track-sc` tables that name nothing: what

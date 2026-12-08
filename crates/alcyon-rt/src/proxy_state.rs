@@ -814,14 +814,21 @@ pub fn check_expr(config: &Config, registry: &Registry, at: Where<'_>, expr: &st
 ///
 /// # Errors
 /// The first that fails, with its line.
-pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), String> {
+pub fn check_sample_refs(
+    config: &Config,
+    registry: &Registry,
+    line: &std::cell::Cell<Option<std::num::NonZeroU32>>,
+) -> Result<(), String> {
     // `set-var` in the global section: an expression that does not parse is refused at load
     // (`parsing [g.cfg:2] : unknown fetch method 'x'` on `HAProxy`), and is not stored as text.
     for v in config.global.iter().flat_map(|g| g.set_vars.iter()).filter(|v| !v.is_fmt) {
         crate::rule_exprs::check_sample_expr(&v.expr, registry).map_err(|e| format!("parsing [line {}]: {e}", v.line))?;
     }
     for r in &config.sample_refs {
-        let in_line = |e: String| format!("parsing [line {}]: {e}", r.line);
+        let in_line = |e: String| {
+            line.set(std::num::NonZeroU32::new(r.line as u32));
+            e
+        };
         // The `on-success` / `on-error` formats of an `expect` rule, refused in `HAProxy`'s own
         // words (src/tcpcheck.c `parse_tcpcheck_expect`).
         if r.whole_format && matches!(r.directive.as_str(), "tcp-check" | "http-check") && r.action.as_str() == "expect" {
@@ -845,32 +852,25 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
             // alias that does not exist, or that Alcyon cannot render, is refused here and not
             // printed as text per request. (Its expressions were checked by their own refs.)
             if let Err(e) = crate::logfmt::LogFormat::check(&r.expr, registry) {
+                // The log-format parser reports a failed expression with its closing `]`
+                // (`<nosuchfetch]>`), and the rule refusal wraps it as HAProxy does.
+                let inner = e
+                    .strip_prefix("failed to parse sample expression <")
+                    .and_then(|rest| rest.split_once("> :"))
+                    .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
+                    .unwrap_or(e);
                 if r.directive == "tcp-check" {
                     // `parse_tcpcheck_send` reports the format's error in its own words, and
                     // the failed expression named with its closing `]` (the log-format parser
                     // passes the expression text through it).
-                    let inner = e.strip_prefix("failed to parse sample expression <").map_or_else(
-                        || e.clone(),
-                        |p| {
-                            let at = p.find('>').unwrap_or(p.len());
-                            let mut inner = String::from("failed to parse sample expression <");
-                            inner.push_str(&p[..at]);
-                            inner.push(']');
-                            inner.push_str(&p[at..]);
-                            inner
-                        },
-                    );
                     let msg = format!(
                         "'{} {}' : '{}' invalid log-format string ({}).",
                         r.directive, r.action, r.expr, inner
                     );
                     return Err(in_line(msg));
                 }
-                if e.starts_with("failed to parse sample expression") {
-                    continue;
-                }
                 let msg = match r.directive.as_str() {
-                    "tcp-request" | "tcp-response" => e,
+                    "tcp-request" | "tcp-response" => inner,
                     _ => {
                         let kind = match r.section {
                             SectionKind::Frontend => "frontend",
@@ -879,7 +879,8 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
                             SectionKind::Defaults => "defaults",
                         };
                         let what = r.proxy.as_deref().map_or_else(|| format!("{kind} section"), |n| format!("{kind} '{n}'"));
-                        format!("error detected in {what} while parsing '{} {}' rule : {e}.", r.directive, r.action)
+                        let stop = if inner.ends_with('.') { "" } else { "." };
+                        format!("error detected in {what} while parsing '{} {}' rule : {inner}{stop}", r.directive, r.action)
                     }
                 };
                 return Err(in_line(msg));
@@ -919,7 +920,27 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
             let trailing = r.expr.ends_with(',').then(|| Err("unknown converter ''".to_string()));
             trailing
                 .unwrap_or_else(|| crate::rule_exprs::check_sample_expr(&r.expr, registry))
-                .map_err(|e| in_line(format!("failed to parse sample expression <{}> : {e}", r.expr)))?;
+                .map_err(|e| {
+                    // `HAProxy` names the failed expression with its closing `]` and wraps
+                    // the refusal in the rule's own words (`parse_logformat_string`'s error
+                    // is reported by the rule's parser).
+                    let inner = format!("failed to parse sample expression <{}]> : {e}", r.expr);
+                    let stop = if inner.ends_with('.') { "" } else { "." };
+                    let msg = match r.directive.as_str() {
+                        "tcp-request" | "tcp-response" => inner,
+                        _ => {
+                            let kind = match r.section {
+                                SectionKind::Frontend => "frontend",
+                                SectionKind::Backend => "backend",
+                                SectionKind::Listen => "proxy",
+                                SectionKind::Defaults => "defaults",
+                            };
+                            let what = r.proxy.as_deref().map_or_else(|| format!("{kind} section"), |n| format!("{kind} '{n}'"));
+                            format!("error detected in {what} while parsing '{} {}' rule : {inner}{stop}", r.directive, r.action)
+                        }
+                    };
+                    in_line(msg)
+                })?;
         }
         crate::rule_exprs::check_fc_glitches(config, r.section, r.proxy.as_deref(), &r.directive, crate::rule_exprs::leading_fetch(&r.expr))
             .map_err(&in_line)?;
@@ -1014,17 +1035,19 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
 /// with a frontend compiles) contains the expression `expr`.
 fn format_users<'c>(config: &'c Config, directive: &str, expr: &str) -> Vec<(SectionKind, &'c str)> {
     let uses = |fmt: &str| alcyon_config::parser::log_format_exprs(fmt).contains(&expr);
-    let custom = |spec: &Option<alcyon_config::LogFormatSpec>| matches!(spec, Some(alcyon_config::LogFormatSpec::Custom(f)) if uses(f));
-    let of = |fmt: &Option<String>| fmt.as_deref().is_some_and(uses);
-    let pick = |spec: &Option<alcyon_config::LogFormatSpec>, elf: &Option<String>, sd: &Option<String>, uid: &Option<String>| match directive {
+    let custom = |spec: &Option<alcyon_config::LogFormatSpec>| matches!(spec, Some(alcyon_config::LogFormatSpec::Custom(f, _)) if uses(f));
+    let uid_uses = |fmt: &Option<(String, u32)>| fmt.as_ref().is_some_and(|(f, _)| uses(f));
+    let elf_uses = |fmt: &Option<(String, u32)>| fmt.as_ref().is_some_and(|(f, _)| uses(f));
+    let sd_uses = |fmt: &Option<(String, u32)>| fmt.as_ref().is_some_and(|(f, _)| uses(f));
+    let pick = |spec: &Option<alcyon_config::LogFormatSpec>, elf: &Option<(String, u32)>, sd: &Option<(String, u32)>, uid: &Option<(String, u32)>| match directive {
         "log-format" => custom(spec),
-        "error-log-format" => of(elf),
-        "log-format-sd" => of(sd),
-        _ => of(uid),
+        "error-log-format" => elf_uses(elf),
+        "log-format-sd" => sd_uses(sd),
+        _ => uid_uses(uid),
     };
     let fes = config.frontends.iter().filter(|f| pick(&f.log_format, &f.error_log_format, &f.log_format_sd, &f.unique_id_format));
     let lis = config.listens.iter().filter(|l| pick(&l.log_format, &l.error_log_format, &l.log_format_sd, &l.unique_id_format));
-    let bes = config.backends.iter().filter(|b| directive == "unique-id-format" && b.unique_id_format.as_deref().is_some_and(uses));
+    let bes = config.backends.iter().filter(|b| directive == "unique-id-format" && b.unique_id_format.as_ref().is_some_and(|(f, _)| uses(f)));
     fes.map(|f| (SectionKind::Frontend, f.name.as_str()))
         .chain(lis.map(|l| (SectionKind::Listen, l.name.as_str())))
         .chain(bes.map(|b| (SectionKind::Backend, b.name.as_str())))

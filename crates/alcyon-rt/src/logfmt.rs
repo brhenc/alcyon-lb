@@ -227,7 +227,7 @@ EARLY_EXPORTER_SECRET %[ssl_bc_client_random,hex] %[ssl_bc_early_exporter_secret
 pub fn format_string(spec: &alcyon_config::LogFormatSpec, mode_http: bool) -> &str {
     use alcyon_config::LogFormatSpec;
     match spec {
-        LogFormatSpec::Custom(s) => s,
+        LogFormatSpec::Custom(s, _) => s,
         LogFormatSpec::Http { clf: false } if mode_http => DEFAULT_HTTP_LOG_FORMAT,
         LogFormatSpec::Http { clf: true } if mode_http => CLF_HTTP_LOG_FORMAT,
         LogFormatSpec::Https if mode_http => DEFAULT_HTTPS_LOG_FORMAT,

@@ -5748,7 +5748,7 @@ fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarg
                     || !proxy.log_format.as_deref().is_some_and(|f| f.waits_for_bytes())
                         && !proxy.log_format_sd().is_some_and(|f| f.waits_for_bytes())
                         && !proxy.error_log_format().is_some_and(|f| f.waits_for_bytes())
-                        && !proxy.unique_id_format.as_deref().is_some_and(|f| f.waits_for_bytes()))
+                        && !proxy.unique_id_format.as_ref().is_some_and(|f| f.waits_for_bytes()))
             {
                 // `HAProxy`'s `s->logs.logwait` is the frontend's `to_log` at the session's
                 // start (`src/stream.c`), and `LW_BYTES` is in it when any of the frontend's
@@ -6321,8 +6321,8 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         any_log_profile: false,
         has_observe,
         step_log_flags,
-        unique_id_format: listen.unique_id_format.as_deref().and_then(compile_unique_id_format),
-        extra_log: extra_log_formats(listen.error_log_format.as_deref(), listen.log_format_sd.as_deref()),
+        unique_id_format: listen.unique_id_format.as_ref().map(|(f, _)| f.as_str()).and_then(compile_unique_id_format),
+        extra_log: extra_log_formats(listen.error_log_format.as_ref().map(|(f, _)| f.as_str()), listen.log_format_sd.as_ref().map(|(f, _)| f.as_str())),
         unique_id_header: listen.unique_id_header.as_deref().map(Box::from),
         send_name_header: listen.send_name_header.as_deref().map(Box::from),
         req_capture_slots,
@@ -6539,8 +6539,8 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         any_log_profile: false,
         has_observe: false,
         step_log_flags,
-        unique_id_format: fe.unique_id_format.as_deref().and_then(compile_unique_id_format),
-        extra_log: extra_log_formats(fe.error_log_format.as_deref(), fe.log_format_sd.as_deref()),
+        unique_id_format: fe.unique_id_format.as_ref().map(|(f, _)| f.as_str()).and_then(compile_unique_id_format),
+        extra_log: extra_log_formats(fe.error_log_format.as_ref().map(|(f, _)| f.as_str()), fe.log_format_sd.as_ref().map(|(f, _)| f.as_str())),
         unique_id_header: fe.unique_id_header.as_deref().map(Box::from),
         send_name_header: fe.send_name_header.as_deref().map(Box::from),
         req_capture_slots,
@@ -6724,7 +6724,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         any_log_profile: false,
         has_observe,
         step_log_flags,
-        unique_id_format: be.unique_id_format.as_deref().and_then(compile_unique_id_format),
+        unique_id_format: be.unique_id_format.as_ref().map(|(f, _)| f.as_str()).and_then(compile_unique_id_format),
         unique_id_header: be.unique_id_header.as_deref().map(Box::from),
         send_name_header: be.send_name_header.as_deref().map(Box::from),
         req_capture_slots: Arc::from([]),

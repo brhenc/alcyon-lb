@@ -210,19 +210,19 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "log-format" => {
-            defaults.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?));
+            defaults.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "log-format-sd" => {
-            defaults.log_format_sd = Some(parse_format_arg(tokens, kw)?);
+            defaults.log_format_sd = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "error-log-format" => {
-            defaults.error_log_format = Some(parse_format_arg(tokens, kw)?);
+            defaults.error_log_format = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "unique-id-format" => {
-            defaults.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            defaults.unique_id_format = Some((parse_format_arg(tokens, kw)?, kw.line as u32));
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {
