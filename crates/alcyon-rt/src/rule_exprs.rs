@@ -181,6 +181,54 @@ pub fn response_part(fetch: &str) -> Option<&'static str> {
     }
 }
 
+/// The part of the stream a rule's expression needs but cannot have at its checkpoint `kw`
+/// (`http-request`, `http-response`, `http-after-response`, `tcp-request content`/`session`/
+/// `connection`, `tcp-response content`), or `None`. `action` matters only for `set-src`/`set-dst`;
+/// `has_backend` is the section's backend capability. The one matrix for both the rules' bare
+/// expressions (`Section::check`) and the `%[...]` of a `set-var-fmt` format (`check_sample_refs`
+/// in `proxy_state.rs`): `HAProxy` compiles both against the same checkpoint flags.
+#[must_use]
+pub fn checkpoint_part(kw: &str, action: &str, fetch: &str, has_backend: bool) -> Option<&'static str> {
+    match kw {
+        "http-request" | "tcp-request content" => {
+            response_part(fetch)
+                .or_else(|| server_part(fetch))
+                .or_else(|| if has_backend { None } else { backend_part(fetch) })
+        }
+        // The `content` checkpoint runs once the request's first bytes are in,
+        // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
+        // fetches are admitted there (measured on the oracle). `session` and
+        // `connection` have none of it yet. `set-src`/`set-dst` are the only
+        // session/connection actions that parse their expression with the request
+        // available (see `tcp_parse_set_src_dst` in `HAProxy`'s `tcp_act.c`), so
+        // every other action (`track-sc`, `sc-*`, `set-var`) refuses request
+        // fetches there.
+        "tcp-request session" | "tcp-request connection" => {
+            let request = if action == "set-src" || action == "set-dst" {
+                None
+            } else {
+                request_part(fetch, true)
+            };
+            // The connection checkpoint runs before the session exists and
+            // before any request: client-side connection fetches are refused
+            // there (measured on the oracle). `session` accepts them.
+            let client_side = if kw == "tcp-request connection" {
+                client_side_connection_part(fetch)
+            } else {
+                None
+            };
+            response_part(fetch)
+                .or_else(|| server_part(fetch))
+                .or_else(|| tcp_request_part(fetch))
+                .or_else(|| if has_backend { None } else { backend_part(fetch) })
+                .or(request)
+                .or(client_side)
+        }
+        "http-response" | "http-after-response" => request_part(fetch, false),
+        _ => request_part(fetch, true), // "tcp-response content", the last of the seven
+    }
+}
+
 /// What a `tcp-request session`/`connection` rule's expression cannot read beyond the
 /// response and the server (`response_part`, `server_part`): the request's timer
 /// (`SMP_USE_HRQHV`, the head is not in yet) and the transaction's statistics
@@ -696,45 +744,7 @@ impl Section<'_> {
                     // data in a request rule: "fetch method ... extracts information from 'backend',
                     // none of which is available here". A response rule may read it even in a
                     // frontend, because the response comes from a backend.
-                    let has_backend = self.at.section.has_backend();
-                    let part = match *kw {
-                        "http-request" | "tcp-request content" => {
-                            response_part(fetch)
-                                .or_else(|| server_part(fetch))
-                                .or_else(|| if has_backend { None } else { backend_part(fetch) })
-                        }
-                        // The `content` checkpoint runs once the request's first bytes are in,
-                        // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
-                        // fetches are admitted there (measured on the oracle). `session` and
-                        // `connection` have none of it yet. `set-src`/`set-dst` are the only
-                        // session/connection actions that parse their expression with the request
-                        // available (see `tcp_parse_set_src_dst` in `HAProxy`'s `tcp_act.c`), so
-                        // every other action (`track-sc`, `sc-*`, `set-var`) refuses request
-                        // fetches there.
-                        "tcp-request session" | "tcp-request connection" => {
-                            let request = if action == "set-src" || action == "set-dst" {
-                                None
-                            } else {
-                                request_part(fetch, true)
-                            };
-                            // The connection checkpoint runs before the session exists and
-                            // before any request: client-side connection fetches are refused
-                            // there (measured on the oracle). `session` accepts them.
-                            let client_side = if *kw == "tcp-request connection" {
-                                client_side_connection_part(fetch)
-                            } else {
-                                None
-                            };
-                            response_part(fetch)
-                                .or_else(|| server_part(fetch))
-                                .or_else(|| tcp_request_part(fetch))
-                                .or_else(|| if has_backend { None } else { backend_part(fetch) })
-                                .or(request)
-                                .or(client_side)
-                        }
-                        "http-response" | "http-after-response" => request_part(fetch, false),
-                        _ => request_part(fetch, true), // "tcp-response content", the last of the seven
-                    };
+                    let part = checkpoint_part(kw, action, fetch, self.at.section.has_backend());
                     if let Some(part) = part {
                         // `set-var` names itself, and so do `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/
                         // `set-bc-mark` (and their deprecated `set-tos`/`set-mark`): the value is an

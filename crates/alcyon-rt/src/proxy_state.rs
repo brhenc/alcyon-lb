@@ -962,6 +962,15 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
         let in_log = matches!(r.directive.as_str(), "log-format" | "error-log-format" | "log-format-sd");
         let part_missing = |fetch: &str| match r.directive.as_str() {
             "http-response" | "http-after-response" => crate::rule_exprs::request_part(fetch, false),
+            // A `set-var-fmt`'s format is compiled against the checkpoint's flags
+            // (`parse_store` in `HAProxy`'s `vars.c`): the matrix `Section::check` applies to
+            // the rule's bare expression.
+            "tcp-request" | "tcp-response" => crate::rule_exprs::checkpoint_part(
+                &format!("{} {}", r.directive, r.action),
+                "set-var-fmt",
+                fetch,
+                r.section.has_backend(),
+            ),
             _ if in_log && fetch == "hdr" => Some("HTTP request headers,HTTP response headers"),
             _ if in_log => crate::rule_exprs::request_part(fetch, false)
                 .filter(|p| p.ends_with("headers"))
@@ -987,6 +996,11 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
                     let what = r.proxy.as_deref().map_or_else(|| format!("{kind} section"), |n| format!("{kind} '{n}'"));
                     Some(format!("error detected in {what} while parsing '{} {}' rule : {why}", r.directive, r.action))
                 }
+                // The `set-var-fmt` format of a `tcp-request`/`tcp-response` rule: the bare
+                // `log.c` words, as the timer fetches above get.
+                "tcp-request" | "tcp-response" => Some(format!(
+                    "sample fetch <{fetch}> may not be reliably used here because it needs '{part}' which is not available here"
+                )),
                 "log-format" | "error-log-format" | "log-format-sd" if headers => Some(format!("failed to parse {} : {why}", r.directive)),
                 // The unique id is made from the request: neither the response nor the server
                 // is there yet (T341).
