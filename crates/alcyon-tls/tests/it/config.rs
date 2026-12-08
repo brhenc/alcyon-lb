@@ -277,7 +277,7 @@ mod alpn {
             unix_gid: None,
             ssl_load_extra_files: None,
             ssl_load_extra_del_ext: None,
-        guid: None,
+            guid: None,
         }
     }
 
@@ -362,7 +362,7 @@ mod versions {
             unix_gid: None,
             ssl_load_extra_files: None,
             ssl_load_extra_del_ext: None,
-        guid: None,
+            guid: None,
         };
         (dir, b)
     }
