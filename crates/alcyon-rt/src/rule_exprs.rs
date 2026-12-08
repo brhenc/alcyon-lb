@@ -1227,16 +1227,12 @@ pub fn validate_formats(
     // `HAProxy` reports a bad `log-format`/`unique-id-format` as
     // `Parsing [<file>:<line>]: failed to parse <kind> : <text>.`, with the line of the
     // directive that wrote it and no proxy name.
-    let check_fmt = |kind: &str, _fmt: &str, l: u32, e: String| {
-        line.set(std::num::NonZeroU32::new(l));
+    // `at` is the directive's line; a built-in format (`option httplog`) has none and
+    // always compiles.
+    let check_fmt = |kind: &str, at: Option<NonZeroU32>, e: String| {
+        line.set(at);
         kind_cell.set(RuleErrorKind::Format);
-        // `HAProxy` names the failed expression with its closing `]` and ends the
-        // sentence with `.`.
-        let e = e
-            .strip_prefix("failed to parse sample expression <")
-            .and_then(|rest| rest.split_once("> :"))
-            .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
-            .unwrap_or(e);
+        let e = crate::proxy_state::close_failed_expr(e);
         let stop = if e.ends_with('.') { "" } else { "." };
         format!("failed to parse {kind} : {e}{stop}")
     };
@@ -1246,29 +1242,28 @@ pub fn validate_formats(
     let sections = config
         .frontends
         .iter()
-        .map(|f| ("frontend", &f.name, f.mode, &f.log_format, &f.unique_id_format, &f.error_log_format, &f.log_format_sd))
-        .chain(config.listens.iter().map(|l| ("proxy", &l.name, l.mode, &l.log_format, &l.unique_id_format, &l.error_log_format, &l.log_format_sd)));
-    for (what, name, mode, log_format, unique_id_format, error_log_format, log_format_sd) in sections {
-        if let Some((fmt, l)) = error_log_format {
-            LogFormat::check(fmt, registry).map_err(|e| check_fmt("error-log-format", fmt, *l, e))?;
-        }
-        if let Some((fmt, l)) = log_format_sd {
-            LogFormat::check(fmt, registry).map_err(|e| check_fmt("log-format-sd", fmt, *l, e))?;
+        .map(|f| (f.mode, &f.log_format, &f.unique_id_format, &f.error_log_format, &f.log_format_sd))
+        .chain(config.listens.iter().map(|l| (l.mode, &l.log_format, &l.unique_id_format, &l.error_log_format, &l.log_format_sd)));
+    for (mode, log_format, unique_id_format, error_log_format, log_format_sd) in sections {
+        for (kind, fmt) in [("error-log-format", error_log_format), ("log-format-sd", log_format_sd)] {
+            if let Some(f) = fmt {
+                LogFormat::check(f, registry).map_err(|e| check_fmt(kind, Some(f.line), e))?;
+            }
         }
         if let Some(spec) = log_format {
-            let (fmt, l) = match spec {
-                alcyon_config::LogFormatSpec::Custom(s, l) => (s.as_str(), *l),
-                _ => (format_string(spec, mode == alcyon_config::Mode::Http), 0),
+            let (fmt, at) = match spec {
+                alcyon_config::LogFormatSpec::Custom(f) => (f.as_str(), Some(f.line)),
+                _ => (format_string(spec, mode == alcyon_config::Mode::Http), None),
             };
-            LogFormat::check(fmt, registry).map_err(|e| check_fmt("log-format", fmt, l, e))?;
+            LogFormat::check(fmt, registry).map_err(|e| check_fmt("log-format", at, e))?;
         }
-        if let Some((fmt, l)) = unique_id_format {
-            LogFormat::check(fmt, registry).map_err(|e| check_fmt("unique-id", fmt, *l, e))?;
+        if let Some(f) = unique_id_format {
+            LogFormat::check(f, registry).map_err(|e| check_fmt("unique-id", Some(f.line), e))?;
         }
     }
     for b in &config.backends {
-        if let Some((fmt, l)) = &b.unique_id_format {
-            LogFormat::check(fmt, registry).map_err(|e| check_fmt("unique-id", fmt, *l, e))?;
+        if let Some(f) = &b.unique_id_format {
+            LogFormat::check(f, registry).map_err(|e| check_fmt("unique-id", Some(f.line), e))?;
         }
     }
     for lp in &config.log_profiles {

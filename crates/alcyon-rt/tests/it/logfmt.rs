@@ -241,7 +241,7 @@ fn option_formats_are_the_default_strings() {
     // `option httpslog`: the HTTP log and the TLS fields; on a TCP proxy, the TCP log.
     assert_eq!(alcyon_rt::format_string(&S::Https, true), alcyon_rt::DEFAULT_HTTPS_LOG_FORMAT);
     assert_eq!(alcyon_rt::format_string(&S::Https, false), alcyon_rt::DEFAULT_TCP_LOG_FORMAT);
-    assert_eq!(alcyon_rt::format_string(&S::Custom("x %ci".into(), 0), true), "x %ci");
+    assert_eq!(alcyon_rt::format_string(&S::Custom(alcyon_config::Located::at(1, "x %ci".to_string()).unwrap()), true), "x %ci");
 }
 
 /// `haproxy -c` refuses a quote inside a fetch argument it cannot close: `%[str(a"b)]` is

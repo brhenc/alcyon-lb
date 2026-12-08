@@ -12,7 +12,7 @@ use super::*;
 pub enum LogFormatSpec {
     /// A `log-format` written verbatim, with the line of the directive that wrote it
     /// (`HAProxy` reports the error against that line).
-    Custom(String, u32),
+    Custom(Located<String>),
     Http { clf: bool },
     /// `option httpslog`: `httplog` and the TLS fields.
     Https,

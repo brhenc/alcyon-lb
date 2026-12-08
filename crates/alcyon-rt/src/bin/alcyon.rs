@@ -499,10 +499,9 @@ fn config_failed(starts: &[(u32, String)], at: Option<usize>, msg: &str) -> ! {
 /// `config_failed`, with `format` true for a `log-format`/`unique-id-format` refusal:
 /// `HAProxy` prints `Parsing [<file>:<line>]: <text>.` and nothing else.
 fn config_failed_kind(starts: &[(u32, String)], at: Option<usize>, msg: &str, format: bool) -> ! {
-    if format {
-        // A format refusal always carries its line (`validate_formats` sets it with the
-        // error), so the file is always resolved.
-        let (file, line) = at.map(|line| locate(starts, line)).unwrap();
+    // A format refusal carries the line of its directive (`validate_formats` sets it with
+    // the error); one without falls through to the plain alert below.
+    if let (true, Some((file, line))) = (format, at.map(|line| locate(starts, line))) {
         config_alert_plain(&format!("Parsing [{file}:{line}]: {msg}"));
         process::exit(1);
     }

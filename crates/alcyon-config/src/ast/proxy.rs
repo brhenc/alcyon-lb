@@ -92,13 +92,13 @@ pub struct DefaultsSection {
     /// `log-format`, or the default chosen by `option httplog` / `option tcplog`.
     pub log_format: Option<LogFormatSpec>,
     /// `unique-id-format`: the transaction's unique ID, built when first used.
-    pub unique_id_format: Option<(String, u32)>,
+    pub unique_id_format: Option<Located<String>>,
     /// `error-log-format`: the line for a connection that fails before a stream exists
     /// (a failed TLS handshake, a refused PROXY header, a request the mux refuses).
-    pub error_log_format: Option<(String, u32)>,
+    pub error_log_format: Option<Located<String>>,
     /// `log-format-sd`: the STRUCTURED-DATA of the lines this proxy sends to an `rfc5424`
     /// target.
-    pub log_format_sd: Option<(String, u32)>,
+    pub log_format_sd: Option<Located<String>>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
     /// `http-send-name-header`: the request header the server's name is sent to it in.
@@ -714,13 +714,13 @@ pub struct ListenSection {
     /// `log-format`, or the default chosen by `option httplog` / `option tcplog`.
     pub log_format: Option<LogFormatSpec>,
     /// `unique-id-format`: the transaction's unique ID, built when first used.
-    pub unique_id_format: Option<(String, u32)>,
+    pub unique_id_format: Option<Located<String>>,
     /// `error-log-format`: the line for a connection that fails before a stream exists
     /// (a failed TLS handshake, a refused PROXY header, a request the mux refuses).
-    pub error_log_format: Option<(String, u32)>,
+    pub error_log_format: Option<Located<String>>,
     /// `log-format-sd`: the STRUCTURED-DATA of the lines this proxy sends to an `rfc5424`
     /// target.
-    pub log_format_sd: Option<(String, u32)>,
+    pub log_format_sd: Option<Located<String>>,
     /// `log-steps <steps>`: the log steps this proxy sends. `None` is no directive;
     /// `Some(0)` is `all`; otherwise the bitmask of the named steps
     /// (`accept`=0x01, `request`=0x02, `connect`=0x04, `response`=0x08, `error`=0x10,
@@ -1166,13 +1166,13 @@ pub struct FrontendSection {
     /// `log-format`, or the default chosen by `option httplog` / `option tcplog`.
     pub log_format: Option<LogFormatSpec>,
     /// `unique-id-format`: the transaction's unique ID, built when first used.
-    pub unique_id_format: Option<(String, u32)>,
+    pub unique_id_format: Option<Located<String>>,
     /// `error-log-format`: the line for a connection that fails before a stream exists
     /// (a failed TLS handshake, a refused PROXY header, a request the mux refuses).
-    pub error_log_format: Option<(String, u32)>,
+    pub error_log_format: Option<Located<String>>,
     /// `log-format-sd`: the STRUCTURED-DATA of the lines this proxy sends to an `rfc5424`
     /// target.
-    pub log_format_sd: Option<(String, u32)>,
+    pub log_format_sd: Option<Located<String>>,
     /// `log-steps <steps>`: the log steps this proxy sends. `None` is no directive;
     /// `Some(0)` is `all`; otherwise the bitmask of the named steps
     /// (`accept`=0x01, `request`=0x02, `connect`=0x04, `response`=0x08, `error`=0x10,
@@ -1351,7 +1351,7 @@ pub struct BackendSection {
     /// `close`=0x20, plus the `do-log` steps).
     pub log_steps: Option<u8>,
     /// `unique-id-format`: the transaction's unique ID, built when first used.
-    pub unique_id_format: Option<(String, u32)>,
+    pub unique_id_format: Option<Located<String>>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in.
     pub unique_id_header: Option<String>,
     /// `http-send-name-header`: the request header the server's name is sent to it in.
