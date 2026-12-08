@@ -101,6 +101,11 @@ pub struct Listener {
     /// Stopped by `shutdown frontend`: the listening socket is disconnected and never
     /// re-armed, so `enable frontend` (and the signal/resume paths) can never open it again.
     pub stopped: bool,
+    /// True for a freshly bound socket that has not been `listen()`ed yet: the engine
+    /// listens on every listener once all workers have bound (T281), so the first bind
+    /// accepts only after every bind accepts. False for an adopted socket, which is
+    /// already listening.
+    fresh: bool,
 }
 
 /// `tcp-ut` and `cc` of a `bind` line. A refusal by the kernel (an algorithm that is not
@@ -201,6 +206,28 @@ impl Listener {
     /// # Errors
     /// Propagates socket creation, bind or listen failure.
     pub fn bind_tuned(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
+        let mut listener = Self::bind_common(addr, backlog, proxy, tuning)?;
+        listener.listen()?;
+        Ok(listener)
+    }
+
+    /// Binds a TCP listener without `listen()`ing it: the engine listens on every
+    /// listener once all workers have bound (T281), so the first bind accepts only
+    /// after every bind accepts.
+    ///
+    /// # Errors
+    /// Propagates a failure to create the socket, set options, bind, or read the bound address.
+    pub fn bind_tuned_no_listen(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
+        let mut listener = Self::bind_common(addr, backlog, proxy, tuning)?;
+        listener.fresh = true;
+        Ok(listener)
+    }
+
+    /// Binds a socket without `listen()`ing it, shared by both entry points.
+    ///
+    /// # Errors
+    /// Propagates a failure to create the socket, set options, bind, or read the bound address.
+    fn bind_common(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
         let family = match addr {
             SocketAddr::V4(_) => AddressFamily::INET,
             SocketAddr::V6(_) => AddressFamily::INET6,
@@ -230,7 +257,6 @@ impl Listener {
         // `defer-accept` and `tfo` must be set before the `listen()` (see
         // `apply_listen_options`).
         apply_listen_options(&fd, tuning, backlog);
-        net::listen(&fd, backlog)?;
 
         let bound_addr = if addr.port() == 0 {
             net::getsockname(&fd)
@@ -275,7 +301,21 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            fresh: true,
         })
+    }
+
+    /// `listen()`s a freshly bound socket. A no-op on an adopted one (already listening).
+    ///
+    /// # Errors
+    /// Propagates a failure to listen.
+    pub fn listen(&mut self) -> io::Result<()> {
+        if !self.fresh {
+            return Ok(());
+        }
+        net::listen(&self.fd, self.backlog)?;
+        self.fresh = false;
+        Ok(())
     }
 
     /// Takes over a listening socket inherited from the previous process through
@@ -300,7 +340,8 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        if !net::sockopt::get_socket_acceptconn(&fd)? {
+        let listening = net::sockopt::get_socket_acceptconn(&fd)?;
+        if !listening {
             return Err(bad("not listening"));
         }
         let local = match net::getsockname(&fd)? {
@@ -336,6 +377,7 @@ impl Listener {
             backlog: 1024,
             rate_paused: false,
             stopped: false,
+            fresh: false,
         })
     }
 
@@ -456,6 +498,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            fresh: false,
         })
     }
 
@@ -507,6 +550,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            fresh: false,
         })
     }
 
@@ -923,6 +967,7 @@ mod tests {
             backlog: 16,
             rate_paused: false,
             stopped: false,
+            fresh: false,
         };
         assert!(unlistening.accept_unix().is_err());
 

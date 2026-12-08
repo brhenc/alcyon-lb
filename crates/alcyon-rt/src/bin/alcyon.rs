@@ -1238,8 +1238,9 @@ fn main() {
     //      options (`Listener::bind_tuned`), so a failure is reported the way
     //      `protocol_bind_all` reports it -- every failure, before the last line --
     //      instead of surfacing late in a worker. `HAProxy` binds every listener before
-    //      it starts its threads; the check sockets are closed again, and the workers
-    //      open the real ones.
+    //      it starts its threads; Alcyon binds every listener in the workers and listens
+    //      on all of them once every worker has bound (T281), so every bind is listening
+    //      before the first one accepts.
     let tcp_failures = alcyon_rt::engine::prebind_tcp(&config);
     // Every UNIX bind as well: all the failures are collected (not just the first). An
     // `expose`/`dup` failure (a poisoned lock, not a bind) keeps the old single-alert.

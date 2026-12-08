@@ -3467,19 +3467,19 @@ fn listeners_for(
     backlog: i32,
 ) -> io::Result<Vec<Listener>> {
     let mut out = Vec::new();
-    for fd in crate::handover::take_inherited(worker_id, addr) {
-        match Listener::adopt(fd, addr, proxy, tuning) {
-            // The backlog it keeps is its first process's; a resume after SIGTTOU
-            // `listen()`s with this configuration's, as `tcp_resume_receiver` does.
-            Ok(mut l) => {
-                l.backlog = backlog;
-                out.push(l);
+    if out.is_empty() {
+        for fd in crate::handover::take_inherited(worker_id, addr) {
+            match Listener::adopt(fd, addr, proxy, tuning) {
+                Ok(mut l) => {
+                    l.backlog = backlog;
+                    out.push(l);
+                }
+                Err(e) => crate::stderr_line!("[WARNING] {e}; binding a fresh socket instead"),
             }
-            Err(e) => crate::stderr_line!("[WARNING] {e}; binding a fresh socket instead"),
         }
     }
     if out.is_empty() {
-        out.push(Listener::bind_tuned(addr, backlog, proxy, tuning)?);
+        out.push(Listener::bind_tuned_no_listen(addr, backlog, proxy, tuning)?);
     }
     for l in &out {
         crate::handover::expose(l.addr(), l.borrowed_fd())?;
@@ -3545,50 +3545,15 @@ fn proxy_binds<'a>(config: &'a Config) -> Vec<(&'static str, &'a str, u32, u32, 
     out
 }
 
-/// One TCP bind, checked the way a worker would bind it (same socket options,
-/// [`crate::listener::Listener::bind_tuned`]); the [`BindFailure`] when it fails. The
-/// check socket is closed as soon as the `bind` returns: the workers open the real
-/// listening sockets. On a reload the replaced process's sockets are handed over with
-/// `SO_REUSEPORT` set, so the check bind on the same address only ever succeeds.
-fn prebind_tcp_one(
-    line: usize,
-    addr: SocketAddr,
-    sock: Option<&alcyon_config::ast::SocketTuning>,
-    p_backlog: u32,
-    p_maxconn: u32,
-    proxy_type: &'static str,
-    proxy: &str,
-) -> Option<BindFailure> {
-    let backlog = crate::listener::listener_backlog(sock.and_then(|s| s.backlog), p_backlog, sock.and_then(|s| s.maxconn).unwrap_or(0), p_maxconn);
-    let err = crate::listener::Listener::bind_tuned(
-        addr,
-        backlog,
-        0,
-        sock.unwrap_or(&alcyon_config::ast::SocketTuning::default()),
-    )
-    .err()?;
-    let why = err.to_string();
-    let why = why.split(" (os error").next().unwrap_or(&why);
-    Some(BindFailure {
-        line,
-        proxy_type,
-        proxy: proxy.to_string(),
-        proto: if addr.is_ipv4() { "tcpv4" } else { "tcpv6" },
-        // `sock_inet.c`: the address is printed without brackets, so an IPv6 listener
-        // ends `for [::1:port]`.
-        errmsg: format!("cannot bind socket ({why}) for [{}:{}]", addr.ip(), addr.port()),
-    })
-}
-
-/// Checks every TCP `bind` (IPv4 and IPv6) once before the worker threads start, so a
-/// failure is reported as `HAProxy`'s `protocol_bind_all` reports it -- one `[ALERT]`
-/// line per failed bind, **all** of them, before the last line -- instead of surfacing
-/// late in a worker. Each check performs the socket creation, options and `bind` a
-/// worker would ([`crate::listener::Listener::bind_tuned`]), closes the socket, and
-/// moves on to the next bind.
-///
-/// QUIC binds are pre-bound separately ([`prebind_quic`]); unix binds by
+/// Checks every TCP `bind` (IPv4 and IPv6) before the worker threads start, the way
+/// `HAProxy`'s `protocol_bind_all` does: every failure is collected and reported, before
+/// the last line, instead of surfacing late in a worker. The sockets are not kept: the
+/// workers bind their own (without listening) and listen once every worker has bound
+/// (T281). QUIC binds are pre-bound separately ([`prebind_quic`]); unix binds by
 /// [`prebind_unix`].
+///
+/// # Errors
+/// Returns the failures; does not fail.
 pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
     let mut failures = Vec::new();
     for (ptype, name, p_backlog, p_maxconn, binds) in proxy_binds(config) {
@@ -3596,8 +3561,19 @@ pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
             if b.quic || b.unix.is_some() {
                 continue;
             }
-            if let Some(f) = prebind_tcp_one(b.line, b.addr, b.sock.as_deref(), p_backlog, p_maxconn, ptype, name) {
-                failures.push(f);
+            let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), p_backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), p_maxconn);
+            let default_tuning = alcyon_config::ast::SocketTuning::default();
+            let tuning = b.sock.as_deref().unwrap_or(&default_tuning);
+            if let Err(e) = Listener::bind_tuned_no_listen(b.addr, backlog, 0, tuning) {
+                let why = e.to_string();
+                let why = why.split(" (os error").next().unwrap_or(&why);
+                failures.push(BindFailure {
+                    line: b.line,
+                    proxy_type: ptype,
+                    proxy: name.to_string(),
+                    proto: if b.addr.is_ipv4() { "tcpv4" } else { "tcpv6" },
+                    errmsg: format!("cannot bind socket ({why}) for [{}:{}]", b.addr.ip(), b.addr.port()),
+                });
             }
         }
     }
@@ -7768,6 +7744,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             any_log_profile,
             any_set_nice,
         };
+        // T281: every bind is listening before the engine is handed to the caller, so the
+        // first bind to accept implies every bind is listening.
+        engine.listen_all()?;
         Ok(engine)
     }
 
@@ -9681,7 +9660,19 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     ///
     /// # Errors
     /// Propagates polling errors.
+    /// T281: listens on every freshly bound listener. The sockets were bound without
+    /// `listen()` in `new_worker`; an adopted socket is already listening and is a
+    /// no-op. Called before the worker signals readiness, so a client that sees the
+    /// first bind accepts has already seen every bind listening.
+    pub fn listen_all(&mut self) -> io::Result<()> {
+        for l in &mut self.listeners {
+            l.listen()?;
+        }
+        Ok(())
+    }
+
     pub fn run_loop(&mut self) -> io::Result<()> {
+        // The barrier: once every worker has called listen(), the first bind accepts.
         // Whether the last stopping pass timed out genuinely idle with nothing to run.
         // HAProxy closes the idle front connections of a stopping process only when a thread
         // has nothing left to do (`run_poll_loop`, `src/haproxy.c:3093-3103`, wakes
