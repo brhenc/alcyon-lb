@@ -3467,15 +3467,13 @@ fn listeners_for(
     backlog: i32,
 ) -> io::Result<Vec<Listener>> {
     let mut out = Vec::new();
-    if out.is_empty() {
-        for fd in crate::handover::take_inherited(worker_id, addr) {
-            match Listener::adopt(fd, addr, proxy, tuning) {
-                Ok(mut l) => {
-                    l.backlog = backlog;
-                    out.push(l);
-                }
-                Err(e) => crate::stderr_line!("[WARNING] {e}; binding a fresh socket instead"),
+    for fd in crate::handover::take_inherited(worker_id, addr) {
+        match Listener::adopt(fd, addr, proxy, tuning) {
+            Ok(mut l) => {
+                l.backlog = backlog;
+                out.push(l);
             }
+            Err(e) => crate::stderr_line!("[WARNING] {e}; binding a fresh socket instead"),
         }
     }
     if out.is_empty() {
@@ -9656,14 +9654,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
     }
 
-    /// Runs the engine loop until `is_running` is set to false.
-    ///
-    /// # Errors
-    /// Propagates polling errors.
     /// T281: listens on every freshly bound listener. The sockets were bound without
     /// `listen()` in `new_worker`; an adopted socket is already listening and is a
     /// no-op. Called before the worker signals readiness, so a client that sees the
     /// first bind accepts has already seen every bind listening.
+    ///
+    /// # Errors
+    /// Propagates a `listen()` failure.
     pub fn listen_all(&mut self) -> io::Result<()> {
         for l in &mut self.listeners {
             l.listen()?;
@@ -9671,8 +9668,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         Ok(())
     }
 
+    /// Runs the engine loop until `is_running` is set to false.
+    ///
+    /// # Errors
+    /// Propagates polling errors.
     pub fn run_loop(&mut self) -> io::Result<()> {
-        // The barrier: once every worker has called listen(), the first bind accepts.
         // Whether the last stopping pass timed out genuinely idle with nothing to run.
         // HAProxy closes the idle front connections of a stopping process only when a thread
         // has nothing left to do (`run_poll_loop`, `src/haproxy.c:3093-3103`, wakes

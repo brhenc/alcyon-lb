@@ -119,10 +119,6 @@ pub fn expose(addr: SocketAddr, fd: BorrowedFd<'_>) -> io::Result<()> {
     expose_kind(Kind::Tcp, addr, fd)
 }
 
-/// Like [`expose`], but for a socket that is not listening yet (T281): the handover
-/// keeps a duplicate of the descriptor, and the reload adopts it as a listening socket
-/// (the first worker to adopt it listens).
-
 /// [`expose`] for a socket of any [`Kind`].
 ///
 /// # Errors
