@@ -619,6 +619,7 @@ impl FromIterator<Option<String>> for ServerDynCookies {
     }
 }
 
+#[cfg(test)]
 mod dyn_cookie_tests {
     use super::*;
 
@@ -727,6 +728,7 @@ mod dyn_cookie_tests {
     }
 }
 
+#[cfg(test)]
 mod name_tests {
     use super::*;
 
