@@ -185,6 +185,7 @@ mod cli_show_quic;
 mod cli_show_sess;
 mod cli_show_stat_end;
 mod cli_show_desc;
+mod cli_show_servers_conn;
 mod cli_show_typed_json;
 mod cli_show_ssl_cert;
 mod cli_full_buffer;
