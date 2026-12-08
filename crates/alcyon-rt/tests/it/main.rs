@@ -213,6 +213,7 @@ mod counters_per_thread;
 mod curl_parity;
 mod debug_converter;
 mod default_nbthread;
+mod defaults_inherit_implicit;
 mod defaults_rules;
 mod dgram_path;
 mod disable_l7_retry;

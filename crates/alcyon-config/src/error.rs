@@ -20,6 +20,9 @@ pub struct ConfigError {
     /// configuration and a text where `{at}` stands for `[file:line]`. When there are any,
     /// they are printed as they are, one per line, in place of `message`.
     pub alerts: Vec<(usize, String)>,
+    /// The line of the `defaults` section an inheritance error is about, when it is one.
+    /// The printer turns it into `<file>:<line>` in the message.
+    pub defaults_line: Option<usize>,
 }
 
 impl ConfigError {
@@ -31,6 +34,7 @@ impl ConfigError {
             col,
             message: message.into(),
             alerts: Vec::new(),
+            defaults_line: None,
         }
     }
 
@@ -38,7 +42,15 @@ impl ConfigError {
     #[must_use]
     pub fn alerts(alerts: Vec<(usize, String)>) -> Self {
         let (line, message) = alerts.first().cloned().unwrap_or_default();
-        Self { line, col: 1, message, alerts }
+        Self { line, col: 1, message, alerts, defaults_line: None }
+    }
+}
+
+impl ConfigError {
+    /// The error with its defaults-section line set.
+    pub fn with_defaults_line(mut self, line: usize) -> Self {
+        self.defaults_line = Some(line);
+        self
     }
 }
 
