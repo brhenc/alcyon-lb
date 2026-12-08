@@ -80,4 +80,4 @@
 80.PatternsFreed.1:MGPV:u64
 81.NbThreadGroups.1:CGSV:u32
 83.Worker_id.1:COSV:str
-
+84.FipsMode.1:SGPV:u32
