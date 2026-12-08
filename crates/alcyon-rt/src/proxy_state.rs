@@ -963,29 +963,14 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
         let part_missing = |fetch: &str| match r.directive.as_str() {
             "http-response" | "http-after-response" => crate::rule_exprs::request_part(fetch, false),
             // A `set-var-fmt`'s format is compiled against the checkpoint's flags
-            // (`parse_store` in `HAProxy`'s `vars.c`): the same matrix `Section::check`
-            // applies to the rule's bare expression (`rule_exprs::Section::check`).
-            "tcp-request" => {
-                let has_backend = r.section.has_backend();
-                match r.action.as_str() {
-                    "connection" => crate::rule_exprs::response_part(fetch)
-                        .or_else(|| crate::rule_exprs::server_part(fetch))
-                        .or_else(|| crate::rule_exprs::tcp_request_part(fetch))
-                        .or_else(|| if has_backend { None } else { crate::rule_exprs::backend_part(fetch) })
-                        .or_else(|| crate::rule_exprs::request_part(fetch, true))
-                        .or_else(|| crate::rule_exprs::client_side_connection_part(fetch)),
-                    "session" => crate::rule_exprs::response_part(fetch)
-                        .or_else(|| crate::rule_exprs::server_part(fetch))
-                        .or_else(|| crate::rule_exprs::tcp_request_part(fetch))
-                        .or_else(|| if has_backend { None } else { crate::rule_exprs::backend_part(fetch) })
-                        .or_else(|| crate::rule_exprs::request_part(fetch, true)),
-                    // `content`: the head is in, so the request fetches are admitted.
-                    _ => crate::rule_exprs::response_part(fetch)
-                        .or_else(|| crate::rule_exprs::server_part(fetch))
-                        .or_else(|| if has_backend { None } else { crate::rule_exprs::backend_part(fetch) }),
-                }
-            }
-            "tcp-response" => crate::rule_exprs::request_part(fetch, true),
+            // (`parse_store` in `HAProxy`'s `vars.c`): the matrix `Section::check` applies to
+            // the rule's bare expression.
+            "tcp-request" | "tcp-response" => crate::rule_exprs::checkpoint_part(
+                &format!("{} {}", r.directive, r.action),
+                "set-var-fmt",
+                fetch,
+                r.section.has_backend(),
+            ),
             _ if in_log && fetch == "hdr" => Some("HTTP request headers,HTTP response headers"),
             _ if in_log => crate::rule_exprs::request_part(fetch, false)
                 .filter(|p| p.ends_with("headers"))
