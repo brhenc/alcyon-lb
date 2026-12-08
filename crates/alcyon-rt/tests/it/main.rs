@@ -597,6 +597,7 @@ mod tcp_request_tracking;
 mod tcp_check_expect_status_code;
 mod tcp_conn_sc_actions;
 mod tcp_conn_set_var;
+mod set_var_fmt_avail;
 mod tcp_converters;
 mod tcp_response_close;
 mod tcp_response_reject;
