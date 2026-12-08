@@ -57,6 +57,10 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut defaults.max_keep_alive_queue, tokens, kw),
+        "rate-limit" => {
+            let inherited = defaults.rate_limit_sessions;
+            parse_rate_limit(&mut defaults.rate_limit_sessions, inherited, true, "", tokens, kw)
+        }
         "balance" => {
             let mut b = defaults.balance.unwrap_or(BalanceAlgorithm::RoundRobin);
             parse_balance(&mut b, &mut defaults.balance_uri, tokens, kw)?;

@@ -940,7 +940,7 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     let rate: u64 = proxy.stats.iter().map(|s| s.fe_sess_rate.rate()).sum();
     let rate_max = n.rate_max;
     r.set("rate", rate);
-    r.set("rate_lim", 0);
+    r.set("rate_lim", proxy.rate_limit_sessions);
     r.set("rate_max", rate_max);
     r.set("conn_rate", proxy.stats.iter().map(|s| s.fe_conn_rate.rate()).sum::<u64>());
     r.set("conn_rate_max", u64::from(c.conn_rate_max.load(std::sync::atomic::Ordering::Relaxed)));
@@ -1009,6 +1009,7 @@ pub(crate) fn write_listener_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     r.set("wrew", 0);
     r.set("eint", li.internal_errors.load(rel));
     r.set("proto", &l.proto);
+    r.set("rate_lim", proxy.rate_limit_sessions);
     let http = proxy.mode == alcyon_config::Mode::Http;
     r.default_untracked('L', http, "");
     r.emit(out, fmt, desc);
@@ -1667,6 +1668,7 @@ mod tests {
             http_reuse: alcyon_config::HttpReuse::default(),
             prefer_last_server: false,
             max_ka_queue: 0,
+            rate_limit_sessions: 0,
             abortonclose: true,
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),

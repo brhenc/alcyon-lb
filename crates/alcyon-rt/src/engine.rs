@@ -2269,6 +2269,10 @@ pub struct Proxy {
     /// server before the request is load-balanced instead. Stored as `n + 1`; `0` (`n = -1`) is no
     /// limit, `1` (`n = 0`) is never queue (T281).
     pub max_ka_queue: i32,
+    /// `rate-limit sessions <n>` (`fe_sps_lim`): the per-frontend session-rate ceiling in
+    /// sessions/second. `0` (the default) is no limit. Read on the accept path; written once at
+    /// load.
+    pub rate_limit_sessions: u32,
     /// Whether a client that leaves aborts its request at the server, in the queue or while
     /// connecting (`option abortonclose`, on for HTTP unless `no option abortonclose`). A
     /// backend's: the stream's backend decides, as `proxy_abrt_close(s->be)`.
@@ -6304,6 +6308,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         http_reuse: listen.http_reuse.unwrap_or_default(),
         prefer_last_server: listen.prefer_last_server,
         max_ka_queue: listen.max_keep_alive_queue.unwrap_or(0),
+        rate_limit_sessions: listen.rate_limit_sessions.unwrap_or(0),
         abortonclose: listen.abortonclose.unwrap_or(true),
         h1_adjust: listen.h1_adjust,
         h1_case: Arc::default(),
@@ -6522,6 +6527,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         http_reuse: alcyon_config::HttpReuse::default(),
         prefer_last_server: false,
         max_ka_queue: 0,
+        rate_limit_sessions: fe.rate_limit_sessions.unwrap_or(0),
         abortonclose: true,
         h1_adjust: fe.h1_adjust,
         h1_case: Arc::default(),
@@ -6706,6 +6712,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         http_reuse: be.http_reuse.unwrap_or_default(),
         prefer_last_server: be.prefer_last_server,
         max_ka_queue: be.max_keep_alive_queue.unwrap_or(0),
+        rate_limit_sessions: 0,
         abortonclose: be.abortonclose.unwrap_or(true),
         h1_adjust: be.h1_adjust,
         h1_case: Arc::default(),
@@ -9281,6 +9288,22 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 None => {}
             }
         }
+        // `rate-limit sessions <n>` (src/listener.c, `limit_proxy`): the frontend's own
+        // per-second session ceiling. Reaching it stops this listener; the connections wait
+        // in the backlog and the poll timeout stays short while this worker is rate-paused,
+        // so the listener is re-armed when the trailing second's rate falls back under the
+        // limit. With no limit set (the default) `rate_limit_sessions` is 0 and this is one
+        // load.
+        let sps_lim = self.proxies[proxy_idx].rate_limit_sessions;
+        if sps_lim > 0 {
+            let rate = self.proxies[proxy_idx].counters().fe_sess_rate.rate();
+            if rate >= u64::from(sps_lim) {
+                self.pause_listener_for_rate(l_idx);
+                return;
+            }
+            let room = u64::from(sps_lim) - rate;
+            left = left.min(room.min(u32::MAX as u64) as u32);
+        }
         while left > 0 && self.listeners[l_idx].try_take() {
             left -= 1;
             if !crate::globalconn::try_acquire() {
@@ -9386,6 +9409,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 continue;
             }
             if crate::globalconn::full() || l.is_full() || matches!(Self::rate_limit_room(l.tls.is_some()), Some(0)) {
+                any = true;
+                continue;
+            }
+            // `rate-limit sessions <n>` (src/listener.c, `limit_proxy`): keep the listener
+            // stopped while the frontend's own trailing-second rate is still at the limit.
+            let sps_lim = self.proxies[l.proxy as usize].rate_limit_sessions;
+            if sps_lim > 0 && self.proxies[l.proxy as usize].counters().fe_sess_rate.rate() >= u64::from(sps_lim) {
                 any = true;
                 continue;
             }

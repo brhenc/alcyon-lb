@@ -156,6 +156,8 @@ pub(crate) fn parse_listen_header(
         checkcache: defaults.is_some_and(|d| d.checkcache),
         prefer_last_server: defaults.is_some_and(|d| d.prefer_last_server),
         max_keep_alive_queue: defaults.and_then(|d| d.max_keep_alive_queue),
+        rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
+        inherited_rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
@@ -253,6 +255,8 @@ pub(crate) fn parse_frontend_header(
         clitimeout: timeouts.client,
         timeouts,
         maxconn: defaults.and_then(|d| d.maxconn).unwrap_or(0),
+        rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
+        inherited_rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         backlog: defaults.and_then(|d| d.backlog).unwrap_or(0),
         default_backend: defaults.and_then(|d| d.default_backend.clone()),
         use_backends: Vec::new(),
@@ -442,6 +446,8 @@ fn backend_from_parts(
         http_reuse: defaults.and_then(|d| d.http_reuse),
         prefer_last_server: defaults.is_some_and(|d| d.prefer_last_server),
         max_keep_alive_queue: defaults.and_then(|d| d.max_keep_alive_queue),
+        rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
+        inherited_rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         hash_type: defaults.and_then(|d| d.hash_type),
         hash_preserve_affinity: defaults.and_then(|d| d.hash_preserve_affinity),
         hash_balance_factor: defaults.map_or(0, |d| d.hash_balance_factor),
@@ -538,6 +544,10 @@ pub(crate) fn parse_listen_directive(
         "timeout" => parse_timeout_directive(&mut proxy.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => parse_retries(&mut proxy.retries, tokens, kw),
         "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut proxy.max_keep_alive_queue, tokens, kw),
+        "rate-limit" => {
+            let inherited = proxy.inherited_rate_limit_sessions;
+            parse_rate_limit(&mut proxy.rate_limit_sessions, inherited, true, &proxy.name, tokens, kw)
+        }
         "load-server-state-from-file" => {
             proxy.load_server_state = super::server_state::parse_load(tokens, kw)?;
             Ok(())
@@ -752,6 +762,10 @@ pub(crate) fn parse_frontend_directive(
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "bind" => parse_frontend_bind(fe, tokens, kw, prefix),
+        "rate-limit" => {
+            let inherited = fe.inherited_rate_limit_sessions;
+            parse_rate_limit(&mut fe.rate_limit_sessions, inherited, true, &fe.name, tokens, kw)
+        }
         // `HAProxy` checks the line, warns, and runs without it: persistence is the
         // backend's (`warnifnotcap(curproxy, PR_CAP_BE, ...)`).
         "cookie" => {
@@ -1002,6 +1016,10 @@ pub(crate) fn parse_backend_directive(
         "timeout" => parse_timeout_directive(&mut be.timeouts, tokens, kw, &TimeoutCap::Backend(&be.name)),
         "retries" => parse_retries(&mut be.retries, tokens, kw),
         "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut be.max_keep_alive_queue, tokens, kw),
+        "rate-limit" => {
+            let inherited = be.inherited_rate_limit_sessions;
+            parse_rate_limit(&mut be.rate_limit_sessions, inherited, false, &be.name, tokens, kw)
+        }
         "load-server-state-from-file" => {
             be.load_server_state = super::server_state::parse_load(tokens, kw)?;
             Ok(())
@@ -2210,6 +2228,84 @@ pub(crate) fn parse_max_keep_alive_queue(max_ka_queue: &mut Option<i32>, tokens:
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let v = v.min(i64::MAX) as i32;
     *max_ka_queue = Some(v.saturating_add(1));
+    Ok(())
+}
+
+/// `rate-limit sessions <n>` (`src/proxy.c` `proxy_parse_rate_limit`): the per-frontend
+/// session-rate ceiling. `0` disables the limit. The backend-only warning runs before the
+/// duplicate-override warning; a backend's `rate-limit` is accepted with a warning and
+/// ignored.
+pub(crate) fn parse_rate_limit(
+    current: &mut Option<u32>,
+    defaults_value: Option<u32>,
+    has_frontend_capability: bool,
+    proxy_name: &str,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    let sub = tokens.get(1).map(|t| t.text.as_str()).unwrap_or("");
+    if sub != "sessions" {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'rate-limit' only supports 'sessions' (got '{sub}')"),
+        ));
+    }
+    let Some(value_token) = tokens.get(2).filter(|t| !t.text.is_empty()) else {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            "'rate-limit sessions' expects expects an integer value (in sessions/second)".to_string(),
+        ));
+    };
+    // `strtoul(args[2], &res, 0)`: an optional sign, then `0x`/`0X` for hex, a leading `0` for
+    // octal, decimal otherwise. The first character the base does not take is the one the
+    // error names.
+    let text = &value_token.text;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let neg = match bytes.first() {
+        Some(b'-') => { i = 1; true }
+        Some(b'+') => { i = 1; false }
+        _ => false,
+    };
+    let radix = if bytes.get(i) == Some(&b'0') && matches!(bytes.get(i + 1), Some(b'x' | b'X')) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        i += 2;
+        16
+    } else if bytes.get(i) == Some(&b'0') {
+        8
+    } else {
+        10
+    };
+    let mut v: u64 = 0;
+    for c in text[i..].chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'rate-limit sessions' : unexpected character '{c}' in integer value '{text}'"),
+            ));
+        };
+        v = v.wrapping_mul(u64::from(radix)).wrapping_add(u64::from(d));
+    }
+    // `strtoul` keeps the low 32 bits; a negative value is the negation modulo 2^32.
+    #[allow(clippy::cast_possible_truncation)]
+    let val = if neg { 0u32.wrapping_sub(v as u32) } else { v as u32 };
+
+    if !has_frontend_capability {
+        warn::push(
+            kw.line,
+            WarnStyle::Spaced,
+            &format!("rate-limit sessions will be ignored because backend '{proxy_name}' has no frontend capability"),
+        );
+    } else if current.unwrap_or(0) != defaults_value.unwrap_or(0) {
+        warn::push(
+            kw.line,
+            WarnStyle::Spaced,
+            "overwriting rate-limit sessions which was already specified",
+        );
+    }
+    *current = Some(val);
     Ok(())
 }
 

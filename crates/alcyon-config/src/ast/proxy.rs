@@ -150,6 +150,8 @@ pub struct DefaultsSection {
     pub prefer_last_server: bool,
     /// `max-keep-alive-queue <n>` in `defaults`; `None` is not set (no limit).
     pub max_keep_alive_queue: Option<i32>,
+    /// `rate-limit sessions <n>` in `defaults`; `None` is not set (no limit).
+    pub rate_limit_sessions: Option<u32>,
     /// Default hashing method for hash-based balancing algorithms (`hash-type`).
     pub hash_type: Option<HashType>,
     /// Default affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
@@ -759,6 +761,11 @@ pub struct ListenSection {
     pub prefer_last_server: bool,
     /// `max-keep-alive-queue <n>`: see [`BackendSection::max_keep_alive_queue`].
     pub max_keep_alive_queue: Option<i32>,
+    /// `rate-limit sessions <n>`; `None` is not set (no limit).
+    pub rate_limit_sessions: Option<u32>,
+    /// The `rate-limit sessions` value this section inherited from its `defaults` (or `None`).
+    /// Carried only for the duplicate-override warning; not read by the data path.
+    pub inherited_rate_limit_sessions: Option<u32>,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
     /// `option socket-stats`: the listeners of the section that sets it count for themselves
@@ -1051,6 +1058,8 @@ impl Default for ListenSection {
             checkcache: false,
             prefer_last_server: false,
             max_keep_alive_queue: None,
+            rate_limit_sessions: None,
+            inherited_rate_limit_sessions: None,
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,
@@ -1257,6 +1266,11 @@ pub struct FrontendSection {
     pub clitcpka_idle: u32,
     /// `clitcpka-intvl <t>`: the interval between keepalive probes, in seconds.
     pub clitcpka_intvl: u32,
+    /// `rate-limit sessions <n>`; `None` is not set (no limit).
+    pub rate_limit_sessions: Option<u32>,
+    /// The `rate-limit sessions` value this section inherited from its `defaults` (or `None`).
+    /// Carried only for the duplicate-override warning; not read by the data path.
+    pub inherited_rate_limit_sessions: Option<u32>,
 }
 
 impl Default for FrontendSection {
@@ -1326,6 +1340,8 @@ impl Default for FrontendSection {
             clitcpka_cnt: 0,
             clitcpka_idle: 0,
             clitcpka_intvl: 0,
+            rate_limit_sessions: None,
+            inherited_rate_limit_sessions: None,
         }
     }
 }
@@ -1475,6 +1491,11 @@ pub struct BackendSection {
     /// be queued on the last server before `HAProxy` gives up on it and load-balances instead.
     /// The user-facing value (`-1` is no limit); `None` is not set (no limit).
     pub max_keep_alive_queue: Option<i32>,
+    /// `rate-limit sessions <n>`; `None` is not set (no limit).
+    pub rate_limit_sessions: Option<u32>,
+    /// The `rate-limit sessions` value this section inherited from its `defaults` (or `None`).
+    /// Carried only for the duplicate-override warning; not read by the data path.
+    pub inherited_rate_limit_sessions: Option<u32>,
     /// Hashing method for hash-based balancing algorithms (`hash-type`).
     pub hash_type: Option<HashType>,
     /// Affinity-preservation mode for hash-based algorithms (`hash-preserve-affinity`).
@@ -1583,6 +1604,8 @@ impl Default for BackendSection {
             http_reuse: None,
             prefer_last_server: false,
             max_keep_alive_queue: None,
+            rate_limit_sessions: None,
+            inherited_rate_limit_sessions: None,
             hash_type: None,
             hash_preserve_affinity: None,
             hash_balance_factor: 0,
