@@ -1290,7 +1290,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        guid: None,
     };
+    let mut guid_prefix: Option<String> = None;
     let prefix = format!("'bind {}' in section '{section}'", tokens[1].text);
     let arg = |i: usize, what: &str| -> Result<&Token, ConfigError> {
         tokens.get(i + 1).filter(|t| !t.text.is_empty()).ok_or_else(|| {
@@ -1386,6 +1388,15 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             }
             "name" => {
                 bind.name = Some(arg(i, "missing name")?.text.clone());
+                i += 1;
+            }
+            // `bind_parse_guid_prefix`: the keyword takes the prefix as its argument and
+            // stores it; the per-listener GUID is generated once the listeners are known
+            // (`bind_generate_guid`), and its format is checked then, on the generated
+            // `<prefix>-<n>`, exactly as `HAProxy` does.
+            "guid-prefix" => {
+                let a = arg(i, "expects an argument")?;
+                guid_prefix = Some(a.text.clone());
                 i += 1;
             }
             "id" => {
@@ -1611,26 +1622,51 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
     // proxy's `binds` by the caller, so `listener_ids` (`alcyon_config::ast`) numbers them one
     // after the other and the next `bind` line goes on from the last of these.
     let mut binds = Vec::new();
+    let mut idx = 0usize;
     for el in &elements {
         let mut b = bind.clone();
         b.addr = el.addr;
         b.quic = el.quic;
         b.unix = el.unix.as_ref().map(|p| Box::new(p.clone()));
         match el.port_end {
-            None => binds.push(b),
+            None => {
+                assign_guid(&mut b, guid_prefix.as_deref(), idx, kw)?;
+                binds.push(b);
+                idx += 1;
+            }
             Some(end) => {
                 let start = el.addr.port();
+                assign_guid(&mut b, guid_prefix.as_deref(), idx, kw)?;
                 binds.push(b);
+                idx += 1;
                 let first = binds.len() - 1;
                 for port in (start + 1)..=end {
                     let mut one = binds[first].clone();
                     one.addr.set_port(port);
+                    assign_guid(&mut one, guid_prefix.as_deref(), idx, kw)?;
                     binds.push(one);
+                    idx += 1;
                 }
             }
         }
     }
     Ok(binds)
+}
+
+/// `bind_generate_guid`: `<prefix>-<idx>`, checked for format exactly as `HAProxy` checks
+/// the generated GUID (`guid_is_valid_fmt`), and stored on the listener.
+fn assign_guid(bind: &mut BindConfig, prefix: Option<&str>, idx: usize, kw: &Token) -> Result<(), ConfigError> {
+    let Some(prefix) = prefix else { return Ok(()) };
+    let uid = format!("{prefix}-{idx}");
+    validate_guid_fmt(&uid).map_err(|e| {
+        ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("error on GUID generation : {e}. You may fix it by adjusting guid-prefix."),
+        )
+    })?;
+    bind.guid = Some(uid.into_boxed_str());
+    Ok(())
 }
 
 /// `bind_parse_id`: a listener id may be given once in a proxy.

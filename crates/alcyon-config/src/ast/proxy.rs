@@ -568,6 +568,10 @@ pub struct BindConfig {
     /// `ssl-load-extra-del-ext` (global): remove the `.crt` extension before looking for
     /// `<crt>.key`. `None` when the global section did not set it.
     pub ssl_load_extra_del_ext: Option<bool>,
+    /// `guid-prefix <p>` on the `bind` line: this listener's GUID, `<p>-<n>` where `<n>` is
+    /// the listener's position on the line (one per address, so `bind a,b` has two). `None`
+    /// when the line sets no prefix. Built once at parse time; the stats file writes it.
+    pub guid: Option<Box<str>>,
 }
 
 impl BindConfig {

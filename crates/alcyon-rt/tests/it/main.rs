@@ -124,6 +124,7 @@ mod server_socks4;
 mod server_cc_tcp_ut;
 mod server_state_log;
 mod stats_file;
+mod guid_prefix;
 mod source_addr;
 mod check_reply_buffer_bound;
 mod check_rules;

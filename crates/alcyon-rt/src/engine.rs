@@ -6105,6 +6105,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 alpn: vec![],
                 proto: None,
                 accept_proxy: frontend.accept_proxy,
+                guid: None,
                 accept_proxy_v2: frontend.accept_proxy_v2,
                 accept_netscaler_cip: None,
                 name: None,
@@ -6151,7 +6152,7 @@ fn socket_stats_rows(socket_stats: bool, binds: &[alcyon_config::ast::BindConfig
             } else {
                 (b.addr.to_string(), "tcpv6".to_string())
             };
-            crate::statcnt::LiRow { luid, name: b.name.clone().unwrap_or_else(|| format!("sock-{luid}")), addr, proto, counters: Default::default() }
+            crate::statcnt::LiRow { luid, guid: b.guid.clone(), name: b.name.clone().unwrap_or_else(|| format!("sock-{luid}")), addr, proto, counters: Default::default() }
         })
         .collect();
     Some(rows.into())
@@ -7486,6 +7487,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     unix_gid: None,
                     ssl_load_extra_files: None,
                     ssl_load_extra_del_ext: None,
+                    guid: None,
                 }]
             } else {
                 listen.binds.clone()
