@@ -1719,7 +1719,7 @@ pub(crate) fn parse_mode(mode: &mut Mode, tokens: &[Token], kw: &Token) -> Resul
 
 /// `cookie <name> [options]`, as `cfg_parse_listen` reads it: every option HAProxy has,
 /// checked as HAProxy checks them, and the line replaces any earlier one whole (the
-/// defaults' included). `dynamic` is refused: Alcyon has no `dynamic-cookie-key`.
+/// defaults' included).
 pub(crate) fn parse_cookie(
     cookie: &mut Option<CookieConfig>,
     tokens: &[Token],
@@ -1787,9 +1787,7 @@ pub(crate) fn parse_cookie(
                 i += 1;
             }
             "dynamic" => {
-                return fail(
-                    "'cookie ... dynamic' is not implemented: Alcyon has no 'dynamic-cookie-key', and a server without a 'cookie' value would get no cookie.".to_string(),
-                )
+                ck.dynamic = true;
             }
             "attr" => {
                 let Some(v) = arg else {

@@ -2210,6 +2210,12 @@ pub struct Proxy {
     /// The `cookie` line (`ck_opts`, `cookie_*`): persistence by a cookie. Only a backend
     /// (or a `listen`) has one.
     pub cookie: Option<alcyon_config::CookieConfig>,
+    /// `dynamic-cookie-key`: the secret the dynamic cookie values are computed from.
+    /// Shared by every worker clone; changed only by the CLI's `set dynamic-cookie-key`.
+    pub dynamic_cookie_key: Arc<std::sync::RwLock<Option<Box<str>>>>,
+    /// `cookie ... dynamic`: whether the dynamic cookie is computed at all. Shared by every
+    /// worker clone; changed only by the CLI's `enable|disable dynamic-cookie`.
+    pub dynamic_cookie_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub cliexp: Vec<alcyon_proto::CompiledExp>,
     pub srvexp: Vec<alcyon_proto::CompiledExp>,
     pub next_server_idx: Arc<AtomicUsize>,
@@ -6264,9 +6270,11 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         maxconn: effective_fe_maxconn(listen.maxconn).into(),
         dispatch: listen.dispatch,
         cookie: listen.cookie.clone(),
+        dynamic_cookie_key: std::sync::Arc::new(std::sync::RwLock::new(listen.dynamic_cookie_key.clone())),
+        dynamic_cookie_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(listen.cookie.as_ref().map(|c| c.dynamic).unwrap_or(false))),
         cliexp,
         srvexp,
-        srv: ServerArrays::build(&listen.servers, &listen.server_extras, listen.timeouts.check, fullconn),
+        srv: ServerArrays::build(&listen.servers, &listen.server_extras, listen.timeouts.check, fullconn, listen.dynamic_cookie_key.as_deref(), listen.cookie.as_ref().map(|c| c.dynamic).unwrap_or(false)),
         next_server_idx: Arc::new(AtomicUsize::new(0)),
         // `be-unpublished` (T637 DYNUSEBE): the flag the `publish backend` command clears.
         unpublished: SharedFlag::new(listen.be_unpublished),
@@ -6484,6 +6492,8 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         maxconn: effective_fe_maxconn(fe.maxconn).into(),
         dispatch: None,
         cookie: None,
+        dynamic_cookie_key: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        dynamic_cookie_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cliexp,
         srvexp: Vec::new(),
         srv: ServerArrays::default(),
@@ -6666,9 +6676,11 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         maxconn: 2000.into(),
         dispatch: be.dispatch,
         cookie: be.cookie.clone(),
+        dynamic_cookie_key: std::sync::Arc::new(std::sync::RwLock::new(be.dynamic_cookie_key.clone())),
+        dynamic_cookie_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(be.cookie.as_ref().map(|c| c.dynamic).unwrap_or(false))),
         cliexp: Vec::new(),
         srvexp,
-        srv: ServerArrays::build(&be.servers, &be.server_extras, be.timeouts.check, fullconn),
+        srv: ServerArrays::build(&be.servers, &be.server_extras, be.timeouts.check, fullconn, be.dynamic_cookie_key.as_deref(), be.cookie.as_ref().map(|c| c.dynamic).unwrap_or(false)),
         next_server_idx: Arc::new(AtomicUsize::new(0)),
         // `be-unpublished` (T637 DYNUSEBE): the flag the `publish backend` command clears.
         unpublished: SharedFlag::new(be.be_unpublished),

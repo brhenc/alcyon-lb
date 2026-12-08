@@ -121,6 +121,7 @@ pub(crate) fn parse_listen_header(
         retries: defaults.and_then(|d| d.retries).unwrap_or(3),
         load_server_state: defaults.and_then(|d| d.load_server_state).unwrap_or_default(),
         server_state_file_name: None,
+        dynamic_cookie_key: None,
         retry_on: defaults.and_then(|d| d.retry_on).unwrap_or(crate::ast::RE_CONN_FAILED),
         redisp: defaults.map_or(false, |d| d.redisp),
         redisp_after: defaults.map_or(-1, |d| if d.redisp { d.redisp_after } else { -1 }),
@@ -419,6 +420,7 @@ fn backend_from_parts(
         retries: defaults.and_then(|d| d.retries).unwrap_or(3),
         load_server_state: defaults.and_then(|d| d.load_server_state).unwrap_or_default(),
         server_state_file_name: None,
+        dynamic_cookie_key: None,
         retry_on: defaults.and_then(|d| d.retry_on).unwrap_or(crate::ast::RE_CONN_FAILED),
         redisp: defaults.map_or(false, |d| d.redisp),
         redisp_after: defaults.map_or(-1, |d| if d.redisp { d.redisp_after } else { -1 }),
@@ -544,6 +546,13 @@ pub(crate) fn parse_listen_directive(
         }
         "server-state-file-name" => {
             proxy.server_state_file_name = Some(super::server_state::parse_file_name(tokens, &proxy.name)?);
+            Ok(())
+        }
+        "dynamic-cookie-key" => {
+            let Some(v) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'dynamic-cookie-key' expects <secret_key> as argument.")));
+            };
+            proxy.dynamic_cookie_key = Some(v.text.clone().into_boxed_str());
             Ok(())
         }
         "retry-on" => super::parse_retry_on(&mut proxy.retry_on, tokens, kw),
@@ -757,6 +766,15 @@ pub(crate) fn parse_frontend_directive(
         "cookie" => {
             parse_cookie(&mut None, tokens, kw)?;
             warn::push(kw.line, WarnStyle::Spaced, &format!("'cookie' ignored because frontend '{}' has no backend capability.", fe.name));
+            Ok(())
+        }
+        // `HAProxy` checks the line, warns, and runs without it (`warnifnotcap(curpx, PR_CAP_BE, ...)`).
+        "dynamic-cookie-key" => {
+            let Some(v) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'dynamic-cookie-key' expects <secret_key> as argument.")));
+            };
+            let _ = v;
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'dynamic-cookie-key' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
         // `HAProxy` checks the line, warns, and runs without it: persistence is the
@@ -1008,6 +1026,13 @@ pub(crate) fn parse_backend_directive(
         }
         "server-state-file-name" => {
             be.server_state_file_name = Some(super::server_state::parse_file_name(tokens, &be.name)?);
+            Ok(())
+        }
+        "dynamic-cookie-key" => {
+            let Some(v) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'dynamic-cookie-key' expects <secret_key> as argument.")));
+            };
+            be.dynamic_cookie_key = Some(v.text.clone().into_boxed_str());
             Ok(())
         }
         "retry-on" => super::parse_retry_on(&mut be.retry_on, tokens, kw),
