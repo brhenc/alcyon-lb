@@ -574,6 +574,13 @@ struct TableDump {
     header: bool,
 }
 
+impl TableDump {
+    /// A dump from the first proxy's table.
+    fn new(target: Option<String>, filter: Vec<(String, String, u64)>, key: Option<alcyon_stick_table::entry::StickKey>, dump_entries: bool) -> Self {
+        Self { target, filter, key, dump_entries, proxy: 0, slot: 0, header: false }
+    }
+}
+
 /// The way a `show table` key lookup fails, so `show_table_key` can answer the two different
 /// messages (`Invalid key` vs the note for binary tables).
 enum ShowKeyError {
@@ -2692,21 +2699,11 @@ impl CliApplet {
 
         // No name: `show table` dumps every table. `HAProxy` returns before dispatching on the
         // action for the show action, so the (absent) action is ignored here.
-        if table_name.is_none() {
-            self.table_dump = Some(TableDump {
-                target: None,
-                filter: Vec::new(),
-                key: None,
-                dump_entries: self.level >= CliLevel::Operator,
-                proxy: 0,
-                slot: 0,
-                header: false,
-            });
+        let Some(table_name) = table_name else {
+            self.table_dump = Some(TableDump::new(None, Vec::new(), None, self.level >= CliLevel::Operator));
             return;
-        }
-
+        };
         // A named table must exist (T149); the table drives the key and filter checks below.
-        let table_name = table_name.unwrap();
         let table = match ctx.proxies.iter().find_map(|p| {
             p.stick_table
                 .as_ref()
@@ -2732,29 +2729,13 @@ impl CliApplet {
                         return;
                     }
                 };
-                self.table_dump = Some(TableDump {
-                    target: Some(table.config().name.to_string()),
-                    filter: filters,
-                    key: None,
-                    dump_entries: self.level >= CliLevel::Operator,
-                    proxy: 0,
-                    slot: 0,
-                    header: false,
-                });
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), filters, None, self.level >= CliLevel::Operator));
             }
             Some(_) => {
                 self.finish_msg("Optional argument only supports \"data.<store_data_type>\" <operator> <value> or key <key> or ptr <ptr>");
             }
             None => {
-                self.table_dump = Some(TableDump {
-                    target: Some(table.config().name.to_string()),
-                    filter: Vec::new(),
-                    key: None,
-                    dump_entries: self.level >= CliLevel::Operator,
-                    proxy: 0,
-                    slot: 0,
-                    header: false,
-                });
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), None, self.level >= CliLevel::Operator));
             }
         }
     }
@@ -2795,15 +2776,7 @@ impl CliApplet {
                     return;
                 }
                 // One entry: the dump streams it with the `key` filter.
-                self.table_dump = Some(TableDump {
-                    target: Some(table.config().name.to_string()),
-                    filter: Vec::new(),
-                    key: Some(key),
-                    dump_entries: true,
-                    proxy: 0,
-                    slot: 0,
-                    header: false,
-                });
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), Some(key), true));
             }
             Ok(None) | Err(_) => self.finish_msg(""),
         }
@@ -2909,29 +2882,9 @@ impl CliApplet {
                     .map(|a| StickKey::Ip(a.into()))
                     .ok_or(ShowKeyError::Invalid)
             }
-            alcyon_stick_table::table::KeyType::Integer => {
-                // `atoi`-like (`sample_convert` for the integer type): the leading integer is
-                // parsed and the rest of the string is ignored (`"42xyz"` -> 42; `"abc"` -> 0).
-                let bytes = key.as_bytes();
-                let mut i = 0;
-                let mut neg = false;
-                if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
-                    neg = bytes[i] == b'-';
-                    i += 1;
-                }
-                let mut n = 0u64;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    n = n.saturating_mul(10).saturating_add((bytes[i] - b'0') as u64);
-                    i += 1;
-                }
-                let value = if neg && n != 0 {
-                    // `atoi("-5")` is -5; as a u64 key that is the two's-complement wrap.
-                    u64::MAX - n + 1
-                } else {
-                    n
-                };
-                Ok(StickKey::Integer(value))
-            }
+            // `atoi` (`sample_convert` for the integer type): the leading integer, the rest of
+            // the string ignored (`"42xyz"` -> 42, `"abc"` -> 0); a negative one wraps.
+            alcyon_stick_table::table::KeyType::Integer => Ok(StickKey::Integer(atoi(key).cast_unsigned())),
             alcyon_stick_table::table::KeyType::String => Ok(StickKey::String(key.to_string())),
             alcyon_stick_table::table::KeyType::Binary => Err(ShowKeyError::Binary),
         }
