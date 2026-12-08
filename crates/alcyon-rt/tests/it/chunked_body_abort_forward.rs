@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+//
 // Regression test for a race in the unbuffered HTTP path: when the client abandons a
 // chunked request body (sends a half of it, then half-closes), the server's response must
 // not be forwarded to the client (`HAProxy`'s `return_cli_abort`: nothing more goes to a
