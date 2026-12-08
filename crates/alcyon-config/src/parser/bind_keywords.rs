@@ -133,7 +133,6 @@ pub(crate) fn is_bind_keyword(word: &str) -> bool {
 
 pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("expose-fd", 1),
-    refuse!("guid-prefix", 1),
     refuse!("idle-ping", 1),
     refuse!("label", 1),
     refuse!("level", 1),

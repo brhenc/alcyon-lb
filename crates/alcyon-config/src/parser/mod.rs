@@ -2587,7 +2587,9 @@ fn validate_guids(
 ) -> Result<(), ConfigError> {
     let any = listens.iter().any(|l| l.guid.is_some() || !l.server_extras.guid.is_empty())
         || frontends.iter().any(|f| f.guid.is_some())
-        || backends.iter().any(|b| b.guid.is_some() || !b.server_extras.guid.is_empty());
+        || backends.iter().any(|b| b.guid.is_some() || !b.server_extras.guid.is_empty())
+        || listens.iter().any(|l| l.binds.iter().any(|b| b.guid.is_some()))
+        || frontends.iter().any(|f| f.binds.iter().any(|b| b.guid.is_some()));
     if !any {
         return Ok(());
     }
@@ -2624,6 +2626,43 @@ fn validate_guids(
             }
         }
     }
+    // Listener GUIDs are generated last (`bind_generate_guid` runs at proxy setup), so
+    // they collide with anything inserted above and report the other object.
+    let file = crate::env::file();
+    for l in listens {
+        for b in &l.binds {
+            if let Some(ref g) = b.guid {
+                insert_listener(&mut seen, g, &l.name, &file, b.line)?;
+            }
+        }
+    }
+    for f in frontends {
+        for b in &f.binds {
+            if let Some(ref g) = b.guid {
+                insert_listener(&mut seen, g, &f.name, &file, b.line)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `guid_insert` for a listener GUID: the same tree, the same message, and the same
+/// description (`listener <frontend> (<file>:<line>)`) the oracle prints.
+fn insert_listener<'a>(
+    seen: &mut std::collections::BTreeMap<&'a str, String>,
+    guid: &'a str,
+    proxy_name: &str,
+    file: &str,
+    line: usize,
+) -> Result<(), ConfigError> {
+    if let Some(prev) = seen.get(guid) {
+        return Err(ConfigError::new(
+            line,
+            1,
+            format!("error on GUID generation : duplicate entry with {prev}. You may fix it by adjusting guid-prefix."),
+        ));
+    }
+    seen.insert(guid, format!("listener {proxy_name} ({file}:{line})"));
     Ok(())
 }
 

@@ -558,7 +558,7 @@ fn frontend_quic_bind_defaults_its_alpn_to_h3() {
 fn bind_keywords_that_would_be_dropped_are_refused() {
     for kw in [
         "process 1", "thread 1", "nbconn 1", "nice 5", "shards 2",
-        "idle-ping 1s", "label foo", "guid-prefix g",
+        "idle-ping 1s", "label foo",
     ] {
         let name = kw.split(' ').next().unwrap();
         for f in [in_listen, in_frontend] {

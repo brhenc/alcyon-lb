@@ -63,6 +63,8 @@ enum Target {
     Proxy(usize),
     /// Server `slot` of proxy `i`.
     Server(usize, usize),
+    /// Listener `idx` (of `li_rows`) of proxy `i`.
+    Listener(usize, usize),
 }
 
 /// Preload the counters listed in the global `stats-file` into the proxies' counters.
@@ -99,6 +101,13 @@ pub fn apply(config: &Config, proxies: &mut [Proxy]) {
         }
         for (slot, g) in p.ids.srv.guids() {
             guids.insert(g.to_string(), Target::Server(i, *slot as usize));
+        }
+        if let Some(rows) = p.ids.li_rows.as_deref() {
+            for (idx, row) in rows.iter().enumerate() {
+                if let Some(g) = &row.guid {
+                    guids.insert(g.to_string(), Target::Listener(i, idx));
+                }
+            }
         }
     }
 
@@ -261,8 +270,50 @@ fn parse_stat_line(
             }
             load_server_counts(&proxies[i], slot, cols, &values);
         }
+        Target::Listener(i, idx) => {
+            // A listener in a non-`#fe` section is ignored with a warning.
+            if domain != Domain::Fe {
+                return true;
+            }
+            load_listener_counts(&proxies[i], idx, cols, &values);
+        }
     }
     false
+}
+
+/// Load the matched counters of a listener's row. The listener's `stot` is derived from
+/// `cum_conn` (minus failed handshakes and denied connections, see `stats.rs`), so it is
+/// preloaded into `cum_conn`; `bin`/`bout` land in `req_in`/`res_in`. Columns the listener
+/// does not track (the `hrsp_*` and `req_tot`) are skipped, as `HAProxy` does with
+/// counters it does not keep.
+fn load_listener_counts(p: &Proxy, idx: usize, cols: &[Option<&str>], values: &[&str]) {
+    let Some(rows) = p.ids.li_rows.as_deref() else { return };
+    let Some(row) = rows.get(idx) else { return };
+    let li = &row.counters;
+    for (i, value) in values.iter().enumerate() {
+        let Some(col) = cols.get(i).and_then(|c| *c) else { continue };
+        if value.is_empty() {
+            continue;
+        }
+        if col == "stot" {
+            if let Ok(v) = value.parse::<u64>() {
+                li.cum_conn.store(v, Ordering::Relaxed);
+            }
+            continue;
+        }
+        if col == "bin" {
+            if let Ok(v) = value.parse::<u64>() {
+                li.req_in.store(v, Ordering::Relaxed);
+            }
+            continue;
+        }
+        if col == "bout" {
+            if let Ok(v) = value.parse::<u64>() {
+                li.res_in.store(v, Ordering::Relaxed);
+            }
+            continue;
+        }
+    }
 }
 
 /// Whether `guid` is a valid guid name (mirrors `guid_is_valid_fmt` in `src/guid.c`).
