@@ -637,6 +637,10 @@ fn val_conv(name: &str, val: &str, args: &mut [Arg]) -> Result<(), ValErr> {
             Some(c) => inner(format!("invalid regex flag '{}', only 'i' and 'g' are supported", char::from(c))),
             None => Ok(()),
         },
+        "check_curve2name" => match args.first().map_or("", Arg::str).to_ascii_lowercase().as_str() {
+            "iana" | "ansi" | "nist" => Ok(()),
+            _ => inner("expected 'iana', 'ansi' or 'nist'.".to_string()),
+        },
         "smp_check_concat" => {
             let v = args.get(1).map_or("", Arg::str);
             if !v.is_empty() && vars_check(v).is_err() {
