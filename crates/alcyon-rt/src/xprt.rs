@@ -658,6 +658,7 @@ pub(crate) fn facts_of(info: &alcyon_tls::RustlsTlsInfo) -> alcyon_sample::SslFa
         used: true,
         sni: info.sni.as_deref(),
         cipher: info.cipher.as_deref().map(openssl_cipher_name),
+        tls_info: Some(info),
         protocol: info.protocol_version.as_deref(),
         alpn: info.alpn.as_deref(),
         has_crt: info.peer_has_cert,
@@ -704,7 +705,7 @@ impl ClientXprt {
     #[must_use]
     pub fn ssl_facts(&self) -> alcyon_sample::SslFacts<'_> {
         match self {
-            ClientXprt::Plain => alcyon_sample::SslFacts::default(),
+            ClientXprt::Plain => alcyon_sample::SslFacts::NONE,
             ClientXprt::Tls(t) => facts_of(&t.ctx.tls_info),
         }
     }

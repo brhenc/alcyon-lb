@@ -845,6 +845,11 @@ pub struct SslFacts<'a> {
     pub cipher: Option<&'a str>,
     /// The negotiated protocol, `TLSv1.3` (`ssl_fc_protocol`).
     pub protocol: Option<&'a str>,
+    /// The TLS info this session negotiated, for `ssl_bc_curve` and
+    /// `ssl_bc_use_keysize`/`ssl_bc_alg_keysize`; `None` on a plaintext connection.
+    /// The two fetches read the negotiated group name and cipher key bits out of
+    /// it, so the plaintext path never carries them.
+    pub tls_info: Option<&'a alcyon_tls::RustlsTlsInfo>,
     /// The negotiated application protocol, `h2` (`ssl_fc_alpn`); none when not negotiated.
     pub alpn: Option<&'a [u8]>,
     /// The peer sent a certificate (`ssl_c_used`).
@@ -874,6 +879,7 @@ impl SslFacts<'_> {
         sni: None,
         cipher: None,
         protocol: None,
+        tls_info: None,
         alpn: None,
         has_crt: false,
         client_cert: None,
@@ -4464,6 +4470,21 @@ impl Registry {
             name: "ssl_bc_protocol",
             out_type: SampleType::Str,
             func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.protocol).map(|v| Sample::Str(v.to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_curve",
+            out_type: SampleType::Str,
+            func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.tls_info).and_then(|i| i.curve).map(|v| Sample::Str(v.to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_use_keysize",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.tls_info).and_then(|i| i.keysize).map(|v| Sample::Sint(v as i64)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_alg_keysize",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.tls_info).and_then(|i| i.keysize).map(|v| Sample::Sint(v as i64)),
         });
 
         // --- 13. System, Primitive & Time Fetches ---
