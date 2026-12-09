@@ -474,7 +474,7 @@ impl TlsCtx {
                 Ok(false)
             }
             Srv::Done(split) => {
-                self.finish(&split.outputs, split.side_outputs.server_name().map(|n| n.as_ref().to_string()));
+                self.finish(split.outputs, split.side_outputs.server_name().map(|n| n.as_ref().to_string()));
                 let t = Traffic { send: Some(split.send), recv: Some(split.receive) };
                 self.session = Some(Session::Server(t));
                 Ok(true)
@@ -498,7 +498,7 @@ impl TlsCtx {
                 Ok(false)
             }
             Cli::Done(split) => {
-                self.finish(&split.outputs, self.client_sni.clone());
+                self.finish(split.outputs, self.client_sni.clone());
                 let t = Traffic { send: Some(split.send), recv: Some(split.receive) };
                 self.session = Some(Session::Client(t));
                 Ok(true)
@@ -506,8 +506,17 @@ impl TlsCtx {
         }
     }
 
+    /// The DER of the peer's leaf certificate (the backend server's, on a backend connection):
+    /// the copy the handshake already made into `tls_info.client_cert`. `None` for a peer that
+    /// presented no certificate.
+    #[inline]
+    #[must_use]
+    pub fn peer_leaf(&self) -> Option<&[u8]> {
+        self.tls_info.client_cert.as_deref()
+    }
+
     /// The handshake is done: what it settled, for the logs and the `ssl_*` fetches.
-    fn finish(&mut self, outputs: &ConnectionOutputs, sni: Option<String>) {
+    fn finish(&mut self, outputs: ConnectionOutputs, sni: Option<String>) {
         self.handshake_done = true;
         let info = &mut self.tls_info;
         info.sni = sni;

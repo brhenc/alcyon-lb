@@ -653,7 +653,7 @@ fn openssl_cipher_name(iana: &str) -> &str {
     }
 }
 
-pub(crate) fn facts_of(info: &alcyon_tls::RustlsTlsInfo) -> alcyon_sample::SslFacts<'_> {
+pub(crate) fn facts_of<'a>(info: &'a alcyon_tls::RustlsTlsInfo) -> alcyon_sample::SslFacts<'a> {
     alcyon_sample::SslFacts {
         used: true,
         sni: info.sni.as_deref(),
@@ -1038,6 +1038,19 @@ impl ServerXprt {
     pub fn take_late_trailers(&mut self) -> Option<alcyon_alloc::PoolBox<Vec<u8>>> {
         let ServerXprt::H2(h) = self else { return None };
         h.take_late_trailers()
+    }
+
+    /// The backend server's leaf certificate DER (`ssl_s_*`), the copy the handshake made
+    /// (`RustlsTlsInfo::client_cert`). `None` for a plaintext connection or a peer that
+    /// presented no certificate.
+    #[inline]
+    #[must_use]
+    pub fn peer_leaf(&self) -> Option<&[u8]> {
+        match self {
+            ServerXprt::Plain => None,
+            ServerXprt::Tls(t) => t.ctx.peer_leaf(),
+            ServerXprt::H2(h) => h.inner.peer_leaf(),
+        }
     }
 
     /// What the `ssl_bc*` fetches read of the session; `None` for a plaintext connection.

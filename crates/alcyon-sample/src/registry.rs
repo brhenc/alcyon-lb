@@ -455,6 +455,9 @@ pub struct PhaseCtx<'a> {
     /// The server connection's TLS session, for `ssl_bc*`; `None` where there is no TLS
     /// server connection (a plaintext one, or none yet).
     pub ssl_bc: Option<SslFacts<'a>>,
+    /// The backend server's leaf certificate DER (`ssl_s_*`), read from the transport's own
+    /// rustls state; `None` for plaintext or a peer that presented no certificate.
+    pub ssl_s_leaf: Option<&'a [u8]>,
     /// T569: the QUIC connection's acknowledgement counts, on an HTTP/3 stream; `None`
     /// elsewhere, and the `alcyon_fc_quic_ack_*` fetches then give no sample.
     pub quic_acks: Option<QuicAckFacts>,
@@ -550,6 +553,7 @@ impl PhaseCtx<'_> {
         bc_http_major: None,
         ssl_fc: SslFacts::NONE,
         ssl_bc: None,
+        ssl_s_leaf: None,
         quic_acks: None,
         proxies: None,
         stick: None,
@@ -1144,6 +1148,13 @@ fn server_arg<'a>(ctx: &'a SampleContext, arg: &'a str) -> Option<(&'a str, &'a 
 /// The certificate this side presented, as DER and parsed (`ssl_f_*`).
 fn local_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x509::Cert<'a>)> {
     let der = ctx.ssl_fc().local_crt?;
+    Some((der, alcyon_tls::x509::Cert::parse(der)?))
+}
+
+/// The backend server's leaf certificate, as DER and parsed (`ssl_s_*`). Read from the live
+/// request's server transport, never from a copy.
+fn server_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x509::Cert<'a>)> {
+    let der = ctx.ssl_s_leaf?;
     Some((der, alcyon_tls::x509::Cert::parse(der)?))
 }
 
@@ -4470,6 +4481,54 @@ impl Registry {
             name: "ssl_bc_protocol",
             out_type: SampleType::Str,
             func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.protocol).map(|v| Sample::Str(v.to_string())),
+        });
+        // The backend server's leaf certificate (`ssl_s_*`), read from the backend connection's
+        // peer identity: the same helpers as `ssl_f_*`, no duplicate X.509 parsing.
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_der",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| server_cert(ctx).map(|(der, _)| Sample::Bin(der.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_sha1",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| server_cert(ctx).map(|(der, _)| Sample::Bin(sha1_digest(der).to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_serial",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Bin(c.serial.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_version",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Sint(i64::from(c.version) + 1)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_notafter",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let (_, c) = server_cert(ctx)?;
+                alcyon_tls::x509::time_text(c.not_after).map(|t| Sample::Str(String::from_utf8_lossy(t).into_owned()))
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_notbefore",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let (_, c) = server_cert(ctx)?;
+                alcyon_tls::x509::time_text(c.not_before).map(|t| Sample::Str(String::from_utf8_lossy(t).into_owned()))
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_sig_alg",
+            out_type: SampleType::Str,
+            func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::sig_alg_name(c.sig_oid).to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_key_alg",
+            out_type: SampleType::Str,
+            func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::key_alg_name(c.key_oid).to_string())),
         });
 
         // --- 13. System, Primitive & Time Fetches ---

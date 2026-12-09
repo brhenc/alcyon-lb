@@ -669,6 +669,7 @@ mod response_status_timer_fetches;
 mod x509_v_err_str;
 mod xxh32_xxh64;
 mod ssl_f_fetches;
+mod ssl_s_leaf;
 mod zero_on_free;
 mod memory_prealloc;
 mod connection_flags;
