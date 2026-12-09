@@ -3846,7 +3846,7 @@ fn with_buffered_request(rules: &mut Vec<alcyon_config::Located<alcyon_config::H
         // Synthetic rule for `option http-buffer-request`: identified by `time_ms: None`
         // (an explicit `http-request wait-for-body` always has `time_ms: Some(_)`), so its
         // `line` is never reported as `last_rule_line` or `waiting_entity`.
-        let action = alcyon_config::HttpReqAction::WaitForBody { time_ms: None, at_least: 0 };
+        let action = alcyon_config::HttpReqAction::WaitForBody { time_ms: None, at_least: 0, no_fail: false };
         rules.insert(0, alcyon_config::Located::new(std::num::NonZeroU32::MIN, alcyon_config::HttpReqRule { action, cond: None }));
     }
 }
@@ -17029,7 +17029,7 @@ impl EngineDispatcher<'_> {
                 let start = resume.filter(|w| w.list == list).map_or(0, |w| w.rule);
                 let rules = proxies[px].http_res_rules.iter().zip(&proxies[px].rules.http_res).map(|(r, rc)| (ResOp::of_res(&r.action, rc), rc.cond.as_ref(), r.line.get()));
                 let caps = (!fe_res_slots.is_empty()).then_some((&mut res_caps, &fe_res_slots[..]));
-                let mut check = |rule: usize, time_ms: u32, at_least: u32| -> BodyWait {
+                let mut check = |rule: usize, time_ms: u32, at_least: u32, no_fail: bool| -> BodyWait {
                     let here = resume.filter(|w| w.list == list && w.rule == rule);
                     if at_least == PAUSE_RULE {
                         // `pause`: the deadline is set once, and the body is not waited for.
@@ -17057,6 +17057,13 @@ impl EngineDispatcher<'_> {
                         BodyWait::Ready
                     } else {
                         BodyWait::Pending
+                    };
+                    let outcome = if no_fail && matches!(outcome, BodyWait::TimedOut) {
+                        // `no-fail`: the wait ends without failing the response; the rules
+                        // go on and the rest of the body streams.
+                        BodyWait::Ready
+                    } else {
+                        outcome
                     };
                     match outcome {
                         BodyWait::Pending => held = Some(crate::txn::RspWait { list, rule, deadline, inspect: false }),
@@ -18930,11 +18937,16 @@ impl EngineDispatcher<'_> {
                             t.body_wait = None;
                         }
                     }
-                    alcyon_config::HttpReqAction::WaitForBody { time_ms, at_least } => {
+                    alcyon_config::HttpReqAction::WaitForBody { time_ms, at_least, no_fail } => {
                         match wait_for_request_body(sess, &proxies[pages_idx], be_stage, rule_idx, *time_ms, *at_least, now) {
                             BodyWait::Ready => {}
                             BodyWait::Pending => return Ok(RuleFlow::Suspend),
                             BodyWait::TimedOut => {
+                                if *no_fail {
+                                    // `no-fail`: the wait ends without failing the request;
+                                    // the analysis goes on and the remaining body streams.
+                                    continue;
+                                }
                                 // The wait ended in `ACT_RET_ABRT`, so the rule is the
                                 // entity that ended the rule set: `last_entity` names it.
                                 if time_ms.is_some() {
@@ -22338,7 +22350,7 @@ enum ResOp<'a> {
 /// `wait-for-body` rule (its index in the list, `time` in ms, `at-least`) is put to.
 struct ResWait<'a> {
     start: usize,
-    check: &'a mut dyn FnMut(usize, u32, u32) -> BodyWait,
+    check: &'a mut dyn FnMut(usize, u32, u32, bool) -> BodyWait,
 }
 
 /// The stream's stick counters, for the `http-response` stick-counter actions (`sc-inc-gpc*`,
@@ -22361,8 +22373,8 @@ struct ScCtx<'a> {
 enum ResRule<'a> {
     Op(ResOp<'a>),
     Capture(Option<&'a Expr>, usize),
-    /// `wait-for-body time <ms> at-least <bytes>`.
-    Wait(u32, u32),
+    /// `wait-for-body time <ms> at-least <bytes> [no-fail]`.
+    Wait(u32, u32, bool),
     /// `pause <time|expr>`: the time, the expression.
     Pause(u32, Option<&'a Expr>),
     /// `do-log`: the caller, which has the stream, sends the step's line when this fires.
@@ -22432,7 +22444,7 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::SilentDrop => return ResRule::SilentDrop(0),
             alcyon_config::HttpResAction::SilentDropTtl(ttl) => return ResRule::SilentDrop(*ttl),
             alcyon_config::HttpResAction::Capture { id, .. } => return ResRule::Capture(rc.expr.as_ref(), *id),
-            alcyon_config::HttpResAction::WaitForBody { time_ms, at_least } => return ResRule::Wait(*time_ms, *at_least),
+            alcyon_config::HttpResAction::WaitForBody { time_ms, at_least, no_fail } => return ResRule::Wait(*time_ms, *at_least, *no_fail),
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
@@ -23423,7 +23435,7 @@ fn run_res_rules_in<'a>(
             ResRule::Pause(time_ms, expr) => {
                 let Some(w) = wait.as_mut() else { continue };
                 let ms = pause_ms(time_ms, expr, registry, ctx);
-                match (w.check)(idx, ms, PAUSE_RULE) {
+                match (w.check)(idx, ms, PAUSE_RULE, false) {
                     // Held: the pass resumes at this rule when the pause is over.
                     BodyWait::Pending => {
                         STRICT_MODE.set(true);
@@ -23432,9 +23444,9 @@ fn run_res_rules_in<'a>(
                     _ => continue,
                 }
             }
-            ResRule::Wait(time_ms, at_least) => {
+            ResRule::Wait(time_ms, at_least, no_fail) => {
                 let Some(w) = wait.as_mut() else { continue };
-                match (w.check)(idx, time_ms, at_least) {
+                match (w.check)(idx, time_ms, at_least, no_fail) {
                     BodyWait::Ready => continue,
                     // Held: the pass resumes at this rule.
                     BodyWait::Pending => {
