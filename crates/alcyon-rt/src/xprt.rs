@@ -1040,8 +1040,9 @@ impl ServerXprt {
         h.take_late_trailers()
     }
 
-    /// The backend server's leaf certificate DER (`ssl_s_*`), read from what rustls keeps:
-    /// never copied. `None` for a plaintext connection or a peer that presented no certificate.
+    /// The backend server's leaf certificate DER (`ssl_s_*`), the copy the handshake made
+    /// (`RustlsTlsInfo::client_cert`). `None` for a plaintext connection or a peer that
+    /// presented no certificate.
     #[inline]
     #[must_use]
     pub fn peer_leaf(&self) -> Option<&[u8]> {

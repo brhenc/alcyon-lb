@@ -182,9 +182,6 @@ pub struct TlsCtx {
     tls12: bool,
     /// The server accepted the `ClientHello` (the session no longer waits for it).
     hello_seen: bool,
-    /// What the handshake settled, kept so the backend server leaf certificate DER can be
-    /// read from rustls's own copy (`ssl_s_*`): never copied out.
-    outputs: Option<ConnectionOutputs>,
 }
 
 impl Drop for TlsCtx {
@@ -220,7 +217,6 @@ impl TlsCtx {
             hello_tap: None,
             tls12: false,
             hello_seen: false,
-            outputs: None,
         }
     }
 
@@ -510,16 +506,13 @@ impl TlsCtx {
         }
     }
 
-    /// The DER of the peer's leaf certificate (the backend server's, on a backend connection),
-    /// read from what rustls keeps: never copied. `None` for a plaintext connection or a
-    /// peer that presented no certificate.
+    /// The DER of the peer's leaf certificate (the backend server's, on a backend connection):
+    /// the copy the handshake already made into `tls_info.client_cert`. `None` for a peer that
+    /// presented no certificate.
     #[inline]
     #[must_use]
     pub fn peer_leaf(&self) -> Option<&[u8]> {
-        match self.outputs.as_ref().and_then(|o| o.peer_identity()).map(|i| i.identity()) {
-            Some(rustls24::crypto::Identity::X509(x)) => Some(x.end_entity.as_ref()),
-            _ => None,
-        }
+        self.tls_info.client_cert.as_deref()
     }
 
     /// The handshake is done: what it settled, for the logs and the `ssl_*` fetches.
@@ -553,9 +546,6 @@ impl TlsCtx {
         if let Some(tap) = self.hello_tap.take() {
             self.tls_info.capture = tap.into_capture();
         }
-        // Keep the outputs so the backend server leaf certificate DER can be read from
-        // rustls's own copy (`ssl_s_*`): never copied out.
-        self.outputs = Some(outputs);
     }
 
     /// Copies decrypted application data into `dst`, from what is left of the last record
