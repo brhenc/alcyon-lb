@@ -87,8 +87,11 @@ pub fn lookup_http_hardening_profile_full(name: &str) -> Option<HttpHardeningPro
 /// The mask of a profile referenced by `name` from a `from <name>` clause or a
 /// `bind ... http-hardening <name>` line. A profile declared in the user's sections is
 /// used as-is; otherwise the implicit `trusted`/`untrusted` profiles are used; `auto` is
-/// only valid on a `bind` line and, for a local client, resolves to `trusted` (the
-/// non-local case is not in scope for this part).
+/// only valid on a `bind` line.
+///
+/// KNOWN GAP (part 2): `auto` resolves to `trusted` for EVERY client here, at parse time.
+/// HAProxy picks `trusted` only for local clients and `untrusted` for the others, which
+/// needs the client address and so a per-connection choice; it is not implemented.
 pub fn resolve_profile_mask(name: &str, for_bind: bool) -> Result<u32, String> {
     if let Some(mask) = lookup_http_hardening_profile(name) {
         return Ok(mask);

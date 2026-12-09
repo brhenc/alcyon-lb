@@ -404,3 +404,59 @@ fn l13_bind_before_section() {
     // The section that declares `p` comes after the frontend, so the bind precedes it.
     run_load("L13", "http-hardening p\n    all on", "http-hardening p", true, "unknown http-hardening profile 'p' (it must be declared before)");
 }
+
+/// Listener ids restart at 1 in every proxy and `bind ... id N` is user-set: the profile
+/// belongs to the listener, not to a process-wide table indexed by `luid`.
+/// `bind_a`/`bind_b` are the bind options of the first and second frontend (both listeners
+/// get `luid` 1 unless one sets an `id`); the lower-case-method request must be refused by
+/// the hardened frontend only. Returns the two status lines.
+fn two_frontends(bind_a: &str, bind_b: &str) -> (String, String) {
+    let (fa, fb, be) = (common::reserve_port(), common::reserve_port(), common::reserve_port());
+    let _be = echo_head_server(be);
+    let cfg = format!(
+        "global\n    thread-groups 1\nhttp-hardening p\n    reject-lowercase-method on\n\
+         defaults\n    mode http\n    timeout client 2s\n    timeout server 2s\n    timeout connect 1s\n\
+         frontend a\n    bind 127.0.0.1:{fa} {bind_a}\n    default_backend b\n\
+         frontend c\n    bind 127.0.0.1:{fb} {bind_b}\n    default_backend b\n\
+         backend b\n    server s 127.0.0.1:{be}\n"
+    );
+    let f = NamedTempFile::new().expect("tempfile");
+    std::fs::write(f.path(), &cfg).expect("write cfg");
+    let _child = common::Alcyon(
+        Command::new(env!("CARGO_BIN_EXE_alcyon"))
+            .arg("-f")
+            .arg(f.path())
+            .arg("-d")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn"),
+    );
+    let (aa, ab): (SocketAddr, SocketAddr) = (format!("127.0.0.1:{fa}").parse().unwrap(), format!("127.0.0.1:{fb}").parse().unwrap());
+    assert!(common::wait_listening(aa) && common::wait_listening(ab), "proxy did not listen");
+    let ask = |addr: SocketAddr| {
+        let mut c = TcpStream::connect(addr).expect("connect");
+        let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+        c.write_all(&lc()).expect("write");
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).lines().next().unwrap_or("").to_string()
+    };
+    (ask(aa), ask(ab))
+}
+
+#[test]
+fn p1_profile_on_second_proxy_only() {
+    // Both listeners have luid 1; only the second frontend's bind names the profile.
+    let (first, second) = two_frontends("", "http-hardening p");
+    assert!(first.contains("200"), "unhardened frontend must pass the request: {first:?}");
+    assert!(second.contains("400"), "hardened frontend must refuse it: {second:?}");
+}
+
+#[test]
+fn p2_huge_bind_id_with_profile_serves() {
+    // `id 2000000000` used to size a table by the largest luid (~16 GB).
+    let (first, second) = two_frontends("", "id 2000000000 http-hardening p");
+    assert!(first.contains("200"), "unhardened frontend must pass the request: {first:?}");
+    assert!(second.contains("400"), "hardened frontend must refuse it: {second:?}");
+}

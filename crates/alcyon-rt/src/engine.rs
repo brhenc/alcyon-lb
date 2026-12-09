@@ -75,12 +75,6 @@ thread_local! {
     static RES_LOG_LEVEL: Cell<i8> = const { Cell::new(0) };
 }
 
-/// NEW-IN-3.5: the `http-hardening` profile mask for each listener `luid` (the connection's
-/// `so_id`), indexed by `luid`. Set once, by the first worker to start, from the shared
-/// listeners (every worker clones the same config, so the `luid` -> mask map is identical
-/// across workers); read per request. `OnceLock::get` is a plain acquire load (no write).
-pub static HTTP_HARDENING_MASKS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-
 /// What an idle server connection is pooled under. `HAProxy` keeps idle connections per
 /// server (`srv->per_thr[tid]`) and finds one by a hash of what shaped it
 /// (`be_calculate_conn_hash`): the server, the destination address and the connection's
@@ -7293,18 +7287,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             });
         let any_log_profile = any_targets && proxies.iter().any(|p| p.any_log_profile);
 
-        // NEW-IN-3.5: build the `luid` -> `http-hardening` mask map from the listeners (each
-        // carries its `luid` and its profile mask). One allocation at worker start; per
-        // request the parser only reads it via the global `OnceLock` above.
-        let http_hardening_masks: Vec<u32> = {
-            let max_luid = listeners.iter().map(|l| l.luid).max().unwrap_or(0);
-            let mut masks = vec![0u32; max_luid as usize + 1];
-            for l in &listeners {
-                masks[l.luid as usize] = l.http_hardening;
-            }
-            masks
-        };
-        let _ = HTTP_HARDENING_MASKS.set(http_hardening_masks);
         let mut engine = Engine {
             quic_listeners,
             poller,
@@ -7998,6 +7980,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         false,
                         false,
                         (false, false, None),
+                        0,
                         0,
                         None,
                         false,
@@ -10915,6 +10898,8 @@ fn register_new_session(
         .and_then(|l| l.tls.clone());
     let so_name = listener_idx.and_then(|i| engine.listeners.get(i)).and_then(|l| l.name.clone());
     let so_id = listener_idx.and_then(|i| engine.listeners.get(i)).map_or(0, |l| l.luid);
+    // The listener's `http-hardening` mask: copied onto the session here, once per connection.
+    let http_hardening = listener_idx.and_then(|i| engine.listeners.get(i)).map_or(0, |l| l.http_hardening);
     let cli_raw_fd = cli_fd.as_raw_fd();
     // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the
     // reset with the request, and the stream's state tells it (`client_left`, T231).
@@ -10954,6 +10939,7 @@ fn register_new_session(
             .and_then(|i| engine.listeners.get(i))
             .map_or((false, false, None), |l| (l.accept_proxy, l.accept_proxy_v2, l.accept_netscaler_cip)),
         so_id,
+        http_hardening,
         so_name,
         is_unix,
         &mut engine.lb_snap,
@@ -11356,6 +11342,7 @@ fn init_client_session(
     expect_cip: bool,
     bind_proxy: (bool, bool, Option<u32>),
     so_id: u32,
+    http_hardening: u32,
     so_name: Option<Arc<str>>,
     is_unix: bool,
     lb_snap: &mut crate::lb::LbSnapCache,
@@ -11387,6 +11374,7 @@ fn init_client_session(
     sess.fc_src = fc_src;
     sess.fc_dst = fc_dst;
     sess.so_id = so_id;
+    sess.http_hardening = http_hardening;
     sess.so_name = so_name;
     sess.flags.set_to(sess_flags::CLI_UNIX, is_unix);
     sess.tracked_sc = tracked_sc;

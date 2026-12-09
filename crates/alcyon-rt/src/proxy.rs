@@ -1337,6 +1337,9 @@ pub struct TcpSession {
     pub req_idle: bool,
     /// `option accept-unsafe-violations-in-http-request` on the frontend.
     pub accept_unsafe_request: bool,
+    /// The `http-hardening` mask of the bind that accepted this connection (0 = none), copied
+    /// from the listener at accept and handed to the H1 parser for every request head.
+    pub http_hardening: u32,
     /// `option http-drop-request-trailers` of the chosen backend.
     pub drop_req_trailers: bool,
     /// Kept server connection is idle between transactions.
@@ -1855,6 +1858,7 @@ impl TcpSession {
         c.maxrewrite = owner.maxrewrite;
         c.h2_flood_config = owner.h2_flood_config;
         c.accept_unsafe_request = owner.accept_unsafe_request;
+        c.http_hardening = owner.http_hardening;
         c.flags.set(owner.flags.0 & INHERIT_CONN_FLAGS);
         c.h2_child_init(owner, owner_ref, stream);
         c
@@ -2064,6 +2068,7 @@ impl TcpSession {
             is_first_req: _,
             req_idle,
             accept_unsafe_request: _,
+            http_hardening: _,
             drop_req_trailers,
             bc_idle,
             proxy_info: _,
@@ -2347,6 +2352,7 @@ impl TcpSession {
             is_first_req: true,
             req_idle: false,
             accept_unsafe_request: false,
+            http_hardening: 0,
             drop_req_trailers: false,
             bc_idle: false,
             proxy_info: None,
@@ -3557,10 +3563,7 @@ impl TcpSession {
             p.set_hardening(hardening);
             p
         };
-        let hardening = crate::engine::HTTP_HARDENING_MASKS
-            .get()
-            .and_then(|m| m.get(self.so_id as usize).copied())
-            .unwrap_or(0);
+        let hardening = self.http_hardening;
         let mut h1_parser = new_parser(self.accept_unsafe_request, hardening);
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there
         // in place (`index_head_in_place`): its blocks are descriptors over those bytes, names
