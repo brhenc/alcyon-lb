@@ -33,6 +33,7 @@ mod json_query_types;
 mod str_to_int_cast;
 mod t136_edges;
 mod tcp_converters_non_binary;
+mod curve2name;
 mod t20_converters;
 mod t251_concat_cap;
 mod t251_map_tables;

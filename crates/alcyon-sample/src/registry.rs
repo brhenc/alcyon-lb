@@ -5575,6 +5575,28 @@ impl Registry {
         });
 
         self.register_converter(ConvDesc {
+            name: "curve2name",
+            in_type: TypeSpec::Any,
+            out_type: TypeSpec::Exact(SampleType::Str),
+            func: |smp, args| {
+                let format = args.first().map(String::as_str).unwrap_or("");
+                match smp {
+                    Sample::Sint(n) => match crate::curve::curve2name_by_id(n, format) {
+                        Some(name) => Some(Sample::Str(name.to_string())),
+                        // Unknown or out-of-range ID: the decimal string passes through.
+                        None => Some(Sample::Str(n.to_string())),
+                    },
+                    Sample::Str(s) => match crate::curve::curve2name_by_name(&s, format) {
+                        Some(name) => Some(Sample::Str(name.to_string())),
+                        // Unknown name or a group with no name in `format`: the input passes through.
+                        None => Some(Sample::Str(s)),
+                    },
+                    _ => None,
+                }
+            },
+        });
+
+        self.register_converter(ConvDesc {
             name: "hex2i",
             in_type: TypeSpec::Exact(SampleType::Str),
             out_type: TypeSpec::Exact(SampleType::Sint),

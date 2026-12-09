@@ -114,6 +114,7 @@ mod haproxy_env_vars;
 mod hash_type_function;
 mod capture_slots;
 mod capture_ver;
+mod curve2name;
 mod check_condition;
 mod check_malformed_replies;
 mod crt_store;
