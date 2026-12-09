@@ -6162,6 +6162,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 unix_gid: None,
                 ssl_load_extra_files: None,
                 ssl_load_extra_del_ext: None,
+                http_hardening: 0,
             });
         }
     }
@@ -7539,6 +7540,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     ssl_load_extra_files: None,
                     ssl_load_extra_del_ext: None,
                     guid: None,
+                    http_hardening: 0,
                 }]
             } else {
                 listen.binds.clone()
@@ -7571,6 +7573,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
                     listener.accept_netscaler_cip = b.accept_netscaler_cip;
                     listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                    listener.http_hardening = b.http_hardening;
                     listener.tls.clone_from(&tls);
                     let l_idx = listeners.len();
                     let lfd = listener.raw_fd();
@@ -7625,6 +7628,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
                         listener.accept_netscaler_cip = b.accept_netscaler_cip;
                         listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                        listener.http_hardening = b.http_hardening;
                         listener.tls.clone_from(&tls);
                         let l_idx = listeners.len();
                         let lfd = listener.raw_fd();
@@ -8436,6 +8440,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         false,
                         false,
                         (false, false, None),
+                        0,
                         0,
                         None,
                         false,
@@ -11563,6 +11568,8 @@ fn register_new_session(
         .and_then(|l| l.tls.clone());
     let so_name = listener_idx.and_then(|i| engine.listeners.get(i)).and_then(|l| l.name.clone());
     let so_id = listener_idx.and_then(|i| engine.listeners.get(i)).map_or(0, |l| l.luid);
+    // The listener's `http-hardening` mask: copied onto the session here, once per connection.
+    let http_hardening = listener_idx.and_then(|i| engine.listeners.get(i)).map_or(0, |l| l.http_hardening);
     let cli_raw_fd = cli_fd.as_raw_fd();
     // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the
     // reset with the request, and the stream's state tells it (`client_left`, T231).
@@ -11603,6 +11610,7 @@ fn register_new_session(
             .and_then(|i| engine.listeners.get(i))
             .map_or((false, false, None), |l| (l.accept_proxy, l.accept_proxy_v2, l.accept_netscaler_cip)),
         so_id,
+        http_hardening,
         so_name,
         is_unix,
         &mut engine.lb_snap,
@@ -12072,6 +12080,7 @@ fn init_client_session(
     expect_cip: bool,
     bind_proxy: (bool, bool, Option<u32>),
     so_id: u32,
+    http_hardening: u32,
     so_name: Option<Arc<str>>,
     is_unix: bool,
     lb_snap: &mut crate::lb::LbSnapCache,
@@ -12104,6 +12113,7 @@ fn init_client_session(
     sess.fc_src = fc_src;
     sess.fc_dst = fc_dst;
     sess.so_id = so_id;
+    sess.http_hardening = http_hardening;
     sess.so_name = so_name;
     sess.flags.set_to(sess_flags::CLI_UNIX, is_unix);
     sess.tracked_sc = tracked_sc;

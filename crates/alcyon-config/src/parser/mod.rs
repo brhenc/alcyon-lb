@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use crate::ast::{LogForwardSection, LogProfileSection, MailersSection, RingSection, PersistRule, ProxyKind, ServerExtras,
     ServerSource,
-    clear_http_errors_sections, clear_resolved_checks, clear_userlists,
+    clear_http_errors_sections, clear_http_hardening_profiles, clear_resolved_checks, clear_userlists,
     http_errors_section, http_errors_section_code,
-    register_userlist, take_userlists, Userlist, UserlistUser,
+    register_http_hardening_profile, register_userlist, take_userlists,
+    Userlist, UserlistUser,
     register_http_errors_section, register_resolved_check, register_resolved_check_for_addr,
     AclCondition, AclRule, AclTerm, BackendSection, BalanceAlgorithm, BindConfig, Config, CookieConfig,
     DefaultServerConfig, DefaultsSection, ErrorPageSource, FrontendSection, GlobalSection, ProxyV2Tlv,
@@ -71,6 +72,10 @@ pub(crate) enum CurrentSection {
     CrtStore(crate::ast::CrtStoreSection),
     /// `mailers <name>`.
     Mailers(MailersSection),
+    /// `http-hardening <name>`: a named profile of request-side checks (NEW-IN-3.5). The
+    /// profile's mask is updated by the section's directives; it is registered when the
+    /// section is flushed.
+    HttpHardening(crate::ast::HttpHardeningProfile),
 }
 
 impl CurrentSection {
@@ -102,6 +107,8 @@ pub(crate) mod ring;
 pub(crate) mod resolvers;
 pub(crate) mod crt_store;
 pub(crate) mod mailers;
+pub(crate) mod http_hardening;
+pub(crate) use http_hardening::*;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
 pub(crate) mod server_keywords;
@@ -164,6 +171,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     // parse many configs -- cannot leak a section into this one.
     clear_http_errors_sections();
     clear_userlists();
+    // `http-hardening` profiles are resolved into a process-wide registry the way
+    // `http-errors` sections are; clear it first so a previous `parse_str` call in the
+    // same process (tests parse many configs) cannot leak a profile into this one.
+    clear_http_hardening_profiles();
     warn::reset();
     // Reset the `default-path` mode so a previous `parse_str` call in the same process cannot
     // leak its mode into this one; the file starts and working directory are set by the binary
@@ -602,6 +613,29 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     tokens[1].text.clone(),
                     std::collections::HashMap::new(),
                 ));
+            }
+            "http-hardening" => {
+                flush_current_section(
+                    &mut cur_section,
+                    &mut global,
+                    &mut defaults,
+                    &mut named_defaults,
+                    &mut defaults_sections,
+                    &mut listens,
+                    &mut frontends,
+                    &mut backends,
+                    &mut rings,
+                    &mut log_forwards,
+                    &mut resolvers,
+                    &mut crt_stores,
+                    &mut log_profiles,
+                    &mut mailers,
+                    &current_email_alert,
+                    &mut named_email_alerts,
+                );
+                // NEW-IN-3.5: named HTTP hardening profile (request-side checks).
+                let profile = parse_http_hardening_header(tokens, kw)?;
+                cur_section = Some(CurrentSection::HttpHardening(profile));
             }
             _ => {
                 let section = cur_section
@@ -1582,6 +1616,12 @@ pub(crate) fn flush_current_section(
             CurrentSection::Resolvers(r) => resolvers.push(r),
             CurrentSection::CrtStore(c) => crt_stores.push(c),
             CurrentSection::Mailers(m) => mailers.push(m),
+            // NEW-IN-3.5: register the profile now that its section (and mask) is complete.
+            // A duplicate name was already rejected at declaration time, so this cannot
+            // fail here.
+            CurrentSection::HttpHardening(p) => {
+                let _existing = register_http_hardening_profile(p);
+            }
         }
     }
 }
@@ -1611,6 +1651,8 @@ pub(crate) fn parse_section_directive(
         CurrentSection::Resolvers(r) => resolvers::parse_resolvers_directive(r, tokens, kw),
         CurrentSection::CrtStore(c) => crt_store::parse_crtstore_directive(c, tokens, kw),
         CurrentSection::Mailers(m) => mailers::parse_mailers_directive(m, tokens, kw),
+        // NEW-IN-3.5: `http-hardening` section directives toggle checks in the profile mask.
+        CurrentSection::HttpHardening(p) => parse_http_hardening_directive(p, tokens, kw),
         CurrentSection::HttpErrors(_, table) => match kw.text.as_str() {
             "errorfile" => parse_errorfile_directive(table, tokens, kw),
             other => Err(ConfigError::new(

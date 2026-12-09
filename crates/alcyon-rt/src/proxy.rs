@@ -1343,6 +1343,9 @@ pub struct TcpSession {
     pub req_idle: bool,
     /// `option accept-unsafe-violations-in-http-request` on the frontend.
     pub accept_unsafe_request: bool,
+    /// The `http-hardening` mask of the bind that accepted this connection (0 = none), copied
+    /// from the listener at accept and handed to the H1 parser for every request head.
+    pub http_hardening: u32,
     /// `option http-drop-request-trailers` of the chosen backend.
     pub drop_req_trailers: bool,
     /// Kept server connection: bit 0 is idle between transactions, bit 1 means the last
@@ -1883,6 +1886,7 @@ impl TcpSession {
         c.bufsize = owner.bufsize;
         c.maxrewrite = owner.maxrewrite;
         c.accept_unsafe_request = owner.accept_unsafe_request;
+        c.http_hardening = owner.http_hardening;
         c.flags.set(owner.flags.0 & INHERIT_CONN_FLAGS);
         c.h2_child_init(owner, owner_ref, stream);
         c
@@ -2092,6 +2096,7 @@ impl TcpSession {
             is_first_req: _,
             req_idle,
             accept_unsafe_request: _,
+            http_hardening: _,
             drop_req_trailers,
             bc_flags,
             proxy_info: _,
@@ -2400,6 +2405,7 @@ impl TcpSession {
             is_first_req: true,
             req_idle: false,
             accept_unsafe_request: false,
+            http_hardening: 0,
             drop_req_trailers: false,
             bc_flags: 0,
             proxy_info: None,
@@ -3688,14 +3694,16 @@ impl TcpSession {
         // work the head-copy loop does between the two `new_parser` calls).
         let h1_accept_payload = crate::engine::h1_accept_payload_with_any_method();
         let h1_do_not_close = crate::engine::h1_do_not_close_on_insecure_t_e();
-        let new_parser = |unsafe_ok: bool| {
+        let new_parser = |unsafe_ok: bool, hardening: u32| {
             let mut p = alcyon_proto::H1Parser::new(false);
             alcyon_proto::parser::HttpStream::set_accept_unsafe_request(&mut p, unsafe_ok);
             p.h1_accept_payload_with_any_method = h1_accept_payload;
             p.h1_do_not_close_on_insecure_t_e = h1_do_not_close;
+            p.set_hardening(hardening);
             p
         };
-        let mut h1_parser = new_parser(self.accept_unsafe_request);
+        let hardening = self.http_hardening;
+        let mut h1_parser = new_parser(self.accept_unsafe_request, hardening);
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there
         // in place (`index_head_in_place`): its blocks are descriptors over those bytes, names
         // as they came in; only what the parser changes, and what the rules add, goes after it.
@@ -3731,7 +3739,7 @@ impl TcpSession {
                 Err(e) if e.kind() == io::ErrorKind::OutOfMemory && !sized => {
                     sized = true;
                     lines = self.req.readable()[..head_len].iter().filter(|&&b| b == b'\n').count() + 3;
-                    h1_parser = new_parser(self.accept_unsafe_request);
+                    h1_parser = new_parser(self.accept_unsafe_request, hardening);
                 }
                 Err(e) => return Err(e),
             }

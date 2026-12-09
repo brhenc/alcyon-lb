@@ -49,6 +49,8 @@ pub use ring::*;
 
 pub mod resolvers;
 pub use resolvers::*;
+pub mod http_hardening;
+pub use http_hardening::*;
 
 pub mod crt_store;
 pub use crt_store::*;

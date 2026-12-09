@@ -10,6 +10,8 @@ autotests = false
 [dependencies]
 alcyon-regex = { workspace = true }
 alcyon-crypt = { path = "../alcyon-crypt" }
+# The `http-hardening` profile masks (NEW-IN-3.5), shared with the H1 parser.
+alcyon-proto = { path = "../alcyon-proto" }
 # `set_tcp_md5sig` behind `feature(HAVE_WORKING_TCP_MD5SIG)`: the parser's
 # `tcp-md5sig` keyword and the probe both need the kernel call.
 alcyon-mmsg = { path = "../alcyon-mmsg" }

@@ -22,6 +22,7 @@ fn section_of(section: &CurrentSection) -> Option<(SectionKind, Option<String>)>
         CurrentSection::Global(_) | CurrentSection::Userlist(_) | CurrentSection::HttpErrors(..) | CurrentSection::Ring(_) | CurrentSection::LogForward(_)
         | CurrentSection::LogProfile(_) | CurrentSection::Resolvers(_) | CurrentSection::CrtStore(_)
         | CurrentSection::Mailers(_) => None,
+        | CurrentSection::LogProfile(_) | CurrentSection::Resolvers(_) | CurrentSection::HttpHardening(_) => None,
     }
 }
 
