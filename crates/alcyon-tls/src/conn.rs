@@ -55,9 +55,12 @@ fn curve_name(group: rustls24::crypto::kx::NamedGroup) -> &'static str {
         NamedGroup::FFDHE4096 => "ffdhe4096",
         NamedGroup::FFDHE6144 => "ffdhe6144",
         NamedGroup::FFDHE8192 => "ffdhe8192",
-        NamedGroup::MLKEM512 => "mlkem512",
-        NamedGroup::MLKEM768 => "mlkem768",
-        NamedGroup::MLKEM1024 => "mlkem1024",
+        NamedGroup::MLKEM512 => "MLKEM512",
+        NamedGroup::MLKEM768 => "MLKEM768",
+        NamedGroup::MLKEM1024 => "MLKEM1024",
+        NamedGroup::secp256r1MLKEM768 => "SecP256r1MLKEM768",
+        NamedGroup::X25519MLKEM768 => "X25519MLKEM768",
+        NamedGroup::secp384r1MLKEM1024 => "SecP384r1MLKEM1024",
         _ => "unknown",
     }
 }
@@ -927,9 +930,12 @@ mod curve_keysize_tests {
             (NamedGroup::FFDHE4096, "ffdhe4096"),
             (NamedGroup::FFDHE6144, "ffdhe6144"),
             (NamedGroup::FFDHE8192, "ffdhe8192"),
-            (NamedGroup::MLKEM512, "mlkem512"),
-            (NamedGroup::MLKEM768, "mlkem768"),
-            (NamedGroup::MLKEM1024, "mlkem1024"),
+            (NamedGroup::MLKEM512, "MLKEM512"),
+            (NamedGroup::MLKEM768, "MLKEM768"),
+            (NamedGroup::MLKEM1024, "MLKEM1024"),
+            (NamedGroup::secp256r1MLKEM768, "SecP256r1MLKEM768"),
+            (NamedGroup::X25519MLKEM768, "X25519MLKEM768"),
+            (NamedGroup::secp384r1MLKEM1024, "SecP384r1MLKEM1024"),
         ];
         for (group, name) in cases {
             assert_eq!(curve_name(group), name, "{group:?}");
