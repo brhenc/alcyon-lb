@@ -38,6 +38,84 @@ use std::sync::Arc;
 
 pub use rustls24::TlsInputBuffer as InputBuffer;
 
+/// The OpenSSL/IANA name of a negotiated key exchange group (`ssl_bc_curve`).
+fn curve_name(group: rustls24::crypto::kx::NamedGroup) -> &'static str {
+    use rustls24::crypto::kx::NamedGroup;
+    match group {
+        NamedGroup::secp256r1 => "secp256r1",
+        NamedGroup::secp384r1 => "secp384r1",
+        NamedGroup::secp521r1 => "secp521r1",
+        NamedGroup::X25519 => "x25519",
+        NamedGroup::X448 => "x448",
+        NamedGroup::brainpoolP256r1tls13 => "brainpoolP256r1tls13",
+        NamedGroup::brainpoolP384r1tls13 => "brainpoolP384r1tls13",
+        NamedGroup::brainpoolP512r1tls13 => "brainpoolP512r1tls13",
+        NamedGroup::FFDHE2048 => "ffdhe2048",
+        NamedGroup::FFDHE3072 => "ffdhe3072",
+        NamedGroup::FFDHE4096 => "ffdhe4096",
+        NamedGroup::FFDHE6144 => "ffdhe6144",
+        NamedGroup::FFDHE8192 => "ffdhe8192",
+        NamedGroup::MLKEM512 => "MLKEM512",
+        NamedGroup::MLKEM768 => "MLKEM768",
+        NamedGroup::MLKEM1024 => "MLKEM1024",
+        NamedGroup::secp256r1MLKEM768 => "SecP256r1MLKEM768",
+        NamedGroup::X25519MLKEM768 => "X25519MLKEM768",
+        NamedGroup::secp384r1MLKEM1024 => "SecP384r1MLKEM1024",
+        _ => "unknown",
+    }
+}
+
+/// The symmetric key size in bits of a negotiated cipher suite (`ssl_bc_use_keysize`,
+/// `ssl_bc_alg_keysize`).
+fn keysize_of(suite: rustls24::crypto::CipherSuite) -> Option<u16> {
+    use rustls24::crypto::CipherSuite;
+    match suite {
+        CipherSuite::TLS_DHE_RSA_WITH_AES_128_GCM_SHA256 | CipherSuite::TLS_DHE_PSK_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS13_AES_128_GCM_SHA256 | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 | CipherSuite::TLS_DHE_RSA_WITH_AES_128_CCM
+        | CipherSuite::TLS_DHE_PSK_WITH_AES_128_CCM | CipherSuite::TLS_ECDHE_PSK_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS_ECDHE_PSK_WITH_AES_128_CCM_SHA256 | CipherSuite::TLS_ECDHE_PSK_WITH_AES_128_CCM_8_SHA256
+        | CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA | CipherSuite::TLS_DHE_RSA_WITH_AES_128_CBC_SHA
+        | CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA256 | CipherSuite::TLS_DHE_RSA_WITH_AES_128_CBC_SHA256
+        | CipherSuite::TLS_PSK_WITH_AES_128_CBC_SHA | CipherSuite::TLS_DHE_PSK_WITH_AES_128_CBC_SHA
+        | CipherSuite::TLS_RSA_PSK_WITH_AES_128_CBC_SHA | CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS_PSK_WITH_AES_128_GCM_SHA256 | CipherSuite::TLS_RSA_PSK_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS_PSK_WITH_AES_128_CBC_SHA256 | CipherSuite::TLS_DHE_PSK_WITH_AES_128_CBC_SHA256
+        | CipherSuite::TLS_RSA_PSK_WITH_AES_128_CBC_SHA256 | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 | CipherSuite::TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA
+        | CipherSuite::TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256 | CipherSuite::TLS_RSA_WITH_AES_128_CCM
+        | CipherSuite::TLS_RSA_WITH_AES_128_CCM_8 | CipherSuite::TLS_DHE_RSA_WITH_AES_128_CCM_8
+        | CipherSuite::TLS_PSK_WITH_AES_128_CCM | CipherSuite::TLS_PSK_WITH_AES_128_CCM_8
+        | CipherSuite::TLS_PSK_DHE_WITH_AES_128_CCM_8 | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8 | CipherSuite::TLS13_AES_128_CCM_SHA256
+        | CipherSuite::TLS13_AES_128_CCM_8_SHA256 | CipherSuite::TLS13_SM4_GCM_SM3 | CipherSuite::TLS13_SM4_CCM_SM3 => Some(128),
+        CipherSuite::TLS_DHE_RSA_WITH_AES_256_GCM_SHA384 | CipherSuite::TLS_DHE_PSK_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS13_AES_256_GCM_SHA384 | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 | CipherSuite::TLS_DHE_RSA_WITH_AES_256_CCM
+        | CipherSuite::TLS_DHE_PSK_WITH_AES_256_CCM | CipherSuite::TLS_ECDHE_PSK_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA | CipherSuite::TLS_DHE_RSA_WITH_AES_256_CBC_SHA
+        | CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA256 | CipherSuite::TLS_DHE_RSA_WITH_AES_256_CBC_SHA256
+        | CipherSuite::TLS_PSK_WITH_AES_256_CBC_SHA | CipherSuite::TLS_DHE_PSK_WITH_AES_256_CBC_SHA
+        | CipherSuite::TLS_RSA_PSK_WITH_AES_256_CBC_SHA | CipherSuite::TLS_RSA_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS_PSK_WITH_AES_256_GCM_SHA384 | CipherSuite::TLS_RSA_PSK_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS_PSK_WITH_AES_256_CBC_SHA384 | CipherSuite::TLS_DHE_PSK_WITH_AES_256_CBC_SHA384
+        | CipherSuite::TLS_RSA_PSK_WITH_AES_256_CBC_SHA384 | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384 | CipherSuite::TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA
+        | CipherSuite::TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384 | CipherSuite::TLS_RSA_WITH_AES_256_CCM
+        | CipherSuite::TLS_RSA_WITH_AES_256_CCM_8 | CipherSuite::TLS_DHE_RSA_WITH_AES_256_CCM_8
+        | CipherSuite::TLS_PSK_WITH_AES_256_CCM | CipherSuite::TLS_PSK_WITH_AES_256_CCM_8
+        | CipherSuite::TLS_PSK_DHE_WITH_AES_256_CCM_8 | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8 => Some(256),
+        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 | CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        | CipherSuite::TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256 | CipherSuite::TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256
+        | CipherSuite::TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256 | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        | CipherSuite::TLS_PSK_WITH_CHACHA20_POLY1305_SHA256 | CipherSuite::TLS_RSA_PSK_WITH_CHACHA20_POLY1305_SHA256 => Some(256),
+        _ => None,
+    }
+}
+
 /// The most ciphertext a session holds for the socket: two full records and their overhead.
 /// The output `Vec` is made with this capacity and never grows past it after the handshake.
 pub const TX_CAP: usize = 2 * (16_384 + 512);
@@ -521,6 +599,8 @@ impl TlsCtx {
         let info = &mut self.tls_info;
         info.sni = sni;
         info.cipher = outputs.negotiated_cipher_suite().map(|cs| format!("{:?}", cs.suite()));
+        info.curve = outputs.negotiated_key_exchange_group().map(|g| curve_name(g.name()));
+        info.keysize = outputs.negotiated_cipher_suite().and_then(|cs| keysize_of(cs.suite()));
         // rustls 0.24 implements TLS 1.2 and 1.3 only: a session is one or the other.
         info.protocol_version =
             outputs.protocol_version().map(|pv| if pv == ProtocolVersion::TLSv1_3 { "TLSv1.3" } else { "TLSv1.2" }.to_string());
@@ -834,6 +914,55 @@ impl TlsInputBuffer for VecInput {
 impl TlsInput for VecInput {
     fn storage(&self) -> &[u8] {
         &self.buf
+    }
+}
+
+#[cfg(test)]
+mod curve_keysize_tests {
+    use super::{curve_name, keysize_of};
+    use rustls24::crypto::kx::NamedGroup;
+    use rustls24::crypto::CipherSuite;
+
+    #[test]
+    fn curve_name_covers_every_named_group() {
+        let cases = [
+            (NamedGroup::secp256r1, "secp256r1"),
+            (NamedGroup::secp384r1, "secp384r1"),
+            (NamedGroup::secp521r1, "secp521r1"),
+            (NamedGroup::X25519, "x25519"),
+            (NamedGroup::X448, "x448"),
+            (NamedGroup::brainpoolP256r1tls13, "brainpoolP256r1tls13"),
+            (NamedGroup::brainpoolP384r1tls13, "brainpoolP384r1tls13"),
+            (NamedGroup::brainpoolP512r1tls13, "brainpoolP512r1tls13"),
+            (NamedGroup::FFDHE2048, "ffdhe2048"),
+            (NamedGroup::FFDHE3072, "ffdhe3072"),
+            (NamedGroup::FFDHE4096, "ffdhe4096"),
+            (NamedGroup::FFDHE6144, "ffdhe6144"),
+            (NamedGroup::FFDHE8192, "ffdhe8192"),
+            (NamedGroup::MLKEM512, "MLKEM512"),
+            (NamedGroup::MLKEM768, "MLKEM768"),
+            (NamedGroup::MLKEM1024, "MLKEM1024"),
+            (NamedGroup::secp256r1MLKEM768, "SecP256r1MLKEM768"),
+            (NamedGroup::X25519MLKEM768, "X25519MLKEM768"),
+            (NamedGroup::secp384r1MLKEM1024, "SecP384r1MLKEM1024"),
+        ];
+        for (group, name) in cases {
+            assert_eq!(curve_name(group), name, "{group:?}");
+        }
+        let unknown = NamedGroup(0x00ff);
+        assert_eq!(curve_name(unknown), "unknown");
+    }
+
+    #[test]
+    fn keysize_of_covers_every_arm() {
+        assert_eq!(keysize_of(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256), Some(128));
+        assert_eq!(keysize_of(CipherSuite::TLS13_AES_128_GCM_SHA256), Some(128));
+        assert_eq!(keysize_of(CipherSuite::TLS13_SM4_GCM_SM3), Some(128));
+        assert_eq!(keysize_of(CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384), Some(256));
+        assert_eq!(keysize_of(CipherSuite::TLS13_AES_256_GCM_SHA384), Some(256));
+        assert_eq!(keysize_of(CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256), Some(256));
+        assert_eq!(keysize_of(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256), Some(256));
+        assert_eq!(keysize_of(CipherSuite(0x0000)), None);
     }
 }
 

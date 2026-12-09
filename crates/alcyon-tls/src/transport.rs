@@ -24,6 +24,11 @@ pub struct RustlsTlsInfo {
     /// The DER of the certificate the client presented (its CN feeds the `cert-cn` PROXY v2
     /// sub-TLV). `None` when the client sent no certificate.
     pub client_cert: Option<Vec<u8>>,
+    /// The negotiated key-exchange group name, OpenSSL/IANA style (`ssl_bc_curve`).
+    pub curve: Option<&'static str>,
+    /// The negotiated cipher's symmetric key size in bits (`ssl_bc_use_keysize`,
+    /// `ssl_bc_alg_keysize`).
+    pub keysize: Option<u16>,
     /// The certificate this side presented (server side: the one the resolver picked for the
     /// `ClientHello`), for the `ssl_f_*` fetches. A shared handle: nothing is copied per connection.
     pub local_cert: Option<LocalCert>,
@@ -65,6 +70,8 @@ impl Default for RustlsTlsInfo {
             peer_not_after: None,
             peer_has_cert: false,
             client_cert: None,
+            curve: None,
+            keysize: None,
             local_cert: None,
             capture: None,
         }
