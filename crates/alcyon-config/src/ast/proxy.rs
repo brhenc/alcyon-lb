@@ -482,6 +482,9 @@ pub struct BindConfig {
     pub min_ver: Option<TlsVersion>,
     /// `ssl-max-ver`, likewise.
     pub max_ver: Option<TlsVersion>,
+    /// NEW-IN-3.5 The `http-hardening` profile mask of this bind (`bind ... http-hardening
+    /// <name>`); 0 when the bind applies no profile.
+    pub http_hardening: u32,
 }
 
 impl BindConfig {

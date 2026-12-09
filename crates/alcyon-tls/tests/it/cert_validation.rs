@@ -28,6 +28,7 @@ fn bind(crt: Vec<String>) -> BindConfig {
         id: None,
         min_ver: None,
         max_ver: None,
+        http_hardening: 0,
     }
 }
 

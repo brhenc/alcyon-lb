@@ -7,6 +7,11 @@
 //! Converts raw HTTP/1.1 and HTTP/1.0 wire streams into [`Htx`] blocks.
 
 use crate::htx::{HtxBlockType, HtxSlice};
+use crate::http_hardening::{
+    HTTP_HRD_DEL_UNREG_HDR, HTTP_HRD_DEL_USCORE_HDR_NAM, HTTP_HRD_REJ_CTL_IN_HDR,
+    HTTP_HRD_REJ_DUP_HOST_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_CL_LEAD_ZERO,
+    HTTP_HRD_REJ_CL_TE, HTTP_HRD_REJ_LCASE_METHOD, HTTP_HRD_REJ_USCORE_HDR_NAM,
+};
 use std::io;
 
 /// Current parser phase.
@@ -167,6 +172,10 @@ pub struct H1Parser {
     /// `option accept-unsafe-violations-in-http-request`: a `#` in the request target, and
     /// a forbidden character in an authority, are let through. Kept across `reset`.
     pub accept_unsafe_request: bool,
+    /// NEW-IN-3.5: the `http-hardening` profile mask of the listener this connection came
+    /// in on (`HTTP_HRD_*` bits). 0 means no check runs. The parser carries it so the checks
+    /// can be applied while the head is parsed; the listener is the authoritative store.
+    pub hardening: u32,
     /// Header lines of the request head so far, against [`MAX_REQUEST_HEADERS`].
     pub header_lines: u16,
     /// The last header line was a `TE` that is not sent on (its continuation lines are not).
@@ -361,6 +370,7 @@ impl H1Parser {
             prev_delim_len: 2,
             head_rewritten: false,
             accept_unsafe_request: false,
+            hardening: 0,
             header_lines: 0,
             last_dropped: false,
             seen: 0,
@@ -368,6 +378,13 @@ impl H1Parser {
             host_at: 0,
             line: None,
         }
+    }
+
+    /// Set the `http-hardening` profile mask (NEW-IN-3.5). The mask belongs to the listener; the
+    /// parser holds a copy. Set once at parser creation, it persists across keep-alive requests
+    /// (`reset` does not clear it).
+    pub fn set_hardening(&mut self, mask: u32) {
+        self.hardening = mask;
     }
 
     /// Resets the parser for the next HTTP request/response on a reused/keep-alive connection.
@@ -745,6 +762,11 @@ impl H1Parser {
                 ReqLineScan::Complete(span) => span,
             };
             let (method, uri, version) = (&input[span.method.clone()], &input[span.uri.clone()], &input[span.version.clone()]);
+            // NEW-IN-3.5: `http-hardening` rejects a request whose method is not all uppercase.
+            if self.hardening & HTTP_HRD_REJ_LCASE_METHOD != 0 && method.iter().any(|&b| b.is_ascii_lowercase()) {
+                self.phase = H1Phase::Error;
+                return Err(Refusal::error(400, "lowercase in the request method"));
+            }
             let ascii = method.is_ascii() && uri.is_ascii() && version.is_ascii();
             if ascii {
                 check_request_target_bytes(method, uri)?;
@@ -769,6 +791,50 @@ impl H1Parser {
         self.head_rewritten |= span.eol_len == 1 || !span.canonical;
         self.phase = H1Phase::Headers;
         Ok(span.eol + span.eol_len)
+    }
+
+    /// NEW-IN-3.5: apply the header-name/value `http-hardening` checks (reject underscore,
+    /// reject control character, delete underscore, delete unregistered field). Returns
+    /// `Ok(true)` when the header must be dropped (the caller then skips it), `Ok(false)` to
+    /// keep it, and `Err` (a 400) when a reject check fires. Cold: the common path (mask 0)
+    /// never calls it, so the per-header hot path pays only the `!= 0` test.
+    #[cold]
+    #[inline(never)]
+    fn harden_header_field(
+        &mut self,
+        htx: &mut HtxSlice<'_>,
+        name: std::ops::Range<usize>,
+        value: std::ops::Range<usize>,
+        delim_len: usize,
+    ) -> io::Result<bool> {
+        let hardening = self.hardening;
+        let name_bytes = &htx.as_ref().buf()[name];
+        let value_bytes = &htx.as_ref().buf()[value];
+        if hardening & HTTP_HRD_REJ_USCORE_HDR_NAM != 0 && name_bytes.iter().any(|&b| b == b'_') {
+            self.phase = H1Phase::Error;
+            return Err(Refusal::error(400, "underscore in header field name"));
+        }
+        if hardening & HTTP_HRD_REJ_CTL_IN_HDR != 0
+            && value_bytes.iter().any(|&b| (b < 0x20 && b != 9) || b == 0x7f)
+        {
+            self.phase = H1Phase::Error;
+            return Err(Refusal::error(400, "control character in header field value"));
+        }
+        if hardening & HTTP_HRD_DEL_USCORE_HDR_NAM != 0 && name_bytes.iter().any(|&b| b == b'_') {
+            self.last_dropped = true;
+            self.head_rewritten = true;
+            self.prev_delim_len = delim_len;
+            return Ok(true);
+        }
+        if hardening & HTTP_HRD_DEL_UNREG_HDR != 0
+            && name_bytes.len() > 1 && name_bytes[1] == b'-' && (name_bytes[0] == b'x' || name_bytes[0] == b'X')
+        {
+            self.last_dropped = true;
+            self.head_rewritten = true;
+            self.prev_delim_len = delim_len;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// [`Self::parse_headers`] of the line at `at` in the received head, in place.
@@ -825,6 +891,9 @@ impl H1Parser {
             (line, line_end, delim_len)
         };
         let oom = |e| io::Error::new(io::ErrorKind::OutOfMemory, e);
+        // NEW-IN-3.5: read the listener's `http-hardening` mask once per header line, so the
+        // request path never reloads it from `self` for each individual check.
+        let hardening = self.hardening;
         match line {
             Line::Eoh => {
                 htx.finalize_last_header();
@@ -835,6 +904,11 @@ impl H1Parser {
                 return Ok(delim_len);
             }
             Line::Fold(folded) => {
+                // NEW-IN-3.5: `http-hardening` rejects obs-fold continuation lines.
+                if hardening & HTTP_HRD_REJ_HDR_FOLD != 0 {
+                    self.phase = H1Phase::Error;
+                    return Err(Refusal::error(400, "header folding is not accepted"));
+                }
                 let prefix = if self.prev_delim_len == 2 { "  " } else { " " };
                 append_fold(htx, prefix, &folded).map_err(|e| {
                     if e == crate::htx::HtxError::OutOfMemory {
@@ -856,6 +930,13 @@ impl H1Parser {
             }
             Line::Field { name, value, ascii, rewritten } => {
                 htx.finalize_last_header();
+                // NEW-IN-3.5: `http-hardening` checks on the header name and value. When the
+                // profile mask is 0 (no checks, the default) this is a not-taken branch, so the
+                // hot path pays only the test; the checks themselves live in a cold, out-of-line
+                // function (`harden_header_field`) so they do not bloat the hot path.
+                if hardening != 0 && self.harden_header_field(htx, name.clone(), value.clone(), delim_len)? {
+                    return Ok(line_end + delim_len);
+                }
                 let host = name.len() == 4 && htx.as_ref().buf()[name.clone()].eq_ignore_ascii_case(b"host");
                 if ascii {
                     htx.push_header_in_place(name, value).map_err(oom)?;
@@ -924,7 +1005,14 @@ impl H1Parser {
 
 
     fn on_headers_finished(&mut self, htx: &mut HtxSlice<'_>) -> io::Result<()> {
+        // NEW-IN-3.5: read the listener's `http-hardening` mask once per head, not per check.
+        let hardening = self.hardening;
         if !self.is_response {
+            // NEW-IN-3.5: `http-hardening` rejects a request with more than one `Host` header.
+            if hardening & HTTP_HRD_REJ_DUP_HOST_HDR != 0 && self.hosts > 1 {
+                self.phase = H1Phase::Error;
+                return Err(Refusal::error(400, "duplicate Host header"));
+            }
             // The authority against `Host`, as HAProxy checks it at the end of the head
             // (`h1_parse_msg_hdrs`) and normalises it (`http_scheme_based_normalize`).
             // Where the one `Host` is, when there is at most one: not looked for again.
@@ -993,6 +1081,11 @@ impl H1Parser {
                     io::ErrorKind::InvalidData,
                     "invalid Content-Length value",
                 ));
+            }
+            // NEW-IN-3.5: `http-hardening` rejects a `Content-Length` with a leading zero.
+            if hardening & HTTP_HRD_REJ_CL_LEAD_ZERO != 0 && first.len() > 1 && first.starts_with('0') {
+                self.phase = H1Phase::Error;
+                return Err(Refusal::error(400, "Content-Length with a leading zero"));
             }
             padded_cl |= first.len() > 1 && first.starts_with('0');
             for p in parts {
@@ -1087,6 +1180,12 @@ impl H1Parser {
                 htx.replace_block_value(i, b"chunked").map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
                 self.head_rewritten = true;
             }
+        }
+        // NEW-IN-3.5: `http-hardening` rejects a request with both `Content-Length` and
+        // `Transfer-Encoding` (instead of dropping the length).
+        if hardening & HTTP_HRD_REJ_CL_TE != 0 && te.present && self.content_length.is_some() {
+            self.phase = H1Phase::Error;
+            return Err(Refusal::error(400, "Content-Length with Transfer-Encoding"));
         }
         if te.present && self.content_length.is_some() {
             // T-E + C-L: the length goes and the connection closes (`h1_parse_msg_hdrs`).

@@ -1137,6 +1137,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
         id: None,
         min_ver: None,
         max_ver: None,
+        http_hardening: 0,
     };
     let prefix = format!("'bind {}' in section '{section}'", tokens[1].text);
     let arg = |i: usize, what: &str| -> Result<&Token, ConfigError> {
@@ -1364,6 +1365,18 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str) -> Result<
                         format!("{prefix} : 'thread' : only 'thread all' is supported by Alcyon, found '{}'", a.text),
                     ));
                 }
+                i += 1;
+            }
+            // NEW-IN-3.5: apply an `http-hardening` profile to the requests received on this
+            // listener. The profile is resolved against the registry of declared sections
+            // (the implicit `trusted`/`untrusted` and, for a local client, `auto`); a profile
+            // that is not yet declared is refused (`L11`).
+            "http-hardening" => {
+                let a = arg(i, "expects a profile name as argument")?;
+                let mask = crate::ast::http_hardening::resolve_profile_mask(&a.text, true).map_err(|e| {
+                    ConfigError::new(a.line, a.col, format!("{prefix} : 'http-hardening' : {e}"))
+                })?;
+                bind.http_hardening = mask;
                 i += 1;
             }
             _ => return Err(super::bind_keywords::unimplemented_bind_keyword(tokens, i, section)),

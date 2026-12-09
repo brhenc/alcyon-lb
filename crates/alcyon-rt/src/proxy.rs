@@ -3551,12 +3551,17 @@ impl TcpSession {
         // and the FFI one needs a feature `alcyon-rt` does not have), so a boxed one would be a
         // branch no run can take; a kind added later must come with its way in.
         debug_assert_eq!(self.parser_kind, alcyon_proto::parser::ParserKind::H1, "only the built-in parser is wired");
-        let new_parser = |unsafe_ok: bool| {
+        let new_parser = |unsafe_ok: bool, hardening: u32| {
             let mut p = alcyon_proto::H1Parser::new(false);
             alcyon_proto::parser::HttpStream::set_accept_unsafe_request(&mut p, unsafe_ok);
+            p.set_hardening(hardening);
             p
         };
-        let mut h1_parser = new_parser(self.accept_unsafe_request);
+        let hardening = crate::engine::HTTP_HARDENING_MASKS
+            .get()
+            .and_then(|m| m.get(self.so_id as usize).copied())
+            .unwrap_or(0);
+        let mut h1_parser = new_parser(self.accept_unsafe_request, hardening);
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there
         // in place (`index_head_in_place`): its blocks are descriptors over those bytes, names
         // as they came in; only what the parser changes, and what the rules add, goes after it.
@@ -3592,7 +3597,7 @@ impl TcpSession {
                 Err(e) if e.kind() == io::ErrorKind::OutOfMemory && !sized => {
                     sized = true;
                     lines = self.req.readable()[..head_len].iter().filter(|&&b| b == b'\n').count() + 3;
-                    h1_parser = new_parser(self.accept_unsafe_request);
+                    h1_parser = new_parser(self.accept_unsafe_request, hardening);
                 }
                 Err(e) => return Err(e),
             }

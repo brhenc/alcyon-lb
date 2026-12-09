@@ -71,6 +71,7 @@ pub mod exp;
 pub mod ffi_h1;
 pub mod h1;
 pub mod h1_encode;
+pub mod http_hardening;
 pub mod parser;
 pub mod response_head;
 pub mod h2;
@@ -101,6 +102,27 @@ pub use conn::{ConnFlags, ConnId, Connection};
 pub use endpoint::{Endpoint, ScFlags, ScState, SeDesc, SeFlags, StConn};
 pub use exp::{apply_cliexp, apply_srvexp, extract_cookie, rewrite_header_block, CompiledExp};
 pub use h1::{H1Parser, H1Phase};
+pub use http_hardening::{
+    HTTP_HRD_ALL,
+    HTTP_HRD_ALL_DELETE,
+    HTTP_HRD_ALL_REJECT,
+    HTTP_HRD_DEFAULT,
+    HTTP_HRD_DEL_ALL_TLR,
+    HTTP_HRD_DEL_UNREG_HDR,
+    HTTP_HRD_DEL_UNREG_TLR,
+    HTTP_HRD_DEL_USCORE_HDR_NAM,
+    HTTP_HRD_DEL_USCORE_TLR_NAM,
+    HTTP_HRD_REJ_CL_LEAD_ZERO,
+    HTTP_HRD_REJ_CL_TE,
+    HTTP_HRD_REJ_CTL_IN_HDR,
+    HTTP_HRD_REJ_DUP_HOST_HDR,
+    HTTP_HRD_REJ_HDR_FOLD,
+    HTTP_HRD_REJ_LCASE_METHOD,
+    HTTP_HRD_REJ_USCORE_HDR_NAM,
+    HTTP_HRD_REJ_USCORE_TLR_NAM,
+    HTTP_HRD_TRUSTED_DEFAULT,
+    HTTP_HRD_UNTRUSTED_DEFAULT,
+};
 pub use parser::{
     available, build, Differential, DifferentialStream, HttpParser, HttpStream, Mismatch,
     OnMismatch, ParserKind,

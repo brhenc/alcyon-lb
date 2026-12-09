@@ -308,6 +308,7 @@ mod http_check_sequences;
 mod http_check_status;
 mod http_close;
 mod http_encode_map;
+mod http_hardening_request;
 mod http_keep_alive_timeout;
 mod http_proxy;
 mod http_after_response_sc;

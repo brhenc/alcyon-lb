@@ -49,6 +49,8 @@ pub use ring::*;
 
 pub mod resolvers;
 pub use resolvers::*;
+pub mod http_hardening;
+pub use http_hardening::*;
 
 /// Full `HAProxy` configuration containing one or more proxy sections.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

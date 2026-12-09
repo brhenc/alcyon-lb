@@ -75,6 +75,12 @@ thread_local! {
     static RES_LOG_LEVEL: Cell<i8> = const { Cell::new(0) };
 }
 
+/// NEW-IN-3.5: the `http-hardening` profile mask for each listener `luid` (the connection's
+/// `so_id`), indexed by `luid`. Set once, by the first worker to start, from the shared
+/// listeners (every worker clones the same config, so the `luid` -> mask map is identical
+/// across workers); read per request. `OnceLock::get` is a plain acquire load (no write).
+pub static HTTP_HARDENING_MASKS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
 /// What an idle server connection is pooled under. `HAProxy` keeps idle connections per
 /// server (`srv->per_thr[tid]`) and finds one by a hash of what shaped it
 /// (`be_calculate_conn_hash`): the server, the destination address and the connection's
@@ -5967,6 +5973,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 id: None,
                 min_ver: None,
                 max_ver: None,
+                http_hardening: 0,
             });
         }
     }
@@ -7127,6 +7134,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     id: None,
                     min_ver: None,
                     max_ver: None,
+                    http_hardening: 0,
                 }]
             } else {
                 listen.binds.clone()
@@ -7157,6 +7165,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
                     listener.accept_netscaler_cip = b.accept_netscaler_cip;
                     listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                    listener.http_hardening = b.http_hardening;
                     listener.tls.clone_from(&tls);
                     let l_idx = listeners.len();
                     let lfd = listener.raw_fd();
@@ -7209,6 +7218,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
                         listener.accept_netscaler_cip = b.accept_netscaler_cip;
                         listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                        listener.http_hardening = b.http_hardening;
                         listener.tls.clone_from(&tls);
                         let l_idx = listeners.len();
                         let lfd = listener.raw_fd();
@@ -7283,6 +7293,18 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             });
         let any_log_profile = any_targets && proxies.iter().any(|p| p.any_log_profile);
 
+        // NEW-IN-3.5: build the `luid` -> `http-hardening` mask map from the listeners (each
+        // carries its `luid` and its profile mask). One allocation at worker start; per
+        // request the parser only reads it via the global `OnceLock` above.
+        let http_hardening_masks: Vec<u32> = {
+            let max_luid = listeners.iter().map(|l| l.luid).max().unwrap_or(0);
+            let mut masks = vec![0u32; max_luid as usize + 1];
+            for l in &listeners {
+                masks[l.luid as usize] = l.http_hardening;
+            }
+            masks
+        };
+        let _ = HTTP_HARDENING_MASKS.set(http_hardening_masks);
         let mut engine = Engine {
             quic_listeners,
             poller,
