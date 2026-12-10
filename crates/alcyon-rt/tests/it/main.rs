@@ -709,3 +709,4 @@ mod send_name_header;
 mod tune_socket_buffers;
 mod chunked_body_abort_forward;
 mod ssl_bc_curve_key;
+mod ring_verify_ca;
