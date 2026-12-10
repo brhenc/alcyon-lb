@@ -52,9 +52,16 @@ pub enum RingServerAddr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingServer {
     pub name: String,
+    /// The line the `server` line was read on.
+    pub line: usize,
     pub addr: RingServerAddr,
-    /// `ssl`: the connection is TLS (`verify none` is the only verification supported).
+    /// `ssl`: the connection is TLS.
     pub ssl: bool,
+    /// `verify required`: the server's certificate is verified against `ca_file`.
+    /// `verify none` (the default): no verification.
+    pub verify_required: bool,
+    /// `ca-file <path>`: the PEM bundle the certificate is verified against.
+    pub ca_file: Option<String>,
     /// `log-proto octet-count`: each event is sent as `<len> <event>` (RFC 6587) instead of
     /// being terminated by a line feed.
     pub octet_count: bool,

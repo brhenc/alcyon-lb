@@ -683,3 +683,4 @@ mod tune_renice;
 mod req_hdr_names_restrict;
 mod send_name_header;
 mod tune_socket_buffers;
+mod ring_verify_ca;

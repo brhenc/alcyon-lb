@@ -122,16 +122,27 @@ fn parse_ring_server(tokens: &[Token], kw: &Token) -> Result<RingServer, ConfigE
         }
         RingServerAddr::Tcp(sa)
     };
-    let mut server = RingServer { name: name.text.clone(), addr: target, ssl: false, octet_count: false };
+    let mut server = RingServer { name: name.text.clone(), line: kw.line, addr: target, ssl: false, verify_required: false, ca_file: None, octet_count: false };
     let mut i = 3;
     while i < tokens.len() {
         match tokens[i].text.as_str() {
             "ssl" => server.ssl = true,
             "verify" => {
                 let v = tokens.get(i + 1).map(|t| t.text.as_str());
-                if v != Some("none") {
-                    return Err(err(&tokens[i], "'verify' on a ring server is not implemented: only 'verify none' is"));
+                match v {
+                    Some("none") => server.verify_required = false,
+                    Some("required") => server.verify_required = true,
+                    other => {
+                        return Err(err(&tokens[i], format!("'verify' : unknown verify method '{}', only 'none' and 'required' are supported.", other.unwrap_or(""))));
+                    }
                 }
+                i += 1;
+            }
+            "ca-file" => {
+                let Some(path) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) else {
+                    return Err(err(&tokens[i], "'ca-file' expects a path as argument."));
+                };
+                server.ca_file = Some(path.text.clone());
                 i += 1;
             }
             "log-proto" => {

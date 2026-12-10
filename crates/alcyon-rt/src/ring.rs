@@ -290,16 +290,21 @@ fn connect(server: &RingServer, connect_timeout: Duration, write_timeout: Durati
         return Ok(Box::new(sock));
     }
     let name = alcyon_tls::parse_server_name(&sni).map_err(io::Error::other)?;
-    Ok(Box::new(client_tls(sock, name)?))
+    Ok(Box::new(client_tls(sock, name, server)?))
 }
 
-/// A TLS client over `sock`, on rustls 0.24 and the active provider (T461). The only
-/// verification a ring server offers is `verify none`.
+/// A TLS client over `sock`, on rustls 0.24 and the active provider (T461). Verification is
+/// `verify none` (no verification) or `verify required` against the server's `ca-file`.
 fn client_tls<S: io::Read + Write + Send + 'static>(
     sock: S,
     name: rustls24::pki_types::ServerName<'static>,
+    server: &RingServer,
 ) -> io::Result<alcyon_tls::blocking::BlockingTls<S>> {
-    let opts = alcyon_tls::BackendTlsOptions { verify_required: false, ..alcyon_tls::BackendTlsOptions::default() };
+    let opts = alcyon_tls::BackendTlsOptions {
+        verify_required: server.verify_required,
+        ca_file: server.ca_file.as_deref().map(std::path::PathBuf::from),
+        ..alcyon_tls::BackendTlsOptions::default()
+    };
     let kind = alcyon_tls::provider::active();
     let cfg = alcyon_tls::tcp::build_backend_client_config_with(&opts, kind).map_err(io::Error::other)?;
     alcyon_tls::blocking::BlockingTls::connect(&cfg, kind, name, sock)

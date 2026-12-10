@@ -714,10 +714,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
 
     if let Some(g) = global.as_ref() {
         apply_ssl_bases(g, &mut listens, &mut frontends, &mut backends, &mut log_forwards);
+        rebase_ring_ssl(&mut rings, g.ca_base.as_deref());
     }
     resolve_ssl_paths(&mut listens, &mut frontends, &mut backends, &mut log_forwards);
     check_bind_client_auth(&listens, &frontends, &log_forwards)?;
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
+    check_rings(&rings, global.as_ref().and_then(|g| g.ssl_server_verify) == Some(SslVerify::None))?;
     if let Some(g) = global.as_ref() {
         apply_ssl_default_versions(g, &mut listens, &mut frontends, &mut backends)?;
         apply_ssl_maxrecord(g, &mut listens, &mut frontends, &mut backends);
@@ -1042,6 +1044,20 @@ fn apply_ssl_bases(
     }
 }
 
+/// `ca-base` rewrites a ring server's `ca-file`, the same way it rewrites a server's.
+fn rebase_ring_ssl(rings: &mut [crate::ast::RingSection], ca_base: Option<&str>) {
+    if ca_base.is_none() {
+        return;
+    }
+    for ring in rings.iter_mut() {
+        for srv in &mut ring.servers {
+            if let Some(p) = srv.ca_file.as_mut().filter(|p| !p.starts_with('@')) {
+                under_base(ca_base, p);
+            }
+        }
+    }
+}
+
 /// Carry the `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings to every bind and
 /// server, so the loader reads the private key from `<crt>.key` as `HAProxy` does. When the global
 /// section leaves the defaults (`all` extra files, no extension removal), the fields are left
@@ -1360,6 +1376,44 @@ fn apply_ssl_server_verify(
         if none {
             for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()).filter(|s| s.verify.is_none()) {
                 ssl.verify = Some(SslVerify::None);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `ring` section's servers: a `verify required` server needs a `ca-file`
+/// (`HAProxy`'s `ssl_sock_prepare_srv_ctx` message), and a `ca-file` that cannot be loaded
+/// fails `-c` (`HAProxy`: "'ca-file' : unable to load <path>").
+fn check_rings(rings: &[crate::ast::RingSection], global_ssl_server_verify_none: bool) -> Result<(), ConfigError> {
+    for ring in rings {
+        for srv in &ring.servers {
+            if !srv.verify_required {
+                continue;
+            }
+            let who = format!("'server {}/{}'", ring.name, srv.name);
+            let Some(path) = srv.ca_file.as_deref() else {
+                if global_ssl_server_verify_none {
+                    return Err(ConfigError::new(
+                        srv.line,
+                        1,
+                        format!("{who} : verify is enabled but no CA file specified."),
+                    ));
+                }
+                return Err(ConfigError::new(
+                    srv.line,
+                    1,
+                    format!(
+                        "{who} : verify is enabled by default but no CA file specified. If you're running on a LAN where you're certain to trust the server's certificate, please set an explicit 'verify none' statement on the 'server' line, or use 'ssl-server-verify none' in the global section to disable server-side verifications by default."
+                    ),
+                ));
+            };
+            if !pem_ca_file_is_loadable(path) {
+                return Err(ConfigError::new(
+                    srv.line,
+                    1,
+                    format!("'{who}' : 'ca-file' : unable to load {path}"),
+                ));
             }
         }
     }
