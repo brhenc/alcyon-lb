@@ -512,8 +512,11 @@ fn server_template_refusals_are_haproxys() {
     assert_eq!(t(""), "'server-template' expects <prefix> <nb | range> <addr>[:<port>] as arguments.");
     assert_eq!(t("s 2 a.test:80 from"), "'server-template l/s' : from: missing value.");
     assert_eq!(t("s 2 a.test:80 from bogus"), "'server-template l/s' : invalid 'bogus' value for 'from' keyword.");
-    assert!(t("s 2 a.test:80 from be:l").contains("from"), "refused: Alcyon has no server defaults to copy from another backend");
-    assert!(t("s 2 a.test:80 from srv:s1").contains("from"));
+    // `from be:<backend>` is accepted: it copies that backend's default-server.
+    parse_str(&backend("  default-server weight 3\n  server-template s 2 127.0.0.1:80 from be:l")).expect("accepted");
+    assert_eq!(t("s 2 a.test:80 from srv:s1"), "'server-template l/s' : from: unknown server 's1' in backend 'l'.");
+    assert_eq!(t("s 2 a.test:80 from be:nosuch"), "'server-template l/s' : from: unknown backend instance 'nosuch'.");
+    assert_eq!(t("s 2 a.test:80 from none from none"), "'server-template l/s' : 'from' keyword can only be specified once.");
     // An SRV name is accepted (T487, `srv_record_names_need_a_resolvers_section`).
     parse_str(&format!("resolvers r\n  nameserver ns1 127.0.0.1:53\n{}", backend("  server-template s 2 _http._tcp.x resolvers r"))).expect("accepted");
     // A slot that clashes with a server already there.
