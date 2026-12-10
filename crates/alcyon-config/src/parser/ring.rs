@@ -122,7 +122,7 @@ fn parse_ring_server(tokens: &[Token], kw: &Token) -> Result<RingServer, ConfigE
         }
         RingServerAddr::Tcp(sa)
     };
-    let mut server = RingServer { name: name.text.clone(), line: kw.line, addr: target, ssl: false, verify_required: false, ca_file: None, octet_count: false };
+    let mut server = RingServer { name: name.text.clone(), line: kw.line, addr: target, ssl: false, verify_required: false, verify_explicit: false, ca_file: None, octet_count: false };
     let mut i = 3;
     while i < tokens.len() {
         match tokens[i].text.as_str() {
@@ -130,8 +130,8 @@ fn parse_ring_server(tokens: &[Token], kw: &Token) -> Result<RingServer, ConfigE
             "verify" => {
                 let v = tokens.get(i + 1).map(|t| t.text.as_str());
                 match v {
-                    Some("none") => server.verify_required = false,
-                    Some("required") => server.verify_required = true,
+                    Some("none") => (server.verify_required, server.verify_explicit) = (false, true),
+                    Some("required") => (server.verify_required, server.verify_explicit) = (true, true),
                     other => {
                         return Err(err(&tokens[i], format!("'verify' : unknown verify method '{}', only 'none' and 'required' are supported.", other.unwrap_or(""))));
                     }

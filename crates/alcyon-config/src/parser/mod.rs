@@ -719,7 +719,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     resolve_ssl_paths(&mut listens, &mut frontends, &mut backends, &mut log_forwards);
     check_bind_client_auth(&listens, &frontends, &log_forwards)?;
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
-    check_rings(&rings, global.as_ref().and_then(|g| g.ssl_server_verify) == Some(SslVerify::None))?;
+    check_rings(&mut rings, global.as_ref().and_then(|g| g.ssl_server_verify) == Some(SslVerify::None))?;
     if let Some(g) = global.as_ref() {
         apply_ssl_default_versions(g, &mut listens, &mut frontends, &mut backends)?;
         apply_ssl_maxrecord(g, &mut listens, &mut frontends, &mut backends);
@@ -1384,11 +1384,15 @@ fn apply_ssl_server_verify(
 
 /// Validates a `ring` section's servers: a `verify required` server needs a `ca-file`
 /// (`HAProxy`'s `ssl_sock_prepare_srv_ctx` message), and a `ca-file` that cannot be loaded
-/// fails `-c` (`HAProxy`: "'ca-file' : unable to load <path>").
-fn check_rings(rings: &[crate::ast::RingSection], global_ssl_server_verify_none: bool) -> Result<(), ConfigError> {
-    for ring in rings {
-        for srv in &ring.servers {
-            if !srv.verify_required {
+/// fails `-c` (`HAProxy`: "'ca-file' : unable to load <path>"). An `ssl` server that names no
+/// `verify` takes the global `ssl-server-verify` first, as `HAProxy`'s ring servers do.
+fn check_rings(rings: &mut [crate::ast::RingSection], global_ssl_server_verify_none: bool) -> Result<(), ConfigError> {
+    for ring in rings.iter_mut() {
+        for srv in &mut ring.servers {
+            if srv.ssl && !srv.verify_explicit {
+                srv.verify_required = !global_ssl_server_verify_none;
+            }
+            if !srv.ssl || !srv.verify_required {
                 continue;
             }
             let who = format!("'server {}/{}'", ring.name, srv.name);
@@ -1412,7 +1416,7 @@ fn check_rings(rings: &[crate::ast::RingSection], global_ssl_server_verify_none:
                 return Err(ConfigError::new(
                     srv.line,
                     1,
-                    format!("'{who}' : 'ca-file' : unable to load {path}"),
+                    format!("{who} : 'ca-file' : unable to load {path}"),
                 ));
             }
         }

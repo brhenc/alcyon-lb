@@ -275,3 +275,31 @@ fn r10_ca_base_rebases_relative_ca_file() {
     let (rc, text) = check_config(&cfg);
     assert_eq!(rc, 0, "R10: rc={rc}\n{text}");
 }
+
+/// A ring `ssl` server that names no `verify` takes the global `ssl-server-verify`, which is
+/// `required` unless the global section says `none`: HAProxy refuses the line without a CA file.
+#[test]
+fn r11_ssl_without_verify_defaults_to_required() {
+    let cfg = "ring myring\n  server s1 127.0.0.1:1514 ssl\n";
+    let (rc, text) = check_config(cfg);
+    assert_eq!(rc, 1, "R11: rc={rc}\n{text}");
+    assert!(text.contains("verify is enabled by default but no CA file specified"), "{text}");
+}
+
+/// `ssl-server-verify none` in the global section makes the unverified default explicit.
+#[test]
+fn r12_ssl_without_verify_under_global_none_loads() {
+    let cfg = "global\n  ssl-server-verify none\nring myring\n  server s1 127.0.0.1:1514 ssl\n";
+    let (rc, text) = check_config(cfg);
+    assert_eq!(rc, 0, "R12: rc={rc}\n{text}");
+}
+
+/// The `ca-file` error names the server once, quoted once, as HAProxy's does.
+#[test]
+fn r13_ca_file_error_quotes_the_server_once() {
+    let cfg = "ring myring\n  server s1 127.0.0.1:1514 ssl verify required ca-file /nonexistent/ca.pem\n";
+    let (rc, text) = check_config(cfg);
+    assert_eq!(rc, 1, "R13: rc={rc}\n{text}");
+    assert!(!text.contains("''server"), "{text}");
+    assert!(text.contains("'ca-file' : unable to load /nonexistent/ca.pem"), "{text}");
+}
