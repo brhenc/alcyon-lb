@@ -13,6 +13,9 @@ pub(crate) enum ServerFrom {
     None,
     /// `from be:` / `from srv:`: the resolved settings; keywords start at 5.
     Base(DefaultServerConfig),
+    /// A `server-template` line: the `from` was already resolved and stripped, so the
+    /// constructed line starts its keywords at 3.
+    Template(Option<DefaultServerConfig>),
 }
 
 /// What a `from` value can name: the section being parsed, and the `backend` and `listen`
@@ -262,6 +265,7 @@ pub(crate) fn parse_server(
         ServerFrom::UnnamedDefault => default_server,
         ServerFrom::None => None,
         ServerFrom::Base(cfg) => Some(cfg),
+        ServerFrom::Template(cfg) => cfg.as_ref(),
     };
     let mut init_addr = base.and_then(|d| d.init_addr).unwrap_or_default();
     let mut resolvers = base.and_then(|d| d.resolvers.clone());
@@ -335,6 +339,7 @@ pub(crate) fn parse_server(
     let mut i = match from {
         ServerFrom::UnnamedDefault => 3,
         ServerFrom::None | ServerFrom::Base(_) => 5,
+        ServerFrom::Template(_) => 3,
     };
     while i < tokens.len() {
         if let Some(last) = parse_server_ssl_keyword(&mut ssl, tokens, i, who)? {
@@ -966,12 +971,15 @@ fn atoi(s: &str) -> i64 {
 /// number, so each slot is a server of its own that shares the name (and, with `resolvers`, the
 /// resolution) with its siblings.
 ///
-/// `from none` ignores `default-server`. `from be:<backend>` and `from srv:<server>` copy the
-/// settings of another backend's default server or of a server, which Alcyon does not keep: refused.
+/// `from none` ignores `default-server`. `from be:<backend>` and `from srv:<backend>/<server>`
+/// copy the settings of another backend's default server or of a server (`resolve_from_value`).
 pub(crate) fn parse_server_template(
     servers: &mut Vec<Server>,
     extras: &mut ServerExtras,
     default_server: Option<&DefaultServerConfig>,
+    named: &std::collections::HashMap<String, DefaultServerConfig>,
+    backends: &[BackendSection],
+    listens: &[ListenSection],
     proxy: &str,
     mode: Mode,
     tokens: &[Token],
@@ -993,23 +1001,29 @@ pub(crate) fn parse_server_template(
     }
     let who = format!("'server-template {proxy}/{prefix}' : ");
     let mut rest = 4;
-    let mut default_server = default_server;
+    let mut from: Option<ServerFrom> = None;
     if tokens.get(4).is_some_and(|t| t.text == "from") {
-        let from = tokens.get(5).filter(|t| !t.text.is_empty());
-        let Some(from) = from else {
+        let from_tok = tokens.get(5).filter(|t| !t.text.is_empty());
+        let Some(from_tok) = from_tok else {
             return Err(ConfigError::new(tokens[4].line, tokens[4].col, format!("{who}from: missing value.")));
         };
-        if from.text == "none" {
-            default_server = None;
-        } else if from.text.starts_with("be:") || from.text.starts_with("srv:") {
-            return Err(ConfigError::new(
-                from.line,
-                from.col,
-                format!("{who}'from {}' is not supported: Alcyon settings come from default-server or 'from none' only.", from.text),
-            ));
-        } else {
-            return Err(ConfigError::new(from.line, from.col, format!("{who}invalid '{}' value for 'from' keyword.", from.text)));
+        let scope = FromScope {
+            name: proxy,
+            servers: &servers[..],
+            extras: &*extras,
+            named,
+            default_server,
+            backends,
+            listens,
+        };
+        let base = resolve_from_value(&who, &from_tok.text, &scope, kw)?;
+        if tokens.get(6).is_some_and(|t| t.text == "from") {
+            return Err(ConfigError::new(kw.line, kw.col, format!("{who}'from' keyword can only be specified once.")));
         }
+        from = Some(match base {
+            None => ServerFrom::Template(None),
+            Some(cfg) => ServerFrom::Template(Some(cfg)),
+        });
         rest = 6;
     }
     let mut line: Vec<Token> = Vec::with_capacity(tokens.len());
@@ -1028,9 +1042,10 @@ pub(crate) fn parse_server_template(
         line.push(tokens[3].clone());
         line.extend_from_slice(&tokens[rest.min(tokens.len())..]);
         let before = servers.len();
-        // The template stripped its own `from` (see above) and already reduced `default_server`
-        // to `None` for `from none`, so the per-server line starts at the usual keyword position.
-        parse_server(servers, extras, default_server, &ServerFrom::UnnamedDefault, proxy, mode, &line, kw)?;
+        // The template stripped its own `from` (see above) and already resolved it, so the
+        // per-server line starts at the usual keyword position.
+        let server_from = from.as_ref().unwrap_or(&ServerFrom::UnnamedDefault);
+        parse_server(servers, extras, default_server, server_from, proxy, mode, &line, kw)?;
         if n == low && extras.names.last().is_some_and(|e| e.index as usize == before) {
             if let Some(e) = extras.names.last_mut() {
                 e.template = Some(prefix.as_str().into());

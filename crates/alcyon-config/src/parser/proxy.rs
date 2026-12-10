@@ -600,6 +600,9 @@ pub(crate) fn parse_listen_directive(
             &mut proxy.servers,
             &mut proxy.server_extras,
             proxy.default_server.as_ref(),
+            &proxy.named_default_servers,
+            others.0,
+            others.1,
             &proxy.name,
             proxy.mode,
             tokens,
@@ -1042,7 +1045,7 @@ pub(crate) fn parse_backend_directive(
             be.server_extras.proxy_source = Some(server::parse_source_arg(&tokens[..], None, false)?);
             Ok(())
         }
-        "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, be.mode, tokens, kw),
+        "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.named_default_servers, others.0, others.1, &be.name, be.mode, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
         "http-request" => in_section(
             parse_http_req_rule(&mut be.http_req_rules, tokens, kw)
