@@ -3,7 +3,7 @@
 
 //! `purge server`, `purge all servers` and `purge backend` on the stats socket.
 //! Every answer below was measured on `HAProxy` 3.5-dev11
-//! (`PURGE_ORACLE=<haproxy>` runs this file against it).
+//! (`T281_ORACLE=<haproxy>` runs this file against it).
 
 use crate::common;
 
@@ -91,7 +91,7 @@ fn start(dir: &std::path::Path, sock: &str, ports: &[(&str, &str)]) -> Proc {
     }
     let path = dir.join("c.cfg");
     std::fs::write(&path, cfg).unwrap();
-    let bin = std::env::var("PURGE_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
     let child = Command::new(bin)
         .arg("-f")
         .arg(&path)
