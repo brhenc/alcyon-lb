@@ -1067,14 +1067,8 @@ fn cond_fetch_conflicts(fetch: &str, where_: CondWhere) -> bool {
     }
 }
 
-/// The fetch of an ACL term's expression, for [`cond_fetch_conflicts`]: an inline `{ ... }`
-/// term's own, or the named ACL's.
-fn cond_term_fetch<'b>(term: &'b AclTerm, acls: &'b [AclRule]) -> Option<&'b str> {
-    let expr = if term.name.starts_with('{') {
-        term.name.trim().trim_start_matches('{').trim_end_matches('}')
-    } else {
-        acls.iter().find(|a| a.name == term.name)?.expr.as_str()
-    };
+/// The fetch of an expression, for [`cond_fetch_conflicts`]: the sample fetch it starts with.
+fn expr_fetch(expr: &str) -> Option<&str> {
     let word = split_top_level(expr.trim(), char::is_whitespace)
         .into_iter()
         .next()
@@ -1087,11 +1081,27 @@ fn cond_term_fetch<'b>(term: &'b AclTerm, acls: &'b [AclRule]) -> Option<&'b str
     (!fetch.is_empty()).then_some(fetch)
 }
 
+/// The fetches of every expression in a term, in order: an inline `{ ... }` term's own, or the
+/// named ACL's -- a name declared by several `acl` lines carries one entry per line, as in
+/// `HAProxy` (`acl->expr` is the list of every expression of the ACL).
+fn term_fetches<'a>(term: &'a AclTerm, acls: &'a [AclRule]) -> Vec<&'a str> {
+    if term.name.starts_with('{') {
+        let expr = term.name.trim().trim_start_matches('{').trim_end_matches('}');
+        return expr_fetch(expr).into_iter().collect();
+    }
+    let mut out = Vec::new();
+    for rule in acls.iter().filter(|a| a.name == term.name) {
+        out.extend(expr_fetch(&rule.expr));
+    }
+    out
+}
+
 /// One section's condition warnings, as `(line, text)`: a condition that can never match in
 /// the rule set, which `HAProxy` warns about from `tcp_parse_tcp_req`/`tcp_parse_tcp_rep` and
 /// `warnif_misplaced_{conn,ses,req}_cond`.
 fn section_cond_warnings(
     kind: &str,
+    res_kind: &str,
     acls: &[AclRule],
     conn: &[Located<TcpReqConnRule>],
     session: &[Located<TcpReqSessionRule>],
@@ -1117,30 +1127,74 @@ fn section_cond_warnings(
             ("tcp-request", "content") => CondWhere::ReqCnt,
             _ => CondWhere::ResCnt,
         };
+        // A `listen` section is both a frontend and a backend: its request rules are checked
+        // as frontend rules, its response rules as backend rules (`HAProxy`: `PR_CAP_FE` and
+        // `PR_CAP_BE` together, `sample_ckp_names(where)`).
+        let kind = if directive == "tcp-response" { res_kind } else { kind };
+        // `HAProxy`'s `acl_cond_conflicts`: the first term (in the first suite) whose ACL does
+        // not intersect the rule's place -- every expression of the term is incompatible.
+        let mut all_incompatible: Option<(&str, &str)> = None;
         for suite in cond.suites() {
             for term in suite {
-                let fetch = match cond_term_fetch(term, acls) {
-                    Some(f) if cond_fetch_conflicts(f, where_) => f,
-                    _ => continue,
-                };
-                let named = !term.name.starts_with('{');
-                out.push((
-                    line,
-                    if named {
-                        format!(
-                            "acl '{name}' will never match in '{directive} {action}' because it only \
-                             involves keywords that are incompatible with '{kind} {directive} {action} rule'",
-                            name = term.name
-                        )
-                    } else {
-                        format!(
-                            "anonymous acl will never match in '{directive} {action}' because it uses \
-                             keyword '{fetch}' which is incompatible with '{kind} {directive} {action} rule'"
-                        )
-                    },
-                ));
+                let fetches = term_fetches(term, acls);
+                if fetches.is_empty() {
+                    continue;
+                }
+                if fetches.iter().all(|f| cond_fetch_conflicts(f, where_)) {
+                    all_incompatible = Some((term.name.as_str(), fetches[0]));
+                    break;
+                }
+            }
+            if all_incompatible.is_some() {
                 break;
             }
+        }
+        if let Some((name, fetch)) = all_incompatible {
+            out.push((
+                line,
+                if name.starts_with('{') {
+                    format!(
+                        "anonymous acl will never match in '{directive} {action}' because it uses \
+                         keyword '{fetch}' which is incompatible with '{kind} {directive} {action} rule'"
+                    )
+                } else {
+                    format!(
+                        "acl '{name}' will never match in '{directive} {action}' because it only \
+                         involves keywords that are incompatible with '{kind} {directive} {action} rule'"
+                    )
+                },
+            ));
+            continue;
+        }
+        // `HAProxy`'s `acl_cond_kw_conflicts`: the first expression (in the first suite) that
+        // conflicts with the rule's place.
+        let mut partial: Option<(&str, &str)> = None;
+        for suite in cond.suites() {
+            for term in suite {
+                for fetch in term_fetches(term, acls) {
+                    if cond_fetch_conflicts(fetch, where_) {
+                        partial = Some((term.name.as_str(), fetch));
+                        break;
+                    }
+                }
+                if partial.is_some() {
+                    break;
+                }
+            }
+            if partial.is_some() {
+                break;
+            }
+        }
+        // An anonymous term is one expression and is already all-incompatible when it
+        // conflicts, so a partial conflict is only ever a named ACL.
+        if let Some((name, fetch)) = partial {
+            out.push((
+                line,
+                format!(
+                    "acl '{name}' involves keyword '{fetch}' which is incompatible with \
+                     '{kind} {directive} {action} rule'"
+                ),
+            ));
         }
     }
     out
@@ -1155,6 +1209,7 @@ pub fn cond_warnings(config: &Config) -> Vec<(u32, String)> {
     for f in &config.frontends {
         out.extend(section_cond_warnings(
             "frontend",
+            "frontend",
             &f.acls,
             &f.tcp_req_conn_rules,
             &f.tcp_req_session_rules,
@@ -1165,11 +1220,23 @@ pub fn cond_warnings(config: &Config) -> Vec<(u32, String)> {
     for b in &config.backends {
         out.extend(section_cond_warnings(
             "backend",
+            "backend",
             &b.acls,
             &[],
             &[],
             &b.tcp_req_content_rules,
             &b.tcp_res_content_rules,
+        ));
+    }
+    for l in &config.listens {
+        out.extend(section_cond_warnings(
+            "frontend",
+            "backend",
+            &l.acls,
+            &l.tcp_req_conn_rules,
+            &l.tcp_req_session_rules,
+            &l.tcp_req_content_rules,
+            &l.tcp_res_content_rules,
         ));
     }
     out
