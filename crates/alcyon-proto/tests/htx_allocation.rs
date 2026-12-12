@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
-// Own binary (T260): installs a counting #[global_allocator] and asserts on the test process's allocations
+// Own binary (T260): installs a counting #[global_allocator] and asserts on this thread's allocations
 
 //! Allocation oracle for HTX request parsing (nudge-agy-htx.md Stage 0).
 
@@ -19,9 +19,14 @@ fn parsing_a_request_into_htx_allocates_nothing() {
     let mut buf = [0u8; 8192];
     let mut htx = HtxSlice::new(&mut buf);
 
-    let before = alcyon_alloc::alloc_counters();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st = stop.clone();
+    let noise = std::thread::spawn(move || { while !st.load(std::sync::atomic::Ordering::Relaxed) { drop(std::hint::black_box(vec![1u8; 10])); } });
+    let before = alcyon_alloc::thread_alloc_counters();
     let consumed = parser.parse(req, &mut htx).expect("parse request");
-    let after = alcyon_alloc::alloc_counters();
+    let after = alcyon_alloc::thread_alloc_counters();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    noise.join().unwrap();
 
     let diff = before.diff(&after);
     assert_eq!(consumed, req.len());
