@@ -574,6 +574,7 @@ mod ssl_capture_table;
 mod ssl_chain_keywords;
 mod ssl_fetches;
 mod ssl_fc_has;
+mod ssl_bc_sni_alpn;
 mod ssl_extra_files;
 mod ssl_maxrecord;
 mod startup_scaling;
