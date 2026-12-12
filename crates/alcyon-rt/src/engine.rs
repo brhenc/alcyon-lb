@@ -1795,7 +1795,7 @@ thread_local! {
     };
 }
 
-fn tick_local(pick: impl Fn(&ThreadRates) -> (&RateCtr, &AtomicU32)) {
+fn tick_local(pick: impl Fn(&ThreadRates) -> (&RateCtr, &AtomicU32), calculate_max: bool) {
     LOCAL_RATES.with(|r| {
         let epoch = CLEAR_EPOCH.load(Ordering::Relaxed);
         if r.epoch.load(Ordering::Relaxed) != epoch {
@@ -1805,9 +1805,11 @@ fn tick_local(pick: impl Fn(&ThreadRates) -> (&RateCtr, &AtomicU32)) {
         }
         let (ctr, max) = pick(r);
         ctr.tick();
-        let rate = u32::try_from(ctr.rate()).unwrap_or(u32::MAX);
-        if rate > max.load(Ordering::Relaxed) {
-            max.store(rate, Ordering::Relaxed);
+        if calculate_max {
+            let rate = u32::try_from(ctr.rate()).unwrap_or(u32::MAX);
+            if rate > max.load(Ordering::Relaxed) {
+                max.store(rate, Ordering::Relaxed);
+            }
         }
     });
 }
@@ -1864,13 +1866,13 @@ pub fn clear_rate_maxima() {
 /// One accepted client connection, counted before `tcp-request connection` rules run
 /// (`listener_accept`: rejected and silently dropped connections are in `ConnRate`).
 /// Not for the CLI, which `HAProxy` binds unlimited (`BC_O_UNLIMITED`).
-pub(crate) fn count_global_conn() {
-    tick_local(|r| (&r.conn, &r.max_conn));
+pub(crate) fn count_global_conn(calculate_max: bool) {
+    tick_local(|r| (&r.conn, &r.max_conn), calculate_max);
 }
 
 /// One session, counted once the connection survived the `tcp-request connection` rules.
-pub(crate) fn count_global_sess() {
-    tick_local(|r| (&r.sess, &r.max_sess));
+pub(crate) fn count_global_sess(calculate_max: bool) {
+    tick_local(|r| (&r.sess, &r.max_sess), calculate_max);
 }
 
 /// Accumulated statistics per proxy.
@@ -2237,6 +2239,10 @@ pub struct Proxy {
     pub has_frontend: bool,
     /// A `backend` or a `listen`: what the server-state fetches' backend arguments name.
     pub has_backend: bool,
+    /// `stats calculate-max-counters`: when `false`, the high-water mark counters (`smax`,
+    /// `qmax`, `max_conn`, `rate_max`, `conn_rate_max`, `req_rate_max`, `SSL_MAX`) are not
+    /// computed on the data path (`GTUNE_NO_MAX_COUNTER`); totals keep updating.
+    pub calculate_max_counters: bool,
     /// The frontend's control state (`disable`/`enable`/`shutdown frontend`): only a
     /// frontend or a `listen` carries it; backends stay `OPEN` and are never reported.
     pub frontend_state: FrontendState,
@@ -4709,6 +4715,8 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
     }
     let now_ms = crate::statcnt::now_ms();
     let now = RateCtr::at(now_ms);
+    let be = &proxies[be_idx];
+    let calculate_max = be.calculate_max_counters;
     // A server counts each attempt made on it where it is made (`srv_inc_sess_ctr`): the
     // retries that failed on other servers, or on this one, were counted there already
     // ([`count_failed_attempt`]); this is the last attempt.
@@ -4763,21 +4771,28 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
             let ms = |v: i64| u64::try_from(v).unwrap_or(0);
             // The window is the row's own count (`HAProxy`'s per-tgroup rule, design Q2).
             let counted = if http { c.req_tot.load(Ordering::Relaxed) } else { c.lbtot.load(Ordering::Relaxed) };
-            let time = |k: usize, v: u64| {
-                crate::statcnt::swrate_add(&c.tsum[k], v, counted);
-                crate::statcnt::max(&cold.tmax[k], u32::try_from(v).unwrap_or(u32::MAX));
-            };
-            time(crate::statcnt::QTIME, ms(tw));
-            time(crate::statcnt::CTIME, ms(tc));
-            time(crate::statcnt::RTIME, if http { ms(tr) } else { 0 });
-            time(crate::statcnt::TTIME, ms(ta));
+            let q = ms(tw);
+            let t = ms(tc);
+            let r = if http { ms(tr) } else { 0 };
+            let a = ms(ta);
+            crate::statcnt::swrate_add(&c.tsum[crate::statcnt::QTIME], q, counted);
+            crate::statcnt::swrate_add(&c.tsum[crate::statcnt::CTIME], t, counted);
+            crate::statcnt::swrate_add(&c.tsum[crate::statcnt::RTIME], r, counted);
+            crate::statcnt::swrate_add(&c.tsum[crate::statcnt::TTIME], a, counted);
+            if calculate_max {
+                crate::statcnt::max(&cold.tmax[crate::statcnt::QTIME], u32::try_from(q).unwrap_or(u32::MAX));
+                crate::statcnt::max(&cold.tmax[crate::statcnt::CTIME], u32::try_from(t).unwrap_or(u32::MAX));
+                crate::statcnt::max(&cold.tmax[crate::statcnt::RTIME], u32::try_from(r).unwrap_or(u32::MAX));
+                crate::statcnt::max(&cold.tmax[crate::statcnt::TTIME], u32::try_from(a).unwrap_or(u32::MAX));
+            }
         }
         c.last_sess.store(now_ms, Ordering::Relaxed);
         c.sess_rate.tick_at(now);
-        let rate = u32::try_from(c.sess_rate.rate_at(now)).unwrap_or(u32::MAX);
-        w.max(&c.sess_rate.peak, rate);
+        if calculate_max {
+            let rate = u32::try_from(c.sess_rate.rate_at(now)).unwrap_or(u32::MAX);
+            w.max(&c.sess_rate.peak, rate);
+        }
     };
-    let be = &proxies[be_idx];
     let picked = srv_idx.is_some() && entry.sess.flags.has(sess_flags::LB_PICKED);
     if let Some((c, cold)) = rows.obj(be, crate::statcnt::BE) {
         if picked {
@@ -4792,8 +4807,10 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
             w.add(&c.lbtot, 1);
         }
         one(c, cold, true);
-        let now_on = sbe.srv_set().actconn_at(i);
-        crate::statcnt::max(&cold.smax, now_on);
+        if calculate_max {
+            let now_on = sbe.srv_set().actconn_at(i);
+            crate::statcnt::max(&cold.smax, now_on);
+        }
     }
 }
 
@@ -5995,6 +6012,7 @@ fn open_quic_bind(
     qc.max_concurrent_bidi_streams = u64::from(streams);
     let mut ql = crate::quic_listener::QuicListener::bind_for_worker(b.addr, tls, Some(qc), Some(worker_id))?;
     ql.set_frontend(proxy_idx);
+    ql.set_calculate_max_counters(config.global.as_ref().map_or(true, |g| g.stats_calculate_max_counters));
     ql.gate_connections();
     ql.set_stream_max_total(total);
     if h3_mux(config.global.as_ref().and_then(|g| g.h3_mux)) {
@@ -6341,6 +6359,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             sc.originalto.clone_from(&listen.originalto);
             sc
         },
+        calculate_max_counters: true,
         default_backend: listen.default_backend.clone(),
         use_backends: listen.use_backends.clone(),
         use_servers: listen.use_servers.clone(),
@@ -6564,6 +6583,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             sc.originalto.clone_from(&fe.originalto);
             sc
         },
+        calculate_max_counters: true,
         default_backend: fe.default_backend.clone(),
         use_backends: fe.use_backends.clone(),
         use_servers: Vec::new(),
@@ -6753,6 +6773,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
             sc.originalto.clone_from(&be.originalto);
             sc
         },
+        calculate_max_counters: true,
         default_backend: None,
         use_backends: Vec::new(),
         use_servers: be.use_servers.clone(),
@@ -7332,6 +7353,11 @@ impl Engine {
     );
     for p in &mut proxies {
         p.disabled_backends = Arc::clone(&disabled);
+    }
+    // `stats calculate-max-counters`: one flag for every proxy, read per counter update.
+    let calculate_max = config.global.as_ref().map_or(true, |g| g.stats_calculate_max_counters);
+    for p in &mut proxies {
+        p.calculate_max_counters = calculate_max;
     }
     // `h1-case-adjust`, `h1-case-adjust-file` (global): the table the proxies with a
     // `h1-case-adjust-bogus-*` option write names from (`h1_get_hdrs_map`).
@@ -8378,11 +8404,15 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 c.cum_conn.fetch_add(1, Ordering::Relaxed);
                 c.fe_sess_rate.tick();
                 c.fe_conn_rate.tick();
-                count_global_sess();
+                count_global_sess(proxy.calculate_max_counters);
                 let conn_rate = c.fe_conn_rate.rate();
-                proxy.txn_counters().fe.conn_rate_max.fetch_max(u32::try_from(conn_rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                if proxy.calculate_max_counters {
+                    proxy.txn_counters().fe.conn_rate_max.fetch_max(u32::try_from(conn_rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
                 let act = c.act_conn.fetch_add(1, Ordering::Relaxed) + 1;
-                c.max_conn.fetch_max(act, Ordering::Relaxed);
+                if proxy.calculate_max_counters {
+                    c.max_conn.fetch_max(act, Ordering::Relaxed);
+                }
                 ql.admit_next();
             }
         }
@@ -8940,7 +8970,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
                 // Sent at the end of the pass, with what the owner sessions write (Q1).
                 if ql.take_ready() || timer_due {
-                    let _ = ql.serve(inst);
+                    let _ = ql.serve(inst, ql.calculate_max_counters());
                 }
             }
             self.admit_quic_connections();
@@ -9619,7 +9649,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         quic_ack: Option<crate::proxy::QuicAckSrc>,
     ) {
         if l_idx.is_some() {
-            count_global_conn();
+            count_global_conn(self.proxies[proxy_idx].calculate_max_counters);
         }
         {
             let mut tracked_sc: [Option<(usize, StickKey)>; 3] = [None, None, None];
@@ -9730,22 +9760,30 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             // Once per TCP connection; a QUIC connection is counted by the QUIC listener,
             // not per HTTP/3 request stream (`l_idx` is `None` for those).
             if l_idx.is_some() {
-                count_global_sess();
+                count_global_sess(proxy.calculate_max_counters);
             }
             // `rate_max` counts sessions: it is raised once the TLS handshake is done, not here.
             // An HTTP/3 request stream takes no connection slot (`admit_quic_connections`).
             if l_idx.is_some() {
                 let conn_rate = proxy.counters().fe_conn_rate.rate();
-                proxy.txn_counters().fe.conn_rate_max.fetch_max(u32::try_from(conn_rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                if proxy.calculate_max_counters {
+                    proxy.txn_counters().fe.conn_rate_max.fetch_max(u32::try_from(conn_rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
                 proxy.counters().act_conn.fetch_add(1, Ordering::Relaxed);
                 // From the accept loop the slot of `global maxconn` is already taken (`try_acquire`).
-                if proxy.counters().act_conn.load(Ordering::Relaxed) > proxy.counters().max_conn.load(Ordering::Relaxed) {
-                    proxy.counters().max_conn.store(proxy.counters().act_conn.load(Ordering::Relaxed), Ordering::Relaxed);
+                if proxy.calculate_max_counters {
+                    if proxy.counters().act_conn.load(Ordering::Relaxed) > proxy.counters().max_conn.load(Ordering::Relaxed) {
+                        proxy.counters().max_conn.store(proxy.counters().act_conn.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                    proxy.li_counters(luid).map(|li| {
+                        let act = li.act_conn.fetch_add(1, Ordering::Relaxed) + 1;
+                        li.max_conn.fetch_max(act, Ordering::Relaxed);
+                    });
+                } else {
+                    proxy.li_counters(luid).map(|li| {
+                        li.act_conn.fetch_add(1, Ordering::Relaxed);
+                    });
                 }
-                proxy.li_counters(luid).map(|li| {
-                    let act = li.act_conn.fetch_add(1, Ordering::Relaxed) + 1;
-                    li.max_conn.fetch_max(act, Ordering::Relaxed);
-                });
             }
 
             if let Some(l_idx) = l_idx.filter(|&i| self.listeners[i].is_full()) {
@@ -12153,7 +12191,7 @@ fn init_client_session(
     if let Some(xprt) = tls_xprt {
         sess.cli_xprt = xprt;
         // T320: `SslRate`; `CurrSslConns` and `CumSslConns` are the transport's own.
-        crate::stats::ssl_conn_accepted();
+        crate::stats::ssl_conn_accepted(proxies[proxy_idx].calculate_max_counters);
     }
     // `accept-proxy` belongs to the bind that accepted, not to the frontend.
     if bind_proxy.0 {
@@ -13142,7 +13180,9 @@ fn enter_backend(entry: &SessionEntry, proxies: &crate::table::Table, be_idx: us
         // `stream_set_backend`: `conn_max` follows `beconn`, the backend's smax, at the one
         // place a stream joins it (O(1); no sum over the servers per request).
         let beconn = p.counters().be_streams.fetch_add(1, Ordering::Relaxed) + 1;
-        crate::statcnt::max(&p.txn_counters().be.smax, beconn);
+        if p.calculate_max_counters {
+            crate::statcnt::max(&p.txn_counters().be.smax, beconn);
+        }
         entry.be_counted.set(u32::try_from(be_idx).unwrap_or(NO_BACKEND));
     }
 }
@@ -15448,8 +15488,11 @@ impl EngineDispatcher<'_> {
 
             if entry.sess.flags.has(sess_flags::RARE_ARMED) && entry.rate_max_due && entry.sess.cli_xprt.is_ready() {
                 entry.rate_max_due = false;
-                let rate = self.proxies[entry.proxy_idx].counters().fe_sess_rate.rate();
-                self.proxies[entry.proxy_idx].txn_counters().fe.hot.sess_rate.peak.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                let fe = &self.proxies[entry.proxy_idx];
+                if fe.calculate_max_counters {
+                    let rate = fe.counters().fe_sess_rate.rate();
+                    fe.txn_counters().fe.hot.sess_rate.peak.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
             }
 
             // Step 1: Server connect check if connecting
@@ -18210,9 +18253,12 @@ impl EngineDispatcher<'_> {
         }
         // `proxy_inc_fe_req_ctr`: the request counts for the frontend before any rule sees it.
         if resume.is_none() {
-            proxies[proxy_idx].counters().fe_req_rate.tick();
-            let rate = proxies[proxy_idx].counters().fe_req_rate.rate();
-            proxies[proxy_idx].txn_counters().fe.req_rate_max.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+            let fe = &proxies[proxy_idx];
+            fe.counters().fe_req_rate.tick();
+            if fe.calculate_max_counters {
+                let rate = fe.counters().fe_req_rate.rate();
+                fe.txn_counters().fe.req_rate_max.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+            }
         }
 
         // The stream's variables are in `CURRENT_VARS` for this whole run (`step_stream`).
@@ -20133,7 +20179,7 @@ impl EngineDispatcher<'_> {
         // `srv->queueslength`: the request counted on the server it waits for, not only on
         // the backend's queue (`pendconn_add`).
         let srv_q = srv.and_then(|i| proxies[be_idx].srv_set().queue_ref(i));
-        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, deadline);
+        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, deadline, proxies[be_idx].calculate_max_counters);
         entry.sess.strm.log.queue_is_srv = srv.is_some();
         None
     }

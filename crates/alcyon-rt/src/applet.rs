@@ -1623,6 +1623,13 @@ impl CliApplet {
                 &be_section,
                 be_section.fullconn.unwrap_or(0),
             )?;
+            px.calculate_max_counters = ctx
+                .proxies
+                .table()
+                .live()
+                .first()
+                .and_then(|&s| ctx.proxies.get(s as usize))
+                .map_or(true, |p| p.calculate_max_counters);
             px.unpublished = crate::engine::SharedFlag::new(true);
             let live_rows = ctx
                 .proxies

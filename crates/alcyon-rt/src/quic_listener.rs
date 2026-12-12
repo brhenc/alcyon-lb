@@ -131,6 +131,8 @@ pub struct QuicListener {
     conns: Vec<Option<ConnSlot>>,
     /// Set by the engine: each request is handed to the frontend's stream engine.
     frontend: Option<usize>,
+    /// `stats calculate-max-counters` of the frontend this listener hands requests to.
+    calculate_max_counters: bool,
     /// Request streams handed to the engine, one per socket pair.
     relays: Vec<Relay>,
     /// Engine ends of socket pairs created since the engine last took them.
@@ -380,6 +382,7 @@ impl QuicListener {
             send_raw_bufs,
             conns: Vec::new(),
             frontend: None,
+            calculate_max_counters: true,
             relays: Vec::new(),
             accepted: Vec::new(),
             outq: HashMap::new(),
@@ -618,6 +621,17 @@ impl QuicListener {
     #[must_use]
     pub const fn frontend(&self) -> Option<usize> {
         self.frontend
+    }
+
+    /// Sets whether the high-water mark counters are computed for this listener's frontend.
+    pub fn set_calculate_max_counters(&mut self, calculate_max: bool) {
+        self.calculate_max_counters = calculate_max;
+    }
+
+    /// Whether the high-water mark counters are computed for this listener's frontend.
+    #[must_use]
+    pub const fn calculate_max_counters(&self) -> bool {
+        self.calculate_max_counters
     }
 
     /// Bytes of request streams held for parsing, over every connection (for tests).
@@ -1004,7 +1018,7 @@ impl QuicListener {
     /// # Errors
     /// Returns an error if a non-transient socket error occurs.
     pub fn pump(&mut self, now: Instant) -> io::Result<()> {
-        self.serve(now)?;
+        self.serve(now, self.calculate_max_counters)?;
         self.send_batch(now)?;
         Ok(())
     }
@@ -1016,7 +1030,7 @@ impl QuicListener {
     /// # Errors
     /// As [`QuicListener::pump`].
     #[allow(clippy::too_many_lines)]
-    pub fn serve(&mut self, now: Instant) -> io::Result<()> {
+    pub fn serve(&mut self, now: Instant, calculate_max: bool) -> io::Result<()> {
         // Every request goes to a frontend's stream engine (T463): a listener without one
         // is a bug in whoever built it, and answering anyway would hide it.
         if self.frontend.is_none() {
@@ -1038,14 +1052,14 @@ impl QuicListener {
                         // `HAProxy` accepts a QUIC connection once, after its handshake
                         // (`quic_accept_push_qc` -> `listener_accept`): one connection and
                         // one session however many request streams it carries.
-                        crate::engine::count_global_conn();
+                        crate::engine::count_global_conn(calculate_max);
                         if self.gated {
                             self.handshaken.push(conn);
                             if let Some(slot) = slot_of(&mut self.conns, conn) {
                                 slot.pending = true;
                             }
                         } else {
-                            crate::engine::count_global_sess();
+                            crate::engine::count_global_sess(calculate_max);
                             self.open_control_stream(conn);
                         }
                     }

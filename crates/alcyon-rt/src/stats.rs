@@ -448,13 +448,15 @@ pub static SSL_RATE: std::sync::Mutex<crate::engine::RateCtr> = std::sync::Mutex
 
 /// T320: a connection was accepted on an `ssl` bind: counts it in the rate, raising the
 /// maximum (`listener_accept`).
-pub fn ssl_conn_accepted() {
+pub fn ssl_conn_accepted(calculate_max: bool) {
     let rate = {
         let r = SSL_RATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         r.tick();
         r.rate()
     };
-    SSL_MAX.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
+    if calculate_max {
+        SSL_MAX.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// T320: one TLS connection, client or server side, in `CurrSslConns` from the moment its TLS
@@ -1131,7 +1133,10 @@ pub(crate) fn write_server_row(
     r.set("qcur", 0);
     r.set("qmax", 0);
     r.set("scur", scur);
-    r.set("smax", c.smax.load(std::sync::atomic::Ordering::Relaxed).max(scur));
+    r.set("smax", {
+        let m = c.smax.load(std::sync::atomic::Ordering::Relaxed);
+        if proxy.calculate_max_counters { m.max(scur) } else { m }
+    });
     r.set("slim", slim);
     r.set("stot", n.stot);
     // `http-response deny` counts in the hot row, `tcp-response reject` in the transaction counters.
@@ -1243,7 +1248,10 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     r.set("qcur", proxy.stats[0].queue_cur.load(Relaxed));
     r.set("qmax", proxy.stats[0].queue_max.load(Relaxed));
     r.set("scur", scur);
-    r.set("smax", c.smax.load(Relaxed).max(scur));
+    r.set("smax", {
+        let m = c.smax.load(Relaxed);
+        if proxy.calculate_max_counters { m.max(scur) } else { m }
+    });
     // The backend's `fullconn`; a proxy that is not a dynamic backend (a listen) keeps its
     // static `maxconn`.
     r.set("slim", if proxy.srv_set().fullconn() > 0 { proxy.srv_set().fullconn() } else { proxy.maxconn.get() });
@@ -1628,6 +1636,7 @@ mod tests {
             ids: Box::new(crate::engine::ProxyIdInfo { iid: 2, ..Default::default() }),
             srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None, 0, None, false),
             log_target_idx: Vec::new(),
+            calculate_max_counters: true,
             log_health_checks: false,
             name: "test_proxy".into(),
             has_frontend: true,
