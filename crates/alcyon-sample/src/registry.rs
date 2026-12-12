@@ -4545,6 +4545,13 @@ impl Registry {
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().sni.is_some())),
         });
+        // `ssl_fc_has_early`: no 0-RTT in Alcyon/rustls, so a TLS connection reports `0`;
+        // a plaintext one yields no sample (`ssl_fc`'s `used` is the TLS test).
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_has_early",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| ctx.ssl_fc().used.then_some(Sample::Bool(false)),
+        });
         self.register_fetch(FetchDesc {
             name: "ssl_c_used",
             out_type: SampleType::Bool,
