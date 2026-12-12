@@ -323,6 +323,7 @@ mod quic_retry;
 mod quic_ack_frequency_compliance;
 mod quic_knobs;
 mod quic_handshake_burst;
+mod quic_send_batch;
 mod h3_many_threads;
 mod h2_stream_timings;
 mod h3_mux_drain;

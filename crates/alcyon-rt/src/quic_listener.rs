@@ -945,7 +945,7 @@ impl QuicListener {
             }
 
             let bufs = &self.send_raw_bufs;
-            let send_msgs: [DgramOut; BATCH_SIZE] = std::array::from_fn(|i| match (heads[i], bufs.get(i)) {
+            let one = |i: usize| match (heads[i], bufs.get(i)) {
                 (Some((size, dst, src)), Some(buf)) => {
                     let mut msg = DgramOut::new(&buf[..size]);
                     msg.dst_addr = Some(dst);
@@ -953,11 +953,21 @@ impl QuicListener {
                     msg
                 }
                 _ => DgramOut::new(&[]),
-            });
+            };
+            // One or two datagrams is the common case (an h3 response and an ACK): build only
+            // those, not all BATCH_SIZE messages (H3-A: 1.2-2.2k instructions per h3 request).
+            if count <= 2 {
+                let sent = if count == 1 { self.socket.send_batch(&[one(0)])? } else { self.socket.send_batch(&[one(0), one(1)])? };
+                total_sent += sent;
+                break; // a short round, see below
+            }
+            let send_msgs: [DgramOut; BATCH_SIZE] = std::array::from_fn(one);
 
             let sent = self.socket.send_batch(&send_msgs[..count])?;
             total_sent += sent;
-            if sent < count {
+            // A short round means the endpoint had nothing more: another round would only
+            // sweep it again to hear `None`.
+            if sent < count || count < BATCH_SIZE {
                 break;
             }
         }
