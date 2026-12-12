@@ -395,6 +395,7 @@ mod log_send_hostname;
 mod many_log_lines;
 mod missing_argument_texts;
 mod master_cli;
+mod master_cli_modes;
 mod mailers_email_alert;
 mod max_checks_per_thread;
 mod maxconn_client_left;

@@ -4033,7 +4033,8 @@ impl CliApplet {
         let loc = match Self::find_server(target, ctx) {
             Ok(l) => l,
             Err(msg) => {
-                self.finish_msg(msg);
+                // `cli_parse_set_server`: a missing backend is an error, not an info message.
+                self.finish_err(msg);
                 return;
             }
         };
