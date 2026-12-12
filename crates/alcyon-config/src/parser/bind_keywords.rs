@@ -150,7 +150,6 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("client-sigalgs", 1),
     refuse!("crt-list", 1),
     refuse!("curves", 1),
-    refuse!("default-crt", 1),
     refuse!("ecdhe", 1),
     refuse!("generate-certificates", 0),
     refuse!("ktls", 1),
