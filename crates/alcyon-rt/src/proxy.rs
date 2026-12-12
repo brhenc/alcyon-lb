@@ -1208,15 +1208,27 @@ pub enum ClientProto {
     H3,
 }
 
-/// The slots a session tracks stick counters in (`track-sc*`): slots 0..3 inline,
-/// slots 3..=100 in an overflow box that is allocated only when a slot >= 3 is tracked
-/// (`global tune.stick-counters <n>` raises the ceiling from 3 to `n`).
+/// The (table, key) a stick counter slot tracks.
+pub type ScSlot = Option<(usize, StickKey)>;
+
+/// The slots a session tracks stick counters in (`track-sc*`). Slots 0 and 1 are inline; slot 2
+/// is inline too until a slot above it is tracked (`global tune.stick-counters <n>` raises the
+/// ceiling from 3 to `n`), then slots 2..=100 move to one box. No wider than the three inline
+/// slots it replaces: `TcpSession` is held per connection and its size is bounded
+/// (`tests/it/struct_sizes.rs`).
 #[derive(Debug, Clone, Default)]
 pub struct TrackedSc {
-    pub(crate) inline: [Option<(usize, StickKey)>; 3],
-    pub(crate) overflow: Option<Box<[Option<(usize, StickKey)>; 98]>>,
-    /// How many slots hold anything, so `is_empty` is one check on the hot path.
-    pub(crate) count: u8,
+    inline: [ScSlot; 2],
+    high: HighSc,
+}
+
+/// Slot 2, or slots 2..=100 once a slot above 2 is tracked.
+#[derive(Debug, Clone, Default)]
+enum HighSc {
+    #[default]
+    Empty,
+    Slot2((usize, StickKey)),
+    Boxed(Box<[ScSlot; 99]>),
 }
 
 impl TrackedSc {
@@ -1224,84 +1236,114 @@ impl TrackedSc {
     #[must_use]
     #[inline]
     pub fn get(&self, slot: usize) -> Option<&(usize, StickKey)> {
-        if slot < 3 {
-            self.inline[slot].as_ref()
-        } else {
-            self.overflow.as_ref().and_then(|o| o[slot - 3].as_ref())
+        if slot < 2 {
+            return self.inline[slot].as_ref();
+        }
+        match &self.high {
+            HighSc::Empty => None,
+            HighSc::Slot2(v) => (slot == 2).then_some(v),
+            HighSc::Boxed(b) => b.get(slot - 2)?.as_ref(),
         }
     }
 
     /// The (table, key) a slot tracks, mutably.
     #[must_use]
     pub fn get_mut(&mut self, slot: usize) -> Option<&mut (usize, StickKey)> {
-        if slot < 3 {
-            self.inline[slot].as_mut()
-        } else {
-            self.overflow.as_mut().and_then(|o| o[slot - 3].as_mut())
+        if slot < 2 {
+            return self.inline[slot].as_mut();
+        }
+        match &mut self.high {
+            HighSc::Empty => None,
+            HighSc::Slot2(v) => (slot == 2).then_some(v),
+            HighSc::Boxed(b) => b.get_mut(slot - 2)?.as_mut(),
         }
     }
 
-    /// Set (or clear, with `None`) the slot's (table, key). Allocating the overflow box
-    /// on the first write to a slot >= 3.
+    /// Set (or clear, with `None`) the slot's (table, key). The box is allocated on the first
+    /// write to a slot above 2, and kept until the session ends.
     #[inline]
-    pub fn set(&mut self, slot: usize, v: Option<(usize, StickKey)>) {
-        let was = if slot < 3 {
-            self.inline[slot].is_some()
-        } else {
-            self.overflow.as_ref().is_some_and(|o| o[slot - 3].is_some())
-        };
-        if slot < 3 {
+    pub fn set(&mut self, slot: usize, v: ScSlot) {
+        if slot < 2 {
             self.inline[slot] = v;
-        } else {
-            let o = self.overflow.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-            o[slot - 3] = v;
+            return;
         }
-        let now = if slot < 3 {
-            self.inline[slot].is_some()
-        } else {
-            self.overflow.as_ref().is_some_and(|o| o[slot - 3].is_some())
-        };
-        self.count = self.count + u8::from(now) - u8::from(was);
+        match &mut self.high {
+            HighSc::Boxed(b) => {
+                if let Some(s) = b.get_mut(slot - 2) {
+                    *s = v;
+                }
+            }
+            high if slot == 2 => *high = v.map_or(HighSc::Empty, HighSc::Slot2),
+            _ if v.is_none() || slot > 100 => {}
+            high => {
+                let mut b: Box<[ScSlot; 99]> = Box::new(std::array::from_fn(|_| None));
+                if let HighSc::Slot2(two) = std::mem::take(high) {
+                    b[0] = Some(two);
+                }
+                b[slot - 2] = v;
+                *high = HighSc::Boxed(b);
+            }
+        }
     }
 
     /// Whether no slot holds anything (the usual case).
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.inline.iter().all(Option::is_none)
+            && match &self.high {
+                HighSc::Empty => true,
+                HighSc::Slot2(_) => false,
+                HighSc::Boxed(b) => b.iter().all(Option::is_none),
+            }
     }
 
-    /// Clear every slot, keeping an allocated overflow box (the common case never allocates).
+    /// Clear every slot, keeping an allocated box (the common case never allocates).
     pub fn clear(&mut self) {
-        self.inline = [None, None, None];
-        if let Some(o) = self.overflow.as_mut() {
-            o.iter_mut().for_each(|s| *s = None);
+        self.inline = [None, None];
+        match &mut self.high {
+            HighSc::Boxed(b) => b.iter_mut().for_each(|s| *s = None),
+            high => *high = HighSc::Empty,
         }
-        self.count = 0;
+    }
+
+    /// Whether the slots above 2 are in use (a box is allocated).
+    #[must_use]
+    pub fn has_high(&self) -> bool {
+        matches!(self.high, HighSc::Boxed(_))
     }
 
     /// `(slot, &(table, key))` for every slot that holds one, in slot order.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (usize, &(usize, StickKey))> {
+        let (two, boxed) = match &self.high {
+            HighSc::Empty => (None, None),
+            HighSc::Slot2(v) => (Some((2, v)), None),
+            HighSc::Boxed(b) => (None, Some(b)),
+        };
         self.inline
             .iter()
             .enumerate()
             .filter_map(|(i, s)| s.as_ref().map(|v| (i, v)))
-            .chain(self.overflow.iter().flat_map(|o| {
-                o.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|v| (i + 3, v)))
-            }))
+            .chain(two)
+            .chain(boxed.into_iter().flat_map(|b| b.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|v| (i + 2, v)))))
     }
 
     /// `(slot, &mut (table, key))` for every slot that holds one, in slot order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut (usize, StickKey))> {
+        let (two, boxed) = match &mut self.high {
+            HighSc::Empty => (None, None),
+            HighSc::Slot2(v) => (Some((2, v)), None),
+            HighSc::Boxed(b) => (None, Some(b)),
+        };
         self.inline
             .iter_mut()
             .enumerate()
             .filter_map(|(i, s)| s.as_mut().map(|v| (i, v)))
-            .chain(self.overflow.iter_mut().flat_map(|o| {
-                o.iter_mut().enumerate().filter_map(|(i, s)| s.as_mut().map(|v| (i + 3, v)))
-            }))
+            .chain(two)
+            .chain(boxed.into_iter().flat_map(|b| b.iter_mut().enumerate().filter_map(|(i, s)| s.as_mut().map(|v| (i + 2, v)))))
     }
 }
+
 /// Bit 2 of `TcpSession::bc_flags`: the client side closes with RST (`option nolinger`).
 pub const NOLINGER_CLI: u8 = 4;
 /// Bit 3 of `TcpSession::bc_flags`: the server side closes with RST (`option nolinger`).
@@ -2341,30 +2383,16 @@ impl TcpSession {
             self.strm.vars.merge_sess_from(&child.strm.vars, &ch.sess_vars_at_start);
         }
         child.strm.vars.clear_scope(alcyon_sample::VarScope::Sess);
-        // Slots 0..3 are inline: the common case, no allocation.
-        for slot in 0..3 {
-            if self.tracked_sc.get_mut(slot).is_none() {
-                if let Some(v) = child.tracked_sc.get_mut(slot).map(|(t, k)| (*t, k.clone())) {
-                    child.tracked_sc.set(slot, None);
-                    self.tracked_sc.set(slot, Some(v));
-                }
-            }
-        }
-        // Slots 3..=100 live in the overflow box, allocated only when a slot >= 3 is tracked.
-        if let Some(mut o) = child.tracked_sc.overflow.take() {
-            let mut any = false;
-            for (i, v) in o.iter_mut().enumerate() {
-                let slot = i + 3;
-                if self.tracked_sc.get_mut(slot).is_none() {
-                    if let Some(v) = v.take() {
+        // The child's slots that this session does not track yet are handed over.
+        if !child.tracked_sc.is_empty() {
+            let top = if child.tracked_sc.has_high() { 100 } else { 2 };
+            for slot in 0..=top {
+                if self.tracked_sc.get(slot).is_none() {
+                    if let Some(v) = child.tracked_sc.get(slot).cloned() {
+                        child.tracked_sc.set(slot, None);
                         self.tracked_sc.set(slot, Some(v));
                     }
-                } else if v.is_some() {
-                    any = true;
                 }
-            }
-            if any {
-                child.tracked_sc.overflow = Some(o);
             }
         }
         self.stick_acct_in = self.stick_acct_in.max(child.stick_acct_in);
@@ -6851,7 +6879,7 @@ mod tests {
         assert_eq!(child.tracked_sc.get(1), Some(&(8, key.clone())));
         assert_eq!(child.tracked_sc.get(3), Some(&(8, key.clone())));
         assert!(child.tracked_sc.get(9).is_none());
-        assert!(child.tracked_sc.overflow.is_some());
+        assert!(child.tracked_sc.has_high());
     }
 
     /// `clear` empties the slots and keeps an allocated overflow box for the next use.
@@ -6860,11 +6888,34 @@ mod tests {
         use alcyon_stick_table::entry::StickKey;
         let mut t = super::TrackedSc::default();
         t.set(3, Some((7, StickKey::Integer(1))));
-        assert!(t.overflow.is_some());
+        assert!(t.has_high());
         t.clear();
         assert!(t.get(3).is_none());
-        assert!(t.overflow.is_some());
+        assert!(t.has_high());
         t.set(2, Some((8, StickKey::Integer(2))));
         assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2))));
+    }
+
+    /// Slot 2 tracked alone stays inline; tracking a slot above it moves slot 2 into the box.
+    #[test]
+    fn tracked_sc_slot2_moves_into_the_box() {
+        use alcyon_stick_table::entry::StickKey;
+        let mut t = super::TrackedSc::default();
+        t.set(2, Some((8, StickKey::Integer(2))));
+        assert!(!t.has_high());
+        t.set(5, Some((9, StickKey::Integer(5))));
+        assert!(t.has_high());
+        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2))));
+        assert_eq!(t.get(5), Some(&(9, StickKey::Integer(5))));
+        let slots: Vec<usize> = t.iter().map(|(s, _)| s).collect();
+        assert_eq!(slots, vec![2, 5]);
+        t.set(101, Some((1, StickKey::Integer(0))));
+        assert!(t.get(101).is_none());
+    }
+
+    /// `TrackedSc` is no wider than the three inline slots it replaced (`TcpSession` is bounded).
+    #[test]
+    fn tracked_sc_is_three_slots_wide() {
+        assert_eq!(std::mem::size_of::<super::TrackedSc>(), 3 * std::mem::size_of::<super::ScSlot>());
     }
 }

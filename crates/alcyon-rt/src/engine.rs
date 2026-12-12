@@ -2456,10 +2456,6 @@ pub struct Proxy {
     /// computed once at load so the request path tests one flag instead of scanning rules
     /// or `log_steps` on every request.
     pub step_log_flags: u8,
-    /// Precomputed bitmask of the stick-counter slots this proxy's `http-request` rules
-    /// track (`TrackSc`), computed once at load so the request path tests one bit instead
-    /// of scanning the rule list or building a `[bool; 101]` on every request.
-    pub sc_deferred: u128,
     /// `unique-id-format`, compiled.
     pub unique_id_format: Option<Arc<crate::logfmt::LogFormat>>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in (a
@@ -6439,10 +6435,10 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         req_stream: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
+        sc_deferred: rule_sc_deferred(&http_req_rules),
     }.finish().with_res_actions(&listen.http_res_rules, &listen.http_after_res_rules));
     let srv_ids = ServerIdArrays::build(&listen.servers, &listen.server_extras, listen.mode == Mode::Http);
     let has_observe = srv_ids.has_observe();
-    let sc_deferred = rule_sc_deferred(&http_req_rules);
     let step_log_flags = rule_step_log_flags(
         &http_req_rules,
         &listen.http_res_rules,
@@ -6569,7 +6565,6 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         any_log_profile: false,
         has_observe,
         step_log_flags,
-        sc_deferred,
         unique_id_format: listen.unique_id_format.as_deref().map(String::as_str).and_then(compile_unique_id_format),
         extra_log: extra_log_formats(listen.error_log_format.as_deref().map(String::as_str), listen.log_format_sd.as_deref().map(String::as_str)),
         unique_id_header: listen.unique_id_header.as_deref().map(Box::from),
@@ -6679,8 +6674,8 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         req_stream: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
+        sc_deferred: rule_sc_deferred(&http_req_rules),
     }.finish().with_res_actions(&fe.http_res_rules, &fe.http_after_res_rules));
-    let sc_deferred = rule_sc_deferred(&http_req_rules);
     let step_log_flags = rule_step_log_flags(
         &http_req_rules,
         &fe.http_res_rules,
@@ -6798,7 +6793,6 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         any_log_profile: false,
         has_observe: false,
         step_log_flags,
-        sc_deferred,
         unique_id_format: fe.unique_id_format.as_deref().map(String::as_str).and_then(compile_unique_id_format),
         extra_log: extra_log_formats(fe.error_log_format.as_deref().map(String::as_str), fe.log_format_sd.as_deref().map(String::as_str)),
         unique_id_header: fe.unique_id_header.as_deref().map(Box::from),
@@ -6865,10 +6859,10 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         req_stream: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
+        sc_deferred: rule_sc_deferred(&http_req_rules),
     }.finish().with_res_actions(&be.http_res_rules, &be.http_after_res_rules));
     let srv_ids = ServerIdArrays::build(&be.servers, &be.server_extras, be.mode == Mode::Http);
     let has_observe = srv_ids.has_observe();
-    let sc_deferred = rule_sc_deferred(&http_req_rules);
     let step_log_flags = rule_step_log_flags(
         &http_req_rules,
         &be.http_res_rules,
@@ -6994,7 +6988,6 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         any_log_profile: false,
         has_observe,
         step_log_flags,
-        sc_deferred,
         unique_id_format: be.unique_id_format.as_deref().map(String::as_str).and_then(compile_unique_id_format),
         unique_id_header: be.unique_id_header.as_deref().map(Box::from),
         send_name_header: be.send_name_header.as_deref().map(Box::from),
@@ -15570,7 +15563,8 @@ impl EngineDispatcher<'_> {
         // its `http-request track-sc*` rules took are counted for it and given back here, not
         // handed to the connection (T624, T627). The connection's own slots stay shared. (A
         // stream freed after its connection cannot tell its own slots from the shared ones: skipped.)
-        for slot in 0..3 {
+        let top = if child.sess.tracked_sc.has_high() { 100 } else { 2 };
+        for slot in 0..=top {
             let Some(mine) = child.sess.tracked_sc.get(slot) else { continue };
             let same = owner.sess.tracked_sc.get(slot).is_some_and(|(t, k)| *t == mine.0 && *k == mine.1);
             if !same {
@@ -15578,19 +15572,6 @@ impl EngineDispatcher<'_> {
                 child.sess.tracked_sc.set(slot, None);
                 if let Some(table) = env.proxies.get(t).and_then(|p| p.stick_table.as_ref()) {
                     let _ = table.update_entry(&k, |data| data.untrack());
-                }
-            }
-        }
-        if child.sess.tracked_sc.overflow.is_some() {
-            for slot in 3..101 {
-                let Some(mine) = child.sess.tracked_sc.get(slot) else { continue };
-                let same = owner.sess.tracked_sc.get(slot).is_some_and(|(t, k)| *t == mine.0 && *k == mine.1);
-                if !same {
-                    let (t, k) = (mine.0, mine.1.clone());
-                    child.sess.tracked_sc.set(slot, None);
-                    if let Some(table) = env.proxies.get(t).and_then(|p| p.stick_table.as_ref()) {
-                        let _ = table.update_entry(&k, |data| data.untrack());
-                    }
                 }
             }
         }
@@ -18631,7 +18612,7 @@ impl EngineDispatcher<'_> {
         // counted where the rule runs (or, none having run, after the list): it still holds the
         // entry of the previous request of the connection until then, which is not this one's.
         let mut due = (0, 0);
-        let deferred = if resume.is_none() { proxies[proxy_idx].sc_deferred } else { 0 };
+        let deferred = if resume.is_none() { proxies[proxy_idx].rules.sc_deferred } else { 0 };
         if resume.is_none() {
             // One update per slot: the request, and the bytes of the ones that are over.
             let (din, dout) = stick_bytes_due(&entry.sess, false);
@@ -18640,27 +18621,13 @@ impl EngineDispatcher<'_> {
             entry.sess.stick_out_pending = 0;
             // The common case (nothing tracked, or slots 0..3 only) is a plain inline loop;
             // the overflow box is only walked when one is allocated.
-            for (slot, v) in entry.sess.tracked_sc.inline.iter().enumerate() {
-                let Some((t_idx, key)) = v else { continue };
+            for (slot, (t_idx, key)) in entry.sess.tracked_sc.iter() {
                 if deferred & (1u128 << slot) != 0 { continue; }
                 if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
                     let _ = table.update_entry(key, |data| {
                         data.count_request();
                         data.add_bytes(din, dout);
                     });
-                }
-            }
-            if let Some(overflow) = entry.sess.tracked_sc.overflow.as_ref() {
-                for (i, v) in overflow.iter().enumerate() {
-                    let Some((t_idx, key)) = v else { continue };
-                    let slot = i + 3;
-                    if deferred & (1u128 << slot) != 0 { continue; }
-                    if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
-                        let _ = table.update_entry(key, |data| {
-                            data.count_request();
-                            data.add_bytes(din, dout);
-                        });
-                    }
                 }
             }
         }
@@ -19605,24 +19572,13 @@ impl EngineDispatcher<'_> {
         // `deny` or `allow` ended the list): it keeps its entry, which counts the request.
         let count_deferred = |sess: &TcpSession| {
             let c = counted.get();
-            for (slot, v) in sess.tracked_sc.inline.iter().enumerate() {
-                let Some((t_idx, key)) = v.as_ref().filter(|_| deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) else { continue };
+            for (slot, (t_idx, key)) in sess.tracked_sc.iter() {
+                if deferred & (1u128 << slot) == 0 || c & (1u128 << slot) != 0 { continue; }
                 let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
                 let _ = table.update_entry(key, |data| {
                     data.count_request();
                     data.add_bytes(due.0, due.1);
                 });
-            }
-            if let Some(overflow) = sess.tracked_sc.overflow.as_ref() {
-                for (i, v) in overflow.iter().enumerate() {
-                    let slot = i + 3;
-                    let Some((t_idx, key)) = v.as_ref().filter(|_| deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) else { continue };
-                    let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
-                    let _ = table.update_entry(key, |data| {
-                        data.count_request();
-                        data.add_bytes(due.0, due.1);
-                    });
-                }
             }
         };
         // The rules edit the HTX alone: the head is written out of it once, at the server send
@@ -24146,15 +24102,9 @@ fn eval_after_res_rules<'c>(
 /// source (T139: `canonical_haproxy_35_e2e` relies on the move).
 /// The entries the slots of a connection that did not start track are given back (T624).
 fn untrack_slots(proxies: &crate::table::Table, tracked: &crate::proxy::TrackedSc) {
-    for (t_idx, key) in tracked.inline.iter().flatten() {
+    for (_, (t_idx, key)) in tracked.iter() {
         let Some(t) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
         let _ = t.update_entry(key, |data| data.untrack());
-    }
-    if let Some(overflow) = tracked.overflow.as_ref() {
-        for (t_idx, key) in overflow.iter().flatten() {
-            let Some(t) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
-            let _ = t.update_entry(key, |data| data.untrack());
-        }
     }
 }
 
@@ -24192,17 +24142,10 @@ fn sc_gpc_rule(
 
 /// Applies `f` to the entry each stick counter of `sess` tracks.
 fn for_tracked(proxies: &crate::table::Table, sess: &TcpSession, f: impl Fn(&mut alcyon_stick_table::StickEntryData)) {
-    for (t_idx, key) in sess.tracked_sc.inline.iter().flatten() {
+    for (_, (t_idx, key)) in sess.tracked_sc.iter() {
         proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
             let _ = table.update_entry(key, |data| f(data));
         });
-    }
-    if let Some(overflow) = sess.tracked_sc.overflow.as_ref() {
-        for (t_idx, key) in overflow.iter().flatten() {
-            proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
-                let _ = table.update_entry(key, |data| f(data));
-            });
-        }
     }
 }
 

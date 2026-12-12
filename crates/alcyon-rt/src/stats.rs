@@ -1720,7 +1720,6 @@ mod tests {
             any_log_profile: false,
             has_observe: false,
             step_log_flags: 0,
-            sc_deferred: 0,
             unique_id_format: None,
             unique_id_header: None,
             send_name_header: None,
