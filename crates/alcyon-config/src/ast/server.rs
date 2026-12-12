@@ -646,6 +646,9 @@ pub struct ServerExtras {
     pub check_via_socks4: Vec<u32>,
     /// `guid <val>` on a `server` line, sparse so servers without a GUID pay zero heap bytes.
     pub guid: Vec<(u32, Box<str>)>,
+    /// The servers whose address is a UNIX socket path (`unix@<path>` or bare `/<path>`),
+    /// sparse: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub unix: Vec<(u32, Box<str>)>,
     /// The servers with `non-stick` (`SRV_F_NON_STICK`): a request they serve is never written
     /// to a stick table, so the next one is load-balanced again. Sparse, as most servers are
     /// sticky: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.

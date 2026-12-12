@@ -12378,6 +12378,7 @@ fn init_client_session(
                 source,
                 target_slot.and_then(|i| srv_set.cc_at(i)),
                 target_slot.and_then(|i| srv_set.tcp_ut_at(i)),
+                target_slot.and_then(|i| srv_set.unix_path_at(i)),
             )
             .inspect_err(|e| sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)));
             if let Ok((srv_fd, immediate)) = connected {
@@ -13588,6 +13589,7 @@ fn retry_server_connect(
         source,
         s_idx.and_then(|i| be_srv.cc_at(i)),
         s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
+        s_idx.and_then(|i| be_srv.unix_path_at(i)),
     )
     .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {
@@ -20169,6 +20171,7 @@ impl EngineDispatcher<'_> {
             s_idx.and_then(|i| be_srv.source_addr_at(i)),
             s_idx.and_then(|i| be_srv.cc_at(i)),
             s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
+            s_idx.and_then(|i| be_srv.unix_path_at(i)),
         )
         .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {
@@ -20386,6 +20389,7 @@ impl EngineDispatcher<'_> {
             source,
             s_idx.and_then(|i| be_srv.cc_at(i)),
             s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
+            s_idx.and_then(|i| be_srv.unix_path_at(i)),
         )
         .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {

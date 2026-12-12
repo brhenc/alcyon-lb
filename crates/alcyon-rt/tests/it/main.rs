@@ -694,6 +694,7 @@ mod dynamic_cookie;
 mod rate_limit_sessions;
 mod size_map;
 mod server_observe;
+mod server_unix_addr;
 mod del_server_gaps;
 mod cli_del_backend;
 mod cli_add_backend;

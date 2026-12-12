@@ -370,7 +370,7 @@ fn range_port(part: &str, elem: &str, line: usize, col: usize) -> Result<u32, Co
 }
 
 pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool), ConfigError> {
-    parse_addr(token, default_port, false, false).map(|(a, q, _, _, _, _)| (a, q))
+    parse_addr(token, default_port, false, false).map(|(a, q, _, _, _, _, _)| (a, q))
 }
 
 /// A `server` line's address: as [`parse_socket_addr`], and a host that is not an IP
@@ -380,7 +380,7 @@ pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Res
 /// `-` is a port offset (`PA_O_PORT_OFS`): the address is stored with port 0 and the
 /// offset is returned fourth; at connect time the proxy adds it to the port the client
 /// connected to (`SRV_F_MAPPORTS`).
-pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
+pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool, Option<Box<str>>), ConfigError> {
     parse_addr(token, default_port, true, true)
 }
 
@@ -388,7 +388,7 @@ pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Res
 /// `str2sa_range` without `PA_O_PORT_OFS` (`srv_parse_socks4`), so a port offset is
 /// refused with `port offset not permitted here`.
 pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool, Option<String>), ConfigError> {
-    parse_addr(token, None, true, false).map(|(a, q, n, _, _, _)| (a, q, n))
+    parse_addr(token, None, true, false).map(|(a, q, n, _, _, _, _)| (a, q, n))
 }
 
 /// The address (and optionally the port, or a port range on a `server` line) of a `source
@@ -541,7 +541,7 @@ fn parse_addr(
     default_port: Option<u16>,
     allow_name: bool,
     allow_offset: bool,
-) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
+) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool, Option<Box<str>>), ConfigError> {
     let mut name = None;
     let expanded = expand_vars(token.text.as_str());
 
@@ -614,7 +614,7 @@ fn parse_addr(
 
     let unsupported_prefixes = [
         "dgram+", "quic4+", "quic6+", "backend@", "ring@",
-        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@",
+        "fd@", "uxdg@", "uxst@", "abns@", "abnsz@",
         "mptcp4@", "mptcp6@", "mptcp@",
         "sockpair@", "rhttp@",
     ];
@@ -628,11 +628,52 @@ fn parse_addr(
         }
     }
 
-    if !is_inet_quic && s.starts_with('/') {
-        return Err(ConfigError::new(
-            token.line,
-            token.col,
-            "address prefix 'unix@' is not implemented".to_string(),
+    // `unix@<path>` and a bare `/<path>` are `AF_UNIX` stream sockets (`str2sa_range`,
+    // `src/tools.c`). The path is everything after the prefix; no port is taken from it.
+    let unix = if let Some(path) = s.strip_prefix("unix@") {
+        Some(path.to_string())
+    } else if !is_inet_quic && s.starts_with('/') {
+        Some(s.to_string())
+    } else {
+        None
+    };
+    if let Some(path) = unix {
+        if is_quic {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("'server' : unsupported stream protocol for datagram family 1 address '{s}'"),
+            ));
+        }
+        if path.is_empty() {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("'server' : empty unix socket path in '{s}'"),
+            ));
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("'server' : invalid NUL byte in socket path '{s}'"),
+            ));
+        }
+        if path.len() > UNIX_BIND_MAX_PATH {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("'server' : socket path '{s}' too long (max {UNIX_BIND_MAX_PATH})"),
+            ));
+        }
+        return Ok((
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            is_quic,
+            None,
+            0,
+            None,
+            is_udp,
+            Some(path.into_boxed_str()),
         ));
     }
 
@@ -673,7 +714,7 @@ fn parse_addr(
                 ));
             };
             let ip = parse_ip(ip_str, token.line, token.col)?;
-            return Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp));
+            return Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp, None));
         }
     }
 
@@ -704,13 +745,13 @@ fn parse_addr(
             )
         };
         let ip = host_ip(host_part, allow_name, &mut name, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp))
+        Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp, None))
     } else if let Some(port) = default_port {
         let ip = host_ip(s, allow_name, &mut name, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, port), is_quic, name, 0, family, is_udp))
+        Ok((SocketAddr::new(ip, port), is_quic, name, 0, family, is_udp, None))
     } else if s.is_empty() {
         let ip = parse_ip(s, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, 0), is_quic, name, 0, family, is_udp))
+        Ok((SocketAddr::new(ip, 0), is_quic, name, 0, family, is_udp, None))
     } else {
         Err(ConfigError::new(
             token.line,

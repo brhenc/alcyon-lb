@@ -215,7 +215,7 @@ pub(crate) fn parse_server(
     // No port is port 0: the server connects to the stream's destination port
     // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt). A `+`/`-` port is the same
     // thing with an offset, which `parse_server_addr` returns fourth.
-    let (addr, is_quic, fqdn, port_ofst, family, is_udp) = parse_server_addr(&tokens[2], Some(0))?;
+    let (addr, is_quic, fqdn, port_ofst, family, is_udp, unix_path) = parse_server_addr(&tokens[2], Some(0))?;
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
@@ -329,6 +329,9 @@ pub(crate) fn parse_server(
     // server's own `hash-key` overrides it.
     let mut hash_key = base.and_then(|d| d.hash_key).unwrap_or(crate::ast::HashKey::Id);
     let index = u32::try_from(servers.len()).unwrap_or(u32::MAX);
+    if let Some(path) = unix_path {
+        extras.unix.push((index, path));
+    }
     // `srv_check_health` of a server nothing checks: the last `rise` given (`srv_settings_cpy`
     // copies the one of `default-server`, `srv_parse_check_rise` sets it again), 0 when there
     // is none, and for a server `disabled` after it.
@@ -2586,7 +2589,7 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     let addr_tok = tok(args[1]);
     // `add server` does not enforce the address family (HAProxy resolves it lazily); the udp
     // transport is rejected by the CLI handler, which knows the backend's mode.
-    let (addr, is_quic, fqdn, port_ofst, _family, _is_udp) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    let (addr, is_quic, fqdn, port_ofst, _family, _is_udp, _unix) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
     if is_quic {
         return Err("QUIC not supported for backend servers".to_string());
     }

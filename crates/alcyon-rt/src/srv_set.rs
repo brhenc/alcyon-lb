@@ -521,6 +521,10 @@ pub struct ServerIdArrays {
     server_port_ofst: Vec<i32>,
     /// Sparse `(slot, guid)` for servers configured with `guid <val>` (Decision P3).
     server_guids: Vec<(u32, Box<str>)>,
+    /// Sparse `(slot, path)` for servers whose address is a UNIX socket (`unix@<path>` or
+    /// bare `/<path>`); the server's `SocketAddr` is a placeholder and the path is what the
+    /// connect path uses. Empty when no server of the section is one.
+    server_unix: Vec<(u32, Box<str>)>,
     /// Each server's consistent-hash ring key (`hash-key`); empty when every server uses the
     /// default (`id`), else one per server (read with [`Proxy::server_hash_key`]).
     server_hash_keys: Vec<alcyon_config::ast::HashKey>,
@@ -975,6 +979,7 @@ impl ServerIdArrays {
                 ofst
             },
             server_guids: extras.guid.clone(),
+            server_unix: extras.unix.clone(),
             // `extras.hash_key` is sparse (server index, key); the set keeps one per server, or
             // none when no server of the section sets a non-default key.
             server_hash_keys: if extras.hash_key.is_empty() {
@@ -990,6 +995,15 @@ impl ServerIdArrays {
             },
         }
     }
+
+    /// The UNIX socket path of server `slot`, if its address is one.
+    #[must_use]
+    pub fn unix_path_at(&self, slot: usize) -> Option<&str> {
+        let s32 = u32::try_from(slot).ok()?;
+        self.server_unix.iter().find(|(i, _)| *i == s32).map(|(_, p)| &**p)
+    }
+
+    /// The `guid` of server `slot`, if configured.
 
     /// The `guid` of server `slot`, if configured.
     #[must_use]
@@ -1351,6 +1365,7 @@ impl Proxy {
     pub fn server_guid(&self, idx: usize) -> Option<&str> {
         self.ids.srv.server_guid(idx)
     }
+
 
     /// Whether the configuration disabled the server at `idx` (`SRV_ADMF_CMAINT`).
     #[must_use]
@@ -2028,6 +2043,14 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn send_proxy_v2_at(&self, i: usize) -> bool {
         self.0.srv.server_send_proxy_v2.get(i).copied().unwrap_or(false)
+    }
+
+    /// Slot `i`'s UNIX socket path (`unix@<path>` or bare `/<path>`), `None` for a server
+    /// whose address is not one. The connect path uses it instead of the placeholder
+    /// `SocketAddr`.
+    #[must_use]
+    pub fn unix_path_at(&self, i: usize) -> Option<&'a str> {
+        self.0.ids.srv.unix_path_at(i)
     }
 
     /// Slot `i`'s SOCKS4 proxy (`socks4 <addr>:<port>`), `None` for a server without one.
