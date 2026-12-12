@@ -99,7 +99,7 @@ pub struct IdleConn {
     pub src: Option<SocketAddr>,
     /// The number of requests this connection has already carried (`bs.id` of the next
     /// request that takes it).
-    pub req_count: u32,
+    pub req_count: u16,
 }
 
 impl IdleConn {
@@ -2697,7 +2697,7 @@ pub struct SessionEntry {
     pub srv_served: u8,
     /// The number of requests the server connection has carried (`bs.id`): 0 on a fresh
     /// connection, incremented once per request, and handed to the pool on release.
-    pub bs_id: u32,
+    pub bs_id: u16,
     /// A finished transaction's log line, waiting to be sent to its frontend's targets.
     pub log_line: Option<Vec<u8>>,
     /// `log_line` is a failed stream's: `option log-separate-errors` sends it at `err`.
@@ -13107,6 +13107,7 @@ fn move_server(from: &mut SessionEntry, to: &mut SessionEntry, fdtab: &mut FdTab
     to.srv_backend_idx = from.srv_backend_idx;
     to.target_server_idx = from.target_server_idx.take();
     to.srv_served = std::mem::take(&mut from.srv_served);
+    to.bs_id = std::mem::take(&mut from.bs_id);
     if let Some(sfd) = to.srv_raw_fd {
         fdtab.set_task(sfd, to.task);
     }
