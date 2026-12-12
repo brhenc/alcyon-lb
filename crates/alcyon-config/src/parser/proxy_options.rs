@@ -325,16 +325,20 @@ pub(crate) fn check_no_option<'t>(section: OptSection, tokens: &'t [Token], kw: 
 
 /// `option forwardfor [except <net>] [header <name>] [if-none]` and
 /// `option originalto [except <net>] [header <name>]`. Returns the `except` network, or
-/// an empty string for none, and whether `if-none` was given.
+/// an empty string for none, and whether `if-none` was given, and the custom header name
+/// (or none, in which case the standard `X-Forwarded-For` / `X-Original-To` is used).
 ///
-/// Alcyon always writes the client (destination) address to `X-Forwarded-For`
-/// (`X-Original-To`). With another header name, the server would read a header only the
-/// client wrote: refused rather than run differently.
-pub(crate) fn parse_forward_option(tokens: &[Token], kw: &Token) -> Result<(String, bool), ConfigError> {
+/// Alcyon writes the client (destination) address to the custom header name when given, or
+/// to `X-Forwarded-For` (`X-Original-To`) otherwise.
+pub(crate) fn parse_forward_option(
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(String, bool, Option<String>), ConfigError> {
     let name = tokens[1].text.as_str();
     let allowed = if name == "forwardfor" { "'except', 'header' and 'if-none'" } else { "'except' and 'header'" };
     let mut except = String::new();
     let mut if_none = false;
+    let mut header = None;
     let mut i = 2;
     while let Some(arg) = tokens.get(i).map(|t| t.text.as_str()) {
         match arg {
@@ -346,13 +350,11 @@ pub(crate) fn parse_forward_option(tokens: &[Token], kw: &Token) -> Result<(Stri
                 i += 2;
             }
             "header" => {
-                return Err(err(
-                    kw,
-                    format!(
-                        "'option {name} header' is not supported: Alcyon sends the address in its standard \
-                         header only, and the server would read a header the client wrote."
-                    ),
-                ));
+                let hdr = tokens.get(i + 1).map(|t| t.text.as_str()).filter(|n| !n.is_empty()).ok_or_else(|| {
+                    err(kw, format!("'option {name} header' expects <header_name> as argument."))
+                })?;
+                header = Some(hdr.to_string());
+                i += 2;
             }
             "if-none" if name == "forwardfor" => {
                 if_none = true;
@@ -361,7 +363,7 @@ pub(crate) fn parse_forward_option(tokens: &[Token], kw: &Token) -> Result<(Stri
             _ => return Err(err(kw, format!("'option {name}' only supports optional values: {allowed}."))),
         }
     }
-    Ok((except, if_none))
+    Ok((except, if_none, header))
 }
 
 /// `option forwarded [proto] [host[-expr <e>]] [by[-expr <e>]] [by_port[-expr <e>]]
