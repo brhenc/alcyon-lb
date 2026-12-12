@@ -650,7 +650,10 @@ fn a_domain_without_a_dot_is_accepted_with_haproxys_warning() {
 /// and `s3` (none), `balance first`, `log-format "tsc=%tsc"`.
 #[test]
 fn the_log_shows_what_became_of_the_cookie() {
-    let now_b64: String = date(now()).to_string();
+    // Dated a few seconds back: the proxy treats a date as updated (`U`) only when it is
+    // strictly in the past, and `date()` rounds down to 4 s, so a date taken "now" equals the
+    // proxy's second one run in four (T660).
+    let now_b64: String = date(now() - 8);
     let cases: Vec<(&str, Vec<String>, &str)> = vec![
         ("cookie SRV insert", vec![], "NI"),
         ("cookie SRV insert", vec!["Cookie: SRV=b".into()], "VN"),
@@ -673,26 +676,59 @@ fn the_log_shows_what_became_of_the_cookie() {
         ("cookie SRV nocache", vec![], "--"),
     ];
     for (line, hdrs, want) in cases {
-        let collector = UdpSocket::bind("127.0.0.1:0").expect("bind collector");
-        collector.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
-        let log = collector.local_addr().expect("addr");
-        let cfg = format!(
-            "{DEFAULTS}frontend f\n  bind {{fe}}\n  log {log} local0\n  log-format \"/%HU tsc=%tsc\"\n  default_backend b\n\
-             backend b\n  balance first\n  {line}\n  server s1 {{s1}} cookie a\n  server s2 {{s2}} cookie b\n  server s3 {{s3}}\n"
-        );
-        let (_alcyon, fe) = start(&cfg);
         let hdrs: Vec<&str> = hdrs.iter().map(String::as_str).collect();
-        let _ = get(fe, &hdrs);
-        // The probe that waited for the listener is logged too: take the request's own line.
-        let mut got = String::new();
-        let mut buf = [0u8; 2048];
-        while let Ok(n) = collector.recv(&mut buf) {
-            got = String::from_utf8_lossy(&buf[..n]).into_owned();
-            if got.contains("/ tsc=") {
-                break;
-            }
-        }
+        let got = log_line_for(line, || hdrs.clone());
         let tsc = got.rsplit("tsc=").next().unwrap_or_default().trim();
         assert_eq!(&tsc[tsc.len().saturating_sub(2)..], want, "{line} {hdrs:?}: {got}");
     }
+}
+
+/// Starts a proxy with the cookie `line`, sends one request with the headers `hdrs()` returns
+/// (called once the proxy listens, so a date in them is the request's own) and returns the
+/// request's log line.
+fn log_line_for<'a>(line: &str, hdrs: impl FnOnce() -> Vec<&'a str>) -> String {
+    let collector = UdpSocket::bind("127.0.0.1:0").expect("bind collector");
+    collector.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let log = collector.local_addr().expect("addr");
+    let cfg = format!(
+        "{DEFAULTS}frontend f\n  bind {{fe}}\n  log {log} local0\n  log-format \"/%HU tsc=%tsc\"\n  default_backend b\n\
+         backend b\n  balance first\n  {line}\n  server s1 {{s1}} cookie a\n  server s2 {{s2}} cookie b\n  server s3 {{s3}}\n"
+    );
+    let (_alcyon, fe) = start(&cfg);
+    let _ = get(fe, &hdrs());
+    // The probe that waited for the listener is logged too: take the request's own line.
+    let mut got = String::new();
+    let mut buf = [0u8; 2048];
+    while let Ok(n) = collector.recv(&mut buf) {
+        got = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if got.contains("/ tsc=") {
+            break;
+        }
+    }
+    got
+}
+
+/// A cookie whose last date is the proxy's own second is not "in the past" (`HAProxy`:
+/// `cookie_last_date < date.tv_sec`), so `maxidle` does not refresh it: `VN`, not `VU`. The
+/// date has one digit per 4 seconds, so this happens on the first second of every 4: the
+/// request is sent at the start of such a second (retried when it did not arrive within it).
+#[test]
+fn a_cookie_dated_the_second_of_the_request_is_not_updated() {
+    for _ in 0..4 {
+        let mut sent_at = 0;
+        let got = log_line_for("cookie SRV insert maxidle 1h", || {
+            while now() % 4 != 0 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            sent_at = now();
+            vec![Box::leak(format!("Cookie: SRV=b|{}", date(sent_at)).into_boxed_str())]
+        });
+        if now() != sent_at {
+            continue; // the request crossed the second: the date is in the past, try again
+        }
+        let tsc = got.rsplit("tsc=").next().unwrap_or_default().trim();
+        assert_eq!(&tsc[tsc.len().saturating_sub(2)..], "VN", "a cookie dated the proxy's own second: {got}");
+        return;
+    }
+    panic!("the request never arrived within the second it was dated");
 }
