@@ -421,7 +421,7 @@ impl CliLevel {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
         for p in [
             "show info", "show stat", "show servers state", "show table", "show pools", "show version",
-            "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
+            "show backend", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
             "set severity-output", "set timeout", "user",
             // `set anon global-key` is not listed here, so it stays admin-only.
             "show anon", "set anon on", "set anon off", "debug dev hash",
@@ -940,13 +940,8 @@ impl CliApplet {
                 }
             }
             self.is_done = true;
-        } else if let Some(rest) = cmd.strip_prefix("set timeout cli") {
-            if let Ok(secs) = rest.trim().parse::<u32>() {
-                self.timeout_ms = secs.saturating_mul(1000);
-            }
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            }
+        } else if cmd == "set timeout" || cmd.starts_with("set timeout ") {
+            self.handle_set_timeout(cmd);
         } else if cmd == "show anon" {
             self.handle_show_anon();
         } else if cmd.starts_with("set anon ") {
@@ -965,15 +960,8 @@ impl CliApplet {
             }
         } else if cmd == "show info" || cmd.starts_with("show info ") {
             self.handle_show_info(cmd, ctx);
-        } else if cmd == "show env" {
-            for (k, v) in std::env::vars() {
-                self.out_buf.extend_from_slice(format!("{k}={v}\n").as_bytes());
-            }
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            } else {
-                self.is_done = true;
-            }
+        } else if cmd == "show env" || cmd.starts_with("show env ") {
+            self.handle_show_env(cmd);
         } else if cmd == "show errors" {
             self.out_buf.extend_from_slice(b"Total events captured on [01/Jan/1970:00:00:00.000] : 0\n\n");
             if self.interactive {
@@ -981,15 +969,17 @@ impl CliApplet {
             } else {
                 self.is_done = true;
             }
-        } else if cmd == "show backend" {
+        } else if cmd == "show backend" || cmd.starts_with("show backend ") {
             self.out_buf.extend_from_slice(b"# name\n");
             // A deleted backend's slot is a tombstone: neither kind, no row (T637 S6a).
-            for p in ctx.proxies.iter().filter(|p| p.has_frontend || p.has_backend) {
+            // Only backends are listed (HAProxy's PR_CAP_BE filter), never frontends.
+            for p in ctx.proxies.iter().filter(|p| p.has_backend) {
                 self.out_buf.extend_from_slice(format!("{}\n", p.name).as_bytes());
             }
             if self.interactive {
                 self.out_buf.extend_from_slice(b"\n> ");
             } else {
+                self.out_buf.push(b'\n');
                 self.is_done = true;
             }
         } else if cmd == "show defaults" || cmd.starts_with("show defaults ") {
@@ -2122,6 +2112,43 @@ impl CliApplet {
             self.finish_msg(&format!("{}\nKey : {}", anon_mode, self.anon_key));
         } else {
             self.finish_msg(anon_mode);
+        }
+    }
+
+    /// `show env [var]` (src/cli.c `cli_parse_show_env`): dumps every environment variable as
+    /// a `KEY=VALUE\n` line (or a single one when a name is given), ending with a blank line.
+    /// A missing name answers `Variable not found`.
+    fn handle_show_env(&mut self, cmd: &str) {
+        let var = cmd.split_whitespace().nth(2);
+        let out = match var {
+            Some(var) => std::env::var(var)
+                .map(|v| format!("{var}={v}\n"))
+                .unwrap_or_else(|_| "Variable not found\n".to_string()),
+            None => {
+                let mut out = String::new();
+                for (k, v) in std::env::vars() {
+                    out.push_str(&format!("{k}={v}\n"));
+                }
+                out
+            }
+        };
+        self.finish_msg(&out);
+    }
+
+    /// `set timeout cli <delay>` (src/cli.c `cli_parse_set_timeout`): the CLI connection's idle
+    /// timeout, `parse_time_err` with `TIME_UNIT_S`, stored as milliseconds on `timeout_ms`.
+    fn handle_set_timeout(&mut self, cmd: &str) {
+        let mut words = cmd.split_whitespace();
+        match (words.nth(2), words.next()) {
+            (Some("cli"), Some(value)) => match parse_time_ms(value) {
+                Some(ms) => {
+                    self.timeout_ms = ms;
+                    self.finish_msg("");
+                }
+                None => self.finish_err("Invalid timeout value."),
+            },
+            (Some("cli"), None) => self.finish_err("Expects an integer value."),
+            _ => self.finish_err("'set timeout' only supports 'cli'."),
         }
     }
 
@@ -4500,6 +4527,43 @@ fn parse_wait_duration(s: &str) -> Option<u32> {
         return None;
     }
     Some(result as u32)
+}
+
+/// Parse a CLI timeout the way HAProxy's `cli_parse_set_timeout` does: `parse_time_err` with
+/// `TIME_UNIT_S` (src/tools.c), which ceiling-divides the value to whole seconds. Returns the
+/// value in milliseconds, or `None` when it is invalid (unparseable, rounds to less than one
+/// second, or overflows).
+fn parse_time_ms(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut value: u128 = 0;
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add((bytes[i] - b'0') as u128)?;
+        i += 1;
+    }
+    // Unit multipliers/divisors, in whole seconds (`TIME_UNIT_S`).
+    let (imult, idiv): (u128, u128) = match bytes.get(i) {
+        None => (1, 1), // no unit: seconds
+        Some(b's') => (1, 1),
+        Some(b'u') if bytes.get(i + 1) == Some(&b's') => (1, 1_000_000), // us
+        Some(b'm') if bytes.get(i + 1) == Some(&b's') => (1, 1_000), // ms
+        Some(b'm') => (60, 1), // minute
+        Some(b'h') => (3_600, 1), // hour
+        Some(b'd') => (86_400, 1), // day
+        _ => return None,
+    };
+    // Ceiling division: `(value * imult + (idiv - 1)) / idiv`.
+    let result = (value.checked_mul(imult)? + (idiv - 1)) / idiv;
+    if result >= 0x8000_0000 {
+        return None; // overflow (`timeout >= 0x80000000`)
+    }
+    if result == 0 {
+        return None; // rounds to less than one second (`timeout < 1`)
+    }
+    Some((result as u32).saturating_mul(1000))
 }
 
 /// The words of a CLI command line the way `cli_parse_request` cuts them: blanks (space,
