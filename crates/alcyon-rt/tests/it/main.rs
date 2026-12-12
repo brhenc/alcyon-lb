@@ -371,6 +371,7 @@ mod last_rule_redirect;
 mod lb_attempt_counters;
 mod lb_chash;
 mod listen_bind_tls;
+mod ssl_fc_crtname;
 mod live_migration;
 mod load_balancing;
 mod log_encodings;

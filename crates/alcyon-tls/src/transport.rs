@@ -30,6 +30,10 @@ pub struct RustlsTlsInfo {
     /// The `ClientHello` as `tune.ssl.capture-buffer-size` keeps it (server side only); `None`
     /// when the size is 0 or the hello was too short to reach its cipher suites.
     pub capture: Option<crate::capture::SslCapture>,
+    /// The configured path/name of the certificate this side presented (server side: the one
+    /// the resolver picked for the `ClientHello`), for the `ssl_fc_crtname` fetch. A shared
+    /// handle into the bind's resolver: nothing is copied per connection.
+    pub crt_name: Option<std::sync::Arc<str>>,
 }
 
 /// The certificate a connection presented: a shared handle into its bind's resolver
@@ -67,6 +71,7 @@ impl Default for RustlsTlsInfo {
             client_cert: None,
             local_cert: None,
             capture: None,
+            crt_name: None,
         }
     }
 }
