@@ -457,13 +457,26 @@ impl CliLevel {
 }
 
 /// How a CLI session prefixes the feedback of its commands with the syslog severity, as set
-/// by `set severity-output` (`CLI_SEVERITY_*`, src/cli.c). The connection starts with none.
+/// by `set severity-output` (`CLI_SEVERITY_*`, src/cli.c). The connection starts with the
+/// socket's configured format (`severity-output` on the `stats socket` line), or none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SeverityOutput {
+pub enum SeverityOutput {
     /// `[<number>]: ` (e.g. `[6]:`), as `CLI_SEVERITY_NUMBER`.
     Number,
     /// `[<name>]: ` (e.g. `[info]:`), as `CLI_SEVERITY_STRING`.
     String,
+}
+
+impl SeverityOutput {
+    /// The socket's configured format (`stats socket ... severity-output`): `None` (no prefix)
+    /// stays `None`, like `HAProxy`'s `CLI_SEVERITY_NONE` session default.
+    pub fn from_config(v: alcyon_config::SeverityOutput) -> Option<Self> {
+        match v {
+            alcyon_config::SeverityOutput::None => None,
+            alcyon_config::SeverityOutput::Number => Some(Self::Number),
+            alcyon_config::SeverityOutput::String => Some(Self::String),
+        }
+    }
 }
 
 /// `stats maxconn` when unset (`HAProxy`: 10, measured).
@@ -516,7 +529,7 @@ pub struct CliApplet {
     /// What this connection may do; starts at the socket's level.
     pub level: CliLevel,
     /// The feedback format `set severity-output` set for this session, or `None` (no prefix).
-    severity_output: Option<SeverityOutput>,
+    pub severity_output: Option<SeverityOutput>,
     /// The name of the socket the connection came in on (`unix@/p`, `ipv4@a:p`, `abns@n`),
     /// for `show cli sockets`.
     pub socket_name: Option<String>,

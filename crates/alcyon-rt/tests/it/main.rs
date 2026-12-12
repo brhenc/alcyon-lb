@@ -584,6 +584,7 @@ mod stats_show_desc_node;
 mod stats_socket_forms;
 mod stats_socket_maxconn;
 mod stats_socket_keywords;
+mod stats_socket_severity;
 mod stats_socket_tcp_abns;
 mod stats_web_admin;
 mod stick_counters;

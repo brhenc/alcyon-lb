@@ -1191,6 +1191,7 @@ fn main() {
         backlog: None,
         // A socket made in code, not from a configuration file: no line to point at.
         line: 0,
+        severity_output: alcyon_config::SeverityOutput::None,
     }));
     let stats_socket_mode = config.global.as_ref().and_then(|g| g.stats_socket_mode);
     let stats_timeout = config.global.as_ref().and_then(|g| g.stats_timeout);
@@ -1402,7 +1403,7 @@ fn main() {
     for x in &extra_sockets {
         let level = x.level.as_deref().and_then(alcyon_rt::applet::CliLevel::parse).unwrap_or(alcyon_rt::applet::CliLevel::Operator);
         match bind_cli(&x.addr, x.mode, x.backlog.map_or(128, |b| b.max(1) as i32), x.line) {
-            Ok((l, name, file)) => extra_pre.push((l, name, file, level)),
+            Ok((l, name, file)) => extra_pre.push((l, name, file, level, alcyon_rt::applet::SeverityOutput::from_config(x.severity_output))),
             Err(f) => cli_failures.push(f),
         }
     }
@@ -1499,11 +1500,14 @@ fn main() {
                     if let Some(level) = stats_socket_level {
                         engine.set_cli_level(level);
                     }
+                    if let Some(g) = config_clone.global.as_ref() {
+                        engine.set_cli_severity_output(alcyon_rt::applet::SeverityOutput::from_config(g.stats_socket_severity_output));
+                    }
                     // Only an epoll_ctl failure on a fresh descriptor can fail here.
                     engine.adopt_cli(listener, name, file)?;
                 }
-                for (listener, name, file, level) in extra_pre.into_iter().flatten() {
-                    engine.adopt_extra_cli(listener, name, file, level)?;
+                for (listener, name, file, level, severity_output) in extra_pre.into_iter().flatten() {
+                    engine.adopt_extra_cli(listener, name, file, level, severity_output)?;
                 }
                 Ok(())
             })();
