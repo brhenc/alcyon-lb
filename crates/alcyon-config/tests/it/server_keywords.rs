@@ -87,7 +87,10 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("on-error fastinter", Accepts),
     ("on-marked-down shutdown-sessions", Accepts),
     ("on-marked-up shutdown-backup-sessions", Accepts),
-    ("pool-conn-name str(a)", Refuses),
+    // `pool-conn-name` is implemented (T281): the expression is stored at config load and
+    // validated as a sample expression (checked in `crates/alcyon-rt/src/rule_exprs.rs`);
+    // an invalid expression is refused at load.
+    ("pool-conn-name str(a)", Accepts),
     ("pool-low-conn 5", Accepts),
     ("pool-max-conn 5", Accepts),
     ("pool-purge-delay 5s", Accepts),

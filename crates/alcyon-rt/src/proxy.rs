@@ -1231,6 +1231,11 @@ pub struct TcpSession {
     pub srv: Option<OwnedFd>,
     /// The transport under the backend server socket: plaintext, or TLS over the same fd.
     pub srv_xprt: ServerXprt,
+    /// The `pool-conn-name` key of the server connection held here: the hash of the sample
+    /// expression of the request that opened it, evaluated at connect (`be_calculate_conn_hash`,
+    /// `connect_server`), stored so the idle pool can be keyed by it at release (the request's
+    /// sample is not available then). `0` while the server has no `pool-conn-name`.
+    pub pool_conn_key: u64,
     // A `socks4` tunnel in flight (`socks4 <proxy>`) is signalled by the
     // `SOCKS4_SEND` / `SOCKS4_RECV` bits on `flags`, not a field: the request is rebuilt
     // on the stack from the (fixed) target on every drive, the reply is peeked
@@ -2067,6 +2072,7 @@ impl TcpSession {
             srvexp,
             srv,
             srv_xprt,
+            pool_conn_key: _,
             req_uri,
             req_method,
             req_body_htx,
@@ -2372,6 +2378,7 @@ impl TcpSession {
             cli_xprt: ClientXprt::Plain,
             srv: None,
             srv_xprt: ServerXprt::Plain,
+            pool_conn_key: 0,
             mode,
             client_addr: None,
             so_name: None,

@@ -84,9 +84,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("log-proto", Arg::Word, Ignore("log servers only")),
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),
     kw!("namespace", Arg::Word, ROUTE),
-    kw!("pool-conn-name", Arg::Word, Refuse(
-        "Alcyon does not implement it; requests it should keep apart would share server connections",
-    )),
     kw!("shard", Arg::Word, Ignore("peers only")),
     kw!("slowstart", Arg::Delay, Ignore("the warm-up of a server coming back up")),
     // `source` is implemented in `server.rs` (T281); `usesrc` and `interface` stay refused here.

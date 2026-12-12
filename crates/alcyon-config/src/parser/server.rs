@@ -305,6 +305,7 @@ pub(crate) fn parse_server(
     let mut healthcheck = base.and_then(|d| d.healthcheck.clone());
     let mut cookie = base.and_then(|d| d.cookie.clone());
     let mut redir = base.and_then(|d| d.redir.clone());
+    let mut pool_conn_name = base.and_then(|d| d.pool_conn_name.clone());
     let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
     let mut ssl = base.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = base.is_some_and(|d| d.disabled);
@@ -526,6 +527,12 @@ pub(crate) fn parse_server(
                 redir = Some(server_kw_arg(tokens, i, who, "expects <prefix> as argument.")?.text.clone());
                 i += 1;
             }
+            "pool-conn-name" => {
+                // `srv_parse_pool_conn_name`: the sample expression is stored as text and
+                // validated + compiled at load (an unknown fetch fails then, as in HAProxy).
+                pool_conn_name = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
+                i += 1;
+            }
             "proxy-v2-options" => {
                 i += 1;
                 proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw)?;
@@ -739,6 +746,9 @@ pub(crate) fn parse_server(
     }
     if let Some(algo) = cc {
         extras.cc.push((index, algo.into_boxed_str()));
+    }
+    if let Some(expr) = pool_conn_name {
+        extras.pool_conn_name.push((index, expr.into_boxed_str()));
     }
     if let Some(ms) = tcp_ut {
         extras.tcp_ut.push((index, ms));
@@ -1802,6 +1812,22 @@ fn parse_default_server_settings(
                         kw.line,
                         kw.col,
                         "'cc' : missing TCP congestion control algorithm.",
+                    ));
+                }
+            }
+            "pool-conn-name" => {
+                // `srv_parse_pool_conn_name`: the sample expression is stored as text and
+                // validated + compiled at load (an unknown fetch fails then, as in HAProxy).
+                let kw = &tokens[i];
+                if let Some(arg) = tokens.get(i + 1) {
+                    cfg.pool_conn_name = Some(arg.text.as_str().into());
+                    i += 1;
+                } else {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        // HAProxy: `'pool-conn-name' expects <value> as argument.`
+                        "'pool-conn-name' expects <value> as argument.",
                     ));
                 }
             }

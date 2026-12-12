@@ -460,6 +460,7 @@ mod parsed_keywords_reach_data_path;
 mod pause_resume_signals;
 mod pcre_regex;
 mod poll_accept;
+mod pool_conn_name;
 mod pool_gc_signals;
 mod privilege_drop;
 mod proc_var_converters;
