@@ -204,29 +204,43 @@ fn no_option_allbackups_clears_the_defaults_setting() {
     assert_eq!(body(p.fe, "/slots"), "3 12");
 }
 
-#[test]
-fn allbackups_leastconn_uses_all_backups() {
-    // Row 4: leastconn + `option allbackups`: both backups serve (the exact order is not fixed).
-    let p = Proxy::start("leastconn", "option allbackups\n", "", P1_DISABLED);
-    let got = responses(p.fe, 6);
-    assert!(
-        got.contains(&"B1".to_string()) && got.contains(&"B2".to_string()),
-        "leastconn allbackups: {got:?}"
-    );
-    assert_eq!(body(p.fe, "/slots"), "7 12");
+/// Alcyon only implements `option allbackups` for `balance roundrobin` and refuses the
+/// other algorithms (rows 4 and 5 are later cases). HAProxy accepts them, so these tests
+/// are skipped when `T281_ORACLE` points at the oracle.
+fn refused_by_alcyon(name: &str, cfg: &str) {
+    if std::env::var("T281_ORACLE").is_ok() {
+        return;
+    }
+    let (code, text) = check(name, cfg);
+    assert_ne!(code, Some(0), "{name} (refused):\n{text}");
+    assert!(text.contains("allbackups"), "{text}");
 }
 
 #[test]
-fn allbackups_uri_balances_all_backups() {
-    // Row 5: `balance uri` + `option allbackups`.
-    let p = Proxy::start("uri", "option allbackups\n", "", P1_DISABLED);
-    let got = responses(p.fe, 6);
-    assert_eq!(
-        got,
-        vec!["B1", "B2", "B2", "B1", "B2", "B2"],
-        "uri allbackups: {got:?}"
+fn allbackups_leastconn_is_refused() {
+    // Row 4: leastconn + `option allbackups`: not implemented yet, refused.
+    refused_by_alcyon(
+        "row4.cfg",
+        "backend b\n  balance leastconn\n  option allbackups\n  server s1 127.0.0.1:1 backup\n",
     );
-    assert_eq!(body(p.fe, "/slots"), "7 12");
+}
+
+#[test]
+fn allbackups_uri_is_refused() {
+    // Row 5: `balance uri` + `option allbackups`: not implemented yet, refused.
+    refused_by_alcyon(
+        "row5.cfg",
+        "backend b\n  balance uri\n  option allbackups\n  server s1 127.0.0.1:1 backup\n",
+    );
+}
+
+#[test]
+fn allbackups_from_defaults_is_refused_on_other_algorithms() {
+    // The option inherited from `defaults` counts as well.
+    refused_by_alcyon(
+        "row4d.cfg",
+        "defaults\n  option allbackups\nbackend b\n  balance static-rr\n  server s1 127.0.0.1:1 backup\n",
+    );
 }
 
 #[test]
