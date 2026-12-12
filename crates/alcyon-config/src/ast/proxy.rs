@@ -491,6 +491,29 @@ pub struct BindClientAuth {
     pub bind_arg: String,
 }
 
+/// A Linux abstract `AF_UNIX` bind (`abns@<name>` / `abnsz@<name>`): the name is the whole
+/// abstract socket name (no NUL byte, no path). `padded` is `abns@` (the socket is bound with
+/// the name NUL-padded to the whole `sun_path`, `addrlen = sizeof(sockaddr_un)`); `abnsz@`
+/// binds the exact-length form (`addrlen = 2 + len`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbstractBind {
+    pub name: Box<str>,
+    pub padded: bool,
+}
+
+impl AbstractBind {
+    /// The abstract socket name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// `true` for `abns@` (NUL-padded to the whole `sun_path`).
+    #[must_use]
+    pub fn padded(&self) -> bool {
+        self.padded
+    }
+}
+
 /// Bind configuration for frontend listeners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindConfig {
@@ -508,6 +531,9 @@ pub struct BindConfig {
     /// (boxed so inet binds pay one pointer and zero heap allocation, keeping `addr` plain
     /// `SocketAddr` all the way to inet `accept`).
     pub unix: Option<Box<std::path::PathBuf>>,
+    /// Linux abstract `AF_UNIX` socket (`abns@<name>` / `abnsz@<name>`); `None` for inet and
+    /// path binds (boxed so inet binds pay one pointer and zero heap allocation).
+    pub abstract_bind: Option<Box<AbstractBind>>,
     pub quic: bool,
     pub ssl: bool,
     pub crt: Vec<String>,
@@ -628,12 +654,15 @@ impl BindConfig {
     /// Whether this bind listens on an `AF_UNIX` stream socket rather than an inet address.
     #[must_use]
     pub const fn is_unix(&self) -> bool {
-        self.unix.is_some()
+        self.unix.is_some() || self.abstract_bind.is_some()
     }
 
     /// Human-readable bind address for diagnostic messages (the unix path, or `ip:port`).
     #[must_use]
     pub fn display_addr(&self) -> String {
+        if let Some(a) = self.abstract_bind.as_deref() {
+            return format!("{}{}", if a.padded { "abns@" } else { "abnsz@" }, a.name);
+        }
         match self.unix.as_deref() {
             Some(p) => p.display().to_string(),
             None => self.addr.to_string(),

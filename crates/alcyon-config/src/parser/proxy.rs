@@ -1263,6 +1263,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         line: kw.line,
         addr: first.addr,
         unix: first.unix.as_ref().map(|p| Box::new(p.clone())),
+        abstract_bind: first.abstract_bind.as_ref().map(|a| Box::new(a.clone())),
         quic: first.quic,
         ssl: false,
         crt: Vec::new(),
@@ -1611,6 +1612,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         b.addr = el.addr;
         b.quic = el.quic;
         b.unix = el.unix.as_ref().map(|p| Box::new(p.clone()));
+        b.abstract_bind = el.abstract_bind.as_ref().map(|a| Box::new(a.clone()));
         match el.port_end {
             None => binds.push(b),
             Some(end) => {

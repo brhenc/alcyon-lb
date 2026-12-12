@@ -3272,7 +3272,7 @@ impl Engine {
         }
     }
 
-    /// The stats sockets' part of a `SIGTTIN`, and all of one after a resume an abstract
+    /// The stats sockets' part of a `SIGTTIN`, and all of one after a resume an abstract_bind
     /// name refused (still held): that name is tried again (T370), and only `GLOBAL` is
     /// reported.
     fn resume_cli_again(&mut self) {
@@ -3316,7 +3316,7 @@ impl Engine {
         );
     }
 
-    /// The stats sockets' part of [`Self::pause_on_signal`]: the abstract ones let go of
+    /// The stats sockets' part of [`Self::pause_on_signal`]: the abstract_bind ones let go of
     /// their names, whose successor started with `-sf` cannot share them; it sends this
     /// when its bind finds one in use, as `HAProxy`'s does (T354). The TCP ones stop
     /// listening (unless handed over). Both leave the poller until `SIGTTIN`.
@@ -3606,6 +3606,9 @@ pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
 
 static PREBOUND_UNIX: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::os::fd::OwnedFd>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// The abstract sockets prebound by [`prebind_unix`], keyed by the abstract name.
+static PREBOUND_ABSTRACT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Box<str>, std::os::fd::OwnedFd>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Binds every enabled UNIX domain `bind` once before worker threads start, adopting any
 /// socket inherited through `-x` handover and exposing each socket for the next reload.
@@ -3622,6 +3625,32 @@ pub fn prebind_unix(config: &Config) -> io::Result<Vec<BindFailure>> {
     let mut failures = Vec::new();
     for (ptype, name, p_backlog, p_maxconn, binds) in proxy_binds(config) {
         for b in binds {
+            if let Some(abstract_bind) = b.abstract_bind.as_deref() {
+                let backlog = crate::listener::listener_backlog(
+                    b.sock.as_deref().and_then(|s| s.backlog),
+                    p_backlog,
+                    b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0),
+                    p_maxconn,
+                );
+                let listener = match Listener::bind_abstract(abstract_bind.name(), abstract_bind.padded(), backlog, 0) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let why = e.to_string();
+                        let why = why.split(" (os error").next().unwrap_or(&why);
+                        failures.push(BindFailure {
+                            line: b.line,
+                            proxy_type: ptype,
+                            proxy: name.to_string(),
+                            proto: "unix_stream",
+                            errmsg: format!("cannot bind abstract UNIX socket ({why}) [{}]", abstract_bind.name()),
+                        });
+                        continue;
+                    }
+                };
+                let fd = listener.borrowed_fd().try_clone_to_owned()?;
+                PREBOUND_ABSTRACT.lock().map_err(|_| io::Error::other("poisoned"))?.insert(abstract_bind.name().into(), fd);
+                continue;
+            }
             let Some(path) = b.unix_path() else { continue };
             let backlog = crate::listener::listener_backlog(
                 b.sock.as_deref().and_then(|s| s.backlog),
@@ -3667,6 +3696,9 @@ pub fn finish_prebind_unix() {
     if let Ok(mut map) = PREBOUND_UNIX.lock() {
         map.clear();
     }
+    if let Ok(mut map) = PREBOUND_ABSTRACT.lock() {
+        map.clear();
+    }
 }
 
 fn bind_or_adopt_unix(
@@ -3703,6 +3735,18 @@ fn listeners_for_unix(
     let listener = bind_or_adopt_unix(path, backlog, proxy, mode, uid, gid)?;
     crate::handover::expose_unix(path, listener.borrowed_fd())?;
     Ok(listener)
+}
+
+/// The per-worker listener for an abstract_bind `AF_UNIX` bind: the prebound descriptor, duped
+/// into this worker, or a fresh bind when the main thread did not prebind one.
+fn listeners_for_abstract(abstract_bind: &alcyon_config::ast::AbstractBind, proxy: u32, backlog: i32) -> io::Result<Listener> {
+    if let Ok(map) = PREBOUND_ABSTRACT.lock() {
+        if let Some(fd) = map.get(abstract_bind.name()) {
+            let dup = fd.try_clone()?;
+            return Listener::adopt_abstract(dup, abstract_bind.name(), backlog, proxy);
+        }
+    }
+    Listener::bind_abstract(abstract_bind.name(), abstract_bind.padded(), backlog, proxy)
 }
 
 fn socket_file_ident(path: &Path) -> Option<(u64, u64)> {
@@ -6081,6 +6125,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 line: 0,
                 addr: ba,
                 unix: None,
+        abstract_bind: None,
                 quic: false,
                 ssl: false,
                 crt: vec![],
@@ -6128,7 +6173,7 @@ fn socket_stats_rows(socket_stats: bool, binds: &[alcyon_config::ast::BindConfig
         .into_iter()
         .zip(binds.iter())
         .map(|(luid, b)| {
-            let (addr, proto) = if b.unix_path().is_some() {
+            let (addr, proto) = if b.unix_path().is_some() || b.abstract_bind.is_some() {
                 ("unix".to_string(), "unix_stream".to_string())
             } else if b.addr.is_ipv4() {
                 (b.addr.to_string(), "tcpv4".to_string())
@@ -6231,7 +6276,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             persist: listen.persist,
             checkcache: listen.checkcache,
             retry_on: listen.retry_on,
-            first_unix_bind: listen.binds.iter().find_map(|b| b.unix_path()).map(|p| p.display().to_string().into_boxed_str()),
+            first_unix_bind: listen.binds.iter().find_map(|b| b.unix_path().map(|p| p.display().to_string()).or_else(|| b.abstract_bind.as_deref().map(|a| format!("abns@{}", a.name())))).map(|s| s.into_boxed_str()),
             check_timeout_ms: listen.timeouts.check.map_or(0, millis_to_u32),
             check_rules: alcyon_config::ast::ProxyCheckTemplate::from_parts(
                 listen.httpchk.as_ref(),
@@ -6457,7 +6502,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             li_rows: socket_stats_rows(fe.socket_stats, &frontend_binds(fe)),
             http_mode: fe.http_mode,
             retry_on: alcyon_config::RE_CONN_FAILED,
-            first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path()).map(|p| p.display().to_string().into_boxed_str()),
+            first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path().map(|p| p.display().to_string()).or_else(|| b.abstract_bind.as_deref().map(|a| format!("abns@{}", a.name())))).map(|s| s.into_boxed_str()),
             guid: fe.guid.clone(),
             ..ProxyIdInfo::default()
         }),
@@ -7442,6 +7487,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     line: 0,
                     addr: listen.addr,
                     unix: None,
+        abstract_bind: None,
                     quic: false,
                     ssl: false,
                     crt: vec![],
@@ -7480,6 +7526,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());
                 let bound = if let Some(unix_path) = b.unix_path() {
                     vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog, mode, uid, gid)?]
+                } else if let Some(abstract_bind) = b.abstract_bind.as_deref() {
+                    vec![listeners_for_abstract(abstract_bind, usize_to_u32(proxy_idx), backlog)?]
                 } else {
                     listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                 };
@@ -7534,6 +7582,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());
                     let bound = if let Some(unix_path) = b.unix_path() {
                         vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog, mode, uid, gid)?]
+                    } else if let Some(abstract_bind) = b.abstract_bind.as_deref() {
+                        vec![listeners_for_abstract(abstract_bind, usize_to_u32(proxy_idx), backlog)?]
                     } else {
                         listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                     };
@@ -24926,6 +24976,79 @@ pub fn bind_unix_listener(path: &Path) -> io::Result<(UnixListener, PathBuf)> {
     let listener = UnixListener::bind(&path_buf)?;
     listener.set_nonblocking(true)?;
     Ok((listener, path_buf))
+}
+
+#[cfg(test)]
+mod abstract_bind_tests {
+    use super::*;
+
+    /// T281: an abstract `AF_UNIX` bind is prebound by `prebind_unix`, duped into the worker
+    /// by `listeners_for_abstract`, and reported in the socket stats rows.
+    #[test]
+    fn abstract_bind_prebinds_dups_and_reports_stats_rows() {
+        let name = format!("alcyon-test-engine-abstract-{}", std::process::id());
+        let config = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  option socket-stats\n  bind abns@{name}\n  bind abnsz@{name}z\n"
+        ))
+        .expect("parse");
+        let failures = prebind_unix(&config).expect("prebind_unix");
+        assert!(failures.is_empty(), "{failures:?}");
+
+        let binds = frontend_binds(&config.frontends[0]);
+        assert_eq!(binds.len(), 2);
+        for b in &binds {
+            let l = listeners_for_abstract(b.abstract_bind.as_deref().unwrap(), 3, 128).expect("listeners_for_abstract");
+            assert!(l.is_unix());
+            assert_eq!(l.abstract_name(), Some(b.abstract_bind.as_deref().unwrap().name()));
+        }
+
+        // The socket stats row for an abstract bind reads as `unix`/`unix_stream`.
+        let rows = socket_stats_rows(true, &binds).expect("rows");
+        assert_eq!(rows[0].addr, "unix");
+        assert_eq!(rows[0].proto, "unix_stream");
+
+        finish_prebind_unix();
+    }
+
+    /// T281: a failing abstract prebind is reported as a `BindFailure`, not fatal.
+    #[test]
+    fn abstract_bind_worker_binds_fresh_when_not_prebound() {
+        PREBOUND_ABSTRACT.lock().unwrap().clear();
+        let name = format!("alcyon-test-engine-abstract-fresh-{}", std::process::id());
+        let abstract_bind = alcyon_config::ast::AbstractBind { name: name.clone().into(), padded: false };
+        let listener = listeners_for_abstract(&abstract_bind, 0, 16).expect("fresh bind");
+        assert!(listener.is_unix());
+        assert_eq!(listener.abstract_name(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn abstract_bind_listen_section_is_bound_in_process() {
+        let name = format!("alcyon-test-engine-abstract-listen-{}", std::process::id());
+        let config = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nlisten l\n  bind abnsz@{name}\n"
+        ))
+        .expect("parse");
+        let engine = Engine::new(&config, 64).expect("Engine::new");
+        assert_eq!(engine.listeners.len(), 1);
+        assert!(engine.listeners[0].is_unix());
+        assert_eq!(engine.listeners[0].abstract_name(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn abstract_bind_prebind_failure_is_reported() {
+        let name = format!("alcyon-test-engine-abstract-fail-{}", std::process::id());
+        // Hold the abstract socket so the prebind fails with EADDRINUSE.
+        let held = Listener::bind_abstract(&name, false, 16, 0).expect("held");
+        let config = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  bind abnsz@{name}\n"
+        ))
+        .expect("parse");
+        let failures = prebind_unix(&config).expect("prebind_unix");
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].errmsg.contains("cannot bind abstract UNIX socket"), "{}", failures[0].errmsg);
+        drop(held);
+        finish_prebind_unix();
+    }
 }
 
 #[cfg(test)]
