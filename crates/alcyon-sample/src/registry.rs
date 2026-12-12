@@ -1233,6 +1233,12 @@ fn server_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x50
     Some((der, alcyon_tls::x509::Cert::parse(der)?))
 }
 
+/// The certificate the client presented, as DER and parsed (`ssl_c_*`).
+fn client_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x509::Cert<'a>)> {
+    let der = ctx.ssl_fc().client_cert?;
+    Some((der, alcyon_tls::x509::Cert::parse(der)?))
+}
+
 /// `ssl_x_s_dn`/`ssl_x_i_dn`: `(<entry>[,<occ>[,<format>]])`. An entry wins over a format; with
 /// neither, the one-line `/CN=a/O=b` form.
 fn dn_sample(name: &[u8], args: &[String]) -> Option<Sample> {
@@ -4609,6 +4615,22 @@ impl Registry {
             out_type: SampleType::Str,
             func: |ctx, args| {
                 let (_, c) = local_cert(ctx)?;
+                dn_sample(c.issuer, args)
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_s_dn",
+            out_type: SampleType::Str,
+            func: |ctx, args| {
+                let (_, c) = client_cert(ctx)?;
+                dn_sample(c.subject, args)
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_i_dn",
+            out_type: SampleType::Str,
+            func: |ctx, args| {
+                let (_, c) = client_cert(ctx)?;
                 dn_sample(c.issuer, args)
             },
         });

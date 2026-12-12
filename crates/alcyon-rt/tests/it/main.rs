@@ -697,6 +697,7 @@ mod xxh32_xxh64;
 mod ssl_c_san;
 mod ssl_f_fetches;
 mod ssl_s_leaf;
+mod ssl_c_dn;
 mod zero_on_free;
 mod memory_prealloc;
 mod connection_flags;
