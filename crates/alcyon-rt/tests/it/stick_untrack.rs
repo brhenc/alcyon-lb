@@ -132,6 +132,11 @@ fn a_closed_connection_a_rejected_one_and_a_moved_slot_release_their_entry() {
     assert_eq!(settles_to(rd, "0,0,0,0,0"), "0,0,0,0,0", "slots moved to other keys release the first ones, and all go at the end");
 
     // A connection that a `reject` rule ends.
-    drop(TcpStream::connect(rej).expect("connect rej"));
+    // The reject can land before `connect` returns on a loaded machine: a reset there is the
+    // same outcome.
+    match TcpStream::connect(rej) {
+        Ok(c) => drop(c),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "connect rej: {e}"),
+    }
     assert_eq!(settles_to(rd, "0,0,0,0,0"), "0,0,0,0,0", "a rejected connection releases its entry");
 }
