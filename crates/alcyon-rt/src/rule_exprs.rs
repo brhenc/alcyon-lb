@@ -408,9 +408,7 @@ fn track(n: u8, expr: &str) -> (String, &str, bool) {
 
 fn http_req(a: &HttpReqAction) -> Exprs<'_> {
     match a {
-        HttpReqAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        HttpReqAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        HttpReqAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        HttpReqAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         HttpReqAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],
         HttpReqAction::SetDst { expr } => vec![("set-dst".into(), expr, false)],
         HttpReqAction::SetDstPort { expr } => vec![("set-dst-port".into(), expr, false)],
@@ -453,9 +451,7 @@ fn res_set_var<'a>(name: &str, fmt: &'a str) -> Exprs<'a> {
 fn http_res(a: &HttpResAction) -> Exprs<'_> {
     match a {
         HttpResAction::SetHeader { name, fmt } => res_set_var(name, fmt),
-        HttpResAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        HttpResAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        HttpResAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        HttpResAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         HttpResAction::Capture { expr, .. } => vec![("capture".into(), expr, false)],
         HttpResAction::Pause { expr: Some(expr), .. } => vec![("pause".into(), expr, false)],
         HttpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
@@ -477,9 +473,7 @@ fn http_after_res(a: &HttpAfterResAction) -> Exprs<'_> {
 
 fn tcp_conn(a: &TcpReqConnAction) -> Exprs<'_> {
     match a {
-        TcpReqConnAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        TcpReqConnAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        TcpReqConnAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        TcpReqConnAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         TcpReqConnAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],
         TcpReqConnAction::SetDst { expr } => vec![("set-dst".into(), expr, false)],
         TcpReqConnAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
@@ -493,9 +487,7 @@ fn tcp_conn(a: &TcpReqConnAction) -> Exprs<'_> {
 
 fn tcp_session(a: &TcpReqSessionAction) -> Exprs<'_> {
     match a {
-        TcpReqSessionAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        TcpReqSessionAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        TcpReqSessionAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        TcpReqSessionAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         TcpReqSessionAction::SetVar { var_name, expr } => vec![(format!("set-var({var_name})"), expr, false)],
         TcpReqSessionAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],
         TcpReqSessionAction::SetDst { expr } => vec![("set-dst".into(), expr, false)],
@@ -510,9 +502,7 @@ fn tcp_session(a: &TcpReqSessionAction) -> Exprs<'_> {
 
 fn tcp_content(a: &TcpReqContentAction) -> Exprs<'_> {
     match a {
-        TcpReqContentAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        TcpReqContentAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        TcpReqContentAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        TcpReqContentAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         TcpReqContentAction::SetVar { var_name, expr } => vec![(format!("set-var({var_name})"), expr, false)],
         TcpReqContentAction::DoResolve(d) => vec![("do-resolve".into(), &d.expr, false)],
         TcpReqContentAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],

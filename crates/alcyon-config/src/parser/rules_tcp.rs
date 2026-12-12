@@ -32,11 +32,7 @@ pub(crate) fn parse_tcp_req_connection(
                 Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
                 None => None,
             };
-            let action = match num {
-                1 => TcpReqConnAction::TrackSc1 { expr, table },
-                2 => TcpReqConnAction::TrackSc2 { expr, table },
-                _ => TcpReqConnAction::TrackSc0 { expr, table },
-            };
+            let action = TcpReqConnAction::TrackSc { slot: num as u8, expr, table };
             rules.push(TcpReqConnRule { action, cond });
         }
         "silent-drop" => {
@@ -264,11 +260,7 @@ pub(crate) fn parse_tcp_req_session(
                     Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
                     None => None,
                 };
-                let action = match num {
-                    1 => TcpReqSessionAction::TrackSc1 { expr, table },
-                    2 => TcpReqSessionAction::TrackSc2 { expr, table },
-                    _ => TcpReqSessionAction::TrackSc0 { expr, table },
-                };
+                let action = TcpReqSessionAction::TrackSc { slot: num as u8, expr, table };
                 rules.push(TcpReqSessionRule { action, cond });
             }
             "silent-drop" => {
@@ -603,11 +595,7 @@ fn parse_tcp_req_content_at(
                     Some(idx) => parse_acl_condition_from_tokens(&tokens[idx..])?,
                     None => None,
                 };
-                let action = match num {
-                    1 => TcpReqContentAction::TrackSc1 { expr, table },
-                    2 => TcpReqContentAction::TrackSc2 { expr, table },
-                    _ => TcpReqContentAction::TrackSc0 { expr, table },
-                };
+                let action = TcpReqContentAction::TrackSc { slot: num as u8, expr, table };
                 rules.push(TcpReqContentRule { action, cond, line: 0 });
             }
             "silent-drop" => {
@@ -923,7 +911,7 @@ pub(crate) fn parse_sc_counter_action(
     Err(err(if quoted {
         format!("invalid stick table track ID '{act_str}'. The max allowed ID is {}", stk - 1)
     } else {
-        format!("invalid stick table track ID. The max allowed ID is {} (tune.stick-counters)", stk - 1)
+        format!("invalid stick table track ID. The max allowed ID is {} (tune.stick-counters).", stk - 1)
     }))
 }
 
@@ -963,9 +951,9 @@ pub(crate) fn parse_track_sc_num(suffix: &str) -> Result<u32, String> {
     let stk = STICK_COUNTERS.with(std::cell::Cell::get);
     if num >= u32::from(stk) {
         return Err(if stk == 0 {
-            format!("{num} track-sc number not usable, stick-counters are disabled by tune.stick-counters")
+            format!("{num} track-sc number not usable, stick-counters are disabled by tune.stick-counters.")
         } else {
-            format!("{num} track-sc number exceeding {} (tune.stick-counters-1) value", stk - 1)
+            format!("{num} track-sc number exceeding {} (tune.stick-counters-1) value.", stk - 1)
         });
     }
     Ok(num)
@@ -1056,7 +1044,7 @@ pub(crate) fn parse_gpc_array_action(
         // `sc < 0 || sc >= nb`: the ceiling is `tune.stick-counters` (3 by default).
         Ok(sc) if (0..stk as i64).contains(&sc) => Ok(Some((idx, sc as u8))),
         _ => Err(err(format!(
-            "invalid stick table track ID '{act_str}'. The max allowed ID is {}{}",
+            "invalid stick table track ID '{act_str}'. The max allowed ID is {}{}.",
             stk as i64 - 1,
             if prefix == "sc-set-gpt" { "" } else { " (tune.stick-counters)" }
         ))),

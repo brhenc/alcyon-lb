@@ -548,13 +548,6 @@ pub(crate) fn parse_global_directive(
                 ));
             }
             let n = u8::try_from(n).expect("0..=100");
-            if n > 3 {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    format!("'tune.stick-counters' > 3 is not implemented in Alcyon (got {n})"),
-                ));
-            }
             global.stick_counters = Some(n);
             super::STICK_COUNTERS.with(|c| c.set(n));
             Ok(())

@@ -8,9 +8,8 @@ use super::*;
 /// Modern TCP-request connection action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpReqConnAction {
-    TrackSc0 { expr: String, table: Option<String> },
-    TrackSc1 { expr: String, table: Option<String> },
-    TrackSc2 { expr: String, table: Option<String> },
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc { slot: u8, expr: String, table: Option<String> },
     SilentDrop,
     /// `silent-drop rst-ttl <1-255>`: the RST is sent with that TTL (`SilentDrop` is a TTL of 1).
     SilentDropTtl(u8),
@@ -54,9 +53,8 @@ pub struct TcpReqConnRule {
 /// Modern TCP-request session action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpReqSessionAction {
-    TrackSc0 { expr: String, table: Option<String> },
-    TrackSc1 { expr: String, table: Option<String> },
-    TrackSc2 { expr: String, table: Option<String> },
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc { slot: u8, expr: String, table: Option<String> },
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
@@ -103,9 +101,8 @@ pub struct TcpReqSessionRule {
 /// Modern TCP-request content action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpReqContentAction {
-    TrackSc0 { expr: String, table: Option<String> },
-    TrackSc1 { expr: String, table: Option<String> },
-    TrackSc2 { expr: String, table: Option<String> },
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc { slot: u8, expr: String, table: Option<String> },
     SetVar { var_name: String, expr: String },
     /// `do-resolve(<var>,<resolvers>[,ipv4|ipv6]) <expr>` (T489).
     DoResolve(crate::ast::DoResolve),

@@ -2324,6 +2324,10 @@ pub struct Proxy {
     /// computed once at load so the request path tests one flag instead of scanning rules
     /// or `log_steps` on every request.
     pub step_log_flags: u8,
+    /// Precomputed bitmask of the stick-counter slots this proxy's `http-request` rules
+    /// track (`TrackSc`), computed once at load so the request path tests one bit instead
+    /// of scanning the rule list or building a `[bool; 101]` on every request.
+    pub sc_deferred: u128,
     /// `unique-id-format`, compiled.
     pub unique_id_format: Option<Arc<crate::logfmt::LogFormat>>,
     /// `unique-id-header`: the request header the unique ID is sent to the server in (a
@@ -4916,6 +4920,17 @@ const STEP_LOG_RES_DO_LOG: u8 = 1 << 5;
 const STEP_LOG_ANY_DO_LOG: u8 = 1 << 6;
 const STEP_LOG_STREAM_LINE: u8 = 1 << 7;
 
+/// Precomputed bitmask of the stick-counter slots a proxy's `http-request` rules track.
+fn rule_sc_deferred(http_req: &[alcyon_config::HttpReqRule]) -> u128 {
+    let mut mask = 0u128;
+    for r in http_req {
+        if let alcyon_config::HttpReqAction::TrackSc { slot, .. } = r.action {
+            mask |= 1u128 << slot;
+        }
+    }
+    mask
+}
+
 fn rule_step_log_flags(
     http_req: &[alcyon_config::HttpReqRule],
     http_res: &[alcyon_config::HttpResRule],
@@ -6201,6 +6216,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
     }.finish().with_res_actions(&listen.http_res_rules, &listen.http_after_res_rules));
     let srv_ids = ServerIdArrays::build(&listen.servers, &listen.server_extras, listen.mode == Mode::Http);
     let has_observe = srv_ids.has_observe();
+    let sc_deferred = rule_sc_deferred(&http_req_rules);
     let step_log_flags = rule_step_log_flags(
         &http_req_rules,
         &listen.http_res_rules,
@@ -6318,6 +6334,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         any_log_profile: false,
         has_observe,
         step_log_flags,
+        sc_deferred,
         unique_id_format: listen.unique_id_format.as_deref().and_then(compile_unique_id_format),
         extra_log: extra_log_formats(listen.error_log_format.as_deref(), listen.log_format_sd.as_deref()),
         unique_id_header: listen.unique_id_header.as_deref().map(Box::from),
@@ -6428,6 +6445,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         res_uses_log_level: false,
         res_has_set_nice: false,
     }.finish().with_res_actions(&fe.http_res_rules, &fe.http_after_res_rules));
+    let sc_deferred = rule_sc_deferred(&http_req_rules);
     let step_log_flags = rule_step_log_flags(
         &http_req_rules,
         &fe.http_res_rules,
@@ -6536,6 +6554,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         any_log_profile: false,
         has_observe: false,
         step_log_flags,
+        sc_deferred,
         unique_id_format: fe.unique_id_format.as_deref().and_then(compile_unique_id_format),
         extra_log: extra_log_formats(fe.error_log_format.as_deref(), fe.log_format_sd.as_deref()),
         unique_id_header: fe.unique_id_header.as_deref().map(Box::from),
@@ -6605,6 +6624,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
     }.finish().with_res_actions(&be.http_res_rules, &be.http_after_res_rules));
     let srv_ids = ServerIdArrays::build(&be.servers, &be.server_extras, be.mode == Mode::Http);
     let has_observe = srv_ids.has_observe();
+    let sc_deferred = rule_sc_deferred(&http_req_rules);
     let step_log_flags = rule_step_log_flags(
         &http_req_rules,
         &be.http_res_rules,
@@ -6721,6 +6741,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         any_log_profile: false,
         has_observe,
         step_log_flags,
+        sc_deferred,
         unique_id_format: be.unique_id_format.as_deref().and_then(compile_unique_id_format),
         unique_id_header: be.unique_id_header.as_deref().map(Box::from),
         send_name_header: be.send_name_header.as_deref().map(Box::from),
@@ -8316,7 +8337,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             for conn in self.quic_listeners[q_idx].take_new_owned() {
                 let ql = &mut self.quic_listeners[q_idx];
                 let (peer, local) = (ql.peer_of(conn), ql.addr());
-                let mut tracked: [Option<(usize, StickKey)>; 3] = [None, None, None];
+                let mut tracked = crate::proxy::TrackedSc::default();
                 let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
                 let step_emit = self.any_step_log.then_some(&emit_val);
                 let admitted = match eval_tcp_req_conn_rules(&self.proxies[proxy_idx], &self.proxies, sample_registry(), Some(peer), Some(local), None, Some(&mut tracked), step_emit, None) {
@@ -9514,7 +9535,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             count_global_conn();
         }
         {
-            let mut tracked_sc: [Option<(usize, StickKey)>; 3] = [None, None, None];
+            let mut tracked_sc = crate::proxy::TrackedSc::default();
             let luid = l_idx.and_then(|i| self.listeners.get(i)).map(|l| l.luid).filter(|&id| id != 0);
             let so_name = l_idx.and_then(|i| self.listeners.get(i)).and_then(|l| l.name.as_deref());
 
@@ -9533,17 +9554,15 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             // 1. Process stick_rules (e.g. `track-sc0 src` from frontend/listen)
             for (srule, rc) in self.proxies[proxy_idx].stick_rules.iter().zip(&self.proxies[proxy_idx].rules.stick) {
                 let slot = match srule.rule_type {
-                    alcyon_config::StickRuleType::TrackSc0 => Some(0),
-                    alcyon_config::StickRuleType::TrackSc1 => Some(1),
-                    alcyon_config::StickRuleType::TrackSc2 => Some(2),
+                    alcyon_config::StickRuleType::TrackSc(n) => Some(n as usize),
                     _ => None,
                 };
                 if let Some(slot) = slot {
                     if let Some(key) = resolve_stick_key(rc.expr.as_ref(), sample_registry(), &sample_ctx, self.proxies[proxy_idx].stick_table.as_ref()) {
                         if let Some(ref tbl) = self.proxies[proxy_idx].stick_table {
-                            if tracked_sc[slot].is_none() {
+                            if tracked_sc.get(slot).is_none() {
                                 let _ = tbl.update_entry(&key, |data| data.track(true));
-                                tracked_sc[slot] = Some((proxy_idx, key));
+                                tracked_sc.set(slot, Some((proxy_idx, key)));
                             }
                         }
                     }
@@ -9578,13 +9597,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     raw::abort_with_rst(cli_fd.as_fd());
                     self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
                     self.proxies[proxy_idx].li_counters(luid).map(|li| li.denied_conn.fetch_add(1, Ordering::Relaxed));
-                    for (t_idx, ref key) in tracked_sc.iter().flatten() {
-                        if let Some(ref tbl) = self.proxies[*t_idx].stick_table {
-                            let _ = tbl.update_entry(key, |data| {
-                                data.untrack();
-                            });
-                        }
-                    }
+                    untrack_slots(&self.proxies, &tracked_sc);
                     drop(cli_fd);
                     if let Some(l_idx) = l_idx {
                         crate::globalconn::release();
@@ -9596,13 +9609,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     raw::silent_drop(cli_fd.as_fd(), peer_addr.is_some_and(|a| a.is_ipv6()), ttl);
                     self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
                     self.proxies[proxy_idx].li_counters(luid).map(|li| li.denied_conn.fetch_add(1, Ordering::Relaxed));
-                    for (t_idx, ref key) in tracked_sc.iter().flatten() {
-                        if let Some(ref tbl) = self.proxies[*t_idx].stick_table {
-                            let _ = tbl.update_entry(key, |data| {
-                                data.untrack();
-                            });
-                        }
-                    }
+                    untrack_slots(&self.proxies, &tracked_sc);
                     drop(cli_fd);
                     if let Some(l_idx) = l_idx {
                         crate::globalconn::release();
@@ -10199,7 +10206,7 @@ fn eval_tcp_req_conn_rules(
     peer_addr: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
     so_id: Option<u32>,
-    mut tracked: Option<&mut [Option<(usize, StickKey)>; 3]>,
+    mut tracked: Option<&mut crate::proxy::TrackedSc>,
     step_emit: Option<&LogEmit<'_>>,
     client_fd: Option<i32>,
 ) -> ConnEvalOutcome {
@@ -10210,7 +10217,8 @@ fn eval_tcp_req_conn_rules(
     let mut expect_proxy = false;
     let mut expect_cip = false;
 
-    let stick = StickView::new(proxies, tracked.as_deref().unwrap_or(&[None, None, None]));
+    let default_tracked = crate::proxy::TrackedSc::default();
+    let stick = StickView::new(proxies, tracked.as_deref().unwrap_or(&default_tracked));
     let mut ctx = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
@@ -10254,19 +10262,15 @@ fn eval_tcp_req_conn_rules(
             // In rule order: an earlier `accept` or `reject` ends the list before it, and the
             // key is read from the address as the rules before it left it. A slot that tracks an
             // entry already keeps it. The caller that passes no slots (a QUIC owner) tracks none.
-            alcyon_config::TcpReqConnAction::TrackSc0 { table, .. } | alcyon_config::TcpReqConnAction::TrackSc1 { table, .. } | alcyon_config::TcpReqConnAction::TrackSc2 { table, .. } => {
-                let slot = match &rule.action {
-                    alcyon_config::TcpReqConnAction::TrackSc0 { .. } => 0,
-                    alcyon_config::TcpReqConnAction::TrackSc1 { .. } => 1,
-                    _ => 2,
-                };
+            alcyon_config::TcpReqConnAction::TrackSc { slot: slot_n, table, .. } => {
+                let slot = *slot_n as usize;
                 let own = proxy.id as usize;
                 let t_idx = table.as_ref().map_or(own, |tname| proxies.iter().position(|p| p.name == *tname).unwrap_or(own));
-                if let Some(slots) = tracked.as_deref_mut().filter(|s| s[slot].is_none()) {
+                if let Some(slots) = tracked.as_deref_mut().filter(|s| s.get(slot).is_none()) {
                     if let (Some(key), Some(tbl)) = (resolve_stick_key(rc.expr.as_ref(), registry, &ctx.as_ctx(), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
                         let _ = tbl.update_entry(&key, |data| data.track(true));
                         stick.track(slot, t_idx, &key);
-                        slots[slot] = Some((t_idx, key));
+                        slots.set(slot, Some((t_idx, key)));
                     }
                 }
             }
@@ -10332,29 +10336,29 @@ fn eval_tcp_req_conn_rules(
             // (`ctx.as_ctx()`), not a live request; a caller that tracks none (QUIC owner)
             // leaves the slots `None` and these are no-ops.
             alcyon_config::TcpReqConnAction::ScIncGpc0 { sc } => {
-                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let tracked = tracked.as_deref().unwrap_or(&default_tracked);
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::Zero, GpcOp::Inc);
             }
             alcyon_config::TcpReqConnAction::ScIncGpc1 { sc } => {
-                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let tracked = tracked.as_deref().unwrap_or(&default_tracked);
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::One, GpcOp::Inc);
             }
             alcyon_config::TcpReqConnAction::ScSetGpt0 { sc, expr } => {
-                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let tracked = tracked.as_deref().unwrap_or(&default_tracked);
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::Zero, GpcOp::SetTag(val));
             }
             alcyon_config::TcpReqConnAction::ScIncGpc { idx, sc } => {
-                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let tracked = tracked.as_deref().unwrap_or(&default_tracked);
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::Inc);
             }
             alcyon_config::TcpReqConnAction::ScAddGpc { idx, sc, expr } => {
-                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let tracked = tracked.as_deref().unwrap_or(&default_tracked);
                 let n = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::Add(u64::from(n)));
             }
             alcyon_config::TcpReqConnAction::ScSetGpt { idx, sc, expr } => {
-                let tracked = tracked.as_deref().unwrap_or(&[None, None, None]);
+                let tracked = tracked.as_deref().unwrap_or(&default_tracked);
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
             }
@@ -10424,7 +10428,8 @@ fn eval_tcp_req_session_rules(
             alcyon_config::TcpReqSessionAction::Accept => {
                 break;
             }
-            alcyon_config::TcpReqSessionAction::TrackSc0 { table, expr: _ } => {
+            alcyon_config::TcpReqSessionAction::TrackSc { slot: slot_n, table, expr: _ } => {
+                let slot = *slot_n as usize;
                 let t_idx = if let Some(ref tname) = table {
                     proxies.iter().position(|p| p.name == *tname).unwrap_or(proxy.id as usize)
                 } else {
@@ -10433,44 +10438,10 @@ fn eval_tcp_req_session_rules(
                 if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &SampleContext::live(&ctx, &*sess), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
-                        if sess.tracked_sc[0].is_none() {
+                        if sess.tracked_sc.get(slot).is_none() {
                             let _ = tbl.update_entry(&key, |data| data.track(true));
-                            stick.track(0, t_idx, &key);
-                            sess.tracked_sc[0] = Some((t_idx, key));
-                        }
-                    }
-                }
-            }
-            alcyon_config::TcpReqSessionAction::TrackSc1 { table, expr: _ } => {
-                let t_idx = if let Some(ref tname) = table {
-                    proxies.iter().position(|p| p.name == *tname).unwrap_or(proxy.id as usize)
-                } else {
-                    proxy.id as usize
-                };
-                if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &SampleContext::live(&ctx, &*sess), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
-                    if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
-                        // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
-                        if sess.tracked_sc[1].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(true));
-                            stick.track(1, t_idx, &key);
-                            sess.tracked_sc[1] = Some((t_idx, key));
-                        }
-                    }
-                }
-            }
-            alcyon_config::TcpReqSessionAction::TrackSc2 { table, expr: _ } => {
-                let t_idx = if let Some(ref tname) = table {
-                    proxies.iter().position(|p| p.name == *tname).unwrap_or(proxy.id as usize)
-                } else {
-                    proxy.id as usize
-                };
-                if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &SampleContext::live(&ctx, &*sess), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
-                    if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
-                        // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
-                        if sess.tracked_sc[2].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(true));
-                            stick.track(2, t_idx, &key);
-                            sess.tracked_sc[2] = Some((t_idx, key));
+                            stick.track(slot, t_idx, &key);
+                            sess.tracked_sc.set(slot, Some((t_idx, key)));
                         }
                     }
                 }
@@ -10707,7 +10678,8 @@ fn eval_tcp_req_content_rules(
                 note_last_rule(sess, rule.line);
                 return ContentEvalResult::Done;
             }
-            alcyon_config::TcpReqContentAction::TrackSc0 { table, expr: _ } => {
+            alcyon_config::TcpReqContentAction::TrackSc { slot: slot_n, table, expr: _ } => {
+                let slot = *slot_n as usize;
                 let t_idx = if let Some(ref tname) = table {
                     proxies.iter().position(|p| p.name == *tname).unwrap_or(proxy.id as usize)
                 } else {
@@ -10716,44 +10688,10 @@ fn eval_tcp_req_content_rules(
                 if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &ctx.as_ctx(), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
-                        if sess.tracked_sc[0].is_none() {
+                        if sess.tracked_sc.get(slot).is_none() {
                             let _ = tbl.update_entry(&key, |data| data.track(false));
-                            stick.track(0, t_idx, &key);
-                            sess.tracked_sc[0] = Some((t_idx, key));
-                        }
-                    }
-                }
-            }
-            alcyon_config::TcpReqContentAction::TrackSc1 { table, expr: _ } => {
-                let t_idx = if let Some(ref tname) = table {
-                    proxies.iter().position(|p| p.name == *tname).unwrap_or(proxy.id as usize)
-                } else {
-                    proxy.id as usize
-                };
-                if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &ctx.as_ctx(), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
-                    if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
-                        // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
-                        if sess.tracked_sc[1].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(false));
-                            stick.track(1, t_idx, &key);
-                            sess.tracked_sc[1] = Some((t_idx, key));
-                        }
-                    }
-                }
-            }
-            alcyon_config::TcpReqContentAction::TrackSc2 { table, expr: _ } => {
-                let t_idx = if let Some(ref tname) = table {
-                    proxies.iter().position(|p| p.name == *tname).unwrap_or(proxy.id as usize)
-                } else {
-                    proxy.id as usize
-                };
-                if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &ctx.as_ctx(), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
-                    if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
-                        // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
-                        if sess.tracked_sc[2].is_none() {
-                            let _ = tbl.update_entry(&key, |data| data.track(false));
-                            stick.track(2, t_idx, &key);
-                            sess.tracked_sc[2] = Some((t_idx, key));
+                            stick.track(slot, t_idx, &key);
+                            sess.tracked_sc.set(slot, Some((t_idx, key)));
                         }
                     }
                 }
@@ -11426,7 +11364,7 @@ fn register_new_session(
     server_addr: Option<SocketAddr>,
     fc_src: Option<SocketAddr>,
     fc_dst: Option<SocketAddr>,
-    tracked_sc: [Option<(usize, StickKey)>; 3],
+    tracked_sc: crate::proxy::TrackedSc,
     expect_proxy: bool,
     expect_cip: bool,
     quic_ack: Option<crate::proxy::QuicAckSrc>,
@@ -11938,7 +11876,7 @@ fn init_client_session(
     tls: Option<&Arc<alcyon_tls::tcp::BindTls>>,
     ssl_capture_size: usize,
     ssl_ja4_spec: bool,
-    tracked_sc: [Option<(usize, StickKey)>; 3],
+    tracked_sc: crate::proxy::TrackedSc,
     global_bufsize: usize,
     global_maxrewrite: usize,
     global_h2_flood_config: Arc<alcyon_proto::H2FloodConfig>,
@@ -15089,9 +15027,28 @@ impl EngineDispatcher<'_> {
         // its `http-request track-sc*` rules took are counted for it and given back here, not
         // handed to the connection (T624, T627). The connection's own slots stay shared. (A
         // stream freed after its connection cannot tell its own slots from the shared ones: skipped.)
-        for (mine, theirs) in child.sess.tracked_sc.iter_mut().zip(&owner.sess.tracked_sc) {
-            if mine.is_some() && mine != theirs {
-                untrack_slots(env.proxies, &[mine.take(), None, None]);
+        for slot in 0..3 {
+            let Some(mine) = child.sess.tracked_sc.get(slot) else { continue };
+            let same = owner.sess.tracked_sc.get(slot).is_some_and(|(t, k)| *t == mine.0 && *k == mine.1);
+            if !same {
+                let (t, k) = (mine.0, mine.1.clone());
+                child.sess.tracked_sc.set(slot, None);
+                if let Some(table) = env.proxies.get(t).and_then(|p| p.stick_table.as_ref()) {
+                    let _ = table.update_entry(&k, |data| data.untrack());
+                }
+            }
+        }
+        if child.sess.tracked_sc.overflow.is_some() {
+            for slot in 3..101 {
+                let Some(mine) = child.sess.tracked_sc.get(slot) else { continue };
+                let same = owner.sess.tracked_sc.get(slot).is_some_and(|(t, k)| *t == mine.0 && *k == mine.1);
+                if !same {
+                    let (t, k) = (mine.0, mine.1.clone());
+                    child.sess.tracked_sc.set(slot, None);
+                    if let Some(table) = env.proxies.get(t).and_then(|p| p.stick_table.as_ref()) {
+                        let _ = table.update_entry(&k, |data| data.untrack());
+                    }
+                }
             }
         }
         let owner_task = owner.task;
@@ -17054,7 +17011,7 @@ impl EngineDispatcher<'_> {
                 // from the response, where the request side is past.
                 // The `http-after-response` rules' own variants are never in this list: they
                 // read the connection's slots through this empty set.
-                let no_tracked: [Option<(usize, StickKey)>; 3] = [None, None, None];
+                let no_tracked = crate::proxy::TrackedSc::default();
                 let tracked_sc = &no_tracked;
                 let sc = Some(ScCtx { proxies, tracked: &mut entry.sess.tracked_sc, stick: &stick, px_idx: px });
                 let run = |vars: &mut VarStore, tset: &mut Option<Box<crate::proxy::TimeoutsSet>>, t: &mut Timeouts, log: Option<&mut dyn FnMut()>, sc: Option<ScCtx>| {
@@ -18073,27 +18030,18 @@ impl EngineDispatcher<'_> {
         // counted where the rule runs (or, none having run, after the list): it still holds the
         // entry of the previous request of the connection until then, which is not this one's.
         let mut due = (0, 0);
-        let deferred: [bool; 3] = if resume.is_none() {
-            proxies[proxy_idx].http_req_rules.iter().fold([false; 3], |mut d, r| {
-                match r.action {
-                    alcyon_config::HttpReqAction::TrackSc0 { .. } => d[0] = true,
-                    alcyon_config::HttpReqAction::TrackSc1 { .. } => d[1] = true,
-                    alcyon_config::HttpReqAction::TrackSc2 { .. } => d[2] = true,
-                    _ => {}
-                }
-                d
-            })
-        } else {
-            [false; 3]
-        };
+        let deferred = if resume.is_none() { proxies[proxy_idx].sc_deferred } else { 0 };
         if resume.is_none() {
             // One update per slot: the request, and the bytes of the ones that are over.
             let (din, dout) = stick_bytes_due(&entry.sess, false);
             due = (din, dout);
             entry.sess.stick_acct_in += din;
             entry.sess.stick_out_pending = 0;
-            for (slot, tracked) in entry.sess.tracked_sc.iter().enumerate() {
-                let Some((t_idx, key)) = tracked.as_ref().filter(|_| !deferred[slot]) else { continue };
+            // The common case (nothing tracked, or slots 0..3 only) is a plain inline loop;
+            // the overflow box is only walked when one is allocated.
+            for (slot, v) in entry.sess.tracked_sc.inline.iter().enumerate() {
+                let Some((t_idx, key)) = v else { continue };
+                if deferred & (1u128 << slot) != 0 { continue; }
                 if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
                     let _ = table.update_entry(key, |data| {
                         data.count_request();
@@ -18101,8 +18049,21 @@ impl EngineDispatcher<'_> {
                     });
                 }
             }
+            if let Some(overflow) = entry.sess.tracked_sc.overflow.as_ref() {
+                for (i, v) in overflow.iter().enumerate() {
+                    let Some((t_idx, key)) = v else { continue };
+                    let slot = i + 3;
+                    if deferred & (1u128 << slot) != 0 { continue; }
+                    if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
+                        let _ = table.update_entry(key, |data| {
+                            data.count_request();
+                            data.add_bytes(din, dout);
+                        });
+                    }
+                }
+            }
         }
-        let counted = std::cell::Cell::new([false; 3]);
+        let counted = std::cell::Cell::new(0u128);
 
         let stick = StickView::new(proxies, &entry.sess.tracked_sc);
         let act_conn = proxies[proxy_idx].counters().act_conn.load(Ordering::Relaxed);
@@ -18972,26 +18933,22 @@ impl EngineDispatcher<'_> {
                             }
                         }
                     }
-                    alcyon_config::HttpReqAction::TrackSc0 { table, .. } | alcyon_config::HttpReqAction::TrackSc1 { table, .. } | alcyon_config::HttpReqAction::TrackSc2 { table, .. } => {
-                        let slot = match &rule.action {
-                            alcyon_config::HttpReqAction::TrackSc0 { .. } => 0,
-                            alcyon_config::HttpReqAction::TrackSc1 { .. } => 1,
-                            _ => 2,
-                        };
+                    alcyon_config::HttpReqAction::TrackSc { slot: slot_n, table, .. } => {
+                        let slot = *slot_n as usize;
                         let t_idx = table.as_ref().map_or(pages_idx, |tname| proxies.iter().position(|p| p.name == *tname).unwrap_or(pages_idx));
                         let tbl = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
                         if let (Some(k), Some(table)) = (resolve_stick_key(rc.expr.as_ref(), registry, &make_ctx!(sess), tbl), tbl) {
-                            let before = sess.tracked_sc[slot].clone();
+                            let before = sess.tracked_sc.get(slot).cloned();
                             track_http_slot(proxies, &mut sess.tracked_sc, slot, t_idx, k.clone());
                             // The request is counted in the entry the slot ends on, once.
                             let mut c = counted.get();
-                            if before != sess.tracked_sc[slot] || (deferred[slot] && !c[slot]) {
+                            if before != sess.tracked_sc.get(slot).cloned() || (deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) {
                                 stick.track(slot, t_idx, &k);
                                 let _ = table.update_entry(&k, |data| {
                                     data.count_request();
                                     data.add_bytes(due.0, due.1);
                                 });
-                                c[slot] = true;
+                                c |= 1u128 << slot;
                                 counted.set(c);
                             }
                         }
@@ -19019,13 +18976,24 @@ impl EngineDispatcher<'_> {
         // `deny` or `allow` ended the list): it keeps its entry, which counts the request.
         let count_deferred = |sess: &TcpSession| {
             let c = counted.get();
-            for (slot, tracked) in sess.tracked_sc.iter().enumerate() {
-                let Some((t_idx, key)) = tracked.as_ref().filter(|_| deferred[slot] && !c[slot]) else { continue };
+            for (slot, v) in sess.tracked_sc.inline.iter().enumerate() {
+                let Some((t_idx, key)) = v.as_ref().filter(|_| deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) else { continue };
                 let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
                 let _ = table.update_entry(key, |data| {
                     data.count_request();
                     data.add_bytes(due.0, due.1);
                 });
+            }
+            if let Some(overflow) = sess.tracked_sc.overflow.as_ref() {
+                for (i, v) in overflow.iter().enumerate() {
+                    let slot = i + 3;
+                    let Some((t_idx, key)) = v.as_ref().filter(|_| deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) else { continue };
+                    let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
+                    let _ = table.update_entry(key, |data| {
+                        data.count_request();
+                        data.add_bytes(due.0, due.1);
+                    });
+                }
             }
         };
         // The rules edit the HTX alone: the head is written out of it once, at the server send
@@ -19038,7 +19006,7 @@ impl EngineDispatcher<'_> {
             let fe_acls = &proxies[proxy_idx].acls;
             let start = resume.map_or(0, |w| w.rule);
             let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, &mut entry.sess, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), None, proxy_idx, false, start);
-            if deferred != [false; 3] && !matches!(flow, Ok(RuleFlow::Suspend)) {
+            if deferred != 0 && !matches!(flow, Ok(RuleFlow::Suspend)) {
                 count_deferred(&entry.sess);
             }
             match flow {
@@ -22328,7 +22296,7 @@ struct ResWait<'a> {
 /// that have no stream here.
 struct ScCtx<'a> {
     proxies: &'a crate::table::Table,
-    tracked: &'a mut [Option<(usize, StickKey)>; 3],
+    tracked: &'a mut crate::proxy::TrackedSc,
     stick: &'a StickView<'a>,
     /// The proxy the list belongs to: the table a `track-sc` without `table <name>` names
     /// (`check_trk_action`: `px->table`; the load check refuses a list whose proxy has none).
@@ -22432,9 +22400,7 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::ScIncGpc { idx, sc } => return ResRule::ScIncGpc(*idx, *sc),
             alcyon_config::HttpResAction::ScAddGpc { idx, sc, expr } => return ResRule::ScAddGpc(*idx, *sc, expr, rc.expr.as_ref()),
             alcyon_config::HttpResAction::ScSetGpt { idx, sc, expr } => return ResRule::ScSetGptIdx(*idx, *sc, expr, rc.expr.as_ref()),
-            alcyon_config::HttpResAction::TrackSc0 { table, .. } => return ResRule::TrackSc(0, rc.expr.as_ref(), table.as_deref()),
-            alcyon_config::HttpResAction::TrackSc1 { table, .. } => return ResRule::TrackSc(1, rc.expr.as_ref(), table.as_deref()),
-            alcyon_config::HttpResAction::TrackSc2 { table, .. } => return ResRule::TrackSc(2, rc.expr.as_ref(), table.as_deref()),
+            alcyon_config::HttpResAction::TrackSc { slot, table, .. } => return ResRule::TrackSc(*slot, rc.expr.as_ref(), table.as_deref()),
         })
     }
 
@@ -23182,7 +23148,7 @@ fn run_res_rules<'a, 'c>(
     caps: ResCaps<'_>,
     registry: &Registry,
     proxies: &'c crate::table::Table,
-    tracked: &[Option<(usize, StickKey)>; 3],
+    tracked: &crate::proxy::TrackedSc,
     vars: &mut VarStore,
     wait: Option<ResWait<'_>>,
     sc: Option<ScCtx<'_>>,
@@ -23206,7 +23172,7 @@ fn run_res_rules_in<'a>(
     mut caps: ResCaps<'_>,
     registry: &Registry,
     proxies: &crate::table::Table,
-    tracked: &[Option<(usize, StickKey)>; 3],
+    tracked: &crate::proxy::TrackedSc,
     vars: &mut VarStore,
     mut wait: Option<ResWait<'_>>,
     mut sc: Option<ScCtx<'_>>,
@@ -23368,7 +23334,7 @@ fn run_res_rules_in<'a>(
                 // slot is bound, and the request is counted there once -- with the error or
                 // failure the response carries, because the count the request side does when
                 // the response comes is already past.
-                if c.tracked[slot].is_none() {
+                if c.tracked.get(slot).is_none() {
                     let t_idx = table.map_or(c.px_idx, |t| c.proxies.iter().position(|p| p.name == t).unwrap_or(c.px_idx));
                     let t = c.proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
                     if let (Some(k), Some(t)) = (resolve_stick_key(expr, registry, ctx, t), t) {
@@ -23454,7 +23420,7 @@ fn eval_after_res_rules<'c>(
     proxies: &'c crate::table::Table,
     fe_idx: usize,
     be_idx: usize,
-    tracked: &[Option<(usize, StickKey)>; 3],
+    tracked: &crate::proxy::TrackedSc,
     head: (&mut u16, &mut crate::reuse::Word),
     ctx: &mut alcyon_sample::PhaseCtx<'c>,
     rh: &RepHead<'_>,
@@ -23486,18 +23452,24 @@ fn eval_after_res_rules<'c>(
 /// a connection with the peer's address when it accepts it, before a PROXY header gives the
 /// source (T139: `canonical_haproxy_35_e2e` relies on the move).
 /// The entries the slots of a connection that did not start track are given back (T624).
-fn untrack_slots(proxies: &crate::table::Table, tracked: &[Option<(usize, StickKey)>; 3]) {
-    for (t_idx, key) in tracked.iter().flatten() {
+fn untrack_slots(proxies: &crate::table::Table, tracked: &crate::proxy::TrackedSc) {
+    for (t_idx, key) in tracked.inline.iter().flatten() {
         let Some(t) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
         let _ = t.update_entry(key, |data| data.untrack());
     }
+    if let Some(overflow) = tracked.overflow.as_ref() {
+        for (t_idx, key) in overflow.iter().flatten() {
+            let Some(t) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
+            let _ = t.update_entry(key, |data| data.untrack());
+        }
+    }
 }
 
-fn track_http_slot(proxies: &crate::table::Table, tracked: &mut [Option<(usize, StickKey)>; 3], slot: usize, t_idx: usize, key: StickKey) {
-    if tracked[slot].as_ref().is_some_and(|(old_idx, old_key)| *old_idx == t_idx && *old_key == key) {
+fn track_http_slot(proxies: &crate::table::Table, tracked: &mut crate::proxy::TrackedSc, slot: usize, t_idx: usize, key: StickKey) {
+    if tracked.get(slot).as_ref().is_some_and(|(old_idx, old_key)| *old_idx == t_idx && *old_key == key) {
         return;
     }
-    if let Some((old_idx, old_key)) = tracked[slot].take() {
+    if let Some((old_idx, old_key)) = tracked.get(slot).cloned() {
         proxies.get(old_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|t| {
             let _ = t.update_entry(&old_key, |data| data.untrack());
         });
@@ -23505,7 +23477,7 @@ fn track_http_slot(proxies: &crate::table::Table, tracked: &mut [Option<(usize, 
     proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|t| {
         let _ = t.update_entry(&key, |data| data.track(false));
     });
-    tracked[slot] = Some((t_idx, key));
+    tracked.set(slot, Some((t_idx, key)));
 }
 
 /// What a `sc-inc-gpc*`, `sc-add-gpc` or `sc-set-gpt*` rule does to the entry tracked in slot
@@ -23513,12 +23485,12 @@ fn track_http_slot(proxies: &crate::table::Table, tracked: &mut [Option<(usize, 
 /// (`action_inc_gpc` and its siblings, `src/stick_table.c`).
 fn sc_gpc_rule(
     proxies: &crate::table::Table,
-    tracked: &[Option<(usize, StickKey)>; 3],
+    tracked: &crate::proxy::TrackedSc,
     sc: u8,
     which: Gpc,
     op: GpcOp,
 ) {
-    tracked.get(usize::from(sc)).into_iter().flatten().for_each(|(t_idx, key)| {
+    tracked.get(usize::from(sc)).into_iter().for_each(|(t_idx, key)| {
         proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
             let _ = table.gpc_op(key, true, which, op);
         });
@@ -23527,11 +23499,18 @@ fn sc_gpc_rule(
 
 /// Applies `f` to the entry each stick counter of `sess` tracks.
 fn for_tracked(proxies: &crate::table::Table, sess: &TcpSession, f: impl Fn(&mut alcyon_stick_table::StickEntryData)) {
-    sess.tracked_sc.iter().flatten().for_each(|(t_idx, key)| {
+    for (t_idx, key) in sess.tracked_sc.inline.iter().flatten() {
         proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
             let _ = table.update_entry(key, |data| f(data));
         });
-    });
+    }
+    if let Some(overflow) = sess.tracked_sc.overflow.as_ref() {
+        for (t_idx, key) in overflow.iter().flatten() {
+            proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
+                let _ = table.update_entry(key, |data| f(data));
+            });
+        }
+    }
 }
 
 /// The bytes `sess` has exchanged that its tracked entries are not credited yet, in and out:

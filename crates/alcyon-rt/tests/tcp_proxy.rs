@@ -441,7 +441,7 @@ fn sc_inc_gpc0_increments_counter_and_reports_via_show_table() {
             store_fields: vec!["gpc0".into()],
         }),
         tcp_req_session_rules: vec![TcpReqSessionRule {
-            action: TcpReqSessionAction::TrackSc0 {
+            action: TcpReqSessionAction::TrackSc { slot: 0,
                 expr: "src".into(),
                 table: None,
             },
@@ -483,7 +483,7 @@ fn without_sc_inc_gpc0_gpc0_remains_zero() {
             store_fields: vec!["gpc0".into()],
         }),
         tcp_req_session_rules: vec![TcpReqSessionRule {
-            action: TcpReqSessionAction::TrackSc0 {
+            action: TcpReqSessionAction::TrackSc { slot: 0,
                 expr: "src".into(),
                 table: None,
             },
@@ -521,7 +521,7 @@ fn session_scope_tracking_populates_stick_table() {
             store_fields: vec!["conn_cnt".into()],
         }),
         tcp_req_session_rules: vec![TcpReqSessionRule {
-            action: TcpReqSessionAction::TrackSc0 {
+            action: TcpReqSessionAction::TrackSc { slot: 0,
                 expr: "src".into(),
                 table: None,
             },

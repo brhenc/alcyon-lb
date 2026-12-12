@@ -644,7 +644,7 @@ pub(crate) fn parse_listen_directive(
         "bind" => parse_listen_bind(proxy, tokens, kw, prefix),
         "stick-table" => parse_stick_table(&mut proxy.stick_table, tokens, kw),
         "stick" => parse_stick_rule(&mut proxy.stick_rules, tokens, kw),
-        "track-sc0" | "track-sc1" | "track-sc2" => {
+        _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut proxy.stick_rules, tokens, kw)
         }
         "tcp-request" => parse_listen_tcp_request(proxy, tokens, kw),
@@ -876,7 +876,7 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'stick' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
-        "track-sc0" | "track-sc1" | "track-sc2" => {
+        _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut fe.stick_rules, tokens, kw)
         }
         "stats" => parse_stats_directive(&mut fe.stats, tokens, kw, false),
@@ -1068,7 +1068,7 @@ pub(crate) fn parse_backend_directive(
         "acl" => parse_acl(&mut be.acls, tokens, kw),
         "stick-table" => parse_stick_table(&mut be.stick_table, tokens, kw),
         "stick" => parse_stick_rule(&mut be.stick_rules, tokens, kw),
-        "track-sc0" | "track-sc1" | "track-sc2" => {
+        _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut be.stick_rules, tokens, kw)
         }
         "stats" => parse_stats_directive(&mut be.stats, tokens, kw, false),

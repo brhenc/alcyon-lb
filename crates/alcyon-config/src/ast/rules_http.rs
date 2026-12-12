@@ -75,15 +75,9 @@ impl HeadersBinOp {
 /// Modern HTTP-request action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpReqAction {
-    TrackSc0 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc1 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc2 {
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc {
+        slot: u8,
         expr: String,
         table: Option<String>,
     },
@@ -439,15 +433,9 @@ pub enum HttpResAction {
     },
     /// `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`, as the [`HttpReqAction`]
     /// variants of the same name, run when the response arrives.
-    TrackSc0 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc1 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc2 {
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc {
+        slot: u8,
         expr: String,
         table: Option<String>,
     },
