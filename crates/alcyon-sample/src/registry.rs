@@ -449,6 +449,17 @@ pub struct PhaseCtx<'a> {
     /// T326: the same for the server connection (`bc_http_major`); `None` where there is none
     /// yet or it is not HTTP.
     pub bc_http_major: Option<u8>,
+    /// T326: whether the frontend stream was aborted by an H2 `RST_STREAM` (`fs.aborted`):
+    /// `Some(true)` when the client reset the stream, `Some(false)` when it did not,
+    /// `None` where the stream has no H2 mux (TCP mode, HTTP/1).
+    pub fs_aborted: Option<bool>,
+    /// T326: the 32-bit H2 error code of that `RST_STREAM` (`fs.rst_code`): `Some(code)`
+    /// only when the stream was aborted with an error code, else `None`.
+    pub fs_rst_code: Option<u32>,
+    /// T326: whether the backend stream was aborted by an H2 `RST_STREAM` (`bs.aborted`).
+    pub bs_aborted: Option<bool>,
+    /// T326: the 32-bit H2 error code of that `RST_STREAM` (`bs.rst_code`).
+    pub bs_rst_code: Option<u32>,
     /// The client connection's TLS session, for `ssl_fc*` and `ssl_c_used`; the default
     /// (`used` false, nothing else) for a plaintext one.
     pub ssl_fc: SslFacts<'a>,
@@ -551,6 +562,10 @@ impl PhaseCtx<'_> {
         act_conn: 0,
         fc_http_major: None,
         bc_http_major: None,
+        fs_aborted: None,
+        fs_rst_code: None,
+        bs_aborted: None,
+        bs_rst_code: None,
         ssl_fc: SslFacts::NONE,
         ssl_bc: None,
         ssl_s_leaf: None,
@@ -2631,6 +2646,32 @@ impl Registry {
             name: "bc_http_major",
             out_type: SampleType::Sint,
             func: |ctx, _args| ctx.bc_http_major.map(|m| Sample::Sint(i64::from(m))),
+        });
+
+        // `smp_fetch_strm_aborted` / `smp_fetch_strm_rst_code` (`src/stconn.c`): whether the
+        // frontend or backend stream was aborted by an H2 `RST_STREAM` (`fs.aborted`,
+        // `bs.aborted`), and the 32-bit error code of that `RST_STREAM` (`fs.rst_code`,
+        // `bs.rst_code`): only when the stream was aborted with an error code, otherwise no
+        // sample.
+        self.register_fetch(FetchDesc {
+            name: "fs.aborted",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| Some(Sample::Sint(i64::from(ctx.fs_aborted.unwrap_or(false) as u8))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "bs.aborted",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| Some(Sample::Sint(i64::from(ctx.bs_aborted.unwrap_or(false) as u8))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "fs.rst_code",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.fs_rst_code.map(|c| Sample::Sint(i64::from(c))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "bs.rst_code",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.bs_rst_code.map(|c| Sample::Sint(i64::from(c))),
         });
 
         // `smp_fetch_bc_nb_streams` (src/connection.c): the stream's server connection

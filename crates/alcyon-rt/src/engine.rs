@@ -4212,6 +4212,10 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         tcp_info: tcp_info_reader,
         fc_http_major: s.fc_http_major(),
         bc_http_major: s.bc_http_major(),
+        fs_aborted: s.h2_child().map(|c| c.reset),
+        fs_rst_code: s.h2_child().and_then(|c| c.rst_code),
+        bs_aborted: s.srv_xprt.h2().map(|h| h.aborted()),
+        bs_rst_code: s.srv_xprt.h2().and_then(|h| h.rst_code()),
         req_version: s.client_version(),
         ssl_bc: s.srv_xprt.ssl_facts(),
         ssl_s_leaf: s.srv_xprt.peer_leaf(),
@@ -13008,13 +13012,16 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
 fn h2_bridge_state(o: &mut SessionEntry, c: &mut SessionEntry, proxies: &crate::table::Table) -> bool {
     let (os, cs) = (&mut o.sess, &mut c.sess);
     let Some(h2) = os.h2_ctx.as_deref() else { return false };
-    let reset = crate::h2_bridge::stream_is_reset(h2, cs.h2_active().map_or(0, |a| a.id));
+    let stream_id = cs.h2_active().map_or(0, |a| a.id);
+    let reset = crate::h2_bridge::stream_is_reset(h2, stream_id);
+    let rst_code = h2.streams.get(&stream_id).and_then(|s| s.reset_reason).map(u32::from);
     let tx_pending = h2.tx_consumed < h2.tx_buf.len();
     let glitches = h2.glitch_count as u32;
     let Some(crate::proxy::H2Role::Child(ch)) = cs.h2_role.as_deref_mut() else { return false };
     let mut wake = false;
     if reset && !ch.reset {
         ch.reset = true;
+        ch.rst_code = rst_code;
         wake = true;
     }
     if ch.owner_tx_pending != tx_pending {
@@ -24641,6 +24648,7 @@ mod arena_tests {
                 late_trailers: None,
                 rsp_head: None,
                 reset: false,
+                rst_code: None,
                 finished: false,
                 conn_end: None,
                 owner_tx_pending: false,
