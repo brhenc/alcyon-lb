@@ -233,15 +233,12 @@ fn unix_bind_validation_errors_name_the_unix_path_and_servers_stay_refused() {
         "verify without ca-file: {vfy}"
     );
 
-    // U2 stays out of scope: `server` with unix addresses stays refused.
+    // `server` with unix addresses is accepted (U2): the path is stored and the server's
+    // `SocketAddr` is a placeholder.
     for saddr in ["unix@/tmp/srv.sock", "/tmp/srv.sock"] {
-        let err = parse_str(&format!("{DEFAULTS}backend be\n  server s1 {saddr}\n"))
-            .expect_err(saddr)
-            .to_string();
-        assert!(
-            err.contains("address prefix 'unix@' is not implemented"),
-            "server {saddr}: {err}"
-        );
+        let cfg = parse_str(&format!("{DEFAULTS}backend be\n  server s1 {saddr}\n"))
+            .unwrap_or_else(|e| panic!("server {saddr}: {e}"));
+        assert_eq!(cfg.backends[0].servers[0].id, "s1");
     }
 
     // An unset `${VAR}` in an unquoted bind address fails closed.
@@ -255,4 +252,31 @@ fn unix_bind_validation_errors_name_the_unix_path_and_servers_stay_refused() {
         .expect_err("nul in unix path")
         .to_string();
     assert!(nul_path.contains("invalid NUL byte"), "nul path: {nul_path}");
+}
+
+#[test]
+fn server_unix_path_error_branches_match_haproxy() {
+    let parse = |saddr: &str| {
+        parse_str(&format!("{DEFAULTS}backend be\n  server s1 {saddr}\n"))
+    };
+    // Empty path after `unix@`.
+    let err = parse("unix@").expect_err("empty unix@").to_string();
+    assert!(err.contains("empty unix socket path"), "empty: {err}");
+    // NUL byte in the path.
+    let err = parse("unix@/tmp/bad\0.sock").expect_err("nul").to_string();
+    assert!(err.contains("invalid NUL byte"), "nul: {err}");
+    // Path longer than 97 bytes (the bind limit; measured on HAProxy 3.5-dev11).
+    let long = format!("/{}", "a".repeat(97));
+    let err = parse(&format!("unix@{long}")).expect_err("too long").to_string();
+    assert!(err.contains("too long"), "too long: {err}");
+    // QUIC on a unix path is refused.
+    let err = parse("quic+unix@/tmp/q.sock").expect_err("quic+unix@").to_string();
+    assert!(
+        err.contains("unsupported stream protocol for datagram family 1 address"),
+        "quic+unix@: {err}"
+    );
+    // A bare absolute path is accepted (U2).
+    parse("/tmp/srv.sock").expect("bare path");
+    // `unix@` with a relative path is accepted, as on HAProxy.
+    parse("unix@relative.sock").expect("relative unix@");
 }
