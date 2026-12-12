@@ -374,7 +374,7 @@ impl BindClientVerifier {
         };
 
         let crl_refs: Vec<&CertRevocationList<'_>> = self.crls.iter().collect();
-        let client_eku = ExtendedKeyUsage::client_auth();
+        let client_eku = ExtendedKeyUsage::CLIENT_AUTH;
         let mut state = VerifyState {
             check_time: now,
             shifted_time: false,
@@ -388,9 +388,8 @@ impl BindClientVerifier {
         loop {
             let eku: &dyn ExtendedKeyUsageValidator = if state.allow_any_eku { &AnyEku } else { &client_eku };
             let rev = build_revocation(&crl_refs, state.rev_mode, state.exp_policy);
-            match cert.verify_for_usage(
-                self.all_algs, &self.roots.roots, &certificates.intermediates, state.check_time, eku, rev, None,
-            ) {
+            match webpki::PathBuilder::new(&certificates.intermediates, rev, eku, self.all_algs, &self.roots.roots)
+                .build(&cert, state.check_time) {
                 Ok(path) => {
                     // Invariant (a): webpki verified a chain to a trust anchor in `self.roots`.
                     let anchor_dn = self.verified_root_dn(leaf_der.as_ref(), &certificates.intermediates);
@@ -476,15 +475,8 @@ impl BindClientVerifier {
                 RevMode::Chain => {
                     let ee_rev = build_revocation(crl_refs, RevMode::EndEntity, exp_policy);
                     matches!(
-                        cert.verify_for_usage(
-                            self.all_algs,
-                            &self.roots.roots,
-                            intermediates,
-                            check_time,
-                            eku,
-                            ee_rev,
-                            None,
-                        ),
+                        webpki::PathBuilder::new(intermediates, ee_rev, eku, self.all_algs, &self.roots.roots)
+                            .build(cert, check_time),
                         Err(ref ee_err) if webpki_error_to_x509(ee_err) == code
                     )
                 }

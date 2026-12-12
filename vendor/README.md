@@ -10,7 +10,7 @@ run or lint them, and they use the root `Cargo.lock`.
 
 The crypto provider of `tune.alcyon.crypto-provider ring-alcyon`: a fork of ring 0.17.14 that wipes
 key material when it is freed (feature `zeroize`, which `rustls-ringalcyon` turns on), and its
-rustls 0.24 provider, a fork of `rustls-ring` 0.24.0-dev.2. What it wipes and what it cannot:
+rustls 0.24 provider, a fork of `rustls-ring` 0.24.0-dev.3. What it wipes and what it cannot:
 `ringalcyon/ZEROIZE.md`. Why vanilla ring stays the default: `tradeoff.md` 6.27.
 
 - **Source:** `~/ring-ibex`, branch `zeroize`, commit `b023c4ec9baf5fc6ca8ba14609b1c0e6eb7693fe`

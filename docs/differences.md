@@ -1050,6 +1050,10 @@ apply:
 * **X.509 v1 CRLs:** HAProxy (OpenSSL) accepts v1 CRLs, while `rustls-webpki`
   (`OwnedCertRevocationList::from_der`) requires RFC 5280 v2 CRLs (`UnsupportedCrlVersion`).
   Issue v2 CRLs (e.g. with `crlnumber` enabled in OpenSSL).
+* **Built-in intermediate distrust list:** `rustls-webpki` 0.104 (`PathBuilder`) rejects any
+  chain through the intermediates on its built-in distrust list (eMudhra
+  `EM{DV,EV,OV}TLSCAG3{B,C}`), even when the chain ends at a configured CA. HAProxy (OpenSSL) has
+  no such list and accepts such a chain if it reaches a configured CA.
 * **Not-yet-valid and expired-CRL alerts:** for a certificate with `notBefore` in the future
   (`X509_V_ERR_CERT_NOT_YET_VALID` = 9), rustls sends TLS alert 45 (`certificate_expired`, per
   RFC 8446 §6.2) where OpenSSL sends alert 42 (`bad_certificate`). For an expired CRL

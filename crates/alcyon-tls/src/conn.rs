@@ -749,7 +749,7 @@ fn srv_state(s: ServerHandshake) -> Result<Srv, Error> {
         ServerHandshake::NeedsInput(n) => Srv::Wait(n),
         ServerHandshake::Accepted(a) => Srv::Hello(a),
         ServerHandshake::VerifyClientIdentity(v) => Srv::VerifyClient(v),
-        ServerHandshake::Complete(c) => Srv::Done(c), _ => return Err(Error::General("unexpected server handshake state".into())),
+        ServerHandshake::Complete(c) => Srv::Done(c.split()?), _ => return Err(Error::General("unexpected server handshake state".into())),
     })
 }
 
@@ -760,12 +760,12 @@ enum Cli {
     Done(rustls24::split::SplitConnection<ClientSide>),
 }
 
-/// rustls 0.24.0-dev.2 has these three client states; the enum is `non_exhaustive`.
+/// rustls 0.24.0-dev.3 has these three client states; the enum is `non_exhaustive`.
 fn cli_state(s: ClientHandshake) -> Result<Cli, Error> {
     Ok(match s {
         ClientHandshake::NeedsInput(n) => Cli::Wait(n),
         ClientHandshake::VerifyServerIdentity(v) => Cli::Verify(v),
-        ClientHandshake::Complete(c) => Cli::Done(c), _ => return Err(Error::General("unexpected client handshake state".into())),
+        ClientHandshake::Complete(c) => Cli::Done(c.split()?), _ => return Err(Error::General("unexpected client handshake state".into())),
     })
 }
 
