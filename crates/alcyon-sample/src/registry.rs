@@ -463,6 +463,10 @@ pub struct PhaseCtx<'a> {
     /// The client connection's TLS session, for `ssl_fc*` and `ssl_c_used`; the default
     /// (`used` false, nothing else) for a plaintext one.
     pub ssl_fc: SslFacts<'a>,
+    /// The configured path/name of the certificate the client connection presented
+    /// (`ssl_fc_crtname`); `None` for plaintext and for a bind with no `crt` path. Read
+    /// beside `ssl_fc`, not inside it, so the `SslFacts` copy stays as it was.
+    pub ssl_fc_crt_name: Option<&'a str>,
     /// The server connection's TLS session, for `ssl_bc*`; `None` where there is no TLS
     /// server connection (a plaintext one, or none yet).
     pub ssl_bc: Option<SslFacts<'a>>,
@@ -567,6 +571,7 @@ impl PhaseCtx<'_> {
         bs_aborted: None,
         bs_rst_code: None,
         ssl_fc: SslFacts::NONE,
+        ssl_fc_crt_name: None,
         ssl_bc: None,
         ssl_s_leaf: None,
         quic_acks: None,
@@ -614,6 +619,9 @@ pub trait LiveReq {
     fn saved_syn(&self) -> Option<&[u8]>;
     /// The client connection's TLS session.
     fn ssl_fc(&self) -> SslFacts<'_>;
+    /// The configured path/name of the certificate the client connection presented
+    /// (`ssl_fc_crtname`); `None` for plaintext.
+    fn ssl_fc_crt_name(&self) -> Option<&str>;
     /// The request head as HTX, as the rules before have edited it.
     fn htx_slice(&self) -> Option<HtxSliceRef<'_>>;
     /// The request URI kept apart from the HTX.
@@ -722,6 +730,16 @@ impl<'a> SampleContext<'a> {
         match self.live {
             Some(l) => l.ssl_fc(),
             None => self.phase.ssl_fc,
+        }
+    }
+
+    /// [`LiveReq::ssl_fc_crt_name`] from the live request, else [`PhaseCtx::ssl_fc_crt_name`].
+    #[inline]
+    #[must_use]
+    pub fn ssl_fc_crt_name(&self) -> Option<&'a str> {
+        match self.live {
+            Some(l) => l.ssl_fc_crt_name(),
+            None => self.phase.ssl_fc_crt_name,
         }
     }
 
@@ -4274,6 +4292,11 @@ impl Registry {
             name: "ssl_fc",
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().used)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_crtname",
+            out_type: SampleType::Str,
+            func: |ctx, _args| ctx.ssl_fc_crt_name().map(|v| Sample::Str(v.to_string())),
         });
         self.register_fetch(FetchDesc {
             name: "ssl_fc_sni",

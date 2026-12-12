@@ -714,6 +714,16 @@ pub fn ssl_fc<'a>(xprt: &'a ClientXprt, role: Option<&'a H2Role>) -> alcyon_samp
     }
 }
 
+/// The configured path/name of the certificate the client connection presented
+/// (`ssl_fc_crtname`); `None` for a plaintext connection.
+#[must_use]
+pub fn ssl_fc_crt_name<'a>(xprt: &'a ClientXprt, role: Option<&'a H2Role>) -> Option<&'a str> {
+    match role {
+        Some(H2Role::Child(H2Child { tls: Some(info), .. })) => info.crt_name.as_deref(),
+        _ => xprt.tls_info().and_then(|i| i.crt_name.as_deref()),
+    }
+}
+
 /// Borrowed, read-only view of a stream's front connection (`HAProxy`'s `conn`),
 /// built without allocation or atomics on the worker thread.
 ///

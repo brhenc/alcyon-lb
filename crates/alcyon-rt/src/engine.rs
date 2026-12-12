@@ -4259,6 +4259,7 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         proxy_tlvs: s.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
         saved_syn: s.saved_syn(),
         ssl_fc: crate::proxy::ssl_fc(&s.cli_xprt, s.h2_role.as_deref()),
+        ssl_fc_crt_name: crate::proxy::ssl_fc_crt_name(&s.cli_xprt, s.h2_role.as_deref()),
         quic_acks: s.quic_facts(),
         fc_tcp_fd: fc_fd,
         bc_tcp_fd: bc_fd,
@@ -4330,6 +4331,9 @@ impl alcyon_sample::LiveReq for TcpSession {
     }
     fn ssl_fc(&self) -> alcyon_sample::SslFacts<'_> {
         crate::proxy::ssl_fc(&self.cli_xprt, self.h2_role.as_deref())
+    }
+    fn ssl_fc_crt_name(&self) -> Option<&str> {
+        crate::proxy::ssl_fc_crt_name(&self.cli_xprt, self.h2_role.as_deref())
     }
     fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'_>> {
         TcpSession::htx_slice(self)
