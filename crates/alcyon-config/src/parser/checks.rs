@@ -197,6 +197,26 @@ fn check_err(kw: &Token, msg: impl Into<String>) -> ConfigError {
     ConfigError::new(kw.line, kw.col, msg.into())
 }
 
+/// Parses the `set-var(<name>)` / `set-var-fmt(<name>)` / `unset-var(<name>)` token into
+/// `(is_fmt, is_set, <name>)`. The name is the variable name between the parentheses; the
+/// caller validates it (scope, emptiness). A token that is not one of the three forms, or
+/// that is missing the closing parenthesis, is refused.
+fn parse_var_token(kw: &Token, other: &str) -> Result<(bool, bool, String), ConfigError> {
+    // The caller has already matched one of the three prefixes.
+    let (is_fmt, is_set, prefix_len) = if other.starts_with("set-var-fmt(") {
+        (true, true, "set-var-fmt(".len())
+    } else if other.starts_with("set-var(") {
+        (false, true, "set-var(".len())
+    } else {
+        (false, false, "unset-var(".len())
+    };
+    let body = &other[prefix_len..];
+    let Some(name) = body.strip_suffix(')') else {
+        return Err(check_err(kw, format!("'{other}' : missing closing parenthesis")));
+    };
+    Ok((is_fmt, is_set, name.to_string()))
+}
+
 /// The named status of a `tcp-check expect` rule, as `HAProxy`'s parser accepts it: the
 /// values are compared in any letter case, and a value outside the list is refused with
 /// `HAProxy`'s own message (minus the final `.` its config printer adds).
@@ -802,26 +822,20 @@ pub(crate) fn parse_http_check_directive(
             "'http-check disable-on-404' is not supported: Alcyon does not implement it, and a 404 would fail the check",
         )),
         other if other.starts_with("set-var(") || other.starts_with("unset-var(") => {
-            let set = other.starts_with("set-var(");
-            let Some(var_name) = other
-                .strip_prefix(if set { "set-var(" } else { "unset-var(" })
-                .and_then(|n| n.strip_suffix(')'))
-            else {
-                return Err(check_err(kw, format!("'{other}' : missing closing parenthesis")));
-            };
+            let (_, is_set, var_name) = parse_var_token(kw, other)?;
             if !var_name.starts_with("check.") || var_name.contains(',') || var_name.len() == "check.".len() {
                 return Err(check_err(
                     kw,
                     format!("'{other}' : only variables of the 'check' scope are supported (check.<name>)"),
                 ));
             }
-            if set {
+            if is_set {
                 let Some(expr) = tokens.get(2) else {
                     return Err(check_err(kw, format!("'{other}' expects an expression")));
                 };
-                rules.push(HttpCheckAction::SetVar { var_name: var_name.to_string(), expr: expr.text.clone() });
+                rules.push(HttpCheckAction::SetVar { var_name, expr: expr.text.clone() });
             } else {
-                rules.push(HttpCheckAction::UnsetVar { var_name: var_name.to_string() });
+                rules.push(HttpCheckAction::UnsetVar { var_name });
             }
             Ok(())
         }
@@ -1174,6 +1188,28 @@ pub(crate) fn parse_tcp_check_directive(
             rules.push(TcpCheckAction::Comment(t.text.clone()));
             Ok(())
         }
+        other if other.starts_with("set-var(") || other.starts_with("set-var-fmt(") || other.starts_with("unset-var(") => {
+            let (is_fmt, is_set, var_name) = parse_var_token(kw, other)?;
+            if var_name.is_empty() || var_name.contains(',') {
+                return Err(check_err(
+                    kw,
+                    format!("'{other}' : only variables of the 'check' scope are supported (check.<name>)"),
+                ));
+            }
+            if is_set {
+                let Some(expr) = tokens.get(2) else {
+                    return Err(check_err(kw, format!("'{other}' expects an expression")));
+                };
+                if is_fmt {
+                    rules.push(TcpCheckAction::SetVarFmt { var_name, fmt: expr.text.clone() });
+                } else {
+                    rules.push(TcpCheckAction::SetVar { var_name, expr: expr.text.clone() });
+                }
+            } else {
+                rules.push(TcpCheckAction::UnsetVar { var_name });
+            }
+            Ok(())
+        }
         other => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -1395,10 +1431,19 @@ pub(crate) fn build_resolved_tcp_steps(
     server: &Server,
 ) -> Vec<ResolvedTcpStep> {
     let mut steps = Vec::new();
-    // HAProxy adds a connect only when the first rule is not one.
+    // HAProxy adds a connect only when the first rule is not one; variable rules and
+    // comments before it do not count as the first rule.
     let has_connect = tcp_checks
         .iter()
-        .find(|a| !matches!(a, TcpCheckAction::Comment(_)))
+        .find(|a| {
+            !matches!(
+                a,
+                TcpCheckAction::Comment(_)
+                    | TcpCheckAction::SetVar { .. }
+                    | TcpCheckAction::SetVarFmt { .. }
+                    | TcpCheckAction::UnsetVar { .. }
+            )
+        })
         .is_some_and(|a| matches!(a, TcpCheckAction::Connect { .. }));
 
     if !has_connect {
@@ -1472,6 +1517,15 @@ pub(crate) fn build_resolved_tcp_steps(
             }
             TcpCheckAction::Comment(c) => {
                 steps.push(ResolvedTcpStep::Comment(c.clone()));
+            }
+            TcpCheckAction::SetVar { var_name, expr } => {
+                steps.push(ResolvedTcpStep::SetVar { var_name: var_name.clone(), expr: expr.clone() });
+            }
+            TcpCheckAction::SetVarFmt { var_name, fmt } => {
+                steps.push(ResolvedTcpStep::SetVarFmt { var_name: var_name.clone(), fmt: fmt.clone() });
+            }
+            TcpCheckAction::UnsetVar { var_name } => {
+                steps.push(ResolvedTcpStep::UnsetVar { var_name: var_name.clone() });
             }
         }
     }
