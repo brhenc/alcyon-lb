@@ -169,6 +169,9 @@ pub struct DefaultServerConfig {
     /// `redir <prefix>`: `GET`/`HEAD` requests to the servers become a `302` to
     /// `<prefix><path>` instead of reaching them.
     pub redir: Option<String>,
+    /// `pool-conn-name <expr>`: idle backend connections are partitioned by the evaluated
+    /// sample expression (see `srv_parse_pool_conn_name` / `be_calculate_conn_hash`).
+    pub pool_conn_name: Option<String>,
     /// `disabled` / `enabled`: servers declared after start in maintenance.
     pub disabled: bool,
     /// `on-marked-down shutdown-sessions`: the server's streams end the moment it is marked
@@ -597,6 +600,12 @@ pub struct ServerExtras {
     /// before `connect` (`TCP_CONGESTION`). Sparse, as most servers have none: kept here, not
     /// in `Server`, whose size is bounded in `struct_sizes.rs`.
     pub cc: Vec<(u32, Box<str>)>,
+    /// The effective `pool-conn-name <expr>` of each server that has one (its own or
+    /// inherited from `default-server`): the sample expression that partitions the server's
+    /// idle connection pool (`srv_parse_pool_conn_name` / `be_calculate_conn_hash`). The
+    /// expression is stored as text and validated + compiled at load; sparse, as most servers
+    /// have none: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub pool_conn_name: Vec<(u32, Box<str>)>,
     /// The `tcp-ut <delay>` of each server that has one: the TCP user timeout (milliseconds)
     /// set on the outgoing socket before `connect` (`TCP_USER_TIMEOUT`). A `default-server`
     /// line's `tcp-ut` is accepted but dropped (it has no address), so only the server's own
@@ -864,6 +873,7 @@ impl Server {
             cookie: self.cookie.as_deref().map(|s| s.to_string()),
             redir: extras.redir.iter().find(|(i, _)| at(*i)).map(|(_, r)| r.to_string()),
             cc: extras.cc.iter().find(|(i, _)| at(*i)).map(|(_, c)| c.to_string()),
+            pool_conn_name: extras.pool_conn_name.iter().find(|(i, _)| at(*i)).map(|(_, e)| e.to_string()),
             disabled: self.disabled,
             on_marked_down_shutdown: self.on_marked_down_shutdown,
             on_marked_up_shutdown_backup: self.on_marked_up_shutdown_backup,

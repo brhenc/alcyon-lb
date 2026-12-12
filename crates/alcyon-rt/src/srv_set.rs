@@ -380,6 +380,10 @@ pub struct ServerArrays {
     /// Each server's health-check TLS (`check-ssl`, or `ssl` inherited), `None` for
     /// plaintext checks.
     server_check_tls: Vec<Option<Arc<crate::srv_tls::CheckTls>>>,
+    /// Each server's `pool-conn-name` sample expression (`server ... pool-conn-name <expr>`),
+    /// `None` for a server without one: its idle pool is shared across requests (the common
+    /// case, no evaluation on the request path).
+    server_pool_conn_name: Vec<Option<Arc<alcyon_sample::Expr>>>,
 }
 
 /// One server's `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` TLVs (`srv->pp_tlvs`), compiled once
@@ -542,6 +546,7 @@ impl Default for ServerArrays {
             server_check_configs: Vec::new(),
             server_tls: Vec::new(),
             server_check_tls: Vec::new(),
+            server_pool_conn_name: Vec::new(),
         }
     }
 }
@@ -668,6 +673,19 @@ impl ServerArrays {
             }
             flags.into_boxed_slice()
         });
+        // Each server's `pool-conn-name` expression, in `base` order; `None` when no server has
+        // one. `extras.pool_conn_name` is sparse (server index, expression), as `redir` above.
+        // The expression was already validated by `validate_config` (a bad one refuses the
+        // load), so `parse` cannot fail here.
+        let server_pool_conn_name = (!extras.pool_conn_name.is_empty()).then(|| {
+            let mut exprs: Vec<Option<Arc<alcyon_sample::Expr>>> = vec![None; n];
+            for &(i, ref expr) in &extras.pool_conn_name {
+                if let Some(slot) = exprs.get_mut(i as usize) {
+                    *slot = Some(Arc::new(alcyon_sample::Expr::parse(expr.as_ref()).expect("pool-conn-name expression validated at load")));
+                }
+            }
+            exprs
+        });
         Self {
             cells: Arc::new(ServerCells {
                 base,
@@ -697,6 +715,7 @@ impl ServerArrays {
             server_check_configs: server_check_configs(servers, check_timeout),
             server_tls: Vec::new(),
             server_check_tls: Vec::new(),
+            server_pool_conn_name: server_pool_conn_name.unwrap_or_default(),
         }
     }
 
@@ -1910,6 +1929,12 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn check_tls_at(&self, i: usize) -> Option<&'a Arc<crate::srv_tls::CheckTls>> {
         self.0.srv.server_check_tls.get(i).and_then(Option::as_ref)
+    }
+
+    /// Slot `i`'s `pool-conn-name` expression, `None` when the server has no such expression.
+    #[must_use]
+    pub fn pool_conn_name_at(&self, i: usize) -> Option<&'a Arc<alcyon_sample::Expr>> {
+        self.0.srv.server_pool_conn_name.get(i).and_then(Option::as_ref)
     }
 
     /// Slot `i`'s persistence cookie value.

@@ -887,7 +887,31 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
     validate_rule_exprs(config, registry)?;
     validate_tcp_check_status_codes(config, registry)?;
     validate_stick_rules(config, registry)?;
+    validate_pool_conn_name(config, registry)?;
     validate_formats(config, registry)
+}
+
+/// Compiles every server's `pool-conn-name` expression (`server ... pool-conn-name <expr>`, or
+/// `default-server pool-conn-name <expr>` inherited by its servers), as `HAProxy` does in
+/// `srv_parse_pool_conn_name`: the expression is parsed and its fetches and converters checked
+/// at load, so a bad one refuses the configuration (`unknown fetch method '...'`) instead of
+/// answering nothing on every request.
+///
+/// # Errors
+/// The first `pool-conn-name` that does not compile, with its proxy and server named.
+pub fn validate_pool_conn_name(config: &Config, registry: &Registry) -> Result<(), String> {
+    let sections = config
+        .listens
+        .iter()
+        .map(|l| (&l.name, &l.servers, &l.server_extras))
+        .chain(config.backends.iter().map(|b| (&b.name, &b.servers, &b.server_extras)));
+    for (name, servers, extras) in sections {
+        for (idx, expr) in &extras.pool_conn_name {
+            let srv = servers.get(*idx as usize).map(|s| s.id.as_str()).unwrap_or("");
+            check_sample_expr(expr.as_ref(), registry).map_err(|e| format!("'server {srv}' (proxy '{name}'): pool-conn-name: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Compiles every `acl` line. An ACL that does not compile is left out when its proxy is

@@ -87,6 +87,9 @@ pub struct IdleKey {
     pub addr: SocketAddr,
     /// The SNI of a TLS connection.
     pub name: Option<String>,
+    /// The `pool-conn-name` sample's hash for this request (0: the server has no
+    /// `pool-conn-name`); a pooled connection is only reused for a request with the same key.
+    pub pool_key: u64,
 }
 
 /// An idle server connection: its socket and, for TLS, its session.
@@ -133,6 +136,9 @@ struct Pooled {
     addr: SocketAddr,
     name: Option<String>,
     safe: bool,
+    /// The `pool-conn-name` sample's hash for the request that kept this connection (0: the
+    /// server has no `pool-conn-name`); reused only for a request with the same key.
+    pool_key: u64,
     conn: IdleConn,
 }
 
@@ -366,7 +372,7 @@ impl WorkerPool {
         if s.conns.try_reserve(1).is_err() {
             return Err((conn, key));
         }
-        s.conns.push_back(Pooled { addr: key.addr, name: key.name, safe: is_safe, conn });
+        s.conns.push_back(Pooled { addr: key.addr, name: key.name, safe: is_safe, pool_key: key.pool_key, conn });
         s.safe += usize::from(is_safe);
         let mut armed = None;
         if s.purge_at.is_none() {
@@ -399,7 +405,7 @@ impl WorkerPool {
             (true, Always) => &[true, false],
         };
         for &safe in order {
-            if let Some(pos) = s.conns.iter().position(|p| p.safe == safe && p.addr == key.addr && p.name == key.name) {
+            if let Some(pos) = s.conns.iter().position(|p| p.safe == safe && p.addr == key.addr && p.name == key.name && p.pool_key == key.pool_key) {
                 let p = s.conns.remove(pos)?;
                 s.safe -= usize::from(safe);
                 self.conns -= 1;
@@ -1012,7 +1018,7 @@ mod shared_pool_tests {
     }
 
     fn key() -> IdleKey {
-        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None }
+        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0 }
     }
 
     const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1 };
@@ -1350,7 +1356,7 @@ mod pool_tests {
     }
 
     fn key() -> IdleKey {
-        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None }
+        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0 }
     }
 
     const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1 };
@@ -1593,9 +1599,52 @@ fn with_server_sni<R>(
 }
 
 /// The pool key of a connection to `addr` for server `s_idx` of backend `be_idx`, opened
-/// with `sni` (a plaintext connection has none); none without a server.
-fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>) -> Option<IdleKey> {
-    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni })
+/// with `sni` (a plaintext connection has none) and the `pool-conn-name` sample's hash for
+/// `pool_key` (0: no `pool-conn-name`); none without a server.
+fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>, pool_key: u64) -> Option<IdleKey> {
+    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni, pool_key })
+}
+
+/// The `pool-conn-name` sample's hash for the request `sess` carries to server `s_idx` of
+/// backend `be_idx` (0: the server has no `pool-conn-name`, the common case: a single lookup,
+/// no evaluation). A request whose expression has no sample is pooled apart from one whose
+/// sample is empty, as `HAProxy`'s `conn_hash` does.
+#[inline]
+fn pool_conn_key(sess: &TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, s_idx: Option<usize>) -> u64 {
+    let Some(expr) = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().pool_conn_name_at(i))) else {
+        return 0;
+    };
+    pool_conn_key_eval(sess, proxies, fe_idx, be_idx, expr)
+}
+
+/// [`pool_conn_key`], when the server has a `pool-conn-name`: the sample evaluated at the
+/// acquire (where the request is still the session's) and hashed (a `None` sample is a
+/// sentinel distinct from an empty string). The result is stored on the session and read at
+/// the release, when the request's sample is no longer available.
+#[inline]
+fn pool_conn_hash(sample: &Sample) -> u64 {
+    match sample {
+        Sample::Str(s) => alcyon_sample::hash::hash_xxh64(s.as_bytes(), 0),
+        Sample::Bin(b) => alcyon_sample::hash::hash_xxh64(&b, 0),
+        Sample::Sint(i) => alcyon_sample::hash::hash_xxh64(&i.to_le_bytes(), 0),
+        Sample::Bool(b) => alcyon_sample::hash::hash_xxh64(&[*b as u8], 0),
+        Sample::Ipv4(ip) => alcyon_sample::hash::hash_xxh64(&ip.octets(), 0),
+        Sample::Ipv6(ip) => alcyon_sample::hash::hash_xxh64(&ip.octets(), 0),
+        Sample::Meth(m) => alcyon_sample::hash::hash_xxh64(m.as_str().as_bytes(), 0),
+    }
+}
+
+#[inline(never)]
+fn pool_conn_key_eval(sess: &TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, expr: &Expr) -> u64 {
+    let stick = StickView::new(proxies, &sess.tracked_sc);
+    let fc = crate::proxy::ConnView::from_conn(sess);
+    let pv = ProxiesView(proxies);
+    let phase = stream_sample_ctx(sess, &proxies[fe_idx], &proxies[be_idx], &pv, &stick, fc.as_ref());
+    let ctx = phase.as_ctx();
+    match expr.eval_sample(sample_registry(), &ctx) {
+        Some(sample) => pool_conn_hash(&sample),
+        None => u64::MAX,
+    }
 }
 
 #[inline]
@@ -12574,7 +12623,7 @@ fn release_server(
             .sess
             .target_addr
             .filter(|&a| reusable && !maps_destination(a))
-            .and_then(|addr| idle_key(addr, entry.srv_backend_idx, entry.target_server_idx, xprt.sni().map(str::to_string)));
+            .and_then(|addr| idle_key(addr, entry.srv_backend_idx, entry.target_server_idx, xprt.sni().map(str::to_string), entry.sess.pool_conn_key));
         if let (Some(key), Some(be)) = (key, proxies.get(entry.srv_backend_idx)) {
             let cfg = be.ids.server_pool(key.srv.1);
             let used = be.srv_set().actconn_at(key.srv.1) + u32::from(parked);
@@ -14826,7 +14875,11 @@ impl EngineDispatcher<'_> {
             // no next request to keep the connection for, and parked it is no other stream's
             // (T523: 150 server connections for a burst of 200 where HAProxy opened 115).
             let relayed = entry.sess.client_proto == ClientProto::H3 && !entry.sess.is_h2_child();
-            if keeps && idle_pool.total() == 0 && entry.sess.srv.is_some() && !relayed {
+            // `pool-conn-name` partitions the idle pool by the request's evaluated sample
+            // (`be_calculate_conn_hash`, `connect_server`): a parked connection would be
+            // reused for a request with a different key, so it is not parked here.
+            let no_pool_conn_name = entry.target_server_idx.is_none_or(|i| proxies.get(entry.srv_backend_idx).is_none_or(|p| p.srv_set().pool_conn_name_at(i).is_none()));
+            if keeps && idle_pool.total() == 0 && entry.sess.srv.is_some() && !relayed && no_pool_conn_name {
                 entry.sess.srv_park_exp = now.add(SRV_PARK_MS);
                 // Idle, it is not one of the server's connections in use (`scur`, and
                 // what the lists' rule weighs); the peak in use is noted first, as the
@@ -19739,9 +19792,15 @@ impl EngineDispatcher<'_> {
         let mut reused = None;
         entry.srv_served = 0;
         idle_pool.ensure_sized(proxies);
+        // `pool-conn-name` partitions the idle pool by the request's evaluated sample
+        // (`be_calculate_conn_hash`): compute the key now so the connection — whether
+        // taken from the pool or newly opened — carries it when released
+        // (`connect_server`, `srv_add_to_idle_list`).
+        let pkey = pool_conn_key(&entry.sess, proxies, entry.proxy_idx, be_idx, s_idx);
+        entry.sess.pool_conn_key = pkey;
         if proxies[be_idx].http_reuse != alcyon_config::HttpReuse::Never && idle_pool.may_find() {
             let sni = server_sni(&entry.sess, proxies, entry.proxy_idx, be_idx, s_idx);
-            let key = idle_key(target_addr, be_idx, s_idx, sni);
+            let key = idle_key(target_addr, be_idx, s_idx, sni, pkey);
             // `conn_backend_get` takes none of another thread's while the server keeps fewer
             // idle connections than its `pool-low-conn` and few fds are in use.
             let low = s_idx.map_or(0, |i| proxies[be_idx].ids.server_pool(i).low_conn);
@@ -25010,6 +25069,40 @@ mod sample_to_bin_tests {
 }
 
 #[cfg(test)]
+mod pool_conn_hash_tests {
+    use super::*;
+
+    /// `pool_conn_name`'s idle-pool key is the XXH64 of the evaluated sample: the same value
+    /// always hashes to the same key (so a request reuses its pooled connection) and different
+    /// values hash to different keys (so requests with different keys do not share one). An
+    /// absent sample is handled by the caller, which stores `u64::MAX` for the `None` arm.
+    #[test]
+    fn a_pool_conn_hash_is_stable_per_sample() {
+        let str_a = pool_conn_hash(&Sample::Str("alpha".into()));
+        assert_eq!(str_a, pool_conn_hash(&Sample::Str("alpha".into())), "same sample, same key");
+        let str_b = pool_conn_hash(&Sample::Str("beta".into()));
+        assert_ne!(str_a, str_b, "different samples must not share a key");
+        assert_eq!(pool_conn_hash(&Sample::Sint(5)), pool_conn_hash(&Sample::Sint(5)));
+        assert_eq!(pool_conn_hash(&Sample::Sint(-1)), pool_conn_hash(&Sample::Sint(-1)));
+        assert_eq!(pool_conn_hash(&Sample::Bool(true)), pool_conn_hash(&Sample::Bool(true)));
+        assert_eq!(pool_conn_hash(&Sample::Bool(false)), pool_conn_hash(&Sample::Bool(false)));
+        assert_eq!(
+            pool_conn_hash(&Sample::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+            pool_conn_hash(&Sample::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1)))
+        );
+        assert_eq!(
+            pool_conn_hash(&Sample::Ipv6(std::net::Ipv6Addr::LOCALHOST)),
+            pool_conn_hash(&Sample::Ipv6(std::net::Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(
+            pool_conn_hash(&Sample::Meth(alcyon_proto::htx::HttpMethod::Get)),
+            pool_conn_hash(&Sample::Meth(alcyon_proto::htx::HttpMethod::Get))
+        );
+        assert_eq!(pool_conn_hash(&Sample::Bin(vec![1, 2, 3])), pool_conn_hash(&Sample::Bin(vec![1, 2, 3])));
+    }
+}
+
+#[cfg(test)]
 mod accept_pause_tests {
     use super::*;
 
@@ -25339,7 +25432,7 @@ mod unpublished_tests {
         {
             let slot = engine.idle_backend_pool.slot();
             let mut pool = IdlePools::lock(slot);
-            pool.srv_entry((0, 0)).expect("entry").conns.push_back(Pooled { addr, name: None, safe: false, conn });
+            pool.srv_entry((0, 0)).expect("entry").conns.push_back(Pooled { addr, name: None, safe: false, pool_key: 0, conn });
             pool.conns = 1;
         }
         let gather = crate::mailbox::Gather::new(&engine.mailboxes, engine.mailbox_wid, TaskRef::NONE);
