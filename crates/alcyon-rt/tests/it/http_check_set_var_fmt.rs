@@ -205,3 +205,23 @@ fn l6_set_var_fmt_comma_var_refused() {
     let (code, text) = load_check("l6", &load_cfg("  http-check set-var-fmt(check.a,b) \"tag\""));
     assert_eq!(code, Some(1), "expected refused config, got {code:?}: {text}");
 }
+
+/// A `set-var-fmt` after an `expect` (in the verdict group of the first exchange) is
+/// rendered too, and the second exchange's `send` reads it (grading fix on C0284).
+#[test]
+fn v2_set_var_fmt_after_expect_reaches_the_next_send() {
+    let port = common::reserve_port();
+    let packets = packets(
+        &format!(
+            "  option httpchk\n  http-check connect\n  http-check send meth GET uri /a\n  http-check expect status 200\n  \
+             http-check set-var-fmt(check.h) \"tag-%[str(abc)]\"\n  http-check connect\n  \
+             http-check send meth GET uri /b hdr x-h %[var(check.h)]\n  http-check expect status 200\n  \
+             server s1 127.0.0.1:{port} check inter 100ms rise 1 fall 2"
+        ),
+        port,
+    );
+    assert!(
+        packets.iter().any(|p| p.starts_with("GET /b") && p.contains("x-h: tag-abc")),
+        "expected the second check request to carry 'x-h: tag-abc', got {packets:?}"
+    );
+}

@@ -1930,6 +1930,9 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
 /// `steps[0]` against `buf`. Returns `(verdict, consumed_steps, updated_vars)`.
 fn http_verdict_slice(
     check: &ServerCheckState,
+    // `steps` starts at `first`, the index of its first step in the check's whole list
+    // (the per-step compiled formats are indexed by that absolute index).
+    first: usize,
     steps: &[ResolvedHttpStep],
     buf: &[u8],
     last_read: bool,
@@ -2004,7 +2007,7 @@ fn http_verdict_slice(
                 }
             }
         } else if let Some(ref mut vars) = local_vars {
-            run_var_step(check, proxies, step, i, vars, Some(&resp));
+            run_var_step(check, proxies, step, first + i, vars, Some(&resp));
         }
     }
     // `HAProxy` reports a passed check through `tcpcheck_expect_onsuccess_message` on
@@ -2587,7 +2590,11 @@ fn progress_http_check(
                 }
 
                 // New connect step (initial or mid-sequence): close any previous connection.
+                // The check's variables live on the ruleset, not the connection (`HAProxy`
+                // keeps them across a mid-check `connect`), so carry them over.
+                let saved_vars = std::mem::take(&mut check.run.vars);
                 cleanup_check_socket(check, fdtab, poller);
+                check.run.vars = saved_vars;
                 check.in_progress = true;
                 let timeout_ms = u32::try_from(check.config.timeout.as_millis()).unwrap_or(u32::MAX);
                 check.exp = now.add(timeout_ms);
@@ -2707,7 +2714,7 @@ fn progress_http_check(
                 let (verdict, consumed, updated_vars) = if broken && recv_buf.is_empty() {
                     (HttpVerdict::Fail { code: "SOCKERR", desc: "Socket error", status: None, info: None }, 0, None)
                 } else {
-                    http_verdict_slice(check, &chk.steps[step_idx..], &recv_buf, last_read, proxies)
+                    http_verdict_slice(check, step_idx, &chk.steps[step_idx..], &recv_buf, last_read, proxies)
                 };
                 check.run.recv_buf = recv_buf;
 
