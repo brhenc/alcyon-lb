@@ -247,7 +247,7 @@ impl BindClientVerifier {
     pub fn verify_detailed<'a>(
         &self,
         identity: &ClientIdentity<'a, '_>,
-    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes) {
+    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes, Option<Vec<u8>>) {
         self.verify_identity_at(identity.identity, identity.now)
     }
 
@@ -289,13 +289,13 @@ impl BindClientVerifier {
         intermediates: &[CertificateDer<'_>],
         state: &VerifyState,
         mut codes: ClientVerifyCodes,
-    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes) {
+    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes, Option<Vec<u8>>) {
         let ok = state.untrusted == UntrustedCheck::Ignored
             || self.check_untrusted_seq(untrusted_issuer_seq(leaf_der, intermediates), &mut codes);
         if ok {
-            return (Ok(VerifiedIdentity::assertion(identity.clone())), codes);
+            return (Ok(VerifiedIdentity::assertion(identity.clone())), codes, None);
         }
-        (Err(CertificateError::UnknownIssuer.into()), codes)
+        (Err(CertificateError::UnknownIssuer.into()), codes, None)
     }
 
     /// On the first non-trust error of a chain with no candidate path to `self.roots`, enforces
@@ -345,11 +345,12 @@ impl BindClientVerifier {
         &self,
         identity: &Identity<'a>,
         now: UnixTime,
-    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes) {
+    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes, Option<Vec<u8>>) {
         let Identity::X509(certificates) = identity else {
             return (
                 Err(ApiMisuse::UnverifiableCertificateType.into()),
                 ClientVerifyCodes::leaf_err(x509_err::UNSPECIFIED),
+                None,
             );
         };
 
@@ -360,15 +361,15 @@ impl BindClientVerifier {
                 let code = webpki_error_to_x509(&err);
                 let mut codes = ClientVerifyCodes::leaf_err(code);
                 if !self.crt_ignore_err.contains(code) {
-                    return (Err(webpki_error_to_rustls(err)), codes);
+                    return (Err(webpki_error_to_rustls(err)), codes, None);
                 }
                 // Invariant (b): leaf failed to parse before any trust anchor was verified.
                 let seq = untrusted_issuer_seq(leaf_der.as_ref(), &certificates.intermediates);
                 if self.all_ignored(seq) {
-                    return (Ok(VerifiedIdentity::assertion(identity.clone())), codes);
+                    return (Ok(VerifiedIdentity::assertion(identity.clone())), codes, None);
                 }
                 let _ = self.check_untrusted_seq(seq, &mut codes);
-                return (Err(CertificateError::UnknownIssuer.into()), codes);
+                return (Err(CertificateError::UnknownIssuer.into()), codes, None);
             }
         };
 
@@ -392,24 +393,25 @@ impl BindClientVerifier {
             ) {
                 Ok(path) => {
                     // Invariant (a): webpki verified a chain to a trust anchor in `self.roots`.
+                    let anchor_dn = self.verified_root_dn(leaf_der.as_ref(), &certificates.intermediates);
                     if state.shifted_time {
                         if let Some(err) = self.check_inter_now_validity(&path, now, &mut codes) {
-                            return (Err(err), codes);
+                            return (Err(err), codes, None);
                         }
                     }
-                    return (Ok(VerifiedIdentity::assertion(identity.clone())), codes);
+                    return (Ok(VerifiedIdentity::assertion(identity.clone())), codes, anchor_dn);
                 }
                 Err(err) => {
                     let inters = &certificates.intermediates;
                     if !self.ensure_untrusted_checked(&err, leaf_der.as_ref(), inters, &mut state, &mut codes) {
-                        return (Err(CertificateError::UnknownIssuer.into()), codes);
+                        return (Err(CertificateError::UnknownIssuer.into()), codes, None);
                     }
                     if matches!(err, webpki::Error::UnknownIssuer) {
                         return self.accept_if_untrusted_ignored(identity, leaf_der.as_ref(), inters, &state, codes);
                     }
                     if matches!(err, webpki::Error::InvalidCertValidity) {
                         if let Some(r_err) = self.check_invalid_validity(leaf_der.as_ref(), inters, now, &mut codes) {
-                            return (Err(r_err), codes);
+                            return (Err(r_err), codes, None);
                         }
                         return self.accept_if_untrusted_ignored(identity, leaf_der.as_ref(), inters, &state, codes);
                     }
@@ -418,7 +420,7 @@ impl BindClientVerifier {
                     );
                     codes.record(code, is_leaf);
                     if !self.is_ignored(code, is_leaf) {
-                        return (Err(webpki_error_to_rustls(err)), codes);
+                        return (Err(webpki_error_to_rustls(err)), codes, None);
                     }
                     if state.relax(&err, is_leaf, leaf_der.as_ref(), inters) {
                         continue;
@@ -492,6 +494,38 @@ impl BindClientVerifier {
         }
         let c = classify_webpki_error(effective, leaf_der, check_time);
         (c.verify, c.crt_err != 0)
+    }
+
+    /// The subject DN of the root CA at the top of the verified chain, as HAProxy's
+    /// `ssl_sock_get_verified_chain_root` computes it: walk the chain from the leaf up and
+    /// return the first self-issued certificate (the trust anchor in the common case).
+    fn verified_root_dn(
+        &self,
+        leaf_der: &[u8],
+        intermediates: &[CertificateDer<'_>],
+    ) -> Option<Vec<u8>> {
+        let leaf = crate::x509::Cert::parse(leaf_der)?;
+        if leaf.issuer == leaf.subject {
+            return Some(leaf.subject.to_vec());
+        }
+        let mut current_issuer = leaf.issuer.to_vec();
+        loop {
+            let mut matched = false;
+            for inter in intermediates {
+                let Some(inter_cert) = crate::x509::Cert::parse(inter.as_ref()) else { continue };
+                if inter_cert.subject == current_issuer.as_slice() {
+                    if inter_cert.issuer == inter_cert.subject {
+                        return Some(inter_cert.subject.to_vec());
+                    }
+                    current_issuer = inter_cert.issuer.to_vec();
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Some(current_issuer);
+            }
+        }
     }
 
     /// After `check_time` was shifted to look past an ignored leaf validity error, re-checks `now`
@@ -1159,7 +1193,7 @@ mod tests {
 
     fn check(v: &BindClientVerifier, chain: Vec<CertificateDer<'static>>) -> (Result<(), Error>, ClientVerifyCodes) {
         let id = Identity::from_cert_chain(chain).expect("identity");
-        let (res, codes) = v.verify_identity_at(&id, UnixTime::now());
+        let (res, codes, _root_dn) = v.verify_identity_at(&id, UnixTime::now());
         (res.map(|_| ()), codes)
     }
 
@@ -1355,7 +1389,7 @@ mod tests {
 
         // RawPublicKey is rejected cleanly.
         let rpk = Identity::RawPublicKey(rustls24::pki_types::SubjectPublicKeyInfoDer::from(vec![0u8]));
-        let (res, codes) = v.verify_identity_at(&rpk, now);
+        let (res, codes, _root_dn) = v.verify_identity_at(&rpk, now);
         assert!(res.is_err());
         assert_eq!(codes, ClientVerifyCodes::leaf_err(x509_err::UNSPECIFIED));
 

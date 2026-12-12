@@ -29,6 +29,9 @@ pub struct RustlsTlsInfo {
     /// The negotiated cipher's symmetric key size in bits (`ssl_bc_use_keysize`,
     /// `ssl_bc_alg_keysize`).
     pub keysize: Option<u16>,
+    /// The DER of the subject DN of the root CA the client certificate chain verified to
+    /// (`ssl_c_r_dn`). `None` when no client certificate was verified.
+    pub client_root_dn: Option<Vec<u8>>,
     /// The certificate this side presented (server side: the one the resolver picked for the
     /// `ClientHello`), for the `ssl_f_*` fetches. A shared handle: nothing is copied per connection.
     pub local_cert: Option<LocalCert>,
@@ -76,6 +79,7 @@ impl Default for RustlsTlsInfo {
             client_cert: None,
             curve: None,
             keysize: None,
+            client_root_dn: None,
             local_cert: None,
             capture: None,
             crt_name: None,

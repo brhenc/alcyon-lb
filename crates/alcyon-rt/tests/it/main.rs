@@ -572,6 +572,7 @@ mod ssl_bases;
 mod ssl_capture;
 mod ssl_capture_table;
 mod ssl_chain_keywords;
+mod ssl_c_r_dn;
 mod ssl_fetches;
 mod ssl_fc_has;
 mod ssl_bc_sni_alpn;
