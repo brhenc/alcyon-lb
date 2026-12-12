@@ -246,3 +246,22 @@ class HostWaivers(unittest.TestCase):
     def test_the_gate_unsets_both(self):
         gate = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "gate.sh")).read()
         self.assertIn("unset ALCYON_SUITE_HOST_FLAKES ALCYON_SUITE_HOST_FAILURES", gate)
+
+
+class HangDump(unittest.TestCase):
+    """A target killed at `SUITE_TIMEOUT` leaves its stacks behind first (T660)."""
+
+    def test_a_timeout_dumps_the_hung_group_before_killing_it(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ALCYON_HANG_DUMP_DIR": d}), \
+                mock.patch.object(suite, "TARGET_TIMEOUT", 1):
+            rc, _ = suite.run_bounded(["sh", "-c", "sleep 30 & sleep 30"], "/", None)
+            self.assertEqual(rc, -9)
+            dumps = [f for f in os.listdir(d) if f.startswith("hang-")]
+            self.assertEqual(len(dumps), 1, dumps)
+            with open(os.path.join(d, dumps[0])) as fh:
+                text = fh.read()
+            self.assertIn("==== pid", text)
+            self.assertIn("wchan=", text)
+            self.assertIn("sleep", text)
