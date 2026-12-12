@@ -198,13 +198,16 @@ pub(crate) fn parse_global_directive(
                     return Ok(());
                 }
                 "calculate-max-counters" => {
-                    return if arg.eq_ignore_ascii_case("on") {
-                        Ok(()) // what HAProxy does without the line
-                    } else if arg.eq_ignore_ascii_case("off") {
-                        refuse("'stats calculate-max-counters off' is not supported by Alcyon".to_string())
-                    } else {
-                        refuse(format!("'calculate-max-counters' only supports 'on' and 'off', received '{arg}'"))
-                    };
+                    // `cli.c`: the `on` branch only returns 0 -- it does not clear the
+                    // flag, so `off` followed by `on` keeps the max counters off.
+                    if arg.eq_ignore_ascii_case("off") {
+                        global.stats_calculate_max_counters = false;
+                        return Ok(());
+                    }
+                    if arg.eq_ignore_ascii_case("on") {
+                        return Ok(());
+                    }
+                    return refuse(format!("'calculate-max-counters' only supports 'on' and 'off', received '{arg}'"));
                 }
                 "bind-process" => return refuse("'stats bind-process' is not supported anymore.".to_string()),
                 _ => {
