@@ -3608,6 +3608,11 @@ impl CliApplet {
         // The certificate is loaded and bound to a listener, and no transaction or `jwt`
         // option is in effect: it is `Used` (see `show_cert_detail` in the HAProxy source).
         out.push_str("Status: Used\n");
+        // `Chain Filename:` is printed before `Serial:`, only when an external issuer file
+        // (`issuers-chain-path`) supplied the chain.
+        if let Some(chain_path) = alcyon_tls::config::cert_file_chain_path(path) {
+            out.push_str(&format!("Chain Filename: {}\n", chain_path.display()));
+        }
         for (idx, cert) in certs.iter().enumerate() {
             if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
                 if idx == 0 {

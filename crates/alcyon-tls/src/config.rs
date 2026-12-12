@@ -5,21 +5,31 @@
 
 use rustls24::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
-/// The certificates each `bind ... crt <file>` line loaded, keyed by the exact file name from
-/// the configuration. `show ssl cert` shows what is in memory, so the DER is kept here rather
-/// than re-read from disk. Populated once, at load, in [`BindPlan::of`]; a file used by several
-/// binds is registered once, because the map is keyed by path.
-static CERT_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Vec<CertificateDer<'static>>>> =
+/// What `show ssl cert <file>` prints for one certificate file: the certificates the bind
+/// loaded (the leaf first, then the chain, after `issuers-chain-path` completion), and the
+/// path of the issuer file that supplied the chain when it came from `issuers-chain-path`.
+/// `show ssl cert` shows what is in memory, so the DER is kept here rather than re-read from
+/// disk. Populated once, at load, in [`BindPlan::of`]; a file used by several binds is
+/// registered once, because the map is keyed by path.
+#[derive(Clone, Debug)]
+pub struct CertFile {
+    pub certs: Vec<CertificateDer<'static>>,
+    /// The issuer file that completed the chain (`issuers-chain-path`), when the chain came
+    /// from one. `None` for a PEM that carries its own chain or has none.
+    pub chain_path: Option<std::path::PathBuf>,
+}
+
+static CERT_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CertFile>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Record a certificate file and the certificates it holds, as loaded for a bind. Called once
 /// per distinct bind; the value is cloned so the registry owns its copy and can outlive the
 /// bind's `BindPlan`.
-pub fn register_cert_file(path: std::path::PathBuf, certs: Vec<CertificateDer<'static>>) {
+pub fn register_cert_file(path: std::path::PathBuf, certs: Vec<CertificateDer<'static>>, chain_path: Option<std::path::PathBuf>) {
     CERT_FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path, certs);
+        .insert(path, CertFile { certs, chain_path });
 }
 
 /// The names of every certificate file loaded by a bind, sorted, as `show ssl cert` lists them.
@@ -38,7 +48,17 @@ pub fn cert_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'sta
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(path)
-        .cloned()
+        .map(|c| c.certs.clone())
+}
+
+/// The issuer file that completed the chain of the named file, when it came from
+/// `issuers-chain-path`. `None` when the PEM carried its own chain or no chain at all.
+pub fn cert_file_chain_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    CERT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+        .and_then(|c| c.chain_path.clone())
 }
 
 /// Sessions a server keeps for resumption by session ID: `HAProxy`'s default
@@ -383,18 +403,19 @@ impl BindPlan {
         if pairs.is_empty() {
             return Err("No certificates loaded for bind".to_string());
         }
-        // Record each certificate file and its in-memory DER so `show ssl cert` can show what
-        // is loaded; `HAProxy` shows the in-memory certificate, not a re-read of the file.
-        for (certs, _, path) in &pairs {
-            register_cert_file(path.clone(), certs.clone());
-        }
         // Complete the chain from `issuers-chain-path` (only when the PEM carries no chain of
         // its own) and drop self-issued CAs (`ssl-skip-self-issued-ca`). The issuer directory is
         // read here, once, and the result is baked into the certificate vectors, so nothing runs
         // per handshake.
         let issuer_index = bind.issuers_chain_path.as_deref().map(|p| load_issuer_index(std::path::Path::new(p)));
+        let mut chain_paths: Vec<Option<std::path::PathBuf>> = Vec::new();
         for (certs, _, _) in &mut pairs {
-            finish_chain(certs, &issuer_index, bind.skip_self_issued_ca);
+            chain_paths.push(finish_chain(certs, &issuer_index, bind.skip_self_issued_ca));
+        }
+        // Record each certificate file and its in-memory DER so `show ssl cert` can show what
+        // is loaded; `HAProxy` shows the in-memory certificate, not a re-read of the file.
+        for ((certs, _, path), chain_path) in pairs.iter().zip(chain_paths) {
+            register_cert_file(path.clone(), certs.clone(), chain_path);
         }
         Ok(Self {
             alpn: supported.iter().map(|s| s.as_bytes().to_vec()).collect(),
@@ -1004,9 +1025,9 @@ fn is_self_issued(der: &[u8]) -> bool {
 }
 
 /// An issuer directory loaded once at start: each file's whole chain, indexed by the Subject Key
-/// Identifier of its first certificate.
+/// Identifier of its first certificate, with the file's path.
 struct IssuerIndex {
-    by_ski: std::collections::HashMap<Vec<u8>, Vec<CertificateDer<'static>>>,
+    by_ski: std::collections::HashMap<Vec<u8>, (Vec<CertificateDer<'static>>, std::path::PathBuf)>,
 }
 
 /// Read the issuer directory: every file's whole chain, indexed by the SKI of its first
@@ -1029,7 +1050,7 @@ fn load_issuer_index(path: &std::path::Path) -> IssuerIndex {
             }
             if certs.is_empty() { continue; }
             match extract_ski(certs[0].as_ref()) {
-                Some(ski) => { by_ski.insert(ski, certs); }
+                Some(ski) => { by_ski.insert(ski, (certs, entry_path)); }
                 None => alcyon_config::stderr_line!(
                     "unable to load issuers-chain {} : SubjectKeyIdentifier not found.",
                     entry_path.display()
@@ -1041,23 +1062,26 @@ fn load_issuer_index(path: &std::path::Path) -> IssuerIndex {
 }
 
 /// Complete a single-certificate (leaf-only) chain from the issuer directory, and drop any
-/// self-issued certificates from the chain (never the leaf). Called once at load time; the result is baked into the certificate
-/// vector so nothing runs per handshake.
+/// self-issued certificates from the chain (never the leaf). Returns the path of the issuer
+/// file that supplied the chain, when the chain came from the issuer directory. Called once at
+/// load time; the result is baked into the certificate vector so nothing runs per handshake.
 fn finish_chain(
     certs: &mut Vec<CertificateDer<'static>>,
     index: &Option<IssuerIndex>,
     skip_self_issued_ca: bool,
-) {
+) -> Option<std::path::PathBuf> {
+    let mut chain_path = None;
     if let Some(index) = index {
         if certs.len() == 1 {
             let leaf = &certs[0];
             if let Some(aki) = extract_aki_keyid(leaf.as_ref()) {
-                if let Some(issuer_chain) = index.by_ski.get(&aki) {
+                if let Some((issuer_chain, path)) = index.by_ski.get(&aki) {
                     // `X509_check_issued`: the issuer's subject must equal the leaf's issuer.
                     if let Some(issuer_subject) = extract_name(issuer_chain[0].as_ref(), true) {
                         if let Some(leaf_issuer) = extract_name(leaf.as_ref(), false) {
                             if leaf_issuer == issuer_subject {
                                 certs.extend(issuer_chain.iter().cloned());
+                                chain_path = Some(path.clone());
                             }
                         }
                     }
@@ -1072,6 +1096,7 @@ fn finish_chain(
         certs.retain(|c| !is_self_issued(c.as_ref()));
         certs.insert(0, leaf);
     }
+    chain_path
 }
 
 #[cfg(test)]
