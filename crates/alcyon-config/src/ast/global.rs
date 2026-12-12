@@ -838,6 +838,7 @@ impl Default for GlobalSection {
             stats_socket_level: Default::default(),
             unix_bind: Default::default(),
             stats_socket_maxconn: Default::default(),
+            stats_socket_severity_output: Default::default(),
             stats_socket_backlog: Default::default(),
             stats_socket_expose_fd: Default::default(),
             stats_timeout: Default::default(),
