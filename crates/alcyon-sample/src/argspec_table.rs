@@ -129,7 +129,7 @@ pub(super) static FETCHES: &[KwSpec] = &[
     KwSpec { name: "fe_tarpit_timeout", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Sint }, // frontend.c
     KwSpec { name: "fs.aborted", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Sint }, // stconn.c
     KwSpec { name: "fs.debug_str", min: 0, args: &[A::Sint], val: None, in_type: T::Any, out_type: T::Str }, // stconn.c
-    KwSpec { name: "fs.id", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Str }, // stconn.c
+    KwSpec { name: "fs.id", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Sint }, // stconn.c
     KwSpec { name: "fs.rst_code", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Sint }, // stconn.c
     KwSpec { name: "hdr", min: 0, args: &[A::Str, A::Sint], val: Some("val_hdr"), in_type: T::Any, out_type: T::Str }, // http_fetch.c
     KwSpec { name: "hdr_cnt", min: 0, args: &[A::Str], val: None, in_type: T::Any, out_type: T::Sint }, // http_fetch.c

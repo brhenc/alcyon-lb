@@ -1334,6 +1334,10 @@ pub struct TcpSession {
     pub passes_ran_out: bool,
     /// First request on this connection.
     pub is_first_req: bool,
+    /// The H1 per-connection request counter (`fs.id`): 0 on the first request of the
+    /// connection, 1 on the second, ... Counted on the connection itself, so a kept-alive
+    /// connection reads its own count. Not used on HTTP/2, where the stream ID is the id.
+    pub req_index: u32,
     /// `req_exp` is the idle wait, not a request head's.
     pub req_idle: bool,
     /// `option accept-unsafe-violations-in-http-request` on the frontend.
@@ -2079,6 +2083,7 @@ impl TcpSession {
             srv_cant_recv,
             passes_ran_out,
             is_first_req: _,
+            req_index: _,
             req_idle,
             accept_unsafe_request: _,
             drop_req_trailers,
@@ -2365,6 +2370,7 @@ impl TcpSession {
             srv_cant_recv: false,
             passes_ran_out: false,
             is_first_req: true,
+            req_index: 0,
             req_idle: false,
             accept_unsafe_request: false,
             drop_req_trailers: false,
@@ -3360,6 +3366,7 @@ impl TcpSession {
         // (`engine::with_stream_vars`): the transaction's go from there too.
         alcyon_sample::vars::with_current_mut(alcyon_sample::VarStore::clear_txn);
         self.is_first_req = false;
+        self.req_index += 1;
         // How the last transaction ended is not how the next one will: a 503 after refused
         // connects left `ConnectFailed`, and the next request's client leaving was then
         // taken for a stream already over, not aborted (T227, devtest7).
