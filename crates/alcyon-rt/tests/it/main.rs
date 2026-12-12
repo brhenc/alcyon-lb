@@ -720,6 +720,7 @@ mod thread_hard_limit;
 
 mod rate_limit;
 mod dynamic_cookie;
+mod dynamic_cookie_addr;
 mod rate_limit_sessions;
 mod size_map;
 mod server_observe;

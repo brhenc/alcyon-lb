@@ -1970,13 +1970,24 @@ impl<'a> ServerSet<'a> {
     }
 
     /// Changes slot `i`'s address in place for every worker; false when there is no such slot.
+    /// Recomputes the slot's dynamic cookie for the new address (`srv_set_dyncookie` in
+    /// HAProxy): the value is derived from the address, so it moves with it. An explicit
+    /// server `cookie`, a disabled dynamic cookie, or a missing key leaves the slot empty,
+    /// as `dyn_cookie_value` says.
     #[must_use]
     pub fn set_addr_at(&self, i: usize, a: SocketAddr) -> bool {
-        if i < self.base_len() {
+        let ok = if i < self.base_len() {
             self.0.srv.servers.set(i, a)
         } else {
             self.set_added_addr(i, a)
+        };
+        if ok {
+            let key = self.0.dynamic_cookie_key.read().expect("dynamic_cookie_key lock");
+            let enabled = self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire);
+            let val = dyn_cookie_value(key.as_deref(), enabled, a, self.own_cookie_at(i).is_some());
+            self.0.srv.server_dyn_cookies.set(i, val.as_deref());
         }
+        ok
     }
 
     /// The address of every slot, in order.
