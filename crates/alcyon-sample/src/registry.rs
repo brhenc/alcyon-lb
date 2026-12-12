@@ -4465,6 +4465,11 @@ impl Registry {
             out_type: SampleType::Str,
             func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.protocol).map(|v| Sample::Str(v.to_string())),
         });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_is_resumed",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| Some(Sample::Bool(ctx.ssl_bc.is_some_and(|f| f.resumed))),
+        });
 
         // --- 13. System, Primitive & Time Fetches ---
         self.register_fetch(FetchDesc {
