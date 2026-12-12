@@ -852,6 +852,9 @@ pub struct SslFacts<'a> {
     /// The DER of the certificate the client presented (`cert-cn` PROXY v2 sub-TLV, derived
     /// zero-copy); `None` when the client sent no certificate.
     pub client_cert: Option<&'a [u8]>,
+    /// The DER of the subject DN of the root CA the client certificate chain verified to
+    /// (`ssl_c_r_dn`); `None` when no client certificate was verified.
+    pub client_root_dn: Option<&'a [u8]>,
     /// Client certificate verification result (`ssl_c_verify`, OpenSSL `X509_V_ERR`, 0 = OK).
     pub c_verify: i32,
     /// First verification error on the client leaf certificate (`ssl_c_err`, 0 = OK).
@@ -877,6 +880,7 @@ impl SslFacts<'_> {
         alpn: None,
         has_crt: false,
         client_cert: None,
+        client_root_dn: None,
         c_verify: 0,
         c_err: 0,
         c_ca_err: 0,
@@ -4384,6 +4388,15 @@ impl Registry {
             name: "ssl_c_used",
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().has_crt)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_r_dn",
+            out_type: SampleType::Str,
+            func: |ctx, args| {
+                let ssl = ctx.ssl_fc();
+                let der = ssl.client_root_dn?;
+                dn_sample(der, args)
+            },
         });
         // T398: `ssl_f_*`, the certificate the frontend presented (`SSL_get_certificate`):
         // `SslFacts::local_crt`, set from the resolver's answer to the ClientHello. No sample on a

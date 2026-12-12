@@ -460,9 +460,10 @@ impl TlsCtx {
                 let next = match bind.client_verifier.as_deref() {
                     Some(verifier) => {
                         let presented = v.presented_identity()?;
-                        let (result, codes) = verifier.verify_detailed(&presented);
+                        let (result, codes, root_dn) = verifier.verify_detailed(&presented);
                         self.tls_info.peer_verify_codes = codes;
                         self.tls_info.peer_verify = codes.to_verify_result();
+                        self.tls_info.client_root_dn = root_dn;
                         let owned = result.map(rustls24::crypto::VerifiedIdentity::into_owned);
                         v.continue_with(owned, &mut self.tx)?
                     }

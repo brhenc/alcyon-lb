@@ -24,6 +24,9 @@ pub struct RustlsTlsInfo {
     /// The DER of the certificate the client presented (its CN feeds the `cert-cn` PROXY v2
     /// sub-TLV). `None` when the client sent no certificate.
     pub client_cert: Option<Vec<u8>>,
+    /// The DER of the subject DN of the root CA the client certificate chain verified to
+    /// (`ssl_c_r_dn`). `None` when no client certificate was verified.
+    pub client_root_dn: Option<Vec<u8>>,
     /// The certificate this side presented (server side: the one the resolver picked for the
     /// `ClientHello`), for the `ssl_f_*` fetches. A shared handle: nothing is copied per connection.
     pub local_cert: Option<LocalCert>,
@@ -65,6 +68,7 @@ impl Default for RustlsTlsInfo {
             peer_not_after: None,
             peer_has_cert: false,
             client_cert: None,
+            client_root_dn: None,
             local_cert: None,
             capture: None,
         }
