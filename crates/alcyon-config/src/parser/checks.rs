@@ -1492,6 +1492,9 @@ pub(crate) fn register_checks_from_config(config: &Config) {
             &listen.tcp_checks,
             listen.tcp_check,
             &listen.servers,
+            &listen.server_extras,
+            &config.healthchecks,
+            listen.default_server.as_ref().and_then(|d| d.healthcheck.as_deref()),
         );
         proxy_idx += 1;
     }
@@ -1505,6 +1508,9 @@ pub(crate) fn register_checks_from_config(config: &Config) {
             &backend.tcp_checks,
             backend.tcp_check,
             &backend.servers,
+            &backend.server_extras,
+            &config.healthchecks,
+            backend.default_server.as_ref().and_then(|d| d.healthcheck.as_deref()),
         );
         proxy_idx += 1;
     }
@@ -1581,6 +1587,9 @@ pub(crate) fn register_section_checks(
     tcp_checks: &[TcpCheckAction],
     tcp_check: bool,
     servers: &[Server],
+    extras: &crate::ast::server::ServerExtras,
+    healthchecks: &[crate::ast::HealthcheckSection],
+    default_healthcheck: Option<&str>,
 ) {
     // The servers of a section mostly resolve to the same check (the server's `port` is
     // folded in, so not always): they share the previous one's when it is equal.
@@ -1589,14 +1598,34 @@ pub(crate) fn register_section_checks(
         if !server.check {
             continue;
         }
-        let resolved = resolve_section_check_parts(
-            httpchk,
-            proto_check,
-            http_checks,
-            tcp_checks,
-            tcp_check,
-            server,
-        );
+        // A server with a named healthcheck resolves against the section's check parts,
+        // not the backend's (`srv_parse_healthcheck`); the rest resolve against the
+        // section's own template.
+        let own = extras
+            .healthcheck
+            .iter()
+            .find(|(i, _)| *i == server_idx as u32)
+            .map(|(_, h)| h.as_ref());
+        let name = own.or(default_healthcheck);
+        let named = name.and_then(|n| healthchecks.iter().find(|h| h.name == n));
+        let resolved = match named {
+            Some(hc) => resolve_section_check_parts(
+                hc.httpchk.as_ref(),
+                hc.proto_check.as_ref(),
+                &hc.http_checks,
+                &hc.tcp_checks,
+                hc.tcp_check,
+                server,
+            ),
+            None => resolve_section_check_parts(
+                httpchk,
+                proto_check,
+                http_checks,
+                tcp_checks,
+                tcp_check,
+                server,
+            ),
+        };
 
         let resolved = match shared.take() {
             Some(prev) if *prev == resolved => prev,

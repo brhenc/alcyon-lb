@@ -125,6 +125,7 @@ mod stats_file;
 mod source_addr;
 mod check_reply_buffer_bound;
 mod check_rules;
+mod healthcheck_section;
 mod tcp_check_send_lf;
 mod check_port;
 mod check_send_proxy;

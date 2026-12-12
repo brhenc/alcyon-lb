@@ -598,3 +598,16 @@ mod tests {
     }
 }
 
+/// A healthcheck section holds the same check-mode and http-check/tcp-check rule fields a backend already uses.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HealthcheckSection {
+    pub name: String,
+    /// The line of the `healthcheck <name>` line.
+    pub line: u32,
+    pub httpchk: Option<HttpChkConfig>,
+    pub proto_check: Option<ProtoCheckConfig>,
+    pub http_checks: Vec<HttpCheckAction>,
+    pub tcp_checks: Vec<TcpCheckAction>,
+    pub tcp_check: bool,
+}
+
