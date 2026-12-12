@@ -22,7 +22,9 @@ fn hash_options_are_read_in_listen_and_inherited_from_defaults() {
             avalanche: true,
         })
     );
-    assert_eq!(cfg.backends[0].hash_preserve_affinity, Some(HashPreserveAffinity::MaxConn));
+    // HAProxy does not inherit `hash-preserve-affinity` from defaults (it is not part of
+    // the defaults-copy list), so the backend sees `None`.
+    assert_eq!(cfg.backends[0].hash_preserve_affinity, None);
     assert_eq!(
         cfg.listens[0].hash_type,
         Some(HashType {

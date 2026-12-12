@@ -19693,8 +19693,7 @@ impl EngineDispatcher<'_> {
         // Only a server with a `maxconn` is counted here; the others are counted once their
         // connection is in use, below (T224). `counted`: the slot is counted already.
         let be = &proxies[be_idx];
-        let mut pick = || be.pick_and_take(false, || be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap));
-        let mut full;
+        let mut full = false;
         let mut cookie_server = cookie_server;
         // `option prefer-last-server` (and a `401` with `www-authenticate: NTLM|Negotiate`):
         // prefer the session's own server connection over the balancer, even when that server
@@ -19751,11 +19750,35 @@ impl EngineDispatcher<'_> {
             // here, not one read again later.
             let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
             let mut tries = 0..3;
+            let mut queued_srv = None;
+            let mut t = None;
             loop {
-                let t = pick();
-                full = t.is_none() && be.all_servers_full();
-                if t.is_some() || full || tries.next().is_none() || !limited() { break t; }
+                let picked = be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap);
+                let t_take = match picked {
+                    Some((Some(i), addr)) => be.take_server_slot(i, false).map(|counted| ((Some(i), addr), counted)),
+                    Some((None, addr)) => Some(((None, addr), false)),
+                    None => None,
+                };
+                if t_take.is_none() {
+                    if let Some((Some(i), _)) = picked {
+                        let mq = be.srv_set().maxqueue_at(i);
+                        let ql = be.srv_set().queue_len(i);
+                        if mq == 0 || ql < mq {
+                            // The picked server is at its `maxconn` but its queue has room:
+                            // the request waits in that server's queue (`pendconn_add` with
+                            // the server set, `assign_server_and_queue`).
+                            queued_srv = Some(i);
+                            break;
+                        }
+                    }
+                }
+                full = t_take.is_none() && be.all_servers_full();
+                if t_take.is_some() || full || tries.next().is_none() || !limited() { t = t_take; break; }
             }
+            if let Some(i) = queued_srv {
+                return Self::wait_in_queue(entry, proxies, now, be_idx, Some(i), step_emit);
+            }
+            t
         };
 
         // The server persistence named is at its `maxconn` and the other entries fill its
@@ -19781,7 +19804,7 @@ impl EngineDispatcher<'_> {
                         let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
                         let mut tries = 0..3;
                         loop {
-                            target = pick();
+                            target = be.pick_and_take(false, || be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap));
                             full = target.is_none() && be.all_servers_full();
                             if target.is_some() || full || tries.next().is_none() || !limited() { break; }
                         }

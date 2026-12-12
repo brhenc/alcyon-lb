@@ -514,6 +514,10 @@ pub enum HashPreserveAffinity {
     /// Preserve affinity until the hashed server reaches `maxconn`, then
     /// move on to the next server on the ring.
     MaxConn,
+    /// Preserve affinity while the hashed server has room in its `maxconn` or in
+    /// its per-server queue (`maxqueue`); move on to the next server on the ring
+    /// only once both are full.
+    MaxQueue,
 }
 
 /// Dynamic backend switching rule.

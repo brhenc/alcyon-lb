@@ -288,6 +288,71 @@ backend test_be
     assert_eq!(target, proxy.srv_set().addr_at(other_idx), "hash-preserve-affinity maxconn must skip a full natural target");
 }
 
+/// `hash-preserve-affinity maxqueue` skips a server whose share of the backend's current
+/// connections is full under `hash-balance-factor`, matching `chash_server_is_eligible`.
+#[test]
+fn test_hash_preserve_affinity_maxqueue_skips_over_balance_factor() {
+    let cfg = "
+backend test_be
+    mode http
+    balance uri
+    hash-type consistent
+    hash-preserve-affinity maxqueue
+    hash-balance-factor 101
+    server s1 127.0.0.1:8001 maxconn 1 maxqueue 1
+    server s2 127.0.0.1:8002 maxconn 1 maxqueue 1
+";
+    let eng = get_proxy(cfg);
+    let proxy = &eng.proxies[0];
+    for i in 0..proxy.srv_set().len() {
+        proxy.srv_set().status_cell(i).expect("status").store(check::ServerStatus::Up as u8, Ordering::Relaxed);
+    }
+
+    let uri = "/test-url";
+    let mut cache = lb::LbSnapCache::new();
+    let natural = proxy.select_server_with_key(None, Some(uri), &mut cache).unwrap();
+    let natural_idx = proxy.srv_set().slot_of_addr(natural).unwrap();
+
+    // One connection served on the backend with factor 101: each server gets 1 slot, so a
+    // server at 1 connection is over its share and skipped.
+    proxy.counters().be_streams.store(1, Ordering::Relaxed);
+    proxy.srv_set().actconn_cell(natural_idx).expect("actconn").store(1, Ordering::Relaxed);
+    let other_idx = 1 - natural_idx;
+    let target = proxy.select_server_with_key(None, Some(uri), &mut cache).unwrap();
+    assert_eq!(target, proxy.srv_set().addr_at(other_idx), "hash-preserve-affinity maxqueue must skip a server over its balance-factor share");
+}
+
+/// `hash-preserve-affinity maxqueue` skips a DOWN server even when it has room in its
+/// queue: the ring walk is gated on the server being UP first.
+#[test]
+fn test_hash_preserve_affinity_maxqueue_skips_down_server() {
+    let cfg = "
+backend test_be
+    mode http
+    balance uri
+    hash-type consistent
+    hash-preserve-affinity maxqueue
+    server s1 127.0.0.1:8001 maxconn 1 maxqueue 1
+    server s2 127.0.0.1:8002 maxconn 1 maxqueue 1
+";
+    let eng = get_proxy(cfg);
+    let proxy = &eng.proxies[0];
+    for i in 0..proxy.srv_set().len() {
+        proxy.srv_set().status_cell(i).expect("status").store(check::ServerStatus::Up as u8, Ordering::Relaxed);
+    }
+
+    let uri = "/test-url";
+    let mut cache = lb::LbSnapCache::new();
+    let natural = proxy.select_server_with_key(None, Some(uri), &mut cache).unwrap();
+    let natural_idx = proxy.srv_set().slot_of_addr(natural).unwrap();
+
+    // Take the natural target down and confirm the ring moves to the other server.
+    proxy.srv_set().status_cell(natural_idx).expect("status").store(check::ServerStatus::Down as u8, Ordering::Relaxed);
+    let other_idx = 1 - natural_idx;
+    let target = proxy.select_server_with_key(None, Some(uri), &mut cache).unwrap();
+    assert_eq!(target, proxy.srv_set().addr_at(other_idx), "hash-preserve-affinity maxqueue must skip a down natural target");
+}
+
 fn all_up(proxy: &engine::Proxy) {
     for i in 0..proxy.srv_set().len() {
         proxy.srv_set().status_cell(i).expect("status").store(check::ServerStatus::Up as u8, Ordering::Relaxed);
