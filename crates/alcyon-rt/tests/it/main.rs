@@ -375,6 +375,7 @@ mod live_migration;
 mod load_balancing;
 mod log_encodings;
 mod log_filtering;
+mod log_backend_target;
 mod log_forward;
 mod log_format_sd;
 mod log_format_trailing_blank;

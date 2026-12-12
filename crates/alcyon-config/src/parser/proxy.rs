@@ -514,7 +514,13 @@ pub(crate) fn parse_listen_directive(
     prefix: &str,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
-        "mode" => parse_mode(&mut proxy.mode, tokens, kw),
+        "mode" => parse_mode(&mut proxy.mode, tokens, kw).and_then(|()| {
+            if proxy.mode == Mode::Log {
+                Err(ConfigError::new(kw.line, kw.col, "mode syslog is only applicable on proxies with backend capability.".to_string()))
+            } else {
+                Ok(())
+            }
+        }),
         "description" => {
             proxy.description = Some(super::global::parse_description(tokens, kw)?);
             Ok(())
@@ -805,7 +811,13 @@ pub(crate) fn parse_frontend_directive(
         "http-after-response" => {
             in_section(parse_http_after_res_rule(&mut fe.http_after_res_rules, tokens, kw), "frontend", &fe.name)
         }
-        "mode" => parse_mode(&mut fe.mode, tokens, kw),
+        "mode" => parse_mode(&mut fe.mode, tokens, kw).and_then(|()| {
+            if fe.mode == Mode::Log {
+                Err(ConfigError::new(kw.line, kw.col, "mode syslog is only applicable on proxies with backend capability.".to_string()))
+            } else {
+                Ok(())
+            }
+        }),
         "description" => {
             fe.description = Some(super::global::parse_description(tokens, kw)?);
             Ok(())
