@@ -198,6 +198,22 @@ pub enum TcpCheckAction {
         line: usize,
     },
     Comment(String),
+    /// `set-var(check.<name>) <expr>`: the expression is evaluated at check time and
+    /// stored in the check's variable map.
+    SetVar {
+        var_name: String,
+        expr: String,
+    },
+    /// `set-var-fmt(check.<name>) <fmt>`: the log-format is rendered at check time and
+    /// stored in the check's variable map.
+    SetVarFmt {
+        var_name: String,
+        fmt: String,
+    },
+    /// `unset-var(check.<name>)`: the variable is removed from the check's variable map.
+    UnsetVar {
+        var_name: String,
+    },
 }
 
 /// Pattern to expect in a `tcp-check expect` rule.
@@ -423,6 +439,22 @@ pub enum ResolvedTcpStep {
         on_error: Option<String>,
     },
     Comment(String),
+    /// `set-var(check.<name>) <expr>`: evaluated at check time, stored in the check's
+    /// variable map.
+    SetVar {
+        var_name: String,
+        expr: String,
+    },
+    /// `set-var-fmt(check.<name>) <fmt>`: the log-format is rendered at check time and
+    /// stored in the check's variable map.
+    SetVarFmt {
+        var_name: String,
+        fmt: String,
+    },
+    /// `unset-var(check.<name>)`: the variable is removed from the check's variable map.
+    UnsetVar {
+        var_name: String,
+    },
 }
 
 /// Pattern to match against TCP received data in a TCP health check.

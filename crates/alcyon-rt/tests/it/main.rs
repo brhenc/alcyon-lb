@@ -133,6 +133,7 @@ mod source_addr;
 mod check_reply_buffer_bound;
 mod check_rules;
 mod tcp_check_send_lf;
+mod tcp_check_set_var;
 mod check_port;
 mod check_send_proxy;
 mod check_proxy_header;

@@ -2870,7 +2870,11 @@ fn tcp_expect_head(steps: &[ResolvedTcpStep], idx: usize) -> usize {
     for j in (0..idx).rev() {
         match &steps[j] {
             ResolvedTcpStep::Expect { negate: true, .. } => head = j,
-            ResolvedTcpStep::Expect { .. } | ResolvedTcpStep::Comment(_) => {}
+            ResolvedTcpStep::Expect { .. }
+            | ResolvedTcpStep::Comment(_)
+            | ResolvedTcpStep::SetVar { .. }
+            | ResolvedTcpStep::SetVarFmt { .. }
+            | ResolvedTcpStep::UnsetVar { .. } => {}
             _ => break,
         }
     }
@@ -3096,7 +3100,12 @@ fn progress_tcp_check(
                 }
 
                 // If connecting a new connection mid-check:
+                // `HAProxy` keeps the preset variables across the connect (they live on the
+                // check's ruleset, not the connection), so carry them across the buffer
+                // release.
+                let saved_vars = std::mem::take(&mut check.run.vars);
                 cleanup_check_socket(check, fdtab, poller);
+                check.run.vars = saved_vars;
                 check.in_progress = true;
                 let timeout_ms =
                     u32::try_from(check.config.timeout.as_millis()).unwrap_or(u32::MAX);
@@ -3454,6 +3463,37 @@ fn progress_tcp_check(
                     });
                 }
             }
+            ResolvedTcpStep::SetVar { var_name, expr } => {
+                if let Some(px) = proxies.get(check.proxy()) {
+                    let val = with_check_ctx(check, px, proxies, &check.run.vars, None, |_, ctx| {
+                        alcyon_sample::Expr::cached(expr)
+                            .ok()
+                            .and_then(|e| e.eval_sample(crate::engine::sample_registry(), ctx))
+                    });
+                    // An expression that gives no sample leaves the variable as it was.
+                    if let Some(v) = val {
+                        alcyon_sample::vars::set_in(&mut check.run.vars, var_name, alcyon_sample::vars::In::Owned(v));
+                    }
+                }
+                step_idx += 1;
+            }
+            ResolvedTcpStep::SetVarFmt { var_name, fmt } => {
+                if let Some(px) = proxies.get(check.proxy()) {
+                    if let Some(lf) = LogFormat::compile(fmt, crate::engine::sample_registry()).ok() {
+                        let mut rendered = String::new();
+                        with_check_ctx(check, px, proxies, &check.run.vars, None, |data, ctx| {
+                            lf.render_value_into(&mut rendered, data, crate::engine::sample_registry(), ctx);
+                        });
+                        let v = alcyon_sample::Sample::Str(rendered);
+                        alcyon_sample::vars::set_in(&mut check.run.vars, var_name, alcyon_sample::vars::In::Owned(v));
+                    }
+                }
+                step_idx += 1;
+            }
+            ResolvedTcpStep::UnsetVar { var_name } => {
+                check.run.vars.remove(var_name);
+                step_idx += 1;
+            }
             ResolvedTcpStep::Comment(_) => {
                 step_idx += 1;
             }
@@ -3473,7 +3513,15 @@ fn progress_tcp_check(
     let last = steps
         .iter()
         .rev()
-        .find(|s| !matches!(s, ResolvedTcpStep::Comment(_)))
+        .find(|s| {
+            !matches!(
+                s,
+                ResolvedTcpStep::Comment(_)
+                    | ResolvedTcpStep::SetVar { .. }
+                    | ResolvedTcpStep::SetVarFmt { .. }
+                    | ResolvedTcpStep::UnsetVar { .. }
+            )
+        })
         .expect("the parser always holds the implicit connect");
     let last_code = match last {
         ResolvedTcpStep::Expect { status_code: Some(e), .. } => tcp_status_code(check, proxies, e),
