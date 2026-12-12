@@ -1312,6 +1312,29 @@ impl TrackedSc {
         matches!(self.high, HighSc::Boxed(_))
     }
 
+    /// Calls `f(slot, &(table, key))` for every slot that holds one, in slot order. The request
+    /// path's walk: a plain loop over the inline slots and one match, cheaper than `iter`'s chain.
+    #[inline]
+    pub fn for_each(&self, mut f: impl FnMut(usize, &(usize, StickKey))) {
+        if let Some(v) = &self.inline[0] {
+            f(0, v);
+        }
+        if let Some(v) = &self.inline[1] {
+            f(1, v);
+        }
+        match &self.high {
+            HighSc::Empty => {}
+            HighSc::Slot2(v) => f(2, v),
+            HighSc::Boxed(b) => {
+                for (i, s) in b.iter().enumerate() {
+                    if let Some(v) = s {
+                        f(i + 2, v);
+                    }
+                }
+            }
+        }
+    }
+
     /// `(slot, &(table, key))` for every slot that holds one, in slot order.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (usize, &(usize, StickKey))> {

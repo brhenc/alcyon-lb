@@ -18620,16 +18620,16 @@ impl EngineDispatcher<'_> {
             entry.sess.stick_acct_in += din;
             entry.sess.stick_out_pending = 0;
             // The common case (nothing tracked, or slots 0..3 only) is a plain inline loop;
-            // the overflow box is only walked when one is allocated.
-            for (slot, (t_idx, key)) in entry.sess.tracked_sc.iter() {
-                if deferred & (1u128 << slot) != 0 { continue; }
+            // the box of slots above 2 is only walked when one is allocated.
+            entry.sess.tracked_sc.for_each(|slot, (t_idx, key)| {
+                if deferred & (1u128 << slot) != 0 { return; }
                 if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
                     let _ = table.update_entry(key, |data| {
                         data.count_request();
                         data.add_bytes(din, dout);
                     });
                 }
-            }
+            });
         }
         let counted = std::cell::Cell::new(0u128);
 
@@ -19572,14 +19572,14 @@ impl EngineDispatcher<'_> {
         // `deny` or `allow` ended the list): it keeps its entry, which counts the request.
         let count_deferred = |sess: &TcpSession| {
             let c = counted.get();
-            for (slot, (t_idx, key)) in sess.tracked_sc.iter() {
-                if deferred & (1u128 << slot) == 0 || c & (1u128 << slot) != 0 { continue; }
-                let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
+            sess.tracked_sc.for_each(|slot, (t_idx, key)| {
+                if deferred & (1u128 << slot) == 0 || c & (1u128 << slot) != 0 { return; }
+                let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { return };
                 let _ = table.update_entry(key, |data| {
                     data.count_request();
                     data.add_bytes(due.0, due.1);
                 });
-            }
+            });
         };
         // The rules edit the HTX alone: the head is written out of it once, at the server send
         // (`encode_if_modified`, X2).
@@ -24102,10 +24102,10 @@ fn eval_after_res_rules<'c>(
 /// source (T139: `canonical_haproxy_35_e2e` relies on the move).
 /// The entries the slots of a connection that did not start track are given back (T624).
 fn untrack_slots(proxies: &crate::table::Table, tracked: &crate::proxy::TrackedSc) {
-    for (_, (t_idx, key)) in tracked.iter() {
-        let Some(t) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
+    tracked.for_each(|_, (t_idx, key)| {
+        let Some(t) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { return };
         let _ = t.update_entry(key, |data| data.untrack());
-    }
+    });
 }
 
 fn track_http_slot(proxies: &crate::table::Table, tracked: &mut crate::proxy::TrackedSc, slot: usize, t_idx: usize, key: StickKey) {
@@ -24142,11 +24142,11 @@ fn sc_gpc_rule(
 
 /// Applies `f` to the entry each stick counter of `sess` tracks.
 fn for_tracked(proxies: &crate::table::Table, sess: &TcpSession, f: impl Fn(&mut alcyon_stick_table::StickEntryData)) {
-    for (_, (t_idx, key)) in sess.tracked_sc.iter() {
+    sess.tracked_sc.for_each(|_, (t_idx, key)| {
         proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
             let _ = table.update_entry(key, |data| f(data));
         });
-    }
+    });
 }
 
 /// The bytes `sess` has exchanged that its tracked entries are not credited yet, in and out:
