@@ -545,6 +545,10 @@ pub struct CliApplet {
     /// A command waiting for the other workers, and what followed it on its line.
     pending: Option<Pending>,
     pending_rest: Option<String>,
+    /// How many commands of the current line are left, this one included: `close_command`
+    /// only marks the connection done for the last one, so a `;`-chained line runs to
+    /// completion (T281).
+    chain_left: usize,
     /// A `show table` being written, a chunk at a time (`pump_table`).
     table_dump: Option<TableDump>,
     /// A `show stat` being written, a buffer at a time (`pump_table`, T572).
@@ -639,6 +643,7 @@ impl CliApplet {
             created: Instant::now(),
             pending: None,
             pending_rest: None,
+            chain_left: 1,
             table_dump: None,
             stat_dump: None,
         }
@@ -740,11 +745,22 @@ impl CliApplet {
             }
             if let Some(rest) = self.pending_rest.take() {
                 self.execute_line(&rest, ctx);
-                if self.pending.is_some() {
+                if self.pending.is_some() || self.table_pending() {
                     return;
                 }
             }
             // Out of `prompt` mode, the line that waited was the connection's only one.
+            if !self.interactive {
+                self.in_buf.clear();
+                return;
+            }
+        }
+        // A streaming dump that just finished: what followed it on the line runs now.
+        if let Some(rest) = self.pending_rest.take() {
+            self.execute_line(&rest, ctx);
+            if self.pending.is_some() || self.table_pending() {
+                return;
+            }
             if !self.interactive {
                 self.in_buf.clear();
                 return;
@@ -870,6 +886,7 @@ impl CliApplet {
     fn execute_line(&mut self, line: &str, ctx: &mut AppletContext) {
         let sub_commands = split_commands(line);
         for (i, raw_cmd) in sub_commands.iter().enumerate() {
+            self.chain_left = sub_commands.len() - i;
             let cmd = raw_cmd.trim();
             if cmd.is_empty() {
                 if self.interactive {
@@ -884,6 +901,11 @@ impl CliApplet {
             crate::watchdog::progress();
             if self.pending.is_some() {
                 // The rest of the line runs once this command is answered.
+                self.pending_rest = Some(sub_commands[i + 1..].join(";")).filter(|r| !r.is_empty());
+                return;
+            }
+            if self.table_pending() {
+                // A streaming `show stat` / `show table`: the rest of the line waits for it.
                 self.pending_rest = Some(sub_commands[i + 1..].join(";")).filter(|r| !r.is_empty());
                 return;
             }
@@ -2257,7 +2279,9 @@ impl CliApplet {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
             self.out_buf.push(b'\n');
-            self.is_done = true;
+            if self.chain_left <= 1 {
+                self.is_done = true;
+            }
         }
     }
 
@@ -3909,12 +3933,16 @@ impl CliApplet {
     }
 
     /// Close the command's output: the interactive prompt, or the end of the connection.
+    /// A command that is not the last on its line (a `;`-chained command) only closes its
+    /// own output; the connection closes when the last command of the line does.
     fn close_command(&mut self) {
         if self.interactive {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
             self.out_buf.push(b'\n');
-            self.is_done = true;
+            if self.chain_left <= 1 {
+                self.is_done = true;
+            }
         }
     }
 
