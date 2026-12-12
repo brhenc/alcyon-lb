@@ -376,6 +376,9 @@ fn runtime_listen_rows() {
 /// Alcyon with the task's message (measured below), while `HAProxy` accepts every form —
 /// its `log-forward bind` goes through the same `str2listener` — so the test asserts each
 /// binary's measured behaviour.
+///
+/// Updated: TCP lists and port ranges are no longer refused (the standard bind parser
+/// expands them); only a UNIX address list is still refused in Alcyon.
 #[test]
 fn log_forward_lists_and_ranges() {
     let oracle = std::env::var("T281_ORACLE").is_ok();
@@ -410,15 +413,17 @@ fn log_forward_lists_and_ranges() {
         let rc = out.status.code();
         if oracle {
             assert_eq!(rc, Some(0), "HAProxy accepts it: {bind:?}: stderr={err:?}");
-        } else {
+        } else if bind.contains("unix@") {
             let want = format!(
-                "'bind {}' in section 'log-forward' : address lists and port ranges are not implemented in Alcyon here.",
+                "'bind {}' in section 'log-forward' : UNIX address lists are not implemented in Alcyon here.",
                 bind.trim_start_matches("bind ")
             );
             assert!(
                 !out.status.success() && err.contains(&want),
                 "log-forward row {bind:?}: rc={rc:?} stderr={err:?}"
             );
+        } else {
+            assert_eq!(rc, Some(0), "Alcyon accepts it: {bind:?}: stderr={err:?}");
         }
     }
 }
