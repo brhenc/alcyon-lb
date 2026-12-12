@@ -4385,6 +4385,14 @@ impl Registry {
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().has_crt)),
         });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_san",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let der = ctx.ssl_fc().client_cert?;
+                alcyon_tls::x509::san_full(der).map(Sample::Str)
+            },
+        });
         // T398: `ssl_f_*`, the certificate the frontend presented (`SSL_get_certificate`):
         // `SslFacts::local_crt`, set from the resolver's answer to the ClientHello. No sample on a
         // plaintext connection. `ssl_c_*` (the peer's) wait for the client-certificate work.
