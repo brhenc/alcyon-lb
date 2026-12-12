@@ -122,6 +122,7 @@ mod server_socks4;
 mod server_cc_tcp_ut;
 mod server_state_log;
 mod stats_file;
+mod cli_dump_stats_file;
 mod source_addr;
 mod check_reply_buffer_bound;
 mod check_rules;
