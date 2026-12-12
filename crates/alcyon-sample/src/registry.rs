@@ -4518,6 +4518,22 @@ impl Registry {
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().used && ctx.ssl_fc().resumed)),
         });
+        // `ssl_fc_has_crt`: no SSL context (plaintext) is no sample, as `HAProxy`'s
+        // `smp_fetch_ssl_fc_has_crt` returns 0; otherwise the client certificate was verified.
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_has_crt",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| {
+                let ssl = ctx.ssl_fc();
+                ssl.used.then(|| Sample::Bool(ssl.has_crt))
+            },
+        });
+        // `ssl_fc_has_sni`: `HAProxy` always answers, `0` on a plaintext connection.
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_has_sni",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().sni.is_some())),
+        });
         self.register_fetch(FetchDesc {
             name: "ssl_c_used",
             out_type: SampleType::Bool,
