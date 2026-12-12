@@ -49,6 +49,8 @@ pub(crate) struct ParsedBindAddr {
     pub addr: SocketAddr,
     pub quic: bool,
     pub unix: Option<std::path::PathBuf>,
+    /// A Linux abstract `AF_UNIX` socket (`abns@` / `abnsz@`); `None` for inet and path binds.
+    pub abstract_bind: Option<crate::ast::AbstractBind>,
     /// End of a `<port>-<end>` element: `Some(end)` listens on `addr.port()..=end`, one
     /// listener per port in increasing order (`create_listeners`, `HAProxy` `src/listener.c`);
     /// `None` for a single port or a unix path.
@@ -112,6 +114,7 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str) -> Res
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
                 quic: false,
                 unix: None,
+                abstract_bind: None,
                 port_end: None,
             });
         }
@@ -147,6 +150,16 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str) -> Res
             token.col,
             "address prefix 'unix@@' is not implemented".to_string(),
         ));
+    }
+
+    // `abns@<name>` / `abnsz@<name>`: a Linux abstract `AF_UNIX` socket. `abns@` binds the
+    // name NUL-padded to the whole `sun_path` (`addrlen = sizeof(sockaddr_un)`), `abnsz@` the
+    // exact-length form (`addrlen = 2 + len`); no file, nothing to unlink or chmod.
+    if let Some(name) = s.strip_prefix("abns@") {
+        return Ok(abstract_bind(name, true, s0, token)?);
+    }
+    if let Some(name) = s.strip_prefix("abnsz@") {
+        return Ok(abstract_bind(name, false, s0, token)?);
     }
 
     if let Some(path) = s.strip_prefix("unix@").or_else(|| s.starts_with('/').then_some(s)) {
@@ -191,11 +204,45 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str) -> Res
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             quic: false,
             unix: Some(std::path::PathBuf::from(path)),
+            abstract_bind: None,
             port_end: None,
         });
     }
 
     parse_bind_inet(s0, token, is_quic_proto)
+}
+
+/// One `abns@`/`abnsz@` element: the name is the whole abstract socket name, no NUL byte,
+/// at most `sizeof(sun_path) - 1` bytes (`str2sa_range` in `HAProxy` `src/tools.c`).
+fn abstract_bind(name: &str, padded: bool, s0: &str, token: &Token) -> Result<ParsedBindAddr, ConfigError> {
+    if name.is_empty() {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("'bind' : empty abstract socket name in '{s0}'"),
+        ));
+    }
+    if name.as_bytes().contains(&0) {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("'bind' : invalid NUL byte in abstract socket name '{s0}'"),
+        ));
+    }
+    if name.len() > 107 {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("'bind' : abstract socket name '{s0}' too long (max 107)"),
+        ));
+    }
+    Ok(ParsedBindAddr {
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        quic: false,
+        unix: None,
+        abstract_bind: Some(crate::ast::AbstractBind { name: name.into(), padded }),
+        port_end: None,
+    })
 }
 
 /// The inet part of one `bind` element: the `quic+`/`quic4@`/`quic6@` prefixes, the
@@ -244,7 +291,7 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
 
     let unsupported_prefixes = [
         "dgram+", "quic4+", "quic6+", "backend@", "ring@",
-        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@",
+        "fd@", "unix@", "uxdg@", "uxst@",
         "mptcp4@", "mptcp6@", "mptcp@", "sockpair@", "rhttp@",
     ];
     for prefix in unsupported_prefixes {
@@ -289,7 +336,7 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
             };
             let ip = parse_ip(ip_str, token.line, token.col)?;
             family_ok(ip, &format!("[{ip_str}]"))?;
-            return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, port_end });
+            return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, abstract_bind: None, port_end });
         }
     }
 
@@ -299,13 +346,14 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
         let (port, port_end) = bind_port_part(port_part, s0, token.line, token.col + colon_pos + 1)?;
         let ip = parse_ip(host_part, token.line, token.col)?;
         family_ok(ip, host_part)?;
-        return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, port_end });
+        return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, abstract_bind: None, port_end });
     }
     if s.is_empty() {
         Ok(ParsedBindAddr {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             quic,
             unix: None,
+            abstract_bind: None,
             port_end: None,
         })
     } else {
@@ -788,7 +836,7 @@ pub(crate) fn parse_check_addr_kw(token: &Token) -> Result<(IpAddr, u16), Config
     let mut s = expanded.as_str();
     // What the prefix forced: datagram (refused below) and the address family an
     // `ipv4@`/`ipv6@` forces (0 when none). `HAProxy`'s `str2sa_range` reads more
-    // prefixes than this, but these are all a check address needs: a unix or abstract
+    // prefixes than this, but these are all a check address needs: a unix or abstract_bind
     // socket (Alcyon cannot run a check against one), a file descriptor and a datagram
     // (never acceptable here), and the family a prefix forces.
     let mut dgram = false;

@@ -1296,7 +1296,7 @@ fn main() {
     let replaced: Vec<u32> = opts.sf_pids.iter().chain(&opts.st_pids).copied().collect();
     // A start that fails after a bind, as HAProxy's `main` ends one (src/haproxy.c:2113-2117,
     // 3779-3780, 3822-3823), but with every socket this process bound closed *before* the
-    // old processes are told to resume (T370): an abstract name is free only once its
+    // old processes are told to resume (T370): an abstract_bind name is free only once its
     // socket is closed, and HAProxy's order (SIGTTIN, then `protocol_unbind_all`) lets the
     // old process's one bind race the exit. The workers are told to abort and joined, so
     // their listeners are gone, then the signal goes out.
@@ -1349,7 +1349,7 @@ fn main() {
                 }
             }
             StatsAddr::Abstract { name: n, padded } => {
-                // An abstract name cannot be shared, so when a process we replace (`-sf`,
+                // An abstract_bind name cannot be shared, so when a process we replace (`-sf`,
                 // `-st`) still holds it, it is told to pause (SIGTTOU: it lets go of its
                 // abstract stats sockets) and the bind is retried, as HAProxy does (T354).
                 let mut paused = false;

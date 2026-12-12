@@ -69,6 +69,7 @@ fn test_sni_multi_cert_dispatch() {
         client_auth: None,
         addr: "127.0.0.1:443".parse().expect("addr"),
         unix: None,
+        abstract_bind: None,
         quic: false,
         ssl: true,
         crt,
