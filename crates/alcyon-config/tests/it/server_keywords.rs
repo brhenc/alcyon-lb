@@ -126,7 +126,9 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     // src/check.c
     ("addr 127.0.0.2", Accepts),
     ("agent-addr 127.0.0.2", Accepts),
-    ("agent-check", Accepts),
+    // `agent-check` alone is refused: HAProxy reports "server s1 does not have agent port."
+    // (it is accepted only together with `agent-port`, see the server_agent_check rows).
+    ("agent-check", Refuses),
     ("agent-inter 5s", Accepts),
     ("agent-port 9000", Accepts),
     ("agent-send foo", Accepts),
@@ -226,11 +228,17 @@ fn check(line: &str, expect: Alcyon, outcome: &Result<Config, ConfigError>, plac
              with an error naming '{}'.",
             keyword(line)
         ),
-        (Refuses, Err(e)) => assert!(
-            e.message.contains(&format!("'{}", keyword(line))),
-            "{place} `{line}` was refused, but the error does not name the keyword: {}",
-            e.message
-        ),
+        (Refuses, Err(e)) => {
+            let named = e.message.contains(&format!("'{}", keyword(line)));
+            // The `agent-check` refusal names the missing port, not the keyword (as the
+            // reference binary does: "server s1 does not have agent port.").
+            let agent_port = line == "agent-check" && e.message.contains("agent port");
+            assert!(
+                named || agent_port,
+                "{place} `{line}` was refused, but the error does not name the keyword: {}",
+                e.message
+            );
+        }
     }
 }
 
