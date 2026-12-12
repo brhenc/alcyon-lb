@@ -115,6 +115,11 @@ The first vendor commit is the pristine 0.11.18; each change below is its own co
    only once a frame was acknowledged, so a connection without ACK_FREQUENCY pays two counter
    increments). Test: `crates/alcyon-rt/tests/it/quic_ack_frequency_compliance.rs`
    (quinn-proto's own end-to-end suite is not built here).
+9. `src/connection/streams/state.rs` `queue_max_stream_id` (upstreamable: yes): MAX_STREAMS is
+   announced once more than half of the stream window has been freed, as HAProxy does
+   (`mux_quic.c`, `cl_bidi_r > ms_bidi_rel / 2`), not 1/8. With 100 streams quinn sent an
+   ACK + MAX_STREAMS-only datagram every 13 requests (152 per 2000 at `-c1 -m1`, HAProxy 39):
+   0.057 server datagrams per request. Test: `streams::state::tests::max_streams_waits_for_half_the_window`.
 
 ### Running quinn-proto's own tests
 
