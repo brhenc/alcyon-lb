@@ -66,6 +66,7 @@ version = "0.1.0"
 dependencies = [
  "alcyon-crypt",
  "alcyon-mmsg",
+ "alcyon-proto",
  "alcyon-regex",
  "nix",
  "thiserror 1.0.69",
@@ -132,7 +133,7 @@ dependencies = [
  "rcgen",
  "rustix 0.38.44",
  "rustls 0.23.45",
- "rustls 0.24.0-dev.2",
+ "rustls 0.24.0-dev.3",
  "rustls-pemfile",
  "thiserror 1.0.69",
  "zeroize",
@@ -162,13 +163,14 @@ dependencies = [
  "alcyon-stick-table",
  "alcyon-tls",
  "ctrlc",
+ "libc",
  "memchr",
  "nix",
  "quinn-proto",
  "rcgen",
  "rustix 0.38.44",
  "rustls 0.23.45",
- "rustls 0.24.0-dev.2",
+ "rustls 0.24.0-dev.3",
  "rustls-ring",
  "serde",
  "serde_json",
@@ -229,11 +231,11 @@ dependencies = [
  "rcgen",
  "rustix 0.38.44",
  "rustls 0.23.45",
- "rustls 0.24.0-dev.2",
+ "rustls 0.24.0-dev.3",
  "rustls-pemfile",
  "rustls-ring",
  "rustls-ringalcyon",
- "rustls-webpki 0.104.0-alpha.7",
+ "rustls-webpki 0.104.0-alpha.8",
  "tempfile",
  "tracing",
 ]
@@ -1351,12 +1353,12 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.24.0-dev.2"
+version = "0.24.0-dev.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7d0e095ff3f79172e5985922dbde4cb5bd98eb72518551589688502eab011de"
+checksum = "e7378b5d914866a2f4314e852d1d54293aea3f5781f1191841821c63f7ef6af7"
 dependencies = [
  "rustls-pki-types",
- "rustls-webpki 0.104.0-alpha.7",
+ "rustls-webpki 0.104.0-alpha.8",
  "subtle",
  "zeroize",
 ]
@@ -1372,9 +1374,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-pki-types"
-version = "1.15.1"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f4925028c7eb5d1fcdaf196971378ed9d2c1c4efc7dc5d011256f76c99c0a96"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
 dependencies = [
  "web-time",
  "zeroize",
@@ -1382,12 +1384,12 @@ dependencies = [
 
 [[package]]
 name = "rustls-ring"
-version = "0.24.0-dev.2"
+version = "0.24.0-dev.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58502d620686c88f6c362ae41346c6013ea547bedfdc1e5ceca4d0e70aa956e9"
+checksum = "2bb59cc88a65a3dae4a1b4cbad89a5a83e5bf8f78b0a6c624c51b7cdcaa501e1"
 dependencies = [
  "ring",
- "rustls 0.24.0-dev.2",
+ "rustls 0.24.0-dev.3",
  "rustls-pki-types",
  "subtle",
  "zeroize",
@@ -1395,10 +1397,10 @@ dependencies = [
 
 [[package]]
 name = "rustls-ringalcyon"
-version = "0.24.0-dev.2"
+version = "0.24.0-dev.3"
 dependencies = [
  "ringalcyon",
- "rustls 0.24.0-dev.2",
+ "rustls 0.24.0-dev.3",
  "rustls-pki-types",
  "subtle",
  "zeroize",
@@ -1417,9 +1419,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.104.0-alpha.7"
+version = "0.104.0-alpha.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bea702cca24d344fc70973022bf7eb920c224e318466eb49784272337dd24b1a"
+checksum = "e4f05eb03bb89c8b88908947d1add6fbe564e58db7b686dbda59691aaec0e450"
 dependencies = [
  "rustls-pki-types",
  "untrusted",

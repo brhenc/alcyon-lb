@@ -247,7 +247,7 @@ impl BindClientVerifier {
     pub fn verify_detailed<'a>(
         &self,
         identity: &ClientIdentity<'a, '_>,
-    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes) {
+    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes, Option<Vec<u8>>) {
         self.verify_identity_at(identity.identity, identity.now)
     }
 
@@ -289,13 +289,13 @@ impl BindClientVerifier {
         intermediates: &[CertificateDer<'_>],
         state: &VerifyState,
         mut codes: ClientVerifyCodes,
-    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes) {
+    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes, Option<Vec<u8>>) {
         let ok = state.untrusted == UntrustedCheck::Ignored
             || self.check_untrusted_seq(untrusted_issuer_seq(leaf_der, intermediates), &mut codes);
         if ok {
-            return (Ok(VerifiedIdentity::assertion(identity.clone())), codes);
+            return (Ok(VerifiedIdentity::assertion(identity.clone())), codes, None);
         }
-        (Err(CertificateError::UnknownIssuer.into()), codes)
+        (Err(CertificateError::UnknownIssuer.into()), codes, None)
     }
 
     /// On the first non-trust error of a chain with no candidate path to `self.roots`, enforces
@@ -345,11 +345,12 @@ impl BindClientVerifier {
         &self,
         identity: &Identity<'a>,
         now: UnixTime,
-    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes) {
+    ) -> (Result<VerifiedIdentity<'a>, Error>, ClientVerifyCodes, Option<Vec<u8>>) {
         let Identity::X509(certificates) = identity else {
             return (
                 Err(ApiMisuse::UnverifiableCertificateType.into()),
                 ClientVerifyCodes::leaf_err(x509_err::UNSPECIFIED),
+                None,
             );
         };
 
@@ -360,20 +361,20 @@ impl BindClientVerifier {
                 let code = webpki_error_to_x509(&err);
                 let mut codes = ClientVerifyCodes::leaf_err(code);
                 if !self.crt_ignore_err.contains(code) {
-                    return (Err(webpki_error_to_rustls(err)), codes);
+                    return (Err(webpki_error_to_rustls(err)), codes, None);
                 }
                 // Invariant (b): leaf failed to parse before any trust anchor was verified.
                 let seq = untrusted_issuer_seq(leaf_der.as_ref(), &certificates.intermediates);
                 if self.all_ignored(seq) {
-                    return (Ok(VerifiedIdentity::assertion(identity.clone())), codes);
+                    return (Ok(VerifiedIdentity::assertion(identity.clone())), codes, None);
                 }
                 let _ = self.check_untrusted_seq(seq, &mut codes);
-                return (Err(CertificateError::UnknownIssuer.into()), codes);
+                return (Err(CertificateError::UnknownIssuer.into()), codes, None);
             }
         };
 
         let crl_refs: Vec<&CertRevocationList<'_>> = self.crls.iter().collect();
-        let client_eku = ExtendedKeyUsage::client_auth();
+        let client_eku = ExtendedKeyUsage::CLIENT_AUTH;
         let mut state = VerifyState {
             check_time: now,
             shifted_time: false,
@@ -387,29 +388,29 @@ impl BindClientVerifier {
         loop {
             let eku: &dyn ExtendedKeyUsageValidator = if state.allow_any_eku { &AnyEku } else { &client_eku };
             let rev = build_revocation(&crl_refs, state.rev_mode, state.exp_policy);
-            match cert.verify_for_usage(
-                self.all_algs, &self.roots.roots, &certificates.intermediates, state.check_time, eku, rev, None,
-            ) {
+            match webpki::PathBuilder::new(&certificates.intermediates, rev, eku, self.all_algs, &self.roots.roots)
+                .build(&cert, state.check_time) {
                 Ok(path) => {
                     // Invariant (a): webpki verified a chain to a trust anchor in `self.roots`.
+                    let anchor_dn = self.verified_root_dn(leaf_der.as_ref(), &certificates.intermediates);
                     if state.shifted_time {
                         if let Some(err) = self.check_inter_now_validity(&path, now, &mut codes) {
-                            return (Err(err), codes);
+                            return (Err(err), codes, None);
                         }
                     }
-                    return (Ok(VerifiedIdentity::assertion(identity.clone())), codes);
+                    return (Ok(VerifiedIdentity::assertion(identity.clone())), codes, anchor_dn);
                 }
                 Err(err) => {
                     let inters = &certificates.intermediates;
                     if !self.ensure_untrusted_checked(&err, leaf_der.as_ref(), inters, &mut state, &mut codes) {
-                        return (Err(CertificateError::UnknownIssuer.into()), codes);
+                        return (Err(CertificateError::UnknownIssuer.into()), codes, None);
                     }
                     if matches!(err, webpki::Error::UnknownIssuer) {
                         return self.accept_if_untrusted_ignored(identity, leaf_der.as_ref(), inters, &state, codes);
                     }
                     if matches!(err, webpki::Error::InvalidCertValidity) {
                         if let Some(r_err) = self.check_invalid_validity(leaf_der.as_ref(), inters, now, &mut codes) {
-                            return (Err(r_err), codes);
+                            return (Err(r_err), codes, None);
                         }
                         return self.accept_if_untrusted_ignored(identity, leaf_der.as_ref(), inters, &state, codes);
                     }
@@ -418,7 +419,7 @@ impl BindClientVerifier {
                     );
                     codes.record(code, is_leaf);
                     if !self.is_ignored(code, is_leaf) {
-                        return (Err(webpki_error_to_rustls(err)), codes);
+                        return (Err(webpki_error_to_rustls(err)), codes, None);
                     }
                     if state.relax(&err, is_leaf, leaf_der.as_ref(), inters) {
                         continue;
@@ -474,15 +475,8 @@ impl BindClientVerifier {
                 RevMode::Chain => {
                     let ee_rev = build_revocation(crl_refs, RevMode::EndEntity, exp_policy);
                     matches!(
-                        cert.verify_for_usage(
-                            self.all_algs,
-                            &self.roots.roots,
-                            intermediates,
-                            check_time,
-                            eku,
-                            ee_rev,
-                            None,
-                        ),
+                        webpki::PathBuilder::new(intermediates, ee_rev, eku, self.all_algs, &self.roots.roots)
+                            .build(cert, check_time),
                         Err(ref ee_err) if webpki_error_to_x509(ee_err) == code
                     )
                 }
@@ -492,6 +486,38 @@ impl BindClientVerifier {
         }
         let c = classify_webpki_error(effective, leaf_der, check_time);
         (c.verify, c.crt_err != 0)
+    }
+
+    /// The subject DN of the root CA at the top of the verified chain, as HAProxy's
+    /// `ssl_sock_get_verified_chain_root` computes it: walk the chain from the leaf up and
+    /// return the first self-issued certificate (the trust anchor in the common case).
+    fn verified_root_dn(
+        &self,
+        leaf_der: &[u8],
+        intermediates: &[CertificateDer<'_>],
+    ) -> Option<Vec<u8>> {
+        let leaf = crate::x509::Cert::parse(leaf_der)?;
+        if leaf.issuer == leaf.subject {
+            return Some(leaf.subject.to_vec());
+        }
+        let mut current_issuer = leaf.issuer.to_vec();
+        loop {
+            let mut matched = false;
+            for inter in intermediates {
+                let Some(inter_cert) = crate::x509::Cert::parse(inter.as_ref()) else { continue };
+                if inter_cert.subject == current_issuer.as_slice() {
+                    if inter_cert.issuer == inter_cert.subject {
+                        return Some(inter_cert.subject.to_vec());
+                    }
+                    current_issuer = inter_cert.issuer.to_vec();
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Some(current_issuer);
+            }
+        }
     }
 
     /// After `check_time` was shifted to look past an ignored leaf validity error, re-checks `now`
@@ -1159,7 +1185,7 @@ mod tests {
 
     fn check(v: &BindClientVerifier, chain: Vec<CertificateDer<'static>>) -> (Result<(), Error>, ClientVerifyCodes) {
         let id = Identity::from_cert_chain(chain).expect("identity");
-        let (res, codes) = v.verify_identity_at(&id, UnixTime::now());
+        let (res, codes, _root_dn) = v.verify_identity_at(&id, UnixTime::now());
         (res.map(|_| ()), codes)
     }
 
@@ -1355,7 +1381,7 @@ mod tests {
 
         // RawPublicKey is rejected cleanly.
         let rpk = Identity::RawPublicKey(rustls24::pki_types::SubjectPublicKeyInfoDer::from(vec![0u8]));
-        let (res, codes) = v.verify_identity_at(&rpk, now);
+        let (res, codes, _root_dn) = v.verify_identity_at(&rpk, now);
         assert!(res.is_err());
         assert_eq!(codes, ClientVerifyCodes::leaf_err(x509_err::UNSPECIFIED));
 
@@ -1463,7 +1489,7 @@ mod tests {
         let roots = crate::config::load_ca_file(&fx.join("ca-auth.crt")).expect("ca-auth.crt is v3");
         let prov = provider::of(TlsCryptoProvider::Ring, true, true);
         let v = BindClientVerifier::new(Arc::new(roots), true, TlsCryptoProvider::Ring, &prov);
-        let (chain, _key) = crate::config::load_cert_file(&fx.join("client1.pem")).expect("load client1");
+        let (chain, _key) = crate::config::load_cert_file(&fx.join("client1.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("load client1");
         let (res, codes) = check(&v, chain);
         assert!(matches!(res, Err(Error::InvalidCertificate(CertificateError::Other(_)))), "{res:?}");
         assert_eq!(codes, ClientVerifyCodes { verify: 1, crt_err: 1, ca_err: 0 });
@@ -1586,11 +1612,11 @@ mod tests {
             TlsCryptoProvider::Ring,
             &prov,
         );
-        let (ok_chain, _) = crate::config::load_cert_file(&fx.join("crl-direct-ok.pem")).expect("ok");
+        let (ok_chain, _) = crate::config::load_cert_file(&fx.join("crl-direct-ok.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("ok");
         let (res, codes) = check(&v_exp_crl, ok_chain);
         assert!(res.is_ok(), "ignored expired CRL must allow valid leaf: {res:?}");
         assert_eq!(codes, ClientVerifyCodes { verify: 12, crt_err: 12, ca_err: 0 });
-        let (rev_chain, _) = crate::config::load_cert_file(&fx.join("crl-direct-revoked.pem")).expect("rev");
+        let (rev_chain, _) = crate::config::load_cert_file(&fx.join("crl-direct-revoked.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("rev");
         let (res, codes) = check(&v_exp_crl, rev_chain);
         assert!(matches!(res, Err(Error::InvalidCertificate(CertificateError::Revoked))), "{res:?}");
         assert_eq!(codes, ClientVerifyCodes { verify: 23, crt_err: 12, ca_err: 0 });
@@ -1616,7 +1642,7 @@ mod tests {
             TlsCryptoProvider::Ring,
             &prov,
         );
-        let (mut rev_leaf, _) = crate::config::load_cert_file(&fx.join("crl-leaf-revoked.pem")).expect("lr");
+        let (mut rev_leaf, _) = crate::config::load_cert_file(&fx.join("crl-leaf-revoked.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("lr");
         let inter1_pem = std::fs::read(fx.join("crl-inter1.crt")).expect("i1");
         let mut rdr = std::io::BufReader::new(inter1_pem.as_slice());
         for item in rustls_pemfile::read_all(&mut rdr) {
@@ -1650,7 +1676,7 @@ mod tests {
         };
 
         // Load untrusted disjoint-expired leaf (2024) + untrusted self-signed inter (2010..2011).
-        let (mut evil_chain, _) = crate::config::load_cert_file(&fx.join("crl-evil-leaf.pem")).expect("evil leaf");
+        let (mut evil_chain, _) = crate::config::load_cert_file(&fx.join("crl-evil-leaf.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("evil leaf");
         let inter_pem = std::fs::read(fx.join("crl-evil-inter.crt")).expect("evil inter");
         for item in rustls_pemfile::read_all(&mut std::io::BufReader::new(inter_pem.as_slice())) {
             if let Ok(rustls_pemfile::Item::X509Certificate(c)) = item {
@@ -1677,7 +1703,7 @@ mod tests {
 
         // 3. Leaf parse error (`UnsupportedCertVersion` = 1) with ONLY code 1 ignored (NOT 20)
         //    must reject with UnknownIssuer; with `all` (includes 20) it returns Ok with err=1.
-        let (v1_chain, _) = crate::config::load_cert_file(&fx.join("client1.pem")).expect("v1");
+        let (v1_chain, _) = crate::config::load_cert_file(&fx.join("client1.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("v1");
         let mut mask_unspec = X509ErrMask::EMPTY;
         mask_unspec.insert(1);
         let (res, codes) = check(&make_v(mask_unspec, X509ErrMask::EMPTY), v1_chain.clone());
@@ -1693,7 +1719,7 @@ mod tests {
 
         // 4. Untrusted self-signed cert with notBefore > notAfter under exp_both -> UnknownIssuer (18);
         //    under crt-ignore-err 18 only -> Expired (14); under all -> Ok with crt_err=18.
-        let (inv_chain, _) = crate::config::load_cert_file(&fx.join("crl-evil-inverted.pem")).expect("inv");
+        let (inv_chain, _) = crate::config::load_cert_file(&fx.join("crl-evil-inverted.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("inv");
         let (res, codes) = check(&make_v(mask_exp, mask_exp), inv_chain.clone());
         assert!(matches!(res, Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))), "{res:?}");
         assert_eq!(codes, ClientVerifyCodes { verify: 18, crt_err: 18, ca_err: 0 });
@@ -1808,7 +1834,7 @@ mod tests {
         // v1 leaf parse error with crt 1,20 (missing 21) must still reject with UnknownIssuer;
         // plus `has_candidate_trust_path` edge-case coverage.
         let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alcyon-rt/tests/data/client_auth");
-        let (v1_chain, _) = crate::config::load_cert_file(&fx.join("client1.pem")).expect("v1");
+        let (v1_chain, _) = crate::config::load_cert_file(&fx.join("client1.pem"), &alcyon_config::SslExtraFiles::all(), false).expect("v1");
         let v_1_20 = make_verifier_with_masks(&ca, &[1, 20], &[]);
         let (res, codes) = check(&v_1_20, v1_chain);
         assert!(matches!(res, Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))), "{res:?}");

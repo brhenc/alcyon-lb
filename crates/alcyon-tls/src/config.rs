@@ -5,6 +5,62 @@
 
 use rustls24::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
+/// What `show ssl cert <file>` prints for one certificate file: the certificates the bind
+/// loaded (the leaf first, then the chain, after `issuers-chain-path` completion), and the
+/// path of the issuer file that supplied the chain when it came from `issuers-chain-path`.
+/// `show ssl cert` shows what is in memory, so the DER is kept here rather than re-read from
+/// disk. Populated once, at load, in [`BindPlan::of`]; a file used by several binds is
+/// registered once, because the map is keyed by path.
+#[derive(Clone, Debug)]
+pub struct CertFile {
+    pub certs: Vec<CertificateDer<'static>>,
+    /// The issuer file that completed the chain (`issuers-chain-path`), when the chain came
+    /// from one. `None` for a PEM that carries its own chain or has none.
+    pub chain_path: Option<std::path::PathBuf>,
+}
+
+static CERT_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CertFile>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Record a certificate file and the certificates it holds, as loaded for a bind. Called once
+/// per distinct bind; the value is cloned so the registry owns its copy and can outlive the
+/// bind's `BindPlan`.
+pub fn register_cert_file(path: std::path::PathBuf, certs: Vec<CertificateDer<'static>>, chain_path: Option<std::path::PathBuf>) {
+    CERT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path, CertFile { certs, chain_path });
+}
+
+/// The names of every certificate file loaded by a bind, sorted, as `show ssl cert` lists them.
+pub fn cert_file_names() -> Vec<std::path::PathBuf> {
+    CERT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// The in-memory DER of every certificate in the named file, `None` when no bind loaded it.
+pub fn cert_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'static>>> {
+    CERT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+        .map(|c| c.certs.clone())
+}
+
+/// The issuer file that completed the chain of the named file, when it came from
+/// `issuers-chain-path`. `None` when the PEM carried its own chain or no chain at all.
+pub fn cert_file_chain_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    CERT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+        .and_then(|c| c.chain_path.clone())
+}
+
 /// Sessions a server keeps for resumption by session ID: `HAProxy`'s default
 /// `tune.ssl.cachesize`.
 pub(crate) const SESSION_CACHE_SIZE: usize = 20000;
@@ -100,8 +156,17 @@ pub struct BackendTlsOptions {
     pub min_ver: Option<alcyon_config::TlsVersion>,
     /// `ssl-max-ver`.
     pub max_ver: Option<alcyon_config::TlsVersion>,
+    /// `ssl-load-extra-files` (global): which extra files are looked for when the `crt` PEM
+    /// has no private key. `None` when the global section did not set it.
+    pub ssl_load_extra_files: Option<alcyon_config::SslExtraFiles>,
+    /// `ssl-load-extra-del-ext` (global): remove the `.crt` extension before looking for
+    /// `<crt>.key`. `None` when the global section did not set it.
+    pub ssl_load_extra_del_ext: Option<bool>,
     /// `no-ssl-reuse`: never resume a session.
     pub no_reuse: bool,
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to the backend's TLS:
+    /// the maximum number of bytes of plaintext in one record, 0 for no limit.
+    pub maxrecord: usize,
 }
 
 impl Default for BackendTlsOptions {
@@ -114,7 +179,10 @@ impl Default for BackendTlsOptions {
             alpn: Vec::new(),
             min_ver: None,
             max_ver: None,
+            ssl_load_extra_files: None,
+            ssl_load_extra_del_ext: None,
             no_reuse: false,
+            maxrecord: 0,
         }
     }
 }
@@ -246,6 +314,16 @@ pub(crate) struct BindPlan {
     pub(crate) crt_ignore_err: X509ErrMask,
     pub(crate) ca_ignore_err: X509ErrMask,
     pub(crate) no_ca_names: bool,
+    /// `no-tls-tickets`: issue no TLS 1.2 session tickets (RFC 5077); the session cache is
+    /// kept either way, so session-ID resumption still works.
+    pub(crate) tls_tickets: bool,
+    /// The maximum number of bytes of plaintext in one record (0 for no limit), from the global
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
+    pub(crate) maxrecord: usize,
+    /// `tune.ssl.cachesize`: the session-ID cache's capacity; 0 turns it off.
+    pub(crate) session_cache_size: usize,
+    /// `tune.ssl.lifetime`: how long a session (or ticket) can be resumed, in seconds.
+    pub(crate) session_lifetime: u32,
 }
 
 impl BindPlan {
@@ -264,10 +342,14 @@ impl BindPlan {
             crt_ignore_err: X509ErrMask::EMPTY,
             ca_ignore_err: X509ErrMask::EMPTY,
             no_ca_names: false,
+            tls_tickets: true,
+            maxrecord: 0,
+            session_cache_size: SESSION_CACHE_SIZE,
+            session_lifetime: SESSION_LIFETIME,
         }
     }
 
-    pub(crate) fn of(bind: &BindConfig) -> Result<Self, String> {
+    pub(crate) fn of(bind: &BindConfig, stores: &CrtStoreMap, session_cache_size: usize, session_lifetime: u32) -> Result<Self, String> {
         // Advertise only what the runtime can actually serve.
         //
         // The default offer was `h2, http/1.1`, and curl duly negotiated h2 against
@@ -278,7 +360,10 @@ impl BindPlan {
         //
         // The h2 mux in `alcyon-proto` is wired into the engine, so `h2` is supported
         // alongside `http/1.1` and `http/1.0`.
-        let requested: Vec<String> = if bind.alpn.is_empty() {
+        let requested: Vec<String> = if bind.no_alpn {
+            // `no-alpn`: offer no ALPN at all, even when `alpn` was given.
+            Vec::new()
+        } else if bind.alpn.is_empty() {
             vec!["h2".to_string(), "http/1.1".to_string()]
         } else {
             bind.alpn.clone()
@@ -293,7 +378,7 @@ impl BindPlan {
                 bind.display_addr()
             );
         }
-        if supported.is_empty() {
+        if !bind.no_alpn && supported.is_empty() {
             return Err(format!(
                 "bind {}: none of the requested ALPN protocols ({}) are served by this \
                  build; a client offering only those would have nothing to negotiate",
@@ -301,12 +386,36 @@ impl BindPlan {
                 unsupported.join(", ")
             ));
         }
+        // The `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings, with the
+        // `HAProxy` defaults when the global section did not set them.
+        let extra_files = bind.ssl_load_extra_files.unwrap_or_default();
+        let del_ext = bind.ssl_load_extra_del_ext.unwrap_or(false);
         let mut pairs = Vec::new();
         for crt_path_str in &bind.crt {
-            pairs.extend(load_certs_from_path(std::path::Path::new(crt_path_str))?);
+            // A `crt-store` entry is looked up by its reference (e.g. `@web/e`). A `crt` path
+            // with no matching store entry falls back to reading the file directly.
+            if let Some(entry) = stores.get(crt_path_str) {
+                pairs.push((entry.0.clone(), entry.1.clone_key(), entry.2.clone()));
+            } else {
+                pairs.extend(load_certs_from_path(std::path::Path::new(crt_path_str), &extra_files, del_ext)?);
+            }
         }
         if pairs.is_empty() {
             return Err("No certificates loaded for bind".to_string());
+        }
+        // Complete the chain from `issuers-chain-path` (only when the PEM carries no chain of
+        // its own) and drop self-issued CAs (`ssl-skip-self-issued-ca`). The issuer directory is
+        // read here, once, and the result is baked into the certificate vectors, so nothing runs
+        // per handshake.
+        let issuer_index = bind.issuers_chain_path.as_deref().map(|p| load_issuer_index(std::path::Path::new(p)));
+        let mut chain_paths: Vec<Option<std::path::PathBuf>> = Vec::new();
+        for (certs, _, _) in &mut pairs {
+            chain_paths.push(finish_chain(certs, &issuer_index, bind.skip_self_issued_ca));
+        }
+        // Record each certificate file and its in-memory DER so `show ssl cert` can show what
+        // is loaded; `HAProxy` shows the in-memory certificate, not a re-read of the file.
+        for ((certs, _, path), chain_path) in pairs.iter().zip(chain_paths) {
+            register_cert_file(path.clone(), certs.clone(), chain_path);
         }
         Ok(Self {
             alpn: supported.iter().map(|s| s.as_bytes().to_vec()).collect(),
@@ -318,6 +427,10 @@ impl BindPlan {
             crt_ignore_err: bind.crt_ignore_err(),
             ca_ignore_err: bind.ca_ignore_err(),
             no_ca_names: bind.no_ca_names(),
+            tls_tickets: bind.tls_tickets.unwrap_or(true),
+            maxrecord: bind.ssl_maxrecord,
+            session_cache_size,
+            session_lifetime,
         })
     }
 
@@ -365,7 +478,7 @@ pub(crate) fn cert_names(certs: &[CertificateDer<'static>]) -> Vec<String> {
 pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     use std::fmt::Write as _;
     let mut k = format!(
-        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}",
         bind.crt,
         bind.alpn,
         bind.quic,
@@ -378,6 +491,8 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
         bind.crt_ignore_err(),
         bind.ca_ignore_err(),
         bind.no_ca_names(),
+        bind.tls_tickets,
+        bind.no_alpn,
     );
     for (tag, opt) in [
         ("ca", bind.ca_file()),
@@ -410,7 +525,11 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     Some(k)
 }
 
-fn load_certs_from_path(path: &std::path::Path) -> Result<Vec<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf)>, String> {
+fn load_certs_from_path(
+    path: &std::path::Path,
+    extra_files: &alcyon_config::SslExtraFiles,
+    del_ext: bool,
+) -> Result<Vec<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf)>, String> {
     let metadata = std::fs::metadata(path).map_err(|e| format!("Failed to read metadata for {}: {}", path.display(), e))?;
     if metadata.is_dir() {
         let mut all = Vec::new();
@@ -419,28 +538,28 @@ fn load_certs_from_path(path: &std::path::Path) -> Result<Vec<(Vec<CertificateDe
             let entry = entry.map_err(|e| format!("Failed to read directory entry in {}: {}", path.display(), e))?;
             let entry_path = entry.path();
             if entry_path.is_file() {
-                let (certs, key) = load_cert_file(&entry_path)?;
+                let (certs, key) = load_cert_file(&entry_path, extra_files, del_ext)?;
                 all.push((certs, key, entry_path));
             }
         }
         Ok(all)
     } else {
-        let (certs, key) = load_cert_file(path)?;
+        let (certs, key) = load_cert_file(path, extra_files, del_ext)?;
         Ok(vec![(certs, key, path.to_path_buf())])
     }
 }
 
-/// Loads certificates and a private key from a PEM file.
+/// Reads a PEM file, returning the certificates it holds and, if one is present, its private key.
 ///
 /// # Errors
-/// Returns an error if the file cannot be opened, PEM parsing fails, or no private key / certificate is found.
-pub fn load_cert_file(path: &std::path::Path) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+/// Returns an error if the file cannot be opened or the PEM cannot be parsed.
+fn load_pem(path: &std::path::Path) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))?;
     let mut reader = std::io::BufReader::new(file);
-    
+
     let mut certs = Vec::new();
     let mut private_key = None;
-    
+
     for item in rustls_pemfile::read_all(&mut reader) {
         let item = item.map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e))?;
         match item {
@@ -451,13 +570,177 @@ pub fn load_cert_file(path: &std::path::Path) -> Result<(Vec<CertificateDer<'sta
             _ => {}
         }
     }
-    
-    let key = private_key.ok_or_else(|| format!("No private key found in {}", path.display()))?;
+
+    Ok((certs, private_key))
+}
+
+/// Loads certificates and a private key from a PEM file.
+///
+/// When the PEM has no private key and `extra_files.key` is set, `HAProxy` looks for it in a
+/// second file next to it, `<path>.key` (with `del_ext`, the `.crt` extension is removed first:
+/// `a.crt` -> `a.key`). The error texts match `HAProxy`'s.
+///
+/// # Errors
+/// Returns an error if the file cannot be opened, PEM parsing fails, or no private key / certificate is found.
+pub fn load_cert_file(
+    path: &std::path::Path,
+    extra_files: &alcyon_config::SslExtraFiles,
+    del_ext: bool,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let (certs, private_key) = load_pem(path)?;
+    // Remove the `.crt` extension first when `ssl-load-extra-del-ext` is set; `HAProxy` only
+    // strips the `.crt` extension (not, e.g., `.pem`). Every extra file is named from this base.
+    let base = if del_ext && path.extension().and_then(|e| e.to_str()).map(|e| e == "crt") == Some(true) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    };
+    let key = match private_key {
+        Some(key) => key,
+        None => {
+            if !extra_files.key {
+                return Err(format!("No Private Key found in '{}'.", base.display()));
+            }
+            let key_path = with_key_ext(&base);
+            if !key_path.exists() {
+                return Err(format!("No Private Key found in '{}'.", key_path.display()));
+            }
+            // `HAProxy` reports the same message whether the file cannot be parsed or contains
+            // no key, so both cases fall through to the same error here.
+            load_pem(&key_path)
+                .ok()
+                .and_then(|(_kcerts, k)| k)
+                .ok_or_else(|| format!("'{}' is present but cannot be read or parsed'.", key_path.display()))?
+        }
+    };
     if certs.is_empty() {
         return Err(format!("No certificates found in {}", path.display()));
     }
-    
+    warn_unloaded_extra_files(&base, extra_files);
+
     Ok((certs, key))
+}
+
+/// `HAProxy` loads `<crt>.sctl` and `<crt>.ocsp` (and, for the OCSP response, `<crt>.issuer`).
+/// Alcyon sends no SCT list and staples no OCSP response, so it says that it leaves such a file
+/// alone rather than skip it silently (`docs/differences.md`).
+fn warn_unloaded_extra_files(base: &std::path::Path, extra_files: &alcyon_config::SslExtraFiles) {
+    for (wanted, ext, what) in [
+        (extra_files.sctl, "sctl", "Signed Certificate Timestamp lists"),
+        (extra_files.ocsp, "ocsp", "OCSP responses"),
+    ] {
+        let mut file = base.as_os_str().to_owned();
+        file.push(".");
+        file.push(ext);
+        let file = std::path::PathBuf::from(file);
+        if wanted && file.exists() {
+            alcyon_config::stderr_line!(
+                "[WARNING]  ({}) : '{}' is present but not loaded: Alcyon does not send {}.",
+                std::process::id(),
+                file.display(),
+                what
+            );
+        }
+    }
+}
+
+/// Reads the certificates and (optionally) the private key out of one PEM file, without
+/// requiring the key to be present. The caller decides where the key comes from.
+fn read_pem_items(
+    path: &std::path::Path,
+) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
+    let data = std::fs::read(path).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))?;
+
+    // `certs` and `private_key` each skip the other kind of block, and each reads to the end of
+    // its input: they get their own reader over the same bytes, or the key after the
+    // certificates is never seen. `private_key` recognizes every PEM key encoding (PKCS#1,
+    // PKCS#8, SEC1) and returns the first one found.
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut data.as_slice())
+        .map(|c| c.map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let private_key = rustls_pemfile::private_key(&mut data.as_slice())
+        .map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e))?;
+
+    Ok((certs, private_key))
+}
+
+/// Loads a `crt-store` entry: a certificate file plus, optionally, a separate key file.
+///
+/// When a separate key file is given, the key is read from it; otherwise the key must be in
+/// the certificate file itself (the normal `crt` case).
+pub(crate) fn load_store_entry(
+    cert_path: &std::path::Path,
+    key_path: Option<&std::path::Path>,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf), std::path::PathBuf> {
+    // The error is the file that could not be used, which is what `HAProxy` names.
+    let (certs, key_in_cert) = read_pem_items(cert_path).map_err(|_| cert_path.to_path_buf())?;
+    if certs.is_empty() {
+        return Err(cert_path.to_path_buf());
+    }
+    let key = match key_path {
+        Some(k) => read_pem_items(k).ok().and_then(|(_, key)| key).ok_or_else(|| k.to_path_buf())?,
+        None => key_in_cert.ok_or_else(|| cert_path.to_path_buf())?,
+    };
+    Ok((certs, key, cert_path.to_path_buf()))
+}
+
+/// A loaded `crt-store`: the reference name (e.g. `@web/e`) mapped to its loaded certificate
+/// chain, private key, and the certificate path (for error messages).
+pub type CrtStoreMap = std::collections::HashMap<
+    String,
+    (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf),
+>;
+
+/// Joins a base directory with a path, the way `HAProxy`'s `path_base` does: an absolute path
+/// is kept as is, a relative one is prefixed with the base.
+fn resolve_path(base: Option<&str>, path: &str) -> std::path::PathBuf {
+    match base {
+        Some(base) if !path.starts_with('/') => std::path::PathBuf::from(base).join(path),
+        _ => std::path::PathBuf::from(path),
+    }
+}
+
+/// Loads every `crt-store` entry once, so a bind's `crt @<store>/<name>` can find the loaded
+/// certificate by its key instead of reading the file again.
+///
+/// Each entry's certificate and key are resolved against the section's `crt-base`/`key-base`
+/// (falling back to the global `crt-base` for the certificate), exactly as `HAProxy` does at
+/// store load.
+///
+/// # Errors
+/// The first entry whose certificate or key cannot be read, as `HAProxy` reports it at the
+/// `load` line (`'<file>' cannot be read or parsed.`), whether or not a bind uses the entry.
+pub fn build_crt_store_map(
+    sections: &[alcyon_config::ast::CrtStoreSection],
+    global: &Option<alcyon_config::ast::GlobalSection>,
+) -> Result<CrtStoreMap, String> {
+    let mut map = std::collections::HashMap::new();
+    for section in sections {
+        let crt_base: Option<&str> = section
+            .crt_base
+            .as_deref()
+            .or_else(|| global.as_ref().and_then(|g| g.crt_base.as_deref()));
+        let key_base: Option<&str> = section.key_base.as_deref();
+        for entry in &section.entries {
+            let crt_path = resolve_path(crt_base, entry.crt.as_str());
+            let key_path = entry.key.as_ref().map(|k| resolve_path(key_base, k.as_str()));
+            // Load each entry once. A broken entry fails the load, as in `HAProxy`, which
+            // loads the store when it parses the `load` line.
+            let t = load_store_entry(&crt_path, key_path.as_deref()).map_err(|bad| {
+                format!("crt-store line {}: '{}' cannot be read or parsed.", entry.line, bad.display())
+            })?;
+            map.insert(entry.store_key.clone(), t);
+        }
+    }
+    Ok(map)
+}
+
+/// Appends the literal `.key` suffix to `path` (as `HAProxy` does with `chunk_strcat(fp, ".key")`).
+fn with_key_ext(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path.file_name().map(|f| f.to_os_string()).unwrap_or_default();
+    let mut key_name = name;
+    key_name.push(".key");
+    path.parent().map(|p| p.join(key_name)).unwrap_or_else(|| std::path::PathBuf::from(".key"))
 }
 
 /// A bounds-checked DER cursor.
@@ -529,7 +812,7 @@ impl<'a> Der<'a> {
 }
 
 /// id-ce-subjectAltName, 2.5.29.17.
-const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+pub(crate) const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 
 /// The DNS names a certificate is valid for, from its subjectAltName extension.
 ///
@@ -651,6 +934,169 @@ pub fn extract_subject_cn(der: &[u8]) -> Option<String> {
         }
     }
     cn
+}
+
+/// id-ce-subjectKeyIdentifier, 2.5.29.14.
+const OID_SUBJECT_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x0e];
+
+/// id-ce-authorityKeyIdentifier, 2.5.29.35.
+const OID_AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x23];
+
+/// The `extnValue` (the OCTET STRING contents) of the extension with the given OID, if present.
+///
+/// The structure is walked (not searched for the OID bytes) for the same reason `extract_dns_sans`
+/// does: the OID could otherwise fall inside a public key or signature and be parsed out of
+/// context.
+fn extract_ext<'a>(der: &'a [u8], oid: &[u8]) -> Option<&'a [u8]> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let mut cert = Der::new(der).child()?;
+    // TBSCertificate ::= SEQUENCE { [0] version, ..., [3] EXPLICIT extensions OPTIONAL }
+    let mut tbs = cert.child()?;
+    let mut extensions = None;
+    while !tbs.is_empty() {
+        let el = tbs.tlv()?;
+        if el.tag == 0xA3 {
+            extensions = Some(Der::new(el.value));
+            break;
+        }
+    }
+    let mut seq = extensions?.child()?; // Extensions ::= SEQUENCE OF Extension
+    while !seq.is_empty() {
+        let Some(ext) = seq.tlv() else { break };
+        let mut ext = Der::new(ext.value);
+        let Some(oid_tlv) = ext.tlv() else { continue };
+        if oid_tlv.tag != 0x06 || oid_tlv.value != oid {
+            continue;
+        }
+        // `critical` is optional and defaults to false: step past it if present.
+        let Some(mut next) = ext.tlv() else { continue };
+        if next.tag == 0x01 { next = ext.tlv()?; }
+        if next.tag != 0x04 { continue; }
+        return Some(next.value);
+    }
+    None
+}
+
+/// The Subject Key Identifier of a certificate (the SKI bytes), if present.
+fn extract_ski(der: &[u8]) -> Option<Vec<u8>> {
+    // SubjectKeyIdentifier ::= OCTET STRING, so the extnValue wraps one more OCTET STRING.
+    let ext = extract_ext(der, OID_SUBJECT_KEY_IDENTIFIER)?;
+    let mut d = Der::new(ext);
+    let Some(el) = d.tlv() else { return None };
+    (el.tag == 0x04).then(|| el.value.to_vec())
+}
+
+/// The Authority Key Identifier of a certificate (its `keyIdentifier` bytes), if present.
+fn extract_aki_keyid(der: &[u8]) -> Option<Vec<u8>> {
+    // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] OCTET STRING, ... }
+    let ext = extract_ext(der, OID_AUTHORITY_KEY_IDENTIFIER)?;
+    let mut seq = Der::new(ext).child()?;
+    let Some(el) = seq.tlv() else { return None };
+    (el.tag == 0x80).then(|| el.value.to_vec())
+}
+
+/// The raw DER of a certificate's subject or issuer `Name`, for byte comparison.
+fn extract_name(der: &[u8], subject: bool) -> Option<Vec<u8>> {
+    let mut cert = Der::new(der).child()?;
+    let mut tbs = cert.child()?;
+    // TBSCertificate fields after the optional [0] version:
+    // 0=serialNumber, 1=signature, 2=issuer, 3=validity, 4=subject.
+    let first_el = tbs.tlv()?;
+    if first_el.tag == 0xA0 {
+        let _serial = tbs.tlv()?; // serialNumber
+    }
+    let _signature = tbs.tlv()?;
+    let name = if subject {
+        let _issuer = tbs.tlv()?;
+        let _validity = tbs.tlv()?;
+        tbs.tlv()? // subject
+    } else {
+        tbs.tlv()? // issuer
+    };
+    (name.tag == 0x30).then(|| name.value.to_vec())
+}
+
+/// A certificate whose subject is its own issuer (a self-issued root).
+fn is_self_issued(der: &[u8]) -> bool {
+    extract_name(der, true)
+        .zip(extract_name(der, false))
+        .map(|(subject, issuer)| subject == issuer)
+        .unwrap_or(false)
+}
+
+/// An issuer directory loaded once at start: each file's whole chain, indexed by the Subject Key
+/// Identifier of its first certificate, with the file's path.
+struct IssuerIndex {
+    by_ski: std::collections::HashMap<Vec<u8>, (Vec<CertificateDer<'static>>, std::path::PathBuf)>,
+}
+
+/// Read the issuer directory: every file's whole chain, indexed by the SKI of its first
+/// certificate. A file without a Subject Key Identifier is skipped with a warning, as `HAProxy`
+/// does, and does not complete any chain.
+fn load_issuer_index(path: &std::path::Path) -> IssuerIndex {
+    let mut by_ski = std::collections::HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let entry_path = entry.path();
+            if !entry_path.is_file() { continue; }
+            let Ok(file) = std::fs::File::open(&entry_path) else { continue };
+            let mut reader = std::io::BufReader::new(file);
+            let mut certs = Vec::new();
+            for item in rustls_pemfile::read_all(&mut reader) {
+                if let Ok(rustls_pemfile::Item::X509Certificate(cert)) = item {
+                    certs.push(cert);
+                }
+            }
+            if certs.is_empty() { continue; }
+            match extract_ski(certs[0].as_ref()) {
+                Some(ski) => { by_ski.insert(ski, (certs, entry_path)); }
+                None => alcyon_config::stderr_line!(
+                    "unable to load issuers-chain {} : SubjectKeyIdentifier not found.",
+                    entry_path.display()
+                ),
+            }
+        }
+    }
+    IssuerIndex { by_ski }
+}
+
+/// Complete a single-certificate (leaf-only) chain from the issuer directory, and drop any
+/// self-issued certificates from the chain (never the leaf). Returns the path of the issuer
+/// file that supplied the chain, when the chain came from the issuer directory. Called once at
+/// load time; the result is baked into the certificate vector so nothing runs per handshake.
+fn finish_chain(
+    certs: &mut Vec<CertificateDer<'static>>,
+    index: &Option<IssuerIndex>,
+    skip_self_issued_ca: bool,
+) -> Option<std::path::PathBuf> {
+    let mut chain_path = None;
+    if let Some(index) = index {
+        if certs.len() == 1 {
+            let leaf = &certs[0];
+            if let Some(aki) = extract_aki_keyid(leaf.as_ref()) {
+                if let Some((issuer_chain, path)) = index.by_ski.get(&aki) {
+                    // `X509_check_issued`: the issuer's subject must equal the leaf's issuer.
+                    if let Some(issuer_subject) = extract_name(issuer_chain[0].as_ref(), true) {
+                        if let Some(leaf_issuer) = extract_name(leaf.as_ref(), false) {
+                            if leaf_issuer == issuer_subject {
+                                certs.extend(issuer_chain.iter().cloned());
+                                chain_path = Some(path.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if skip_self_issued_ca && certs.len() > 1 {
+        // Only the chain: `SSL_BUILD_CHAIN_FLAG_NO_ROOT` never drops the certificate itself, so a
+        // self-signed leaf stays.
+        let leaf = certs.remove(0);
+        certs.retain(|c| !is_self_issued(c.as_ref()));
+        certs.insert(0, leaf);
+    }
+    chain_path
 }
 
 #[cfg(test)]

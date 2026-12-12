@@ -2,10 +2,11 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 //! The word after `timeout` (T240 item 2). `parse_timeout_directive` ended in `_ => {}`, so
-//! `timeout bogus 5s` loaded and did nothing, and so did `client-fin`, `server-fin` and
-//! `client-hs`, which HAProxy implements and Alcyon does not. HAProxy's texts are measured
-//! with `haproxy -c` (3.5-dev8), less the `parsing [file:line] :` prefix. Note that
-//! HAProxy lists `handshake` as supported and refuses it all the same.
+//! `timeout bogus 5s` loaded and did nothing. `client-fin` and `server-fin` are now
+//! implemented for `mode tcp`; a section lacking the capability they need keeps them but is
+//! warned, a `mode http` proxy refuses them, and only `client-hs` stays refused. HAProxy's
+//! texts are measured with `haproxy -c` (3.5-dev8), less the `parsing [file:line] :` prefix.
+//! Note that HAProxy lists `handshake` as supported and refuses it all the same.
 
 use alcyon_config::parse_str;
 
@@ -27,10 +28,55 @@ fn an_unknown_word_is_refused_with_the_list() {
 }
 
 #[test]
-fn the_timeouts_alcyon_does_not_implement_are_refused_not_dropped() {
-    for kw in ["client-fin", "server-fin", "client-hs"] {
-        let m = refusal(&format!("defaults\n timeout {kw} 5s\n"));
-        assert_eq!(m, format!("'timeout {kw}' is not implemented in Alcyon"), "{kw}");
+fn the_client_hs_timeout_loads() {
+    // `client-hs` is the handshake's timeout (the PROXY or NetScaler header, or the TLS
+    // accept); like `client-fin` it is frontend-capability only and loads quietly in a
+    // `defaults` section.
+    let c = parse_str("defaults\n timeout client-hs 5s\n").expect("loads");
+    let t = &c.defaults.expect("defaults").timeouts;
+    assert_eq!(t.client_hs, Some(std::time::Duration::from_secs(5)));
+    assert!(c.proxy_warnings.is_empty(), "unexpected warnings: {:?}", c.proxy_warnings.iter().map(|w| &w.text).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_fin_timeouts_load_in_a_both_capable_section() {
+    // `defaults` and `listen` have both capabilities: the fin timeouts load quietly.
+    let c = parse_str("defaults\n timeout client-fin 1s\n timeout server-fin 2s\n").expect("loads");
+    let t = &c.defaults.expect("defaults").timeouts;
+    assert_eq!(t.client_fin, Some(std::time::Duration::from_secs(1)));
+    assert_eq!(t.server_fin, Some(std::time::Duration::from_secs(2)));
+    assert!(c.proxy_warnings.is_empty(), "unexpected warnings: {:?}", c.proxy_warnings.iter().map(|w| &w.text).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_fin_timeout_warns_when_the_section_lacks_the_capability() {
+    // A backend has no frontend capability: `client-fin` is kept but warned as ignored.
+    let c = parse_str("backend b\n  server s1 127.0.0.1:1\n  timeout client-fin 1s\n").expect("loads");
+    assert!(
+        c.proxy_warnings.iter().any(|w| w.text == "'timeout client-fin' will be ignored because backend 'b' has no frontend capability"),
+        "warnings: {:?}",
+        c.proxy_warnings.iter().map(|w| &w.text).collect::<Vec<_>>()
+    );
+    // A frontend has no backend capability: `server-fin` is kept but warned as ignored.
+    let c = parse_str("frontend f\n  bind 127.0.0.1:2\n  timeout server-fin 1s\n  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n").expect("loads");
+    assert!(
+        c.proxy_warnings.iter().any(|w| w.text == "'timeout server-fin' will be ignored because frontend 'f' has no backend capability"),
+        "warnings: {:?}",
+        c.proxy_warnings.iter().map(|w| &w.text).collect::<Vec<_>>()
+    );
+    // The right side does not warn.
+    let c = parse_str("frontend f\n  bind 127.0.0.1:2\n  timeout client-fin 1s\n  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n").expect("loads");
+    assert!(c.proxy_warnings.is_empty(), "unexpected warnings: {:?}", c.proxy_warnings.iter().map(|w| &w.text).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_mode_http_proxy_refuses_a_fin_timeout() {
+    for kw in ["client-fin", "server-fin"] {
+        let e = parse_str(&format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  bind 127.0.0.1:2\n  timeout {kw} 1s\n  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n",
+        ))
+        .expect_err("a mode-http fin timeout must not load");
+        assert_eq!(e.message, format!("'timeout {kw}' is implemented for 'mode tcp' only in Alcyon"), "{kw}");
     }
 }
 

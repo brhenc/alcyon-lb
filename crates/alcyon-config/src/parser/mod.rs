@@ -8,20 +8,23 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use crate::ast::{LogForwardSection, LogProfileSection, RingSection, ProxyKind, ServerExtras,
-    clear_http_errors_sections, clear_resolved_checks, clear_userlists,
+use crate::ast::{LogForwardSection, LogProfileSection, MailersSection, RingSection, PersistRule, ProxyKind, ServerExtras,
+    ServerSource,
+    clear_http_errors_sections, clear_http_hardening_profiles, clear_resolved_checks, clear_userlists,
     http_errors_section, http_errors_section_code,
-    register_userlist, take_userlists, Userlist, UserlistUser,
+    register_http_hardening_profile, register_userlist, take_userlists,
+    Userlist, UserlistUser,
     register_http_errors_section, register_resolved_check, register_resolved_check_for_addr,
     AclCondition, AclRule, AclTerm, BackendSection, BalanceAlgorithm, BindConfig, Config, CookieConfig,
     DefaultServerConfig, DefaultsSection, ErrorPageSource, FrontendSection, GlobalSection, ProxyV2Tlv,
     GlobalSetVar, HashFunction, HashMethod, HashPreserveAffinity, HashType, UriHash, HttpAfterResAction, HttpAfterResRule, HttpCheckAction, HttpCheckExpectPattern,
     HttpChkConfig, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, HttpReuse, RedirectCookie, RedirectKind, RedirectRule, RetriesValue,
-    HeaderCapture, ListenSection, LogConfig, LogFacility, LogFormatSpec, LogLevel, LogTarget, MatchType, Mode,
+    CheckSendProxy,
+    EmailAlert, HeaderCapture, ListenSection, Located, LogConfig, LogFacility, LogFormatSpec, LogLevel, LogTarget, MatchType, Mode,
     MysqlCheckVersion, ProtoCheckConfig, ResolvedCheckConfig, ResolvedHttpCheck,
     HdrPattern, ResolvedHttpExpectRule, ResolvedHttpSend, ResolvedHttpStep, ResolvedTcpStep, SampleRef, SectionKind, Server, ServerSsl,
-    SslVerify, StatsConfig, TlsVersion,
-    StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern,
+    SslExtraFiles, SslVerify, StatsConfig, TlsVersion,
+    StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern, TcpCheckExpectStatus, ResolvedTcpExpectPattern,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule,
     TcpReqSessionAction, TcpReqSessionRule, TimeoutConfig, UseBackendRule, UseServerRule,
 };
@@ -65,6 +68,16 @@ pub(crate) enum CurrentSection {
     LogProfile(LogProfileSection),
     /// `resolvers <name>`.
     Resolvers(crate::ast::ResolversSection),
+    /// `crt-store [name]`.
+    CrtStore(crate::ast::CrtStoreSection),
+    /// `mailers <name>`.
+    Mailers(MailersSection),
+    /// `http-hardening <name>`: a named profile of request-side checks (NEW-IN-3.5). The
+    /// profile's mask is updated by the section's directives; it is registered when the
+    /// section is flushed.
+    HttpHardening(crate::ast::HttpHardeningProfile),
+    /// `healthcheck <name>`.
+    Healthcheck(crate::ast::HealthcheckSection),
 }
 
 impl CurrentSection {
@@ -85,6 +98,7 @@ pub(crate) mod defaults;
 pub(crate) use defaults::*;
 pub(crate) mod proxy;
 pub(crate) use proxy::*;
+pub use proxy::{backend_from_defaults, invalid_name_char, validate_guid_fmt};
 pub(crate) mod proxy_options;
 pub(crate) use proxy_options::*;
 pub(crate) mod checks;
@@ -93,12 +107,18 @@ pub(crate) mod server;
 pub(crate) use server::*;
 pub(crate) mod ring;
 pub(crate) mod resolvers;
+pub(crate) mod crt_store;
+pub(crate) mod mailers;
+pub(crate) mod http_hardening;
+pub(crate) use http_hardening::*;
+pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
 pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
 pub(crate) mod rules_tcp;
 pub(crate) use rules_tcp::*;
+pub(crate) mod set_vars_from_map;
 pub(crate) mod rules_http;
 pub(crate) use rules_http::*;
 pub(crate) mod stick;
@@ -155,8 +175,19 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     // parse many configs -- cannot leak a section into this one.
     clear_http_errors_sections();
     clear_userlists();
+    // `http-hardening` profiles are resolved into a process-wide registry the way
+    // `http-errors` sections are; clear it first so a previous `parse_str` call in the
+    // same process (tests parse many configs) cannot leak a profile into this one.
+    clear_http_hardening_profiles();
     warn::reset();
+    // Reset the `default-path` mode so a previous `parse_str` call in the same process cannot
+    // leak its mode into this one; the file starts and working directory are set by the binary
+    // before each parse.
+    crate::default_path::reset_path_ctx();
     acl_scope::begin();
+    // `tune.stick-counters` resets to the default for every config, as the process-wide
+    // `global.tune.nb_stk_ctr` starts at `MAX_SESS_STKCTR` for every load.
+    STICK_COUNTERS.with(|c| c.set(3));
     struct EndScope;
     impl Drop for EndScope {
         fn drop(&mut self) {
@@ -178,6 +209,9 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut log_forwards: Vec<LogForwardSection> = Vec::new();
     let mut log_profiles: Vec<LogProfileSection> = Vec::new();
     let mut resolvers: Vec<crate::ast::ResolversSection> = Vec::new();
+    let mut crt_stores: Vec<crate::ast::CrtStoreSection> = Vec::new();
+    let mut mailers: Vec<MailersSection> = Vec::new();
+    let mut healthchecks: Vec<crate::ast::HealthcheckSection> = Vec::new();
     let mut cur_section: Option<CurrentSection> = None;
     let mut sample_refs = Vec::new();
     // The proxy sections in the order written, and the explicit `id` of each, for the
@@ -190,6 +224,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut defaults_users: std::collections::HashMap<String, Inheritor> = std::collections::HashMap::new();
     // The unnamed `defaults` sections, for [`AnonDefaults`].
     let mut anon_defaults: Vec<AnonDefaults> = Vec::new();
+    // The `email-alert` of the defaults section currently being parsed, tracked outside
+    // `DefaultsSection` (which does not carry it) so the proxy sections can inherit it.
+    let mut current_email_alert: EmailAlert = EmailAlert::default();
+    let mut named_email_alerts: std::collections::HashMap<String, EmailAlert> = std::collections::HashMap::new();
 
     for line in &lines {
         let tokens = &line.tokens;
@@ -214,7 +252,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
                 // HAProxy reads every `global` section into the same struct: a later one
                 // adds to the earlier ones, it does not replace them.
@@ -233,14 +276,22 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
-                check_inheritance(Inheritor::Defaults, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
+                check_inheritance(Inheritor::Defaults, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 if tokens.len() >= 2 && !tokens[1].text.is_empty() && tokens[1].text != "from" {
                     defaults_lines.insert(tokens[1].text.clone(), kw.line);
                 } else {
                     anon_defaults.push(AnonDefaults { line: kw.line, httpchk: false, backend_user: false });
                 }
+                // The new defaults section's `email-alert` starts from its parent (if it
+                // uses `from`), since `DefaultsSection` does not carry the field.
+                let mut def_email_alert = EmailAlert::default();
                 let def = if tokens.len() >= 2 && !tokens[1].text.is_empty() {
                     if tokens[1].text == "from" {
                         if tokens.len() < 3 || tokens[2].text.is_empty() {
@@ -250,6 +301,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                         let parent_def = named_defaults.get(parent).ok_or_else(|| {
                             ConfigError::new(tokens[2].line, tokens[2].col, format!("defaults section '{parent}' not found for defaults 'unnamed'."))
                         })?;
+                        def_email_alert = named_email_alerts.get(parent).cloned().unwrap_or_default();
                         let mut d = parent_def.clone();
                         d.name = None;
                         // The implicit `option httpchk` send lives in the parent's own
@@ -266,6 +318,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                             let parent_def = named_defaults.get(parent).ok_or_else(|| {
                                 ConfigError::new(tokens[3].line, tokens[3].col, format!("defaults section '{parent}' not found for defaults '{name}'."))
                             })?;
+                            def_email_alert = named_email_alerts.get(parent).cloned().unwrap_or_default();
                             let mut d = parent_def.clone();
                             d.name = Some(name);
                             // The implicit `option httpchk` send lives in the parent's own
@@ -287,6 +340,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 } else {
                     DefaultsSection::default()
                 };
+                current_email_alert = def_email_alert;
                 cur_section = Some(CurrentSection::Defaults(def));
             }
             "listen" => {
@@ -302,15 +356,22 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
-                check_inheritance(Inheritor::Listen, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
+                check_inheritance(Inheritor::Listen, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 proxy_order.push((ProxyKind::Listen, listens.len()));
                 cur_section = Some(CurrentSection::Listen(parse_listen_header(
                     tokens,
                     kw,
                     &named_defaults,
                     defaults.as_ref(),
+                    &current_email_alert,
+                    &named_email_alerts,
                 )?));
             }
             "frontend" => {
@@ -326,15 +387,22 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
-                check_inheritance(Inheritor::Frontend, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
+                check_inheritance(Inheritor::Frontend, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 proxy_order.push((ProxyKind::Frontend, frontends.len()));
                 cur_section = Some(CurrentSection::Frontend(parse_frontend_header(
                     tokens,
                     kw,
                     &named_defaults,
                     defaults.as_ref(),
+                    &current_email_alert,
+                    &named_email_alerts,
                 )?));
             }
             "backend" => {
@@ -350,9 +418,14 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
-                check_inheritance(Inheritor::Backend, tokens, &named_defaults, &defaults_lines, &mut defaults_users)?;
+                check_inheritance(Inheritor::Backend, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 if !tokens.iter().any(|t| t.text == "from") {
                     if let Some(d) = anon_defaults.last_mut() {
                         d.backend_user = true;
@@ -364,6 +437,8 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     kw,
                     &named_defaults,
                     defaults.as_ref(),
+                    &current_email_alert,
+                    &named_email_alerts,
                 )?));
             }
             "ring" => {
@@ -379,7 +454,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
                 cur_section = Some(CurrentSection::Ring(ring::parse_ring_header(tokens, kw, &rings)?));
             }
@@ -396,7 +476,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
                 cur_section = Some(CurrentSection::LogForward(ring::parse_log_forward_header(tokens, kw, &log_forwards)?));
             }
@@ -413,7 +498,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
                 cur_section = Some(CurrentSection::LogProfile(logprofile::parse_log_profile_header(tokens, kw, &log_profiles)?));
             }
@@ -430,9 +520,83 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
                 cur_section = Some(CurrentSection::Resolvers(resolvers::parse_resolvers_header(tokens, kw, &resolvers)?));
+            }
+            "crt-store" => {
+                flush_current_section(
+                    &mut cur_section,
+                    &mut global,
+                    &mut defaults,
+                    &mut named_defaults,
+                    &mut defaults_sections,
+                    &mut listens,
+                    &mut frontends,
+                    &mut backends,
+                    &mut rings,
+                    &mut log_forwards,
+                    &mut resolvers,
+                    &mut crt_stores,
+                    &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
+                );
+                cur_section = Some(CurrentSection::CrtStore(
+                    crt_store::parse_crtstore_header(tokens, kw)?,
+                ));
+            }
+            "mailers" => {
+                flush_current_section(
+                    &mut cur_section,
+                    &mut global,
+                    &mut defaults,
+                    &mut named_defaults,
+                    &mut defaults_sections,
+                    &mut listens,
+                    &mut frontends,
+                    &mut backends,
+                    &mut rings,
+                    &mut log_forwards,
+                    &mut resolvers,
+                    &mut crt_stores,
+                    &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
+                );
+                cur_section = Some(CurrentSection::Mailers(mailers::parse_mailers_header(tokens, kw, &mailers)?));
+            }
+            "healthcheck" => {
+                flush_current_section(
+                    &mut cur_section,
+                    &mut global,
+                    &mut defaults,
+                    &mut named_defaults,
+                    &mut defaults_sections,
+                    &mut listens,
+                    &mut frontends,
+                    &mut backends,
+                    &mut rings,
+                    &mut log_forwards,
+                    &mut resolvers,
+                    &mut crt_stores,
+                    &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
+                );
+                let header = healthcheck::parse_healthcheck_header(tokens, kw, &healthchecks)?;
+                cur_section = Some(CurrentSection::Healthcheck(header));
             }
             "userlist" => {
                 flush_current_section(
@@ -447,7 +611,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
                 let Some(name) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
                     return Err(ConfigError::new(kw.line, kw.col, "'userlist' expects <name> as arguments."));
@@ -467,7 +636,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut rings,
                     &mut log_forwards,
                     &mut resolvers,
+                    &mut crt_stores,
                     &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
                 );
                 if tokens.len() < 2 || tokens[1].text.is_empty() {
                     return Err(ConfigError::new(
@@ -480,6 +654,30 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     tokens[1].text.clone(),
                     std::collections::HashMap::new(),
                 ));
+            }
+            "http-hardening" => {
+                flush_current_section(
+                    &mut cur_section,
+                    &mut global,
+                    &mut defaults,
+                    &mut named_defaults,
+                    &mut defaults_sections,
+                    &mut listens,
+                    &mut frontends,
+                    &mut backends,
+                    &mut rings,
+                    &mut log_forwards,
+                    &mut resolvers,
+                    &mut crt_stores,
+                    &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
+                );
+                // NEW-IN-3.5: named HTTP hardening profile (request-side checks).
+                let profile = parse_http_hardening_header(tokens, kw)?;
+                cur_section = Some(CurrentSection::HttpHardening(profile));
             }
             _ => {
                 let section = cur_section
@@ -516,7 +714,13 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     CurrentSection::Backend(b) => warn::set_proxy(&b.name),
                     _ => warn::set_proxy(""),
                 }
-                parse_section_directive(section, tokens, kw)?;
+                // `tune.http.cookielen` is fixed by the global section, which is parsed before
+                // the proxies; carry the resolved length to `parse_capture` (default 63).
+                let cookie_len = global
+                    .as_ref()
+                    .and_then(|g| g.cookielen)
+                    .unwrap_or(crate::parser::logging::DEFAULT_COOKIE_LEN);
+                parse_section_directive(section, tokens, kw, (backends.as_slice(), listens.as_slice()), &mut current_email_alert, cookie_len, global.as_ref().and_then(|g| g.unix_bind.prefix.as_deref()).unwrap_or(""))?;
                 if kw.text == "id" {
                     for (kind, name, id) in section.explicit_id() {
                         if let Some((_, okind, oname, oline)) = explicit_ids.iter().find(|e| e.0 == id) {
@@ -545,7 +749,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         &mut rings,
         &mut log_forwards,
         &mut resolvers,
+        &mut crt_stores,
         &mut log_profiles,
+        &mut mailers,
+        &mut healthchecks,
+        &current_email_alert,
+        &mut named_email_alerts,
     );
 
     // HAProxy 3.5 accepts a config with no proxy sections -- including a completely
@@ -582,11 +791,19 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
 
     if let Some(g) = global.as_ref() {
         apply_ssl_bases(g, &mut listens, &mut frontends, &mut backends, &mut log_forwards);
+        rebase_ring_ssl(&mut rings, g.ca_base.as_deref());
     }
+    resolve_ssl_paths(&mut listens, &mut frontends, &mut backends, &mut log_forwards);
     check_bind_client_auth(&listens, &frontends, &log_forwards)?;
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
+    check_rings(&mut rings, global.as_ref().and_then(|g| g.ssl_server_verify) == Some(SslVerify::None))?;
     if let Some(g) = global.as_ref() {
         apply_ssl_default_versions(g, &mut listens, &mut frontends, &mut backends)?;
+        apply_ssl_maxrecord(g, &mut listens, &mut frontends, &mut backends);
+        apply_issuer_chain_globals(g, &mut listens, &mut frontends);
+    }
+    if let Some(g) = global.as_ref() {
+        apply_ssl_extra_files(g, &mut listens, &mut frontends, &mut backends);
     }
 
     stick::allocate_server_id(&mut listens, &mut frontends, &mut backends);
@@ -600,6 +817,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     resolvers::check_resolvers(&resolvers);
     check_do_resolve(&mut listens, &mut frontends, &mut backends, &resolvers)?;
     check_server_resolvers(&listens, &backends, &resolvers)?;
+    check_server_healthchecks(&listens, &backends, &healthchecks)?;
     crate::server_state_file::read_names(global.as_ref(), &mut listens, &mut backends);
     let mut init_notices = resolve_server_addrs(&mut listens, &mut backends)?;
 
@@ -614,6 +832,8 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         log_forwards,
         log_profiles,
         resolvers,
+        crt_stores,
+        mailers,
         sample_refs,
         userlists,
         proxy_order,
@@ -625,6 +845,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
             proxy_warnings.sort_by_key(|w| w.line);
             proxy_warnings
         },
+        healthchecks: healthchecks.clone(),
     };
     register_checks_from_config(&config);
 
@@ -658,6 +879,38 @@ fn check_do_resolve(listens: &mut [ListenSection], frontends: &mut [FrontendSect
 
 /// Every server's `resolvers` names a section (`resolvers_finalize_config`): `HAProxy`'s alert
 /// for each one that does not, then the load fails.
+/// Every server's `healthcheck` names a `healthcheck` section (`srv_parse_healthcheck`):
+/// one alert per server whose own or inherited (from `default-server`) healthcheck does
+/// not, then the load fails.
+fn check_server_healthchecks(listens: &[ListenSection], backends: &[BackendSection], sections: &[crate::ast::HealthcheckSection]) -> Result<(), ConfigError> {
+    let all = listens
+        .iter()
+        .filter(|l| !l.disabled)
+        .map(|l| ("listen", l.name.as_str(), &l.servers, &l.server_extras, l.default_server.as_ref()))
+        .chain(backends.iter().filter(|b| !b.disabled).map(|b| ("backend", b.name.as_str(), &b.servers, &b.server_extras, b.default_server.as_deref())));
+    let mut alerts = Vec::new();
+    for (_kind, _px, servers, extras, default_server) in all {
+        for (idx, name) in &extras.healthcheck {
+            if !sections.iter().any(|h| h.name == name.as_ref()) {
+                let srv = servers.get(*idx as usize).map_or("", |s| s.id.as_str());
+                alerts.push((0, format!("healthcheck section '*healthcheck-{name}' not found for server '{srv}'.")));
+            }
+        }
+        if let Some(ds) = default_server {
+            if let Some(name) = &ds.healthcheck {
+                if !sections.iter().any(|h| h.name == name.as_ref()) {
+                    // HAProxy reports the default-server's healthcheck against each server
+                    // that inherits it (`srv_parse_healthcheck`).
+                    for srv in servers {
+                        alerts.push((0, format!("healthcheck section '*healthcheck-{name}' not found for server '{}'.", srv.id)));
+                    }
+                }
+            }
+        }
+    }
+    if alerts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(alerts)) }
+}
+
 fn check_server_resolvers(listens: &[ListenSection], backends: &[BackendSection], sections: &[crate::ast::ResolversSection]) -> Result<(), ConfigError> {
     let all = listens
         .iter()
@@ -680,6 +933,56 @@ thread_local! {
     /// `-dr`: a server whose name does not resolve starts in maintenance instead of failing
     /// the load (`GTUNE_RESOLVE_DONTFAIL`).
     static RESOLVE_DONTFAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// `global.tune.nb_stk_ctr` as of the line being parsed: `tune.stick-counters`, or 3
+    /// (`MAX_SESS_STKCTR`) when the `global` section does not set it. The `track-sc*` and
+    /// `sc-inc-gpc*` / `sc-add-gpc*` / `sc-set-gpt*` rule parsers read it the way `HAProxy`
+    /// reads the global: at the point the rule line is parsed, so a `tune.stick-counters`
+    /// written in a `global` section only binds rules parsed after it. Alcyon implements
+    /// 0..=100 slots; `parse_str` resets it to 3.
+    static STICK_COUNTERS: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
+}
+
+/// The whole-word `strtol` the `tune.stick-counters` and `sc-*` parsers rely on, measured
+/// against the oracle: an optional sign, then as many digits as there are; overflow
+/// saturates at `i64::MIN`/`MAX` and then truncates to `i32` the way the `int` there does.
+/// `None` when the word holds no number at all, or when it ends before the word does
+/// (`*error != 0` in `stk_parse_stick_counters` and the action parsers).
+pub(crate) fn strtol_word(word: &str) -> Option<i32> {
+    let (neg, rest) = match word.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => match word.strip_prefix('+') {
+            Some(d) => (false, d),
+            None => (false, word),
+        },
+    };
+    if rest.is_empty() {
+        // No digit: `strtol` reads 0, but only the empty word consumes it (a bare
+        // `tune.stick-counters` is valid and means 0); a sign alone leaves `*error` on it.
+        return (!neg).then_some(0);
+    }
+    if !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `strtol` clamps at `LONG_MIN`/`LONG_MAX` on overflow, sign included.
+    let mut saturated: Option<i64> = None;
+    let mut value: i64 = 0;
+    for b in rest.bytes() {
+        if saturated.is_some() {
+            continue;
+        }
+        match value.checked_mul(10).and_then(|v| v.checked_add(i64::from(b - b'0'))) {
+            Some(v) => value = v,
+            None => saturated = Some(if neg { i64::MIN } else { i64::MAX }),
+        }
+    }
+    let signed = match saturated {
+        Some(clamped) => clamped,
+        None => if neg { -value } else { value },
+    };
+    Some(signed as i32)
 }
 
 /// `-dr` on the command line, for the next [`parse_str`] on this thread.
@@ -738,7 +1041,7 @@ fn resolve_server_addrs(listens: &mut [ListenSection], backends: &mut [BackendSe
                     },
                     // An SRV name (`_...`) is no host name: libc is no method for it.
                     M::Libc if name.starts_with('_') => {}
-                    M::Libc => match address::libc_resolve(name) {
+                    M::Libc => match address::libc_resolve_family(name, entry.family) {
                         Some(ip) => {
                             srv.addr.set_ip(ip);
                             done = true;
@@ -846,9 +1149,115 @@ fn apply_ssl_bases(
             rebase_server_ssl(ssl, crt_base, ca_base);
         }
     }
-    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_mut()));
+    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_deref_mut()));
     for ds in defaults {
         rebase_server_ssl(&mut ds.ssl, crt_base, ca_base);
+    }
+}
+
+/// `ca-base` rewrites a ring server's `ca-file`, the same way it rewrites a server's.
+fn rebase_ring_ssl(rings: &mut [crate::ast::RingSection], ca_base: Option<&str>) {
+    if ca_base.is_none() {
+        return;
+    }
+    for ring in rings.iter_mut() {
+        for srv in &mut ring.servers {
+            if let Some(p) = srv.ca_file.as_mut().filter(|p| !p.starts_with('@')) {
+                under_base(ca_base, p);
+            }
+        }
+    }
+}
+
+/// Carry the `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings to every bind and
+/// server, so the loader reads the private key from `<crt>.key` as `HAProxy` does. When the global
+/// section leaves the defaults (`all` extra files, no extension removal), the fields are left
+/// `None` and the loader applies the `HAProxy` defaults.
+fn apply_ssl_extra_files(
+    global: &GlobalSection,
+    listens: &mut [ListenSection],
+    frontends: &mut [FrontendSection],
+    backends: &mut [BackendSection],
+) {
+    let extra_files = global.ssl_load_extra_files;
+    let del_ext = global.ssl_load_extra_del_ext;
+    if extra_files == SslExtraFiles::all() && !del_ext {
+        return;
+    }
+    let binds = listens
+        .iter_mut()
+        .flat_map(|l| l.binds.iter_mut())
+        .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
+    for bind in binds {
+        bind.ssl_load_extra_files = Some(extra_files);
+        bind.ssl_load_extra_del_ext = Some(del_ext);
+    }
+    let mut servers: Vec<&mut Server> = Vec::new();
+    servers.extend(listens.iter_mut().flat_map(|l| l.servers.iter_mut()));
+    servers.extend(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
+    for srv in servers {
+        if let Some(ssl) = srv.ssl.as_mut() {
+            ssl.ssl_load_extra_files = Some(extra_files);
+            ssl.ssl_load_extra_del_ext = Some(del_ext);
+        }
+    }
+}
+
+/// Resolve the TLS file paths (`crt`, `ca-file`, `ca-verify-file`, `crl-file`) against the current
+/// default-path base, after the crt-base/ca-base have been applied. HAProxy loads these files after
+/// the whole configuration is read, when the working directory points at the last configuration
+/// file, so a relative path is resolved against that file's directory; absolute paths and references
+/// that name no file (`@system-ca`) are left alone.
+fn resolve_ssl_paths(
+    listens: &mut [ListenSection],
+    frontends: &mut [FrontendSection],
+    backends: &mut [BackendSection],
+    log_forwards: &mut [LogForwardSection],
+) {
+    let lf_binds = log_forwards.iter_mut().flat_map(|lf| lf.binds.iter_mut()).filter_map(|b| {
+        if let crate::ast::LogForwardBind::Tcp(bind) = b { Some(bind) } else { None }
+    });
+    let binds = listens
+        .iter_mut()
+        .flat_map(|l| l.binds.iter_mut())
+        .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()))
+        .chain(lf_binds);
+    for bind in binds {
+        for crt in &mut bind.crt {
+            *crt = crate::default_path::resolve_path_last_file(crt);
+        }
+        if let Some(ca) = bind.client_auth.as_deref_mut() {
+            for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
+                if let Some(p) = slot.as_mut() {
+                    *p = crate::default_path::resolve_path_last_file(p);
+                }
+            }
+        }
+    }
+    let mut servers: Vec<&mut Server> = Vec::new();
+    servers.extend(listens.iter_mut().flat_map(|l| l.servers.iter_mut()));
+    servers.extend(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
+    for srv in servers {
+        if let Some(ssl) = srv.ssl.as_mut() {
+            resolve_server_ssl(ssl);
+        }
+    }
+    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_deref_mut()));
+    for ds in defaults {
+        resolve_server_ssl(&mut ds.ssl);
+    }
+}
+
+/// Resolve one server's SSL file paths against the current default-path base.
+fn resolve_server_ssl(ssl: &mut ServerSsl) {
+    if let Some(p) = ssl.crt.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
+    }
+    if let Some(p) = ssl.ca_file.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
+    }
+    if let Some(p) = ssl.crl_file.as_mut() {
+        *p = crate::default_path::resolve_path_last_file(p);
     }
 }
 
@@ -1084,6 +1493,48 @@ fn apply_ssl_server_verify(
     Ok(())
 }
 
+/// Validates a `ring` section's servers: a `verify required` server needs a `ca-file`
+/// (`HAProxy`'s `ssl_sock_prepare_srv_ctx` message), and a `ca-file` that cannot be loaded
+/// fails `-c` (`HAProxy`: "'ca-file' : unable to load <path>"). An `ssl` server that names no
+/// `verify` takes the global `ssl-server-verify` first, as `HAProxy`'s ring servers do.
+fn check_rings(rings: &mut [crate::ast::RingSection], global_ssl_server_verify_none: bool) -> Result<(), ConfigError> {
+    for ring in rings.iter_mut() {
+        for srv in &mut ring.servers {
+            if srv.ssl && !srv.verify_explicit {
+                srv.verify_required = !global_ssl_server_verify_none;
+            }
+            if !srv.ssl || !srv.verify_required {
+                continue;
+            }
+            let who = format!("'server {}/{}'", ring.name, srv.name);
+            let Some(path) = srv.ca_file.as_deref() else {
+                if global_ssl_server_verify_none {
+                    return Err(ConfigError::new(
+                        srv.line,
+                        1,
+                        format!("{who} : verify is enabled but no CA file specified."),
+                    ));
+                }
+                return Err(ConfigError::new(
+                    srv.line,
+                    1,
+                    format!(
+                        "{who} : verify is enabled by default but no CA file specified. If you're running on a LAN where you're certain to trust the server's certificate, please set an explicit 'verify none' statement on the 'server' line, or use 'ssl-server-verify none' in the global section to disable server-side verifications by default."
+                    ),
+                ));
+            };
+            if !pem_ca_file_is_loadable(path) {
+                return Err(ConfigError::new(
+                    srv.line,
+                    1,
+                    format!("{who} : 'ca-file' : unable to load {path}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Global `ssl-default-bind-options` / `ssl-default-server-options`: the TLS version bounds
 /// a `bind` or a `server` line that names none gets, one bound at a time (a line's own
 /// `ssl-min-ver` wins, the default's `ssl-max-ver` still applies). Done once the whole file
@@ -1098,6 +1549,7 @@ fn apply_ssl_default_versions(
     backends: &mut [BackendSection],
 ) -> Result<(), ConfigError> {
     let default = global.ssl_default_bind_versions;
+    let no_tls_tickets = global.no_tls_tickets;
     let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
     for bind in binds.filter(|b| b.ssl) {
         let range = crate::ast::TlsRange { min: bind.min_ver, max: bind.max_ver }.or(default);
@@ -1106,6 +1558,10 @@ fn apply_ssl_default_versions(
         }
         bind.min_ver = range.min;
         bind.max_ver = range.max;
+        // The default `no-tls-tickets` applies to the binds that name neither.
+        if bind.tls_tickets.is_none() {
+            bind.tls_tickets = Some(!no_tls_tickets);
+        }
     }
     let default = global.ssl_default_server_versions;
     let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
@@ -1115,6 +1571,47 @@ fn apply_ssl_default_versions(
         ssl.max_ver = range.max;
     }
     Ok(())
+}
+
+/// The effective maximum number of bytes of plaintext in one TLS record: the smaller of
+/// `tune.ssl.maxrecord` and `tune.ssl.hard-maxrecord` (0 for either means that one is
+/// unlimited). Alcyon has no streamer flag, so unlike `HAProxy` the maxrecord is not skipped
+/// for large transfers; both limits apply to every record.
+fn ssl_record_limit(maxrecord: usize, hard_maxrecord: usize) -> usize {
+    let max = if maxrecord == 0 { usize::MAX } else { maxrecord };
+    let hard = if hard_maxrecord == 0 { usize::MAX } else { hard_maxrecord };
+    let limit = max.min(hard);
+    if limit == usize::MAX { 0 } else { limit }
+}
+
+fn apply_ssl_maxrecord(
+    global: &GlobalSection,
+    listens: &mut [ListenSection],
+    frontends: &mut [FrontendSection],
+    backends: &mut [BackendSection],
+) {
+    let limit = ssl_record_limit(global.tune_ssl_maxrecord, global.tune_ssl_hard_maxrecord);
+    let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
+    for bind in binds.filter(|b| b.ssl) {
+        bind.ssl_maxrecord = limit;
+    }
+    let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
+    for ssl in servers.filter_map(|s| s.ssl.as_mut()) {
+        ssl.maxrecord = limit;
+    }
+}
+
+/// Global `issuers-chain-path` / `ssl-skip-self-issued-ca`: the certificate-chain options every
+/// `bind` gets (the keywords may come after the bind lines, so this is done once the whole file
+/// is read).
+fn apply_issuer_chain_globals(global: &GlobalSection, listens: &mut [ListenSection], frontends: &mut [FrontendSection]) {
+    let issuers_chain_path = global.issuers_chain_path.as_deref();
+    let skip_self_issued_ca = global.skip_self_issued_ca;
+    let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
+    for bind in binds {
+        bind.issuers_chain_path = issuers_chain_path.map(String::from);
+        bind.skip_self_issued_ca = skip_self_issued_ca;
+    }
 }
 
 /// An unnamed `defaults` section, and what its `http-check` rules need to be resolved.
@@ -1153,10 +1650,27 @@ fn check_inheritance(
     named: &std::collections::HashMap<String, DefaultsSection>,
     lines: &std::collections::HashMap<String, usize>,
     users: &mut std::collections::HashMap<String, Inheritor>,
+    current: Option<&DefaultsSection>,
 ) -> Result<(), ConfigError> {
-    let Some(at) = tokens.iter().skip(1).position(|t| t.text == "from") else { return Ok(()) };
-    let Some(name_tok) = tokens.get(at + 2) else { return Ok(()) };
-    let Some(def) = named.get(&name_tok.text) else { return Ok(()) };
+    // A section with no `from` inherits the last `defaults` section above it, and `HAProxy`
+    // checks it just the same (`proxy_ref_defaults`, `src/proxy.c`).
+    let at = tokens.iter().skip(1).position(|t| t.text == "from");
+    // A `defaults` section with no `from` inherits nothing (`HAProxy` checks it only when it
+    // names its parent), so it is never refused here.
+    if kind == Inheritor::Defaults && at.is_none() {
+        return Ok(());
+    }
+    let (def, def_name, def_at) = if let Some(at) = at {
+        let Some(name_tok) = tokens.get(at + 2) else { return Ok(()) };
+        let Some(def) = named.get(&name_tok.text) else { return Ok(()) };
+        let def_at = lines.get(&name_tok.text).copied().unwrap_or(0);
+        (def, name_tok.text.clone(), def_at)
+    } else {
+        let Some(def) = current else { return Ok(()) };
+        let Some(name) = def.name.clone() else { return Ok(()) };
+        let def_at = lines.get(&name).copied().unwrap_or(0);
+        (def, name, def_at)
+    };
     let l4_l5 = !def.tcp_req_conn_rules.is_empty() || !def.tcp_req_session_rules.is_empty();
     let inspect_res = !def.tcp_res_content_rules.is_empty();
     let defines_rules = l4_l5
@@ -1169,28 +1683,27 @@ fn check_inheritance(
         return Ok(());
     }
     let (line, col) = (tokens[0].line, tokens[0].col);
-    let def_at = lines.get(&name_tok.text).copied().unwrap_or(0);
-    let err = |msg: String| Err(ConfigError::new(line, col, msg));
+    let err = |msg: String| Err(ConfigError::new(line, col, msg).with_defaults_line(def_at));
     match kind {
         Inheritor::Defaults => {
-            return err(format!("a defaults section cannot inherit from a defaults section defining TCP/HTTP rules (defaults section at line {def_at})"));
+            return err("a defaults section cannot inherit from a defaults section defining TCP/HTTP rules (defaults section at {defaults_at}).".to_string());
         }
         Inheritor::Listen => {
-            return err("a listen section cannot inherit from a defaults section defining TCP/HTTP rules".to_string());
+            return err("a listen section cannot inherit from a defaults section defining TCP/HTTP rules.".to_string());
         }
         Inheritor::Frontend | Inheritor::Backend => {
-            if users.get(&name_tok.text).is_some_and(|first| *first != kind) {
-                return err(format!("frontends and backends cannot inherit from the same defaults section if it defines TCP/HTTP rules (defaults section at line {def_at})"));
+            if users.get(&def_name).is_some_and(|first| *first != kind) {
+                return err("frontends and backends cannot inherit from the same defaults section if it defines TCP/HTTP rules (defaults section at {defaults_at}).".to_string());
             }
             if kind == Inheritor::Backend && l4_l5 {
-                return err(format!("a backend section cannot inherit from a defaults section defining 'tcp-request connection' or 'tcp-request session' rules (defaults section at line {def_at})"));
+                return err("a backend section cannot inherit from a defaults section defining 'tcp-request connection' or 'tcp-request session' rules (defaults section at {defaults_at}).".to_string());
             }
             if kind == Inheritor::Frontend && inspect_res {
-                return err(format!("a frontend section cannot inherit from a defaults section defining 'tcp-response content' rules (defaults section at line {def_at})"));
+                return err("a frontend section cannot inherit from a defaults section defining 'tcp-response content' rules (defaults section at {defaults_at}).".to_string());
             }
         }
     }
-    users.entry(name_tok.text.clone()).or_insert(kind);
+    users.entry(def_name).or_insert(kind);
     Ok(())
 }
 
@@ -1206,7 +1719,12 @@ pub(crate) fn flush_current_section(
     rings: &mut Vec<RingSection>,
     log_forwards: &mut Vec<LogForwardSection>,
     resolvers: &mut Vec<crate::ast::ResolversSection>,
+    crt_stores: &mut Vec<crate::ast::CrtStoreSection>,
     log_profiles: &mut Vec<LogProfileSection>,
+    mailers: &mut Vec<MailersSection>,
+    healthchecks: &mut Vec<crate::ast::HealthcheckSection>,
+    email_alert: &EmailAlert,
+    named_email_alerts: &mut std::collections::HashMap<String, EmailAlert>,
 ) {
     if let Some(sec) = cur.take() {
         match sec {
@@ -1217,6 +1735,9 @@ pub(crate) fn flush_current_section(
                     // `HAProxy` keeps every `defaults` it reads in `defaults_list`, named
                     // ones included, and checks the rules of each of them there.
                     defaults_sections.push(d.clone());
+                    // The named defaults section's `email-alert`, carried outside the
+                    // section for the proxy sections' `from`-style inheritance.
+                    named_email_alerts.insert(name.clone(), email_alert.clone());
                 }
                 *defaults = Some(d);
             }
@@ -1229,6 +1750,15 @@ pub(crate) fn flush_current_section(
             CurrentSection::LogForward(l) => log_forwards.push(l),
             CurrentSection::LogProfile(l) => log_profiles.push(l),
             CurrentSection::Resolvers(r) => resolvers.push(r),
+            CurrentSection::CrtStore(c) => crt_stores.push(c),
+            CurrentSection::Mailers(m) => mailers.push(m),
+            // NEW-IN-3.5: register the profile now that its section (and mask) is complete.
+            // A duplicate name was already rejected at declaration time, so this cannot
+            // fail here.
+            CurrentSection::HttpHardening(p) => {
+                let _existing = register_http_hardening_profile(p);
+            }
+            CurrentSection::Healthcheck(h) => healthchecks.push(h),
         }
     }
 }
@@ -1240,18 +1770,27 @@ pub(crate) fn parse_section_directive(
     section: &mut CurrentSection,
     tokens: &[Token],
     kw: &Token,
+    others: (&[BackendSection], &[ListenSection]),
+    email_alert: &mut EmailAlert,
+    cookie_len: usize,
+    prefix: &str,
 ) -> Result<(), ConfigError> {
     match section {
         CurrentSection::Global(g) => parse_global_directive(g, tokens, kw),
-        CurrentSection::Defaults(d) => parse_defaults_directive(d, tokens, kw),
-        CurrentSection::Listen(l) => parse_listen_directive(l, tokens, kw),
-        CurrentSection::Frontend(f) => parse_frontend_directive(f, tokens, kw),
-        CurrentSection::Backend(b) => parse_backend_directive(b, tokens, kw),
+        CurrentSection::Defaults(d) => parse_defaults_directive(d, tokens, kw, email_alert),
+        CurrentSection::Listen(l) => parse_listen_directive(l, tokens, kw, others, cookie_len, prefix),
+        CurrentSection::Frontend(f) => parse_frontend_directive(f, tokens, kw, cookie_len, prefix),
+        CurrentSection::Backend(b) => parse_backend_directive(b, tokens, kw, others, cookie_len),
         CurrentSection::Userlist(u) => parse_userlist_directive(u, tokens, kw),
         CurrentSection::Ring(r) => ring::parse_ring_directive(r, tokens, kw),
         CurrentSection::LogForward(l) => ring::parse_log_forward_directive(l, tokens, kw),
         CurrentSection::LogProfile(l) => logprofile::parse_log_profile_directive(l, tokens, kw),
         CurrentSection::Resolvers(r) => resolvers::parse_resolvers_directive(r, tokens, kw),
+        CurrentSection::CrtStore(c) => crt_store::parse_crtstore_directive(c, tokens, kw),
+        CurrentSection::Mailers(m) => mailers::parse_mailers_directive(m, tokens, kw),
+        // NEW-IN-3.5: `http-hardening` section directives toggle checks in the profile mask.
+        CurrentSection::HttpHardening(p) => parse_http_hardening_directive(p, tokens, kw),
+        CurrentSection::Healthcheck(h) => healthcheck::parse_healthcheck_directive(h, tokens, kw),
         CurrentSection::HttpErrors(_, table) => match kw.text.as_str() {
             "errorfile" => parse_errorfile_directive(table, tokens, kw),
             other => Err(ConfigError::new(
@@ -1298,7 +1837,6 @@ const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &[
 ///
 /// None of these appears in a reg-test that passed before T94.
 const OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[(&str, &str)] = &[
-    ("disable-h2-upgrade", "Alcyon would still accept HTTP/2 on this HTTP/1 listener"),
 ];
 
 
@@ -1360,6 +1898,7 @@ pub(crate) fn parse_mode(mode: &mut Mode, tokens: &[Token], kw: &Token) -> Resul
         "http" => *mode = Mode::Http,
         "tcp" => *mode = Mode::Tcp,
         "health" => *mode = Mode::Health,
+        "log" => *mode = Mode::Log,
         other => {
             return Err(ConfigError::new(
                 mode_token.line,
@@ -1373,7 +1912,7 @@ pub(crate) fn parse_mode(mode: &mut Mode, tokens: &[Token], kw: &Token) -> Resul
 
 /// `cookie <name> [options]`, as `cfg_parse_listen` reads it: every option HAProxy has,
 /// checked as HAProxy checks them, and the line replaces any earlier one whole (the
-/// defaults' included). `dynamic` is refused: Alcyon has no `dynamic-cookie-key`.
+/// defaults' included).
 pub(crate) fn parse_cookie(
     cookie: &mut Option<CookieConfig>,
     tokens: &[Token],
@@ -1441,9 +1980,7 @@ pub(crate) fn parse_cookie(
                 i += 1;
             }
             "dynamic" => {
-                return fail(
-                    "'cookie ... dynamic' is not implemented: Alcyon has no 'dynamic-cookie-key', and a server without a 'cookie' value would get no cookie.".to_string(),
-                )
+                ck.dynamic = true;
             }
             "attr" => {
                 let Some(v) = arg else {
@@ -1479,14 +2016,14 @@ pub(crate) fn parse_cookie(
     Ok(())
 }
 
-enum TimeErr {
+pub(crate) enum TimeErr {
     Over,
     Char(char),
 }
 
 /// A time in seconds as `parse_time_err(.., TIME_UNIT_S)` reads it: digits, then `us`,
 /// `ms`, `s`, `m`, `h` or `d` (none: seconds), rounded up to a whole second.
-fn parse_time_secs(text: &str) -> Result<u32, TimeErr> {
+pub(crate) fn parse_time_secs(text: &str) -> Result<u32, TimeErr> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
         return Err(TimeErr::Char(text.chars().next().unwrap_or('\0')));
@@ -1537,10 +2074,23 @@ pub(crate) fn parse_srvtimeout(kw: &Token) -> Result<(), ConfigError> {
     ))
 }
 
+/// Where a `timeout` keyword applies, for the capability warning (`proxy_parse_timeout`,
+/// `src/proxy.c`): `client-fin` needs the frontend capability, `server-fin` the backend one.
+/// A `defaults` or `listen` section has both, so neither is warned there.
+pub(crate) enum TimeoutCap<'a> {
+    /// Both capabilities (a `defaults` or `listen` section): no capability warning.
+    Both,
+    /// A frontend: no backend capability, so `server-fin` is kept but warned as ignored.
+    Frontend(&'a str),
+    /// A backend: no frontend capability, so `client-fin` is kept but warned as ignored.
+    Backend(&'a str),
+}
+
 pub(crate) fn parse_timeout_directive(
     timeouts: &mut TimeoutConfig,
     tokens: &[Token],
     kw: &Token,
+    cap: &TimeoutCap,
 ) -> Result<(), ConfigError> {
     // `proxy_parse_timeout` (src/proxy.c), measured on 3.5-dev8: the word first, then the
     // value. `handshake` is in HAProxy's list and refused by it all the same.
@@ -1555,8 +2105,13 @@ pub(crate) fn parse_timeout_directive(
         "queue" => &mut timeouts.queue,
         "tunnel" => &mut timeouts.tunnel,
         "tarpit" => &mut timeouts.tarpit,
-        // HAProxy's, which Alcyon has no use for: refused rather than dropped (T240).
-        "client-fin" | "server-fin" | "client-hs" => &mut None,
+        // `mode tcp`: once a side has sent its FIN, this replaces that side's I/O timeout
+        // (`sc_set_hcto`, `src/stconn.c`).
+        "client-fin" => &mut timeouts.client_fin,
+        "server-fin" => &mut timeouts.server_fin,
+        // The handshake's timeout (the PROXY or NetScaler header, or the TLS accept) before
+        // the session begins; `proxy_parse_timeout` keeps it, frontend-capability only.
+        "client-hs" => &mut timeouts.client_hs,
         _ => {
             return Err(ConfigError::new(
                 kw.line,
@@ -1588,8 +2143,19 @@ pub(crate) fn parse_timeout_directive(
             format!("'timeout {target}' : unexpected extra argument '{}' after value '{}'.", extra.text, value.text),
         ));
     }
-    if matches!(target, "client-fin" | "server-fin" | "client-hs") {
-        return Err(ConfigError::new(kw.line, kw.col, format!("'timeout {target}' is not implemented in Alcyon")));
+    // `proxy_parse_timeout`: a timeout that needs a capability the section lacks is kept but
+    // warned as ignored. `client-fin` and `client-hs` need the frontend capability,
+    // `server-fin` the backend one; a `defaults`/`listen` section has both, so none is warned
+    // there.
+    if let TimeoutCap::Backend(name) = cap {
+        if target == "client-fin" || target == "client-hs" {
+            warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &format!("'timeout {target}' will be ignored because backend '{name}' has no frontend capability"));
+        }
+    }
+    if let TimeoutCap::Frontend(name) = cap {
+        if target == "server-fin" {
+            warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &format!("'timeout server-fin' will be ignored because frontend '{name}' has no backend capability"));
+        }
     }
     *slot = Some(dur);
     Ok(())
@@ -1695,6 +2261,32 @@ pub(crate) fn parse_maxconn(maxconn: &mut u32, tokens: &[Token], kw: &Token) -> 
     Ok(())
 }
 
+/// `fullconn <n>` in a backend (and inherited from `defaults`): the backend's dynamic
+/// connection limit (`srv_dynamic_maxconn`). In a frontend it is ignored with a warning
+/// (handled in `parse_frontend_directive`). C `atol`: a non-numeric argument is 0, so the
+/// backend falls back to the derived default.
+pub(crate) fn parse_fullconn(fullconn: &mut u32, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+    if tokens.len() < 2 || tokens[1].text.is_empty() {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            "'fullconn' expects an integer argument.",
+        ));
+    }
+    if let Some(extra) = tokens.get(2) {
+        if !extra.text.is_empty() {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'fullconn' cannot handle unexpected argument '{}'.", extra.text),
+            ));
+        }
+    }
+    let v = atol(&tokens[1].text);
+    *fullconn = u32::try_from(v).unwrap_or(0);
+    Ok(())
+}
+
 
 
 /// `grace`, removed from HAProxy in 2.5: refused in every proxy section with its text.
@@ -1783,14 +2375,8 @@ pub(crate) fn parse_use_server(
             "'use-server' requires either 'if' or 'unless' followed by a condition.",
         ));
     }
-    if tokens[1].text.contains("%[") || tokens[1].text.contains('%') {
-        return Err(ConfigError::new(
-            tokens[1].line,
-            tokens[1].col,
-            "'use-server' with a log-format server name is not implemented by Alcyon; \
-             the rule would pick no server",
-        ));
-    }
+    // A log-format server name (`%` / `%[`) is allowed: it is compiled at load and evaluated
+    // per request (`rule_compiled::use_server`), exactly like `use_backend`.
     // The check above leaves a condition to parse, so this never yields `None`.
     let server = tokens[1].text.clone();
     rules.extend(parse_acl_condition_from_tokens(&tokens[2..])?.map(|cond| UseServerRule { server, cond }));
@@ -1812,6 +2398,37 @@ pub(crate) fn parse_force_be_switch(
     }
     // The check above leaves a condition to parse, so this never yields `None`.
     rules.extend(parse_acl_condition_from_tokens(&tokens[1..])?);
+    Ok(())
+}
+
+pub(crate) fn parse_persist_rule(
+    rules: &mut Vec<PersistRule>,
+    is_force: bool,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    // A keyword followed by something that is not `if`/`unless` is refused; a bare keyword
+    // (no following keyword) is handled by the `None` below.
+    if let Some(t) = tokens.get(1) {
+        if !matches!(t.text.as_str(), "if" | "unless") {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'{}' requires either 'if' or 'unless' followed by a condition.", kw.text),
+            ));
+        }
+    }
+    let cond = match parse_acl_condition_from_tokens(&tokens[1..])? {
+        Some(c) => c,
+        None => {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'{}' requires either 'if' or 'unless' followed by a condition.", kw.text),
+            ));
+        }
+    };
+    rules.push(PersistRule { is_force, cond });
     Ok(())
 }
 
@@ -1890,6 +2507,11 @@ fn validate_tracking(listens: &[ListenSection], backends: &[BackendSection]) -> 
             if server.check {
                 return Err(err("unable to enable checks and tracking at the same time!".to_string()));
             }
+            // `_srv_parse_finalize` (src/server.c): `init-state` (even inherited from
+            // `default-server`) and `track` are refused together, before the target is sought.
+            if server.init_state != crate::InitState::None {
+                return Err(err("unable to set init-state and tracking at the same time!".to_string()));
+            }
             let (tpx, tsv) = tracked_target(px, spec);
             if !all.iter().any(|(n, _)| *n == tpx) {
                 return Err(err(format!("unable to find required proxy '{tpx}' for tracking.")));
@@ -1920,6 +2542,26 @@ pub(crate) fn validate_config(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
 ) -> Result<(), ConfigError> {
+    // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
+    // Alcyon does not implement; a mode-http proxy that sets or inherits either is refused.
+    for (mode, timeouts) in frontends
+        .iter()
+        .map(|f| (f.mode, &f.timeouts))
+        .chain(backends.iter().map(|b| (b.mode, &b.timeouts)))
+        .chain(listens.iter().map(|l| (l.mode, &l.timeouts)))
+    {
+        if mode != Mode::Http {
+            continue;
+        }
+        if timeouts.client_fin.is_some() || timeouts.server_fin.is_some() {
+            let which = if timeouts.client_fin.is_some() { "client-fin" } else { "server-fin" };
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("'timeout {which}' is implemented for 'mode tcp' only in Alcyon"),
+            ));
+        }
+    }
     // `quic` is a mux for HTTP: `src/cfgparse-listen.c` refuses it on a TCP-mode frontend.
     let mut quic_alerts = Vec::new();
     for f in frontends.iter().filter(|f| f.mode != Mode::Http) {
@@ -1963,6 +2605,27 @@ pub(crate) fn validate_config(
             ));
         }
     }
+    // `server ... redir <prefix>` is an HTTP-only feature (`src/proxy.c`): refuse it in any
+    // non-HTTP proxy. The proxy is named as `HAProxy` names it (`proxy` for a listen).
+    let check_redir = |type_str: &str, name: &str, servers: &[crate::ast::Server], extras: &ServerExtras| -> Result<(), ConfigError> {
+        for &(i, _) in &extras.redir {
+            if let Some(s) = servers.get(i as usize) {
+                let line = extras.name_lines.get(s.id.as_str()).copied().unwrap_or(1) as usize;
+                return Err(ConfigError::new(
+                    line,
+                    1,
+                    format!("{type_str} '{name}' : server cannot have cookie or redirect prefix in non-HTTP mode."),
+                ));
+            }
+        }
+        Ok(())
+    };
+    for l in listens.iter().filter(|l| l.mode != Mode::Http) {
+        check_redir("proxy", &l.name, &l.servers, &l.server_extras)?;
+    }
+    for b in backends.iter().filter(|b| b.mode != Mode::Http) {
+        check_redir("backend", &b.name, &b.servers, &b.server_extras)?;
+    }
     let bufsize = global.and_then(|g| g.bufsize).unwrap_or(16384);
     if bufsize < 16384 {
         // `src/proxy.c`: an HTTP proxy (frontend or listen) whose `bind` offers `h2` by ALPN
@@ -1987,7 +2650,7 @@ pub(crate) fn validate_config(
         // (`proto h2`, `switch-mode http proto h2`) with a buffer a frame does not fit in.
         // `HAProxy` then fails every HTTP/2 request on that bind (T223); Alcyon does not start
         // a listener that cannot serve.
-        let switch_h2 = |rules: &[TcpReqContentRule]| {
+        let switch_h2 = |rules: &[Located<TcpReqContentRule>]| {
             rules.iter().any(|r| matches!(&r.action, TcpReqContentAction::SwitchModeHttp { proto: Some(p) } if p == "h2"))
         };
         let cleartext = listens.iter().any(|l| l.binds.iter().any(|b| b.proto.as_deref() == Some("h2")) || switch_h2(&l.tcp_req_content_rules))
@@ -2002,8 +2665,13 @@ pub(crate) fn validate_config(
     }
 
     // `use-server` names are resolved when the configuration loads (`check_config_validity`).
+    // A log-format name (`%` / `%[`) is resolved per request, so only static names are looked
+    // up here.
     for l in listens {
         for r in &l.use_servers {
+            if r.server.contains('%') {
+                continue;
+            }
             if !l.servers.iter().any(|s| s.id == r.server) {
                 return Err(ConfigError::alerts(vec![(0, format!(
                     "proxy '{}' : unable to find server '{}' referenced in a 'use-server' rule.", l.name, r.server))]));
@@ -2012,13 +2680,69 @@ pub(crate) fn validate_config(
     }
     for b in backends {
         for r in &b.use_servers {
+            if r.server.contains('%') {
+                continue;
+            }
             if !b.servers.iter().any(|s| s.id == r.server) {
                 return Err(ConfigError::alerts(vec![(0, format!(
                     "backend '{}' : unable to find server '{}' referenced in a 'use-server' rule.", b.name, r.server))]));
             }
         }
     }
+    // `init_srv_check` (`src/check.c`): a health check needs a port from somewhere —
+    // `check port`, the port of the address of `check addr`, or the server's own port.
+    // A server whose port is an offset (`+N`/`-N`) or absent is `SRV_F_MAPPORTS` and has
+    // none of those: refuse, unless a `tcp-check` `connect` step carries one. `HAProxy`
+    // prints one alert per such server, without file and line.
+    let mut check_port_alerts: Vec<(usize, String)> = Vec::new();
+    'proxies: for (ptype, name, servers, extras, tcp_check, tcp_checks) in listens
+        .iter()
+        .map(|l| ("proxy", &l.name, &l.servers, &l.server_extras, l.tcp_check, &l.tcp_checks))
+        .chain(backends.iter().map(|b| ("backend", &b.name, &b.servers, &b.server_extras, b.tcp_check, &b.tcp_checks)))
+    {
+        for s in servers {
+            if !s.check {
+                continue;
+            }
+            // The port the check connects to: `check port`, then the server's own port
+            // (`check addr` here carries an IP and never a port).
+            if s.check_port.is_some_and(|p| p > 0) || s.addr.port() > 0 {
+                continue;
+            }
+            // A server whose address is a name resolves at check time: `init_srv_check`
+            // skips the test for non-inet addresses, and so does this one.
+            let check_inet = s.pool.as_ref().and_then(|p| p.check_addr).is_some() || !s.addr.ip().is_unspecified();
+            if !check_inet {
+                continue;
+            }
+            // The `tcp-check` rules only count with `option tcp-check`; without it
+            // `HAProxy` warns and ignores them, so the rule set is empty.
+            let rules: &[crate::ast::TcpCheckAction] = if tcp_check { tcp_checks } else { &[] };
+            let line = extras.name_lines.get(s.id.as_str()).copied().unwrap_or(0) as usize;
+            let msg = if rules.is_empty() {
+                format!("config: {ptype} '{name}': server '{}' has neither service port nor check port.", s.id)
+            } else {
+                // `get_first_tcpcheck_rule`: the first rule after comments.
+                let first = rules.iter().find(|r| !matches!(r, crate::ast::TcpCheckAction::Comment(_)));
+                let first_has_port = matches!(first, Some(crate::ast::TcpCheckAction::Connect { port: Some(p), .. }) if *p > 0);
+                if !first_has_port {
+                    format!("config: {ptype} '{name}': server '{}' has neither service port nor check port nor tcp_check rule 'connect' with port information.", s.id)
+                } else if rules.iter().any(|r| matches!(r, crate::ast::TcpCheckAction::Connect { port: None, .. }) || matches!(r, crate::ast::TcpCheckAction::Connect { port: Some(0), .. })) {
+                    format!("config: {ptype} '{name}': server '{}' has neither service port nor check port, and a tcp_check rule 'connect' with no port information.", s.id)
+                } else {
+                    continue;
+                }
+            };
+            // `init_srv_check` returns `ERR_ABORT`: the check stops at the first one.
+            check_port_alerts.push((line, msg));
+            break 'proxies;
+        }
+    }
+    if !check_port_alerts.is_empty() {
+        return Err(ConfigError::alerts(check_port_alerts));
+    }
     validate_tracking(listens, backends)?;
+    validate_guids(listens, frontends, backends)?;
     stick::validate_stick_rules(listens, frontends, backends)?;
     for proxy in listens {
         if proxy.mode == Mode::Http && proxy.cookie.is_some() && proxy.servers.is_empty() {
@@ -2044,6 +2768,127 @@ pub(crate) fn validate_config(
             ));
         }
     }
+    // `log backend@<name>`: the target must name a `mode log` backend (`src/log.c`,
+    // `resolve_logger`). One alert per broken reference, named with the section that
+    // declared the line, as HAProxy prints it.
+    let mut log_alerts: Vec<(usize, String)> = Vec::new();
+    let mut check_log_target = |section: &str, name: &str, logs: &[crate::ast::LogConfig]| {
+        for cfg in logs {
+            let Some(target_name) = cfg.target.backend_name() else { continue };
+            let Some(be) = backends.iter().find(|b| b.name == target_name) else {
+                log_alerts.push((cfg.line, format!(
+                    "log directive declared in {section} section '{name}' at line {} uses unknown log backend '{target_name}'.",
+                    cfg.line)));
+                continue;
+            };
+            if be.mode != Mode::Log {
+                log_alerts.push((cfg.line, format!(
+                    "log directive declared in {section} section '{name}' at line {} uses incompatible log backend '{target_name}'.",
+                    cfg.line)));
+            }
+        }
+    };
+    if let Some(g) = global {
+        check_log_target("global", "global", &g.logs);
+    }
+    for l in listens {
+        check_log_target("proxy", &l.name, &l.logs);
+    }
+    for f in frontends {
+        check_log_target("frontend", &f.name, &f.logs);
+    }
+    for b in backends {
+        check_log_target("backend", &b.name, &b.logs);
+    }
+    if !log_alerts.is_empty() {
+        return Err(ConfigError::alerts(log_alerts));
+    }
+    Ok(())
+}
+
+fn validate_guids(
+    listens: &[ListenSection],
+    frontends: &[FrontendSection],
+    backends: &[BackendSection],
+) -> Result<(), ConfigError> {
+    let any = listens.iter().any(|l| l.guid.is_some() || !l.server_extras.guid.is_empty())
+        || frontends.iter().any(|f| f.guid.is_some())
+        || backends.iter().any(|b| b.guid.is_some() || !b.server_extras.guid.is_empty())
+        || listens.iter().any(|l| l.binds.iter().any(|b| b.guid.is_some()))
+        || frontends.iter().any(|f| f.binds.iter().any(|b| b.guid.is_some()));
+    if !any {
+        return Ok(());
+    }
+    let mut seen: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    fn insert<'a>(seen: &mut std::collections::BTreeMap<&'a str, String>, guid: &'a str, desc: String) -> Result<(), ConfigError> {
+        if let Some(prev) = seen.get(guid) {
+            return Err(ConfigError::new(1, 1, format!("'guid': duplicate entry with {prev}")));
+        }
+        seen.insert(guid, desc);
+        Ok(())
+    }
+    for l in listens {
+        if let Some(ref g) = l.guid {
+            insert(&mut seen, g, format!("proxy {}", l.name))?;
+        }
+        for &(idx, ref g) in &l.server_extras.guid {
+            if let Some(s) = l.servers.get(idx as usize) {
+                insert(&mut seen, g, format!("server {}/{}", l.name, s.id))?;
+            }
+        }
+    }
+    for f in frontends {
+        if let Some(ref g) = f.guid {
+            insert(&mut seen, g, format!("frontend {}", f.name))?;
+        }
+    }
+    for b in backends {
+        if let Some(ref g) = b.guid {
+            insert(&mut seen, g, format!("backend {}", b.name))?;
+        }
+        for &(idx, ref g) in &b.server_extras.guid {
+            if let Some(s) = b.servers.get(idx as usize) {
+                insert(&mut seen, g, format!("server {}/{}", b.name, s.id))?;
+            }
+        }
+    }
+    // Listener GUIDs are generated last (`bind_generate_guid` runs at proxy setup), so
+    // they collide with anything inserted above and report the other object.
+    let file = crate::env::file();
+    for l in listens {
+        for b in &l.binds {
+            if let Some(ref g) = b.guid {
+                insert_listener(&mut seen, g, &l.name, &file, b.line)?;
+            }
+        }
+    }
+    for f in frontends {
+        for b in &f.binds {
+            if let Some(ref g) = b.guid {
+                insert_listener(&mut seen, g, &f.name, &file, b.line)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `guid_insert` for a listener GUID: the same tree, the same message, and the same
+/// description (`listener <frontend> (<file>:<line>)`) the oracle prints.
+fn insert_listener<'a>(
+    seen: &mut std::collections::BTreeMap<&'a str, String>,
+    guid: &'a str,
+    proxy_name: &str,
+    file: &str,
+    line: usize,
+) -> Result<(), ConfigError> {
+    if let Some(prev) = seen.get(guid) {
+        return Err(ConfigError::new(
+            line,
+            1,
+            format!("error on GUID generation : duplicate entry with {prev}. You may fix it by adjusting guid-prefix."),
+        ));
+    }
+    seen.insert(guid, format!("listener {proxy_name} ({file}:{line})"));
     Ok(())
 }
 
@@ -2066,6 +2911,45 @@ mod tests {
         assert!(CurrentSection::Backend(be.clone()).explicit_id().is_none());
         be.id = Some(4);
         assert_eq!(CurrentSection::Backend(be).explicit_id(), Some(("backend", "b", 4)));
+    }
+
+    #[test]
+    fn backend_from_defaults_and_guid_parsing() {
+        let cfg = parse_str(
+            "defaults dflt\n  mode http\n  timeout connect 2s\n  balance leastconn\n\
+             frontend fe\n  bind 127.0.0.1:0\n  guid g_fe\n\
+             backend be\n  guid g_be\n  server s1 127.0.0.1:8080 guid g_srv\n\
+             listen li\n  bind 127.0.0.1:0\n  guid g_li\n",
+        )
+        .expect("parse");
+        assert_eq!(cfg.frontends[0].guid.as_deref(), Some("g_fe"));
+        assert_eq!(cfg.backends[0].guid.as_deref(), Some("g_be"));
+        assert_eq!(cfg.backends[0].server_extras.guid.len(), 1);
+        assert_eq!(cfg.backends[0].server_extras.guid[0].1.as_ref(), "g_srv");
+        assert_eq!(cfg.listens[0].guid.as_deref(), Some("g_li"));
+
+        let be = backend_from_defaults("nb", &cfg.defaults_sections[0], Some(Mode::Tcp), Some("g_nb"));
+        assert_eq!(be.name, "nb");
+        assert_eq!(be.mode, Mode::Tcp);
+        assert_eq!(be.guid.as_deref(), Some("g_nb"));
+        assert_eq!(be.balance, BalanceAlgorithm::Leastconn);
+        assert!(be.balance_set);
+        assert_eq!(be.timeouts.connect, Some(Duration::from_secs(2)));
+
+        let err_def = parse_str("defaults d\n  guid g1\n").unwrap_err();
+        assert!(err_def.message.contains("'guid' not allowed in 'defaults' section."), "{err_def:?}");
+        let err_dup = parse_str("backend b1\n  guid g1\nbackend b2\n  guid g1\n").unwrap_err();
+        assert!(err_dup.message.contains("duplicate entry with backend b1"), "{err_dup:?}");
+        let err_missing = parse_str("backend b1\n  guid\n").unwrap_err();
+        assert!(err_missing.message.contains("'guid' : expects an argument"), "{err_missing:?}");
+        let err_srv_fmt = parse_str("backend b1\n  server s1 127.0.0.1:80 guid bad@\n").unwrap_err();
+        assert!(err_srv_fmt.message.contains("invalid character '@'"), "{err_srv_fmt:?}");
+        let err_li_dup = parse_str(
+            "listen l1\n  mode http\n  server s1 127.0.0.1:80 guid gs\n\
+             listen l2\n  mode http\n  server s2 127.0.0.1:81 guid gs\n",
+        )
+        .unwrap_err();
+        assert!(err_li_dup.message.contains("duplicate entry with server l1/s1"), "{err_li_dup:?}");
     }
 
     #[test]
@@ -2341,15 +3225,9 @@ backend b2
         let always = parse_str("backend b\n hash-preserve-affinity always\n server s1 127.0.0.1:8001\n").unwrap();
         assert_eq!(always.backends[0].hash_preserve_affinity, Some(HashPreserveAffinity::Always));
 
-        // Alcyon has no per-server request queue, so it cannot hold a request at a saturated
-        // server until that server's own queue fills -- AGENTS.md #5: an unimplemented
-        // action must not parse as if it worked.
-        let maxqueue_err = parse_str("backend b\n hash-preserve-affinity maxqueue\n server s1 127.0.0.1:8001\n").unwrap_err();
-        assert!(
-            maxqueue_err.message.contains("not implemented"),
-            "hash-preserve-affinity maxqueue must be refused, not silently accepted: {}",
-            maxqueue_err.message
-        );
+        // `hash-preserve-affinity maxqueue` is now implemented: it is accepted.
+        let maxqueue = parse_str("backend b\n hash-preserve-affinity maxqueue\n server s1 127.0.0.1:8001\n").unwrap();
+        assert_eq!(maxqueue.backends[0].hash_preserve_affinity, Some(HashPreserveAffinity::MaxQueue));
 
         let bad_hash_type = parse_str("backend b\n hash-type bogus\n server s1 127.0.0.1:8001\n").unwrap_err();
         assert_eq!(bad_hash_type.message, "'hash-type' only supports 'consistent' and 'map-based'.");
@@ -2374,7 +3252,7 @@ frontend fe_rate
         assert_eq!(st.store_fields, vec!["conn_rate(10s)", "conn_cur"]);
         // `stick on` in a frontend is ignored, as `HAProxy` does; `track-sc0` is kept.
         assert_eq!(fe.stick_rules.len(), 1);
-        assert_eq!(fe.stick_rules[0].rule_type, StickRuleType::TrackSc0);
+        assert_eq!(fe.stick_rules[0].rule_type, StickRuleType::TrackSc(0));
     }
 
     #[test]

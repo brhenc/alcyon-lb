@@ -177,3 +177,28 @@ should be opt-in at chosen boundaries, as Swift's is, not a freeze of the whole 
 - A resilient mode in which generic functions and types can cross a shared-library boundary
   through indirection, at a cost paid only there.
 - A versioned, shareable std built on top of those two.
+
+## 7. TLS cipher, curve and signature-algorithm defaults (added 2026-11-30)
+
+TLS cipher, curve and signature-algorithm defaults: Alcyon refuses these deliberately, because
+its TLS library can't set them. That covers `ssl-default-{bind,server}-{ciphers,ciphersuites,curves}`
+in `global`, and `ciphers`, `ciphersuites`, `curves`, `sigalgs`, `client-sigalgs` and `ecdhe` on
+`bind` and `server` lines (`crates/alcyon-config/src/parser/global.rs` around line 1283,
+`bind_keywords.rs`, `server.rs`; the decision is `tradeoff.md` 6.38).
+
+**What is missing upstream (rustls).** rustls has no OpenSSL cipher-string language (aliases,
+`!`/`+`/`-`, `@STRENGTH`), no names for suites, groups and signature schemes in OpenSSL's
+spelling, and no per-connection setting for the signature schemes the server signs with (that is
+chosen inside the key's `choose_scheme`). A small crate that maps OpenSSL's strings onto a
+`CryptoProvider`'s lists, refusing what the provider does not have, would serve every rustls
+user migrating from an OpenSSL configuration, not only Alcyon.
+
+**Check first.** The provider struct does expose `tls12_cipher_suites`, `tls13_cipher_suites`,
+`kx_groups` and `signature_verification_algorithms` as lists, and Alcyon already narrows the
+suite lists to honour `ssl-min-ver`/`ssl-max-ver` (`crates/alcyon-tls/src/provider.rs` `of`).
+So narrowing to exact names may be doable in Alcyon itself, in the vendored provider
+(`vendor/rustls-ringalcyon`) or on top of it, without an upstream change: `tasks/T665-tls-cipher-selection-vendored.md`
+finds out which part really needs upstream work.
+
+**What would help.** An OpenSSL-compatible name table and string parser for rustls (a crate or
+rustls itself); a hook to restrict the server's signing schemes per configuration.

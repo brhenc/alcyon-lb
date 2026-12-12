@@ -64,7 +64,7 @@ pub struct AgentView<'a> {
     pub last_status_desc: &'static str,
     pub last_status_info: Option<Cow<'a, str>>,
     pub duration_ms: u32,
-    pub addr: Option<IpAddr>,
+    pub addr: Option<SocketAddr>,
     pub port: u16,
 }
 
@@ -137,10 +137,39 @@ impl AgentCheckState {
     }
 
     fn target(&self) -> SocketAddr {
-        SocketAddr::new(
-            self.config.addr.unwrap_or_else(|| self.srv_addr.ip()),
-            self.config.port.unwrap_or_else(|| self.srv_addr.port()),
-        )
+        // `tcpcheck_eval_connect` with the agent's `check`: the address is
+        // `agent-addr`, else the `addr` address, else the server's; the port is the
+        // agent's own (`agent-port`, backfilled by the `port` keyword while
+        // `agent-port` was unwritten) -- `addr`'s port never feeds it.
+        let ip = match self.config.addr {
+            Some(a) => a.ip(),
+            None => self.srv_addr.ip(),
+        };
+        let port = self.config.port.unwrap_or(self.srv_addr.port());
+        SocketAddr::new(ip, port)
+    }
+
+    /// Formats the agent-check log line as `HAProxy` does under `option log-health-checks`.
+    #[must_use]
+    pub fn log_line(&self, backend: &str, server: &str) -> String {
+        let verb = if matches!(self.last_status_code, "L7OKD" | "CHECKED") {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        let (h, st) = if self.health > 0 { (1, "UP") } else { (0, "DOWN") };
+        let mut out = format!(
+            "Agent check for server {backend}/{server} {verb}, reason: {}, code: 0",
+            self.last_status_desc
+        );
+        if let Some(info) = self.last_status_info.as_deref() {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!(", info: \"{info}\""));
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(", check duration: {}ms, status: {h}/1 {st}.", self.duration_ms),
+        );
+        out
     }
 
     fn finish_sock(
@@ -220,6 +249,12 @@ pub fn step_agent_check(
     proxies: &crate::table::Table,
     checks: &mut [ServerCheckState],
 ) -> Tick {
+    if !agent.enabled {
+        retire_agent_check(agent, fdtab, poller);
+        let next = now.add(agent.inter_ms());
+        agent.next_check = next;
+        return next;
+    }
     match std::mem::replace(&mut agent.sub_state, AgentSubState::Idle) {
         AgentSubState::Idle => start_agent_check(agent, fdtab, poller, now),
         AgentSubState::Connecting { sock, start_tick } if now.0 >= agent.exp.0 => {
@@ -480,7 +515,7 @@ fn apply_agent_reply(
         if health_status.0 == "L7OKD" {
             let regular_down = checks
                 .iter()
-                .find(|c| c.proxy() == p && c.server() == s)
+                .find(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED")
                 .is_some_and(|c| c.enabled && c.health < c.config.rise);
             if !regular_down {
                 crate::track::apply_health(proxies, checks, p, s, true, crate::srvlog::Cause::Cli);
@@ -539,6 +574,8 @@ mod tests {
             AgentCheckConfig {
                 enabled: true,
                 addr: None,
+                agent_addr_set: false,
+                agent_port_set: true,
                 port: Some(2),
                 send: None,
                 inter: Some(Duration::from_millis(50)),
@@ -607,7 +644,7 @@ mod tests {
         let mut poller = Poller::new(64).expect("poller");
 
         // 1. Immediate raw::connect error (EACCES to 255.255.255.255:1 or EADDRNOTAVAIL to 0.0.0.0:0)
-        agent.config.addr = Some("255.255.255.255".parse().unwrap());
+        agent.config.addr = Some("255.255.255.255:1".parse().unwrap());
         agent.config.port = Some(1);
         let next = step_agent_check(&mut agent, &mut fdtab, &mut poller, Tick(10), &proxies, &mut checks);
         assert_eq!(agent.last_status_code, "L4CON");

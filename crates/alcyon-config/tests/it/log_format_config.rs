@@ -21,7 +21,7 @@ fn the_last_format_directive_wins() {
     let c = fe("  log-format \"X %ci\"\n  option httplog\n").expect("parse");
     assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Http { clf: false }));
     let c = fe("  option httplog\n  log-format \"Y %ci\"\n").expect("parse");
-    assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Custom("Y %ci".to_string())));
+    assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Custom(alcyon_config::Located::at(6, "Y %ci".to_string()).unwrap())));
     let c = fe("  option tcplog clf\n").expect("parse");
     assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Tcp { clf: true }));
 }
@@ -34,7 +34,7 @@ fn defaults_are_inherited() {
     )
     .expect("parse");
     assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Http { clf: false }));
-    assert_eq!(c.frontends[0].unique_id_format.as_deref(), Some("ID-%rt"));
+    assert_eq!(c.frontends[0].unique_id_format.as_deref().map(String::as_str), Some("ID-%rt"));
     assert_eq!(c.backends[0].unique_id_header.as_deref(), Some("X-ID"));
 }
 
@@ -78,37 +78,60 @@ fn what_haproxy_refuses_is_refused() {
     // `option httpslog` is the HTTP log with the TLS fields (T165), and takes no argument.
     assert_eq!(fe("  option httpslog\n").expect("loads").frontends[0].log_format, Some(LogFormatSpec::Https));
     assert_eq!(fe("  option httpslog extra\n").expect("loads").frontends[0].log_format, Some(LogFormatSpec::Https));
-    // Not implemented in Alcyon: refused rather than accepted and dropped.
-    for (body, why) in [
-        ("  capture cookie c len 5\n", "capture cookie"),
-    ] {
-        let err = fe(body).expect_err(body);
-        assert!(err.message.contains(why) && err.message.contains("not implemented"), "{body}: {}", err.message);
-    }
 }
 
-/// `proxy-v2-options`, measured with `haproxy -c` 2026-10-03: `unique-id` and the other
-/// documented options load; anything else is "'bogus' : proxy v2 option not implemented",
-/// on `server` and `default-server` alike, and so is an empty list.
+/// `proxy-v2-options`, measured with `haproxy -c` 2026-10-03 (crc32c/authority re-measured
+/// for this change): `unique-id`, `crc32c` and `authority` load and set their bits, on
+/// `server` and `default-server` alike (the line's own options join the inherited ones);
+/// anything else is "'bogus' : proxy v2 option not implemented", and so is an empty list.
+/// The SSL options (T281) load and set their bits, each implying the `SSL` TLV.
 #[test]
 fn proxy_v2_options_unique_id_is_kept_and_the_rest_refused() {
+    use alcyon_config::ast::server::{
+        PPV2_AUTHORITY, PPV2_CERT_CN, PPV2_CERT_KEY, PPV2_CERT_SIG, PPV2_CRC32C, PPV2_SSL,
+        PPV2_SSL_CIPHER, PPV2_UNIQUE_ID,
+    };
     let be = |line: &str| parse_str(&format!("backend b\n  mode http\n{line}\n"));
     let cfg = be("  server s 127.0.0.1:1 send-proxy-v2 proxy-v2-options unique-id").expect("loads");
-    assert!(cfg.backends[0].servers[0].proxy_v2_unique_id);
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, PPV2_UNIQUE_ID);
+    let cfg = be("  server s 127.0.0.1:1 send-proxy-v2 proxy-v2-options unique-id,crc32c,authority").expect("loads");
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, PPV2_UNIQUE_ID | PPV2_CRC32C | PPV2_AUTHORITY);
+    let cfg = be("  server s 127.0.0.1:1 send-proxy-v2 proxy-v2-options crc32c,crc32c").expect("loads");
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, PPV2_CRC32C);
     let cfg = be("  default-server proxy-v2-options unique-id\n  server s 127.0.0.1:1 send-proxy-v2").expect("loads");
-    assert!(cfg.backends[0].servers[0].proxy_v2_unique_id, "inherited from default-server");
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, PPV2_UNIQUE_ID, "inherited from default-server");
+    let cfg = be("  default-server proxy-v2-options crc32c\n  server s 127.0.0.1:1 send-proxy-v2 proxy-v2-options authority").expect("loads");
+    assert_eq!(
+        cfg.backends[0].servers[0].proxy_v2_options,
+        PPV2_CRC32C | PPV2_AUTHORITY,
+        "the line's options join the inherited ones"
+    );
     let cfg = be("  server s 127.0.0.1:1 send-proxy-v2").expect("loads");
-    assert!(!cfg.backends[0].servers[0].proxy_v2_unique_id);
+    assert_eq!(cfg.backends[0].servers[0].proxy_v2_options, 0);
+    // The SSL options (T281) load and set their bit: each implies the `ssl` bit, the
+    // others set their own too.
+    for (opt, want) in [
+        ("ssl", PPV2_SSL),
+        ("cert-cn", PPV2_SSL | PPV2_CERT_CN),
+        ("ssl-cipher", PPV2_SSL | PPV2_SSL_CIPHER),
+        ("cert-sig", PPV2_SSL | PPV2_CERT_SIG),
+        ("cert-key", PPV2_SSL | PPV2_CERT_KEY),
+    ] {
+        let cfg = be(&format!("  server s 127.0.0.1:1 proxy-v2-options {opt}")).expect("loads");
+        assert_eq!(
+            cfg.backends[0].servers[0].proxy_v2_options,
+            want,
+            "the `{opt}` option"
+        );
+    }
     for (line, why) in [
         ("  server s 127.0.0.1:1 proxy-v2-options bogus", "'bogus' : proxy v2 option not implemented"),
         ("  server s 127.0.0.1:1 proxy-v2-options unique-id,bogus", "'bogus' : proxy v2 option not implemented"),
         ("  server s 127.0.0.1:1 proxy-v2-options", "'' : proxy v2 option not implemented"),
+        ("  server s 127.0.0.1:1 proxy-v2-options crc32c,foo", "'foo' : proxy v2 option not implemented"),
+        ("  server s 127.0.0.1:1 proxy-v2-options crc32c,", "'' : proxy v2 option not implemented"),
+        ("  server s 127.0.0.1:1 proxy-v2-options CRC32C", "'CRC32C' : proxy v2 option not implemented"),
         ("  default-server proxy-v2-options bogus", "'bogus' : proxy v2 option not implemented"),
-        // HAProxy has these; Alcyon does not send them, so it refuses them rather than
-        // sending a header without them.
-        ("  server s 127.0.0.1:1 proxy-v2-options unique-id,crc32c", "'crc32c'"),
-        ("  server s 127.0.0.1:1 proxy-v2-options ssl", "'ssl'"),
-        ("  server s 127.0.0.1:1 proxy-v2-options authority", "'authority'"),
     ] {
         let err = be(line).expect_err(line);
         assert!(err.message.contains(why), "{line}: {}", err.message);
@@ -146,7 +169,7 @@ fn unique_id_header_and_capture_errors_are_haproxy_s() {
 #[test]
 fn formats_in_defaults_listen_and_backend() {
     let cfg = parse_str("defaults\n  mode http\n  log-format \"D %ci\"\nlisten l\n  bind 127.0.0.1:1\n  option httplog clf\n  capture request header host len 3\n").expect("loads");
-    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.log_format.clone()), Some(LogFormatSpec::Custom("D %ci".into())));
+    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.log_format.clone()), Some(LogFormatSpec::Custom(alcyon_config::Located::at(3, "D %ci".to_string()).unwrap())));
     let l = &cfg.listens[0];
     assert_eq!(l.log_format, Some(LogFormatSpec::Http { clf: true }));
     assert_eq!(l.req_header_captures, [HeaderCapture { name: "host".into(), len: 3, slot: 0 }]);
@@ -209,7 +232,7 @@ fn listen_formats_and_log_option_errors_in_every_section() {
     let cfg = parse_str("listen l\n  mode http\n  bind 127.0.0.1:1\n  log-format \"L %ci\"\n  declare capture request len 4\n")
         .expect("loads");
     let l = &cfg.listens[0];
-    assert_eq!(l.log_format, Some(LogFormatSpec::Custom("L %ci".into())));
+    assert_eq!(l.log_format, Some(LogFormatSpec::Custom(alcyon_config::Located::at(4, "L %ci".to_string()).unwrap())));
     assert_eq!(l.req_header_captures, [HeaderCapture { name: String::new(), len: 4, slot: 0 }]);
     for cfg in [
         "defaults\n  mode http\n  option httplog foo\n",
@@ -247,10 +270,10 @@ fn error_log_format_is_kept_inherited_and_ignored_in_a_backend() {
          backend k\n  error-log-format \"K\"\n",
     )
     .expect("loads");
-    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.error_log_format.as_deref()), Some("D %ci"));
-    assert_eq!(cfg.frontends[0].error_log_format.as_deref(), Some("D %ci"));
-    assert_eq!(cfg.frontends[1].error_log_format.as_deref(), Some("B %ft"));
-    assert_eq!(cfg.listens[0].error_log_format.as_deref(), Some("D %ci"));
+    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.error_log_format.as_deref().map(String::as_str)), Some("D %ci"));
+    assert_eq!(cfg.frontends[0].error_log_format.as_deref().map(String::as_str), Some("D %ci"));
+    assert_eq!(cfg.frontends[1].error_log_format.as_deref().map(String::as_str), Some("B %ft"));
+    assert_eq!(cfg.listens[0].error_log_format.as_deref().map(String::as_str), Some("D %ci"));
     for (body, why) in [("  error-log-format\n", "expects an argument"), ("  error-log-format a b\n", "expects only one argument")] {
         let err = fe(body).expect_err(body);
         assert!(err.message.contains(why), "{body}: {}", err.message);
@@ -261,7 +284,7 @@ fn error_log_format_is_kept_inherited_and_ignored_in_a_backend() {
 #[test]
 fn a_listen_sections_own_error_log_format_is_kept() {
     let cfg = parse_str("defaults\n  mode http\n  error-log-format \"D\"\nlisten l\n  bind 127.0.0.1:3\n  error-log-format \"L %ci\"\n").expect("loads");
-    assert_eq!(cfg.listens[0].error_log_format.as_deref(), Some("L %ci"));
+    assert_eq!(cfg.listens[0].error_log_format.as_deref().map(String::as_str), Some("L %ci"));
     let err = parse_str("listen l\n  bind 127.0.0.1:3\n  error-log-format a b\n").expect_err("two args");
     assert!(err.message.contains("expects only one argument"), "{}", err.message);
 }
@@ -281,11 +304,11 @@ fn log_format_sd_is_kept_inherited_and_ignored_in_a_backend() {
     )
     .expect("loads");
     let d = Some("[d@1 f=\"%f\"]");
-    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.log_format_sd.as_deref()), d);
-    assert_eq!(cfg.frontends[0].log_format_sd.as_deref(), d);
-    assert_eq!(cfg.frontends[1].log_format_sd.as_deref(), Some("[b@1]"));
-    assert_eq!(cfg.listens[0].log_format_sd.as_deref(), d);
-    assert_eq!(cfg.listens[1].log_format_sd.as_deref(), Some("[m@1]"));
+    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.log_format_sd.as_deref().map(String::as_str)), d);
+    assert_eq!(cfg.frontends[0].log_format_sd.as_deref().map(String::as_str), d);
+    assert_eq!(cfg.frontends[1].log_format_sd.as_deref().map(String::as_str), Some("[b@1]"));
+    assert_eq!(cfg.listens[0].log_format_sd.as_deref().map(String::as_str), d);
+    assert_eq!(cfg.listens[1].log_format_sd.as_deref().map(String::as_str), Some("[m@1]"));
     for (body, why) in [("  log-format-sd\n", "log-format-sd expects an argument."), ("  log-format-sd a b\n", "log-format-sd expects only one argument, don't forget to escape spaces!")] {
         let err = fe(body).expect_err(body);
         assert!(err.message.contains(why), "{body}: {}", err.message);

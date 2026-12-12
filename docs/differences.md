@@ -154,13 +154,15 @@ million steps on a real header is a pattern to rewrite.
 The plain pattern `^/(a+)+$`, with no PCRE-only feature, is not backtracking at all on Alcyon
 (it runs in `regex`, linear time) and gives the answer PCRE2 gives.
 
-## `use_backend` with a log-format name
+## `use_backend` and `use-server` with a log-format name
 
-`use_backend %[req.hdr(x)]` (a backend name built per request) is refused at load with
-`'use_backend' with a log-format backend name is not implemented by Alcyon`. HAProxy accepts
-it, skips the rule when the built name is no backend, and does not check the name at load.
-`use-server` with a log-format server name is refused the same way. Name the backends in
-`use_backend ... if` rules instead.
+No difference any more. `use_backend %[req.hdr(x)]` (a backend name built per request) works
+as in HAProxy: the rule is skipped when the built name is no backend, and the name is not
+checked at load (measured 11-28 against 3.5-dev11: `b1`, `b2`, an unknown name and no header
+pick the same backends on both). `use-server` with a log-format server name is implemented (the name is built per request and
+looked up by name): it picks a server that is found and up, skips the rule when the server is down
+or in maintenance, and breaks out of the rules — leaving the backend's load balancer to run —
+when the name renders to the empty string or names no server.
 
 ## Out of Milestone 1 scope: refused at load (T164)
 
@@ -322,6 +324,33 @@ limit: its listener is polled level-triggered and an accept loop drains the back
 which is what every measurement so far was made with. Set `tune.maxaccept 4` to get
 HAProxy's behaviour.
 
+## HTTP/1 header names keep their case; `tune.alcyon.h1-lowercase-headers on|off` (X5, decision D-E)
+
+HAProxy writes the name of every header it forwards on HTTP/1 in lower case, in both directions:
+the names it received and the ones a rule added. Alcyon writes each name in the case it came in
+(or the case the rule wrote it in). This is deliberate and is the default: lowercasing breaks
+software that matches header names by case, and some setups cannot work with it at all, for
+example ad serving that aggregates and serves responses from many different origin servers.
+
+Measured on 11-26 (HAProxy 3.5-dev11, Alcyon aaa48971), `frontend` with
+`http-request set-header X-Added-Req yes` and `http-response set-header X-Added-Resp yes`, the
+client sending `X-Client-Mixed`, the server answering `X-Backend-Mixed`:
+
+| where | HAProxy | Alcyon (default) | Alcyon, `tune.alcyon.h1-lowercase-headers on` |
+|---|---|---|---|
+| the server receives | `x-client-mixed`, `x-added-req` | `X-Client-Mixed`, `X-Added-Req` | `x-client-mixed`, `x-added-req` |
+| the client receives | `x-backend-mixed`, `x-added-resp` | `X-Backend-Mixed`, `X-Added-Resp` | `x-backend-mixed`, `x-added-resp` |
+
+- `tune.alcyon.h1-lowercase-headers on` (global, Alcyon-only; HAProxy refuses it as unknown)
+  writes every forwarded HTTP/1 header name in lower case, as HAProxy does. It is off when unset
+  and is meant only for a setup that depends on HAProxy's lower-case names.
+- `h1-case-adjust`, `h1-case-adjust-file` and `option h1-case-adjust-bogus-client|server` work as
+  in HAProxy and are applied on top of either mode: a name in the table is written in the
+  table's case (`h1_format_htx_hdr`, `crates/alcyon-proto/src/h1_encode.rs`).
+- Header values are not affected; only names.
+- Tests that compare HTTP/1 heads with HAProxy compare header names case-insensitively, or set
+  `tune.alcyon.h1-lowercase-headers on`.
+
 ## Chunked bodies: chunks are not merged (T302)
 
 Like HAProxy, Alcyon forwards a chunked body (either way) with each chunk-size line rewritten:
@@ -365,6 +394,7 @@ in HAProxy).
 | After a `wait-for-body` 408 | keeps the connection | closes it | none needed |
 | Stalled HTTP/1 upload | 400 at 2x `timeout client` | 400 at 1x `timeout client` (stricter) (VV-9) | none needed |
 | TLS handshake that stalls | `timeout client` only | also `timeout http-request` (stricter) | none needed |
+| `timeout client-hs` on a QUIC bind | applies to the QUIC handshake (`quic_conn.c`) | not implemented (out of scope): QUIC handshakes are not timed by `timeout client-hs` | none needed |
 | h2 connection that never sends a request | GOAWAY at `timeout http-request` | close at `timeout http-request` without GOAWAY | none needed |
 
 ## Request-head violations that dev11 refuses and its `http-hardening` can accept
@@ -388,14 +418,15 @@ only its own option, with HAProxy's message for any other word. An unknown norma
 refused, as HAProxy does. Alcyon does not yet require `expose-experimental-directives` for
 `normalize-uri` (HAProxy 3.5 does).
 
-## `listen()` backlog: the `bind` option `maxconn` is refused (T360)
+## `listen()` backlog: the `bind` option `maxconn` (T360)
 
 The backlog of a bind follows HAProxy's `listener_backlog()`: the bind's `backlog`, else the
-proxy's `backlog` (frontend, listen or defaults), else the proxy's `maxconn` (the global one
-when the proxy sets none), else 1024, capped by `net.core.somaxconn`. The one step Alcyon does
-not have is the `bind` option `maxconn` (between the proxy's `backlog` and its `maxconn`
-in HAProxy): `bind ... maxconn N` is refused at load, as before. A socket handed over by a
-reload keeps the backlog it was bound with, as in HAProxy.
+proxy's `backlog` (frontend, listen or defaults), else the bind's `maxconn` (the `bind ... maxconn`
+keyword, between the proxy's `backlog` and its `maxconn`), else the proxy's `maxconn` (the global
+one when the proxy sets none), else 1024, capped by `net.core.somaxconn`. `bind ... maxconn N` is
+the listener's concurrent-connection cap (`0` is unlimited); a listener at its cap stops accepting
+until an active connection on that bind closes, without pausing the other binds of the same
+frontend. A socket handed over by a reload keeps the backlog it was bound with, as in HAProxy.
 
 ## `tune.alcyon.zero-buffers on|off`: an Alcyon-only global keyword (T437 5b)
 
@@ -908,8 +939,37 @@ appendix A.3.
 `del backend` (T637 S6a) runs `be_check_for_deletion`'s refusals in HAProxy's order, except
 "Only TCP or HTTP proxies can be removed at runtime.": HAProxy 3.5 has no other backend mode
 that loads (`mode health` is refused at load, `mode log` is refused by Alcyon), so there is no
-backend that would get that answer. A second `del server` or `del backend` issued while one is
-in flight waits for it, as in HAProxy, where a change runs with the other threads isolated.
+backend that would get that answer. A second `del server`, `add server`, or `del backend` issued
+while one is in flight waits for it, as in HAProxy, where a change runs with the other threads
+isolated.
+
+## `add server` dynamic keywords (T637 S5b / S5d)
+
+`add server <be>/<srv> <addr>[:<port>] [params...]` accepts the subset of HAProxy's `add server`
+keywords (`dynamic_ok`) that Alcyon implements (63 keywords: `addr`, `agent-addr`, `agent-check`,
+`agent-inter`, `agent-port`, `agent-send`, `alpn`, `backup`, `ca-file`, `check`, `check-alpn`,
+`check-proto`, `check-send-proxy`, `check-sni`, `check-ssl`, `check-via-socks4`, `cookie`,
+`crl-file`, `crt`, `disabled`, `downinter`, `error-limit`, `fall`, `fastinter`, `force-tlsv12`,
+`force-tlsv13`, `id`, `inter`, `maxconn`, `maxqueue`, `no-backup`, `no-check-sni-auto`,
+`no-send-proxy`, `no-send-proxy-v2`, `no-sni-auto`, `no-ssl-reuse`, `no-sslv3`, `no-tfo`,
+`no-tlsv10`, `no-tlsv11`, `no-tlsv12`, `no-tlsv13`, `observe`, `on-error`, `pool-low-conn`,
+`pool-max-conn`, `pool-purge-delay`, `port`, `proto`, `proxy-v2-options`, `rise`, `send-proxy`,
+`send-proxy-v2`, `set-proxy-v2-tlv-fmt`, `sni`, `ssl`, `ssl-max-ver`, `ssl-min-ver`, `tfo`,
+`track`, `verify`, `verifyhost`, `weight`), and refuses every other HAProxy `add server` keyword
+rather than parsing and silently dropping it:
+
+* **Deferred to T641**: `from`.
+* **Refused (not implemented or no rustls equivalent)**: `allow-0rtt`, `check-pool-conn-name`,
+  `check-reuse-pool`, `ciphers`, `ciphersuites`, `client-sigalgs`, `curves`, `force-sslv3`,
+  `force-tlsv10`, `force-tlsv11`, `guid`, `hash-key`, `healthcheck`, `http-hardening`,
+  `idle-ping`, `init-state`, `ktls`, `minconn`, `no-pha`, `no-renegotiate`, `no-tls-tickets`,
+  `npn`, `on-marked-down`, `on-marked-up`, `pha`, `pool-conn-name`, `renegotiate`,
+  `send-proxy-v2-ssl`, `send-proxy-v2-ssl-cn`, `shard`, `sigalgs`, `slowstart`, `source`,
+  `strict-maxconn`, `tls-tickets`, `usesrc`, `ws`.
+* **Non-dynamic server options** (not in HAProxy's `add server help`, e.g. `socks4`, `resolvers`,
+  `enabled`, `tcp-md5sig`, `init-addr`, `resolve-*`, `namespace`, `non-stick`, `redir`, `cc`,
+  `tcp-ut`, `log-*`, `max-reuse`, `stick`, `no-check*`, `no-ssl`, `sni-auto`, `ssl-reuse`,
+  `no-agent-check`) are refused with `'<kw>' option is not accepted for dynamic server`.
 
 ## `maxcomprate` and `set rate-limit http-compression`: refused, no HTTP compression
 
@@ -990,6 +1050,10 @@ apply:
 * **X.509 v1 CRLs:** HAProxy (OpenSSL) accepts v1 CRLs, while `rustls-webpki`
   (`OwnedCertRevocationList::from_der`) requires RFC 5280 v2 CRLs (`UnsupportedCrlVersion`).
   Issue v2 CRLs (e.g. with `crlnumber` enabled in OpenSSL).
+* **Built-in intermediate distrust list:** `rustls-webpki` 0.104 (`PathBuilder`) rejects any
+  chain through the intermediates on its built-in distrust list (eMudhra
+  `EM{DV,EV,OV}TLSCAG3{B,C}`), even when the chain ends at a configured CA. HAProxy (OpenSSL) has
+  no such list and accepts such a chain if it reaches a configured CA.
 * **Not-yet-valid and expired-CRL alerts:** for a certificate with `notBefore` in the future
   (`X509_V_ERR_CERT_NOT_YET_VALID` = 9), rustls sends TLS alert 45 (`certificate_expired`, per
   RFC 8446 §6.2) where OpenSSL sends alert 42 (`bad_certificate`). For an expired CRL
@@ -1076,3 +1140,69 @@ Deliberate security difference at bind time (stricter than HAProxy):
   binding and uses `RENAME_NOREPLACE` when the target was absent; it refuses to start and
   leaves any existing non-socket untouched. Existing stale or live UNIX sockets are replaced
   atomically.
+
+## `mailers` sections and `email-alert`: accepted, and ignored (no Lua mailer)
+
+HAProxy 3.5 dropped the built-in mail sender. A `mailers` section and a proxy's
+`email-alert` lines still load, but unless Lua mailers are loaded (`examples/lua/mailers.lua`)
+HAProxy sends nothing and says so with a warning at startup. Alcyon has no Lua, so it does the
+same thing: the `mailers` section and the `email-alert` keywords are parsed and checked with
+HAProxy's exact messages, but no mail is ever sent.
+
+What Alcyon does (all verified against HAProxy 3.5-dev11, `crates/alcyon-rt/tests/it/mailers_email_alert.rs`):
+
+- a `mailers` section is accepted; `mailer <name> <addr>[:<port>]` and `timeout mail <time>` are
+  parsed; an unknown keyword in the section, a `mailer` missing its address, a `timeout mail`
+  missing its time, a missing section name, and a duplicated section name are all refused at
+  load with HAProxy's message;
+- `email-alert mailers <name>` (an unknown mailers section is refused with
+  `Proxy '<name>': unable to find mailers '<mailers>'.`), `email-alert from`, `email-alert to`,
+  `email-alert myhostname` and `email-alert level` (a bad level is refused with
+  `unknown log level '<level>' after 'level'`) are accepted in `defaults`, `listen`, `frontend`
+  and `backend`;
+- an `email-alert` that is not complete (missing `from`, `mailers` or `to`) loads but is
+  ignored, with HAProxy's warning
+  `'email-alert' will be ignored for <backend> '...' (... requires each of ...)`.
+- a `mailers` section that no complete `email-alert` references is dropped with HAProxy's
+  warning `Removing incomplete section 'mailers <name>'.`
+- a `mailers` section that at least one complete `email-alert` references is **not** dropped;
+  instead, when the process starts (not under `-c`), Alcyon prints
+  `mailers '<name>' is referenced on at least one proxy but Lua mailers are not configured so
+  the setting will be ignored. Use 'examples/lua/mailers.lua' file for basic mailers support.`
+  (the same warning HAProxy prints).
+
+## `ssl-load-extra-files`: `.sctl` and `.ocsp` files are not loaded
+
+HAProxy looks for `<crt>.sctl` (a Signed Certificate Timestamp list it sends in the handshake)
+and `<crt>.ocsp` (an OCSP response it staples, with `<crt>.issuer` to check it) next to each
+`crt`, unless `ssl-load-extra-files` leaves them out. Alcyon sends no SCT list and staples no
+OCSP response. It accepts the keyword values `sctl`, `ocsp` and `issuer`, and when such a file is
+present, it loads the certificate without it and warns:
+
+    [WARNING]  (<pid>) : '<crt>.ocsp' is present but not loaded: Alcyon does not send OCSP responses.
+
+(`.sctl` the same, "Signed Certificate Timestamp lists"). The file name follows
+`ssl-load-extra-del-ext` as the `.key` lookup does. A file HAProxy cannot parse is an error
+there (`.sctl`) or a warning (`.ocsp`); Alcyon does not read it at all. To silence the warning,
+remove the file or list only what is used (`ssl-load-extra-files key`).
+
+## `tune.ssl.maxrecord`: the record size is a fixed cap, and not exact on TLS 1.2
+
+HAProxy starts a connection with small records and grows them up to `tune.ssl.maxrecord` once the
+connection streams (with `tune.ssl.hard-maxrecord` as the hard cap). Alcyon has no streaming
+stage: `tune.ssl.maxrecord` (and `tune.ssl.hard-maxrecord`) caps every record from the first one.
+The cap is set through the record size on the wire, which is exact for TLS 1.3. On TLS 1.2 the
+plaintext of a record can be 2 bytes under the limit (AES-GCM, whose records carry an explicit
+nonce) or 1 byte over it (ChaCha20-Poly1305). A limit of 1 to 9 gives records of 10 bytes, the
+smallest rustls makes.
+
+## `stats-file`: only some counters are preloaded (STATSFILE-LOAD, until C0197)
+
+HAProxy preloads every generic counter column its `dump stats-file` writes (about 40 per
+row: `dreq`, `ereq`, `eresp`, `wretr`, `wredis`, `srv_abrt`, `comp_*`, `conn_tot`, `intercepted`,
+`dcon`, `dses`, `wrew`, `connect`, `reuse`, `cache_*`, `eint`, `h1/h2/h3sess`, `h1/h2/h3req`,
+`req_other`, `reqbin`/`reqbout`/`resbin`/`resbout` and others). Its `bin`/`bout` come from
+`reqbin`/`resbin`, and a frontend's `req_tot` is `h1req + h2req + h3req + req_other`.
+
+Alcyon preloads `stot`, `bin`, `bout`, `hrsp_*`, `lbtot`, `econ` and `cli_abrt`. The other
+columns are skipped without a warning and start at 0. Case C0197-STATSFILE-COLS wires them.

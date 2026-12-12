@@ -6,15 +6,13 @@
 //!
 //! `parse_bind` in `proxy.rs` handles the keywords that reach Alcyon's data path (`ssl`,
 //! `crt`, `alpn`, `proto`, `accept-proxy`, `accept-proxy-v2`, and since T207 `backlog`,
-//! `v6only`, `v4v6`, `tcp-ut`, `cc`, `thread all`, and since T209 `mss`). Everything else lands here and is
+//! `v6only`, `v4v6`, `tcp-ut`, `cc`, `thread all`, and since T209 `mss`), plus since T281
+//! `defer-accept`, `tfo`, `transparent` and `interface` (their socket options are applied
+//! in `alcyon-rt`'s `Listener::bind_tuned`). Everything else lands here and is
 //! **refused**: a keyword the parser accepts and the data path drops is worse than one
 //! it never heard of (AGENTS.md section 5). `bind :443 ssl crt c.pem verify required
 //! ca-file ca.pem` would otherwise load and accept any client, and `tfo` would leave the
-//! operator believing Fast Open was on. `tfo` (the listener TCP_FASTOPEN queue) and
-//! `defer-accept` (TCP_DEFER_ACCEPT) stay refused in T209: no safe setter exists in rustix
-//! 0.38/1.1, nix 0.31 or socket2 0.6 (nix has only TCP_FASTOPEN_CONNECT, the client side). `tfo` (server-side `TCP_FASTOPEN` queue) and
-//! `defer-accept` (`TCP_DEFER_ACCEPT`) stay refused in T209: no safe setter exists in
-//! rustix 0.38/1.1, nix 0.31 or socket2 0.6 (only `TCP_FASTOPEN_CONNECT`, the client side).
+//! operator believing Fast Open was on.
 //!
 //! A keyword that is not in the list is unknown, as `HAProxy` reports it. `args` is the
 //! number of arguments the keyword takes.
@@ -35,28 +33,115 @@ macro_rules! refuse {
     };
 }
 
+/// Every keyword name `HAProxy` 3.5-dev11 accepts after `bind <address>` (what `haproxy
+/// -dKall` lists for `bind` in this build), in three groups: the base keywords, the ones
+/// following `ssl` (including `ssl` itself), and the two QUIC-only ones. This is the
+/// single table for the "is this a known `bind` keyword" question; `stats socket` reads
+/// its keywords with the `bind` table (`cli_parse_global`, `src/cli.c`) and uses it to
+/// tell a keyword Alcyon does not implement from a misspelling (which is unknown).
+pub(crate) const BIND_KEYWORD_NAMES: &[&str] = &[
+    // The base `bind <address>` keywords.
+    "accept-netscaler-cip",
+    "accept-proxy",
+    "backlog",
+    "cc",
+    "defer-accept",
+    "expose-fd",
+    "gid",
+    "group",
+    "guid-prefix",
+    "http-hardening",
+    "id",
+    "idle-ping",
+    "interface",
+    "label",
+    "level",
+    "maxconn",
+    "mode",
+    "mss",
+    "name",
+    "namespace",
+    "nbconn",
+    "nice",
+    "process",
+    "proto",
+    "severity-output",
+    "shards",
+    "tcp-md5sig",
+    "tcp-ss",
+    "tcp-ut",
+    "tfo",
+    "thread",
+    "transparent",
+    "uid",
+    "user",
+    "v4v6",
+    "v6only",
+    // The `ssl` group: `ssl` itself and the keywords that follow it.
+    "ssl",
+    "allow-0rtt",
+    "alpn",
+    "ca-file",
+    "ca-ignore-err",
+    "ca-sign-file",
+    "ca-sign-pass",
+    "ca-verify-file",
+    "ciphers",
+    "ciphersuites",
+    "client-sigalgs",
+    "crl-file",
+    "crt",
+    "crt-ignore-err",
+    "crt-list",
+    "curves",
+    "default-crt",
+    "ecdhe",
+    "force-sslv3",
+    "force-tlsv10",
+    "force-tlsv11",
+    "force-tlsv12",
+    "force-tlsv13",
+    "generate-certificates",
+    "ktls",
+    "no-alpn",
+    "no-ca-names",
+    "no-sslv3",
+    "no-strict-sni",
+    "no-tls-tickets",
+    "no-tlsv10",
+    "no-tlsv11",
+    "no-tlsv12",
+    "no-tlsv13",
+    "npn",
+    "prefer-client-ciphers",
+    "sigalgs",
+    "ssl-max-ver",
+    "ssl-min-ver",
+    "strict-sni",
+    "tls-ticket-keys",
+    "tls-tickets",
+    "verify",
+    // QUIC build only.
+    "quic-cc-algo",
+    "quic-socket",
+];
+
+/// `word` is a keyword name `HAProxy` knows after `bind <address>`. Config-load only.
+pub(crate) fn is_bind_keyword(word: &str) -> bool {
+    BIND_KEYWORD_NAMES.contains(&word)
+}
+
 pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
-    refuse!("defer-accept", 0),
     refuse!("expose-fd", 1),
-    refuse!("gid", 1),
-    refuse!("group", 1),
-    refuse!("guid-prefix", 1),
     refuse!("idle-ping", 1),
-    refuse!("interface", 1),
     refuse!("label", 1),
     refuse!("level", 1),
-    refuse!("maxconn", 1),
-    refuse!("mode", 1),
     refuse!("namespace", 1),
     refuse!("nbconn", 1),
     refuse!("nice", 1),
     refuse!("process", 1),
     refuse!("severity-output", 1),
     refuse!("shards", 1),
-    refuse!("tfo", 0),
-    refuse!("transparent", 0),
-    refuse!("uid", 1),
-    refuse!("user", 1),
     refuse!("allow-0rtt", 0),
     refuse!("ca-sign-file", 1),
     refuse!("ca-sign-pass", 1),
@@ -65,19 +150,15 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("client-sigalgs", 1),
     refuse!("crt-list", 1),
     refuse!("curves", 1),
-    refuse!("default-crt", 1),
     refuse!("ecdhe", 1),
     refuse!("generate-certificates", 0),
     refuse!("ktls", 1),
-    refuse!("no-alpn", 0),
     refuse!("no-strict-sni", 0),
-    refuse!("no-tls-tickets", 0),
     refuse!("npn", 1),
     refuse!("prefer-client-ciphers", 0),
     refuse!("sigalgs", 1),
     refuse!("strict-sni", 0),
     refuse!("tls-ticket-keys", 1),
-    refuse!("tls-tickets", 0),
     refuse!("quic-cc-algo", 1),
     refuse!("quic-socket", 1),
 ];

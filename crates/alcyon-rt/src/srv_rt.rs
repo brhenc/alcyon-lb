@@ -131,30 +131,55 @@ impl FromIterator<u32> for ServerU32s {
 pub struct ServerWeights(ServerU32s);
 
 impl ServerWeights {
+    #[must_use]
+    pub(crate) fn pack(w: u32) -> u32 {
+        let w = w.min(0xffff);
+        w << 16 | w
+    }
+
+    #[must_use]
+    pub(crate) fn unpack_current(v: u32) -> u32 {
+        v & 0xffff
+    }
+
+    #[must_use]
+    pub(crate) fn unpack_initial(v: u32) -> u32 {
+        v >> 16
+    }
+
+    pub(crate) fn store_current(a: &AtomicU32, w: u32) {
+        let w = w.min(0xffff);
+        let _ = a.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old & 0xffff_0000 | w));
+    }
+
     /// Server `idx`'s current weight.
     #[must_use]
     pub fn get(&self, idx: usize) -> Option<u32> {
-        self.0.get(idx).map(|w| w & 0xffff)
+        self.0.get(idx).map(Self::unpack_current)
     }
 
     /// Server `idx`'s configured weight.
     #[must_use]
     pub fn initial(&self, idx: usize) -> Option<u32> {
-        self.0.get(idx).map(|w| w >> 16)
+        self.0.get(idx).map(Self::unpack_initial)
     }
 
     /// Changes server `idx`'s current weight; false when there is no such server.
     pub fn set(&self, idx: usize, w: u32) -> bool {
         let Some(a) = self.0 .0.get(idx) else { return false };
-        let w = w.min(0xffff);
-        let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old & 0xffff_0000 | w));
+        Self::store_current(a, w);
         true
+    }
+
+    /// Resets both initial and current weight of server `idx` (slot re-use).
+    pub fn reset(&self, idx: usize, w: u32) -> bool {
+        self.0.set(idx, Self::pack(w))
     }
 }
 
 impl FromIterator<u32> for ServerWeights {
     fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
-        Self(iter.into_iter().map(|w| w.min(0xffff) << 16 | w.min(0xffff)).collect())
+        Self(iter.into_iter().map(Self::pack).collect())
     }
 }
 
@@ -164,7 +189,14 @@ impl FromIterator<u32> for ServerWeights {
 pub struct ServerMaxconns(ServerU32s);
 
 impl ServerMaxconns {
-    const NONE: u32 = u32::MAX;
+    pub(crate) const NONE: u32 = u32::MAX;
+
+    /// Server `idx`'s raw stored word (`NONE` when unlimited), `None` when out of range.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get_raw(&self, idx: usize) -> Option<u32> {
+        self.0.get(idx)
+    }
 
     /// Server `idx`'s limit, `None` when it has none (or there is no such server).
     #[must_use]
@@ -189,7 +221,7 @@ impl FromIterator<Option<u32>> for ServerMaxconns {
 /// sees half of an old address and half of a new one; writes are rare (`set server
 /// addr`), reads are one per connection.
 #[derive(Debug)]
-struct SeqAddr {
+pub(crate) struct SeqAddr {
     seq: AtomicU32,
     w: [AtomicU64; 4],
 }
@@ -221,11 +253,11 @@ fn decode(w: [u64; 4]) -> SocketAddr {
 }
 
 impl SeqAddr {
-    fn new(a: SocketAddr) -> Self {
+    pub(crate) fn new(a: SocketAddr) -> Self {
         Self { seq: AtomicU32::new(0), w: encode(a).map(AtomicU64::new) }
     }
 
-    fn load(&self) -> SocketAddr {
+    pub(crate) fn load(&self) -> SocketAddr {
         loop {
             let s1 = self.seq.load(Ordering::Acquire);
             if s1 & 1 == 0 {
@@ -239,7 +271,7 @@ impl SeqAddr {
         }
     }
 
-    fn store(&self, a: SocketAddr) {
+    pub(crate) fn store(&self, a: SocketAddr) {
         // Writers take the sequence to odd one at a time.
         let mut s = self.seq.load(Ordering::Relaxed);
         loop {
@@ -401,13 +433,13 @@ mod tests {
 /// One name of a server. `next` is empty while this is the server's current name; a rename
 /// fills it, once, with the slot that holds the name after this one.
 #[derive(Debug)]
-struct NameSlot {
+pub(crate) struct NameSlot {
     name: &'static str,
     next: OnceLock<&'static NameSlot>,
 }
 
 impl NameSlot {
-    fn new(name: String) -> Self {
+    pub(crate) fn new(name: String) -> Self {
         Self { name: Box::leak(name.into_boxed_str()), next: OnceLock::new() }
     }
 
@@ -421,6 +453,19 @@ impl NameSlot {
             slot = next;
         }
         slot
+    }
+
+    pub(crate) fn current(&self) -> &'static str {
+        self.tail().name
+    }
+
+    pub(crate) fn append(&self, name: &str) {
+        let new: &'static NameSlot = Box::leak(Box::new(NameSlot::new(name.to_owned())));
+        let mut tail = self.tail();
+        // Another rename of the same server got there first: ours goes after it.
+        while tail.next.set(new).is_err() {
+            tail = tail.tail();
+        }
     }
 }
 
@@ -454,12 +499,7 @@ impl ServerNames {
     /// for a request.
     pub fn set(&self, i: usize, name: &str) {
         let Some(first) = self.0.get(i) else { return };
-        let new: &'static NameSlot = Box::leak(Box::new(NameSlot::new(name.to_owned())));
-        let mut tail = first.tail();
-        // Another rename of the same server got there first: ours goes after it.
-        while tail.next.set(new).is_err() {
-            tail = tail.tail();
-        }
+        first.append(name);
     }
 }
 
@@ -473,6 +513,218 @@ impl std::ops::Index<usize> for ServerNames {
 impl FromIterator<String> for ServerNames {
     fn from_iter<I: IntoIterator<Item = String>>(it: I) -> Self {
         Self(it.into_iter().map(NameSlot::new).collect())
+    }
+}
+
+/// One dynamic-cookie value of a server. `next` is empty while this is the server's current
+/// value; a recompute (the key changed, or the dynamic flag flipped) fills it, once, with the
+/// slot that holds the value after this one.
+#[derive(Debug)]
+pub(crate) struct DynCookieSlot {
+    value: Option<&'static str>,
+    next: OnceLock<&'static DynCookieSlot>,
+}
+
+impl DynCookieSlot {
+    pub(crate) fn new(value: Option<&str>) -> Self {
+        Self {
+            value: value.map(|v| Box::leak(v.to_owned().into_boxed_str()) as &'static str),
+            next: OnceLock::new(),
+        }
+    }
+
+    /// The slot that holds the current value: the end of the chain that starts here.
+    /// `OnceLock::get` is one Acquire load and writes nothing, so a reader on the request
+    /// path touches no memory another thread has to read back (AGENTS.md rule 8).
+    fn tail(&self) -> &DynCookieSlot {
+        let mut slot = self;
+        while let Some(next) = slot.next.get() {
+            slot = next;
+        }
+        slot
+    }
+
+    pub(crate) fn current(&self) -> Option<&'static str> {
+        self.tail().value
+    }
+
+    pub(crate) fn append(&self, value: Option<&str>) {
+        let new: &'static DynCookieSlot = Box::leak(Box::new(DynCookieSlot::new(value)));
+        let mut tail = self.tail();
+        // Another recompute of the same server got there first: ours goes after it.
+        while tail.next.set(new).is_err() {
+            tail = tail.tail();
+        }
+    }
+}
+
+/// Each server's dynamic cookie value, shared by every worker: `set dynamic-cookie-key` and
+/// `enable|disable dynamic-cookie` recompute it in place.
+///
+/// A server's first value is a slot inside the shared array (no allocation per server beyond
+/// the value itself). A recompute appends a leaked slot to that server's chain and never
+/// changes or frees an older one, so a reader needs no lock and a `&str` it holds never
+/// dangles. The leak is one slot and one value per recompute, an operator's action
+/// (tradeoff.md 6.35); a read walks one hop per recompute the server has had since startup.
+#[derive(Debug, Clone, Default)]
+pub struct ServerDynCookies(Arc<[DynCookieSlot]>);
+
+impl ServerDynCookies {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn get(&self, i: usize) -> Option<&'static str> {
+        self.0.get(i).and_then(|first| first.current())
+    }
+
+    pub fn set(&self, i: usize, value: Option<&str>) {
+        if let Some(first) = self.0.get(i) {
+            first.append(value);
+        }
+    }
+
+    pub fn set_or_push(&mut self, i: usize, value: Option<&str>) {
+        if i < self.0.len() {
+            self.set(i, value);
+            return;
+        }
+        let mut vals: Vec<Option<String>> = (0..self.0.len()).map(|j| self.get(j).map(str::to_owned)).collect();
+        while vals.len() < i {
+            vals.push(None);
+        }
+        vals.push(value.map(str::to_owned));
+        *self = vals.into_iter().collect();
+    }
+}
+
+impl std::ops::Index<usize> for ServerDynCookies {
+    type Output = str;
+    fn index(&self, i: usize) -> &str {
+        self.get(i).expect("server index in range")
+    }
+}
+
+impl FromIterator<Option<String>> for ServerDynCookies {
+    fn from_iter<I: IntoIterator<Item = Option<String>>>(it: I) -> Self {
+        // A backend with no dynamic cookie at all (no key, or `dynamic` off) must not
+        // allocate a slot per server: the array stays empty and every read is `None`.
+        let mut v: Vec<DynCookieSlot> = it.into_iter().map(|v| DynCookieSlot::new(v.as_deref())).collect();
+        if v.iter().all(|s| s.value.is_none() && s.next.get().is_none()) {
+            v.clear();
+        }
+        Self(v.into())
+    }
+}
+
+#[cfg(test)]
+mod dyn_cookie_tests {
+    use super::*;
+
+    fn cookies(values: &[Option<&str>]) -> ServerDynCookies {
+        values.iter().map(|v| v.map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn a_value_is_read_back_as_configured() {
+        let c = cookies(&[Some("577876c05d8a95e0"), None, Some("ee75192a63da3c63")]);
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.get(0), Some("577876c05d8a95e0"));
+        assert_eq!(c.get(1), None);
+        assert_eq!(c.get(2), Some("ee75192a63da3c63"));
+        assert_eq!(c.get(3), None);
+        assert_eq!(&c[0], "577876c05d8a95e0");
+    }
+
+    #[test]
+    fn an_empty_backend_has_no_slots() {
+        let c = cookies(&[None, None]);
+        assert_eq!(c.len(), 0);
+        assert_eq!(c.get(0), None);
+    }
+
+    #[test]
+    fn a_recompute_is_seen_by_every_clone_and_leaves_the_others_alone() {
+        let c = cookies(&[Some("aaa"), Some("bbb")]);
+        let other = c.clone();
+        c.set(0, Some("ccc"));
+        assert_eq!(other.get(0), Some("ccc"));
+        assert_eq!(other.get(1), Some("bbb"));
+        // Out of range: nothing to recompute, nothing changes.
+        c.set(3, Some("ddd"));
+        assert_eq!(c.get(1), Some("bbb"));
+    }
+
+    #[test]
+    fn a_chain_of_recomputes_reads_the_last_one() {
+        let c = cookies(&[Some("s0")]);
+        for i in 0..50 {
+            c.set(0, Some(&format!("renamed{i}")));
+            assert_eq!(c.get(0), Some(format!("renamed{i}").as_str()));
+        }
+        c.set(0, None);
+        assert_eq!(c.get(0), None);
+    }
+
+    #[test]
+    fn a_server_added_after_the_load_grows_the_array() {
+        let mut c = cookies(&[Some("aaa")]);
+        c.set_or_push(2, Some("ccc"));
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.get(0), Some("aaa"));
+        assert_eq!(c.get(1), None);
+        assert_eq!(c.get(2), Some("ccc"));
+        // In range: no rebuild, just a recompute.
+        c.set_or_push(0, Some("zzz"));
+        assert_eq!(c.get(0), Some("zzz"));
+    }
+
+    /// Readers against renamers, as `readers_never_see_a_name_that_was_not_set` does for names:
+    /// every read is a value that was set, whole, and one reader never goes back to an older
+    /// value of a single renamer.
+    #[test]
+    fn readers_never_see_a_value_that_was_not_set() {
+        const RECOMPUTES: usize = 2_000;
+        let c = cookies(&[Some("w0-0"), Some("other")]);
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    for i in 1..=RECOMPUTES {
+                        c.set(0, Some(&format!("w{w}-{i}")));
+                    }
+                })
+            })
+            .collect();
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    let mut last = [0usize; 4];
+                    for _ in 0..20_000 {
+                        let got = c.get(0).expect("value");
+                        let (w, i) = got.strip_prefix('w').and_then(|r| r.split_once('-')).expect(got);
+                        let (w, i): (usize, usize) = (w.parse().expect(got), i.parse().expect(got));
+                        assert!(w < 4 && i <= RECOMPUTES, "a value nobody set: {got}");
+                        assert!(i >= last[w], "went back from w{w}-{} to {got}", last[w]);
+                        last[w] = i;
+                        assert_eq!(c.get(1), Some("other"));
+                    }
+                })
+            })
+            .collect();
+        for t in writers.into_iter().chain(readers) {
+            t.join().expect("thread");
+        }
+        let last = c.get(0).expect("value");
+        assert!(last.ends_with(&format!("-{RECOMPUTES}")), "the last recompute of some writer wins: {last}");
+    }
+
+    #[test]
+    fn a_slot_is_two_words() {
+        assert_eq!(std::mem::size_of::<DynCookieSlot>(), 32);
     }
 }
 

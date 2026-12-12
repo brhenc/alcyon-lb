@@ -129,7 +129,7 @@ pub(super) static FETCHES: &[KwSpec] = &[
     KwSpec { name: "fe_tarpit_timeout", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Sint }, // frontend.c
     KwSpec { name: "fs.aborted", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Sint }, // stconn.c
     KwSpec { name: "fs.debug_str", min: 0, args: &[A::Sint], val: None, in_type: T::Any, out_type: T::Str }, // stconn.c
-    KwSpec { name: "fs.id", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Str }, // stconn.c
+    KwSpec { name: "fs.id", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Sint }, // stconn.c
     KwSpec { name: "fs.rst_code", min: 0, args: &[], val: None, in_type: T::Any, out_type: T::Sint }, // stconn.c
     KwSpec { name: "hdr", min: 0, args: &[A::Str, A::Sint], val: Some("val_hdr"), in_type: T::Any, out_type: T::Str }, // http_fetch.c
     KwSpec { name: "hdr_cnt", min: 0, args: &[A::Str], val: None, in_type: T::Any, out_type: T::Sint }, // http_fetch.c
@@ -600,6 +600,7 @@ pub(super) static CONVERTERS: &[KwSpec] = &[
     KwSpec { name: "cpl", min: 0, args: &[], val: None, in_type: T::Sint, out_type: T::Sint }, // sample.c
     KwSpec { name: "crc32", min: 0, args: &[A::Sint], val: None, in_type: T::Bin, out_type: T::Sint }, // sample.c
     KwSpec { name: "crc32c", min: 0, args: &[A::Sint], val: None, in_type: T::Bin, out_type: T::Sint }, // sample.c
+    KwSpec { name: "curve2name", min: 1, args: &[A::Str], val: Some("check_curve2name"), in_type: T::Any, out_type: T::Str }, // ssl_sample.c
     KwSpec { name: "cut_crlf", min: 0, args: &[], val: None, in_type: T::Str, out_type: T::Str }, // sample.c
     KwSpec { name: "date", min: 0, args: &[], val: None, in_type: T::Str, out_type: T::Sint }, // http_conv.c
     KwSpec { name: "debug", min: 0, args: &[A::Str, A::Str], val: Some("smp_check_debug"), in_type: T::Any, out_type: T::Same }, // sample.c

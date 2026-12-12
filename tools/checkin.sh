@@ -15,7 +15,7 @@
 # kept per tree by harness/gatestate.py: the commit, a clean worktree (data/measurements.jsonl
 # apart) and the env that changes a verdict (COVERCHECK, ALCYON_GATE_SKIP_MEASURE, the
 # covercheck base, and when set ALCYON_GATE_SKIP_INSREQ=1, which skips insreq-quick, and
-# ALCYON_MEASURE_REF, its reference). A result from another tree is never reused, and a dirty tree keeps
+# ALCYON_MEASURE_REF, its reference, and ALCYON_INSREQ_BUDGET, its budget). A result from another tree is never reused, and a dirty tree keeps
 # nothing. The verdict is every stage's last attempt on this tree -- PASS only when each one
 # passed -- with every failed attempt before it listed: a stage that passed on a rerun is
 # reported as such, not hidden.
@@ -188,12 +188,12 @@ else
 fi
 STAGE_LIST=$(IFS=,; echo "${STAGES[*]}")
 # T608: a child whose diff from its parent is only crates/*/tests/** carries the stages that
-# read no test file from the parent's full gate (harness/gatestate.py CARRY). --only asks for
+# read no test file and passed on the parent (harness/gatestate.py CARRY). --only asks for
 # a stage by name and gets it run.
 CARRIED=""
 if [ "$KEY" != dirty ] && [ "$MODE" != only ]; then
   CARRIED=$(gs carry --key "$KEY" --stages "$STAGE_LIST")
-  [ -z "$CARRIED" ] || echo "checkin: carried from the parent's full gate (diff is crates/*/tests/** only): $CARRIED"
+  [ -z "$CARRIED" ] || echo "checkin: carried from the parent's gate, where they passed (diff is crates/*/tests/** only): $CARRIED"
 fi
 case "$MODE" in
   all) SELECTED=(); for id in "${STAGES[@]}"; do case " $CARRIED " in *" $id "*) ;; *) SELECTED+=("$id") ;; esac; done ;;
@@ -259,15 +259,52 @@ stage_tripwire() {
 
 stage_harness-tests() {
   # The gate's verdicts come from harness/*.py; their tests ran only when someone remembered
-  # (T254 found test_covercheck.py half-skipped). A few seconds.
-  python3 -m unittest discover -s harness -p 'test_*.py' 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
-  check "${PIPESTATUS[0]}" "harness tests"
-  (cd tools/measure && python3 -m unittest test_measure 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"; exit "${PIPESTATUS[0]}")
-  check "$?" "measure.py tests"
+  # (T254 found test_covercheck.py half-skipped).
+  # Always run test_layout.py (checks the REAL repo: AGENTS rule 6 undeclared tests/it/*.rs
+  # files and data/suite_baseline.json entries) and findings.py --check (~1s total).
+  python3 -m unittest harness.test_layout 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
+  check "${PIPESTATUS[0]}" "harness layout tests (rule 6 / baseline)"
   # The findings ledger (T292): a malformed data/findings.csv or verification_runs.csv fails the
   # gate; an open finding does not.
   python3 tools/findings.py --check
   check "$?" "findings ledger parses"
+
+  # The remaining harness + measure unit tests test fixtures and tools/ scripts. Skip them
+  # only on a non-main branch (never when HEAD == main, whatever the env says, and never on
+  # --only harness-tests) when none of the harness/tools/ledger paths changed since base.
+  local skip_fixtures=0
+  local head_sha main_sha hbase=""
+  head_sha=$(git rev-parse HEAD 2>/dev/null || true)
+  main_sha=$(git rev-parse --verify -q main 2>/dev/null || true)
+  if [ "$MODE" != only ] && [ -n "$head_sha" ] && [ "$head_sha" != "$main_sha" ]; then
+    hbase=${ALCYON_COVERCHECK_BASE:-${ALCYON_MEASURE_REF:-}}
+    if [ -z "$hbase" ] && [ -n "$main_sha" ]; then
+      hbase=$(git merge-base main HEAD 2>/dev/null || true)
+    fi
+    if [ -n "$hbase" ] && git rev-parse --verify -q "$hbase^{commit}" >/dev/null 2>&1; then
+      local hpaths=(
+        harness
+        tools/measure
+        tools/findings.py
+        tools/checkin.sh
+        tools/gate.sh
+        tools/model_provenance.py
+        data/findings.csv
+        data/verification_runs.csv
+      )
+      if git diff --quiet "$hbase" -- "${hpaths[@]}" && \
+         [ -z "$(git ls-files --others --exclude-standard -- "${hpaths[@]}")" ]; then
+        echo "fixture tests skipped: no harness/measure/tools/ledger changes since ${hbase:0:8} (test_layout + findings ran)"
+        skip_fixtures=1
+      fi
+    fi
+  fi
+  if [ "$skip_fixtures" = 0 ]; then
+    python3 -m unittest discover -s harness -p 'test_*.py' 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
+    check "${PIPESTATUS[0]}" "harness tests"
+    (cd tools/measure && python3 -m unittest test_measure 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"; exit "${PIPESTATUS[0]}")
+    check "$?" "measure.py tests"
+  fi
 }
 
 stage_findings() {
@@ -504,7 +541,9 @@ fake_stage() {
   local f=$ALCYON_CHECKIN_FAKE/$1
   echo "$1" >> "$ALCYON_CHECKIN_FAKE/ran"
   [ -f "$f" ] || return 0
-  if [ "$1" = measure ]; then run_plain bash "$f"; else bash "$f"; fi
+  # ALCYON_CHECKIN_SKIP_FILE: a fake stage that writes a reason there is recorded as a skip.
+  if [ "$1" = measure ]; then run_plain env ALCYON_CHECKIN_SKIP_FILE="$RUN_DIR/skipped" bash "$f"
+  else ALCYON_CHECKIN_SKIP_FILE=$RUN_DIR/skipped bash "$f"; fi
   check "$?" "$1"
 }
 

@@ -48,6 +48,7 @@ fn entry() -> SessionEntry {
         connect_log_due: false,
         rate_max_due: false,
         srv_served: 0,
+        bs_id: 0,
         log_line: None,
         log_err: false,
         log_level: alcyon_config::LogLevel::Info,

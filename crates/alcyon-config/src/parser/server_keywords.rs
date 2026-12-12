@@ -78,36 +78,23 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     // src/server.c
     not_for_default!("guid", Arg::Word, Ignore("a global identifier for the CLI and stats")),
     kw!("ws", Arg::Word, Ignore("the protocol for WebSocket; Alcyon upgrades over HTTP/1.1")),
-    kw!("hash-key", Arg::Word, ROUTE),
     not_for_default!("id", Arg::Word, Ignore("handled with the other server keywords in parse_server")),
     kw!("idle-ping", Arg::Delay, Ignore("idle connection pings")),
-    kw!("init-state", Arg::Word, Refuse("Alcyon does not implement it; the server would take traffic in a state it should not")),
     kw!("log-bufsize", Arg::Word, Ignore("log servers only")),
     kw!("log-proto", Arg::Word, Ignore("log servers only")),
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),
-    kw!("minconn", Arg::Word, Ignore("the dynamic connection limit")),
     kw!("namespace", Arg::Word, ROUTE),
-    kw!("non-stick", Arg::None, ROUTE),
-    kw!("on-marked-down", Arg::Word, Refuse("Alcyon does not implement it; sessions it should end would continue")),
-    kw!("on-marked-up", Arg::Word, Refuse("Alcyon does not implement it; sessions it should end would continue")),
-    kw!("pool-conn-name", Arg::Word, Refuse(
-        "Alcyon does not implement it; requests it should keep apart would share server connections",
-    )),
-    kw!("redir", Arg::Word, ROUTE),
     kw!("shard", Arg::Word, Ignore("peers only")),
     kw!("slowstart", Arg::Delay, Ignore("the warm-up of a server coming back up")),
-    kw!("source", Arg::Word, ROUTE),
+    // `source` is implemented in `server.rs` (T281); `usesrc` and `interface` stay refused here.
     kw!("strict-maxconn", Arg::None, Ignore("whether idle connections count against maxconn")),
     kw!("usesrc", Arg::None, ROUTE),
+    // `interface` is `SO_BINDTODEVICE`; it needs privileges and Alcyon has no equivalent.
+    kw!("interface", Arg::Word, Refuse("Alcyon does not implement SO_BINDTODEVICE; connections would be made on the wrong interface")),
     // src/check.c
-    kw!("agent-addr", Arg::Word, CHECK),
-    kw!("agent-check", Arg::None, CHECK),
-    kw!("agent-inter", Arg::Delay, CHECK),
-    kw!("agent-port", Arg::Word, CHECK),
-    kw!("agent-send", Arg::Word, CHECK),
     kw!("check-pool-conn-name", Arg::Word, Ignore("health checks reusing idle connections")),
     kw!("check-reuse-pool", Arg::None, Ignore("health checks reusing idle connections")),
-    kw!("check-send-proxy", Arg::None, CHECK),
+    // `check-send-proxy` / `no-check-send-proxy` are read in `server.rs` (T305).
     // `fastinter` and `downinter` are read in `server.rs` (T207) and paced in `check.rs`.
     // `socks4` and `check-via-socks4` are read in `server.rs` (T281) and driven in
     // `socks4.rs`, `engine.rs` and `check.rs`.
@@ -122,17 +109,8 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("no-tls-tickets", Arg::None, TLS),
     kw!("npn", Arg::Word, TLS),
     kw!("renegotiate", Arg::None, TLS),
-    kw!("send-proxy-v2-ssl", Arg::None, Refuse(
-        "Alcyon does not implement it; the PROXY header would carry no TLS information about the client",
-    )),
-    kw!("send-proxy-v2-ssl-cn", Arg::None, Refuse(
-        "Alcyon does not implement it; the PROXY header would carry no TLS information about the client",
-    )),
     kw!("sigalgs", Arg::Word, TLS),
     kw!("tls-tickets", Arg::None, TLS),
-    // src/cfgparse-tcp.c
-    kw!("cc", Arg::Word, Ignore("the TCP congestion control algorithm")),
-    kw!("tcp-ut", Arg::Delay, Ignore("the TCP user timeout")),
     // src/tcpcheck.c
     kw!("healthcheck", Arg::Word, CHECK),
 ];

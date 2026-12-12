@@ -75,15 +75,9 @@ impl HeadersBinOp {
 /// Modern HTTP-request action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpReqAction {
-    TrackSc0 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc1 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc2 {
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc {
+        slot: u8,
         expr: String,
         table: Option<String>,
     },
@@ -137,6 +131,16 @@ pub enum HttpReqAction {
     },
     DelHeader {
         name: String,
+    },
+    /// `early-hint <name> <fmt>`: while the request is still being processed, send a
+    /// `103 Early Hints` interim response to the client carrying the header `<name>:
+    /// <value>`, where `<value>` is the log-format string `fmt` evaluated on the request.
+    /// A run of unconditional `early-hint` rules shares one 103; the run ends (and the 103
+    /// is sent) with the next rule that is not an unconditional `early-hint` (e.g. the
+    /// `set-header`/`deny` between two hints, or any conditional rule).
+    EarlyHint {
+        name: String,
+        fmt: String,
     },
     /// `add-headers-bin`, `set-headers-bin` and `del-headers-bin <sample> [prefix <p> | -m <m>]`:
     /// `expr` yields a varint-encoded header list, `prefix` (add/set) keeps the names that
@@ -230,6 +234,14 @@ pub enum HttpReqAction {
     UnsetVar {
         var_name: String,
     },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`: load the two-column map file and set one
+    /// variable per entry, in `<scope>`, with the value converted as `str` (default), `int`
+    /// or `bool`.
+    SetVarsFromMap {
+        scope: String,
+        file: String,
+        type_: String,
+    },
     NormalizeUri {
         normalizer: String,
         full: bool,
@@ -282,6 +294,7 @@ pub enum HttpReqAction {
     WaitForBody {
         time_ms: Option<u32>,
         at_least: u32,
+        no_fail: bool,
     },
     /// `pause <time|expr>`: the rules after this one wait `time_ms` (or, with `expr`, the
     /// milliseconds it gives; none when it has no value or is not above 0).
@@ -323,6 +336,22 @@ pub enum HttpReqAction {
     /// `set-nice <n>`: the stream's task nice, clamped to -1024..=1024 at load, as
     /// `s->task->nice`.
     SetNice(i16),
+    /// `set-fc-tos <n|expr>`: the client connection's `IP_TOS`, set on the client socket
+    /// when the rule runs; an integer (decimal or `0x` hex) or a sample expression that
+    /// must convert to an integer.
+    SetFcTos { expr: String },
+    /// `set-bc-tos <n|expr>`: the server connection's `IP_TOS`; the value is kept on the
+    /// stream and applied to the server socket when the connection is made.
+    SetBcTos { expr: String },
+    /// `set-fc-mark <n|expr>`: the client connection's `SO_MARK` (needs `CAP_NET_ADMIN`;
+    /// a refused `setsockopt` is ignored).
+    SetFcMark { expr: String },
+    /// `set-bc-mark <n|expr>`: the server connection's `SO_MARK` (see `SetFcMark`).
+    SetBcMark { expr: String },
+    /// `set-tos <n|expr>`: deprecated alias for `set-fc-tos`.
+    SetTos { expr: String },
+    /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
+    SetMark { expr: String },
 }
 
 /// The argument of `set-retries`: an integer from 0 to 100, or an expression evaluated per
@@ -338,8 +367,6 @@ pub enum RetriesValue {
 pub struct HttpReqRule {
     pub action: HttpReqAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 
 /// Modern HTTP-response action.
@@ -357,13 +384,15 @@ pub enum HttpResAction {
     /// `http-response wait-for-body time <t> [at-least <bytes>]`: the rules after this one
     /// run once the response body is complete, or `at_least` bytes of it are here, or the
     /// buffer is full; after `time_ms` the client gets a 504.
-    WaitForBody { time_ms: u32, at_least: u32 },
+    WaitForBody { time_ms: u32, at_least: u32, no_fail: bool },
     /// `pause <time|expr>`, as for `http-request`.
     Pause { time_ms: u32, expr: Option<String> },
-    /// `http-response redirect location <fmt> [code <c>] [set-cookie <c>|clear-cookie <n>]`:
-    /// the response is replaced by an empty redirect to `location` (a log-format string).
-    /// `HAProxy` refuses the `prefix` and `scheme` types in a response.
-    Redirect { location: String, code: u16, cookie: Option<RedirectCookie> },
+    /// `http-response redirect location <fmt> [code <c>] [set-cookie <c>|clear-cookie <n>]
+    /// [ignore-empty]`: the response is replaced by an empty redirect to `location` (a
+    /// log-format string). With `ignore-empty`, an empty `location` skips the rule and the
+    /// response is forwarded instead. `HAProxy` refuses the `prefix` and `scheme` types in a
+    /// response.
+    Redirect { location: String, code: u16, cookie: Option<RedirectCookie>, ignore_empty: bool },
     /// `http-response return ...`: the server's response is dropped and the client gets this
     /// reply, built as `http-request return` builds it (see `HttpReqAction::Return`).
     Return {
@@ -372,12 +401,87 @@ pub enum HttpResAction {
         lf_string: Option<String>,
         error_page: Option<ErrorPageSource>,
     },
+    /// `http-response deny ...`: the server's response is dropped and the client gets this
+    /// reply, built as `http-request deny` builds it (see `HttpReqAction::Deny`): the
+    /// default status is 502, and `default-errorfiles` is implied when nothing, or only a
+    /// `deny_status`, is given. Unlike `return`, the stream is terminated in `PH` and the
+    /// log's status is this rule's status, even when an `errorfile`'s own status line is
+    /// sent. Every fired deny counts in `dresp`, on the frontend, the backend and the
+    /// server.
+    Deny {
+        status: u16,
+        content_type: Option<String>,
+        lf_string: Option<String>,
+        error_page: Option<ErrorPageSource>,
+    },
+    /// `silent-drop`: the client is not told (no FIN, an RST that does not reach it).
+    SilentDrop,
+    /// `silent-drop rst-ttl <1-255>`: the RST is sent with that TTL (`SilentDrop` is a TTL of 1).
+    SilentDropTtl(u8),
     /// `do-log`: send the stream's log line for the `http-res` step, with no argument.
     DoLog,
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`].
     SetLogLevel(i8),
     /// `set-nice <n>`, as [`HttpReqAction::SetNice`].
     SetNice(i16),
+    /// `set-fc-tos <n|expr>`: the client connection's `IP_TOS`, as [`HttpReqAction::SetFcTos`].
+    SetFcTos { expr: String },
+    /// `set-fc-mark <n|expr>`: the client connection's `SO_MARK`, as [`HttpReqAction::SetFcMark`].
+    SetFcMark { expr: String },
+    /// `set-tos <n|expr>`: deprecated alias for `set-fc-tos`.
+    SetTos { expr: String },
+    /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
+    SetMark { expr: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap {
+        scope: String,
+        file: String,
+        type_: String,
+    },
+    /// `http-response set-timeout <timeout-type> <delay>`: as [`HttpReqAction::SetTimeout`],
+    /// once the response head is in; a `server` one then governs reading the rest of the body.
+    SetTimeout {
+        timeout_type: String,
+        timeout_val: String,
+    },
+    /// `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`, as the [`HttpReqAction`]
+    /// variants of the same name, run when the response arrives.
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc {
+        slot: u8,
+        expr: String,
+        table: Option<String>,
+    },
+    /// `sc-inc-gpc0(<sc>)`, as [`HttpReqAction::ScIncGpc0`].
+    ScIncGpc0 {
+        sc: u8,
+    },
+    /// `sc-inc-gpc1(<sc>)`, as [`HttpReqAction::ScIncGpc1`].
+    ScIncGpc1 {
+        sc: u8,
+    },
+    /// `sc-set-gpt0(<sc>) <value>`, as [`HttpReqAction::ScSetGpt0`]: the value is the
+    /// response's own sample (`status`, ...), read when the rule runs.
+    ScSetGpt0 {
+        sc: u8,
+        expr: String,
+    },
+    /// `sc-inc-gpc(<idx>,<sc>)`, `sc-add-gpc(<idx>,<sc>) <value>` and
+    /// `sc-set-gpt(<idx>,<sc>) <value>`, as the [`HttpReqAction`] variants of the same name.
+    ScIncGpc {
+        idx: usize,
+        sc: u8,
+    },
+    ScAddGpc {
+        idx: usize,
+        sc: u8,
+        expr: String,
+    },
+    ScSetGpt {
+        idx: usize,
+        sc: u8,
+        expr: String,
+    },
 }
 
 /// The three kinds of `http-request redirect`.
@@ -426,8 +530,6 @@ pub enum RedirectCookie {
 pub struct HttpResRule {
     pub action: HttpResAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 
 /// Modern HTTP-after-response action.
@@ -459,6 +561,17 @@ pub enum HttpAfterResAction {
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`]. `HAProxy` lists it
     /// for `http-after-response` (not `set-nice`).
     SetLogLevel(i8),
+    /// `sc-inc-gpc0[(<sc>)]`, `sc-inc-gpc1[(<sc>)]` and `sc-set-gpt0[(<sc>)] <value>`: the
+    /// legacy single-counter forms, run after the response is out (forwarded or generated
+    /// locally), as their `http-request` twins.
+    ScIncGpc0 { sc: u8 },
+    ScIncGpc1 { sc: u8 },
+    ScSetGpt0 { sc: u8, expr: String },
+    /// `sc-inc-gpc(<idx>,<sc>)`, `sc-add-gpc(<idx>,<sc>) <value>` and `sc-set-gpt(<idx>,<sc>)
+    /// <value>`: the array form of the general purpose storage, as [`HttpReqAction::ScIncGpc`].
+    ScIncGpc { idx: usize, sc: u8 },
+    ScAddGpc { idx: usize, sc: u8, expr: String },
+    ScSetGpt { idx: usize, sc: u8, expr: String },
 }
 
 /// Rule pairing an HTTP-after-response action with an optional condition.

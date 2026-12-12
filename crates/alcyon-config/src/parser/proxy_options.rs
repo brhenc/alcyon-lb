@@ -165,6 +165,9 @@ const IMPLEMENTED: &[&str] = &[
     "httpclose",
     // A server a cookie or stick table names is used when it is down (T149b).
     "persist",
+    // A session's own (private) server connection is reused for the next request, even when the
+    // server is full (the request then waits in its queue) (T281).
+    "prefer-last-server",
     // A cacheable response that sets a cookie is answered 502 (T388).
     "checkcache",
     // Balance across all usable backups when every active server is down.
@@ -172,8 +175,12 @@ const IMPLEMENTED: &[&str] = &[
     "log-health-checks",
     // A connection that carried nothing is not logged (T128).
     "dontlognull",
+    // The listeners count for themselves: one `show stat` row per `bind` (T702).
+    "socket-stats",
     // A connection that sends nothing is sent nothing and not logged (T272).
     "http-ignore-probes",
+    // Forbid the implicit h2c upgrade on a plain HTTP/1 listener (T281).
+    "disable-h2-upgrade",
     // Which streams are logged, and at which level (T131).
     "dontlog-normal",
     "log-separate-errors",
@@ -186,6 +193,8 @@ const IMPLEMENTED: &[&str] = &[
     "redis-check",
     "mysql-check",
     "ldap-check",
+    // Read by the request parser (T101).
+    "http-use-proxy-header",
     // Read by the HTTP/1 request parser (T101).
     "accept-unsafe-violations-in-http-request",
     // Read by the response head check, `alcyon_proto::response_head` (T275).
@@ -199,6 +208,15 @@ const IMPLEMENTED: &[&str] = &[
     // Dropped where the H1 body is forwarded (`MsgState::canonical_chunk_lines`) and by the H2 bridge (T381).
     "http-drop-request-trailers",
     "http-drop-response-trailers",
+    // TCP keepalive on the accepted client connections (`option clitcpka`) and on the
+    // connections to the servers (`option srvtcpka`), both with `option tcpka`; the settings `clitcpka-*`/`srvtcpka-*`
+    // are parsed in the section directives.
+    "clitcpka",
+    "srvtcpka",
+    // Both of the above, on the sides the section has the capability for.
+    "tcpka",
+    // `option nolinger`: close sockets with SO_LINGER {1,0} instead of a FIN (T281).
+    "nolinger",
 ];
 
 fn find(name: &str) -> Option<&'static OptSpec> {
@@ -253,7 +271,8 @@ pub(crate) fn check_option(section: OptSection, tokens: &[Token], kw: &Token) ->
     }
     refuse_if_check_option(name, kw)?;
     if name == "http-restrict-req-hdr-names" {
-        return http_restrict_req_hdr_names(tokens, kw).map(|()| false);
+        http_restrict_req_hdr_names(tokens, kw)?;
+        return Ok(true);
     }
     if let Some((_, why)) = OPTIONS_THAT_MUST_NOT_BE_IGNORED.iter().find(|(o, _)| *o == name) {
         return Err(err(kw, format!("'option {name}' is not supported: {why}.")));
@@ -262,18 +281,17 @@ pub(crate) fn check_option(section: OptSection, tokens: &[Token], kw: &Token) ->
     Ok(false)
 }
 
-/// `preserve` is what Alcyon does; `reject` and `delete` change what reaches the server.
-fn http_restrict_req_hdr_names(tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+/// `option http-restrict-req-hdr-names`: `preserve` is what Alcyon does; `reject` and
+/// `delete` change what reaches the server.
+pub(crate) fn http_restrict_req_hdr_names(
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<crate::ast::HttpRestrictReqHdrNames, ConfigError> {
     const NAME: &str = "http-restrict-req-hdr-names";
     match tokens.get(2).map(|t| t.text.as_str()) {
-        Some("preserve") => Ok(()),
-        Some(v @ ("reject" | "delete")) => Err(err(
-            kw,
-            format!(
-                "'option {NAME} {v}' is not supported: Alcyon forwards header names with characters \
-                 other than letters, digits and '-', and the server would receive them."
-            ),
-        )),
+        Some("preserve") => Ok(crate::ast::HttpRestrictReqHdrNames::Preserve),
+        Some("reject") => Ok(crate::ast::HttpRestrictReqHdrNames::Reject),
+        Some("delete") => Ok(crate::ast::HttpRestrictReqHdrNames::Delete),
         None | Some("") => Err(err(
             kw,
             format!("missing parameter. option '{NAME}' expects 'preserve', 'reject' or 'delete' option."),
@@ -313,16 +331,20 @@ pub(crate) fn check_no_option<'t>(section: OptSection, tokens: &'t [Token], kw: 
 
 /// `option forwardfor [except <net>] [header <name>] [if-none]` and
 /// `option originalto [except <net>] [header <name>]`. Returns the `except` network, or
-/// an empty string for none, and whether `if-none` was given.
+/// an empty string for none, and whether `if-none` was given, and the custom header name
+/// (or none, in which case the standard `X-Forwarded-For` / `X-Original-To` is used).
 ///
-/// Alcyon always writes the client (destination) address to `X-Forwarded-For`
-/// (`X-Original-To`). With another header name, the server would read a header only the
-/// client wrote: refused rather than run differently.
-pub(crate) fn parse_forward_option(tokens: &[Token], kw: &Token) -> Result<(String, bool), ConfigError> {
+/// Alcyon writes the client (destination) address to the custom header name when given, or
+/// to `X-Forwarded-For` (`X-Original-To`) otherwise.
+pub(crate) fn parse_forward_option(
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(String, bool, Option<Box<str>>), ConfigError> {
     let name = tokens[1].text.as_str();
     let allowed = if name == "forwardfor" { "'except', 'header' and 'if-none'" } else { "'except' and 'header'" };
     let mut except = String::new();
     let mut if_none = false;
+    let mut header = None;
     let mut i = 2;
     while let Some(arg) = tokens.get(i).map(|t| t.text.as_str()) {
         match arg {
@@ -334,13 +356,11 @@ pub(crate) fn parse_forward_option(tokens: &[Token], kw: &Token) -> Result<(Stri
                 i += 2;
             }
             "header" => {
-                return Err(err(
-                    kw,
-                    format!(
-                        "'option {name} header' is not supported: Alcyon sends the address in its standard \
-                         header only, and the server would read a header the client wrote."
-                    ),
-                ));
+                let hdr = tokens.get(i + 1).map(|t| t.text.as_str()).filter(|n| !n.is_empty()).ok_or_else(|| {
+                    err(kw, format!("'option {name} header' expects <header_name> as argument."))
+                })?;
+                header = Some(Box::from(hdr));
+                i += 2;
             }
             "if-none" if name == "forwardfor" => {
                 if_none = true;
@@ -349,7 +369,7 @@ pub(crate) fn parse_forward_option(tokens: &[Token], kw: &Token) -> Result<(Stri
             _ => return Err(err(kw, format!("'option {name}' only supports optional values: {allowed}."))),
         }
     }
-    Ok((except, if_none))
+    Ok((except, if_none, header))
 }
 
 /// `option forwarded [proto] [host[-expr <e>]] [by[-expr <e>]] [by_port[-expr <e>]]

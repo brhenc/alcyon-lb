@@ -30,8 +30,11 @@ fn default_bind() -> BindConfig {
         client_auth: None,
         addr: "127.0.0.1:443".parse().unwrap(),
         unix: None,
+        abstract_bind: None,
         quic: false, ssl: true,
         crt: vec![],
+        issuers_chain_path: None,
+        skip_self_issued_ca: false,
         alpn: vec![],
         proto: None,
         accept_proxy: false,
@@ -41,6 +44,16 @@ fn default_bind() -> BindConfig {
         id: None,
         min_ver: None,
         max_ver: None,
+        tls_tickets: None,
+        no_alpn: false,
+        ssl_maxrecord: 0,
+        unix_mode: None,
+        unix_uid: None,
+        unix_gid: None,
+        ssl_load_extra_files: None,
+        ssl_load_extra_del_ext: None,
+        guid: None,
+        http_hardening: 0,
     }
 }
 
@@ -84,7 +97,10 @@ fn test_cert_no_private_key() {
     bind.crt = vec![cert_path.to_string_lossy().to_string()];
 
     let err = from_bind_config(&bind).unwrap_err();
-    assert!(err.contains("No private key found"));
+    // With the `HAProxy` default (`ssl-load-extra-files all`) the key is looked up in
+    // `<crt>.key`; it is not there, so the error names that file.
+    assert!(err.contains("No Private Key found"), "{err}");
+    assert!(err.contains("nokey.com.pem.key"), "{err}");
 }
 
 #[test]
@@ -242,8 +258,11 @@ mod alpn {
             client_auth: None,
             addr: "127.0.0.1:8443".parse().expect("addr"),
             unix: None,
+        abstract_bind: None,
             quic: false, ssl: true,
             crt: vec![crt],
+            issuers_chain_path: None,
+            skip_self_issued_ca: false,
             alpn,
             proto: None,
             accept_proxy: false,
@@ -253,6 +272,16 @@ mod alpn {
             id: None,
             min_ver: None,
             max_ver: None,
+            tls_tickets: None,
+            no_alpn: false,
+            ssl_maxrecord: 0,
+            unix_mode: None,
+            unix_uid: None,
+            unix_gid: None,
+            ssl_load_extra_files: None,
+            ssl_load_extra_del_ext: None,
+            guid: None,
+            http_hardening: 0,
         }
     }
 
@@ -315,9 +344,12 @@ mod versions {
             client_auth: None,
             addr: "127.0.0.1:8443".parse().expect("addr"),
             unix: None,
+        abstract_bind: None,
             quic,
             ssl: true,
             crt: vec![path.to_string_lossy().to_string()],
+            issuers_chain_path: None,
+            skip_self_issued_ca: false,
             alpn: vec!["http/1.1".to_string()],
             proto: None,
             accept_proxy: false,
@@ -327,6 +359,16 @@ mod versions {
             id: None,
             min_ver: min,
             max_ver: max,
+            tls_tickets: None,
+            no_alpn: false,
+            ssl_maxrecord: 0,
+            unix_mode: None,
+            unix_uid: None,
+            unix_gid: None,
+            ssl_load_extra_files: None,
+            ssl_load_extra_del_ext: None,
+            guid: None,
+            http_hardening: 0,
         };
         (dir, b)
     }

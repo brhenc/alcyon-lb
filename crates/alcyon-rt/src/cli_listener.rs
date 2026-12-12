@@ -75,6 +75,10 @@ impl CliListener {
             Self::Tcp(l) => CliStream::Tcp(l.accept()?.0),
         };
         s.set_nonblocking(true)?;
+        // The stats socket is accepted by `HAProxy` through the same client path (`session_accept_fd`),
+        // so it gets the client `tune.*` options too; `TCP_NOTSENT_LOWAT` is IPv4/IPv6 only.
+        let fd = s.as_fd();
+        crate::tune::apply_client_tuning(&fd, self.is_tcp());
         Ok(s)
     }
 
@@ -105,7 +109,7 @@ impl CliListener {
     ///
     /// # Errors
     /// Socket creation, bind or listen failure.
-    pub fn bind_tcp(addr: SocketAddr) -> io::Result<Self> {
+    pub fn bind_tcp(addr: SocketAddr, backlog: i32) -> io::Result<Self> {
         use rustix::net::{AddressFamily, SocketFlags, SocketType};
         let fd: OwnedFd = if let Some(fd) = crate::handover::take_inherited(0, addr).pop() {
             fd
@@ -115,7 +119,7 @@ impl CliListener {
             rustix::net::sockopt::set_socket_reuseaddr(&fd, true)?;
             rustix::net::sockopt::set_socket_reuseport(&fd, true)?;
             rustix::net::bind(&fd, &addr)?;
-            rustix::net::listen(&fd, TCP_BACKLOG)?;
+            rustix::net::listen(&fd, backlog)?;
             fd
         };
         crate::handover::expose(addr, fd.as_fd())?;

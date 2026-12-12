@@ -39,10 +39,75 @@ pub enum OnErrorMode {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentCheckConfig {
     pub enabled: bool,
-    pub addr: Option<std::net::IpAddr>,
+    /// Where the agent check connects: `agent-addr` (port 0, it carries no port) or, when
+    /// `agent-addr` was never given, the `addr` address and port (`srv_parse_addr`,
+    /// `src/check.c`: `if (!(srv->flags & SRV_F_AGENTADDR)) srv->agent.addr = *sk;`).
+    pub addr: Option<std::net::SocketAddr>,
+    /// `SRV_F_AGENTADDR`: `agent-addr` was written. While it is false the `addr`
+    /// keyword keeps backfilling `addr` (so the last `addr` wins); once `agent-addr`
+    /// appears, later `addr`s touch only the checks. Inherited from the default
+    /// server, as `srv_settings_cpy` inherits the flags.
+    pub agent_addr_set: bool,
+    /// `SRV_F_AGENTPORT`: `agent-port` was written. While it is false the `port` keyword
+    /// keeps backfilling the agent port (`srv_parse_check_port`: `if (!(srv->flags &
+    /// SRV_F_AGENTPORT)) srv->agent.port = srv->check.port;`), so `agent-port` wins
+    /// whatever the order.
+    pub agent_port_set: bool,
     pub port: Option<u16>,
     pub send: Option<Box<str>>,
     pub inter: Option<Duration>,
+}
+
+/// The `proxy-v2-options` bits (HAProxy's `srv->pp_opts`): which TLVs the PROXY v2 header sent
+/// to the server carries. A bit set, one byte per server, because a configuration may hold
+/// 60,000 servers (`struct_sizes.rs`).
+pub const PPV2_UNIQUE_ID: u8 = 1 << 0;
+pub const PPV2_AUTHORITY: u8 = 1 << 1;
+pub const PPV2_CRC32C: u8 = 1 << 2;
+/// `ssl`: send the SSL TLV (the client's TLS session) to the server.
+pub const PPV2_SSL: u8 = 1 << 3;
+/// `cert-cn`: the SSL TLV carries the client certificate's common name.
+pub const PPV2_CERT_CN: u8 = 1 << 4;
+/// `ssl-cipher`: the SSL TLV carries the negotiated cipher.
+pub const PPV2_SSL_CIPHER: u8 = 1 << 5;
+/// `cert-sig`: the SSL TLV carries the frontend certificate's signature algorithm.
+pub const PPV2_CERT_SIG: u8 = 1 << 6;
+/// `cert-key`: the SSL TLV carries the frontend certificate's key algorithm.
+pub const PPV2_CERT_KEY: u8 = 1 << 7;
+
+/// A server's initial health and state, from `init-state` (`srv_set_init_state`,
+/// `include/haproxy/server.h`): the health counter the first check starts from, and whether
+/// the server takes traffic before any check has run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InitState {
+    /// No `init-state`: the server starts with zero health; a first check decides.
+    #[default]
+    None,
+    /// Starts UP at full health (`rise + fall - 1`): only `fall` consecutive failures mark it DOWN.
+    FullyUp,
+    /// Starts UP at `rise`: one failed check marks it DOWN.
+    Up,
+    /// Starts DOWN at `rise - 1`: one successful check marks it UP.
+    Down,
+    /// Starts DOWN at zero health: `rise` consecutive successes mark it UP.
+    FullyDown,
+}
+
+/// The `source <addr>[:<port>]` keyword (`src/server.c` `srv_parse_source`, `src/cfgparse-listen.c`):
+/// the address (and optionally the port) the proxy binds to on the connections it opens to the
+/// server, and what the server's peer sees. The port may be a single port (`:20005`) or, on a
+/// `server` line only, a range (`:20000-20002`) the connections take their source ports from.
+/// The port fields are 0 when not given; `range_low` is non-zero only for the range form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerSource {
+    /// The address to bind to.
+    pub addr: std::net::IpAddr,
+    /// The single source port, 0 when the source is an address only (an ephemeral port).
+    pub port: u16,
+    /// The low end of the range, 0 when there is no range.
+    pub range_low: u16,
+    /// The high end of the range, 0 when there is no range.
+    pub range_high: u16,
 }
 
 /// Default server options applied to all servers in a backend.
@@ -58,7 +123,11 @@ pub struct DefaultServerConfig {
     pub rise: Option<u32>,
     pub send_proxy: bool,
     pub send_proxy_v2: bool,
+    /// `check-send-proxy`: the health check sends a PROXY protocol v1 header.
+    pub check_send_proxy: bool,
     pub maxconn: Option<u32>,
+    /// `minconn`: the server's dynamic connection floor (see `Server::minconn`).
+    pub minconn: Option<u32>,
     /// `maxqueue`: the server's own queue cap; 0 (the default) is unlimited.
     pub maxqueue: Option<u32>,
     /// `pool-max-conn`.
@@ -70,7 +139,9 @@ pub struct DefaultServerConfig {
     /// `pool-purge-delay`, in milliseconds.
     pub pool_purge_delay: Option<u32>,
     pub check_port: Option<u16>,
-    pub check_addr: Option<std::net::IpAddr>,
+    /// `addr <address>`: the address the checks connect to, with the port that was in
+    /// the argument (0 when there was none).
+    pub check_addr: Option<std::net::SocketAddr>,
     pub observe: ObserveMode,
     pub error_limit: Option<u32>,
     pub on_error: OnErrorMode,
@@ -79,24 +150,48 @@ pub struct DefaultServerConfig {
     pub proto_h2: bool,
     /// The TLS keywords (`ssl`, `verify`, `sni`, `check-ssl`, ...).
     pub ssl: ServerSsl,
-    /// `proxy-v2-options unique-id`.
-    pub proxy_v2_unique_id: bool,
+    /// `proxy-v2-options`: the options of the PROXY v2 header this line sends
+    /// (`PPV2_UNIQUE_ID`, `PPV2_AUTHORITY`, `PPV2_CRC32C`).
+    pub proxy_v2_options: u8,
     /// `set-proxy-v2-tlv-fmt(<id>) [<fmt>]`, in line order.
     pub ppv2_tlvs: Vec<ProxyV2Tlv>,
     pub weight: Option<u32>,
     pub backup: bool,
     /// `tfo` / `no-tfo`: TCP Fast Open on the connection to the server.
     pub tfo: bool,
+    /// `non-stick` / `stick`: a server marked `non-stick` is never written to a stick table.
+    pub non_stick: bool,
+    /// `cc <algo>`: the TCP congestion control algorithm, inherited by the backend's servers.
+    /// The `tcp-ut` of a `default-server` line is accepted but dropped (it carries no address,
+    /// so `srv_parse_tcp_ut` stores nothing), and has no field here.
+    pub cc: Option<String>,
     pub cookie: Option<String>,
+    /// `redir <prefix>`: `GET`/`HEAD` requests to the servers become a `302` to
+    /// `<prefix><path>` instead of reaching them.
+    pub redir: Option<String>,
+    /// `pool-conn-name <expr>`: idle backend connections are partitioned by the evaluated
+    /// sample expression (see `srv_parse_pool_conn_name` / `be_calculate_conn_hash`).
+    pub pool_conn_name: Option<String>,
     /// `disabled` / `enabled`: servers declared after start in maintenance.
     pub disabled: bool,
+    /// `on-marked-down shutdown-sessions`: the server's streams end the moment it is marked
+    /// down, instead of running out.
+    pub on_marked_down_shutdown: bool,
+    /// `on-marked-up shutdown-backup-sessions`: the backend's backup servers' streams end the
+    /// moment this server (a non-backup with weight > 0) is marked up.
+    pub on_marked_up_shutdown_backup: bool,
     /// `track [<proxy>/]<server>`, as written.
     pub track: Option<Box<str>>,
+    /// `init-state`: the servers' initial health and state (re-applied by a later `enabled`).
+    pub init_state: InitState,
     /// `socks4 <proxy>`: the servers' connections go to the SOCKS4 proxy, which is asked
     /// for each server's address (inherited by the servers, as in `HAProxy`).
     pub socks4: Option<SocketAddr>,
     /// `check-via-socks4`: the health checks ride the `socks4` tunnel.
     pub check_via_socks4: bool,
+    /// `source <addr>[:<port>]`: the address (and optionally the port) the connections to the
+    /// servers bind to, inherited by the servers (as in `HAProxy`'s `be->conn_src`).
+    pub source: Option<ServerSource>,
     /// `init-addr`.
     pub init_addr: Option<InitAddr>,
     /// `resolvers <section>`.
@@ -105,6 +200,13 @@ pub struct DefaultServerConfig {
     pub resolve: ResolveOpts,
     /// `agent-check` and its companions.
     pub agent: AgentCheckConfig,
+    /// `hash-key <id|id32|guid|addr|addr-port>`: the consistent-hash ring key, inherited by
+    /// the servers (HAProxy marks it as supported on `default-server` lines, so a
+    /// `default-server` sets it for all of them unless a server overrides it).
+    pub hash_key: Option<HashKey>,
+    /// `healthcheck <name>`: the named healthcheck section this line attaches to, inherited
+    /// by the servers (as `HAProxy`'s `srv_parse_healthcheck` on `default-server` lines).
+    pub healthcheck: Option<Box<str>>,
 }
 
 /// `resolve-prefer`, `resolve-net` and `resolve-opts` (`struct resolv_options`): how a server
@@ -242,6 +344,16 @@ pub struct ServerSsl {
     pub min_ver: Option<TlsVersion>,
     /// `ssl-max-ver`, also `force-tlsv1x` / `no-tlsv13`.
     pub max_ver: Option<TlsVersion>,
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to this server's
+    /// TLS: the maximum number of bytes of plaintext in one record, 0 for no limit (the
+    /// smaller of the two limits).
+    pub maxrecord: usize,
+    /// `ssl-load-extra-files` (global): which extra files are looked for when a `crt` PEM
+    /// has no private key. `None` when the global section did not set it.
+    pub ssl_load_extra_files: Option<SslExtraFiles>,
+    /// `ssl-load-extra-del-ext` (global): remove the `.crt` extension before looking for
+    /// `<crt>.key`. `None` when the global section did not set it.
+    pub ssl_load_extra_del_ext: Option<bool>,
     /// `no-ssl-reuse`: no session resumption.
     pub no_reuse: bool,
     /// `check-ssl` (`Some(true)`), `no-check-ssl` (`Some(false)`); `None` follows `ssl`
@@ -288,6 +400,36 @@ pub enum Mode {
     Http,
     /// Health check responder (replies OK and closes).
     Health,
+    /// Syslog log target: accepts only `udp@` servers and is reached through
+    /// `log backend@<name>`, never through HTTP/TCP request routing.
+    Log,
+}
+
+impl Mode {
+    /// The name the configuration and the CLI use (HAProxy's `proxy_mode_str`): the mode that
+    /// `unsupported transport for server address in '<mode>' backend.` reports.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Mode::Tcp => "tcp",
+            Mode::Http => "http",
+            Mode::Health => "health",
+            Mode::Log => "log",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_name_matches_proxy_mode_str() {
+        assert_eq!(Mode::Tcp.name(), "tcp");
+        assert_eq!(Mode::Http.name(), "http");
+        assert_eq!(Mode::Health.name(), "health");
+        assert_eq!(Mode::Log.name(), "log");
+    }
 }
 
 /// The options of `balance uri` (`lbprm.arg_opt1` to `arg_opt3`, `backend_parse_balance`):
@@ -383,6 +525,10 @@ pub enum HashPreserveAffinity {
     /// Preserve affinity until the hashed server reaches `maxconn`, then
     /// move on to the next server on the ring.
     MaxConn,
+    /// Preserve affinity while the hashed server has room in its `maxconn` or in
+    /// its per-server queue (`maxqueue`); move on to the next server on the ring
+    /// only once both are full.
+    MaxQueue,
 }
 
 /// Dynamic backend switching rule.
@@ -404,6 +550,25 @@ pub struct UseServerRule {
     pub cond: AclCondition,
 }
 
+/// The server key of a consistent-hash ring (`hash-key`): what each server's point on the
+/// ring is derived from. `id` (the default) uses the server's numeric id; `id32` hashes it;
+/// `guid` hashes the server's guid; `addr`/`addr-port` use the server's address, which keeps
+/// the ring the same across configurations that list the same servers in a different order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HashKey {
+    /// The server's numeric id.
+    #[default]
+    Id,
+    /// A hash of the server's numeric id.
+    Id32,
+    /// A hash of the server's guid (the id when the server has none).
+    Guid,
+    /// The server's IP address.
+    Addr,
+    /// The server's IP address and port.
+    AddrPort,
+}
+
 /// What a section knows about some of its servers beyond the `Server`s themselves. Kept
 /// apart, as `(index in the section's servers, value)` for those that have one, so a
 /// backend of 60,000 servers does not pay for them in every `Server`.
@@ -412,6 +577,10 @@ pub struct ServerExtras {
     /// `id <n>` (`SRV_F_FORCED_ID`): the server's explicit numeric id, what `srv_id` and
     /// the `sid` column of `show stat` report.
     pub puid: Vec<(u32, u32)>,
+    /// `hash-key <id|id32|guid|addr|addr-port>`: what each server's consistent-hash ring
+    /// point is derived from. Sparse because most servers use the default (`id`); a `None`
+    /// entry means the default.
+    pub hash_key: Vec<(u32, HashKey)>,
     /// The servers with `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` (`default-server` ones
     /// inherited, then the server's own, in line order: HAProxy's `srv->pp_tlvs`); sparse
     /// because most servers have none.
@@ -423,11 +592,43 @@ pub struct ServerExtras {
     /// `default-server`'s), as `HAProxy`'s `srv->maxqueue`: 0 is unlimited, so only
     /// positive limits are kept.
     pub maxqueue: Vec<(u32, u32)>,
+    /// The `minconn` effective on each server that has one set (its own, or its
+    /// `default-server`'s), as `HAProxy`'s `srv->minconn`: the dynamic connection
+    /// floor. Sparse, as most servers have none: kept here, not in `Server`, whose size
+    /// is bounded in `struct_sizes.rs`.
+    pub minconn: Vec<(u32, u32)>,
     /// The `tcp-md5sig <key>` of each server that sets one (`srv->tcp_md5sig`): the RFC
     /// 2385 signature key applied with `setsockopt(TCP_MD5SIG)` on the outgoing socket
     /// before `connect` (`alcyon-rt`). Sparse, as most servers have none: kept here, not
     /// in `Server`, whose size is bounded in `struct_sizes.rs`.
     pub md5sig: Vec<(u32, Box<str>)>,
+    /// The `redir <prefix>` of each server that has one (its own or inherited from
+    /// `default-server`): `GET`/`HEAD` requests to such a server become a `302` to
+    /// `<prefix><path>` instead of reaching the server. Sparse, as most servers have
+    /// none: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub redir: Vec<(u32, Box<str>)>,
+    /// The effective `cc <algo>` of each server that has one (its own or inherited from
+    /// `default-server`): the TCP congestion control algorithm set on the outgoing socket
+    /// before `connect` (`TCP_CONGESTION`). Sparse, as most servers have none: kept here, not
+    /// in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub cc: Vec<(u32, Box<str>)>,
+    /// The effective `pool-conn-name <expr>` of each server that has one (its own or
+    /// inherited from `default-server`): the sample expression that partitions the server's
+    /// idle connection pool (`srv_parse_pool_conn_name` / `be_calculate_conn_hash`). The
+    /// expression is stored as text and validated + compiled at load; sparse, as most servers
+    /// have none: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub pool_conn_name: Vec<(u32, Box<str>)>,
+    /// The `tcp-ut <delay>` of each server that has one: the TCP user timeout (milliseconds)
+    /// set on the outgoing socket before `connect` (`TCP_USER_TIMEOUT`). A `default-server`
+    /// line's `tcp-ut` is accepted but dropped (it has no address), so only the server's own
+    /// value is stored here. Sparse, as most servers have none: kept here, not in `Server`,
+    /// whose size is bounded in `struct_sizes.rs`.
+    pub tcp_ut: Vec<(u32, u32)>,
+    /// The port offset of each server whose address has a `+N`/`-N` port (`SRV_F_MAPPORTS`
+    /// with an offset): the proxy connects to the client's destination port plus this.
+    /// Sparse, as most servers have a fixed port: kept here, not in `Server`, whose size is
+    /// bounded in `struct_sizes.rs`.
+    pub port_ofst: Vec<(u32, i32)>,
     /// The line of the `server` line of each server that has a `track`, for the alerts of
     /// the check after the parse (`unable to find required server ... for tracking`).
     pub track_line: Vec<(u32, u32)>,
@@ -449,9 +650,31 @@ pub struct ServerExtras {
     /// which is asked to dial the server (`socks4_addr` in `src/server.c`); sparse, most
     /// servers have no tunnel.
     pub socks4: Vec<(u32, SocketAddr)>,
+    /// `source <addr>[:<port>]` on a `server` line; it overrides the proxy's (`DefaultServerConfig::source`).
+    /// Sparse, so servers without `source` pay zero heap bytes.
+    pub source: Vec<(u32, ServerSource)>,
+    /// The proxy's own `source <addr>[:<port>]` (`px->conn_src`), from its `defaults`,
+    /// `backend` or `listen` line: the servers without a `source` of their own (from their line
+    /// or `default-server`) use it at connect time, whatever the order of the lines, and so do
+    /// the servers added on the CLI.
+    pub proxy_source: Option<ServerSource>,
     /// The servers whose health checks ride their `socks4` tunnel (`check-via-socks4`); a
     /// server without `socks4` is a no-op.
     pub check_via_socks4: Vec<u32>,
+    /// `guid <val>` on a `server` line, sparse so servers without a GUID pay zero heap bytes.
+    pub guid: Vec<(u32, Box<str>)>,
+    /// The servers whose address is a UNIX socket path (`unix@<path>` or bare `/<path>`),
+    /// sparse: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub unix: Vec<(u32, Box<str>)>,
+    /// The servers with `non-stick` (`SRV_F_NON_STICK`): a request they serve is never written
+    /// to a stick table, so the next one is load-balanced again. Sparse, as most servers are
+    /// sticky: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub non_stick: Vec<u32>,
+    /// The `healthcheck <name>` of each server that has one (its own, or inherited from
+    /// `default-server`): the name of the named `healthcheck` section to run. Sparse, as
+    /// most servers have none: kept here, not in `Server`, whose size is bounded in
+    /// `struct_sizes.rs`.
+    pub healthcheck: Vec<(u32, Box<str>)>,
 }
 
 impl ServerExtras {
@@ -460,6 +683,13 @@ impl ServerExtras {
     #[must_use]
     pub fn maxqueue(&self, idx: usize) -> u32 {
         self.maxqueue.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, m)| *m)
+    }
+
+    /// The `minconn` on server `idx` after `default-server` inheritance: 0 (unset) when none
+    /// was written for it.
+    #[must_use]
+    pub fn minconn(&self, idx: usize) -> u32 {
+        self.minconn.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, m)| *m)
     }
 
     /// The name the address of server `idx` was written as, if it was one.
@@ -504,6 +734,9 @@ pub struct ServerName {
     /// The prefix of the `server-template` line this is the first slot of (T486): HAProxy
     /// names that slot in the start-up notices as `server-template <proxy>/<prefix>`.
     pub template: Option<Box<str>>,
+    /// The family a `tcp4@`/`tcp6@` prefix set (`4` or `6`): the start-up lookup takes only
+    /// that family's addresses, as HAProxy's `str2ip2` does.
+    pub family: Option<u8>,
 }
 
 /// A TLS server line that needs a CA file it has not got; see [`ServerExtras::no_ca`].
@@ -537,6 +770,8 @@ pub struct Server {
     pub send_proxy: bool,
     /// Whether to prepend PROXY v2 header when forwarding to this server.
     pub send_proxy_v2: bool,
+    /// `check-send-proxy`: the health check sends a PROXY protocol v1 header.
+    pub check_send_proxy: bool,
     /// Server load balancing weight.
     pub weight: Option<u32>,
     /// Server connection limit.
@@ -558,16 +793,24 @@ pub struct Server {
     /// The TLS keywords (`ssl`, `verify`, `sni`, `check-ssl`, ...), boxed and absent for
     /// a plaintext server so 60,000 of them stay cheap (`request_allocations`).
     pub ssl: Option<Box<ServerSsl>>,
-    /// `proxy-v2-options unique-id`: the stream's unique ID goes in the PROXY v2 header
-    /// (TLV `PP2_TYPE_UNIQUE_ID`).
-    pub proxy_v2_unique_id: bool,
+    /// `proxy-v2-options`: the options of the PROXY v2 header this line sends
+    /// (`PPV2_UNIQUE_ID`, `PPV2_AUTHORITY`, `PPV2_CRC32C`).
+    pub proxy_v2_options: u8,
     /// The value of the persistence cookie that selects this server (`cookie <value>`).
     pub cookie: Option<Box<str>>,
     /// `disabled`: the server starts in maintenance and takes no traffic until the CLI's
     /// `enable server` brings it back.
     pub disabled: bool,
+    /// `on-marked-down shutdown-sessions`: the server's streams end the moment it is marked
+    /// down, instead of running out.
+    pub on_marked_down_shutdown: bool,
+    /// `on-marked-up shutdown-backup-sessions`: the backend's backup servers' streams end the
+    /// moment this server (a non-backup with weight > 0) is marked up.
+    pub on_marked_up_shutdown_backup: bool,
     /// `track [<proxy>/]<server>`, as written.
     pub track: Option<Box<str>>,
+    /// `init-state`: the initial health and state (inherited from `default-server`).
+    pub init_state: InitState,
     // `socks4` and `check-via-socks4` are in `ServerExtras` (sparse): a tunnel is rare,
     // and a `Server` is paid 60,000 times over (`struct_sizes.rs`), so they do not live
     // here.
@@ -579,11 +822,13 @@ impl Default for Server {
             id: String::new(),
             addr: SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
             check: false,
+            init_state: InitState::None,
             inter: None,
             fall: None,
             rise: None,
             send_proxy: false,
             send_proxy_v2: false,
+            check_send_proxy: false,
             weight: None,
             maxconn: None,
             pool: None,
@@ -593,10 +838,76 @@ impl Default for Server {
             check_proto: None,
             proto_h2: false,
             ssl: None,
-            proxy_v2_unique_id: false,
+            proxy_v2_options: 0,
             cookie: None,
             disabled: false,
+            on_marked_down_shutdown: false,
+            on_marked_up_shutdown_backup: false,
             track: None,
+        }
+    }
+}
+
+impl Server {
+    /// The `DefaultServerConfig` a fully-parsed server would be treated as by a
+    /// `from srv:<name>` reference: its settings, as `srv_settings_cpy` copies them. This is
+    /// configuration-time data only; nothing reads it at run time. `extras` and `index` are the
+    /// server's section's [`ServerExtras`] and the server's index in it: the settings kept
+    /// there (agent check, `maxqueue`, `redir`, TLVs, `socks4`, `resolvers`) are copied too.
+    #[must_use]
+    pub fn to_default_server_config(&self, extras: &ServerExtras, index: usize) -> DefaultServerConfig {
+        let pool = self.pool.as_deref();
+        let at = |i: u32| i as usize == index;
+        let name = extras.names.iter().find(|n| at(n.index));
+        DefaultServerConfig {
+            check: self.check,
+            inter: self.inter,
+            fastinter: pool.and_then(|p| (p.fastinter_ms > 0).then(|| Duration::from_millis(p.fastinter_ms as u64))),
+            downinter: pool.and_then(|p| (p.downinter_ms > 0).then(|| Duration::from_millis(p.downinter_ms as u64))),
+            fall: self.fall,
+            rise: self.rise,
+            send_proxy: self.send_proxy,
+            send_proxy_v2: self.send_proxy_v2,
+            check_send_proxy: self.check_send_proxy,
+            maxconn: self.maxconn,
+            minconn: Some(extras.minconn(index)).filter(|m| *m > 0),
+            maxqueue: Some(extras.maxqueue(index)).filter(|m| *m > 0),
+            pool_max_conn: pool.map(|p| p.max_conn),
+            max_reuse: pool.map(|p| p.max_reuse),
+            pool_low_conn: pool.map(|p| p.low_conn),
+            pool_purge_delay: pool.map(|p| p.purge_delay),
+            check_port: self.check_port,
+            check_addr: pool.and_then(|p| p.check_addr),
+            observe: self.observe(),
+            error_limit: Some(self.error_limit()),
+            on_error: self.on_error(),
+            check_proto: self.check_proto,
+            proto_h2: self.proto_h2,
+            ssl: self.ssl.as_ref().map(|b| b.as_ref().clone()).unwrap_or_default(),
+            proxy_v2_options: self.proxy_v2_options,
+            ppv2_tlvs: extras.ppv2_tlvs.iter().find(|(i, _)| at(*i)).map(|(_, t)| t.clone()).unwrap_or_default(),
+            weight: self.weight,
+            backup: self.backup,
+            tfo: self.tfo,
+            non_stick: extras.non_stick.iter().any(|i| at(*i)),
+            cookie: self.cookie.as_deref().map(|s| s.to_string()),
+            redir: extras.redir.iter().find(|(i, _)| at(*i)).map(|(_, r)| r.to_string()),
+            cc: extras.cc.iter().find(|(i, _)| at(*i)).map(|(_, c)| c.to_string()),
+            pool_conn_name: extras.pool_conn_name.iter().find(|(i, _)| at(*i)).map(|(_, e)| e.to_string()),
+            disabled: self.disabled,
+            on_marked_down_shutdown: self.on_marked_down_shutdown,
+            on_marked_up_shutdown_backup: self.on_marked_up_shutdown_backup,
+            track: self.track.clone(),
+            init_state: self.init_state,
+            socks4: extras.socks4.iter().find(|(i, _)| at(*i)).map(|(_, a)| *a),
+            source: extras.source.iter().find(|(i, _)| at(*i)).map(|(_, s)| *s),
+            check_via_socks4: extras.check_via_socks4.iter().any(|i| at(*i)),
+            init_addr: name.map(|n| n.init_addr),
+            resolvers: extras.resolvers_refs.iter().find(|(i, _, _)| at(*i)).map(|(_, _, r)| r.clone()),
+            resolve: name.map(|n| n.resolve.clone()).unwrap_or_default(),
+            agent: extras.agent_checks.iter().find(|(i, _)| at(*i)).map(|(_, a)| a.clone()).unwrap_or_default(),
+            hash_key: extras.hash_key.iter().find(|(i, _)| at(*i)).map(|(_, h)| *h),
+            healthcheck: extras.healthcheck.iter().find(|(i, _)| at(*i)).map(|(_, h)| h.clone()),
         }
     }
 }
@@ -622,8 +933,9 @@ pub struct ServerPool {
     /// `max-reuse`: how many times an h2 connection is reused (it carries one stream more);
     /// -1, the default, is no limit. Ignored on HTTP/1.1, as `HAProxy` ignores it there (T540).
     pub max_reuse: i32,
-    /// `addr <ipv4|ipv6>`: IP address to send health checks to instead of the server's.
-    pub check_addr: Option<std::net::IpAddr>,
+    /// `addr <address>`: the address to send health checks to instead of the server's,
+    /// with the port that was in the argument (0 when there was none).
+    pub check_addr: Option<std::net::SocketAddr>,
     /// `observe <none|layer4|layer7>`: health adjusting from traffic.
     pub observe: ObserveMode,
     /// `error-limit <count>`: consecutive errors before `on-error` triggers (default 10).
@@ -664,7 +976,7 @@ impl Server {
 
     /// `addr`, `None` when unset.
     #[must_use]
-    pub fn check_addr(&self) -> Option<std::net::IpAddr> {
+    pub fn check_addr(&self) -> Option<std::net::SocketAddr> {
         self.pool.as_ref().and_then(|p| p.check_addr)
     }
 
@@ -692,11 +1004,13 @@ impl Server {
             id: id.into(),
             addr,
             check: false,
+            init_state: InitState::None,
             inter: None,
             fall: None,
             rise: None,
             send_proxy: false,
             send_proxy_v2: false,
+            check_send_proxy: false,
             weight: None,
             maxconn: None,
             pool: None,
@@ -706,11 +1020,12 @@ impl Server {
             check_proto: None,
             proto_h2: false,
             ssl: None,
-            proxy_v2_unique_id: false,
+            proxy_v2_options: 0,
             cookie: None,
             disabled: false,
+            on_marked_down_shutdown: false,
+            on_marked_up_shutdown_backup: false,
             track: None,
         }
     }
 }
-

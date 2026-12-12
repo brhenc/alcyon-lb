@@ -8,8 +8,9 @@
 
 use super::ConfigError;
 use crate::ast::{
-    BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, ListenSection, ProxyKind, TcpReqConnAction, TcpReqConnRule,
-    TcpReqContentAction, TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, UseBackendRule,
+    BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, ListenSection, Located, MailersSection,
+    ProxyKind,
+    TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, UseBackendRule,
 };
 
 /// What the checks read of one proxy, whatever its kind.
@@ -23,13 +24,20 @@ struct View<'a> {
     /// The `track-sc<N>` rules: the counter, the `table` written if any, and the line.
     tracks: Vec<(u8, Option<&'a str>, Option<u32>)>,
     has_table: bool,
+    /// The `email-alert mailers <name>` reference, if any.
+    email_alert_mailers: Option<&'a str>,
+    /// Whether the proxy's `email-alert` is complete (`from`, `mailers` and `to` present).
+    /// Incomplete alerts are dropped by `HAProxy` before the mailers reference is resolved,
+    /// so they never produce the "unable to find mailers" alert.
+    email_alert_complete: bool,
 }
 
 fn tracks<'a>(
-    conn: &'a [TcpReqConnRule],
-    session: &'a [TcpReqSessionRule],
-    content: &'a [TcpReqContentRule],
-    http: &'a [HttpReqRule],
+    conn: &'a [Located<TcpReqConnRule>],
+    session: &'a [Located<TcpReqSessionRule>],
+    content: &'a [Located<TcpReqContentRule>],
+    http: &'a [Located<HttpReqRule>],
+    http_res: &'a [Located<HttpResRule>],
 ) -> Vec<(u8, Option<&'a str>, Option<u32>)> {
     // The line tells a rule written here from a copy of one written in a `defaults`, which
     // the `defaults` is answerable for. A `tcp-request connection` or `session` rule keeps
@@ -37,33 +45,31 @@ fn tracks<'a>(
     let mut out = Vec::new();
     for r in conn {
         match &r.action {
-            TcpReqConnAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), None)),
-            TcpReqConnAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), None)),
-            TcpReqConnAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), None)),
+            TcpReqConnAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), None)),
             _ => {}
         }
     }
     for r in session {
         match &r.action {
-            TcpReqSessionAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), None)),
-            TcpReqSessionAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), None)),
-            TcpReqSessionAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), None)),
+            TcpReqSessionAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), None)),
             _ => {}
         }
     }
     for r in content {
         match &r.action {
-            TcpReqContentAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), Some(r.line))),
-            TcpReqContentAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), Some(r.line))),
-            TcpReqContentAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), Some(r.line))),
+            TcpReqContentAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), Some(r.line.get()))),
             _ => {}
         }
     }
     for r in http {
         match &r.action {
-            HttpReqAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), Some(r.line))),
-            HttpReqAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), Some(r.line))),
-            HttpReqAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), Some(r.line))),
+            HttpReqAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), Some(r.line.get()))),
+            _ => {}
+        }
+    }
+    for r in http_res {
+        match &r.action {
+            HttpResAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), Some(r.line.get()))),
             _ => {}
         }
     }
@@ -88,6 +94,7 @@ pub(crate) fn validate_references(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
     defaults: &[DefaultsSection],
+    mailers: &[MailersSection],
 ) -> Result<(), ConfigError> {
     let views: Vec<View<'_>> = order
         .iter()
@@ -101,8 +108,10 @@ pub(crate) fn validate_references(
                         is_backend: true,
                         default_backend: p.default_backend.as_deref(),
                         use_backends: &p.use_backends,
-                        tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules),
+                        tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
+                        email_alert_mailers: p.email_alert.mailers.as_deref(),
+                        email_alert_complete: p.email_alert.is_complete(),
                     }
                 }
                 ProxyKind::Frontend => {
@@ -113,8 +122,10 @@ pub(crate) fn validate_references(
                         is_backend: false,
                         default_backend: p.default_backend.as_deref(),
                         use_backends: &p.use_backends,
-                        tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules),
+                        tracks: tracks(&p.tcp_req_conn_rules, &p.tcp_req_session_rules, &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
+                        email_alert_mailers: p.email_alert.mailers.as_deref(),
+                        email_alert_complete: p.email_alert.is_complete(),
                     }
                 }
                 ProxyKind::Backend => {
@@ -125,8 +136,10 @@ pub(crate) fn validate_references(
                         is_backend: true,
                         default_backend: None,
                         use_backends: &[],
-                        tracks: tracks(&[], &[], &p.tcp_req_content_rules, &p.http_req_rules),
+                        tracks: tracks(&[], &[], &p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                         has_table: p.stick_table.is_some(),
+                        email_alert_mailers: p.email_alert.mailers.as_deref(),
+                        email_alert_complete: p.email_alert.is_complete(),
                     }
                 }
             })
@@ -134,6 +147,7 @@ pub(crate) fn validate_references(
         .collect();
     let backend_exists = |n: &str| views.iter().any(|v| v.is_backend && v.name == n);
     let table_exists = |n: &str| views.iter().any(|v| v.has_table && v.name == n);
+    let mailers_exists = |n: &str| mailers.iter().any(|m| m.name == n);
 
     // The `defaults` sections, in the order they were written. None of them can hold a
     // `stick-table` (`stick-table` is refused in a `defaults`), so a `track-sc` naming no
@@ -146,7 +160,7 @@ pub(crate) fn validate_references(
         let Some(name) = d.name.as_deref() else { continue };
         // A `defaults` cannot inherit another one that defines rules (the parse refuses it),
         // so every rule seen here was written in this section.
-        for (n, table, line) in tracks(&d.tcp_req_conn_rules, &d.tcp_req_session_rules, &d.tcp_req_content_rules, &d.http_req_rules) {
+        for (n, table, line) in tracks(&d.tcp_req_conn_rules, &d.tcp_req_session_rules, &d.tcp_req_content_rules, &d.http_req_rules, &d.http_res_rules) {
             if let Some(l) = line {
                 inherited.push((l, n));
             }
@@ -168,6 +182,13 @@ pub(crate) fn validate_references(
         }
         for r in v.use_backends.iter().filter(|r| !r.backend.contains('%') && !backend_exists(&r.backend)) {
             proxy_alerts.push((0, format!("Proxy '{}': unable to find required use_backend: '{}'.", v.name, r.backend)));
+        }
+        // `email-alert mailers <name>`: the reference is resolved only for a complete alert;
+        // an incomplete one is already warned about (and dropped) by `check_warnings`.
+        if v.email_alert_complete {
+            if let Some(m) = v.email_alert_mailers.filter(|m| !mailers_exists(m)) {
+                proxy_alerts.push((0, format!("Proxy '{}': unable to find mailers '{}'.", v.name, m)));
+            }
         }
         for &(n, table, line) in &v.tracks {
             // Written in a `defaults`, which was answered for above: `HAProxy` holds the

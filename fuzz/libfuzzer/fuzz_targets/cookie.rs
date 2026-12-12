@@ -30,6 +30,7 @@ fuzz_target!(|data: &[u8]| {
         preserve: bit(f, 6),
         httponly: bit(f, 7),
         secure: bit(g, 0),
+        dynamic: false,
         domain: bit(g, 1).then(|| "example.com".into()),
         attrs: bit(g, 2).then(|| "SameSite=Lax".into()),
         maxidle: if bit(g, 3) { 60 } else { 0 },

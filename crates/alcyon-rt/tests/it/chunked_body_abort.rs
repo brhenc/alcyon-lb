@@ -38,7 +38,10 @@ fn server() -> SocketAddr {
             thread::spawn(move || {
                 let mut d = Vec::new();
                 let mut buf = [0u8; 4096];
-                while !d.windows(4).any(|w| w == b"\r\n\r\n") {
+                // Answer only once the whole request, body included, has arrived: every
+                // request here abandons its body, so a server that answered at the head
+                // raced the abort (the client could read the 200 first).
+                while !complete(&d) {
                     match c.read(&mut buf) {
                         Ok(n) if n > 0 => d.extend_from_slice(&buf[..n]),
                         _ => return,
@@ -49,6 +52,25 @@ fn server() -> SocketAddr {
         }
     });
     addr
+}
+
+/// Whether `d` holds a whole request: the head and, by `Content-Length` or chunked framing,
+/// all of its body.
+fn complete(d: &[u8]) -> bool {
+    let Some(end) = d.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&d[..end]).to_ascii_lowercase();
+    let body = &d[end..];
+    if head.contains("transfer-encoding: chunked") {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    let len = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    body.len() >= len
 }
 
 /// Runs `client` against a fresh engine whose frontend has `option http-buffer-request`, and

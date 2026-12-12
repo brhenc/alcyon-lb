@@ -90,29 +90,37 @@ pub struct HotRow {
     /// attempts that used one that already existed (`reuse`).
     pub connect: AtomicU64,
     pub reuse: AtomicU64,
-    /// Request bytes as parsed, response bytes as the server sent them (`bin`, `bout`).
+    /// Request bytes as parsed, response bytes as the server sent them (`bin`, `bout`, which
+    /// are also `reqbin` and `resbin`).
     pub bin: AtomicU64,
     pub bout: AtomicU64,
+    /// What went out less what came in, request and response, wrapping (T664): `reqbout` is
+    /// `bin + req_out_d`, `resbout` `bout + res_out_d`. A relayed message the rules left alone
+    /// goes out as it came, so a plain request adds nothing here; a header edit, a request
+    /// that reached no server (`-bin`) or a reply the proxy made (twice its size) does.
+    pub req_out_d: AtomicU64,
+    pub res_out_d: AtomicU64,
     pub cli_abrt: AtomicU64,
     pub srv_abrt: AtomicU64,
     /// Response failures (`eresp`). Connection failures (`econ`) are in
     /// `ProxyStats::failed_conn` (backend) and `Proxy::server_retr` (server).
     pub eresp: AtomicU64,
+    /// Responses a `http-response deny` refused (`dresp`). The frontend's and the backend's
+    /// rows count in `ProxyStats::denied_resp`; this is the server's.
+    pub dresp: AtomicU64,
     /// Requests the frontend could not parse (`ereq`).
     pub ereq: AtomicU64,
-    /// Internal errors (`eint`): streams a panic ended (T447).
-    pub eint: AtomicU64,
     /// The running sums of the timings ([`QTIME`] ... [`TTIME`], [`swrate_add`]).
     pub tsum: [AtomicU64; 4],
     /// When a stream last ended on it, in [`now_ms`] (0: never).
     pub last_sess: AtomicU64,
-    /// Streams ending per second on it (`rate`), for a backend or a server.
+    /// Streams ending per second on it (`rate`), for a backend or a server, and in its
+    /// [`RateCtr::peak`](crate::engine::RateCtr::peak) the greatest sessions per second seen
+    /// (`rate_max`), held in the counter's padding so the row keeps its 216 bytes (T664). For a
+    /// frontend the peak follows the proxy's session rate and stays in [`TxnCounters::hot`];
+    /// for a backend or a server, per thread, the reader sums the threads' peaks (Q3: an upper
+    /// bound when they were not simultaneous, exact with one thread, as `MaxConnRate`).
     pub sess_rate: crate::engine::RateCtr,
-    /// The greatest sessions per second seen (`rate_max`). For a frontend it follows the
-    /// proxy's session rate and stays in [`TxnCounters::hot`]; for a backend or a server, per
-    /// thread, the reader sums the threads' peaks (Q3: an upper bound when they were not
-    /// simultaneous, exact with one thread, as `MaxConnRate`).
-    pub rate_max: AtomicU32,
 }
 
 /// The [`HotRow::hrsp`] class of a response status: 1xx to 5xx, then anything else.
@@ -137,7 +145,7 @@ impl HotRow {
     }
 
     /// Zeroes everything but the session rate (`clear counters all`), as the shared set is.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         for c in self.hrsp.iter().chain(&self.tsum).chain([
             &self.req_tot,
             &self.stot,
@@ -146,15 +154,17 @@ impl HotRow {
             &self.reuse,
             &self.bin,
             &self.bout,
+            &self.req_out_d,
+            &self.res_out_d,
             &self.cli_abrt,
             &self.srv_abrt,
             &self.eresp,
+            &self.dresp,
             &self.ereq,
-            &self.eint,
         ]) {
             c.store(0, Ordering::Relaxed);
         }
-        self.rate_max.store(0, Ordering::Relaxed);
+        self.sess_rate.peak.store(0, Ordering::Relaxed);
     }
 }
 
@@ -216,7 +226,13 @@ fn cold(p: &crate::engine::Proxy, k: usize) -> Option<&TxnCounters> {
     match k {
         FE => Some(&c.fe),
         BE => Some(&c.be),
-        i => c.srv.get(i - SRV),
+        i => {
+            let s = i - SRV;
+            if let Some(tc) = c.srv.get(s) {
+                return Some(tc);
+            }
+            p.srv_set().added_counters(s)
+        }
     }
 }
 
@@ -246,12 +262,68 @@ impl<'a> Rows<'a> for SharedRows {
     }
 }
 
+/// Per-worker counter row for a dynamically added server slot (`tune.alcyon.counters per-thread`),
+/// cache-line aligned so worker threads never share lines when writing `Owned` counters.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct PerThreadHotRow {
+    pub row: HotRow,
+    pub seen: AtomicU64,
+}
+
+/// Per-worker backend counter rows for a dynamically added backend (`tune.alcyon.counters
+/// per-thread`), allocated when the backend is created so the request path never allocates.
+#[derive(Debug)]
+pub struct DynProxyRows {
+    pub rows: Box<[PerThreadHotRow]>,
+    pub epoch: AtomicU64,
+}
+
+impl DynProxyRows {
+    #[must_use]
+    pub fn new(threads: usize) -> Self {
+        Self {
+            rows: (0..threads.max(1)).map(|_| PerThreadHotRow::default()).collect(),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub fn clear(&self, all: bool) {
+        self.epoch.fetch_add(if all { CLEAR_ALL } else { 1 }, Ordering::Release);
+    }
+}
+
 /// This thread's slab of a [`CounterTable`].
 #[derive(Clone, Copy, Debug)]
 pub struct OwnRows<'a> {
     /// The table's [`CounterTable::spans`] and the slab's rows, loaded once per stream.
     spans: &'a [(u32, u32)],
     rows: &'a [HotRow],
+    wid: usize,
+}
+
+impl<'a> OwnRows<'a> {
+    #[cold]
+    fn added_row(self, p: &'a crate::engine::Proxy, k: usize) -> Option<&'a HotRow> {
+        let (pt, epoch_cell) = if k == BE {
+            let dr = p.ids.dyn_rows.as_deref()?;
+            (dr.rows.get(self.wid)?, &dr.epoch)
+        } else {
+            let s = k.checked_sub(SRV)?;
+            p.srv_set().added_per_thread_row(s, self.wid)?
+        };
+        let want = epoch_cell.load(Ordering::Acquire);
+        let had = pt.seen.load(Ordering::Relaxed);
+        if want != had {
+            if had >> 32 == want >> 32 {
+                pt.row.sess_rate.peak.store(0, Ordering::Relaxed);
+            } else {
+                pt.row.clear();
+            }
+            pt.seen.store(want, Ordering::Relaxed);
+        }
+        Some(&pt.row)
+    }
 }
 
 impl<'a> Rows<'a> for OwnRows<'a> {
@@ -262,12 +334,12 @@ impl<'a> Rows<'a> for OwnRows<'a> {
     }
     #[inline]
     fn row(self, p: &'a crate::engine::Proxy, k: usize) -> Option<&'a HotRow> {
-        // `k` is in the proxy's span: its servers are the ones the table was made for (the
-        // shared sets answer `None` past them, which the callers never ask). Out of the slab,
-        // `None`; never another thread's memory.
-        let &(base, len) = self.spans.get(p.id as usize)?;
-        debug_assert!(k < len as usize, "row {k} of a proxy of {len}");
-        self.rows.get(base as usize + k)
+        if let Some(&(base, len)) = self.spans.get(p.id as usize) {
+            if k < len as usize {
+                return self.rows.get(base as usize + k);
+            }
+        }
+        self.added_row(p, k)
     }
     #[inline]
     fn obj(self, p: &'a crate::engine::Proxy, k: usize) -> Option<(&'a HotRow, &'a TxnCounters)> {
@@ -282,12 +354,13 @@ impl<'a> Rows<'a> for OwnRows<'a> {
 #[must_use]
 pub fn own_rows(any: &crate::engine::Proxy) -> Option<OwnRows<'_>> {
     let table = any.ids.rows.as_deref()?;
-    let slab = table.slabs.get(crate::engine::worker_id())?.get()?;
+    let wid = crate::engine::worker_id();
+    let slab = table.slabs.get(wid)?.get()?;
     let cleared = table.cleared.load(Ordering::Acquire);
     if cleared != slab.cleared_seen.load(Ordering::Relaxed) {
         slab.catch_up(table, cleared);
     }
-    Some(OwnRows { spans: &table.spans, rows: &slab.rows })
+    Some(OwnRows { spans: &table.spans, rows: &slab.rows, wid })
 }
 
 /// The counters of one frontend, one backend or one server: the per-stream ones
@@ -310,6 +383,13 @@ pub struct TxnCounters {
     pub smax: AtomicU32,
     /// Times a check took it down (`chkdown`), for a server.
     pub chkdown: AtomicU64,
+    /// A `tcp-response content reject` on a stream it served (`dresp`), and a
+    /// `tcp-response content silent-drop` (`dreq`): `HAProxy`'s `sv_tgcounters`.
+    pub denied_req: AtomicU64,
+    pub denied_resp: AtomicU64,
+    /// Internal errors (`eint`): streams a panic ended (T447). Written on the shared set in
+    /// every mode (a panic is no fast path), so it is not in the per-thread [`HotRow`] (T664).
+    pub eint: AtomicU64,
     /// A server's last state change in [`now_ms`] (0: none since the start), when it went
     /// down (0: it is not) and the time it has been down before that, in milliseconds.
     pub last_chg: AtomicU64,
@@ -355,7 +435,7 @@ impl TxnCounters {
     /// Zeroes the maxima only (`clear counters` without `all`); `smax` shows at least the
     /// current sessions again. The per-thread rows' `rate_max` go with [`CounterTable::clear`].
     pub fn clear_max(&self) {
-        self.hot.rate_max.store(0, Ordering::Relaxed);
+        self.hot.sess_rate.peak.store(0, Ordering::Relaxed);
         self.smax.store(0, Ordering::Relaxed);
         self.req_rate_max.store(0, Ordering::Relaxed);
         self.conn_rate_max.store(0, Ordering::Relaxed);
@@ -367,7 +447,21 @@ impl TxnCounters {
         for t in &self.tmax {
             t.store(0, Ordering::Relaxed);
         }
+        self.denied_req.store(0, Ordering::Relaxed);
+        self.denied_resp.store(0, Ordering::Relaxed);
+        self.eint.store(0, Ordering::Relaxed);
         self.clear_max();
+    }
+
+    /// Zeroes all counters and state-history timestamps for slot re-use (`add server`, P1).
+    pub fn clear_for_reuse(&self) {
+        self.clear();
+        self.hot.last_sess.store(0, Ordering::Relaxed);
+        self.hot.sess_rate.reset();
+        self.chkdown.store(0, Ordering::Relaxed);
+        self.last_chg.store(0, Ordering::Relaxed);
+        self.down_since.store(0, Ordering::Relaxed);
+        self.downtime_ms.store(0, Ordering::Relaxed);
     }
 }
 
@@ -413,6 +507,91 @@ impl ProxyCounters {
     }
 }
 
+/// `option socket-stats`: the counters of one listener of a proxy that sets the option, the
+/// frontend's counters split by the listener the connection came in on (`l->counters`,
+/// `HAProxy`): incremented at the same places as the frontend's, through the session's
+/// listener. Kept the way the frontend's `ProxyStats` is: one set per proxy, written by every
+/// worker into the shared table. Absent (a `None` slot in the proxy's list) on proxies without
+/// the option.
+#[derive(Debug, Default)]
+pub struct LiCounters {
+    /// Connections the listener has seen (`conn_tot`; `stot` subtracts the failed handshakes).
+    pub cum_conn: AtomicU64,
+    /// Client handshakes that failed on it (`ssl_failed_handshake`).
+    pub ssl_failed_hs: AtomicU64,
+    /// Connections open on it now (`scur`).
+    pub act_conn: AtomicU32,
+    /// The most connections open on it at once (`smax`).
+    pub max_conn: AtomicU32,
+    /// Connections refused on it by `tcp-request connection` rules (`dcon`).
+    pub denied_conn: AtomicU64,
+    /// Requests refused on it (`dreq`).
+    pub denied_req: AtomicU64,
+    /// Responses refused on it (`dresp`).
+    pub denied_resp: AtomicU64,
+    /// Requests the proxy failed on it (`ereq`).
+    pub failed_req: AtomicU64,
+    /// Internal errors on it (`eint`).
+    pub internal_errors: AtomicU64,
+    /// Request bytes read on it (`bin`).
+    pub req_in: AtomicU64,
+    /// Response bytes written on it (`bout`).
+    pub res_in: AtomicU64,
+    /// What went out less what came in, as [`HotRow::req_out_d`] and [`HotRow::res_out_d`]
+    /// (`reqbout`, `resbout`).
+    pub req_out_d: AtomicU64,
+    pub res_out_d: AtomicU64,
+}
+
+impl LiCounters {
+    /// Adds a stream's out-less-in differences (`reqbout`, `resbout`), each only when non-zero.
+    #[inline]
+    pub fn add_out_diffs(&self, (req, res): (u64, u64)) {
+        if req != 0 {
+            self.req_out_d.fetch_add(req, Ordering::Relaxed);
+        }
+        if res != 0 {
+            self.res_out_d.fetch_add(res, Ordering::Relaxed);
+        }
+    }
+
+    /// Zeroes the cumulated counters (`clear counters all`); `scur` is a gauge and stays.
+    pub fn clear(&self) {
+        for c in [
+            &self.cum_conn,
+            &self.ssl_failed_hs,
+            &self.denied_conn,
+            &self.denied_req,
+            &self.denied_resp,
+            &self.failed_req,
+            &self.internal_errors,
+            &self.req_in,
+            &self.res_in,
+            &self.req_out_d,
+            &self.res_out_d,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+        self.max_conn.store(0, Ordering::Relaxed);
+    }
+}
+
+/// One listener row of `show stat`: the listener's name, address and protocol (the `svname`,
+/// `addr` and `proto` columns) and its [`LiCounters`].
+#[derive(Debug)]
+pub struct LiRow {
+    /// The listener's luid (the `sid` column, and the `show stat` id filter).
+    pub luid: u32,
+    /// The listener's `guid-prefix` GUID (`<prefix>-<n>`), or `None` when the `bind` line
+    /// carries no `guid-prefix`. Built once at parse time; the stats file preload keys
+    /// its listener lines by it.
+    pub guid: Option<Box<str>>,
+    pub name: String,
+    pub addr: String,
+    pub proto: String,
+    pub counters: LiCounters,
+}
+
 /// Rows of every worker's [`Slab`], for `show pools` (pool `counters`): allocated is the rows
 /// that exist (the two guard rows of each slab included), used the rows of objects.
 pub static COUNTERS_POOL: alcyon_alloc::ArenaStats =
@@ -451,7 +630,7 @@ pub struct CounterTable {
 }
 
 /// One clear of everything in [`CounterTable::epochs`] (which clears the maxima too).
-const CLEAR_ALL: u64 = (1 << 32) | 1;
+pub(crate) const CLEAR_ALL: u64 = (1 << 32) | 1;
 
 impl CounterTable {
     /// The table of `proxies` (`2 + servers` rows each) for `threads` workers.
@@ -536,11 +715,10 @@ impl CounterTable {
 
     /// `clear counters all` (`all`) or `clear counters` of proxy `p`: each owner zeroes its
     /// own rows when it next counts on them, the readers count them as zero meanwhile.
-    /// `p` is a proxy's id: the table was made from the whole proxy list, which never changes
-    /// after (`Proxies` is shared and frozen), so every id has its epoch and span.
+    /// Dynamically added backends have `p >= self.epochs.len()` and clear via [`DynProxyRows`].
     pub fn clear(&self, p: usize, all: bool) {
-        debug_assert!(p < self.epochs.len(), "proxy {p} of a table of {}", self.epochs.len());
-        self.epochs[p].fetch_add(if all { CLEAR_ALL } else { 1 }, Ordering::Relaxed);
+        let Some(epoch) = self.epochs.get(p) else { return };
+        epoch.fetch_add(if all { CLEAR_ALL } else { 1 }, Ordering::Relaxed);
         self.cleared.fetch_add(1, Ordering::Release);
     }
 
@@ -548,9 +726,10 @@ impl CounterTable {
     /// every slab until each owner has zeroed its copy (which the owner does before it next
     /// writes); the proxies' [`Self::epochs`] and the other rows are untouched.
     pub fn clear_row(&self, p: usize, k: usize) {
-        debug_assert!(p < self.spans.len(), "proxy {p} of a table of {}", self.spans.len());
-        let (base, n) = self.spans[p];
-        debug_assert!(k < n as usize, "row {k} of a proxy of {n}");
+        let Some(&(base, n)) = self.spans.get(p) else { return };
+        if k >= n as usize {
+            return;
+        }
         self.row_epochs[base as usize + k].fetch_add(1, Ordering::Relaxed);
         self.cleared.fetch_add(1, Ordering::Release);
     }
@@ -559,13 +738,11 @@ impl CounterTable {
     /// slab's maxima of the proxy are current; a slab whose totals were cleared since it last
     /// wrote them is left out. The session rate is not cleared: it is in `rate` of every slab.
     fn each(&self, p: usize, k: usize, mut f: impl FnMut(&HotRow, bool, bool)) {
-        // `p` is in range as in [`Self::clear`].
-        debug_assert!(p < self.spans.len(), "proxy {p} of a table of {}", self.spans.len());
-        // Every proxy has a frontend and a backend row whatever its sections, and the readers
-        // ask for servers below `servers.len()` (`show stat`, the stats page, Prometheus), the
-        // count the span was made with (Alcyon has no `add server`).
-        let ((base, n), epoch) = (self.spans[p], &self.epochs[p]);
-        debug_assert!(k < n as usize, "row {k} of a proxy of {n}");
+        let Some(&(base, n)) = self.spans.get(p) else { return };
+        if k >= n as usize {
+            return;
+        }
+        let epoch = &self.epochs[p];
         let at = base as usize + k;
         let want = epoch.load(Ordering::Relaxed);
         let row_want = self.row_epochs[at].load(Ordering::Relaxed);
@@ -608,7 +785,7 @@ impl Slab {
             if want != had {
                 for r in self.rows.get(span.clone()).unwrap_or(&[]) {
                     if had >> 32 == want >> 32 {
-                        r.rate_max.store(0, Ordering::Relaxed);
+                        r.sess_rate.peak.store(0, Ordering::Relaxed);
                     } else {
                         r.clear();
                     }
@@ -662,9 +839,13 @@ pub struct Snapshot {
     pub reuse: u64,
     pub bin: u64,
     pub bout: u64,
+    /// The rows' [`HotRow::req_out_d`] and [`HotRow::res_out_d`], summed wrapping.
+    pub req_out_d: u64,
+    pub res_out_d: u64,
     pub cli_abrt: u64,
     pub srv_abrt: u64,
     pub eresp: u64,
+    pub dresp: u64,
     pub ereq: u64,
     pub eint: u64,
     /// The latest of the rows'.
@@ -682,7 +863,7 @@ impl Snapshot {
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         self.rate += r.sess_rate.rate();
         if maxima {
-            self.rate_max += u64::from(r.rate_max.load(Ordering::Relaxed));
+            self.rate_max += u64::from(r.sess_rate.peak.load(Ordering::Relaxed));
         }
         if !totals {
             return;
@@ -701,11 +882,15 @@ impl Snapshot {
             (&mut self.cli_abrt, &r.cli_abrt),
             (&mut self.srv_abrt, &r.srv_abrt),
             (&mut self.eresp, &r.eresp),
+            (&mut self.dresp, &r.dresp),
             (&mut self.ereq, &r.ereq),
-            (&mut self.eint, &r.eint),
         ] {
             *s += ld(a);
         }
+        // A difference is negative on a row that answered more than it relayed: the sum
+        // wraps, and the reader's `bin + req_out_d` with it.
+        self.req_out_d = self.req_out_d.wrapping_add(ld(&r.req_out_d));
+        self.res_out_d = self.res_out_d.wrapping_add(ld(&r.res_out_d));
         self.last_sess = self.last_sess.max(ld(&r.last_sess));
         let counted = if http { ld(&r.req_tot) } else { ld(&r.lbtot) };
         let sums = r.tsum.each_ref().map(ld);
@@ -724,18 +909,34 @@ pub fn snapshot(p: &crate::engine::Proxy, k: usize) -> Snapshot {
     let http = p.mode == alcyon_config::Mode::Http;
     let mut s = Snapshot::default();
     let mut avg = ([0u64; 4], 0u64);
-    if let Some(c) = p.ids.tc.get() {
-        let shared = match k {
-            FE => Some(&c.fe.hot),
-            BE => Some(&c.be.hot),
-            i => c.srv.get(i - SRV).map(|s| &s.hot),
-        };
-        if let Some(r) = shared {
-            s.add(r, true, true, http, &mut avg);
-        }
+    let shared = match k {
+        FE => p.ids.tc.get().map(|c| &c.fe),
+        BE => p.ids.tc.get().map(|c| &c.be),
+        i => p.srv_counters_if_init(i - SRV),
+    };
+    if let Some(c) = shared {
+        s.add(&c.hot, true, true, http, &mut avg);
+        s.eint = c.eint.load(Ordering::Relaxed);
     }
     if let Some(t) = p.ids.rows.as_deref() {
         t.each(p.id as usize, k, |r, totals, maxima| s.add(r, totals, maxima, http, &mut avg));
+        if k == BE {
+            if let Some(dr) = p.ids.dyn_rows.as_deref() {
+                let want = dr.epoch.load(Ordering::Acquire);
+                for pt in &dr.rows {
+                    let seen = pt.seen.load(Ordering::Relaxed);
+                    s.add(&pt.row, seen >> 32 == want >> 32, seen == want, http, &mut avg);
+                }
+            }
+        } else if let Some(srv) = k.checked_sub(SRV) {
+            if let Some((rows, epoch_cell)) = p.srv_set().added_per_thread_rows(srv) {
+                let want = epoch_cell.load(Ordering::Acquire);
+                for pt in rows {
+                    let seen = pt.seen.load(Ordering::Relaxed);
+                    s.add(&pt.row, seen >> 32 == want >> 32, seen == want, http, &mut avg);
+                }
+            }
+        }
     }
     if avg.1 > 0 {
         s.tavg = avg.0.map(|a| a.div_ceil(avg.1));
@@ -783,4 +984,21 @@ mod tests {
         assert!(t.slabs[1].get().is_none() && t.slabs.get(5).is_none());
     }
 
+    #[test]
+    fn out_of_range_dynamic_slot_counter_queries_are_safe_noops() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend b\n").expect("cfg");
+        let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let mut t = CounterTable::new(std::slice::from_ref(&proxies[0]), 1);
+        t.start_worker(0).expect("slab");
+        let slab = t.slabs[0].get().expect("slab");
+        let own = OwnRows { spans: &t.spans, rows: &slab.rows, wid: 0 };
+        assert!(own.row(&proxies[0], 4).is_none());
+        t.clear_row(0, 4);
+        t.clear_row(0, 0);
+        let mut visited = 0;
+        t.each(0, 4, |_, _, _| visited += 1);
+        assert_eq!(visited, 0);
+        t.each(0, 0, |_, _, _| visited += 1);
+        assert_eq!(visited, 1);
+    }
 }

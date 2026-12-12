@@ -49,6 +49,50 @@ pub(crate) fn parse_timer(token: &Token, keyword: &str, overflow: impl FnOnce(&s
     }
 }
 
+/// `tcp-ut <delay>`: the `TCP_USER_TIMEOUT`, in milliseconds, set on the socket to each server
+/// before `connect`. A value that is not a non-negative integer in milliseconds (`abc`, `-1`,
+/// `1.5`) is refused with `expects a positive delay in milliseconds.`; one over [`TIMER_MAX_MS`]
+/// with the generic timer overflow text, matching HAProxy's `srv_parse_tcp_ut` (src/cfgparse-tcp.c).
+/// `0` is allowed: it clears the timeout.
+pub(crate) fn parse_tcp_ut(token: &Token, prefix: &str) -> Result<u32, ConfigError> {
+    let s = &token.text;
+    let (num_str, factor) = if let Some(stripped) = s.strip_suffix("ms") {
+        (stripped, 1u64)
+    } else if let Some(stripped) = s.strip_suffix('s') {
+        (stripped, 1000u64)
+    } else if let Some(stripped) = s.strip_suffix('m') {
+        (stripped, 60_000u64)
+    } else if let Some(stripped) = s.strip_suffix('h') {
+        (stripped, 3_600_000u64)
+    } else if let Some(stripped) = s.strip_suffix('d') {
+        (stripped, 86_400_000u64)
+    } else {
+        (s.as_str(), 1u64)
+    };
+
+    let all_digits = !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit());
+    let ms = match num_str.parse::<u64>() {
+        Ok(n) => n.checked_mul(factor),
+        // Digits only, too many for 64 bits: an overflow too.
+        Err(_) if all_digits => None,
+        Err(_) => {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("{prefix}'tcp-ut' : expects a positive delay in milliseconds."),
+            ));
+        }
+    };
+    match ms.filter(|ms| *ms <= TIMER_MAX_MS) {
+        Some(ms) => Ok(ms as u32),
+        None => Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("{prefix}timer overflow in argument '{s}' to 'tcp-ut' {TIMER_LIMIT}."),
+        )),
+    }
+}
+
 /// `tcp-request|tcp-response inspect-delay` in `<kind> '<name>'` (`proxy` or `defaults`).
 pub(crate) fn parse_inspect_delay(token: &Token, dir: &str, kind: &str, name: &str) -> Result<Duration, ConfigError> {
     let kw = format!("tcp-{dir} inspect-delay");

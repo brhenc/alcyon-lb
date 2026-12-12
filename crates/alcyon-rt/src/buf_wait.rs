@@ -245,8 +245,8 @@ fn set_map(map: u8) {
         ANY_WAITING.fetch_sub(1, Ordering::AcqRel);
         return;
     }
-    word.fetch_or(bit, Ordering::AcqRel);
-    ANY_WAITING.fetch_add(1, Ordering::AcqRel);
+    word.fetch_or(bit, Ordering::SeqCst);
+    ANY_WAITING.fetch_add(1, Ordering::SeqCst);
     if let Some(b) = boxes() {
         for w in (0..b.len()).filter(|&w| w != wid) {
             b.signal(w, Signal::ShelveBuffers);
@@ -256,7 +256,7 @@ fn set_map(map: u8) {
 
 /// Buffers were put on the shelf (the pool's hook): every other waiting worker is told.
 pub fn shelved() {
-    if ANY_WAITING.load(Ordering::Acquire) == 0 {
+    if ANY_WAITING.load(Ordering::SeqCst) == 0 {
         return;
     }
     let Some(b) = boxes() else { return };
@@ -371,7 +371,7 @@ pub fn leave(slot: u32) {
 #[inline(always)]
 #[allow(clippy::inline_always)] // a byte and a word read on the give path; the rest is out of line
 pub fn offer() {
-    if MAP.get() != 0 || ANY_WAITING.load(Ordering::Relaxed) != 0 {
+    if MAP.get() != 0 || ANY_WAITING.load(Ordering::Acquire) != 0 {
         offer_slow();
     }
 }

@@ -39,34 +39,46 @@ pub fn apply_memmax_rlimit(megs: u64) -> Result<(), String> {
     setrlimit(Resource::Data, Rlimit { current: Some(bytes), maximum: Some(bytes) }).map_err(|_| format!("[haproxy.main()] Cannot fix MEM limit to {megs} megs."))
 }
 
-/// Raises the soft limit on open files to `maxsock` when it is lower, as `HAProxy` does at
-/// startup (`apply_nofile_limit`, src/limits.c): the hard limit is raised along with it when
-/// it is lower too (which only a privileged process may do); a higher soft limit is left
-/// alone. When that fails, `strict` (the default `strict-limits`) makes it an error, the
-/// alert `HAProxy` exits with; otherwise the soft limit goes to the hard one and the
-/// returned warning says so. Records `Maxsock` and `Ulimit-n` for `show info`.
+/// Raises the soft limit on open files to `ulimit_n` (the `ulimit-n` value, or `maxsock`
+/// when it is not set) when it is lower, as `HAProxy` does at startup (`apply_nofile_limit`,
+/// src/limits.c): the hard limit is raised along with it when it is lower too (which only a
+/// privileged process may do); a higher soft limit is left alone. When that fails, or when
+/// `ulimit_n` is above `fd_hard_limit`, `strict` (the default `strict-limits`) makes it an
+/// error, the alert `HAProxy` exits with; otherwise the soft limit goes to the hard one and
+/// the returned warning says so. Records `Maxsock` and `Ulimit-n` for `show info`.
 ///
 /// Without it the process kept the soft limit it was started with -- 1024 under systemd --
 /// while `maxconn` came from the hard one: `EMFILE` at ~500 sessions (T237).
 ///
 /// # Errors
 /// The alert, when the limit cannot be raised and `strict` is set.
-pub fn apply_nofile_limit(maxsock: u64, strict: bool) -> Result<Option<String>, String> {
+pub fn apply_nofile_limit(
+    maxsock: u64,
+    ulimit_n: Option<u64>,
+    fd_hard_limit: Option<u64>,
+    strict: bool,
+) -> Result<Option<String>, String> {
     use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    // The soft limit `HAProxy` wants: `ulimit-n` when set, otherwise `maxsock` (0 is not set,
+    // as in `if (!global.rlimit_nofile) global.rlimit_nofile = global.maxsock`).
+    let target = ulimit_n.filter(|f| *f != 0).unwrap_or(maxsock);
     MAXSOCK.store(maxsock, Ordering::Relaxed);
-    ULIMIT_N.store(maxsock, Ordering::Relaxed);
+    ULIMIT_N.store(target, Ordering::Relaxed);
     let cur = getrlimit(Resource::Nofile);
-    if cur.current.is_none_or(|c| c >= maxsock) {
+    // `fd-hard-limit`: the soft limit is never raised above it (src/limits.c), so it is
+    // refused as if the raise had failed. 0 is not set (`if (global.fd_hard_limit)`).
+    let over_fd_hard_limit = fd_hard_limit.filter(|f| *f != 0).is_some_and(|f| target > f);
+    if !over_fd_hard_limit && cur.current.is_none_or(|c| c >= target) {
         return Ok(None);
     }
-    let maximum = cur.maximum.map(|m| m.max(maxsock));
-    if setrlimit(Resource::Nofile, Rlimit { current: Some(maxsock), maximum }).is_ok() {
+    let maximum = cur.maximum.map(|m| m.max(target));
+    if !over_fd_hard_limit && setrlimit(Resource::Nofile, Rlimit { current: Some(target), maximum }).is_ok() {
         return Ok(None);
     }
     let soft = cur.current.unwrap_or(0);
     let hard = cur.maximum.map_or_else(|| "unlimited".to_string(), |m| m.to_string());
     let msg = format!(
-        "Cannot raise FD limit to {maxsock}, current limit is {soft} and hard limit is {hard}. You may prefer to let \
+        "Cannot raise FD limit to {target}, current limit is {soft} and hard limit is {hard}. You may prefer to let \
          Alcyon adjust the limit by itself; for this, please just drop any 'maxconn' from the global section. You may \
          also force a new 'maxconn' value that is a bit lower than half of the hard limit minus listeners and checks."
     );
@@ -150,9 +162,18 @@ pub fn ulimit_n() -> Option<u64> {
 /// 2035, measured. Without them `maxsock` overran the hard limit the soft one is raised to
 /// (T237).
 #[must_use]
-pub fn ideal_maxconn(nofile_hard: Option<u64>, listeners: usize, stats_socket: bool, nbthread: usize) -> u32 {
+pub fn ideal_maxconn(
+    nofile_hard: Option<u64>,
+    fd_hard_limit: Option<u64>,
+    listeners: usize,
+    stats_socket: bool,
+    nbthread: usize,
+) -> u32 {
     // Unlimited is what the kernel allows a process: `fs.nr_open`'s default.
     let nofile = nofile_hard.unwrap_or(1_048_576);
+    // `fd-hard-limit` caps the descriptors planned for (src/limits.c `compute_ideal_maxconn`);
+    // 0 is not set (`if (global.fd_hard_limit)`).
+    let nofile = fd_hard_limit.filter(|f| *f != 0).map_or(nofile, |f| nofile.min(f));
     let threads = 3 * (nbthread.max(1) as u64 - 1);
     let overhead = 12 + listeners as u64 + if stats_socket { 10 } else { 0 } + threads;
     u32::try_from((nofile.saturating_sub(1).saturating_sub(overhead)) / 2).unwrap_or(u32::MAX).max(1)
@@ -243,12 +264,18 @@ pub fn memmax_maxconn(megs: u32, maxconn: Option<u32>, sides: u64, bufsize: u64,
 /// Called once per engine built from `config`: the limit is the configured `maxconn`, or the
 /// one `HAProxy` computes from the file descriptor limit; counting starts from zero when it
 /// is configured.
-pub fn configure(maxconn: Option<u32>, listeners: usize, stats_socket: bool) {
+pub fn configure(maxconn: Option<u32>, fd_hard_limit: Option<u32>, listeners: usize, stats_socket: bool) {
     let hard_nofile = {
         let l = rustix::process::getrlimit(rustix::process::Resource::Nofile);
         l.maximum
     };
-    let v = maxconn.unwrap_or_else(|| ideal_maxconn(hard_nofile, listeners, stats_socket, crate::stats::NBTHREAD.load(Ordering::Relaxed) as usize));
+    let v = maxconn.unwrap_or_else(|| ideal_maxconn(
+        hard_nofile,
+        fd_hard_limit.map(u64::from),
+        listeners,
+        stats_socket,
+        crate::stats::NBTHREAD.load(Ordering::Relaxed) as usize,
+    ));
     MAX.store(v, Ordering::Relaxed);
     HARD.store(v, Ordering::Relaxed);
     if maxconn.is_some() {

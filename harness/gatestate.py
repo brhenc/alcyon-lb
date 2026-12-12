@@ -13,7 +13,7 @@ The tree is the key, and nothing from another key is ever reused:
   - the commit, and a clean worktree (`git status --porcelain` empty apart from the files
     the gate itself writes, GATE_WRITES). A dirty tree gets no key: nothing is reusable.
   - the env that changes a verdict: COVERCHECK, ALCYON_GATE_SKIP_MEASURE, when set
-    ALCYON_GATE_SKIP_INSREQ and ALCYON_MEASURE_REF (insreq-quick), and the base
+    ALCYON_GATE_SKIP_INSREQ, ALCYON_MEASURE_REF and ALCYON_INSREQ_BUDGET (insreq-quick), and the base
     covercheck judges against (ALCYON_COVERCHECK_BASE, or the default that follows the
     branch: the same commit judged against a base that moved is another verdict).
 
@@ -50,13 +50,19 @@ GATE_WRITES = {"data/measurements.jsonl"}
 # when PROFILES_MARK says the suite wrote them for this key and suite-run.json is still the
 # one it wrote; otherwise the suite runs with it.
 DEPS = {"covercheck": "suite"}
-# T608: stages carried from the parent's full gate when the diff is only crates/*/tests/**.
+# T608: stages carried from the parent's gate when the diff is only crates/*/tests/**.
 # Each one runs no file under crates/*/tests/ (checked by reading it): smoke runs the built
-# alcyon on reg-test configs, diff-fuzz the built alcyon against HAProxy, surface prints counts.
+# alcyon on reg-test configs, diff-fuzz the built alcyon against HAProxy, surface prints counts,
+# measure builds the release alcyon and its bench tools and runs them (tools/measure/; 12-05:
+# a covercheck fix in a test file no longer costs a second 13-minute measurement).
 # Not carried, whatever the diff: tripwire (hashes protected tests), suite, covercheck, oracles,
 # findings, haproxy (these run cargo test), lint (--all-targets compiles tests), harness-tests,
-# measure, stray.
-CARRY = ["smoke", "diff-fuzz", "surface"]
+# stray.
+# A stage is carried when its last attempt on the parent PASSED, whatever the parent's other
+# stages did: the result does not depend on them, and the common case is a gate that failed
+# on covercheck alone, fixed by a test-only commit. A skip is not carried (a measure skipped
+# by a non-exclusive gate is no measurement).
+CARRY = ["smoke", "diff-fuzz", "surface", "measure"]
 TESTS_ONLY = re.compile(r"^crates/[^/]+/tests/.+")
 PROFILES_MARK = "gate-tree.json"
 SUITE_RUN = "suite-run.json"
@@ -64,6 +70,10 @@ SUITE_RUN = "suite-run.json"
 EXCERPT_LINES = 300
 LIST_RE = re.compile(r"NEW FAILURES|NO test executes")
 DETAIL_RE = re.compile(r"FAIL|NO test|panicked|hung|flaky|error|fails alone|regression")
+
+
+# The env that changes insreq-quick's verdict: its skip, its reference, its budget.
+INSREQ_ENV = ("ALCYON_GATE_SKIP_INSREQ", "ALCYON_MEASURE_REF", "ALCYON_INSREQ_BUDGET")
 
 
 def state_dir() -> str:
@@ -99,15 +109,15 @@ def tree_key(repo: str = REPO, env: dict | None = None,
         "ALCYON_GATE_SKIP_MEASURE": env.get("ALCYON_GATE_SKIP_MEASURE") or "",
         "covercheck_base": base,
     }
-    # insreq-quick's skip and reference: keyed only when set, so the keys of gates that set
+    # insreq-quick's skip, reference and budget: keyed only when set, so the keys of gates that set
     # neither stay what they were.
-    for var in ("ALCYON_GATE_SKIP_INSREQ", "ALCYON_MEASURE_REF"):
+    for var in INSREQ_ENV:
         if env.get(var):
             ident[var] = env[var]
     key = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16]
     desc = (f"commit {head[:12]}, covercheck base {base[:12]}, COVERCHECK={ident['COVERCHECK']}"
             f", ALCYON_GATE_SKIP_MEASURE={ident['ALCYON_GATE_SKIP_MEASURE'] or 'unset'}"
-            + "".join(f", {v}={ident[v]}" for v in ("ALCYON_GATE_SKIP_INSREQ", "ALCYON_MEASURE_REF")
+            + "".join(f", {v}={ident[v]}" for v in INSREQ_ENV
                       if v in ident))
     return key, desc
 
@@ -232,7 +242,8 @@ def with_deps(selected: list[str], stages: list[str], key: str | None,
 def carry(repo: str, sdir: str, key: str, stages: list[str],
           env: dict | None = None) -> tuple[list[str], str]:
     """T608: records and returns the CARRY stages that need no run on tree `key`, and why not
-    when there are none ("" when the diff simply is not tests-only). Only HEAD^ is looked at, never further back."""
+    when there are none ("" when the diff simply is not tests-only). Only HEAD^ is looked at,
+    never further back; a stage is carried only when its last attempt there passed."""
     pkey, why = tree_key(repo, env, "HEAD^")
     if pkey is None:
         return [], f"no parent tree key: {why}"
@@ -243,13 +254,13 @@ def carry(repo: str, sdir: str, key: str, stages: list[str],
     if outside:
         return [], ""  # the ordinary case: say nothing
     pst = load(sdir, pkey)
-    missing = plan_rerun(pst, stages)
-    if missing:
-        return [], f"the parent {pkey} was not gated in full (not passed: {', '.join(missing)})"
+    passed = [c for c in CARRY if c in stages and (_last(pst, c) or {}).get("status") == "pass"]
+    if not passed:
+        return [], f"the parent {pkey} has no passed stage to carry"
     carried = []
     with _locked(sdir, key):
         st = load(sdir, key)
-        for s in (c for c in CARRY if c in stages):
+        for s in passed:
             mine = _last(st, s)
             if mine is not None and not mine.get("carried_from"):
                 continue  # this tree has a result of its own
@@ -316,7 +327,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("key", help="print the tree key (exit 1 and why, when there is none)")
-    for name in ("plan", "deps", "verdict", "record", "mark-profiles", "carry"):
+    for name in ("plan", "deps", "verdict", "record", "mark-profiles", "carry", "status"):
         p = sub.add_parser(name)
         p.add_argument("--key", required=True)
         p.add_argument("--stages", default="")
@@ -352,6 +363,10 @@ def main() -> int:
         record(sdir, a.key, a.stage, a.status, a.secs, a.log, a.fail)
     elif a.cmd == "mark-profiles":
         mark_profiles(a.key, a.tdir)
+    elif a.cmd == "status":
+        # The last attempt's status of one stage on this tree (pass, fail, skip), or none;
+        # a carried result counts (tools/gate-split.sh: is measure still to run?).
+        print((_last(load(sdir, a.key), a.stage) or {}).get("status", "none"))
     elif a.cmd == "verdict":
         ok, lines = verdict(load(sdir, a.key), split(a.stages), split(a.ran))
         print("\n".join(lines))

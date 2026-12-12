@@ -322,12 +322,12 @@ fn parse_value<'a>(h: &'a [u8], i: &mut usize, accept_unsafe: bool) -> Option<(C
 
 /// Header lines a response head may carry, as a request's
 /// ([`crate::h1::MAX_REQUEST_HEADERS`], 100): 101 are a 502 logged `PH--` (T285).
-const MAX_RESPONSE_HEADERS: usize = crate::h1::MAX_REQUEST_HEADERS as usize;
-
 /// Parses the head; each header goes to `header` in order, `None` for one `accept_unsafe`
 /// drops (a bad name). Nothing is collected here: the well-formed head is checked without
 /// allocating (`fast_check`).
 fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Header<'a>>)) -> Option<Parsed<'a>> {
+    // The effective header-line limit (`tune.http.maxhdr` minus one), read once per head.
+    let max_headers = usize::from(crate::h1::max_headers());
     let mut i = 0;
     let mut canonical_start = true;
     // Empty lines ahead of the status line are skipped.
@@ -367,7 +367,8 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Hea
         i += 1;
     }
     // The status: digits, then a blank or the line end. More than three digits only under
-    // the option, and not past what `uint16_t` takes.
+    // the option, and not past what `uint16_t` takes. Fewer than three digits is refused
+    // the same way (`HTTP_VIO_STATUS_SHORT`): a 502 unless the option allows it.
     let c0 = i;
     let mut status: u32 = 0;
     while let Some(&c) = h.get(i).filter(|c| c.is_ascii_digit()) {
@@ -378,6 +379,9 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Hea
         i += 1;
     }
     if i == c0 {
+        return None;
+    }
+    if i - c0 < 3 && !accept_unsafe {
         return None;
     }
     let code = &h[c0..i];
@@ -444,7 +448,7 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Hea
         i += 1;
         let (value, canonical) = parse_value(h, &mut i, accept_unsafe)?;
         lines += usize::from(!crate::h1::uncounted(name, &value));
-        if lines > MAX_RESPONSE_HEADERS {
+        if lines > max_headers {
             return None;
         }
         header(if bad_name { None } else { Some(Header { at: n0, colon, end: i, name, value, canonical }) });

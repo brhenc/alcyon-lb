@@ -59,6 +59,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -149,9 +150,83 @@ def run_bounded(cmd: list[str], cwd: str, env: dict | None) -> tuple[int, str]:
         out, _ = p.communicate(timeout=TARGET_TIMEOUT)
         return p.returncode, out
     except subprocess.TimeoutExpired:
+        dump_hung_group(p.pid)
         os.killpg(p.pid, 9)
         out, _ = p.communicate()
         return -9, out or ""
+
+
+def hang_dump_dir() -> str:
+    """Where a hung process group's stacks go: `$ALCYON_HANG_DUMP_DIR`, else the gate's state
+    directory (`~/.cache/alcyon/gate-state`)."""
+    return os.environ.get("ALCYON_HANG_DUMP_DIR") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "alcyon", "gate-state")
+
+
+def group_pids(pgid: int) -> list[int]:
+    """The processes of group `pgid`, from `/proc/<pid>/stat` (field 5, after the `(comm)`)."""
+    pids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as fh:
+                rest = fh.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(rest) > 2 and rest[2] == str(pgid):
+            pids.append(int(name))
+    return pids
+
+
+def dump_hung_group(pgid: int) -> str | None:
+    """A test target hit `TARGET_TIMEOUT`: before the group is killed, writes for every process
+    in it the stacks of all threads (`eu-stack`, else `gdb -batch`) and each thread's `wchan`
+    and `syscall`, to `hang-<time>-<pgid>.txt` in `hang_dump_dir()` (T660: a test hung 224 s
+    with every read bounded to 5 s, and nothing was left to say where). Never raises: the
+    dump is a courtesy and the group is killed either way. Returns the file's path."""
+    try:
+        d = hang_dump_dir()
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"hang-{time.strftime('%Y%m%d-%H%M%S')}-{pgid}.txt")
+        with open(path, "w") as out:
+            pids = group_pids(pgid)
+            # The cheap facts of every process first: the stack tools below can be slow.
+            for pid in pids:
+                try:
+                    comm = Path(f"/proc/{pid}/comm").read_text().strip()
+                except OSError:
+                    comm = "?"
+                out.write(f"==== pid {pid} ({comm})\n")
+                try:
+                    tasks = sorted(os.listdir(f"/proc/{pid}/task"), key=int)
+                except OSError:
+                    tasks = []
+                for tid in tasks:
+                    vals = []
+                    for what in ("wchan", "syscall"):
+                        try:
+                            vals.append(f"{what}={Path(f'/proc/{pid}/task/{tid}/{what}').read_text().strip()}")
+                        except OSError as e:
+                            vals.append(f"{what}=<{e.strerror}>")
+                    out.write(f"  tid {tid} {' '.join(vals)}\n")
+            out.flush()
+            # No debuginfod: a lookup over the network is what makes `eu-stack` hang.
+            env = dict(os.environ, DEBUGINFOD_URLS="")
+            for pid in pids:
+                out.write(f"==== stacks of pid {pid}\n")
+                for cmd in (["eu-stack", "-p", str(pid)], ["gdb", "-batch", "-p", str(pid), "-ex", "thread apply all bt"]):
+                    try:
+                        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=env)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    out.write(f"  -- {cmd[0]} rc={r.returncode}\n{r.stdout}{r.stderr}\n")
+                    out.flush()
+                    if r.returncode == 0:
+                        break
+        return path
+    except Exception:  # noqa: BLE001 - a failed dump must not keep the group alive
+        return None
 # Tests that measure the process or race the clock: run one at a time after the parallel
 # pool, on a machine as quiet as the serial suite left it. Each was seen failing only under
 # the pool's load and passing alone (2026-10-03); a name here is not an excuse -- a failure
@@ -622,6 +697,18 @@ def main() -> int:
 
     new = sorted(k for k in confirmed if k not in base)
     new_flaky = sorted(k for k in flaky if k not in base_flaky and k not in base)
+    # On a host that is not the gate's (a local model's sandbox, a machine with fewer cores),
+    # some failures belong to the host and not to the tree: tests the sandbox cannot run
+    # (`ALCYON_SUITE_HOST_FAILURES`, a comma-separated list of keys) and tests that fail only
+    # in the parallel run (`ALCYON_SUITE_HOST_FLAKES=warn`). They are listed, not counted, so
+    # the run's author is not pushed into the baseline to get a green stage. A test that fails
+    # alone is still a failure unless it is named. tools/gate.sh unsets both: a gate counts all.
+    host_named = {k.strip() for k in os.environ.get("ALCYON_SUITE_HOST_FAILURES", "").split(",") if k.strip()}
+    host = [k for k in new if k in host_named]
+    new = [k for k in new if k not in host_named]
+    host_flaky = new_flaky if os.environ.get("ALCYON_SUITE_HOST_FLAKES") == "warn" else []
+    if host_flaky:
+        new_flaky = []
     fixed = sorted(k for k in base if k not in confirmed)
 
     if accept:
@@ -639,12 +726,24 @@ def main() -> int:
     for k in fixed:
         print(f"   now passing (tighten the baseline): {k}")
     # A known-flaky test that passed this time proves nothing, so it is not reported as fixed.
+    if host or host_flaky:
+        print("suite: not counted on this host (ALCYON_SUITE_HOST_FAILURES / ALCYON_SUITE_HOST_FLAKES; "
+              "a gate counts them):")
+        for k in host:
+            print(f"   {k} (named host failure)")
+        for k in host_flaky:
+            print(f"   {k} (flaky: parallel run only)")
     if new or new_flaky:
         print("suite: NEW FAILURES")
         for k in new:
             print(f"   {k}")
         for k in new_flaky:
             print(f"   {k} (flaky: parallel run only)")
+        if new_flaky and not new:
+            # Every new failure passed alone: the parallel run was too much for this host.
+            print(f"suite: every new failure passes alone: this host may be too busy for {JOBS} tests at "
+                  "once. Run the gate again with fewer, e.g. SUITE_JOBS=8 ./tools/checkin.sh, before "
+                  "you look for a cause in your change; do not add these tests to data/suite_baseline.json.")
         return 1
     print("suite: clean" + (" (baselined failures unchanged)" if base else ""))
     return 0

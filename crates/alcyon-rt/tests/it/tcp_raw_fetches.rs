@@ -261,7 +261,11 @@ fn check(i: usize, rule: &str) -> Option<String> {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&p).output().expect("run alcyon -c");
     let _ = std::fs::remove_file(&p);
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    text.lines().find(|l| l.contains("rror")).map(str::to_string)
+    // The refusal itself. A `tcp-request` rule's alert is `parsing [file:line] : <text>`, which
+    // does not repeat the words "error detected", so the summary lines that follow are skipped.
+    text.lines()
+        .find(|l| l.contains("parsing [") || l.contains("rror"))
+        .map(str::to_string)
 }
 
 /// Each of these is refused by `haproxy -c` (3.5-dev8-885761-29) with the quoted text; the

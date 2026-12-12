@@ -27,6 +27,7 @@ use std::fmt::Write as FmtWrite;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use crate::cli_listener::CliStream;
+use alcyon_config::LogLevel;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,9 +41,23 @@ const CLI_MAX_PAYLOAD: usize = 131_070;
 const CMDLINE_TOO_BIG: &[u8] = b"The command line is too big for the buffer size. Please change 'tune.bufsize' in the configuration to use a bigger command.\n";
 
 /// Runtime context passed to CLI applet command handlers.
+/// Queued check/agent scheduler lifecycle changes requested during CLI execution on worker 0.
+#[derive(Debug)]
+pub enum PendingCheckOp {
+    SpawnCheck(usize),
+    SpawnAgent(usize),
+    RetireCheck(usize),
+    RetireAgent(usize),
+}
+
 pub struct AppletContext<'a> {
     pub proxies: &'a mut crate::engine::Proxies,
-    pub checks: &'a mut [ServerCheckState],
+    pub checks: &'a mut Vec<ServerCheckState>,
+    pub agent_checks: &'a mut Vec<crate::agent_check::AgentCheckState>,
+    pub check_index: &'a mut crate::track::CheckIndex,
+    pub agent_index: &'a mut crate::track::CheckIndex,
+    pub timer_updates: Option<&'a mut Vec<(TaskRef, Tick)>>,
+    pub pending_check_ops: Option<&'a mut Vec<PendingCheckOp>>,
     pub sessions: Option<&'a mut SessionArena>,
     pub wake_queue: Option<&'a mut Vec<TaskRef>>,
     pub start_time: Instant,
@@ -52,10 +67,15 @@ pub struct AppletContext<'a> {
     pub now: Tick,
     /// Every worker's mailbox: `show sess` and `shutdown session(s)` ask them all.
     pub mailboxes: &'a Arc<Mailboxes>,
+    /// Named `defaults` sections retained on worker 0 (`show defaults`, `add backend`, T637 S6b).
+    pub defaults_sections: &'a [alcyon_config::DefaultsSection],
     /// The worker serving this CLI connection, and the connection's task, woken when every
     /// worker has answered.
     pub worker_id: usize,
     pub task: TaskRef,
+    /// The idle server connections of every worker (`show servers conn` reads them). None in
+    /// the unit tests, which have no pools.
+    pub idle_pools: Option<&'a Arc<crate::engine::IdlePools>>,
 }
 
 /// The change guard (T637 S4, S6a): held by every command that changes the set of servers or
@@ -164,16 +184,49 @@ enum Pending {
     Quic(Arc<Gather<Vec<QuicSnap>>>, QuicShow),
     /// `shutdown session(s)`; `by_id` answers HAProxy's message when nothing matched.
     Shut(Arc<Gather<usize>>, bool),
-    /// T637 S4, `del server`: every worker's count of the server's streams and queued
-    /// requests, asked after the server went [`crate::check::RETIRING`]; `prev` is the state
-    /// a refusal restores (C4); `guard` holds the change guard and restores `prev` if
-    /// the CLI connection closes mid-delete.
+    /// T637 S4/S5b, `del server`: every worker's count of the server's streams and queued
+    /// requests, asked after the server went [`crate::check::RETIRING`]; then, with none held,
+    /// every worker's answer to the table without the server (`published`), so the freed slot
+    /// is safe for P1 re-use once the command answers.
     Retire {
         counts: Arc<Gather<u64>>,
+        published: Option<Arc<Gather<u64>>>,
         be: usize,
         srv: usize,
         prev: u8,
         guard: RetireGuard,
+    },
+    /// T637 S5b/S5d, `add server`: waiting for every worker to swap to the table carrying the
+    /// added/re-used server slot before answering `"New server registered."` and spawning any
+    /// check / agent-check tasks on worker 0.
+    AddServer {
+        published: Arc<Gather<u64>>,
+        guard: RetireGuard,
+        be: usize,
+        srv: usize,
+        resolved_check: Option<Arc<alcyon_config::ast::ResolvedCheckConfig>>,
+    },
+    /// T637 S6b, `add backend`: waiting for every worker to swap to the table carrying the
+    /// appended backend before answering `"New backend registered."`.
+    AddBackend {
+        published: Arc<Gather<u64>>,
+        guard: RetireGuard,
+        notice: String,
+    },
+    /// `purge all servers <bk>`: the same retire flow as `del server` for the first idle
+    /// server; the remaining idle servers are deleted by the housekeeping task once the first
+    /// is gone, and the counts are answered after the first is deleted.
+    PurgeAll {
+        counts: Arc<Gather<u64>>,
+        published: Option<Arc<Gather<u64>>>,
+        be: usize,
+        srv: usize,
+        prev: u8,
+        guard: RetireGuard,
+        removed: u64,
+        scheduled: u64,
+        skipped: u64,
+        remaining: Vec<usize>,
     },
     /// T637 S6a, `del backend`: every worker's count of the backend's streams and queued
     /// requests, asked after the backend went retiring; then, with none held, every worker's
@@ -189,6 +242,64 @@ enum Pending {
     /// A command that found the change guard held (P2: it waits, as in `HAProxy`); the
     /// guard's release wakes the connection, and the command runs again.
     Wait(String),
+    /// `set dynamic-cookie-key` / `enable|disable dynamic-cookie`: waiting for every worker
+    /// to swap to the table carrying the recomputed values before answering an empty line.
+    DynCookie {
+        published: Arc<Gather<u64>>,
+    },
+    /// `disable`/`enable`/`shutdown frontend`: every worker has paused, resumed, or stopped
+    /// the target proxy's listeners; the reply is a single empty line.
+    FrontendControl(Arc<Gather<()>>),
+    /// `wait`: the specified delay and the condition. `cli_io_handler_wait` re-checks the
+    /// condition at `next`, on a backoff from `start` (see [`wait_next`]), until `deadline`;
+    /// `msg` is the last check's reason, printed if the deadline passes or the client shuts
+    /// its side first (`(null)` when the check gave none).
+    WaitFor {
+        start: Tick,
+        deadline: Tick,
+        next: Tick,
+        msg: &'static str,
+        condition: WaitCondition,
+    },
+}
+
+/// What a `wait` command waits for (as `cli_parse_wait` records it).
+enum WaitCondition {
+    /// `<none>`: just sleep for the specified duration.
+    None,
+    /// `srv-removable <px>/<sv>`: wait for this server to become removable.
+    SrvRemovable { be: String, sv: String },
+    /// `srv-unknown <px>/<sv>`: wait for this server name to be available.
+    SrvUnknown { be: String, sv: String },
+    /// `be-removable <px>`: wait for this backend to become removable.
+    BeRemovable { be: String },
+    /// `be-unknown <px>`: wait for this backend name to be available.
+    BeUnknown { be: String },
+}
+
+/// The result of checking a `wait` condition: the answer, or that the condition keeps waiting.
+#[derive(Debug, PartialEq)]
+enum WaitResult {
+    Done,
+    Fail(&'static str),
+    /// Not yet: the condition may still change. The text is `ctx->msg`, `(null)` for none.
+    Wait(&'static str),
+}
+
+/// `cli_io_handler_wait`'s next check of a parked `wait`: half the time waited so far plus one
+/// millisecond, at most a tenth of the whole duration and never past the deadline (and at least
+/// one millisecond, so a short wait does not spin).
+fn wait_next(start: Tick, deadline: Tick, now: Tick) -> Tick {
+    let left = deadline.remaining(now).unwrap_or(0);
+    let total = deadline.0.wrapping_sub(start.0);
+    let elapsed = total.saturating_sub(left);
+    let mut wait = elapsed / 2 + 1;
+    if wait > left {
+        wait = left;
+    } else if wait > total / 10 {
+        wait = total / 10;
+    }
+    now.add(wait.max(1))
 }
 
 /// What a `show quic` waiting for the workers prints: which connections, and (T569, `alcyon-acks`)
@@ -234,6 +345,20 @@ Available output filters:\n\
 \x20 be         dump backend connections\n\
 \x20 <id>       dump only the connection matching this identifier (0x...)\n\
 Without any argument, active frontend connections are dumped using the oneline format.";
+
+/// `wait` help, as HAProxy answers it (for `-h` and for an unknown condition).
+const WAIT_USAGE: &str = r#"Usage: wait {-h|<duration>} [condition [args...]]
+  - '-h' displays this help
+  - <duration> is the maximum wait time, optionally suffixed by the unit among
+    'us', 'ms', 's', 'm', 'h', and 'd'. ; the default unit is milliseconds.
+  - <condition> indicates what to wait for, no longer than the specified
+    duration. Supported conditions are:
+    - <none> : by default, just sleep for the specified duration.
+    - srv-removable <px>/<sv> : wait for this server to become removable.
+    - srv-unknown <px>/<sv> : wait for this server name to be available.
+    - be-removable <px> : wait for this backend to become removable.
+    - be-unknown <px> : wait for this backend name to become available.
+"#;
 
 /// `show sess` options (`cli_parse_show_sess`).
 #[derive(Default)]
@@ -319,9 +444,11 @@ impl CliLevel {
     pub fn required_for(cmd: &str) -> Self {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
         for p in [
-            "show info", "show stat", "show servers state", "show table", "show pools", "show version",
-            "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
+            "show info", "show stat", "dump stats-file", "show servers state", "show table", "show pools", "show version",
+            "show backend", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
             "set severity-output", "set timeout", "user",
+            // `set anon global-key` is not listed here, so it stays admin-only.
+            "show anon", "set anon on", "set anon off", "debug dev hash",
             // Checked by its handler: without `expert-mode on`, which only an admin can
             // set, it answers "restricted to expert mode only" whatever the level.
             "debug dev loop",
@@ -345,6 +472,29 @@ impl CliLevel {
     }
 }
 
+/// How a CLI session prefixes the feedback of its commands with the syslog severity, as set
+/// by `set severity-output` (`CLI_SEVERITY_*`, src/cli.c). The connection starts with the
+/// socket's configured format (`severity-output` on the `stats socket` line), or none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SeverityOutput {
+    /// `[<number>]: ` (e.g. `[6]:`), as `CLI_SEVERITY_NUMBER`.
+    Number,
+    /// `[<name>]: ` (e.g. `[info]:`), as `CLI_SEVERITY_STRING`.
+    String,
+}
+
+impl SeverityOutput {
+    /// The socket's configured format (`stats socket ... severity-output`): `None` (no prefix)
+    /// stays `None`, like `HAProxy`'s `CLI_SEVERITY_NONE` session default.
+    pub fn from_config(v: alcyon_config::SeverityOutput) -> Option<Self> {
+        match v {
+            alcyon_config::SeverityOutput::None => None,
+            alcyon_config::SeverityOutput::Number => Some(Self::Number),
+            alcyon_config::SeverityOutput::String => Some(Self::String),
+        }
+    }
+}
+
 /// `stats maxconn` when unset (`HAProxy`: 10, measured).
 pub const DEFAULT_CLI_MAXCONN: usize = 10;
 
@@ -352,10 +502,50 @@ pub const DEFAULT_CLI_MAXCONN: usize = 10;
 /// src/cli.c).
 pub const DEFAULT_CLI_TIMEOUT_MS: u32 = 10_000;
 
+/// The global anonymization key (`HAProxy`: `global.anon_key`, set by the `anonkey` global
+/// keyword and by `set anon global-key`). It is read with an acquire load (`show anon` /
+/// `set anon on` without a key) and only written when the admin runs `set anon global-key`,
+/// which is not a per-request operation.
+static GLOBAL_ANON_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the global key from the configuration (`anonkey <n>`), called once at load.
+pub(crate) fn set_global_anon_key(key: u32) {
+    GLOBAL_ANON_KEY.store(key, std::sync::atomic::Ordering::Release);
+}
+
+/// `hash_anon` (src/tools.c): `XXH32(word, len, key) & 0xFFFFFF`, printed as six hex digits.
+/// The empty word stays empty.
+fn hash_anon(key: u32, word: &str) -> String {
+    // Key 0 doesn't hash, and the empty word stays empty (src/tools.c `hash_anon`).
+    if key == 0 || word.is_empty() {
+        return word.to_string();
+    }
+    let h = alcyon_sample::hash::hash_xxh32(word.as_bytes(), key) & 0xFFFFFF;
+    format!("{h:06x}")
+}
+
+/// `hash_ipanon` (src/tools.c): `IPV4(<hash>)` / `IPV6(<hash>)`; the address is printed to
+/// text before it is hashed. Loopback addresses (`127.*`, `::1`) are never hashed.
+fn hash_ipanon(key: u32, addr: &std::net::IpAddr) -> String {
+    if matches!(addr, std::net::IpAddr::V4(a) if a.is_loopback())
+        || matches!(addr, std::net::IpAddr::V6(a) if a.is_loopback())
+    {
+        return addr.to_string();
+    }
+    let text = addr.to_string();
+    if addr.is_ipv4() {
+        format!("IPV4({})", hash_anon(key, &text))
+    } else {
+        format!("IPV6({})", hash_anon(key, &text))
+    }
+}
+
 /// A CLI applet connection session.
 pub struct CliApplet {
     /// What this connection may do; starts at the socket's level.
     pub level: CliLevel,
+    /// The feedback format `set severity-output` set for this session, or `None` (no prefix).
+    pub severity_output: Option<SeverityOutput>,
     /// The name of the socket the connection came in on (`unix@/p`, `ipv4@a:p`, `abns@n`),
     /// for `show cli sockets`.
     pub socket_name: Option<String>,
@@ -373,6 +563,10 @@ pub struct CliApplet {
     experimental: bool,
     /// `expert-mode on` was sent on this connection, and the level has not gone down since.
     expert: bool,
+    /// The anonymization key `set anon on` set on this connection; 0 means the mode is off.
+    /// Like HAProxy's `appctx->cli_ctx.anon_key`, it lives on the CLI connection, not the
+    /// global state (the global key is `GLOBAL_ANON_KEY`).
+    anon_key: u32,
     pub timeout_ms: u32,
     pub last_activity: Tick,
     pub is_done: bool,
@@ -388,6 +582,10 @@ pub struct CliApplet {
     /// A command waiting for the other workers, and what followed it on its line.
     pending: Option<Pending>,
     pending_rest: Option<String>,
+    /// How many commands of the current line are left, this one included: `close_command`
+    /// only marks the connection done for the last one, so a `;`-chained line runs to
+    /// completion (T281).
+    chain_left: usize,
     /// A `show table` being written, a chunk at a time (`pump_table`).
     table_dump: Option<TableDump>,
     /// A `show stat` being written, a buffer at a time (`pump_table`, T572).
@@ -406,11 +604,29 @@ struct Payload {
 /// Where a `show table` is: the filters, the proxy and the slot of its table to read next.
 struct TableDump {
     target: Option<String>,
-    filter: Option<(String, String, u64)>,
+    filter: Vec<(String, String, u64)>,
+    /// The single key to show (the `key` path); all other entries are skipped.
+    key: Option<alcyon_stick_table::entry::StickKey>,
+    /// Whether entry lines may be dumped (operator level or higher).
+    dump_entries: bool,
     proxy: usize,
     slot: usize,
     /// The `# table:` line of the current table is out.
     header: bool,
+}
+
+impl TableDump {
+    /// A dump from the first proxy's table.
+    fn new(target: Option<String>, filter: Vec<(String, String, u64)>, key: Option<alcyon_stick_table::entry::StickKey>, dump_entries: bool) -> Self {
+        Self { target, filter, key, dump_entries, proxy: 0, slot: 0, header: false }
+    }
+}
+
+/// The way a `show table` key lookup fails, so `show_table_key` can answer the two different
+/// messages (`Invalid key` vs the note for binary tables).
+enum ShowKeyError {
+    Invalid,
+    Binary,
 }
 
 /// About how much of a `show table` is put in the output buffer at a time.
@@ -421,6 +637,37 @@ const PUMP_BUDGET: usize = 1024 * 1024;
 /// fills its channel. One a turn: the other streams of the worker run between two.
 const STAT_CHUNK: usize = 16384;
 
+/// The data types a `set table` can store, with the index of the array types.
+#[derive(Clone, Copy, Debug)]
+enum SetDataType {
+    ServerId,
+    Gpt0,
+    Gpc0,
+    Gpc1,
+    Gpc0Rate,
+    Gpc1Rate,
+    Gpt(usize),
+    Gpc(usize),
+    GpcRate(usize),
+    ConnCnt,
+    ConnRate,
+    ConnCur,
+    SessCnt,
+    SessRate,
+    HttpReqCnt,
+    HttpReqRate,
+    HttpErrCnt,
+    HttpErrRate,
+    BytesInCnt,
+    BytesInRate,
+    BytesOutCnt,
+    BytesOutRate,
+    HttpFailCnt,
+    HttpFailRate,
+    GlitchCnt,
+    GlitchRate,
+}
+
 impl CliApplet {
     /// Creates a new `CliApplet` for an accepted CLI connection.
     #[must_use]
@@ -429,6 +676,7 @@ impl CliApplet {
         let raw_fd = stream.as_raw_fd();
         CliApplet {
             level: CliLevel::Admin,
+            severity_output: None,
             socket_name: None,
             socket_list: String::new(),
             stream: Some(stream),
@@ -440,6 +688,7 @@ impl CliApplet {
             interactive: false,
             experimental: false,
             expert: false,
+            anon_key: 0,
             timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
             last_activity: now,
             is_done: false,
@@ -449,6 +698,7 @@ impl CliApplet {
             created: Instant::now(),
             pending: None,
             pending_rest: None,
+            chain_left: 1,
             table_dump: None,
             stat_dump: None,
         }
@@ -550,11 +800,22 @@ impl CliApplet {
             }
             if let Some(rest) = self.pending_rest.take() {
                 self.execute_line(&rest, ctx);
-                if self.pending.is_some() {
+                if self.pending.is_some() || self.table_pending() {
                     return;
                 }
             }
             // Out of `prompt` mode, the line that waited was the connection's only one.
+            if !self.interactive {
+                self.in_buf.clear();
+                return;
+            }
+        }
+        // A streaming dump that just finished: what followed it on the line runs now.
+        if let Some(rest) = self.pending_rest.take() {
+            self.execute_line(&rest, ctx);
+            if self.pending.is_some() || self.table_pending() {
+                return;
+            }
             if !self.interactive {
                 self.in_buf.clear();
                 return;
@@ -680,6 +941,7 @@ impl CliApplet {
     fn execute_line(&mut self, line: &str, ctx: &mut AppletContext) {
         let sub_commands = split_commands(line);
         for (i, raw_cmd) in sub_commands.iter().enumerate() {
+            self.chain_left = sub_commands.len() - i;
             let cmd = raw_cmd.trim();
             if cmd.is_empty() {
                 if self.interactive {
@@ -694,6 +956,11 @@ impl CliApplet {
             crate::watchdog::progress();
             if self.pending.is_some() {
                 // The rest of the line runs once this command is answered.
+                self.pending_rest = Some(sub_commands[i + 1..].join(";")).filter(|r| !r.is_empty());
+                return;
+            }
+            if self.table_pending() {
+                // A streaming `show stat` / `show table`: the rest of the line waits for it.
                 self.pending_rest = Some(sub_commands[i + 1..].join(";")).filter(|r| !r.is_empty());
                 return;
             }
@@ -713,7 +980,7 @@ impl CliApplet {
             &normalized
         };
         if self.level < CliLevel::required_for(cmd) {
-            self.finish_msg("Permission denied");
+            self.finish_err("Permission denied");
         } else if cmd == "user" || cmd == "operator" {
             // The levels only go down.
             self.level = self.level.min(if cmd == "user" { CliLevel::User } else { CliLevel::Operator });
@@ -731,7 +998,7 @@ impl CliApplet {
             self.finish_msg(self.level.name());
         } else if cmd == "show cli sockets" {
             let msg = format!("# socket lvl processes\n{}", self.socket_list);
-            self.finish_msg(&msg);
+            self.finish_raw(&msg);
         } else if cmd == "show version" {
             self.finish_msg(env!("CARGO_PKG_VERSION"));
         } else if cmd == "prompt" {
@@ -750,13 +1017,14 @@ impl CliApplet {
                 }
             }
             self.is_done = true;
-        } else if let Some(rest) = cmd.strip_prefix("set timeout cli") {
-            if let Ok(secs) = rest.trim().parse::<u32>() {
-                self.timeout_ms = secs.saturating_mul(1000);
-            }
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            }
+        } else if cmd == "set timeout" || cmd.starts_with("set timeout ") {
+            self.handle_set_timeout(cmd);
+        } else if cmd == "show anon" {
+            self.handle_show_anon();
+        } else if cmd.starts_with("set anon ") {
+            self.handle_set_anon(cmd);
+        } else if cmd == "debug dev hash" || cmd.starts_with("debug dev hash ") {
+            self.handle_debug_dev_hash(cmd);
         } else if cmd == "show events" || cmd.starts_with("show events ") {
             let args: Vec<&str> = cmd["show events".len()..].split_whitespace().collect();
             let events = crate::ring::show_events(&args);
@@ -769,15 +1037,8 @@ impl CliApplet {
             }
         } else if cmd == "show info" || cmd.starts_with("show info ") {
             self.handle_show_info(cmd, ctx);
-        } else if cmd == "show env" {
-            for (k, v) in std::env::vars() {
-                self.out_buf.extend_from_slice(format!("{k}={v}\n").as_bytes());
-            }
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            } else {
-                self.is_done = true;
-            }
+        } else if cmd == "show env" || cmd.starts_with("show env ") {
+            self.handle_show_env(cmd);
         } else if cmd == "show errors" {
             self.out_buf.extend_from_slice(b"Total events captured on [01/Jan/1970:00:00:00.000] : 0\n\n");
             if self.interactive {
@@ -785,31 +1046,55 @@ impl CliApplet {
             } else {
                 self.is_done = true;
             }
-        } else if cmd == "show backend" {
+        } else if cmd == "show backend" || cmd.starts_with("show backend ") {
             self.out_buf.extend_from_slice(b"# name\n");
             // A deleted backend's slot is a tombstone: neither kind, no row (T637 S6a).
-            for p in ctx.proxies.iter().filter(|p| p.has_frontend || p.has_backend) {
+            // Only backends are listed (HAProxy's PR_CAP_BE filter), never frontends.
+            for p in ctx.proxies.iter().filter(|p| p.has_backend) {
                 self.out_buf.extend_from_slice(format!("{}\n", p.name).as_bytes());
             }
             if self.interactive {
                 self.out_buf.extend_from_slice(b"\n> ");
             } else {
+                self.out_buf.push(b'\n');
                 self.is_done = true;
             }
+        } else if cmd == "show defaults" || cmd.starts_with("show defaults ") {
+            let mut out = String::new();
+            for d in ctx.defaults_sections {
+                if let Some(ref name) = d.name {
+                    out.push_str(name);
+                    out.push('\n');
+                }
+            }
+            self.finish_msg(out.trim_end_matches('\n'));
         } else if cmd == "show default-server" {
             if self.interactive {
                 self.out_buf.extend_from_slice(b"\n> ");
             } else {
                 self.is_done = true;
             }
+        } else if cmd == "add backend" || cmd.starts_with("add backend ") {
+            self.handle_add_backend(cmd["add backend".len()..].trim(), ctx);
+        } else if cmd == "add server" || cmd.starts_with("add server ") {
+            self.handle_add_server(cmd["add server".len()..].trim(), ctx);
         } else if cmd == "del backend" || cmd.starts_with("del backend ") {
             self.handle_del_backend(cmd["del backend".len()..].trim(), ctx);
         } else if cmd == "del server" || cmd.starts_with("del server ") {
             self.handle_del_server(cmd["del server".len()..].trim(), ctx);
+        } else if cmd == "purge server" || cmd.starts_with("purge server ") {
+            self.handle_purge_server(cmd["purge server".len()..].trim(), ctx);
+        } else if cmd == "purge all servers" || cmd.starts_with("purge all servers ") {
+            self.handle_purge_all_servers(cmd["purge all servers".len()..].trim(), ctx);
+        } else if cmd == "purge backend" || cmd.starts_with("purge backend ") {
+            self.handle_purge_backend(cmd["purge backend".len()..].trim(), ctx);
         } else if let Some(target) = cmd.strip_prefix("unpublish backend") {
             self.handle_be_publish(target.trim(), false, ctx);
         } else if let Some(target) = cmd.strip_prefix("publish backend") {
             self.handle_be_publish(target.trim(), true, ctx);
+        } else if cmd == "show servers conn" || cmd.starts_with("show servers conn ") {
+            let be_filter = cmd.strip_prefix("show servers conn").map(str::trim).filter(|s| !s.is_empty());
+            self.handle_show_servers_conn(be_filter, ctx);
         } else if cmd == "show servers state" || cmd.starts_with("show servers state ") {
             let be_filter = cmd.strip_prefix("show servers state").map(str::trim).filter(|s| !s.is_empty());
             if let Some(target) = be_filter {
@@ -836,7 +1121,28 @@ impl CliApplet {
                     let (s_idx, s) = (srv.index(), srv.name());
                     let rmaint = srv.rmaint();
                     let addr = srv.addr().filter(|_| !rmaint).map_or_else(|| "-".to_string(), |a| a.ip().to_string());
-                    let port = srv.addr().map_or_else(|| "-".to_string(), |a| a.port().to_string());
+                    // Anonymized `show servers state` (src/proxy.c): when the connection's key
+                    // is set, the backend name, the server name and the address are printed as
+                    // hashes; loopback addresses are never hashed.
+                    let be_name = if self.anon_key != 0 { hash_anon(self.anon_key, &p.name) } else { p.name.to_string() };
+                    let srv_name = if self.anon_key != 0 { hash_anon(self.anon_key, s) } else { s.to_string() };
+                    let addr_out = if self.anon_key != 0 {
+                        // `addr` is `"-"` when the server has no address or is in maintenance,
+                        // so `unwrap_or` keeps it; otherwise the address is hashed.
+                        srv.addr().filter(|_| !rmaint).map(|a| hash_ipanon(self.anon_key, &a.ip())).unwrap_or(addr)
+                    } else {
+                        addr
+                    };
+                    // A server written with a port offset (`:+N`/`:-N`) carries the offset
+                    // in its `svc_port`, which `HAProxy` prints as an unsigned 32-bit number:
+                    // `-1000` is `4294966296`.
+                    let port = srv.addr().map_or_else(|| "-".to_string(), |a| {
+                        if a.port() == 0 && p.srv_set().port_ofst_at(s_idx) != 0 {
+                            (p.srv_set().port_ofst_at(s_idx) as u32).to_string()
+                        } else {
+                            a.port().to_string()
+                        }
+                    });
                     let raw = srv.raw_status();
                     let status = raw.map(ServerStatus::from);
                     // srv_op_state: 2 running, 0 stopped (a draining server still runs).
@@ -877,7 +1183,7 @@ impl CliApplet {
                     let agent_port = agent_cfg
                         .and_then(|a| a.port)
                         .unwrap_or_else(|| p.server_check_port(s_idx));
-                    let agent_addr_str = agent_cfg.and_then(|a| a.addr).map(|a| a.to_string());
+                    let agent_addr_str = agent_cfg.and_then(|a| a.addr).map(|a| a.ip().to_string());
                     let agent_addr_field = agent_addr_str.as_deref().unwrap_or("-");
                     let agent_state = if agent_cfg.is_some_and(|a| a.enabled) {
                         let view = crate::track::agent_view(p, s_idx);
@@ -902,7 +1208,11 @@ impl CliApplet {
                     let mut check_health = p.server_init_health(s_idx);
                     let mut check_state = 0;
                     
-                    if let Some(check) = ctx.checks.iter().find(|c| c.proxy() == p_idx && c.server() == s_idx) {
+                    let active_check = ctx
+                        .check_index
+                        .get(p_idx, s_idx, ctx.checks)
+                        .and_then(|i| ctx.checks.get(i));
+                    if let Some(check) = active_check {
                         check_health = check.health;
                         check_port = check.config.check_port.unwrap_or(0);
                         check_addr = check.config.check_addr;
@@ -916,8 +1226,9 @@ impl CliApplet {
 
                         check_status = crate::check::check_status_number(check.last_status_code);
                         check_result = crate::check::check_result_of(check.last_status_code);
-                        // CHK_ST_PAUSED while the server is in maintenance.
-                        if check.status == ServerStatus::Maint {
+                        // CHK_ST_PAUSED while the server is in maintenance (only when checks are enabled;
+                        // dynamically added checks start disabled with `srv_check_state 2`).
+                        if check.enabled && check.status == ServerStatus::Maint {
                             check_state |= 8;
                         }
                     } else if p.server_cmaint(s_idx) {
@@ -927,7 +1238,7 @@ impl CliApplet {
                     }
                     let lastchg = p.ids.server_lastchg(
                         s_idx,
-                        p.ids.tc.get().and_then(|c| c.srv.get(s_idx)).map_or(0, |c| c.last_chg.load(std::sync::atomic::Ordering::Relaxed)),
+                        p.srv_counters_if_init(s_idx).map_or(0, |c| c.last_chg.load(std::sync::atomic::Ordering::Relaxed)),
                     );
                     let use_ssl = u8::from(srv.has_tls());
 
@@ -935,12 +1246,12 @@ impl CliApplet {
                     let bk_forced = u8::from(p.ids.forced_id);
                     let srv_forced = u8::from(p.server_forced_id(s_idx));
                     let srv_fqdn = p.server_srv_fqdn(s_idx);
-                    let check_addr_str = check_addr.map(|a| a.to_string());
+                    let check_addr_str = check_addr.map(|a| a.ip().to_string());
                     let check_addr_field = check_addr_str.as_deref().unwrap_or("-");
                     self.out_buf.extend_from_slice(
                         format!(
                             "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
-                            p.ids.iid, p.name, puid, s, addr, op_state, admin_state, uweight, iweight, lastchg, check_status, check_result, check_health, check_state, agent_state, bk_forced, srv_forced,
+                            p.ids.iid, be_name, puid, srv_name, addr_out, op_state, admin_state, uweight, iweight, lastchg, check_status, check_result, check_health, check_state, agent_state, bk_forced, srv_forced,
                             srv_fqdn.as_deref().or_else(|| p.server_fqdn(s_idx)).unwrap_or("-"), port, p.server_srv_record(s_idx).unwrap_or("-"), use_ssl, check_port, check_addr_field, agent_addr_field, agent_port
                         ).as_bytes()
                     );
@@ -953,13 +1264,18 @@ impl CliApplet {
             }
         } else if cmd == "show schema json" || cmd.starts_with("show schema json ") {
             // The schema of `show stat json` / `show info json`, as the stats page's `;json-schema`.
-            self.finish_msg(include_str!("stats_json_schema.json").trim_end_matches('\n'));
+            self.finish_raw(include_str!("stats_json_schema.json").trim_end_matches('\n'));
+        } else if cmd == "dump stats-file" {
+            self.finish_raw(&crate::stats_file::dump(ctx.proxies.iter().collect::<Vec<_>>().as_slice()));
         } else if cmd == "show stat" || cmd.starts_with("show stat ") {
             self.handle_show_stat(cmd, ctx);
         } else if cmd == "show table" || cmd.starts_with("show table ") {
             self.handle_show_table(cmd, ctx);
         } else if cmd == "clear table" || cmd.starts_with("clear table ") {
             let msg = Self::clear_table(cmd, ctx);
+            self.finish_msg(&msg);
+        } else if cmd == "set table" || cmd.starts_with("set table ") {
+            let msg = Self::set_table(cmd, ctx);
             self.finish_msg(&msg);
         } else if let Some(rest) = cmd.strip_prefix("set ssl crypto-provider").filter(|r| r.is_empty() || r.starts_with(' ')) {
             // T460 (Alcyon-only, admin): the provider of the handshakes from now on.
@@ -968,6 +1284,11 @@ impl CliApplet {
         } else if cmd == "show ssl crypto-provider" {
             // T460 (Alcyon-only): the provider and the handshakes of each, then the empty line.
             self.finish_msg(&crate::crypto_provider::show());
+        } else if cmd == "show ssl cert" || cmd.starts_with("show ssl cert ") {
+            // `show ssl cert` lists the certificate files a bind loaded; `show ssl cert <file>`
+            // shows one of them. The details come from the in-memory certificates loaded at
+            // load time, not a re-read of the disk.
+            self.handle_show_ssl_cert(cmd["show ssl cert".len()..].trim());
         } else if cmd == "show resolvers" || cmd.starts_with("show resolvers ") {
             // The section counters worker 0's resolver tasks publish (`crate::resolvers`).
             let id = cmd["show resolvers".len()..].split_whitespace().next();
@@ -987,6 +1308,11 @@ impl CliApplet {
             self.handle_show_quic(&cmd["show quic".len()..], ctx);
         } else if cmd == "show sess" || cmd.starts_with("show sess ") {
             self.handle_show_sess(&cmd["show sess".len()..], ctx);
+        } else if cmd == "show startup-logs" || cmd.starts_with("show startup-logs ") {
+            // The messages printed while the process was starting, then the empty line, as
+            // HAProxy does (`cli_parse_show_startup_logs`); an argument is ignored.
+            let logs = alcyon_config::startup_logs::data();
+            self.finish_raw(&String::from_utf8_lossy(&logs));
         } else if let Some(target) = cmd.strip_prefix("shutdown sessions server ")
             .or_else(|| cmd.strip_prefix("shutdown session server "))
         {
@@ -999,6 +1325,14 @@ impl CliApplet {
             self.handle_shutdown_session(cmd["shutdown session".len()..].trim(), ctx);
         } else if cmd == "clear counters" || cmd.starts_with("clear counters ") {
             self.handle_clear_counters(cmd["clear counters".len()..].trim(), ctx);
+        } else if let Some(target) = cmd.strip_prefix("enable agent ") {
+            self.handle_set_agent_enabled(target.trim(), true, ctx);
+        } else if cmd == "enable agent" {
+            self.finish_msg("Require 'backend/server'.");
+        } else if let Some(target) = cmd.strip_prefix("disable agent ") {
+            self.handle_set_agent_enabled(target.trim(), false, ctx);
+        } else if cmd == "disable agent" {
+            self.finish_msg("Require 'backend/server'.");
         } else if let Some(target) = cmd.strip_prefix("enable health ") {
             self.handle_enable_health(target.trim(), ctx);
         } else if let Some(target) = cmd.strip_prefix("disable health ") {
@@ -1013,8 +1347,32 @@ impl CliApplet {
             self.handle_get_weight(rest.trim(), ctx);
         } else if let Some(rest) = cmd.strip_prefix("set weight").filter(|r| r.is_empty() || r.starts_with(' ')) {
             self.handle_set_weight(rest.trim(), ctx);
+        } else if let Some(rest) = cmd.strip_prefix("set dynamic-cookie-key").filter(|r| {
+            // The command is `set dynamic-cookie-key backend <bk> <key>`: anything else is an
+            // unknown command (`cli_find_kw` requires the `backend` word).
+            let r = r.trim();
+            r == "backend" || r.starts_with("backend ")
+        }) {
+            self.handle_set_dynamic_cookie_key(rest.trim(), ctx);
+        } else if let Some(target) = cmd.strip_prefix("enable dynamic-cookie").filter(|r| {
+            let r = r.trim();
+            r == "backend" || r.starts_with("backend ")
+        }) {
+            self.handle_dynamic_cookie_toggle(target.trim(), true, ctx);
+        } else if let Some(target) = cmd.strip_prefix("disable dynamic-cookie").filter(|r| {
+            let r = r.trim();
+            r == "backend" || r.starts_with("backend ")
+        }) {
+            self.handle_dynamic_cookie_toggle(target.trim(), false, ctx);
+        } else if cmd == "set severity-output" || cmd.starts_with("set severity-output ") {
+            self.handle_set_severity_output(cmd);
         } else if let Some(rest) = cmd.strip_prefix("set maxconn ") {
             self.handle_set_maxconn(rest.trim(), ctx);
+        } else if cmd.starts_with("disable frontend")
+            || cmd.starts_with("enable frontend")
+            || cmd.starts_with("shutdown frontend")
+        {
+            self.handle_frontend_control(cmd, ctx);
         } else if cmd == "expert-mode" || cmd.starts_with("expert-mode ") {
             // `cli_parse_expert_experimental_mode` (src/cli.c:2254): no argument reports
             // it, `on` sets it and any other word clears it.
@@ -1047,8 +1405,12 @@ impl CliApplet {
             self.finish_msg("This command is restricted to experimental mode only.");
         } else if let Some(target) = cmd.strip_prefix("set var ") {
             self.handle_set_var(&cli_words(target).join(" "));
-        } else if cmd == "help" {
-            self.handle_help();
+        } else if cmd == "help" || cmd.starts_with("help ") {
+            self.handle_help(cmd);
+        } else if cmd == "echo" || cmd.starts_with("echo ") {
+            self.handle_echo(cmd.strip_prefix("echo").unwrap_or("").trim());
+        } else if cmd == "wait" || cmd.starts_with("wait ") {
+            self.handle_wait(cmd.strip_prefix("wait").unwrap_or("").trim(), ctx);
         } else if cmd == "set rate-limit" || cmd.starts_with("set rate-limit ") {
             self.handle_set_rate_limit(cmd);
         } else if Self::is_patref_command(cmd) {
@@ -1067,28 +1429,36 @@ impl CliApplet {
             self.out_buf.extend_from_slice(b"The payload cannot be passed without command.\n");
             self.is_done = true;
         } else {
-            let msg = crate::cli_unknown::answer(&cli_words(cmd));
-            self.out_buf.extend_from_slice(msg.as_bytes());
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            } else {
-                self.is_done = true;
-            }
+            self.unknown_command(cmd);
         }
     }
 
-    /// `show|add|set|del|clear` of `map` or `acl`, and `get map` (`get acl` has no
-    /// per-pattern match method stored, so it is not a patref command here).
+    /// Answer an unknown command with the usage list (src/cli.c `cli_parse_request` /
+    /// `cli_gen_usage_msg`): the commands that begin with the typed words, else the nearest
+    /// ones, plus `help`/`prompt`/`quit`.
+    fn unknown_command(&mut self, cmd: &str) {
+        let msg = crate::cli_unknown::answer(&cli_words(cmd));
+        // `cli_parse_request` answers an unknown command with `cli_msg`, an info message
+        // (`[6]:` under `set severity-output number`, measured).
+        self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
+        self.out_buf.extend_from_slice(msg.as_bytes());
+        if self.interactive {
+            self.out_buf.extend_from_slice(b"\n> ");
+        } else {
+            self.out_buf.extend_from_slice(b"\n");
+            self.is_done = true;
+        }
+    }
+
+    /// `show|add|set|del|clear|prepare|commit` of `map` or `acl`, and `get map|acl`.
     fn is_patref_command(cmd: &str) -> bool {
         // The words `run_patref` sees: `show\ map` is one word there, not two.
         let w = cli_words(cmd);
         if w.len() < 2 {
             return false;
         }
-        if w[0] == "get" {
-            return w[1] == "map";
-        }
-        matches!(w[0].as_str(), "show" | "add" | "set" | "del" | "clear") && matches!(w[1].as_str(), "map" | "acl")
+        matches!(w[1].as_str(), "map" | "acl")
+            && matches!(w[0].as_str(), "show" | "add" | "set" | "del" | "clear" | "prepare" | "commit" | "get")
     }
 
     /// The payload start marker at the end of an `add map` line, as `HAProxy`'s master
@@ -1120,10 +1490,14 @@ impl CliApplet {
             return;
         }
         let kind = if words[1] == "map" { alcyon_sample::patref::RefKind::Map } else { alcyon_sample::patref::RefKind::Acl };
-        // `get map` answers in one `tune.bufsize` buffer; a piece that does not fit is
-        // dropped whole (T281). The other verbs build their answers in place.
+        // `get map|acl` answers in one `tune.bufsize` buffer; a piece that does not fit
+        // is dropped whole (T281). The other verbs build their answers in place.
         let out = if words[0] == "get" {
-            alcyon_sample::patref::get_map(words.get(2).copied(), words.get(3).copied(), crate::buf::get_bufsize())
+            if words[1] == "acl" {
+                alcyon_sample::patref::get_acl(words.get(2).copied(), words.get(3).copied(), crate::buf::get_bufsize())
+            } else {
+                alcyon_sample::patref::get_map(words.get(2).copied(), words.get(3).copied(), crate::buf::get_bufsize())
+            }
         } else {
             alcyon_sample::patref::command(words[0], kind, &words[2..], payload)
         };
@@ -1171,23 +1545,11 @@ impl CliApplet {
         };
         // `proxy_be_by_name`: a backend, or a `listen` section.
         let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == name) else {
-            self.finish_msg("No such backend.");
+            self.finish_err("No such backend.");
             return;
         };
-        let refusal = if px.has_frontend {
-            Some("Cannot delete a listen section.")
-        } else if px.stick_table.is_some() {
-            Some("Cannot remove a backend with stick-table.")
-        } else if px.ids.non_purgeable {
-            Some("This proxy cannot be removed at runtime due to other configuration elements pointing to it.")
-        } else if px.unpublished.state() != crate::engine::SharedFlag::UNPUBLISHED {
-            Some("Backend must be unpublished prior to its deletion.")
-        } else if px.srv_set().live().next().is_some() {
-            Some("Only a backend without server can be deleted.")
-        } else {
-            None
-        };
-        if let Some(msg) = refusal {
+        // `be_check_for_deletion`: the same refusals the `wait be-removable` condition runs.
+        if let Some(msg) = self.be_check_for_deletion(px, false) {
             self.finish_msg(msg);
             return;
         }
@@ -1197,6 +1559,165 @@ impl CliApplet {
         let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
         ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire { be, srv: None, gather: Arc::clone(&counts) });
         self.pending = Some(Pending::DelBackend { counts, published: None, be, guard });
+    }
+
+    /// `add backend <name> from <defproxy> [mode <px_mode>] [guid <val>]` (T637 S6b,
+    /// `cli_parse_add_backend`): creates an unpublished backend from a named `defaults` section,
+    /// inserts any `guid` into the shared GUID tree (`Decision P3`), appends via `Table::push`,
+    /// and publishes to all workers under the shared change guard (`P2`).
+    fn handle_add_backend(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let words = cli_words(rest);
+        let be_name = words.first().map(String::as_str).unwrap_or("");
+        if be_name.is_empty() {
+            self.finish_msg("Require backend name.");
+            return;
+        }
+        if let Some(bad) = alcyon_config::invalid_name_char(be_name) {
+            self.finish_msg(&format!("Invalid character '{bad}' in backend name."));
+            return;
+        }
+        let from_kw = words.get(1).map(String::as_str);
+        let def_name = words.get(2).map(String::as_str).unwrap_or("");
+        if from_kw != Some("from") || def_name.is_empty() {
+            self.finish_msg("Usage: add backend <name> from <defproxy>.");
+            return;
+        }
+        let mut mode_override: Option<alcyon_config::Mode> = None;
+        let mut guid_arg: Option<&str> = None;
+        let mut i = 3;
+        while i < words.len() {
+            let key = words[i].as_str();
+            let Some(val) = words.get(i + 1).map(String::as_str).filter(|v| !v.is_empty()) else {
+                self.finish_msg("Usage: add backend <name> from <defproxy> [mode <px_mode>] [guid <val>].");
+                return;
+            };
+            if key == "mode" && mode_override.is_none() {
+                match val {
+                    "tcp" => mode_override = Some(alcyon_config::Mode::Tcp),
+                    "http" => mode_override = Some(alcyon_config::Mode::Http),
+                    "log" | "spop" => {
+                        self.finish_msg("Dynamic backends are compatible with only TCP or HTTP mode.");
+                        return;
+                    }
+                    _ => {
+                        self.finish_msg("Unknown proxy mode.");
+                        return;
+                    }
+                }
+            } else if key == "guid" && guid_arg.is_none() {
+                guid_arg = Some(val);
+            } else {
+                self.finish_msg("Usage: add backend <name> from <defproxy> [mode <px_mode>] [guid <val>].");
+                return;
+            }
+            i += 2;
+        }
+        let Some(defpx) = ctx
+            .defaults_sections
+            .iter()
+            .find(|d| d.name.as_deref() == Some(def_name))
+        else {
+            self.finish_msg(&format!("Cannot find default proxy '{def_name}'."));
+            return;
+        };
+        if defpx.mode.is_none() && mode_override.is_none() {
+            self.finish_msg(&format!(
+                "Mode is required as '{def_name}' default proxy does not explicitly defines it."
+            ));
+            return;
+        }
+        let Some(guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("add backend {rest}")));
+            return;
+        };
+        if let Some(slot) = ctx.proxies.table().slot_by_name(be_name) {
+            let existing = &ctx.proxies[slot];
+            let cap = match (existing.has_frontend, existing.has_backend) {
+                (true, true) => "proxy",
+                (true, false) => "frontend",
+                _ => "backend",
+            };
+            self.finish_msg(&format!(
+                "Error during backend creation : name is already used by other proxy '{cap} {be_name}'."
+            ));
+            return;
+        }
+        if ctx
+            .defaults_sections
+            .iter()
+            .any(|d| d.name.as_deref() == Some(be_name))
+        {
+            self.finish_msg(&format!(
+                "Error during backend creation : name is already used by other proxy 'defaults {be_name}'."
+            ));
+            return;
+        }
+        if let Some(g) = guid_arg {
+            let mut guids = ctx
+                .proxies
+                .table()
+                .guids()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(err) = guids.insert(g, format!("backend {be_name}")) {
+                self.finish_msg(&format!("Error during backend creation : GUID insertion : {err}."));
+                return;
+            }
+        }
+        let be_section = alcyon_config::backend_from_defaults(be_name, defpx, mode_override, guid_arg);
+        let build_res = (|| -> std::io::Result<(Arc<crate::table::Table>, String)> {
+            let mut px = crate::engine::init_proxy_from_backend(
+                0,
+                alcyon_config::ast::ProxyId::default(),
+                &be_section,
+                be_section.fullconn.unwrap_or(0),
+            )?;
+            px.calculate_max_counters = ctx
+                .proxies
+                .table()
+                .live()
+                .first()
+                .and_then(|&s| ctx.proxies.get(s as usize))
+                .map_or(true, |p| p.calculate_max_counters);
+            px.unpublished = crate::engine::SharedFlag::new(true);
+            let live_rows = ctx
+                .proxies
+                .table()
+                .live()
+                .first()
+                .and_then(|&s| ctx.proxies.get(s as usize))
+                .and_then(|p| p.ids.rows.clone());
+            if let Some(rows) = live_rows {
+                px.ids.rows = Some(rows);
+                px.ids.dyn_rows = Some(Arc::new(crate::statcnt::DynProxyRows::new(ctx.mailboxes.len())));
+            }
+            let notice = if Self::be_supports_dynamic_srv(&px) {
+                "New backend registered.".to_string()
+            } else {
+                format!(
+                    "New backend registered (no support for dynamic servers: backend '{be_name}' uses a non dynamic load balancing method)."
+                )
+            };
+            let next = ctx.proxies.table().push(px).map_err(std::io::Error::other)?;
+            Ok((Arc::new(next), notice))
+        })();
+        let (next, notice) = match build_res {
+            Ok(ok) => ok,
+            Err(e) => {
+                if let Some(g) = guid_arg {
+                    ctx.proxies
+                        .table()
+                        .guids()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(g);
+                }
+                self.finish_msg(&format!("Error during backend creation : {e}"));
+                return;
+            }
+        };
+        let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        self.pending = Some(Pending::AddBackend { published, guard, notice });
     }
 
     /// `del server <backend>/<server>` (T637 S4, `cli_parse_delete_server`): the server is
@@ -1209,7 +1730,7 @@ impl CliApplet {
         let target = target.split_whitespace().next().unwrap_or("");
         // `parse_be_srv`: a `backend/server`, and the server's name is not empty.
         let Some((be_name, sv_name)) = target.split_once('/').filter(|(_, s)| !s.is_empty()) else {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
             return;
         };
         let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
@@ -1218,32 +1739,25 @@ impl CliApplet {
         };
         // `proxy_be_by_name`: a backend (or a `listen` section); a frontend is not one.
         let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
-            self.finish_msg("No such backend.");
+            self.finish_err("No such backend.");
             return;
         };
         // `server_find`, under `change`: the slot it names cannot be emptied by another
         // `del server` before the commit, because every one of them holds `change` too.
         let Some(srv) = px.srv_set().find(sv_name) else {
-            self.finish_msg("No such server.");
+            self.finish_err("No such server.");
             return;
         };
         let srv_idx = srv.index();
-        // `SRV_F_NON_PURGEABLE`/`SRV_F_NAME_REFD`: marked at load, never cleared.
-        if srv.name_refd() || srv.non_purgeable() {
-            self.finish_msg("This server cannot be removed at runtime due to other configuration elements pointing to it.");
-            return;
-        }
-        // The admin state the operator set, as `show servers state`'s `srv_admin_state`
-        // reports it: a server the configuration disabled is in maintenance, and so is one
-        // whose address the resolvers gave up on (`SRV_ADMF_MAINT` includes `RMAINT`).
-        let raw = srv.raw_status().unwrap_or(0);
-        if !px.server_cmaint(srv_idx) && !srv.rmaint() && ServerStatus::from(raw) != ServerStatus::Maint {
-            self.finish_msg("Only servers in maintenance mode can be deleted.");
+        // `srv_check_for_deletion`: the same refusals the `wait srv-removable` condition runs.
+        if let Some(msg) = self.srv_check_for_deletion(px, &srv) {
+            self.finish_msg(msg);
             return;
         }
         // Close the door: from here on, no path may assign the server (C2), and the
         // operator's `enable` and `set server ... state` refuse to leave this state. Its
         // state before the door is what a refusal restores (C4).
+        let raw = srv.raw_status().unwrap_or(0);
         let prev = srv.swap_status(crate::check::RETIRING).unwrap_or(raw);
         guard.arm(ctx.proxies.arc(), be, Some(srv_idx), prev);
         let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
@@ -1252,7 +1766,552 @@ impl CliApplet {
             srv: Some(srv_idx),
             gather: std::sync::Arc::clone(&counts),
         });
-        self.pending = Some(Pending::Retire { counts, be, srv: srv_idx, prev, guard });
+        self.pending = Some(Pending::Retire { counts, published: None, be, srv: srv_idx, prev, guard });
+    }
+
+    /// `srv_check_for_deletion` (`src/server.c`): the checks a server must pass to be deleted,
+    /// in order. Returns the refusal message, or `None` if the server is removable. The
+    /// `backend/server` lookup is left to the caller.
+    fn srv_check_for_deletion(&self, px: &crate::engine::Proxy, srv: &crate::srv_set::Srv) -> Option<&'static str> {
+        // `SRV_F_NON_PURGEABLE`/`SRV_F_NAME_REFD`: marked at load, never cleared.
+        if srv.name_refd() || srv.non_purgeable() {
+            return Some("This server cannot be removed at runtime due to other configuration elements pointing to it.");
+        }
+        // The admin state the operator set: a server the configuration disabled is in
+        // maintenance, and so is one whose address the resolvers gave up on (`SRV_ADMF_MAINT`
+        // includes `RMAINT`).
+        let raw = srv.raw_status().unwrap_or(0);
+        if !px.server_cmaint(srv.index()) && !srv.rmaint() && ServerStatus::from(raw) != ServerStatus::Maint {
+            return Some("Only servers in maintenance mode can be deleted.");
+        }
+        None
+    }
+
+    /// `purge server <bk>/<srv>` (`cli_parse_purge_server`, `src/server.c`): the same refusals
+    /// as `del server`, but the server is put into maintenance first (`SRV_ADMF_MAINT`) and,
+    /// when it still has active or queued streams, flagged for purge and answered with
+    /// `Server scheduled for purge.` instead of the delete.
+    fn handle_purge_server(&mut self, target: &str, ctx: &mut AppletContext) {
+        let target = target.split_whitespace().next().unwrap_or("");
+        let Some((be_name, sv_name)) = target.split_once('/').filter(|(_, s)| !s.is_empty()) else {
+            self.finish_err("Require 'backend/server'.");
+            return;
+        };
+        let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("purge server {target}")));
+            return;
+        };
+        let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        let Some(srv) = px.srv_set().find(sv_name) else {
+            self.finish_err("No such server.");
+            return;
+        };
+        if srv.name_refd() || srv.non_purgeable() {
+            self.finish_msg("This server cannot be removed at runtime due to other configuration elements pointing to it.");
+            return;
+        }
+        let raw = srv.raw_status().unwrap_or(0);
+        if !px.server_cmaint(srv.index()) && !srv.rmaint() && ServerStatus::from(raw) != ServerStatus::Maint {
+            // `srv_adm_set_maint`: the door is closed, the server goes maintenance.
+            crate::track::apply_admin(ctx.proxies, ctx.checks, be, srv.index(), ServerStatus::Maint, crate::srvlog::Cause::Cli);
+        }
+        let in_use = px.srv_set().actconn_at(srv.index()) > 0 || crate::proxy::queued_on(be, srv.index()) > 0;
+        if in_use {
+            // `srv_purge_task`: flagged for purge; the housekeeping task deletes it once the
+            // active stream count drops to zero.
+            let _ = px.srv_set().set_to_purge(srv.index(), true);
+            self.finish_msg("Server scheduled for purge.");
+            return;
+        }
+        // Idle: the same delete as `del server`.
+        let raw = srv.raw_status().unwrap_or(0);
+        let prev = srv.swap_status(crate::check::RETIRING).unwrap_or(raw);
+        guard.arm(ctx.proxies.arc(), be, Some(srv.index()), prev);
+        let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
+            be,
+            srv: Some(srv.index()),
+            gather: std::sync::Arc::clone(&counts),
+        });
+        self.pending = Some(Pending::Retire { counts, published: None, be, srv: srv.index(), prev, guard });
+    }
+
+    /// `purge all servers <bk>` (`cli_parse_purge_all_servers`, `src/server.c`): every purgeable
+    /// server in the backend is put into maintenance and either deleted now (idle) or flagged
+    /// for purge (in use); the answer is the counts.
+    fn handle_purge_all_servers(&mut self, args: &str, ctx: &mut AppletContext) {
+        let mut words = args.split_whitespace();
+        let be_name = words.next().unwrap_or("");
+        if words.next().is_some() {
+            self.finish_err("A backend name is expected.");
+            return;
+        }
+        if be_name.is_empty() {
+            self.finish_err("A backend name is expected.");
+            return;
+        }
+        let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("purge all servers {be_name}")));
+            return;
+        };
+        let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        let mut removed = 0u64;
+        let mut scheduled = 0u64;
+        let mut skipped = 0u64;
+        let mut idle_to_delete: Vec<usize> = Vec::new();
+        for srv in px.srv_set().live() {
+            if srv.name_refd() || srv.non_purgeable() {
+                skipped += 1;
+                continue;
+            }
+            let raw = srv.raw_status().unwrap_or(0);
+            if !px.server_cmaint(srv.index()) && !srv.rmaint() && ServerStatus::from(raw) != ServerStatus::Maint {
+                crate::track::apply_admin(ctx.proxies, ctx.checks, be, srv.index(), ServerStatus::Maint, crate::srvlog::Cause::Cli);
+            }
+            let in_use = px.srv_set().actconn_at(srv.index()) > 0 || crate::proxy::queued_on(be, srv.index()) > 0;
+            if in_use {
+                let _ = px.srv_set().set_to_purge(srv.index(), true);
+                scheduled += 1;
+            } else {
+                removed += 1;
+                idle_to_delete.push(srv.index());
+            }
+        }
+        // Delete the idle servers: the same retire flow as `del server`, one at a time.
+        if let Some(&first) = idle_to_delete.first() {
+            let srv = px.srv_set().at(first).expect("the idle server is still there");
+            let raw = srv.raw_status().unwrap_or(0);
+            let prev = srv.swap_status(crate::check::RETIRING).unwrap_or(raw);
+            guard.arm(ctx.proxies.arc(), be, Some(first), prev);
+            let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+            ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
+                be,
+                srv: Some(first),
+                gather: std::sync::Arc::clone(&counts),
+            });
+            // The remaining idle servers are deleted by the housekeeping task once the first
+            // is gone; the reply is sent once the first is deleted.
+            self.pending = Some(Pending::PurgeAll {
+                counts,
+                published: None,
+                be,
+                srv: first,
+                prev,
+                guard,
+                removed,
+                scheduled,
+                skipped,
+                remaining: idle_to_delete[1..].to_vec(),
+            });
+            return;
+        }
+        self.finish_msg(&format!("Servers backend iteration performed: {removed} removed, {scheduled} scheduled, {skipped} skipped."));
+    }
+
+    /// `purge backend <bk>` (`cli_parse_purge_backend`, `src/proxy.c`): the same checks as
+    /// `del backend`, plus the requirement that every server is flagged for purge.
+    fn handle_purge_backend(&mut self, args: &str, ctx: &mut AppletContext) {
+        let mut words = args.split_whitespace();
+        let name = words.next().unwrap_or("");
+        if words.next().is_some() {
+            self.finish_msg("Usage: purge backend <name>.");
+            return;
+        }
+        let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("purge backend {name}")));
+            return;
+        };
+        let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == name) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        if let Some(msg) = self.be_check_for_deletion(px, true) {
+            self.finish_msg(msg);
+            return;
+        }
+        // All servers are flagged for purge: the backend goes retiring.
+        px.unpublished.transition(crate::engine::SharedFlag::UNPUBLISHED, crate::engine::SharedFlag::RETIRING);
+        guard.arm(ctx.proxies.arc(), be, None, crate::engine::SharedFlag::UNPUBLISHED);
+        let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire { be, srv: None, gather: Arc::clone(&counts) });
+        self.pending = Some(Pending::DelBackend { counts, published: None, be, guard });
+    }
+
+    /// `be_check_for_deletion` (`src/proxy.c`): the checks a backend must pass to be deleted,
+    /// in order. Returns the refusal message, or `None` if the backend is removable.
+    fn be_check_for_deletion(&self, px: &crate::engine::Proxy, purge: bool) -> Option<&'static str> {
+        if px.has_frontend {
+            Some("Cannot delete a listen section.")
+        } else if px.stick_table.is_some() {
+            Some("Cannot remove a backend with stick-table.")
+        } else if px.ids.non_purgeable {
+            Some("This proxy cannot be removed at runtime due to other configuration elements pointing to it.")
+        } else if px.unpublished.state() != crate::engine::SharedFlag::UNPUBLISHED {
+            Some("Backend must be unpublished prior to its deletion.")
+        } else if px.srv_set().live().next().is_some() {
+            if purge {
+                for srv in px.srv_set().live() {
+                    if !px.srv_set().to_purge(srv.index()) {
+                        return Some("At least one server not flagged for purge.");
+                    }
+                }
+                None
+            } else {
+                Some("Only a backend without server can be deleted.")
+            }
+        } else {
+            None
+        }
+    }
+
+    /// `wait srv-unknown <px>/<sv>`: the name is available once the server is gone or has
+    /// never existed; a server still present and not scheduled for purge fails the wait.
+    fn srv_unknown_check(&self, ctx: &AppletContext, be_name: &str, sv_name: &str) -> WaitResult {
+        let Some((_, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
+            return WaitResult::Done;
+        };
+        let Some(srv) = px.srv_set().find(sv_name) else {
+            return WaitResult::Done;
+        };
+        if srv.raw_status() == Some(crate::check::RETIRING) {
+            WaitResult::Wait("(null)")
+        } else {
+            WaitResult::Fail("Server not scheduled for purge.")
+        }
+    }
+
+    /// `wait be-unknown <px>`: the name is available once the backend is gone or has never
+    /// existed; the checks run against the name, in `HAProxy`'s order.
+    fn be_unknown_check(&self, ctx: &AppletContext, name: &str) -> WaitResult {
+        if ctx.defaults_sections.iter().any(|d| d.name.as_deref() == Some(name)) {
+            return WaitResult::Fail("Name already used by a default instance.");
+        }
+        let Some((_, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.name == name) else {
+            return WaitResult::Done;
+        };
+        if px.has_frontend {
+            WaitResult::Fail("Name already used by a frontend/listen instance.")
+        } else if px.unpublished.state() != crate::engine::SharedFlag::RETIRING {
+            WaitResult::Fail("Backend not scheduled for purge.")
+        } else {
+            WaitResult::Wait("(null)")
+        }
+    }
+
+    /// `echo <text>` (`cli_parse_echo`): the words, separated by single spaces. The output is
+    /// written straight to the buffer (not through `output_msg`) because an empty `echo` still
+    /// answers, and `output_msg` would swallow an empty message.
+    fn handle_echo(&mut self, rest: &str) {
+        self.out_buf.extend_from_slice(cli_words(rest).join(" ").as_bytes());
+        self.out_buf.push(b'\n');
+        self.close_command();
+    }
+
+    /// `wait <duration> [condition [args...]]` (`cli_parse_wait`): the duration is parsed with
+    /// the default unit of milliseconds and the condition checked once; while it still holds the
+    /// connection parks until the deadline (or until the client goes away).
+    fn handle_wait(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let Some(duration) = words.first().copied() else {
+            self.finish_msg("Expects a duration in milliseconds.");
+            return;
+        };
+        // `-h` in the duration slot shows the help, as the condition slot does.
+        if duration == "-h" {
+            self.finish_msg(WAIT_USAGE);
+            return;
+        }
+        let Some(ms) = parse_wait_duration(duration) else {
+            self.finish_err("Invalid duration.");
+            return;
+        };
+        if ms < 1 {
+            self.finish_err("Invalid duration.");
+            return;
+        }
+        let condition = match words.get(1).copied() {
+            None => WaitCondition::None,
+            Some("-h") => {
+                self.finish_msg(WAIT_USAGE);
+                return;
+            }
+            Some(cond) => match cond {
+                "srv-removable" | "srv-unknown" => {
+                    let Some(arg) = words.get(2).copied() else {
+                        self.finish_msg("Missing server name (<backend>/<server>).");
+                        return;
+                    };
+                    let Some((be, sv)) = arg.split_once('/').filter(|(_, s)| !s.is_empty()) else {
+                        self.finish_msg("Require 'backend/server'.");
+                        return;
+                    };
+                    if cond == "srv-removable" {
+                        WaitCondition::SrvRemovable { be: be.to_string(), sv: sv.to_string() }
+                    } else {
+                        WaitCondition::SrvUnknown { be: be.to_string(), sv: sv.to_string() }
+                    }
+                }
+                "be-removable" | "be-unknown" => {
+                    let Some(arg) = words.get(2).copied() else {
+                        self.finish_msg("Missing backend name.");
+                        return;
+                    };
+                    if cond == "be-removable" {
+                        WaitCondition::BeRemovable { be: arg.to_string() }
+                    } else {
+                        WaitCondition::BeUnknown { be: arg.to_string() }
+                    }
+                }
+                _ => {
+                    self.finish_err(WAIT_USAGE);
+                    return;
+                }
+            },
+        };
+        // Check the condition once, as `cli_io_handler_wait` does on its first wake; while it
+        // still holds, park. `step_applet` then queues the one timer for this applet at
+        // `next_wake()` (the next check), which is what wakes the wait again.
+        match self.wait_check(ctx, &condition) {
+            WaitResult::Done => self.finish_msg("Done."),
+            WaitResult::Fail(msg) => self.finish_err(&format!("Failed. {}", msg)),
+            WaitResult::Wait(msg) => {
+                let (start, deadline) = (ctx.now, ctx.now.add(ms));
+                let next = wait_next(start, deadline, ctx.now);
+                self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition });
+            }
+        }
+    }
+
+    /// The condition of a parked `wait`, checked each time the wait wakes (the deadline or the
+    /// client going away).
+    fn wait_check(&self, ctx: &AppletContext, condition: &WaitCondition) -> WaitResult {
+        match condition {
+            WaitCondition::None => WaitResult::Wait("(null)"),
+            WaitCondition::SrvRemovable { be, sv } => match ctx.proxies.iter().find(|p| p.has_backend && p.name == *be) {
+                None => WaitResult::Fail("No such backend."),
+                Some(px) => match px.srv_set().find(sv) {
+                    None => WaitResult::Fail("No such server."),
+                    Some(srv) => match self.srv_check_for_deletion(px, &srv) {
+                        Some(msg) => WaitResult::Fail(msg),
+                        // `srv_in_use`, which may change over time: a stream the server serves
+                        // or one queued on it (idle connections are closed by `del server`).
+                        None if px.srv_set().actconn_at(srv.index()) != 0 || px.srv_set().queue_len(srv.index()) != 0 => {
+                            WaitResult::Wait("Server still has connections attached to it, cannot remove it.")
+                        }
+                        None => WaitResult::Done,
+                    },
+                },
+            },
+            WaitCondition::SrvUnknown { be, sv } => self.srv_unknown_check(ctx, be, sv),
+            WaitCondition::BeRemovable { be } => match ctx.proxies.iter().find(|p| p.has_backend && p.name == *be) {
+                None => WaitResult::Fail("No such backend."),
+                Some(px) => match self.be_check_for_deletion(px, false) {
+                    Some(msg) => WaitResult::Fail(msg),
+                    None => WaitResult::Done,
+                },
+            },
+            WaitCondition::BeUnknown { be } => self.be_unknown_check(ctx, be),
+        }
+    }
+
+    /// `be_supports_dynamic_srv` (`src/backend.c`): roundrobin, leastconn, first, random, or
+    /// any `hash-type consistent` algorithm; `static-rr` and map-based hashes refuse.
+    fn be_supports_dynamic_srv(px: &crate::engine::Proxy) -> bool {
+        match px.balance {
+            alcyon_config::BalanceAlgorithm::RoundRobin
+            | alcyon_config::BalanceAlgorithm::Leastconn
+            | alcyon_config::BalanceAlgorithm::First
+            | alcyon_config::BalanceAlgorithm::Random(_) => true,
+            alcyon_config::BalanceAlgorithm::Source | alcyon_config::BalanceAlgorithm::Uri => {
+                px.hash_type.method == alcyon_config::HashMethod::Consistent
+            }
+            alcyon_config::BalanceAlgorithm::StaticRr => false,
+        }
+    }
+
+    /// `add server <backend>/<server> <addr>[:<port>] [params...]` (T637 S5b,
+    /// `cli_parse_add_server`): validates target, backend, LB algorithm, server name, keywords,
+    /// `id` and TLS, then commits via `Proxy::clone` + `ServerSetMut::insert_dynamic` +
+    /// `Table::replace` + `table::publish` under the shared change guard (P1, P2).
+    fn handle_add_server(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let words = cli_words(rest);
+        if words.first().map(String::as_str) == Some("help") {
+            let mut out = String::from("List of keywords supported for dynamic server:\n");
+            for kw in alcyon_config::DYNAMIC_SERVER_HELP_KEYWORDS {
+                out.push_str(kw);
+                out.push('\n');
+            }
+            self.finish_msg(out.trim_end_matches('\n'));
+            return;
+        }
+        let Some(target) = words.first().map(String::as_str) else {
+            self.finish_msg("Require 'backend/server'.");
+            return;
+        };
+        let Some((be_name, sv_name)) = target.split_once('/').filter(|(b, s)| !b.is_empty() && !s.is_empty()) else {
+            self.finish_msg("Require 'backend/server'.");
+            return;
+        };
+        let Some(guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("add server {rest}")));
+            return;
+        };
+        let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
+            self.finish_msg("No such backend.");
+            return;
+        };
+        if !Self::be_supports_dynamic_srv(px) {
+            self.finish_msg(&format!(
+                "Backend does not support dynamic servers : backend '{be_name}' uses a non dynamic load balancing method."
+            ));
+            return;
+        }
+        if px.srv_set().find(sv_name).is_some() {
+            self.finish_msg("Already exists a server with the same name in backend.");
+            return;
+        }
+        // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use.
+        // (The dynamic path does not enforce the address family; HAProxy resolves it lazily.)
+        if let Some(addr) = words.get(1) {
+            if addr.starts_with("udp@") || addr.starts_with("udp4@") || addr.starts_with("udp6@") {
+                self.finish_msg(&format!(
+                    "unsupported transport for server address in '{}' backend.",
+                    px.mode.name()
+                ));
+                return;
+            }
+        }
+        let mut parse_args: Vec<&str> = Vec::with_capacity(words.len());
+        parse_args.push(sv_name);
+        for w in &words[1..] {
+            parse_args.push(w.as_str());
+        }
+        let (mut server, extras) = match alcyon_config::parse_dynamic_server(be_name, &parse_args) {
+            Ok(res) => res,
+            Err(msg) => {
+                self.finish_msg(&msg);
+                return;
+            }
+        };
+        let verify_none = crate::engine::ssl_server_verify_none();
+        if let Some(e) = extras.no_ca.first() {
+            let msg = if verify_none && e.explicit {
+                "verify is enabled but no CA file specified."
+            } else {
+                "verify is enabled by default but no CA file specified. If you're running on a LAN where you're certain to trust \
+                 the server's certificate, please set an explicit 'verify none' statement on the 'server' line, or use \
+                 'ssl-server-verify none' in the global section to disable server-side verifications by default."
+            };
+            if !verify_none || e.explicit {
+                self.finish_msg(msg);
+                return;
+            }
+        }
+        if verify_none {
+            if let Some(ssl) = server.ssl.as_mut() {
+                if ssl.verify.is_none() {
+                    ssl.verify = Some(alcyon_config::SslVerify::None);
+                }
+            }
+        }
+        let puid = if let Some(&(_, id)) = extras.puid.first() {
+            if let Some(other) = px.srv_set().by_puid(id) {
+                self.finish_msg(&format!("'id' : custom id {id} already used by 'server {}'.", other.name()));
+                return;
+            }
+            id
+        } else {
+            px.srv_set().lowest_free_puid()
+        };
+        let who = format!("'server {be_name}/{sv_name}'");
+        if server.check {
+            let has_port = server.addr.port() != 0
+                || server.check_port.is_some()
+                || px
+                    .ids
+                    .check_rules
+                    .as_deref()
+                    .is_some_and(alcyon_config::ast::ProxyCheckTemplate::has_connect_port);
+            if !has_port {
+                self.finish_msg(&format!(
+                    "config: backend '{be_name}': server '{sv_name}' has neither service port nor check port nor tcp_check rule 'connect' with port information."
+                ));
+                return;
+            }
+        }
+        let track_obj = if let Some(spec) = server.track.as_deref() {
+            let (tpx_name, tsv_name) = alcyon_config::parser::tracked_target(be_name, spec);
+            let Some((tpx_idx, tpx)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == tpx_name) else {
+                self.finish_msg(&format!("unable to find required proxy '{tpx_name}' for tracking."));
+                return;
+            };
+            let Some(tsv) = tpx.srv_set().find(tsv_name) else {
+                self.finish_msg(&format!("unable to find required server '{tsv_name}' for tracking."));
+                return;
+            };
+            if tsv.is_dynamic() {
+                self.finish_msg(&format!("unable to use {tpx_name}/{tsv_name} for tracking as it is a dynamic server."));
+                return;
+            }
+            let ts_idx = tsv.index();
+            let has_check_or_track = tpx.srv_set().checked(ts_idx)
+                || tpx.server_agent_config(ts_idx).is_some_and(|a| a.enabled)
+                || tpx.srv_set().track(ts_idx).is_some();
+            if !has_check_or_track {
+                self.finish_msg(&format!(
+                    "unable to use {tpx_name}/{tsv_name} for tracking as it does not have any check nor agent enabled."
+                ));
+                return;
+            }
+            Some(crate::track::Track {
+                target: (tpx_idx, ts_idx),
+                label: format!("{tpx_name}/{tsv_name}"),
+                own: std::sync::atomic::AtomicU8::new(crate::check::ServerStatus::Maint as u8),
+                seq: crate::track::next_track_seq(),
+            })
+        } else {
+            None
+        };
+        let tls = match crate::srv_tls::ServerTls::from_server(&server, px.mode == alcyon_config::Mode::Http, &who) {
+            Ok(t) => t.map(Arc::new),
+            Err(e) => {
+                self.finish_msg(&e.to_string());
+                return;
+            }
+        };
+        let check_tls = if server.check {
+            match crate::srv_tls::CheckTls::from_server(&server, &who) {
+                Ok(t) => t.map(Arc::new),
+                Err(e) => {
+                    self.finish_msg(&e.to_string());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let resolved_check = server
+            .check
+            .then(|| Arc::new(alcyon_config::resolve_check_for_server(px.ids.check_rules.as_deref(), &server)));
+        let mut next_px = px.clone();
+        let mode_http = next_px.mode == alcyon_config::Mode::Http;
+        let slot = next_px
+            .srv_set_mut()
+            .insert_dynamic_with(&server, &extras, mode_http, puid, tls, check_tls, track_obj);
+        if let Some(c) = next_px.srv_counters(slot) {
+            c.last_chg.store(crate::statcnt::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+        // Data-path publish line: Table::replace + table::publish puts the new ServerSet
+        // (and its updated ServerSet::len()) on every worker; answered after gather.
+        let next = Arc::new(ctx.proxies.table().replace(be, next_px));
+        let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        self.pending = Some(Pending::AddServer { published, guard, be, srv: slot, resolved_check });
     }
 
     /// `vars_parse_cli_get_var` (src/vars.c): the CLI has no stream, so only the `proc`
@@ -1319,15 +2378,148 @@ impl CliApplet {
         }
     }
 
-    /// `show info [typed|json]`. `desc` and `float` change the output in ways Alcyon does not
-    /// implement: they are refused rather than ignored.
+    /// `show anon` (src/cli.c `cli_parse_show_anon`): reports the mode for every level, but the
+    /// key only at operator level or above, and only when a key is set.
+    fn handle_show_anon(&mut self) {
+        let anon_mode = if self.anon_key != 0 {
+            "Anonymized mode enabled"
+        } else {
+            "Anonymized mode disabled"
+        };
+        if self.level >= CliLevel::Operator && self.anon_key != 0 {
+            self.finish_msg(&format!("{}\nKey : {}", anon_mode, self.anon_key));
+        } else {
+            self.finish_msg(anon_mode);
+        }
+    }
+
+    /// `show env [var]` (src/cli.c `cli_parse_show_env`): dumps every environment variable as
+    /// a `KEY=VALUE\n` line (or a single one when a name is given), ending with a blank line.
+    /// A missing name answers `Variable not found`.
+    fn handle_show_env(&mut self, cmd: &str) {
+        let var = cmd.split_whitespace().nth(2);
+        let out = match var {
+            Some(var) => std::env::var(var)
+                .map(|v| format!("{var}={v}\n"))
+                .unwrap_or_else(|_| "Variable not found\n".to_string()),
+            None => {
+                let mut out = String::new();
+                for (k, v) in std::env::vars() {
+                    out.push_str(&format!("{k}={v}\n"));
+                }
+                out
+            }
+        };
+        self.finish_msg(&out);
+    }
+
+    /// `set timeout cli <delay>` (src/cli.c `cli_parse_set_timeout`): the CLI connection's idle
+    /// timeout, `parse_time_err` with `TIME_UNIT_S`, stored as milliseconds on `timeout_ms`.
+    fn handle_set_timeout(&mut self, cmd: &str) {
+        let mut words = cmd.split_whitespace();
+        match (words.nth(2), words.next()) {
+            (Some("cli"), Some(value)) => match parse_time_ms(value) {
+                Some(ms) => {
+                    self.timeout_ms = ms;
+                    self.finish_msg("");
+                }
+                None => self.finish_err("Invalid timeout value."),
+            },
+            (Some("cli"), None) => self.finish_err("Expects an integer value."),
+            _ => self.finish_err("'set timeout' only supports 'cli'."),
+        }
+    }
+
+    /// `set anon on [key]`, `set anon off`, `set anon global-key <key>` (src/cli.c
+    /// `cli_parse_set_anon` / `cli_parse_set_global_key`). The connection's key lives on
+    /// `self.anon_key`; the global one on `GLOBAL_ANON_KEY`.
+    fn handle_set_anon(&mut self, cmd: &str) {
+        let mut words = cmd.split_whitespace();
+        let _ = words.next(); // `set`
+        let _ = words.next(); // `anon`
+        // The `set anon ` prefix (after the command's trim) guarantees a sub-command.
+        let sub = words.next().unwrap_or("");
+        let key = words.next();
+        match sub {
+            "on" => match key {
+                Some(k) => {
+                    let key = k.parse::<i64>().unwrap_or(0);
+                    if key < 1 || key > u32::MAX as i64 {
+                        self.finish_err("Value out of range (1 to 4294967295 expected).");
+                    } else {
+                        self.anon_key = key as u32;
+                        self.finish_msg("");
+                    }
+                }
+                None => {
+                    let gkey = GLOBAL_ANON_KEY.load(std::sync::atomic::Ordering::Acquire);
+                    let k = if gkey != 0 {
+                        gkey
+                    } else {
+                        // HAProxy: ha_random32(); guard against the (negligible) zero so the
+                        // mode always reports enabled with a key in the 1..=4294967295 range.
+                        let r = crate::lb::next_random_u64() as u32;
+                        if r == 0 { 1 } else { r }
+                    };
+                    self.anon_key = k;
+                    self.finish_msg("");
+                }
+            },
+            "off" => {
+                if key.is_some() {
+                    self.finish_err("Key can't be added while disabling anonymized mode");
+                } else {
+                    self.anon_key = 0;
+                    self.finish_msg("");
+                }
+            }
+            "global-key" => match key {
+                Some(k) => {
+                    let key = k.parse::<i64>().unwrap_or(0);
+                    if key < 0 || key > u32::MAX as i64 {
+                        self.finish_err("Value out of range (0 to 4294967295 expected).");
+                    } else {
+                        GLOBAL_ANON_KEY.store(key as u32, std::sync::atomic::Ordering::Release);
+                        self.finish_msg("");
+                    }
+                }
+                None => {
+                    self.finish_err("Expects an integer value.");
+                }
+            },
+            // An unsupported sub-command is not a real `set anon` command: answer it as any
+            // other unknown command (usage list), as `HAProxy` does, not with an error.
+            _ => self.unknown_command(cmd),
+        }
+    }
+
+    /// `debug dev hash <word>` (src/debug.c `debug_parse_cli_hash`): prints the anonymization
+    /// hash of the word when a key is set, else the word unchanged; the empty word stays empty.
+    fn handle_debug_dev_hash(&mut self, cmd: &str) {
+        let word = cmd.split_whitespace().nth(3).unwrap_or("");
+        let hash = hash_anon(self.anon_key, word);
+        if hash.is_empty() {
+            // The reference message is `"%s\n"`: a bare newline for the empty word, which
+            // `output_msg` would drop. Emit the newline directly so the result is `\n\n`.
+            self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
+            self.out_buf.push(b'\n');
+            self.close_command();
+        } else {
+            self.finish_msg(&hash);
+        }
+    }
+
+    /// `show info [typed|json] [desc]`. `float` changes the output in a way Alcyon does not
+    /// implement: it is refused rather than ignored. `desc` is the `STAT_F_SHOW_FDESC` flag:
+    /// the plain and `typed` forms append `:"<desc>"` after every value, the JSON one does not.
     fn handle_show_info(&mut self, cmd: &str, ctx: &AppletContext) {
         let args: Vec<&str> = cmd.split_whitespace().skip(2).collect();
         let fmt = Self::stat_format(&args);
-        if let Some(a) = args.iter().find(|a| matches!(**a, "desc" | "float")) {
-            self.finish_msg(&format!("'show info {a}' is not supported by Alcyon."));
+        if args.iter().any(|a| *a == "float") {
+            self.finish_msg("'show info float' is not supported by Alcyon.");
             return;
         }
+        let desc = args.iter().any(|a| *a == "desc");
         // `actconn`: includes the QUIC connections `maxconn` holds (T504).
         let active_conns = crate::globalconn::current();
         let max_conns: u32 = ctx.proxies.iter().map(|p| p.maxconn.get()).sum();
@@ -1335,6 +2527,7 @@ impl CliApplet {
         let cum_reqs: u64 = ctx.proxies.iter().map(|p| crate::statcnt::snapshot(p, crate::statcnt::FE).req_tot).sum();
         let info = crate::stats::format_show_info_as(
             fmt,
+            desc,
             ctx.start_time,
             ctx.pid,
             ctx.total_tasks,
@@ -1348,15 +2541,18 @@ impl CliApplet {
         self.end_stat_answer();
     }
 
-    /// The format a `show info` / `show stat` command asks for (`json` wins over `typed`).
+    /// The format a `show info` / `show stat` command asks for: the last of the `typed` and
+    /// `json` words wins, as `HAProxy`'s parse loop re-sets the flag for every word it reads.
     fn stat_format(args: &[&str]) -> crate::stats::StatFormat {
-        if args.contains(&"json") {
-            crate::stats::StatFormat::Json
-        } else if args.contains(&"typed") {
-            crate::stats::StatFormat::Typed
-        } else {
-            crate::stats::StatFormat::Csv
+        let mut fmt = crate::stats::StatFormat::Csv;
+        for a in args {
+            match *a {
+                "typed" => fmt = crate::stats::StatFormat::Typed,
+                "json" => fmt = crate::stats::StatFormat::Json,
+                _ => {}
+            }
         }
+        fmt
     }
 
     /// Ends a `show info` / `show stat` answer: the prompt in interactive mode, otherwise the
@@ -1366,6 +2562,88 @@ impl CliApplet {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
             self.out_buf.push(b'\n');
+            if self.chain_left <= 1 {
+                self.is_done = true;
+            }
+        }
+    }
+
+    /// `show servers conn [<backend>]`: the connection-reuse counters of every server, one
+    /// row per server, as `HAProxy` prints them (`cli_parse_show_servers`).
+    fn handle_show_servers_conn(&mut self, be_filter: Option<&str>, ctx: &AppletContext) {
+        if let Some(target) = be_filter {
+            if !ctx.proxies.iter().any(|p| p.has_backend && (p.name == target || p.ids.iid.to_string() == target)) {
+                self.out_buf.extend_from_slice(b"Can't find backend.\n");
+                if self.interactive {
+                    self.out_buf.extend_from_slice(b"\n> ");
+                } else {
+                    self.is_done = true;
+                }
+                return;
+            }
+        }
+        let nbthread = ctx.idle_pools.map(|p| p.workers()).unwrap_or(1);
+        self.out_buf.extend_from_slice(
+            format!("# bkname/svname bkid/svid addr port - purge_delay served used_cur used_max need_est idle_sess unsafe_nb safe_nb idle_lim idle_cur idle_per_thr[{}]\n", nbthread).as_bytes(),
+        );
+        // `HAProxy` lists the proxies in the order the sections were written.
+        let mut order: Vec<usize> = (0..ctx.proxies.len()).collect();
+        order.sort_by_key(|&i| ctx.proxies[i].ids.decl);
+        for p_idx in order {
+            let p = &ctx.proxies[p_idx];
+            if let Some(target) = be_filter {
+                if !p.has_backend || (p.name != target && p.ids.iid.to_string() != target) { continue; }
+            }
+            for srv in p.srv_set().live() {
+                let s_idx = srv.index();
+                let addr = srv.addr();
+                let addr_str = addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "-".to_string());
+                let port_str = addr.map(|a| a.port().to_string()).unwrap_or_else(|| "-".to_string());
+                let purge_delay = p.ids.server_pool(s_idx).purge_delay_ms;
+                // `served` and `used_cur` both read the number of streams in flight on the
+                // server (`actconn`): `served` is the stream count, `used_cur` the connection
+                // count, and both are 1 on the oracle while a request is held open.
+                let served = p.srv_set().actconn_at(s_idx);
+                let used_cur = served;
+                let (idle_cur, used_max, need_est): (usize, u32, u32) = match ctx.idle_pools {
+                    Some(pools) => {
+                        let (idle, peak, est) = pools.srv_need_read(Some(&ctx.proxies), (p_idx, s_idx), used_cur);
+                        (idle, peak, est)
+                    }
+                    None => (0, used_cur, used_cur),
+                };
+                let (unsafe_nb, safe_nb) = match ctx.idle_pools {
+                    Some(pools) => {
+                        let safe: usize = pools.per_thread_safe((p_idx, s_idx)).iter().sum();
+                        (idle_cur.saturating_sub(safe), safe)
+                    }
+                    None => (idle_cur, 0),
+                };
+                let idle_lim = p.ids.server_pool(s_idx).max_conn;
+                let idle_per_thr = match ctx.idle_pools {
+                    Some(pools) => pools.per_thread_idle((p_idx, s_idx)),
+                    None => vec![0; nbthread],
+                };
+                let mut row = format!(
+                    "{}/{} {}/{} {} {} - {} {} {} {} {} 0 {} {} {} {}",
+                    p.name, srv.name(), p.ids.iid, s_idx + 1, addr_str, port_str,
+                    purge_delay, served, used_cur, used_max, need_est,
+                    unsafe_nb, safe_nb, idle_lim, idle_cur,
+                );
+                if idle_lim != 0 {
+                    for v in &idle_per_thr {
+                        row.push(' ');
+                        row.push_str(&v.to_string());
+                    }
+                }
+                self.out_buf.extend_from_slice(row.as_bytes());
+                self.out_buf.push(b'\n');
+            }
+        }
+        self.out_buf.push(b'\n');
+        if self.interactive {
+            self.out_buf.extend_from_slice(b"> ");
+        } else {
             self.is_done = true;
         }
     }
@@ -1375,22 +2653,27 @@ impl CliApplet {
         let mut type_filter = None;
         let mut sid_filter = None;
 
-        // `show stat [domain <d>] [{<iid>|<proxy>} <type> <sid>] [typed|json] [desc] [up|no-maint]`:
-        // the keywords can come anywhere after `stat`; what is left are the three filters.
+        // `show stat [{<iid>|<proxy>} <type> <sid>] [typed|json|desc]*`: the format words can
+        // come anywhere after `stat`, as `HAProxy`'s keyword loop reads them; what is left
+        // are the three filters. `desc` is the `STAT_F_SHOW_FDESC` flag: the `typed` rows
+        // get `:"<desc>"` after the value, the CSV and JSON rows never do.
         let all: Vec<&str> = cmd.split_whitespace().skip(2).collect();
         let fmt = Self::stat_format(&all);
-        if all.contains(&"desc") {
-            self.finish_msg("'show stat desc' is not supported by Alcyon.");
-            return;
-        }
-        let mut parts: Vec<&str> = vec!["show", "stat"];
-        parts.extend(all.iter().copied().filter(|p| !matches!(*p, "typed" | "json")));
-        // parts = ["show", "stat", "be", "4", "-1"]
-        if parts.len() >= 3 {
-            if let Ok(id) = parts[2].parse::<i32>() {
+        let desc = all.iter().any(|a| *a == "desc");
+        let words: Vec<&str> = all.iter().copied().filter(|p| !matches!(*p, "typed" | "json" | "desc")).collect();
+        // `HAProxy` (`cli_parse_show_stat`) reads the first three words as the filter when
+        // three remain without the format words: `show stat typed desc desc typed` answers
+        // "No such proxy.", not a dump.
+        let filter = if all.len() >= 3 && words.len() < 3 {
+            &all[0..3]
+        } else {
+            &words[0..words.len().min(3)]
+        };
+        if !filter.is_empty() {
+            if let Ok(id) = filter[0].parse::<i32>() {
                 iid_filter = Some(id);
-            } else if parts[2] != "-1" {
-                if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == parts[2]) {
+            } else {
+                if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == filter[0]) {
                     iid_filter = Some(i32::try_from(ctx.proxies[p_idx].ids.iid).unwrap_or(-2));
                 } else {
                     // `stats_dump_stat_to_buffer`'s proxy lookup (`stats_find_proxy`): a name
@@ -1399,16 +2682,19 @@ impl CliApplet {
                     return;
                 }
             }
+            if filter.len() >= 2 {
+                type_filter = filter[1].parse::<i32>().ok();
+            }
+            if filter.len() >= 3 {
+                sid_filter = filter[2].parse::<i32>().ok();
+            }
         }
-        if parts.len() >= 4 {
-            type_filter = parts[3].parse::<i32>().ok();
-        }
-        if parts.len() >= 5 {
-            sid_filter = parts[4].parse::<i32>().ok();
-        }
-
         // Written a buffer at a time by `pump_table`, then ended by `end_stat_answer`.
-        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter);
+        // `HAProxy`'s keyword loop has no `float` word for `show stat` (unknown words are
+        // skipped, so the oracle dumps the whole table for `show stat float`); Alcyon keeps
+        // the base behaviour where a non-format word is a filter, so `float` fails the
+        // lookup. `show info float` is refused either way.
+        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc).with_listener_addr(self.level >= CliLevel::Operator);
         self.stat_dump = Some(crate::stats_stream::Dump::new(crate::stats_stream::Page::Rows(rows), false, 0));
     }
 
@@ -1496,6 +2782,248 @@ impl CliApplet {
         }
     }
 
+    /// `set table <table> key <key> [data.<store_data_type> <value>]*`: create the entry for
+    /// `<key>` if it does not exist, store each `data.<type> <value>` pair in order (stopping at
+    /// the first error), and refresh the entry's expiration. The entry is created and touched
+    /// even when a data check fails, as in `HAProxy`'s `table_process_entry_per_key`. The `ptr`
+    /// form is not implemented: it answers with the same text `clear table` gives for `ptr`.
+    fn set_table(cmd: &str, ctx: &AppletContext) -> String {
+        const REQ: &str =
+            "Required arguments: <table> key <key> [data.<store_data_type> <value>]* or <table> ptr <ptr> [data.<store_data_type> <value>]*";
+        let w: Vec<&str> = cmd.split_whitespace().skip(2).collect();
+        let Some(&name) = w.first() else { return REQ.to_string() };
+        let Some(table) = ctx.proxies.iter().find_map(|p| p.stick_table.as_ref().filter(|t| t.config().name == name || p.name == name)) else {
+            return "No such table".to_string();
+        };
+        match w.get(1).copied() {
+            Some("key") => Self::set_table_key(table, &w[2..]),
+            Some("ptr") => "No entry can be found matching ptr.".to_string(),
+            Some(_) => REQ.to_string(),
+            None => String::new(),
+        }
+    }
+
+    /// The `key` form of `set table`: `w[0]` is the key and `w[1..]` the `data.<type> <value>`
+    /// pairs.
+    fn set_table_key(table: &alcyon_stick_table::table::StickTable, w: &[&str]) -> String {
+        use alcyon_stick_table::entry::{StickEntryData, StickKey};
+        use alcyon_stick_table::table::KeyType;
+        let Some(&k) = w.first() else { return "Key value expected".to_string() };
+        let key = match table.config().key_type {
+            KeyType::Ip => k.parse::<std::net::Ipv4Addr>().ok().map(|a| StickKey::Ip(a.into())),
+            KeyType::Ipv6 => k.parse::<std::net::Ipv6Addr>().ok().map(|a| StickKey::Ip(a.into())),
+            // `atoi`, as HAProxy reads it: the leading digits, 0 without any.
+            KeyType::Integer => Some(StickKey::Integer(k.bytes().take_while(u8::is_ascii_digit).fold(0u64, |n, d| n.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))))),
+            KeyType::String => Some(StickKey::String(k.to_string())),
+            KeyType::Binary => return "Inserting keys into tables of type other than ip, ipv6, string and integer is not supported".to_string(),
+        };
+        let Some(key) = key else { return "Invalid key".to_string() };
+
+        // Parse the data pairs in order, keeping the valid ones and the first error; the entry
+        // is created and touched either way.
+        let mut ops: Vec<(SetDataType, i64)> = Vec::new();
+        let mut err: Option<&'static str> = None;
+        let mut i = 1;
+        while i < w.len() {
+            let Some(name) = w.get(i) else { break };
+            // The `data.` prefix.
+            let Some(ty) = name.strip_prefix("data.") else {
+                err = Some("\"data.<type>\" followed by a value expected");
+                break;
+            };
+            // The type name, and its index for the array types.
+            let Some(dtype) = Self::parse_set_data_type(ty) else {
+                err = Some("Unknown data type");
+                break;
+            };
+            // Whether the table stores that type.
+            if !Self::set_table_stored(table, dtype) {
+                err = Some("Data type not stored in this table");
+                break;
+            }
+            // The value, in `strl2llrc`'s format.
+            let Some(value) = Self::parse_set_value(w.get(i + 1).copied().unwrap_or("")) else {
+                err = Some("Require a valid integer value to store");
+                break;
+            };
+            // The index of an array type, in range.
+            if !Self::set_table_index_in_range(table, dtype) {
+                err = Some("index out of range in this data array");
+                break;
+            }
+            ops.push((dtype, value));
+            i += 2;
+        }
+
+        // Create the entry (if absent) and store the valid pairs; the closure runs under the
+        // table's write lock, and the entry is touched for the expiration either way.
+        let _ = table.update_entry(&key, |e: &mut StickEntryData| {
+            for &(dtype, value) in &ops {
+                Self::set_table_store(e, dtype, value);
+            }
+        });
+        err.map_or_else(String::new, |e| e.to_string())
+    }
+
+    /// Whether `table` stores the data type `dt` (the "Data type not stored in this table"
+    /// check). An array type is stored when it is configured at all; its index range is a
+    /// separate check (`set_table_index_in_range`).
+    fn set_table_stored(table: &alcyon_stick_table::table::StickTable, dt: SetDataType) -> bool {
+        let c = table.config();
+        let (f, x) = (&c.flags, &c.extra);
+        match dt {
+            SetDataType::ServerId => f.server_id,
+            SetDataType::Gpt0 => f.gpt0 && x.gpt_n == 0,
+            SetDataType::Gpc0 => f.gpc0 && x.gpc_n == 0,
+            SetDataType::Gpc1 => f.gpc1 && x.gpc_n == 0,
+            SetDataType::Gpc0Rate => x.gpc0_rate_ms.is_some(),
+            SetDataType::Gpc1Rate => x.gpc1_rate_ms.is_some(),
+            SetDataType::Gpt(_) => x.gpt_n > 0,
+            SetDataType::Gpc(_) => x.gpc_n > 0,
+            SetDataType::GpcRate(_) => x.gpc_rate_n > 0,
+            SetDataType::ConnCnt => f.conn_cnt,
+            SetDataType::ConnRate => c.track_conn_rate_ms.is_some(),
+            SetDataType::ConnCur => f.conn_cur,
+            SetDataType::SessCnt => f.sess_cnt,
+            SetDataType::SessRate => x.sess_rate_ms.is_some(),
+            SetDataType::HttpReqCnt => f.http_req_cnt,
+            SetDataType::HttpReqRate => c.track_http_req_rate_ms.is_some(),
+            SetDataType::HttpErrCnt => f.http_err_cnt,
+            SetDataType::HttpErrRate => c.track_http_err_rate_ms.is_some(),
+            SetDataType::BytesInCnt => f.bytes_in_cnt,
+            SetDataType::BytesInRate => x.bytes_in_rate_ms.is_some(),
+            SetDataType::BytesOutCnt => f.bytes_out_cnt,
+            SetDataType::BytesOutRate => x.bytes_out_rate_ms.is_some(),
+            SetDataType::HttpFailCnt => f.http_fail_cnt,
+            SetDataType::HttpFailRate => x.http_fail_rate_ms.is_some(),
+            SetDataType::GlitchCnt => f.glitch_cnt,
+            SetDataType::GlitchRate => x.glitch_rate_ms.is_some(),
+        }
+    }
+
+    /// Whether the index of an array data type is in range; the scalars always are.
+    fn set_table_index_in_range(table: &alcyon_stick_table::table::StickTable, dt: SetDataType) -> bool {
+        let x = &table.config().extra;
+        match dt {
+            SetDataType::Gpt(i) => i < x.gpt_n,
+            SetDataType::Gpc(i) => i < x.gpc_n,
+            SetDataType::GpcRate(i) => i < x.gpc_rate_n,
+            _ => true,
+        }
+    }
+
+    /// Stores the value of the data type `dt` into the entry `e`, casting it as `HAProxy` does
+    /// for the type's standard type: unsigned types are truncated to 32 bits, unsigned long
+    /// long ones are not, and frequency counters have their current count set and their previous
+    /// count cleared.
+    fn set_table_store(e: &mut alcyon_stick_table::entry::StickEntryData, dt: SetDataType, value: i64) {
+        let u32 = value as u32;
+        match dt {
+            SetDataType::ServerId => e.server_id = Some(u32),
+            SetDataType::Gpt0 => e.gpt0 = u32,
+            SetDataType::Gpc0 => e.gpc0 = u32 as u64,
+            SetDataType::Gpc1 => e.gpc1 = u32 as u64,
+            SetDataType::Gpt(i) => e.gpt[i] = u32,
+            SetDataType::Gpc(i) => e.gpc[i] = u32 as u64,
+            SetDataType::ConnCnt => e.conn_cnt = u32 as u64,
+            SetDataType::ConnCur => e.conn_cur = u32,
+            SetDataType::SessCnt => e.sess_cnt = u32 as u64,
+            SetDataType::HttpReqCnt => e.http_req_cnt = u32 as u64,
+            SetDataType::HttpErrCnt => e.http_err_cnt = u32 as u64,
+            SetDataType::BytesInCnt => e.bytes_in_cnt = value as u64,
+            SetDataType::BytesOutCnt => e.bytes_out_cnt = value as u64,
+            SetDataType::HttpFailCnt => e.http_fail_cnt = u32 as u64,
+            SetDataType::GlitchCnt => e.glitch_cnt = u32 as u64,
+            SetDataType::Gpc0Rate => if let Some(r) = e.gpc0_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::Gpc1Rate => if let Some(r) = e.gpc1_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::ConnRate => if let Some(r) = e.conn_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::SessRate => if let Some(r) = e.sess_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::HttpReqRate => if let Some(r) = e.http_req_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::HttpErrRate => if let Some(r) = e.http_err_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::BytesInRate => if let Some(r) = e.bytes_in_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::BytesOutRate => if let Some(r) = e.bytes_out_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::HttpFailRate => if let Some(r) = e.http_fail_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::GlitchRate => if let Some(r) = e.glitch_rate.as_mut() { r.set_value(value as u64) },
+            SetDataType::GpcRate(i) => if let Some(r) = e.gpc_rate.get_mut(i) { r.set_value(value as u64) },
+        }
+    }
+
+    /// Parses the name after `data.` into a data type, and its index for the array types
+    /// (`gpt`, `gpc`, `gpc_rate`); `None` where the name is not a known data type.
+    fn parse_set_data_type(name: &str) -> Option<SetDataType> {
+        if let Some((prefix, rest)) = name.split_once('[') {
+            let idx = rest.strip_suffix(']').and_then(|r| r.parse::<usize>().ok())?;
+            return match prefix {
+                "gpt" => Some(SetDataType::Gpt(idx)),
+                "gpc" => Some(SetDataType::Gpc(idx)),
+                "gpc_rate" => Some(SetDataType::GpcRate(idx)),
+                _ => None,
+            };
+        }
+        match name {
+            "server_id" => Some(SetDataType::ServerId),
+            "gpt0" => Some(SetDataType::Gpt0),
+            "gpc0" => Some(SetDataType::Gpc0),
+            "gpc1" => Some(SetDataType::Gpc1),
+            "gpc0_rate" => Some(SetDataType::Gpc0Rate),
+            "gpc1_rate" => Some(SetDataType::Gpc1Rate),
+            "conn_cnt" => Some(SetDataType::ConnCnt),
+            "conn_rate" => Some(SetDataType::ConnRate),
+            "conn_cur" => Some(SetDataType::ConnCur),
+            "sess_cnt" => Some(SetDataType::SessCnt),
+            "sess_rate" => Some(SetDataType::SessRate),
+            "http_req_cnt" => Some(SetDataType::HttpReqCnt),
+            "http_req_rate" => Some(SetDataType::HttpReqRate),
+            "http_err_cnt" => Some(SetDataType::HttpErrCnt),
+            "http_err_rate" => Some(SetDataType::HttpErrRate),
+            "bytes_in_cnt" => Some(SetDataType::BytesInCnt),
+            "bytes_in_rate" => Some(SetDataType::BytesInRate),
+            "bytes_out_cnt" => Some(SetDataType::BytesOutCnt),
+            "bytes_out_rate" => Some(SetDataType::BytesOutRate),
+            "http_fail_cnt" => Some(SetDataType::HttpFailCnt),
+            "http_fail_rate" => Some(SetDataType::HttpFailRate),
+            "glitch_cnt" => Some(SetDataType::GlitchCnt),
+            "glitch_rate" => Some(SetDataType::GlitchRate),
+            _ => None,
+        }
+    }
+
+    /// Parses a value as in `HAProxy`'s `strl2llrc`: an optional single `-`, then digits only,
+    /// range-checked against `i64`. `None` on any error.
+    fn parse_set_value(s: &str) -> Option<i64> {
+        let b = s.as_bytes();
+        if b.is_empty() {
+            return None;
+        }
+        let (neg, digits) = if b[0] == b'-' {
+            if b.len() == 1 {
+                return None;
+            }
+            (true, &b[1..])
+        } else {
+            (false, b)
+        };
+        let mut i: i128 = 0;
+        for &d in digits {
+            if d < b'0' || d > b'9' {
+                return None;
+            }
+            let j = i128::from(d - b'0');
+            if neg {
+                if i < i64::MIN as i128 / 10 {
+                    return None;
+                }
+                i = i * 10 - j;
+            } else {
+                if i > i64::MAX as i128 / 10 {
+                    return None;
+                }
+                i = i * 10 + j;
+            }
+        }
+        i.try_into().ok()
+    }
+
     /// Removes the unused entries of `table` that satisfy every filter; the lock is taken per
     /// batch, never across the whole table.
     fn clear_matching(table: &alcyon_stick_table::table::StickTable, filters: &[(String, &str, u64)]) {
@@ -1534,49 +3062,201 @@ impl CliApplet {
             None
         };
 
-        let mut filter_field = None;
-        let mut filter_op = None;
-        let mut filter_val = None;
+        // The action after the (optional) table name: `key`, `ptr`, a `data.<type>` filter, or
+        // nothing (a bare dump). `HAProxy`'s `cli_parse_table_req` dispatches on it.
+        let action = if parts.len() >= 4 { Some(parts[3]) } else { None };
 
-        if parts.len() >= 6 && parts[3].starts_with("data.") {
-            filter_field = parts[3].strip_prefix("data.");
-            let op = parts[4];
-            let allowed_ops = ["eq", "ne", "le", "ge", "lt", "gt"];
-            if !allowed_ops.contains(&op) {
-                self.out_buf.extend_from_slice(b"Filter entry #1: Require and operator among \"eq\", \"ne\", \"le\", \"ge\", \"lt\", \"gt\"\n");
-                if self.interactive {
-                    self.out_buf.extend_from_slice(b"\n> ");
-                } else {
-                    self.is_done = true;
-                }
+        // No name: `show table` dumps every table. `HAProxy` returns before dispatching on the
+        // action for the show action, so the (absent) action is ignored here.
+        let Some(table_name) = table_name else {
+            self.table_dump = Some(TableDump::new(None, Vec::new(), None, self.level >= CliLevel::Operator));
+            return;
+        };
+        // A named table must exist (T149); the table drives the key and filter checks below.
+        let table = match ctx.proxies.iter().find_map(|p| {
+            p.stick_table
+                .as_ref()
+                .filter(|t| t.config().name == table_name || p.name == table_name)
+                .map(|t| t.as_ref())
+        }) {
+            Some(t) => t,
+            None => {
+                self.finish_msg("No such table");
                 return;
             }
-            filter_op = Some(op);
-            if let Ok(v) = parts[5].parse::<u64>() {
-                filter_val = Some(v);
+        };
+
+        match action {
+            Some("key") => self.show_table_key(table, parts.get(4).map(|s| *s)),
+            Some("ptr") => self.show_table_ptr(parts.get(4).map(|s| *s)),
+            Some(a) if a.starts_with("data.") => {
+                // Up to four filters, each validated against the table (T6-T8).
+                let filters = match self.parse_table_filters(table, &parts) {
+                    Ok(f) => f,
+                    Err(msg) => {
+                        self.finish_msg(&msg);
+                        return;
+                    }
+                };
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), filters, None, self.level >= CliLevel::Operator));
+            }
+            Some(_) => {
+                self.finish_msg("Optional argument only supports \"data.<store_data_type>\" <operator> <value> or key <key> or ptr <ptr>");
+            }
+            None => {
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), None, self.level >= CliLevel::Operator));
             }
         }
+    }
 
-        let found = ctx
-            .proxies
-            .iter()
-            .any(|p| p.stick_table.as_ref().is_some_and(|t| table_name.is_none_or(|n| t.config().name == n || p.name == n)));
-        if table_name.is_some() && !found {
-            // An answer ends with an empty line (HAProxy); the prompt carries it.
-            self.finish_msg("No such table");
-            return;
+    /// The `key <key>` path (`table_process_entry_per_key`): a single entry, or an error. The
+    /// level check happens only for a found entry (`table_process_entry`), matching `HAProxy`.
+    fn show_table_key(
+        &mut self,
+        table: &alcyon_stick_table::table::StickTable,
+        key: Option<&str>,
+    ) {
+        // `key` with no value.
+        let key = match key {
+            Some(k) if !k.is_empty() => k,
+            _ => {
+                self.finish_msg("Key value expected");
+                return;
+            }
+        };
+        // `smp_to_stkey`: the key is cast to the table's type; a bad cast is "Invalid key", and
+        // binary tables cannot be looked up by key.
+        let key = match self.parse_show_key(table.config().key_type, key) {
+            Ok(k) => k,
+            Err(ShowKeyError::Binary) => {
+                self.finish_msg("Showing keys from tables of type other than ip, ipv6, string and integer is not supported");
+                return;
+            }
+            Err(ShowKeyError::Invalid) => {
+                self.finish_msg("Invalid key");
+                return;
+            }
+        };
+        match table.get_entry(&key) {
+            Ok(Some(_)) => {
+                // Only `operator` or higher may see an entry.
+                if self.level < CliLevel::Operator {
+                    self.finish_msg("Permission denied");
+                    return;
+                }
+                // One entry: the dump streams it with the `key` filter.
+                self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), Some(key), true));
+            }
+            Ok(None) | Err(_) => self.finish_msg(""),
         }
-        // The dump is written in chunks by `pump_table` (T250), not built here.
-        self.table_dump = Some(TableDump {
-            target: table_name.map(str::to_string),
-            filter: match (filter_field, filter_op, filter_val) {
-                (Some(f), Some(o), Some(v)) => Some((f.to_string(), o.to_string(), v)),
-                _ => None,
-            },
-            proxy: 0,
-            slot: 0,
-            header: false,
-        });
+    }
+
+    /// The `ptr <ptr>` path (`table_process_entry_per_ptr`): Alcyon does not expose raw C
+    /// pointers, so a syntactically valid `0x<hex>` always misses (like `clear table`/`set
+    /// table` today).
+    fn show_table_ptr(&mut self, ptr: Option<&str>) {
+        let ptr = match ptr {
+            Some(p) if p.starts_with("0x") => p,
+            _ => {
+                self.finish_msg("Pointer expected (0xffff notation)");
+                return;
+            }
+        };
+        if !ptr[2..].is_empty() && ptr[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.finish_msg("No entry can be found matching ptr.");
+        } else {
+            self.finish_msg("Malformed ptr.");
+        }
+    }
+
+    /// Parse and validate up to four `data.<type> <op> <value>` filters (
+    /// `table_prepare_data_request`); each error is returned for `finish_msg`.
+    fn parse_table_filters(
+        &self,
+        table: &alcyon_stick_table::table::StickTable,
+        parts: &[&str],
+    ) -> Result<Vec<(String, String, u64)>, String> {
+        const FILTER_LEN: usize = 4; // `STKTABLE_FILTER_LEN`
+        // The data types this table stores, computed once (`data_ofs` in `HAProxy`).
+        let stored: Vec<String> = table
+            .data_fields(&alcyon_stick_table::entry::StickEntryData::default())
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
+        let mut filters = Vec::new();
+        let mut i = 0usize;
+        // Parse up to four filters; the loop stops at the first missing filter position.
+        while i < FILTER_LEN && 3 + 3 * i < parts.len() {
+            let fi = 3 + 3 * i;
+            let name = parts[fi].strip_prefix("data.").ok_or_else(|| {
+                format!("Filter entry #{}: Unknown data type", i + 1)
+            })?;
+            // Unknown data type (`stktable_get_data_type_idx` returns -1).
+            if Self::parse_set_data_type(name).is_none() {
+                return Err(format!("Filter entry #{}: Unknown data type", i + 1));
+            }
+            // Not stored in this table (`data_ofs`).
+            if !stored.iter().any(|s| s.as_str() == name) {
+                return Err(format!("Filter entry #{}: Data type not stored in this table", i + 1));
+            }
+            let op = parts.get(fi + 1).copied().unwrap_or("");
+            let allowed_ops = ["eq", "ne", "le", "ge", "lt", "gt"];
+            if !allowed_ops.contains(&op) {
+                return Err(format!(
+                    "Filter entry #{}: Require and operator among \"eq\", \"ne\", \"le\", \"ge\", \"lt\", \"gt\"",
+                    i + 1
+                ));
+            }
+            let val = Self::parse_set_value(parts.get(fi + 2).copied().unwrap_or("")).ok_or_else(|| {
+                format!("Filter entry #{}: Require a valid integer value to compare against", i + 1)
+            })?;
+            filters.push((name.to_string(), op.to_string(), val as u64));
+            i += 1;
+        }
+        // An extra filter: `Detected extra data in filter, Nth word of input, after '<v>'`.
+        // The loop left `i` at the first un-parsed filter; a non-empty type there is extra data.
+        let fi = 3 + 3 * i;
+        if fi < parts.len() && !parts[fi].is_empty() {
+            let after = parts[2 + 3 * i];
+            return Err(format!(
+                "Detected extra data in filter, {}th word of input, after '{}'",
+                3 + 3 * i + 1, after
+            ));
+        }
+        Ok(filters)
+    }
+
+    /// Parse a `key` value into the table's key type, as `HAProxy`'s `smp_to_stkey` does: the
+    /// value is cast to the table's type, and a cast that fails (or a binary table) is
+    /// rejected. Returns [`ShowKeyError::Invalid`] on "Invalid key" and [`ShowKeyError::Binary`]
+    /// for binary tables.
+    fn parse_show_key(
+        &self,
+        key_type: alcyon_stick_table::table::KeyType,
+        key: &str,
+    ) -> Result<alcyon_stick_table::entry::StickKey, ShowKeyError> {
+        use alcyon_stick_table::entry::StickKey;
+        match key_type {
+            // `HAProxy`'s `smp_to_stkey` uses `inet_pton` per the table's type: the IPv4 table
+            // only accepts IPv4 literals, the IPv6 table only IPv6 literals.
+            alcyon_stick_table::table::KeyType::Ip => {
+                key.parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .map(|a| StickKey::Ip(a.into()))
+                    .ok_or(ShowKeyError::Invalid)
+            }
+            alcyon_stick_table::table::KeyType::Ipv6 => {
+                key.parse::<std::net::Ipv6Addr>()
+                    .ok()
+                    .map(|a| StickKey::Ip(a.into()))
+                    .ok_or(ShowKeyError::Invalid)
+            }
+            // `atoi` (`sample_convert` for the integer type): the leading integer, the rest of
+            // the string ignored (`"42xyz"` -> 42, `"abc"` -> 0); a negative one wraps.
+            alcyon_stick_table::table::KeyType::Integer => Ok(StickKey::Integer(atoi(key).cast_unsigned())),
+            alcyon_stick_table::table::KeyType::String => Ok(StickKey::String(key.to_string())),
+            alcyon_stick_table::table::KeyType::Binary => Err(ShowKeyError::Binary),
+        }
     }
 
     /// Writes the next chunk of a `show table` into `out_buf`, until about `budget` bytes are
@@ -1612,6 +3292,10 @@ impl CliApplet {
                     alcyon_stick_table::table::KeyType::Binary => "binary",
                 };
                 let _ = writeln!(out, "# table: {}, type: {}, size:{}, used:{}", cfg.name, key_type_str, cfg.max_size, table.len());
+                // A target table below `operator` level shows the header only.
+                if dump.target.is_some() && !dump.dump_entries {
+                    let _ = writeln!(out, "# contents not dumped due to insufficient privileges");
+                }
                 dump.header = true;
             }
             let (entries, next) = table.dump_from(dump.slot, 64);
@@ -1627,25 +3311,43 @@ impl CliApplet {
             }
             scanned += 64;
             for (k, v) in entries {
-                let fields = table.data_fields(&v);
-                if let Some((ff, fo, fv)) = dump.filter.as_ref().map(|(f, o, v)| (f.as_str(), o.as_str(), *v)) {
-                    // An entry of a table that does not store the type has no value
-                    // to compare: it is left out.
-                    let Some(field_val) = fields.iter().find(|(n, _, _)| n == ff).map(|(_, _, x)| *x) else {
-                        continue;
-                    };
-                    let keep = match fo {
-                        "eq" => field_val == fv,
-                        "ne" => field_val != fv,
-                        "le" => field_val <= fv,
-                        "ge" => field_val >= fv,
-                        "lt" => field_val < fv,
-                        "gt" => field_val > fv,
-                        _ => true,
-                    };
-                    if !keep {
+                // Entry lines are only shown at operator level or higher.
+                if !dump.dump_entries {
+                    continue;
+                }
+                // The `key` path shows a single entry; skip everything else.
+                if let Some(key) = dump.key.as_ref() {
+                    if *key != k {
                         continue;
                     }
+                }
+                // Every filter is ANDed. The field was validated against the table's stored
+                // fields at parse time, so it is present on every entry (mirrors HAProxy's
+                // `BUG_ON(!ptr)`).
+                let fields = table.data_fields(&v);
+                let mut keep = true;
+                for (ff, fo, fv) in &dump.filter {
+                    let field_val = fields
+                        .iter()
+                        .find(|(n, _, _)| n == ff)
+                        .map(|(_, _, x)| *x)
+                        .expect("filter field must be stored in the table; validated at parse time");
+                    let ok = match fo.as_str() {
+                        "eq" => field_val == *fv,
+                        "ne" => field_val != *fv,
+                        "le" => field_val <= *fv,
+                        "ge" => field_val >= *fv,
+                        "lt" => field_val < *fv,
+                        "gt" => field_val > *fv,
+                        _ => true,
+                    };
+                    if !ok {
+                        keep = false;
+                        break;
+                    }
+                }
+                if !keep {
+                    continue;
                 }
                 let key_str = match k {
                     alcyon_stick_table::entry::StickKey::Ip(ip) => ip.to_string(),
@@ -1901,6 +3603,79 @@ impl CliApplet {
         self.pending = Some(Pending::Quic(g, QuicShow { filter, acks, per_fe }));
     }
 
+    /// `show ssl cert` lists the certificate files a bind loaded (`# filename` plus one line
+    /// each, sorted); `show ssl cert <file>` prints the details of one. The certificate data
+    /// comes from the in-memory registry (`alcyon_tls::config::cert_file_certs`), populated at
+    /// load time, so nothing is re-read from the disk -- HAProxy shows what is loaded.
+    fn handle_show_ssl_cert(&mut self, target: &str) {
+        if target.is_empty() {
+            // The list: a `# filename` header, then one line per loaded file, sorted by path.
+            let names = alcyon_tls::config::cert_file_names();
+            let mut out = String::from("# filename\n");
+            for name in &names {
+                out.push_str(&name.to_string_lossy());
+                out.push('\n');
+            }
+            self.finish_raw(&out.trim_end_matches('\n'));
+            return;
+        }
+        // The details of one certificate file, matched against the name used in the config.
+        let path = std::path::Path::new(target);
+        let Some(certs) = alcyon_tls::config::cert_file_certs(path) else {
+            self.finish_err("Can't display the certificate: Not found or the certificate is a bundle!");
+            return;
+        };
+        let display = path.display().to_string();
+        let mut out = String::new();
+        out.push_str(&format!("Filename: {}\n", display));
+        out.push_str(&format!("Crt filename: {}\n", display));
+        out.push_str(&format!("Key filename: {}\n", display));
+        out.push_str(&format!("OCSP filename: {}\n", format!("{}.ocsp", display)));
+        out.push_str(&format!("SCTL filename: {}\n", format!("{}.sctl", display)));
+        out.push_str("Option: ocsp-update off\n");
+        out.push_str("Option: jwt off\n");
+        // The certificate is loaded and bound to a listener, and no transaction or `jwt`
+        // option is in effect: it is `Used` (see `show_cert_detail` in the HAProxy source).
+        out.push_str("Status: Used\n");
+        // `Chain Filename:` is printed before `Serial:`, only when an external issuer file
+        // (`issuers-chain-path`) supplied the chain.
+        if let Some(chain_path) = alcyon_tls::config::cert_file_chain_path(path) {
+            out.push_str(&format!("Chain Filename: {}\n", chain_path.display()));
+        }
+        for (idx, cert) in certs.iter().enumerate() {
+            if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
+                if idx == 0 {
+                    // The leaf certificate: the full detail, in HAProxy's order.
+                    out.push_str(&format!("Serial: {}\n", alcyon_tls::x509::serial_hex(c.serial)));
+                    if let Some(nb) = alcyon_tls::x509::asn1_time_text(c.not_before) {
+                        out.push_str(&format!("notBefore: {}\n", nb));
+                    }
+                    if let Some(na) = alcyon_tls::x509::asn1_time_text(c.not_after) {
+                        out.push_str(&format!("notAfter: {}\n", na));
+                    }
+                    out.push_str(&format!(
+                        "Subject Alternative Name: {}\n",
+                        alcyon_tls::x509::san_oneline(cert.as_ref()).unwrap_or_default()
+                    ));
+                    if let Some(alg) = alcyon_tls::x509::key_algo(cert.as_ref()) {
+                        out.push_str(&format!("Algorithm: {}\n", alg));
+                    }
+                    // The SHA-1 over the certificate's DER, upper-case hex (same helper as the serial).
+                    let fp = alcyon_sample::hash::sha1_digest(cert.as_ref());
+                    out.push_str(&format!("SHA1 FingerPrint: {}\n", alcyon_tls::x509::serial_hex(&fp)));
+                    out.push_str(&format!("Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                    out.push_str(&format!("Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                } else {
+                    // Chain: one `Chain Subject`/`Chain Issuer` pair per certificate after the leaf.
+                    out.push_str(&format!("Chain Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                    out.push_str(&format!("Chain Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                }
+            }
+        }
+        out.push_str("OCSP Response Key: ");
+        self.finish_raw(&out.trim_end_matches('\n'));
+    }
+
     /// One connection as `dump_quic_oneline` prints it: `%p[%02u]/%-.12s ` padded to 36
     /// columns, the state, `%9llu %6llu %6llu`, the two addresses `%15s:%-5s`, the CIDs. The
     /// columns Alcyon has no value for (bytes and packets in flight, both CIDs) print `-`.
@@ -1988,6 +3763,22 @@ impl CliApplet {
                 self.finish_msg(if by_id && !hit { "No such session (use 'show sess')." } else { "" });
                 true
             }
+            Pending::DynCookie { published } => {
+                if published.take().is_none() {
+                    self.pending = Some(Pending::DynCookie { published });
+                    return false;
+                }
+                self.finish_msg("");
+                true
+            }
+            Pending::FrontendControl(g) => {
+                let Some(_) = g.take() else {
+                    self.pending = Some(Pending::FrontendControl(g));
+                    return false;
+                };
+                self.finish_msg("");
+                true
+            }
             Pending::Quic(g, filter) => {
                 let Some(per_worker) = g.take() else {
                     self.pending = Some(Pending::Quic(g, filter));
@@ -2049,37 +3840,218 @@ impl CliApplet {
                     {
                         continue;
                     }
-                    let line = Self::sess_line(snap, &opts, ctx, now);
+                    let line = Self::sess_line(snap, &opts, ctx, now, self.anon_key);
                     self.out_buf.extend_from_slice(line.as_bytes());
                 }
                 self.finish_msg("");
                 true
             }
-            Pending::Retire { counts, be, srv, prev, mut guard } => {
-                let Some(counts) = counts.take() else {
-                    self.pending = Some(Pending::Retire { counts, be, srv, prev, guard });
+            Pending::PurgeAll { counts, published, be, srv, prev, mut guard, removed, scheduled, skipped, remaining } => {
+                if let Some(published) = published {
+                    if published.take().is_none() {
+                        self.pending = Some(Pending::PurgeAll { counts, published: Some(published), be, srv, prev, guard, removed, scheduled, skipped, remaining });
+                        return false;
+                    }
+                    guard.disarm();
+                    self.finish_msg(&format!("Servers backend iteration performed: {removed} removed, {scheduled} scheduled, {skipped} skipped."));
+                    return true;
+                }
+                let Some(held) = counts.take() else {
+                    self.pending = Some(Pending::PurgeAll { counts, published: None, be, srv, prev, guard, removed, scheduled, skipped, remaining });
                     return false;
                 };
-                let held: u64 = counts.iter().sum();
-                // The slot is still ours: nothing else could change it while `guard` was
-                // held, and only this command empties a slot.
-                let s = ctx.proxies[be].srv_set().at(srv).expect("the server waited for is still there");
+                let held: u64 = held.iter().sum();
                 if held == 0 {
-                    // The slot is empty from here on: `at`, `find`, `by_puid` and `live`
-                    // stop returning it, and every listing and lookup reads the name (rule 5:
-                    // this is the line where the delete reaches the data path). The state
-                    // stays `RETIRING` under the empty name, so a pick that still holds the
-                    // old index sees a state that is not `Up` (C1).
-                    s.rename("");
-                    ctx.proxies[be].srv_set().retr_remove(srv);
+                    if let Some(ci) = ctx.check_index.remove(be, srv, ctx.checks) {
+                        if let Some(c) = ctx.checks.get_mut(ci) {
+                            c.enabled = false;
+                            c.last_status_code = "RETIRED";
+                        }
+                        if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                            ops.push(PendingCheckOp::RetireCheck(ci));
+                        }
+                    } else {
+                        for (ci, c) in ctx.checks.iter_mut().enumerate() {
+                            if c.proxy() == be && c.server() == srv {
+                                c.enabled = false;
+                                c.last_status_code = "RETIRED";
+                                if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                                    ops.push(PendingCheckOp::RetireCheck(ci));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ai) = ctx.agent_index.remove(be, srv, ctx.agent_checks) {
+                        if let Some(a) = ctx.agent_checks.get_mut(ai) {
+                            a.enabled = false;
+                            a.last_status_code = "RETIRED";
+                        }
+                        if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                            ops.push(PendingCheckOp::RetireAgent(ai));
+                        }
+                    }
+                    let mut next_px = ctx.proxies[be].clone();
+                    if let Some(g) = next_px.ids.srv.server_guid(srv) {
+                        ctx.proxies
+                            .table()
+                            .guids()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(g);
+                    }
+                    next_px.srv_set_mut().remove(srv);
+                    let next = Arc::new(ctx.proxies.table().replace(be, next_px));
+                    // The context moves to the new table: the remaining servers are deleted
+                    // from it, and the test/worker sees the same state the workers will.
+                    *ctx.proxies = crate::engine::Proxies::from_table(Arc::clone(&next));
+                    let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+                    // The remaining idle servers are deleted one at a time, each with the same
+                    // retire flow; the reply is sent once the last one is gone.
+                    if remaining.is_empty() {
+                        self.pending = Some(Pending::PurgeAll { counts, published: Some(published), be, srv, prev, guard, removed, scheduled, skipped, remaining });
+                        return false;
+                    }
+                    let next_srv = remaining[0];
+                    let next_remaining = remaining[1..].to_vec();
+                    // The server is gone from the table; the remaining servers are in the same
+                    // backend, so their indices are still valid in the published table.
+                    let srv_now = ctx.proxies[be].srv_set().at(next_srv).expect("the remaining server is still there");
+                    let raw = srv_now.raw_status().unwrap_or(0);
+                    let prev = srv_now.swap_status(crate::check::RETIRING).unwrap_or(raw);
+                    guard.arm(ctx.proxies.arc(), be, Some(next_srv), prev);
+                    let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+                    ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
+                        be,
+                        srv: Some(next_srv),
+                        gather: std::sync::Arc::clone(&counts),
+                    });
+                    self.pending = Some(Pending::PurgeAll { counts, published: None, be, srv: next_srv, prev, guard, removed, scheduled, skipped, remaining: next_remaining });
+                    return false;
+                }
+                let s = ctx.proxies[be].srv_set().at(srv).expect("the server waited for is still there");
+                s.store_status(prev);
+                guard.disarm();
+                self.finish_msg("Server still has connections attached to it, cannot remove it.");
+                true
+            }
+            Pending::Retire { counts, published, be, srv, prev, mut guard } => {
+                if let Some(published) = published {
+                    if published.take().is_none() {
+                        self.pending = Some(Pending::Retire { counts, published: Some(published), be, srv, prev, guard });
+                        return false;
+                    }
+                    guard.disarm();
                     self.finish_msg("Server deleted.");
-                } else {
-                    // C4: the server is back exactly as it was before the door.
-                    s.store_status(prev);
-                    self.finish_msg("Server still has connections attached to it, cannot remove it.");
+                    return true;
+                }
+                let Some(held) = counts.take() else {
+                    self.pending = Some(Pending::Retire { counts, published: None, be, srv, prev, guard });
+                    return false;
+                };
+                let held: u64 = held.iter().sum();
+                if held == 0 {
+                    if let Some(ci) = ctx.check_index.remove(be, srv, ctx.checks) {
+                        if let Some(c) = ctx.checks.get_mut(ci) {
+                            c.enabled = false;
+                            c.last_status_code = "RETIRED";
+                        }
+                        if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                            ops.push(PendingCheckOp::RetireCheck(ci));
+                        }
+                    } else {
+                        for (ci, c) in ctx.checks.iter_mut().enumerate() {
+                            if c.proxy() == be && c.server() == srv {
+                                c.enabled = false;
+                                c.last_status_code = "RETIRED";
+                                if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                                    ops.push(PendingCheckOp::RetireCheck(ci));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ai) = ctx.agent_index.remove(be, srv, ctx.agent_checks) {
+                        if let Some(a) = ctx.agent_checks.get_mut(ai) {
+                            a.enabled = false;
+                            a.last_status_code = "RETIRED";
+                        }
+                        if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                            ops.push(PendingCheckOp::RetireAgent(ai));
+                        }
+                    }
+                    let mut next_px = ctx.proxies[be].clone();
+                    if let Some(g) = next_px.ids.srv.server_guid(srv) {
+                        ctx.proxies
+                            .table()
+                            .guids()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(g);
+                    }
+                    next_px.srv_set_mut().remove(srv);
+                    let next = Arc::new(ctx.proxies.table().replace(be, next_px));
+                    // Disarm before publish so a disconnect mid-publish does not restore `prev`;
+                    // `guard` stays held until the gather replies, keeping slots safe for P1 re-use.
+                    guard.disarm();
+                    let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+                    self.pending = Some(Pending::Retire { counts, published: Some(published), be, srv, prev, guard });
+                    return false;
+                }
+                // C4: the server is back exactly as it was before the door.
+                let s = ctx.proxies[be].srv_set().at(srv).expect("the server waited for is still there");
+                s.store_status(prev);
+                guard.disarm();
+                self.finish_msg("Server still has connections attached to it, cannot remove it.");
+                true
+            }
+            Pending::AddServer { published, mut guard, be, srv, resolved_check } => {
+                if published.take().is_none() {
+                    self.pending = Some(Pending::AddServer { published, guard, be, srv, resolved_check });
+                    return false;
+                }
+                if ctx.worker_id == 0 {
+                    if let Some(px) = ctx.proxies.get(be) {
+                        if let Some(check_cfg) = px.srv_set().check_config(srv).cloned() {
+                            let idx = crate::engine::spawn_dynamic_check(
+                                px,
+                                be,
+                                srv,
+                                check_cfg,
+                                resolved_check,
+                                ctx.checks,
+                                ctx.check_index,
+                                ctx.now,
+                            );
+                            if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                                ops.push(PendingCheckOp::SpawnCheck(idx));
+                            }
+                        }
+                        if let Some(agent_cfg) = px.server_agent_config(srv).filter(|a| a.enabled).cloned() {
+                            let idx = crate::engine::spawn_dynamic_agent(
+                                px,
+                                be,
+                                srv,
+                                agent_cfg,
+                                ctx.agent_checks,
+                                ctx.agent_index,
+                                ctx.now,
+                            );
+                            if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                                ops.push(PendingCheckOp::SpawnAgent(idx));
+                            }
+                        }
+                    }
                 }
                 guard.disarm();
-                // `guard` is dropped here, releasing the change guard.
+                self.finish_msg("New server registered.");
+                true
+            }
+            Pending::AddBackend { published, mut guard, notice } => {
+                if published.take().is_none() {
+                    self.pending = Some(Pending::AddBackend { published, guard, notice });
+                    return false;
+                }
+                guard.disarm();
+                self.finish_msg(&notice);
                 true
             }
             Pending::DelBackend { counts, published, be, guard } => self.resume_del_backend(counts, published, be, guard, ctx),
@@ -2089,31 +4061,80 @@ impl CliApplet {
                 self.execute_command(&cmd, ctx);
                 self.pending.is_none()
             }
+            Pending::WaitFor { start, deadline, next, msg, condition } => {
+                // The client shut its side while the wait was parked: HAProxy's `Interrupted.`
+                // with the last check's reason.
+                if self.read_shut {
+                    self.finish_err(&format!("Interrupted. {}", msg));
+                    return true;
+                }
+                match self.wait_check(ctx, &condition) {
+                    WaitResult::Done => {
+                        self.finish_msg("Done.");
+                        true
+                    }
+                    WaitResult::Fail(msg) => {
+                        self.finish_err(&format!("Failed. {}", msg));
+                        true
+                    }
+                    WaitResult::Wait(msg) => {
+                        // The condition still holds. Once the deadline is reached a bare
+                        // `wait <duration>` succeeds, a condition that never became true does
+                        // not; before it, the next check is due on the backoff. A wake before
+                        // `next` (the client's data) keeps the check already due.
+                        if deadline.is_expired(ctx.now) {
+                            if matches!(condition, WaitCondition::None) {
+                                self.finish_msg("Done.");
+                            } else {
+                                self.finish_err(&format!("Wait delay expired. {}", msg));
+                            }
+                            true
+                        } else {
+                            let next = if next.is_expired(ctx.now) { wait_next(start, deadline, ctx.now) } else { next };
+                            self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition });
+                            false
+                        }
+                    }
+                }
+            }
         }
     }
 
     /// One stream as HAProxy's `show sess` prints it. The fields Alcyon has no value for --
     /// `ts`, `epoch`, `calls`, `rate`, `cpu`, `lat`, the channel and stream-connector flag
     /// words and analysers, `ax`, the server side's `wex` -- are printed in their place with a neutral value.
-    fn sess_line(s: &SessSnap, opts: &SessOpts, ctx: &AppletContext, now: Instant) -> String {
-        let name = |i: Option<usize>, none: &str| {
-            i.and_then(|i| ctx.proxies.get(i)).map_or_else(|| none.to_string(), |p| p.name.clone())
+    fn sess_line(s: &SessSnap, opts: &SessOpts, ctx: &AppletContext, now: Instant, anon_key: u32) -> String {
+        // A name that resolves is hashed under `set anon`; the placeholder for a missing one
+        // (`<NONE>`, `<none>`) never is.
+        let anon = |n: Option<&str>, none: &str| match n {
+            Some(n) if anon_key != 0 => hash_anon(anon_key, n),
+            n => n.unwrap_or(none).to_string(),
         };
-        let srv = s
-            .srv
-            .and_then(|sv| s.be.and_then(|b| ctx.proxies.get(b)).and_then(|p| p.srv_set().at(sv)))
-            .map_or("<none>", |s| s.name());
-        let src = s.src.map_or_else(|| format!("unix:{}", s.so_id.max(1)), |a| a.to_string());
+        let name = |i: Option<usize>, none: &str| anon(i.and_then(|i| ctx.proxies.get(i)).map(|p| p.name.as_str()), none);
+        let srv = anon(
+            s.srv.and_then(|sv| s.be.and_then(|b| ctx.proxies.get(b)).and_then(|p| p.srv_set().at(sv))).map(|s| s.name()),
+            "<none>",
+        );
+        // `addr_to_str` (src/tools.c): the address text, no brackets for IPv6, hashed with the
+        // CLI's key; the port is printed in clear.
+        let src = s.src.map_or_else(|| format!("unix:{}", s.so_id.max(1)), |a| {
+            let addr = a.ip().to_string();
+            let addr = if anon_key != 0 { hash_anon(anon_key, &addr) } else { addr };
+            format!("{addr}:{}", a.port())
+        });
         let age = i64::try_from(now.saturating_duration_since(s.since).as_secs()).unwrap_or(i64::MAX);
         let scb_state = if s.srv_fd >= 0 || s.fe.is_none() { 8 } else { 0 };
+        // The CLI's own stream has no frontend: HAProxy names it after its `GLOBAL` proxy, hashed too.
+        let fe = anon(Some(s.fe.and_then(|i| ctx.proxies.get(i)).map_or("GLOBAL", |p| p.name.as_str())), "");
+        let be = name(s.be, "<NONE>");
         let mut l = format!(
             "0x{:x}: proto={} src={src} fe={} be={} srv={srv} ts=00 epoch=0 age={} calls=0 rate=0 cpu=0 lat=0 \
              rq[f=000000h,i={},an=00h,ax=] rp[f=000000h,i={},an=00h,ax=] \
              scf=[8,0h,fd=1/{},rex={},wex={}] scb=[{scb_state},0h,fd=1/{},rex={},wex=] exp={} rc={} c_exp={}",
             s.id,
             s.proto,
-            name(s.fe, "GLOBAL"),
-            name(s.be, "<NONE>"),
+            fe,
+            be,
             crate::mailbox::human_time(age),
             s.req_in,
             s.rep_in,
@@ -2145,7 +4166,7 @@ impl CliApplet {
             let rest = rest["server".len()..].trim();
             let rest = rest.strip_suffix(" force").unwrap_or(rest).trim();
             let Some((px_name, sv_name)) = rest.split_once('/') else {
-                self.finish_msg("Require 'backend/server'.");
+                self.finish_err("Require 'backend/server'.");
                 return;
             };
             let mut found_px = false;
@@ -2160,12 +4181,12 @@ impl CliApplet {
                 }
             }
             if !found_px {
-                self.finish_msg("No such backend.");
+                self.finish_err("No such backend.");
             } else if let Some((p_idx, s_idx)) = found {
                 crate::engine::clear_server_counters(&ctx.proxies[p_idx], s_idx);
                 self.finish_msg("Server counters cleared.");
             } else {
-                self.finish_msg("No such server.");
+                self.finish_err("No such server.");
             }
             return;
         } else if first == Some("all") {
@@ -2183,58 +4204,117 @@ impl CliApplet {
         }
     }
 
-    fn handle_enable_health(&mut self, target: &str, ctx: &mut AppletContext) {
-        let (px_name, sv_name) = match target.split_once('/') {
-            Some(pair) => pair,
-            None => ("", target),
+    fn handle_set_agent_enabled(&mut self, target: &str, enabled: bool, ctx: &mut AppletContext) {
+        let Some((px_name, sv_name)) = target.split_once('/').filter(|(p, s)| !p.is_empty() && !s.is_empty()) else {
+            self.finish_msg("Require 'backend/server'.");
+            return;
         };
-        let found_px = px_name.is_empty() || ctx.proxies.iter().any(|p| p.name == px_name);
-        if !found_px {
-            self.out_buf.extend_from_slice(b"No such backend.\n\n");
-        } else if px_name.is_empty()
-            || !crate::engine::set_health_check_enabled(
-                ctx.checks,
-                ctx.proxies,
-                px_name,
-                sv_name,
-                true,
-                ctx.now,
-            )
-        {
-            self.out_buf.extend_from_slice(b"No such server.\n\n");
+        let Some((p_idx, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == px_name) else {
+            self.finish_msg("No such backend.");
+            return;
+        };
+        let Some(sv) = px.srv_set().find(sv_name) else {
+            self.finish_msg("No such server.");
+            return;
+        };
+        let s_idx = sv.index();
+        if !px.server_agent_config(s_idx).is_some_and(|a| a.enabled) {
+            if enabled {
+                self.finish_msg("Agent was not configured on this server, cannot enable.");
+            } else {
+                self.finish_msg("");
+            }
+            return;
         }
-        if self.interactive {
-            self.out_buf.extend_from_slice(b"\n> ");
-        } else {
-            self.is_done = true;
+        if let Some(idx) = ctx.agent_index.get(p_idx, s_idx, ctx.agent_checks) {
+            if let Some(agent) = ctx.agent_checks.get_mut(idx) {
+                agent.enabled = enabled;
+                if enabled {
+                    agent.next_check = ctx.now;
+                    if let Some(tu) = ctx.timer_updates.as_deref_mut() {
+                        tu.push((agent.task, ctx.now));
+                    }
+                }
+                crate::track::publish_agent_view(px, agent);
+            }
         }
+        self.finish_msg("");
+    }
+
+    fn handle_enable_health(&mut self, target: &str, ctx: &mut AppletContext) {
+        self.handle_set_health_enabled(target, true, ctx);
     }
 
     fn handle_disable_health(&mut self, target: &str, ctx: &mut AppletContext) {
+        self.handle_set_health_enabled(target, false, ctx);
+    }
+
+    fn handle_set_health_enabled(&mut self, target: &str, enabled: bool, ctx: &mut AppletContext) {
         let (px_name, sv_name) = match target.split_once('/') {
             Some(pair) => pair,
             None => ("", target),
         };
         let found_px = px_name.is_empty() || ctx.proxies.iter().any(|p| p.name == px_name);
         if !found_px {
-            self.out_buf.extend_from_slice(b"No such backend.\n\n");
-        } else if px_name.is_empty()
+            self.finish_msg("No such backend.");
+            return;
+        }
+        if px_name.is_empty()
             || !crate::engine::set_health_check_enabled(
                 ctx.checks,
                 ctx.proxies,
                 px_name,
                 sv_name,
-                false,
+                enabled,
                 ctx.now,
             )
         {
-            self.out_buf.extend_from_slice(b"No such server.\n\n");
+            self.finish_msg("No such server.");
+            return;
         }
-        if self.interactive {
-            self.out_buf.extend_from_slice(b"\n> ");
-        } else {
-            self.is_done = true;
+        if enabled {
+            if let Some((p_idx, s_idx)) = ctx
+                .proxies
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.name == px_name)
+                .and_then(|(pi, p)| p.srv_set().find(sv_name).map(|sv| (pi, sv.index())))
+            {
+                if let Some(check) = ctx
+                    .check_index
+                    .get(p_idx, s_idx, ctx.checks)
+                    .and_then(|ci| ctx.checks.get(ci))
+                {
+                    if check.task != TaskRef::NONE {
+                        if let Some(tu) = ctx.timer_updates.as_deref_mut() {
+                            tu.push((check.task, ctx.now));
+                        }
+                    }
+                }
+            }
         }
+        self.finish_msg("");
+    }
+
+    /// `set severity-output <fmt>` (`cli_parse_set_severity_output`, src/cli.c): whether this
+    /// session prefixes the feedback of its commands with the syslog severity. A missing or
+    /// invalid `<fmt>` leaves the setting unchanged and answers with an error.
+    fn handle_set_severity_output(&mut self, cmd: &str) {
+        let Some(fmt) = cmd.split_whitespace().nth(2) else {
+            self.finish_err("one of 'none', 'number', 'string' is a required argument");
+            return;
+        };
+        match fmt {
+            "none" => self.severity_output = None,
+            "number" => self.severity_output = Some(SeverityOutput::Number),
+            "string" => self.severity_output = Some(SeverityOutput::String),
+            _ => {
+                self.finish_err("one of 'none', 'number', 'string' is a required argument");
+                return;
+            }
+        }
+        // A successful command has no feedback message: just the command separator.
+        self.finish_msg("");
     }
 
     fn handle_set_maxconn(&mut self, rest: &str, ctx: &mut AppletContext) {
@@ -2251,22 +4331,22 @@ impl CliApplet {
                             sv = Some(ctx.proxies[p_idx].srv_set().at(s_idx).expect("server of find_server").name().to_string());
                         }
                         Err(msg) => {
-                            self.finish_msg(msg);
+                            self.finish_err(msg);
                             return;
                         }
                     }
                 } else if ctx.proxies.iter().any(|p| p.name == target) {
                     px_name = target.to_string();
                 } else {
-                    self.finish_msg(if kind == "frontend" { "No such frontend." } else { "No such backend." });
+                    self.finish_err(if kind == "frontend" { "No such frontend." } else { "No such backend." });
                     return;
                 }
                 let Some(val_s) = parts.get(2).copied() else {
-                    self.finish_msg("Require <maxconn>.");
+                    self.finish_err("Require <maxconn>.");
                     return;
                 };
                 let Ok(val) = val_s.parse::<u32>() else {
-                    self.finish_msg("maxconn string empty or preceded by garbage");
+                    self.finish_err("maxconn string empty or preceded by garbage");
                     return;
                 };
                 // `server_maxconn` and `Proxy::maxconn` are what admission reads.
@@ -2276,18 +4356,101 @@ impl CliApplet {
             // `global.maxconn`, enforced by `globalconn` (listeners stop accepting at it).
             Some("global") => {
                 let Some(v) = parts.get(1) else {
-                    self.finish_msg("Expects an integer value.");
+                    self.finish_err("Expects an integer value.");
                     return;
                 };
                 // `atoi`: digits after an optional sign, anything else counts as 0.
                 let v = crate::applet::atoi(v);
                 match crate::globalconn::set(v) {
                     Ok(()) => self.finish_msg(""),
-                    Err(msg) => self.finish_msg(msg),
+                    Err(msg) => self.finish_err(msg),
                 }
             }
             _ => self.finish_msg("No such target or invalid maxconn."),
         }
+    }
+
+    /// `disable frontend <name>`, `enable frontend <name>` and `shutdown frontend <name>`
+    /// (`cli_parse_disable_frontend`, `cli_parse_enable_frontend` and
+    /// `cli_parse_shutdown_frontend` in `src/proxy.c`): pause, resume, or permanently stop a
+    /// frontend's (a `listen` counts) listeners, reflected as `PAUSED`, `OPEN`, `STOP` in
+    /// `show stat`. Admin-only, enforced by the dispatch; `GLOBAL` and pure backends are not
+    /// frontends.
+    fn handle_frontend_control(&mut self, cmd: &str, ctx: &mut AppletContext) {
+        let (verb, rest) = if cmd.starts_with("disable frontend") {
+            ("disable", &cmd["disable frontend".len()..])
+        } else if cmd.starts_with("enable frontend") {
+            ("enable", &cmd["enable frontend".len()..])
+        } else {
+            ("shutdown", &cmd["shutdown frontend".len()..])
+        };
+        // `cli_find_frontend`: a missing `<name>` is its own error, before the lookup.
+        let name = rest.trim();
+        if name.is_empty() {
+            return self.finish_err("A frontend name is expected.");
+        }
+        // Only frontends and `listen`s: `GLOBAL` and pure backends are not frontends.
+        let Some(p_idx) = ctx.proxies.iter().position(|p| p.has_frontend && p.name == name) else {
+            return self.finish_err("No such frontend.");
+        };
+        let state = ctx.proxies[p_idx].frontend_state.state();
+        // `shutdown` is not blocked by the current state: it only reports when already stopped.
+        if verb == "shutdown" {
+            if state == crate::engine::FrontendState::STOPPED {
+                self.finish_notice("Frontend was already shut down.");
+                return;
+            }
+            self.frontend_stop(p_idx, ctx);
+            return;
+        }
+        if verb == "disable" {
+            if state == crate::engine::FrontendState::STOPPED {
+                self.finish_notice("Frontend was previously shut down, cannot disable.");
+                return;
+            }
+            if state == crate::engine::FrontendState::PAUSED {
+                self.finish_notice("All sockets are already disabled.");
+                return;
+            }
+            // OPEN
+            self.frontend_pause(p_idx, ctx);
+            return;
+        }
+        // `enable`
+        if state == crate::engine::FrontendState::STOPPED {
+            self.finish_err("Frontend was previously shut down, cannot enable.");
+            return;
+        }
+        if state == crate::engine::FrontendState::PAUSED {
+            self.frontend_resume(p_idx, ctx);
+            return;
+        }
+        // OPEN
+        self.finish_notice("All sockets are already enabled.");
+    }
+
+    /// `disable frontend`: mark the proxy paused and ask every worker to pause its listeners.
+    fn frontend_pause(&mut self, p_idx: usize, ctx: &mut AppletContext) {
+        ctx.proxies[p_idx].frontend_state.set(crate::engine::FrontendState::PAUSED);
+        let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::PauseFrontend(p_idx, Arc::clone(&g)));
+        self.pending = Some(Pending::FrontendControl(Arc::clone(&g)));
+    }
+
+    /// `enable frontend`: mark the proxy open and ask every worker to resume its listeners.
+    fn frontend_resume(&mut self, p_idx: usize, ctx: &mut AppletContext) {
+        ctx.proxies[p_idx].frontend_state.set(crate::engine::FrontendState::OPEN);
+        let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::ResumeFrontend(p_idx, Arc::clone(&g)));
+        self.pending = Some(Pending::FrontendControl(Arc::clone(&g)));
+    }
+
+    /// `shutdown frontend`: mark the proxy stopped and ask every worker to stop its listeners.
+    fn frontend_stop(&mut self, p_idx: usize, ctx: &mut AppletContext) {
+        ctx.proxies[p_idx].frontend_state.set(crate::engine::FrontendState::STOPPED);
+        let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::StopFrontend(p_idx, Arc::clone(&g)));
+        self.pending = Some(Pending::FrontendControl(Arc::clone(&g)));
     }
 
     fn handle_enable_server(&mut self, target: &str, ctx: &mut AppletContext) {
@@ -2395,17 +4558,84 @@ impl CliApplet {
         }
     }
 
-    fn finish_msg(&mut self, msg: &str) {
-        if !msg.is_empty() {
-            self.out_buf.extend_from_slice(msg.as_bytes());
+    /// The severity tag for a feedback message under this session's `severity-output` format
+    /// (`cli_output_msg`, src/cli.c): `[<number>]: ` or `[<name>]: ` for the message's level,
+    /// or nothing when the format is not armed. Precomputed, allocation-free.
+    const NUMBER_TAGS: [&'static str; 8] = [
+        "[0]: ", "[1]: ", "[2]: ", "[3]: ", "[4]: ", "[5]: ", "[6]: ", "[7]: ",
+    ];
+    const STRING_TAGS: [&'static str; 8] = [
+        "[emerg]: ", "[alert]: ", "[crit]: ", "[err]: ", "[warning]: ", "[notice]: ", "[info]: ", "[debug]: ",
+    ];
+
+    /// Prepends the message's syslog severity to it when the session's `severity-output` format
+    /// is armed, then appends the message with exactly one trailing newline (its own trailing
+    /// newlines are stripped first, as in `cli_output_msg`). An empty message is skipped, so a
+    /// successful command with no feedback emits no tag.
+    fn output_msg(&mut self, msg: &str, severity: LogLevel) {
+        if msg.is_empty() {
+            return;
+        }
+        self.out_buf.extend_from_slice(self.severity_tag(severity).as_bytes());
+        if let Some(end) = msg.as_bytes().iter().rposition(|&b| b != b'\n').map(|i| i + 1) {
+            self.out_buf.extend_from_slice(&msg.as_bytes()[..end]);
             self.out_buf.push(b'\n');
         }
+    }
+
+    /// Close the command's output: the interactive prompt, or the end of the connection.
+    /// A command that is not the last on its line (a `;`-chained command) only closes its
+    /// own output; the connection closes when the last command of the line does.
+    fn close_command(&mut self) {
         if self.interactive {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
             self.out_buf.push(b'\n');
-            self.is_done = true;
+            if self.chain_left <= 1 {
+                self.is_done = true;
+            }
         }
+    }
+
+    /// The tag `set severity-output` puts before a feedback message of this severity, or
+    /// `""` when the session has no format.
+    fn severity_tag(&self, severity: LogLevel) -> &'static str {
+        let code = crate::syslog::level_code(severity) as usize;
+        match self.severity_output {
+            None => "",
+            Some(SeverityOutput::Number) => Self::NUMBER_TAGS[code],
+            Some(SeverityOutput::String) => Self::STRING_TAGS[code],
+        }
+    }
+
+    /// A status reply (e.g. `show version`, `show cli level`): the message with the
+    /// connection's severity tag when armed.
+    fn finish_msg(&mut self, msg: &str) {
+        self.output_msg(msg, LogLevel::Info);
+        self.close_command();
+    }
+
+    /// A notice (`cli_msg(appctx, LOG_NOTICE, ...)`, e.g. `All sockets are already
+    /// disabled.`): the message with the connection's severity tag when armed.
+    fn finish_notice(&mut self, msg: &str) {
+        self.output_msg(msg, LogLevel::Notice);
+        self.close_command();
+    }
+
+    /// An error reply (e.g. `No such frontend.`, `Permission denied`): the message with the
+    /// connection's severity tag when armed.
+    fn finish_err(&mut self, msg: &str) {
+        self.output_msg(msg, LogLevel::Err);
+        self.close_command();
+    }
+
+    /// A raw data reply (tables, dumps, `get weight`): no severity tag, whatever the format.
+    fn finish_raw(&mut self, msg: &str) {
+        if let Some(end) = msg.as_bytes().iter().rposition(|&b| b != b'\n').map(|i| i + 1) {
+            self.out_buf.extend_from_slice(&msg.as_bytes()[..end]);
+            self.out_buf.push(b'\n');
+        }
+        self.close_command();
     }
 
     /// Resolves `<backend>/<server>` to its indices, or the message HAProxy answers.
@@ -2457,7 +4687,7 @@ impl CliApplet {
 
     fn apply_weight(&mut self, ctx: &mut AppletContext, loc: (usize, usize), arg: Option<&str>) {
         let Some(arg) = arg else {
-            self.finish_msg("Require <weight> or <weight%>.");
+            self.finish_err("Require <weight> or <weight%>.");
             return;
         };
         let (p_idx, s_idx) = loc;
@@ -2468,7 +4698,7 @@ impl CliApplet {
                 ctx.proxies[p_idx].set_weight(s_idx, w);
                 self.finish_msg("");
             }
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
         }
     }
 
@@ -2482,7 +4712,8 @@ impl CliApplet {
         let loc = match Self::find_server(target, ctx) {
             Ok(l) => l,
             Err(msg) => {
-                self.finish_msg(msg);
+                // `cli_parse_set_server`: a missing backend is an error, not an info message.
+                self.finish_err(msg);
                 return;
             }
         };
@@ -2578,6 +4809,11 @@ impl CliApplet {
                 if let Some(check) = ctx.checks.iter_mut().find(|c| c.proxy() == p_idx && c.server() == s_idx) {
                     check.addr = new;
                 }
+                // `set server addr` changes the address the consistent-hash ring keys off
+                // (`hash-key addr`/`addr-port`): HAProxy rebuilds it via the balancer's
+                // `update_server_eweight` op, so bump the generation to keep the ring in
+                // step (recomputed from the new address on the next pick).
+                ctx.proxies[p_idx].chash.changed();
                 self.finish_msg(&msg);
             }
             Some("fqdn") => {
@@ -2671,9 +4907,9 @@ impl CliApplet {
                 let px = &ctx.proxies[p_idx];
                 let w = px.srv_set().at(s_idx).and_then(|s| s.weight()).unwrap_or(1);
                 let iw = px.initial_weight(s_idx);
-                self.finish_msg(&format!("{w} (initial {iw})"));
+                self.finish_raw(&format!("{w} (initial {iw})"));
             }
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
         }
     }
 
@@ -2681,43 +4917,70 @@ impl CliApplet {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         match Self::find_server(parts.first().copied().unwrap_or(""), ctx) {
             Ok(loc) => self.apply_weight(ctx, loc, parts.get(1).copied()),
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
         }
     }
 
-    fn handle_help(&mut self) {
-        let help = "Available commands:\n\
-                      help                                       : Show this help message\n\
-                      prompt                                     : Switch session to interactive prompt mode\n\
-                      quit                                       : Disconnect CLI session\n\
-                      set timeout cli <sec>                      : Set CLI session idle timeout\n\
-                      show events [-0rsn] [<sink>]               : List the event sinks, or dump a ring\n\
-                      show info                                  : Dump system statistics\n\
-                      show pools                                 : Report information about the memory pools usage\n\
-                      show quic [help|<format>] [<filter>]       : Dump information about QUIC connections\n\
-                      show schema json                        : report schema used for stats\n\
-                      show sess [help|<id>|all] [opts...]     : report the list of current streams or dump this exact stream\n\
-                      show stat [<iid> <type> <sid>]             : Dump CSV proxies and servers statistics\n\
-                      show table [<name>]                        : Dump stick table contents\n\
-                      shutdown sessions server <backend>/<server>: Terminate active sessions on server\n\
-                      shutdown sessions backend <backend>        : Terminate active sessions on backend\n\
-                      shutdown session [id]                   : kill a specific session\n\
-                      clear counters [all|server <bk>/<sv> [force]]: Clear accumulated statistics counters (all, or one server's)\n\
-                      enable health <backend>/<server>           : Resume active health check\n\
-                      disable health <backend>/<server>          : Pause active health check\n\
-                      enable server <backend>/<server>           : Resume traffic to server\n\
-                      disable server <backend>/<server>          : Put server in maintenance mode\n\
-                      set server <backend>/<server> state ...    : Set server state (ready, maint, drain)\n\
-                      set server <backend>/<server> maxconn <n>  : Set server maxconn\n\
-                      set maxconn server <backend>/<server> <n>  : Set server maxconn\n\
-                      set maxconn global <value>                : Set the process maxconn\n\
-                      set maxconn frontend <frontend> <n>        : Set frontend maxconn\n\
-                      set maxconn backend <backend> <n>          : Set backend maxconn\n\
-                      set weight <backend>/<server> <weight>     : Set server weight\n";
-        self.out_buf.extend_from_slice(help.as_bytes());
+    /// `set dynamic-cookie-key backend <bk> <key>` (`cli_parse_set_dyncookie_key_backend`,
+    /// `src/proxy.c`): the secret the dynamic cookie values are computed from. Empty answer.
+    fn handle_set_dynamic_cookie_key(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        // The dispatch required the `backend` word, so `parts[0]` is it.
+        let Some(bk) = parts.get(1).copied() else {
+            self.finish_err("A backend name is expected.");
+            return;
+        };
+        let Some((px, _)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == bk) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        let Some(key) = parts.get(2).copied() else {
+            self.finish_err("String value expected.");
+            return;
+        };
+        let mut next_px = ctx.proxies[px].clone();
+        next_px.set_dynamic_cookie_key(Some(key));
+        let next = Arc::new(ctx.proxies.table().replace(px, next_px));
+        let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        self.pending = Some(Pending::DynCookie { published });
+    }
+
+    /// `enable dynamic-cookie backend <bk>` / `disable dynamic-cookie backend <bk>`
+    /// (`cli_parse_enable_dyncookie_backend` / `cli_parse_disable_dyncookie_backend`,
+    /// `src/proxy.c`): turn the dynamic cookie on or off, recomputing every server's value.
+    /// Empty answer.
+    fn handle_dynamic_cookie_toggle(&mut self, rest: &str, enable: bool, ctx: &mut AppletContext) {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        // The dispatch required the `backend` word, so `parts[0]` is it.
+        let Some(bk) = parts.get(1).copied() else {
+            self.finish_err("A backend name is expected.");
+            return;
+        };
+        let Some((px, _)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == bk) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        let mut next_px = ctx.proxies[px].clone();
+        next_px.set_dynamic_cookie_enabled(enable);
+        let next = Arc::new(ctx.proxies.table().replace(px, next_px));
+        let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        self.pending = Some(Pending::DynCookie { published });
+    }
+
+    fn handle_help(&mut self, cmd: &str) {
+        // `help` and `help <words>` (src/cli.c `cli_parse_simple` / `cli_gen_usage_msg`):
+        // the oracle's usage list for the current level, sorted, plus the `help`/`prompt`/`quit`
+        // tail. The words after `help` pick the prefix matches or the nearest ones.
+        let words = cli_words(cmd.strip_prefix("help").unwrap_or(cmd));
+        let msg = crate::cli_unknown::help_answer(&words);
+        // `cli_parse_request` answers with `cli_msg`, an info message (`[6]:` under
+        // `set severity-output number`, measured).
+        self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
+        self.out_buf.extend_from_slice(msg.as_bytes());
         if self.interactive {
             self.out_buf.extend_from_slice(b"\n> ");
         } else {
+            self.out_buf.extend_from_slice(b"\n");
             self.is_done = true;
         }
     }
@@ -2730,6 +4993,17 @@ impl CliApplet {
         Interest {
             readable: !self.read_shut && !self.is_done,
             writable: self.out_offset < self.out_buf.len(),
+        }
+    }
+
+    /// When this connection must be woken again: a parked `wait` is its deadline, otherwise
+    /// the CLI timeout. The engine queues exactly one timer for the applet per pass, so this
+    /// single value keeps the timer tree key and the task's deadline in agreement.
+    #[must_use]
+    pub fn next_wake(&self) -> Tick {
+        match self.pending {
+            Some(Pending::WaitFor { next, .. }) => next,
+            _ => self.last_activity.add(self.timeout_ms),
         }
     }
 
@@ -2902,6 +5176,76 @@ pub fn split_commands(line: &str) -> Vec<&str> {
     out
 }
 
+/// Parse a `wait` duration in milliseconds, as `parse_time_err` with the default unit of ms.
+/// Returns the value in milliseconds, or `None` for a non-numeric value, an invalid unit, or a
+/// value that does not fit.
+fn parse_wait_duration(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value.checked_mul(10).and_then(|v| v.checked_add((bytes[i] - b'0') as u64))?;
+        i += 1;
+    }
+    let (mult, div) = match &s[i..] {
+        "" => (1, 1),
+        "s" => (1000, 1),
+        "us" => (1000, 1_000_000),
+        "ms" => (1000, 1000),
+        "m" => (60_000, 1),
+        "h" => (3_600_000, 1),
+        "d" => (86_400_000, 1),
+        _ => return None,
+    };
+    // `(value * mult + (div - 1)) / div`: `parse_time_err`'s ceiling division.
+    let num = value.checked_mul(mult).and_then(|v| v.checked_add(div - 1))?;
+    let result = num / div;
+    if result >= 0x8000_0000 {
+        return None;
+    }
+    Some(result as u32)
+}
+
+/// Parse a CLI timeout the way HAProxy's `cli_parse_set_timeout` does: `parse_time_err` with
+/// `TIME_UNIT_S` (src/tools.c), which ceiling-divides the value to whole seconds. Returns the
+/// value in milliseconds, or `None` when it is invalid (unparseable, rounds to less than one
+/// second, or overflows).
+fn parse_time_ms(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut value: u128 = 0;
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add((bytes[i] - b'0') as u128)?;
+        i += 1;
+    }
+    // Unit multipliers/divisors, in whole seconds (`TIME_UNIT_S`).
+    let (imult, idiv): (u128, u128) = match bytes.get(i) {
+        None => (1, 1), // no unit: seconds
+        Some(b's') => (1, 1),
+        Some(b'u') if bytes.get(i + 1) == Some(&b's') => (1, 1_000_000), // us
+        Some(b'm') if bytes.get(i + 1) == Some(&b's') => (1, 1_000), // ms
+        Some(b'm') => (60, 1), // minute
+        Some(b'h') => (3_600, 1), // hour
+        Some(b'd') => (86_400, 1), // day
+        _ => return None,
+    };
+    // Ceiling division: `(value * imult + (idiv - 1)) / idiv`.
+    let result = (value.checked_mul(imult)? + (idiv - 1)) / idiv;
+    if result >= 0x8000_0000 {
+        return None; // overflow (`timeout >= 0x80000000`)
+    }
+    if result == 0 {
+        return None; // rounds to less than one second (`timeout < 1`)
+    }
+    Some((result as u32).saturating_mul(1000))
+}
+
 /// The words of a CLI command line the way `cli_parse_request` cuts them: blanks (space,
 /// tab) separate words, `\\` is one backslash, and a backslash before any other character
 /// (a blank included) goes, the character staying in the word. A lone backslash at the
@@ -2963,7 +5307,12 @@ mod rv_d_tests {
     fn test_ctx<'a>(proxies: &'a mut crate::engine::Proxies, mailboxes: &'a Arc<Mailboxes>) -> AppletContext<'a> {
         AppletContext {
             proxies,
-            checks: &mut [],
+            checks: Box::leak(Box::new(Vec::new())),
+            agent_checks: Box::leak(Box::new(Vec::new())),
+            check_index: Box::leak(Box::new(crate::track::CheckIndex::default())),
+            agent_index: Box::leak(Box::new(crate::track::CheckIndex::default())),
+            timer_updates: None,
+            pending_check_ops: None,
             sessions: None,
             wake_queue: None,
             start_time: Instant::now(),
@@ -2972,8 +5321,10 @@ mod rv_d_tests {
             run_queue_len: 0,
             now: Tick::ETERNITY,
             mailboxes,
+            defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
+            idle_pools: None,
         }
     }
 
@@ -2998,9 +5349,18 @@ mod rv_d_tests {
         let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
         let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
         let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut checks = Vec::new();
+        let mut agent_checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let mut agent_index = crate::track::CheckIndex::default();
         let mut ctx = AppletContext {
             proxies: &mut proxies,
-            checks: &mut [],
+            checks: &mut checks,
+            agent_checks: &mut agent_checks,
+            check_index: &mut check_index,
+            agent_index: &mut agent_index,
+            timer_updates: None,
+            pending_check_ops: None,
             sessions: None,
             wake_queue: None,
             start_time: Instant::now(),
@@ -3009,8 +5369,10 @@ mod rv_d_tests {
             run_queue_len: 0,
             now: Tick::ETERNITY,
             mailboxes: &mailboxes,
+            defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
+            idle_pools: None,
         };
         for step in [
             |a: &mut CliApplet, c: &mut AppletContext| a.handle_enable_server("be/s1", c),
@@ -3039,14 +5401,24 @@ mod rv_d_tests {
         guard.arm(proxies.arc(), 0, Some(0), crate::check::ServerStatus::Maint as u8);
         let pending = Pending::Retire {
             counts: Arc::clone(&counts),
+            published: None,
             be: 0,
             srv: 0,
             prev: crate::check::ServerStatus::Maint as u8,
             guard,
         };
+        let mut checks = Vec::new();
+        let mut agent_checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let mut agent_index = crate::track::CheckIndex::default();
         let mut ctx = AppletContext {
             proxies: &mut proxies,
-            checks: &mut [],
+            checks: &mut checks,
+            agent_checks: &mut agent_checks,
+            check_index: &mut check_index,
+            agent_index: &mut agent_index,
+            timer_updates: None,
+            pending_check_ops: None,
             sessions: None,
             wake_queue: None,
             start_time: Instant::now(),
@@ -3055,8 +5427,10 @@ mod rv_d_tests {
             run_queue_len: 0,
             now: Tick::ETERNITY,
             mailboxes: &mailboxes,
+            defaults_sections: &[],
             worker_id: 0,
             task: TaskRef::NONE,
+            idle_pools: None,
         };
         assert!(!applet.resume_pending(pending, &mut ctx));
         counts.reply(0, 1);
@@ -3066,6 +5440,123 @@ mod rv_d_tests {
         let out = std::str::from_utf8(&applet.out_buf).expect("utf8");
         assert_eq!(out, "Server still has connections attached to it, cannot remove it.\n\n");
         assert_eq!(ctx.proxies[0].srv_set().status_at(0), Some(crate::check::ServerStatus::Maint as u8));
+    }
+
+    /// `disable frontend` parks until every worker has paused its listeners, then answers.
+    #[test]
+    fn frontend_control_waits_for_the_workers_before_answering() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nfrontend f\n  bind 127.0.0.1:8080\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(2).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_frontend_control("disable frontend f", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::FrontendControl(_))), "parked");
+        let p = applet.pending.take().expect("pending");
+        assert!(!applet.resume_pending(p, &mut ctx), "no replies yet");
+        assert!(matches!(&applet.pending, Some(Pending::FrontendControl(_))), "kept pending");
+        let mut gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::PauseFrontend(_, g) = m {
+                gather = Some(g);
+            }
+        }
+        let gather = gather.expect("no PauseFrontend");
+        gather.reply(0, ());
+        gather.reply(1, ());
+        let p = applet.pending.take().expect("counting");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "\n");
+        assert_eq!(proxies[0].frontend_state.state(), crate::engine::FrontendState::PAUSED);
+    }
+
+    /// `set dynamic-cookie-key` parks until every worker has published the new table, then
+    /// answers with the empty line `HAProxy` prints.
+    #[test]
+    fn dynamic_cookie_key_waits_for_the_workers_before_answering() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(2).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_set_dynamic_cookie_key("backend be other", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::DynCookie { .. })), "parked");
+        let p = applet.pending.take().expect("pending");
+        assert!(!applet.resume_pending(p, &mut ctx), "no replies yet");
+        assert!(matches!(&applet.pending, Some(Pending::DynCookie { .. })), "kept pending");
+        let mut gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(_, g) = m {
+                gather = Some(g);
+            }
+        }
+        let gather = gather.expect("no Table");
+        gather.reply(0, 1);
+        gather.reply(1, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "\n");
+    }
+
+    /// The error paths of the two dynamic-cookie commands answer HAProxy's messages.
+    #[test]
+    fn dynamic_cookie_errors_answer_haproxy_messages() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        for (rest, enable, want) in [
+            ("backend", true, "A backend name is expected."),
+            ("backend nosuch", true, "No such backend."),
+            ("backend nosuch x", true, "No such backend."),
+            ("backend be", true, "String value expected."),
+            ("backend nosuch", false, "No such backend."),
+            ("backend", false, "A backend name is expected."),
+        ] {
+            applet.out_buf.clear();
+            applet.is_done = false;
+            if enable {
+                applet.handle_set_dynamic_cookie_key(rest, &mut ctx);
+            } else {
+                applet.handle_dynamic_cookie_toggle(rest, false, &mut ctx);
+            }
+            let out = std::str::from_utf8(&applet.out_buf).expect("utf8");
+            assert_eq!(out.trim(), want, "{rest:?}");
+            assert!(applet.is_done, "the command closed the connection");
+        }
+    }
+
+    /// `enable dynamic-cookie` parks the same way.
+    #[test]
+    fn dynamic_cookie_toggle_waits_for_the_workers_before_answering() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(2).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_dynamic_cookie_toggle("backend be", true, &mut ctx);
+        let p = applet.pending.take().expect("pending");
+        assert!(!applet.resume_pending(p, &mut ctx), "no replies yet");
+        let mut gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(_, g) = m {
+                gather = Some(g);
+            }
+        }
+        let gather = gather.expect("no Table");
+        gather.reply(0, 1);
+        gather.reply(1, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(applet.resume_pending(p, &mut ctx));
     }
 
     /// P2: a change that finds the guard held waits, as in `HAProxy`, and runs when it is released.
@@ -3096,6 +5587,12 @@ mod rv_d_tests {
         let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
         gather.reply(0, 0);
         let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "table publish is out");
+        let Some(crate::mailbox::Msg::Table(t, g)) = mailboxes.take(0).into_iter().find(|m| matches!(m, crate::mailbox::Msg::Table(..))) else { panic!("no table") };
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "waits while table publish is pending");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Server deleted.\n\n");
         assert!(!change_state().busy && change_state().waiters.is_empty());
@@ -3164,5 +5661,696 @@ mod rv_d_tests {
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Backend deleted.\n\n");
         assert!(!change_state().busy);
+    }
+
+    #[test]
+    fn add_server_waits_for_table_publish_and_finishes() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  balance roundrobin\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+
+        let held = RetireGuard::try_acquire().expect("acquire");
+        applet.handle_add_server("be/s2 127.0.0.1:81", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::Wait(c)) if c == "add server be/s2 127.0.0.1:81"));
+        drop(held);
+        let _ = mailboxes.take(0);
+        let p = applet.pending.take().expect("wait");
+        assert!(!applet.resume_pending(p, &mut ctx), "table publish is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m {
+                table = Some((t, g));
+            }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "waits while table publish is pending");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "New server registered.\n\n");
+        assert!(!change_state().busy);
+    }
+
+    /// The `udp@`/`udp4@`/`udp6@` prefixes select the dgram protocol, which a backend server
+    /// cannot use, so `add server` refuses them (matching HAProxy's `unsupported transport for
+    /// server address in '<mode>' backend.`).
+    #[test]
+    fn add_server_refuses_udp_transport() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  balance roundrobin\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+
+        // No guard held: the change runs straight through to the transport check and the
+        // refusal answers in place (no park), dropping the guard as it returns.
+        applet.handle_add_server("be/s2 udp@127.0.0.1:81", &mut ctx);
+        assert!(applet.pending.is_none(), "refused immediately, not parked");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "unsupported transport for server address in 'http' backend.\n\n");
+        assert!(!change_state().busy);
+    }
+
+    #[test]
+    fn add_backend_at_table_limit_refuses_and_cleans_guid() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults dflt\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut full_tbl = crate::engine::Engine::build_shared_state(&cfg).expect("proxies").arc();
+        Arc::get_mut(&mut full_tbl).expect("unique").force_full_for_test();
+        let mut proxies = crate::engine::Proxies::from_table(full_tbl);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        ctx.defaults_sections = &cfg.defaults_sections;
+        applet.handle_add_backend("dyn_fail from dflt guid g_tmp", &mut ctx);
+        let out = std::str::from_utf8(&applet.out_buf).expect("utf8");
+        assert_eq!(out, "Error during backend creation : Maximum number of proxies (131072) reached.\n\n");
+        assert!(!ctx.proxies.table().guids().lock().unwrap().contains("g_tmp"));
+    }
+
+    #[test]
+    fn add_backend_waits_for_table_publish_and_del_server_releases_guid() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str(
+            "defaults dflt\n  mode http\nbackend be\n  server s1 127.0.0.1:80 disabled guid g_srv\n",
+        )
+        .expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        ctx.defaults_sections = &cfg.defaults_sections;
+
+        // Pending::AddBackend waits for table publish before answering.
+        applet.handle_add_backend("dyn_w from dflt", &mut ctx);
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m {
+                table = Some((t, g));
+            }
+        }
+        let (t, g) = table.expect("no add_backend publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "waits while publish pending");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "New backend registered.\n\n");
+
+        // del server releases server GUID from the process GUID tree.
+        applet.out_buf.clear();
+        applet.handle_del_server("be/s1", &mut ctx);
+        let p = applet.pending.take().expect("retire counts");
+        let Pending::Retire { ref counts, .. } = p else { panic!("expected Retire") };
+        let counts = Arc::clone(counts);
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather, .. } = m {
+                gather.reply(0, 0);
+            }
+        }
+        let _ = counts;
+        assert!(!applet.resume_pending(p, &mut ctx));
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m {
+                table = Some((t, g));
+            }
+        }
+        let (t, g) = table.expect("no del_server publish");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert!(!ctx.proxies.table().guids().lock().unwrap().contains("g_srv"));
+    }
+
+    #[test]
+    fn parse_wait_duration_units() {
+        // The default unit is milliseconds; the other units apply `parse_time_err`'s factors.
+        assert_eq!(parse_wait_duration("800"), Some(800));
+        assert_eq!(parse_wait_duration("500ms"), Some(500));
+        assert_eq!(parse_wait_duration("1s"), Some(1000));
+        assert_eq!(parse_wait_duration("1m"), Some(60_000));
+        assert_eq!(parse_wait_duration("1h"), Some(3_600_000));
+        assert_eq!(parse_wait_duration("1d"), Some(86_400_000));
+        assert_eq!(parse_wait_duration("1000us"), Some(1));
+        assert_eq!(parse_wait_duration("0"), Some(0));
+        // Non-numeric, an invalid unit, and overflow (>= 2^31 ms) are rejected.
+        assert_eq!(parse_wait_duration(""), None);
+        assert_eq!(parse_wait_duration("abc"), None);
+        assert_eq!(parse_wait_duration("1x"), None);
+        assert_eq!(parse_wait_duration("100000000s"), None);
+    }
+
+    #[test]
+    fn wait_check_conditions() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults defsec\n  mode http\nbackend be\n  server s1 127.0.0.1:80\nbackend empty\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut checks = Vec::new();
+        let mut agent_checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let mut agent_index = crate::track::CheckIndex::default();
+        let mut ctx = AppletContext {
+            proxies: &mut proxies,
+            checks: &mut checks,
+            agent_checks: &mut agent_checks,
+            check_index: &mut check_index,
+            agent_index: &mut agent_index,
+            timer_updates: None,
+            pending_check_ops: None,
+            sessions: None,
+            wake_queue: None,
+            start_time: Instant::now(),
+            pid: 0,
+            total_tasks: 0,
+            run_queue_len: 0,
+            now: Tick::ETERNITY,
+            mailboxes: &mailboxes,
+            defaults_sections: &cfg.defaults_sections,
+            worker_id: 0,
+            task: TaskRef::NONE,
+            idle_pools: None,
+        };
+        // `srv-unknown`: a server in retirement is not yet unknown -> wait; otherwise it is
+        // not scheduled for purge.
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::RETIRING);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }), WaitResult::Wait("(null)"));
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Up as u8);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }), WaitResult::Fail("Server not scheduled for purge."));
+
+        // `be-unknown`: a name used by a defaults section is not free.
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "defsec".into() }), WaitResult::Fail("Name already used by a default instance."));
+        // A backend in retirement waits; a published one is not scheduled for purge.
+        ctx.proxies[0].unpublished.transition(crate::engine::SharedFlag::PUBLISHED, crate::engine::SharedFlag::RETIRING);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "be".into() }), WaitResult::Wait("(null)"));
+        ctx.proxies[0].unpublished.transition(crate::engine::SharedFlag::RETIRING, crate::engine::SharedFlag::PUBLISHED);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeUnknown { be: "be".into() }), WaitResult::Fail("Backend not scheduled for purge."));
+
+        // `be-removable`: a backend with a live server is not removable; an unpublished empty
+        // backend is.
+        assert!(matches!(applet.wait_check(&ctx, &WaitCondition::BeRemovable { be: "be".into() }), WaitResult::Fail(_)));
+        ctx.proxies[1].unpublished.transition(crate::engine::SharedFlag::PUBLISHED, crate::engine::SharedFlag::UNPUBLISHED);
+        assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeRemovable { be: "empty".into() }), WaitResult::Done);
+    }
+
+    /// `purge server` on a server named by a sample fetch refuses it, like `del server`.
+    #[test]
+    fn purge_server_refuses_a_name_refd_server() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let mut vec = proxies.into_vec();
+        vec[0].srv_set_mut().mark_name_refd(0);
+        let mut proxies = crate::engine::Proxies::new(vec);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_server("be/s1", &mut ctx);
+        assert!(applet.pending.is_none(), "refused in place");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "This server cannot be removed at runtime due to other configuration elements pointing to it.\n\n");
+    }
+
+    /// `purge server` on a server with active streams answers `Server scheduled for purge.`
+    /// immediately and flags it for purge, without deleting it.
+    #[test]
+    fn purge_server_schedules_an_active_server() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        ctx.proxies[0].srv_set().actconn_inc(0);
+        applet.handle_purge_server("be/s1", &mut ctx);
+        assert!(applet.pending.is_none(), "answered in place");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Server scheduled for purge.\n\n");
+        assert!(ctx.proxies[0].srv_set().to_purge(0), "the server is flagged for purge");
+        assert_eq!(ctx.proxies[0].srv_set().at(0).expect("s1").raw_status(), Some(crate::check::ServerStatus::Maint as u8), "the door is closed");
+    }
+
+    /// `purge server` parks on the change guard, like `del server`.
+    #[test]
+    fn purge_server_waits_for_the_change_guard() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        let held = RetireGuard::try_acquire().expect("acquire");
+        applet.handle_purge_server("be/s1", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::Wait(c)) if c == "purge server be/s1"));
+        drop(held);
+    }
+
+    /// `purge all servers` answers the counts of the purge it performed.
+    #[test]
+    fn purge_all_servers_counts_and_parks_on_the_guard() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n  server s2 127.0.0.1:81\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        // s2 is in use: it is flagged for purge and counted as scheduled.
+        ctx.proxies[0].srv_set().actconn_inc(1);
+        // Extra words are refused.
+        applet.handle_purge_all_servers("be s1", &mut ctx);
+        assert!(applet.pending.is_none());
+        assert!(std::str::from_utf8(&applet.out_buf).expect("utf8").ends_with("A backend name is expected.\n\n"));
+        applet.out_buf.clear();
+        // Extra words are refused.
+        applet.handle_purge_all_servers("", &mut ctx);
+        assert!(std::str::from_utf8(&applet.out_buf).expect("utf8").ends_with("A backend name is expected.\n\n"));
+        applet.out_buf.clear();
+        // Guard held: the whole purge parks.
+        let held = RetireGuard::try_acquire().expect("acquire");
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::Wait(c)) if c == "purge all servers be"));
+        drop(held);
+        // No guard: the first idle server is retired and the reply is parked on the count.
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { removed, scheduled, skipped, .. }) if *removed == 1 && *scheduled == 1 && *skipped == 0));
+        assert!(ctx.proxies[0].srv_set().to_purge(1), "the in-use server is flagged for purge");
+        let mut gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table = Some((t, g)); }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 1 removed, 1 scheduled, 0 skipped.\n\n");
+        assert!(!change_state().busy);
+    }
+
+    /// `purge all servers` skips a name-refd server and counts it as skipped.
+    #[test]
+    fn purge_all_servers_skips_a_name_refd_server() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n  server s2 127.0.0.1:81\n").expect("parse");
+        let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let mut vec = proxies.into_vec();
+        vec[0].srv_set_mut().mark_name_refd(1);
+        let mut proxies = crate::engine::Proxies::new(vec);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { removed, scheduled, skipped, .. }) if *removed == 1 && *scheduled == 0 && *skipped == 1));
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table = Some((t, g)); }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 1 removed, 0 scheduled, 1 skipped.\n\n");
+        assert!(!change_state().busy);
+    }
+
+    /// `purge all servers` waits for the retire gather before it does anything.
+    #[test]
+    fn purge_all_servers_waits_for_the_gather() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the gather is not ready yet");
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { .. })), "still purge-all");
+    }
+
+    /// `purge all servers` deletes the remaining idle servers one at a time, and removes the
+    /// GUID of the first one from the tree.
+    #[test]
+    fn purge_all_servers_deletes_the_remaining_servers_one_at_a_time() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 guid g_s1\n  server s2 127.0.0.1:81\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        assert!(proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_s1"), "the GUID is registered");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { removed, scheduled, skipped, .. }) if *removed == 2 && *scheduled == 0 && *skipped == 0));
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the first server is deleted, the second is armed");
+        let mut table = None;
+        let mut second_gather = None;
+        for m in mailboxes.take(0) {
+            match m {
+                crate::mailbox::Msg::Retire { gather, .. } => second_gather = Some(gather),
+                crate::mailbox::Msg::Table(t, g) => table = Some((t, g)),
+                _ => {}
+            }
+        }
+        let second_gather = second_gather.expect("no Retire for the second server");
+        second_gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table2 = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table2 = Some((t, g)); }
+        }
+        let (t, g) = table2.or(table).expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 2 removed, 0 scheduled, 0 skipped.\n\n");
+        drop(ctx);
+        assert!(!proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_s1"), "the GUID is gone");
+        assert!(t[0].srv_set().live().next().is_none(), "both servers are gone");
+    }
+
+    /// `purge all servers` reports a remaining server that still has connections attached.
+    #[test]
+    fn purge_all_servers_reports_a_remaining_server_with_connections() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n  server s2 127.0.0.1:81\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the first server is deleted, the second is armed");
+        let mut second_gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather, .. } = m { second_gather = Some(gather); }
+        }
+        let second_gather = second_gather.expect("no Retire for the second server");
+        second_gather.reply(0, 1);
+        let p = applet.pending.take().expect("counting");
+        assert!(applet.resume_pending(p, &mut ctx), "the remaining server is still attached");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Server still has connections attached to it, cannot remove it.\n\n");
+        assert_eq!(proxies[0].srv_set().live().count(), 1, "the second server is still there");
+    }
+
+    /// `purge backend` with extra words is refused with a usage line.
+    #[test]
+    fn purge_backend_refuses_extra_words() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_backend("be x", &mut ctx);
+        assert!(applet.pending.is_none());
+        assert!(std::str::from_utf8(&applet.out_buf).expect("utf8").ends_with("Usage: purge backend <name>.\n\n"));
+    }
+
+    /// `purge backend` parks on the change guard when it is held.
+    #[test]
+    fn purge_backend_parks_on_the_change_guard() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        proxies[0].unpublished.set(true);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        let held = RetireGuard::try_acquire().expect("acquire");
+        applet.handle_purge_backend("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::Wait(c)) if c == "purge backend be"));
+        drop(held);
+        applet.handle_purge_backend("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::DelBackend { .. })));
+    }
+
+    /// `purge backend` refuses a backend with a server not flagged for purge.
+    #[test]
+    fn purge_backend_refuses_a_server_not_flagged_for_purge() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        proxies[0].unpublished.set(true);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_backend("be", &mut ctx);
+        assert!(std::str::from_utf8(&applet.out_buf).expect("utf8").ends_with("At least one server not flagged for purge.\n\n"));
+        assert!(applet.pending.is_none());
+        // Flag the server: the purge goes through.
+        ctx.proxies[0].srv_set().set_to_purge(0, true);
+        applet.handle_purge_backend("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::DelBackend { .. })));
+    }
+
+    /// `purge all servers` retires the check of the first idle server, through the
+    /// `Pending::PurgeAll` resume arm.
+    #[test]
+    fn purge_all_servers_retires_the_check_of_the_first_idle_server() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 check inter 1s\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        // A check state for the first server, registered in the index.
+        let mut checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let check = crate::check::ServerCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), crate::check::ServerCheckConfig::default(), Tick::ETERNITY);
+        let idx = check_index.alloc_slot(&mut checks, check);
+        ctx.checks = &mut checks;
+        ctx.check_index = &mut check_index;
+        assert_eq!(idx, 0);
+        // An agent check for the same server, registered in the agent index.
+        let mut agent_checks = Vec::new();
+        let mut agent_index = crate::track::CheckIndex::default();
+        let agent = crate::agent_check::AgentCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), alcyon_config::ast::AgentCheckConfig { enabled: true, ..Default::default() }, Tick::ETERNITY);
+        let aidx = agent_index.alloc_slot(&mut agent_checks, agent);
+        ctx.agent_checks = &mut agent_checks;
+        ctx.agent_index = &mut agent_index;
+        assert_eq!(aidx, 0);
+        let mut ops = Vec::new();
+        ctx.pending_check_ops = Some(&mut ops);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { removed, scheduled, skipped, .. }) if *removed == 1 && *scheduled == 0 && *skipped == 0));
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table = Some((t, g)); }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 1 removed, 0 scheduled, 0 skipped.\n\n");
+        assert!(!checks[0].enabled, "the check is retired");
+        assert_eq!(checks[0].last_status_code, "RETIRED");
+        assert!(!agent_checks[0].enabled, "the agent check is retired");
+        assert_eq!(agent_checks[0].last_status_code, "RETIRED");
+        assert!(agent_index.get(0, 0, &agent_checks).is_none(), "the agent check is out of the index");
+        assert!(matches!(&ops[..], [PendingCheckOp::RetireCheck(0), PendingCheckOp::RetireAgent(0)]), "the ops are RetireCheck and RetireAgent, got {ops:?}");
+    }
+
+    /// `purge all servers` retires a check the index misses, by scanning the checks.
+    #[test]
+    fn purge_all_servers_retires_a_check_the_index_misses() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 check inter 1s\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        let mut checks = Vec::new();
+        checks.push(crate::check::ServerCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), crate::check::ServerCheckConfig::default(), Tick::ETERNITY));
+        ctx.checks = &mut checks;
+        let mut ops = Vec::new();
+        ctx.pending_check_ops = Some(&mut ops);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table = Some((t, g)); }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert!(!checks[0].enabled, "the check is retired");
+        assert!(matches!(&ops[..], [PendingCheckOp::RetireCheck(0)]), "the op is RetireCheck, got {ops:?}");
+    }
+
+    #[test]
+    fn resume_pending_waits() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut checks = Vec::new();
+        let mut agent_checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let mut agent_index = crate::track::CheckIndex::default();
+        let mut ctx = AppletContext {
+            proxies: &mut proxies,
+            checks: &mut checks,
+            agent_checks: &mut agent_checks,
+            check_index: &mut check_index,
+            agent_index: &mut agent_index,
+            timer_updates: None,
+            pending_check_ops: None,
+            sessions: None,
+            wake_queue: None,
+            start_time: Instant::now(),
+            pid: 0,
+            total_tasks: 0,
+            run_queue_len: 0,
+            now: Tick::ETERNITY,
+            mailboxes: &mailboxes,
+            defaults_sections: &[],
+            worker_id: 0,
+            task: TaskRef::NONE,
+            idle_pools: None,
+        };
+
+        // A condition that already holds answers `Done.` (a server in maintenance is removable).
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Maint as u8);
+        applet.out_buf.clear();
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        let p = applet.pending.take().expect("pending");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
+
+        // A condition that cannot hold answers `Failed. <reason>` (a server not in maintenance).
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Up as u8);
+        applet.out_buf.clear();
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        let p = applet.pending.take().expect("pending");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Failed. Only servers in maintenance mode can be deleted.\n\n");
+
+        // A condition that still waits (a retiring server is not yet unknown) answers nothing and
+        // parks again until the deadline.
+        ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::RETIRING);
+        applet.out_buf.clear();
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        let p = applet.pending.take().expect("pending");
+        assert!(!applet.resume_pending(p, &mut ctx));
+        assert!(matches!(applet.pending, Some(Pending::WaitFor { condition: WaitCondition::SrvUnknown { .. }, .. })), "kept pending");
+
+        // On the deadline the wait ends: a bare duration is `Done.`, a held condition is `Wait delay expired.`.
+        applet.out_buf.clear();
+        ctx.now = Tick(1000);
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::None });
+        let p = applet.pending.take().expect("pending");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
+        applet.out_buf.clear();
+        ctx.now = Tick(1000);
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        let p = applet.pending.take().expect("pending");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Wait delay expired. (null)\n\n");
+    }
+
+    /// `show servers conn` without a pool (the unit-test shape): the row is printed with the
+    /// zeroed idle counters, and the interactive prompt is appended.
+    #[test]
+    fn show_servers_conn_without_pools_and_interactive() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        applet.interactive = true;
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_show_servers_conn(None, &mut ctx);
+        let out = std::str::from_utf8(&applet.out_buf).expect("utf8").to_string();
+        assert!(out.contains("be/s1"), "out: {out:?}");
+        assert!(out.ends_with("\n> "), "out: {out:?}");
+
+        // A backend name that is not a backend: the refusal, with the prompt too.
+        applet.out_buf.clear();
+        applet.handle_show_servers_conn(Some("nope"), &mut ctx);
+        let out = std::str::from_utf8(&applet.out_buf).expect("utf8").to_string();
+        assert_eq!(out, "Can't find backend.\n\n> ", "out: {out:?}");
+
+        // A frontend name is not a backend either.
+        applet.out_buf.clear();
+        applet.handle_show_servers_conn(Some("f"), &mut ctx);
+        let out = std::str::from_utf8(&applet.out_buf).expect("utf8").to_string();
+        assert_eq!(out, "Can't find backend.\n\n> ", "out: {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod wait_next_tests {
+    use super::{wait_next, Tick};
+
+    /// `cli_io_handler_wait`'s backoff for a 3 s wait: 1 ms first, half the elapsed time plus one
+    /// after, at most 300 ms (a tenth), never past the deadline; at least 1 ms for a short wait.
+    #[test]
+    fn backs_off_to_a_tenth_and_stops_at_the_deadline() {
+        let (start, deadline) = (Tick(10), Tick(3010));
+        assert_eq!(wait_next(start, deadline, Tick(10)), Tick(11));
+        assert_eq!(wait_next(start, deadline, Tick(110)), Tick(161));
+        assert_eq!(wait_next(start, deadline, Tick(1010)), Tick(1310));
+        assert_eq!(wait_next(start, deadline, Tick(2910)), Tick(3010));
+        assert_eq!(wait_next(Tick(10), Tick(15), Tick(10)), Tick(11));
     }
 }

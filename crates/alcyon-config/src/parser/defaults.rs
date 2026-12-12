@@ -9,6 +9,7 @@ pub(crate) fn parse_defaults_directive(
     defaults: &mut DefaultsSection,
     tokens: &[Token],
     kw: &Token,
+    email_alert: &mut EmailAlert,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "mode" => {
@@ -18,7 +19,7 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "default_backend" => parse_default_backend(&mut defaults.default_backend, tokens, kw),
-        "timeout" => parse_timeout_directive(&mut defaults.timeouts, tokens, kw),
+        "timeout" => parse_timeout_directive(&mut defaults.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => {
             let mut r = defaults.retries.unwrap_or(0);
             parse_retries(&mut r, tokens, kw)?;
@@ -43,11 +44,22 @@ pub(crate) fn parse_defaults_directive(
             defaults.maxconn = Some(mc);
             Ok(())
         }
+        "fullconn" => {
+            let mut fc = defaults.fullconn.unwrap_or(0);
+            super::parse_fullconn(&mut fc, tokens, kw)?;
+            defaults.fullconn = Some(fc);
+            Ok(())
+        }
         "backlog" => {
             let mut b = defaults.backlog.unwrap_or(0);
             super::parse_backlog(&mut b, tokens, kw)?;
             defaults.backlog = Some(b);
             Ok(())
+        }
+        "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut defaults.max_keep_alive_queue, tokens, kw),
+        "rate-limit" => {
+            let inherited = defaults.rate_limit_sessions;
+            parse_rate_limit(&mut defaults.rate_limit_sessions, inherited, true, "", tokens, kw)
         }
         "balance" => {
             let mut b = defaults.balance.unwrap_or(BalanceAlgorithm::RoundRobin);
@@ -62,8 +74,20 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "id" => Err(ConfigError::new(kw.line, kw.col, "'id' not allowed in 'defaults' section.")),
+        "guid" => Err(ConfigError::new(kw.line, kw.col, "'guid' not allowed in 'defaults' section.")),
         "be-unpublished" => Err(ConfigError::new(kw.line, kw.col, "'be-unpublished' not allowed in 'defaults' section.")),
+        "force-persist" | "ignore-persist" => Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' not allowed in 'defaults' section.", kw.text),
+        )),
         "default-server" => parse_default_server(&mut defaults.default_server, tokens, kw),
+        // The defaults' `source` is inherited by every server of the proxies that don't set
+        // their own; it is a single address/port (no range) on this line.
+        "source" => {
+            defaults.source = Some(server::parse_source_arg(&tokens[..], None, false)?);
+            Ok(())
+        }
         "stats" => parse_stats_directive(&mut defaults.stats, tokens, kw, true),
         "errorfile" | "errorfiles" | "http-error" | "errorloc" | "errorloc302" | "errorloc303" => {
             parse_proxy_error_page(&mut defaults.error_files, &mut defaults.error_replies, tokens, kw)
@@ -173,6 +197,10 @@ pub(crate) fn parse_defaults_directive(
             defaults.hash_preserve_affinity = Some(a);
             Ok(())
         }
+        "hash-balance-factor" => {
+            parse_hash_balance_factor(&mut defaults.hash_balance_factor, tokens, kw)?;
+            Ok(())
+        }
         "grace" => parse_grace(kw),
         "cliexp" => parse_cliexp(kw),
         "srvexp" => parse_srvexp(kw),
@@ -186,19 +214,19 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "log-format" => {
-            defaults.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?));
+            defaults.log_format = Some(LogFormatSpec::Custom(Located::at(kw.line, parse_format_arg(tokens, kw)?)?));
             Ok(())
         }
         "log-format-sd" => {
-            defaults.log_format_sd = Some(parse_format_arg(tokens, kw)?);
+            defaults.log_format_sd = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "error-log-format" => {
-            defaults.error_log_format = Some(parse_format_arg(tokens, kw)?);
+            defaults.error_log_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-format" => {
-            defaults.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            defaults.unique_id_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {
@@ -208,8 +236,26 @@ pub(crate) fn parse_defaults_directive(
             }
             None => Err(ConfigError::new(kw.line, kw.col, "unique-id-header expects an argument.".to_string())),
         },
+        "http-send-name-header" => {
+            defaults.send_name_header = Some(super::proxy::parse_send_name_header(tokens, kw)?);
+            Ok(())
+        }
         "description" => Err(ConfigError::new(kw.line, kw.col, "'description' not allowed in 'defaults' section.")),
         "monitor" => Err(ConfigError::new(kw.line, kw.col, "'monitor' not allowed in 'defaults' section.")),
+        // `HAProxy` (`proxy_parse_capture`): a `capture` in `defaults` is refused, naming the
+        // direction (`cookie`, `request` or `response`) it was given.
+        "capture" => {
+            let what = tokens.get(1).map_or("", |t| t.text.as_str());
+            Err(ConfigError::new(kw.line, kw.col, format!("'{} {}' not allowed in 'defaults' section.", kw.text, what)))
+        }
+        // A `defaults` section has both capabilities, so all six settings are stored as-is.
+        "clitcpka-cnt" => super::proxy::parse_tcpka_cnt(Some(&mut defaults.clitcpka_cnt), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "clitcpka-idle" => super::proxy::parse_tcpka_time(Some(&mut defaults.clitcpka_idle), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "clitcpka-intvl" => super::proxy::parse_tcpka_time(Some(&mut defaults.clitcpka_intvl), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Frontend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-cnt" => super::proxy::parse_tcpka_cnt(Some(&mut defaults.srvtcpka_cnt), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-idle" => super::proxy::parse_tcpka_time(Some(&mut defaults.srvtcpka_idle), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
+        "srvtcpka-intvl" => super::proxy::parse_tcpka_time(Some(&mut defaults.srvtcpka_intvl), tokens, kw, super::proxy::SectionCap::Both, super::proxy::TcpkaCap::Backend, defaults.name.as_deref().unwrap_or_default()),
+        "email-alert" => super::mailers::parse_email_alert(email_alert, tokens, kw),
         _ => Err(ConfigError::new(
             kw.line,
             kw.col,
@@ -238,23 +284,33 @@ pub(crate) fn parse_option_defaults(
     }
     match tokens[1].text.as_str() {
         "forwardfor" => {
-            let (except, if_none) = parse_forward_option(tokens, kw)?;
+            let (except, if_none, header) = parse_forward_option(tokens, kw)?;
             defaults.forwardfor = Some(except);
             defaults.forwardfor_if_none = if_none;
+            defaults.forwardfor_header_name = header;
         }
-        "originalto" => defaults.originalto = Some(parse_forward_option(tokens, kw)?.0),
+        "originalto" => {
+            let (except, _, header) = parse_forward_option(tokens, kw)?;
+            defaults.originalto = Some(except);
+            defaults.originalto_header_name = header;
+        }
         "forwarded" => defaults.forwarded = Some(Box::new(parse_forwarded_option(tokens)?)),
         "redispatch" => set_redispatch(&mut defaults.redisp, &mut defaults.redisp_after, tokens),
         "http-buffer-request" => defaults.buffer_request = true,
+        "http-use-proxy-header" => defaults.use_proxy_header = true,
         "abortonclose" => defaults.abortonclose = Some(true),
+        "nolinger" => defaults.nolinger = Some(true),
         "http-server-close" => defaults.http_mode = HttpMode::ServerClose,
         "httpclose" => defaults.http_mode = HttpMode::Close,
         "persist" => defaults.persist = true,
         "checkcache" => defaults.checkcache = true,
         "allbackups" => defaults.allbackups = true,
+        "prefer-last-server" => defaults.prefer_last_server = true,
         "http-keep-alive" => defaults.http_mode = HttpMode::KeepAlive,
         "dontlognull" => defaults.dontlognull = true,
+        "socket-stats" => defaults.socket_stats = true,
         "http-ignore-probes" => defaults.http_ignore_probes = true,
+        "disable-h2-upgrade" => defaults.disable_h2_upgrade = true,
         "h1-case-adjust-bogus-client" => defaults.h1_adjust |= crate::ast::H1_ADJ_CLIENT,
         "h1-case-adjust-bogus-server" => defaults.h1_adjust |= crate::ast::H1_ADJ_SERVER,
         "http-drop-request-trailers" => defaults.h1_adjust |= crate::ast::H1_DROP_REQ_TRAILERS,
@@ -271,6 +327,11 @@ pub(crate) fn parse_option_defaults(
             defaults.httpchk_own = true;
         }
         "tcp-check" => defaults.tcp_check = true,
+        "clitcpka" => defaults.clitcpka = true,
+        "srvtcpka" => defaults.srvtcpka = true,
+        // `option tcpka`: both sides, as this section has both capabilities.
+        "tcpka" => (defaults.clitcpka, defaults.srvtcpka) = (true, true),
+        "http-restrict-req-hdr-names" => defaults.restrict_req_hdr_names = http_restrict_req_hdr_names(tokens, kw)?,
         _ => {
             parse_proto_check_option(&mut defaults.proto_check, tokens, kw)?;
         }
@@ -291,14 +352,19 @@ pub(crate) fn parse_no_defaults(defaults: &mut DefaultsSection, tokens: &[Token]
     match check_no_option(OptSection::Defaults, tokens, kw)? {
         Some("redispatch") => (defaults.redisp, defaults.redisp_after) = (false, -1),
         Some("http-buffer-request") => defaults.buffer_request = false,
+        Some("http-use-proxy-header") => defaults.use_proxy_header = false,
         Some("abortonclose") => defaults.abortonclose = Some(false),
+        Some("nolinger") => defaults.nolinger = Some(false),
         Some("http-server-close") if defaults.http_mode == HttpMode::ServerClose => defaults.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if defaults.http_mode == HttpMode::Close => defaults.http_mode = HttpMode::KeepAlive,
         Some("persist") => defaults.persist = false,
         Some("checkcache") => defaults.checkcache = false,
         Some("allbackups") => defaults.allbackups = false,
+        Some("prefer-last-server") => defaults.prefer_last_server = false,
         Some("dontlognull") => defaults.dontlognull = false,
+        Some("socket-stats") => defaults.socket_stats = false,
         Some("http-ignore-probes") => defaults.http_ignore_probes = false,
+        Some("disable-h2-upgrade") => defaults.disable_h2_upgrade = false,
         Some("h1-case-adjust-bogus-client") => defaults.h1_adjust &= !crate::ast::H1_ADJ_CLIENT,
         Some("h1-case-adjust-bogus-server") => defaults.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
         Some("http-drop-request-trailers") => defaults.h1_adjust &= !crate::ast::H1_DROP_REQ_TRAILERS,
@@ -308,6 +374,8 @@ pub(crate) fn parse_no_defaults(defaults: &mut DefaultsSection, tokens: &[Token]
         Some("accept-unsafe-violations-in-http-response") => defaults.stats.accept_unsafe_response = false,
         Some("log-health-checks") => defaults.log_health_checks = false,
         Some("forwarded") => defaults.forwarded = None,
+        Some("clitcpka") => defaults.clitcpka = false,
+        Some("srvtcpka") => defaults.srvtcpka = false,
         _ => {}
     }
     Ok(())

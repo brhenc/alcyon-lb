@@ -9,6 +9,7 @@ use rustix::net::{self, AddressFamily, SocketFlags, SocketType};
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,12 +53,20 @@ pub struct Listener {
     addr: SocketAddr,
     /// Path for a UNIX domain stream bind (`bind unix@<path>` or `/<path>`); `None` on inet.
     unix_path: Option<Box<PathBuf>>,
+    /// Name of a Linux abstract `AF_UNIX` bind (`abns@<name>` / `abnsz@<name>`); `None` on
+    /// inet and path binds. Abstract sockets have no file: nothing to unlink, chmod or chown.
+    abstract_name: Option<Box<str>>,
     /// Index of the proxy configuration this listener belongs to.
     pub proxy: u32,
     /// Per-listener connection cap. Zero means unlimited. Shared with the proxy's
     /// `maxconn`, so `set maxconn frontend` reaches every worker's listeners (T177), as
     /// `cli_parse_set_maxconn_frontend` sets every listener's.
     pub maxconn: crate::srv_rt::ConnLimit,
+    /// The bind's `maxconn <n>`: the concurrent connections accepted on *this* listener,
+    /// separate from the proxy's `maxconn` (a full bind stops only this listener, not the
+    /// other binds of the same frontend). Zero means unlimited. Set once at load from the
+    /// bind line, then counted atomically across workers (src/listener.c, `bind_conf->maxconn`).
+    pub bind_maxconn: crate::srv_rt::ConnLimit,
     /// Server-side TLS for this bind, from `bind ... ssl crt <file>`.
     ///
     /// Per listener rather than per proxy because that is how `HAProxy` scopes it: one
@@ -68,6 +77,10 @@ pub struct Listener {
     pub name: Option<Arc<str>>,
     /// The listener's numeric id (`luid`), what `so_id` reads; 0 until the engine sets it.
     pub luid: u32,
+    /// NEW-IN-3.5 The `http-hardening` profile mask of this bind (`bind ... http-hardening
+    /// <name>`); 0 when the bind applies no profile (or the profile is `trusted`/`auto`
+    /// from a local address). The request parser gets a copy of it per session.
+    pub http_hardening: u32,
     /// `bind ... accept-proxy` (or `accept-proxy-v2`): connections this bind accepts start
     /// with a PROXY header. Per bind, as in `HAProxy` (`BC_O_ACC_PROXY`).
     pub accept_proxy: bool,
@@ -92,6 +105,14 @@ pub struct Listener {
     /// `resume_rate_paused_listeners` re-arms the bind once the rate is back under its
     /// limits (src/listener.c, `limit_global`).
     pub rate_paused: bool,
+    /// Stopped by `shutdown frontend`: the listening socket is disconnected and never
+    /// re-armed, so `enable frontend` (and the signal/resume paths) can never open it again.
+    pub stopped: bool,
+    /// True for a freshly bound socket that has not been `listen()`ed yet: the engine
+    /// listens on every listener once all workers have bound (T281), so the first bind
+    /// accepts only after every bind accepts. False for an adopted socket, which is
+    /// already listening.
+    fresh: bool,
 }
 
 /// `tcp-ut` and `cc` of a `bind` line. A refusal by the kernel (an algorithm that is not
@@ -120,14 +141,49 @@ fn warn_if_refused<E: std::fmt::Display>(what: &str, r: Result<(), E>) {
     }
 }
 
+/// The `transparent` and `interface` options of a `bind` line, set before the `bind()` (as
+/// `HAProxy` does in `sock_inet4_make_foreign` / `sock_inet6_make_foreign`), so they take
+/// effect on the address the socket binds to.
+fn apply_bind_options(fd: &OwnedFd, family: AddressFamily, tuning: &alcyon_config::ast::SocketTuning) {
+    if tuning.transparent {
+        // `IP_TRANSPARENT` first, `IP_FREEBIND` as the fallback when the kernel refuses the
+        // transparent mode (e.g. when not root), exactly as `HAProxy` does.
+        let ok = if family == AddressFamily::INET {
+            alcyon_mmsg::set_ip_transparent(fd.as_fd(), 1)
+        } else {
+            alcyon_mmsg::set_ipv6_transparent(fd.as_fd(), 1)
+        };
+        if ok.is_err() {
+            warn_if_refused("the transparent mode", alcyon_mmsg::set_ip_freebind(fd.as_fd(), 1));
+        }
+    }
+    if let Some(name) = &tuning.interface {
+        if let Err(e) = alcyon_mmsg::set_bindtodevice(fd.as_fd(), name) {
+            crate::stderr_line!("[WARNING] bind: cannot bind receiver to device '{name}' ({e})");
+        }
+    }
+}
+
+/// The `defer-accept` and `tfo` options of a `bind` line, set before the `listen()` (as
+/// `HAProxy` does in `tcp_bind_listener`).
+fn apply_listen_options(fd: &OwnedFd, tuning: &alcyon_config::ast::SocketTuning, backlog: i32) {
+    if tuning.defer_accept {
+        warn_if_refused("the deferred accept", alcyon_mmsg::set_tcp_defer_accept(fd.as_fd(), 1));
+    }
+    if tuning.tfo {
+        // TFO needs a queue length: use the effective backlog, as `HAProxy` does.
+        warn_if_refused("the TCP fast open", alcyon_mmsg::set_tcp_fastopen(fd.as_fd(), backlog));
+    }
+}
+
 /// The `listen()` backlog of a bind, `listener_backlog()` of `HAProxy` (src/listener.c): the
-/// bind's `backlog`, else the proxy's `backlog`, else the bind's `maxconn` (the `bind`
-/// keyword is refused here), else the proxy's `maxconn` -- the global one when the proxy sets
-/// none, measured -- else 1024. 0 is unset. The kernel caps it at `net.core.somaxconn`.
+/// bind's `backlog`, else the proxy's `backlog`, else the bind's `maxconn` (the `bind ...
+/// maxconn` keyword), else the proxy's `maxconn` -- the global one when the proxy sets none,
+/// measured -- else 1024. 0 is unset. The kernel caps it at `net.core.somaxconn`.
 #[must_use]
-pub fn listener_backlog(bind_backlog: Option<u32>, proxy_backlog: u32, proxy_maxconn: u32) -> i32 {
+pub fn listener_backlog(bind_backlog: Option<u32>, proxy_backlog: u32, bind_maxconn: u32, proxy_maxconn: u32) -> i32 {
     let proxy_maxconn = if proxy_maxconn == 0 { crate::globalconn::hard() } else { proxy_maxconn };
-    let v = [bind_backlog.unwrap_or(0), proxy_backlog, proxy_maxconn].into_iter().find(|&v| v != 0).unwrap_or(1024);
+    let v = [bind_backlog.unwrap_or(0), proxy_backlog, bind_maxconn, proxy_maxconn].into_iter().find(|&v| v != 0).unwrap_or(1024);
     i32::try_from(v).unwrap_or(i32::MAX)
 }
 
@@ -157,6 +213,28 @@ impl Listener {
     /// # Errors
     /// Propagates socket creation, bind or listen failure.
     pub fn bind_tuned(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
+        let mut listener = Self::bind_common(addr, backlog, proxy, tuning)?;
+        listener.listen()?;
+        Ok(listener)
+    }
+
+    /// Binds a TCP listener without `listen()`ing it: the engine listens on every
+    /// listener once all workers have bound (T281), so the first bind accepts only
+    /// after every bind accepts.
+    ///
+    /// # Errors
+    /// Propagates a failure to create the socket, set options, bind, or read the bound address.
+    pub fn bind_tuned_no_listen(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
+        let mut listener = Self::bind_common(addr, backlog, proxy, tuning)?;
+        listener.fresh = true;
+        Ok(listener)
+    }
+
+    /// Binds a socket without `listen()`ing it, shared by both entry points.
+    ///
+    /// # Errors
+    /// Propagates a failure to create the socket, set options, bind, or read the bound address.
+    fn bind_common(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
         let family = match addr {
             SocketAddr::V4(_) => AddressFamily::INET,
             SocketAddr::V6(_) => AddressFamily::INET6,
@@ -177,10 +255,15 @@ impl Listener {
             let _ = net::sockopt::set_ipv6_v6only(&fd, tuning.v6only.unwrap_or(true));
         }
         apply_tuning(&fd, tuning);
+        // `transparent` and `interface` must be set before the bind (see
+        // `apply_bind_options`).
+        apply_bind_options(&fd, family, tuning);
 
         let any = to_any(addr);
         net::bind_any(&fd, &any)?;
-        net::listen(&fd, backlog)?;
+        // `defer-accept` and `tfo` must be set before the `listen()` (see
+        // `apply_listen_options`).
+        apply_listen_options(&fd, tuning, backlog);
 
         let bound_addr = if addr.port() == 0 {
             net::getsockname(&fd)
@@ -211,8 +294,10 @@ impl Listener {
             fd,
             addr: bound_addr,
             unix_path: None,
+            abstract_name: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -221,9 +306,25 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
+            http_hardening: 0,
             backlog,
             rate_paused: false,
+            stopped: false,
+            fresh: true,
         })
+    }
+
+    /// `listen()`s a freshly bound socket. A no-op on an adopted one (already listening).
+    ///
+    /// # Errors
+    /// Propagates a failure to listen.
+    pub fn listen(&mut self) -> io::Result<()> {
+        if !self.fresh {
+            return Ok(());
+        }
+        net::listen(&self.fd, self.backlog)?;
+        self.fresh = false;
+        Ok(())
     }
 
     /// Takes over a listening socket inherited from the previous process through
@@ -248,7 +349,8 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        if !net::sockopt::get_socket_acceptconn(&fd)? {
+        let listening = net::sockopt::get_socket_acceptconn(&fd)?;
+        if !listening {
             return Err(bad("not listening"));
         }
         let local = match net::getsockname(&fd)? {
@@ -270,8 +372,10 @@ impl Listener {
             fd,
             addr,
             unix_path: None,
+            abstract_name: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -280,8 +384,11 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
+            http_hardening: 0,
             backlog: 1024,
             rate_paused: false,
+            stopped: false,
+            fresh: false,
         })
     }
 
@@ -293,9 +400,25 @@ impl Listener {
     ///   at `path` with `RENAME_NOREPLACE` when `path` was absent or atomic `rename` after
     ///   re-checking that `path` is still a socket.
     ///
+    /// When `uid` or `gid` is set, `chown` is applied to the socket file; when `mode` is set,
+    /// `chmod` is applied. Both are applied on the temporary name **before** the rename, as
+    /// `HAProxy`'s `sock_unix_bind_receiver` does, so the socket never appears at `path` with
+    /// the wrong mode or owner. The owner/mode settings come from the bind's `mode`/`uid`/`gid`
+    /// options, with the global `unix-bind` options as the fallback (combined by the caller via
+    /// `BindConfig::effective_unix_opts`).
+    ///
     /// # Errors
-    /// Refuses overlong paths, existing non-sockets, and OS socket/bind/listen/rename errors.
-    pub fn bind_unix(path: &Path, backlog: i32, proxy: u32) -> io::Result<Self> {
+    /// Refuses overlong paths, existing non-sockets, and OS socket/bind/listen/rename errors; a
+    /// `chown`/`chmod` failure is reported as `cannot change UNIX socket ownership` (the path is
+    /// appended by the caller, matching `HAProxy`).
+    pub fn bind_unix_with_opts(
+        path: &Path,
+        backlog: i32,
+        proxy: u32,
+        mode: Option<u32>,
+        uid: Option<i32>,
+        gid: Option<i32>,
+    ) -> io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::FileTypeExt;
 
@@ -347,6 +470,12 @@ impl Listener {
         let mut cleanup = TempSocketGuard(&tempname, true);
         net::listen(&fd, backlog)?;
 
+        // Apply the socket file's ownership and permissions on the temporary name, before the
+        // rename, as `HAProxy` does (`sock_unix_bind_receiver`): `chown` only when a uid or gid
+        // is set, `chmod` only when a mode is set. A failure is reported as
+        // "cannot change UNIX socket ownership" (the caller appends the path).
+        apply_unix_socket_owner_mode(&tempname, mode, uid, gid)?;
+
         // Replace an existing socket atomically; if target was absent (or ceased to be a
         // socket concurrently), require RENAME_NOREPLACE so a racing non-socket is never clobbered.
         if target_exists && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
@@ -366,8 +495,62 @@ impl Listener {
             fd,
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: Some(Box::new(path.to_path_buf())),
+            abstract_name: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
+            tls: None,
+            name: None,
+            accept_proxy: false,
+            accept_proxy_v2: false,
+            accept_netscaler_cip: None,
+            proto_h2: false,
+            tcp_save_syn: 0,
+            luid: 0,
+            http_hardening: 0,
+            backlog,
+            rate_paused: false,
+            stopped: false,
+            fresh: false,
+        })
+    }
+
+    /// Binds a UNIX domain stream listening socket at `path` with no explicit ownership or
+    /// permission settings (the socket keeps the default `0777 & ~umask` mode and current
+    /// owner). Thin wrapper over [`Listener::bind_unix_with_opts`].
+    pub fn bind_unix(path: &Path, backlog: i32, proxy: u32) -> io::Result<Self> {
+        Self::bind_unix_with_opts(path, backlog, proxy, None, None, None)
+    }
+
+    /// Binds a Linux abstract `AF_UNIX` stream socket: `name` zero-padded to the whole
+    /// `sun_path` when `padded` (`abns@`, `HAProxy`'s `AF_CUST_ABNS`), as written otherwise
+    /// (`abnsz@`). Abstract sockets have no file: nothing to unlink, no `mode` to apply.
+    ///
+    /// # Errors
+    /// The name is too long, or bind/listen fails (`EADDRINUSE` while another process holds
+    /// the name).
+    pub fn bind_abstract(name: &str, padded: bool, backlog: i32, proxy: u32) -> io::Result<Self> {
+        use std::os::linux::net::SocketAddrExt;
+        let mut bytes = name.as_bytes().to_vec();
+        if padded {
+            bytes.resize(107, 0);
+        }
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&bytes)?;
+        let l = std::os::unix::net::UnixListener::bind_addr(&addr)?;
+        l.set_nonblocking(true)?;
+        // bind_addr listens with the default backlog; re-apply the bind's backlog.
+        let fd: OwnedFd = l.into();
+        net::listen(&fd, backlog)?;
+        Ok(Listener {
+            fd,
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            unix_path: None,
+            abstract_name: Some(Box::from(name)),
+            http_hardening: 0,
+            fresh: false,
+            proxy,
+            maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -378,6 +561,54 @@ impl Listener {
             luid: 0,
             backlog,
             rate_paused: false,
+            stopped: false,
+        })
+    }
+
+    /// Adopts an existing listening abstract `AF_UNIX` socket (shared across worker threads
+    /// from prebinding). Verifies the descriptor is a listening `AF_UNIX` `SOCK_STREAM`
+    /// socket before trusting it.
+    ///
+    /// # Errors
+    /// Refuses descriptors that are not listening UNIX stream sockets.
+    pub fn adopt_abstract(fd: OwnedFd, name: &str, backlog: i32, proxy: u32) -> io::Result<Self> {
+        let bad = |why: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("inherited abstract unix socket for {name}: {why}"),
+            )
+        };
+        if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
+            return Err(bad("not a stream socket"));
+        }
+        if !net::sockopt::get_socket_acceptconn(&fd)? {
+            return Err(bad("not listening"));
+        }
+        if !matches!(net::getsockname(&fd)?, rustix::net::SocketAddrAny::Unix(_)) {
+            return Err(bad("not a unix socket"));
+        }
+        rustix::io::ioctl_fionbio(&fd, true)?;
+        Ok(Listener {
+            fd,
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            unix_path: None,
+            abstract_name: Some(Box::from(name)),
+            http_hardening: 0,
+            fresh: false,
+            proxy,
+            maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
+            tls: None,
+            name: None,
+            accept_proxy: false,
+            accept_proxy_v2: false,
+            accept_netscaler_cip: None,
+            proto_h2: false,
+            tcp_save_syn: 0,
+            luid: 0,
+            backlog,
+            rate_paused: false,
+            stopped: false,
         })
     }
 
@@ -408,8 +639,10 @@ impl Listener {
             fd,
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: Some(Box::new(path.to_path_buf())),
+            abstract_name: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -418,8 +651,11 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: 0,
             luid: 0,
+            http_hardening: 0,
             backlog,
             rate_paused: false,
+            stopped: false,
+            fresh: false,
         })
     }
 
@@ -462,21 +698,53 @@ impl Listener {
     /// True when this listener is bound to a UNIX domain stream socket.
     #[must_use]
     pub const fn is_unix(&self) -> bool {
-        self.unix_path.is_some()
+        self.unix_path.is_some() || self.abstract_name.is_some()
     }
 
-    /// The bound filesystem path of a UNIX domain listener, or `None` on inet.
+    /// The bound filesystem path of a UNIX domain listener, or `None` on inet and on
+    /// abstract binds.
     #[must_use]
     pub fn unix_path(&self) -> Option<&Path> {
         self.unix_path.as_deref().map(PathBuf::as_path)
     }
 
+    /// The abstract socket name of this listener, or `None` on inet and path binds.
+    #[must_use]
+    pub fn abstract_name(&self) -> Option<&str> {
+        self.abstract_name.as_deref()
+    }
+
     /// True when this listener has reached its connection cap and should stop
     /// accepting. `HAProxy` stops polling the listener rather than accepting and closing,
-    /// so the backlog applies backpressure instead of the proxy burning syscalls.
+    /// so the backlog applies backpressure instead of the proxy burning syscalls. A listener
+    /// is full when either the proxy's `maxconn` or the bind's `maxconn` is reached.
     #[must_use]
     pub fn is_full(&self) -> bool {
-        self.maxconn.is_full()
+        self.maxconn.is_full() || self.bind_maxconn.is_full()
+    }
+
+    /// Atomically take one connection slot from this listener: increments both the proxy's
+    /// `maxconn` and the bind's `maxconn`, and rolls the proxy's back off if the bind's cap
+    /// is already reached. Returns false when either limit forbids a new connection (in
+    /// which case neither counter is changed).
+    #[must_use]
+    pub fn try_take(&self) -> bool {
+        if self.maxconn.try_inc() {
+            if self.bind_maxconn.try_inc() {
+                return true;
+            }
+            // The bind cap was reached after taking the proxy slot: free the proxy slot so
+            // the proxy's count is not over-claimed by a listener that will not accept.
+            self.maxconn.dec();
+        }
+        false
+    }
+
+    /// Free one connection slot from this listener: decrement both the proxy's `maxconn`
+    /// and the bind's `maxconn` (saturating, so a slot is never under-counted).
+    pub fn release(&self) {
+        self.maxconn.dec();
+        self.bind_maxconn.dec();
     }
 
     /// Accepts one connection.
@@ -507,6 +775,9 @@ impl Listener {
                 // initial window, e.g. 64 KB) stalls ~40 ms on Nagle + the client's delayed
                 // ACK (T185). Failure is ignored: UNIX sockets have no such option.
                 let _ = net::sockopt::set_tcp_nodelay(&fd, true);
+                // `tune.{rcvbuf,sndbuf,notsent-lowat}.client`: socket options set on every
+                // accepted client connection (session_accept_fd). No-op when none are set.
+                crate::tune::apply_client_tuning(&fd, true);
                 Ok(Some((fd, peer)))
             }
             // Two distinct meanings, one response.
@@ -535,11 +806,55 @@ impl Listener {
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         ) {
             Ok(fd) if crate::globalconn::past_maxsock(fd.as_raw_fd()) => Err(Errno::MFILE.into()),
-            Ok(fd) => Ok(Some(fd)),
+            Ok(fd) => {
+                // `tune.{rcvbuf,sndbuf}.client`: socket options set on every accepted client
+                // connection (session_accept_fd). `TCP_NOTSENT_LOWAT` is IPv4/IPv6 only, so it
+                // is skipped for UNIX sockets. No-op when none are set.
+                crate::tune::apply_client_tuning(&fd, false);
+                Ok(Some(fd))
+            }
             Err(Errno::AGAIN | Errno::CONNABORTED | Errno::INTR) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// Applies the requested ownership and permissions to a UNIX socket file.
+///
+/// Mirrors `sock_unix_bind_receiver` in `HAProxy`: `chown` is performed only when a uid or gid is
+/// set (a `None` component is left unchanged by `chown`), and `chmod` only when a mode is set.
+/// The operations run on the temporary name before the rename so the socket never appears at its
+/// final path with the wrong owner or mode.
+///
+/// # Errors
+/// Returns an `io::Error` with message `cannot change UNIX socket ownership (<reason>)` where
+/// `<reason>` is the OS error text, matching `HAProxy`'s wording (the caller appends the path).
+pub(crate) fn apply_unix_socket_owner_mode(path: &Path, mode: Option<u32>, uid: Option<i32>, gid: Option<i32>) -> io::Result<()> {
+    if uid.is_some() || gid.is_some() {
+        // `chown` leaves a component unchanged when given `None`, so only the requested
+        // owner/group is changed, as `HAProxy` does (it only chowns when a uid or gid is set).
+        let owner = uid.map(|u| nix::unistd::Uid::from(u as u32));
+        let group = gid.map(|g| nix::unistd::Gid::from(g as u32));
+        if let Err(e) = nix::unistd::chown(path, owner, group) {
+            let msg = e.to_string();
+            return Err(ownership_error(&msg));
+        }
+    }
+    if let Some(mode) = mode {
+        let perms = std::fs::Permissions::from_mode(mode);
+        if let Err(e) = std::fs::set_permissions(path, perms) {
+            let msg = e.to_string();
+            return Err(ownership_error(&msg));
+        }
+    }
+    Ok(())
+}
+
+/// Formats a failed ownership/permission change as `cannot change UNIX socket ownership (<reason>)`,
+/// using the OS error text as the reason, matching `HAProxy`'s wording.
+fn ownership_error(msg: &str) -> io::Error {
+    let why = msg.split_once(": ").map(|(_, rest)| rest).unwrap_or(msg);
+    io::Error::new(io::ErrorKind::Other, format!("cannot change UNIX socket ownership ({why})"))
 }
 
 use crate::raw::{from_any, to_any};
@@ -557,6 +872,32 @@ mod tests {
     fn binds_and_reports_its_address() {
         let l = Listener::bind(loopback0(), 128, 0).expect("bind");
         assert!(l.raw_fd() >= 0);
+    }
+
+    #[test]
+    fn apply_unix_socket_owner_mode_reports_os_errors() {
+        // A nonexistent path fails both the `chown` (uid/gid set) and the `chmod` (mode set)
+        // paths; both must be reported as "cannot change UNIX socket ownership (...)".
+        let path = std::path::PathBuf::from("/t281-no-such-socket-xyz");
+        let err = apply_unix_socket_owner_mode(&path, None, Some(1000), Some(1000)).unwrap_err();
+        assert!(
+            err.to_string().starts_with("cannot change UNIX socket ownership ("),
+            "chown error: {err}"
+        );
+        let err = apply_unix_socket_owner_mode(&path, Some(0o600), None, None).unwrap_err();
+        assert!(
+            err.to_string().starts_with("cannot change UNIX socket ownership ("),
+            "chmod error: {err}"
+        );
+    }
+
+    #[test]
+    fn ownership_error_strips_the_os_error_prefix() {
+        // nix reports "EPERM: Operation not permitted"; keep only the OS text, as `HAProxy` does.
+        assert_eq!(
+            ownership_error("EPERM: Operation not permitted").to_string(),
+            "cannot change UNIX socket ownership (Operation not permitted)"
+        );
     }
 
     #[test]
@@ -724,8 +1065,10 @@ mod tests {
                 .expect("unlistening unix"),
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: Some(Box::new(sock.clone())),
+            abstract_name: None,
             proxy: 0,
             maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
             tls: None,
             name: None,
             accept_proxy: false,
@@ -736,6 +1079,9 @@ mod tests {
             luid: 0,
             backlog: 16,
             rate_paused: false,
+            stopped: false,
+            fresh: false,
+            http_hardening: 0,
         };
         assert!(unlistening.accept_unix().is_err());
 
@@ -765,5 +1111,55 @@ mod tests {
             let _g = TempSocketGuard(&reg, true);
         }
         assert!(reg.exists(), "TempSocketGuard must not unlink a regular file");
+    }
+
+    #[test]
+    fn abstract_bind_accept_adopt_and_fail_closed_checks() {
+        use std::os::unix::net::UnixStream;
+        use std::os::linux::net::SocketAddrExt;
+
+        let name = format!("alcyon-test-abstract-{}", std::process::id());
+
+        // Fresh exact-length bind, idle accept, active accept, adopt_abstract.
+        let l = Listener::bind_abstract(&name, false, 16, 3).expect("bind_abstract");
+        assert!(l.is_unix());
+        assert_eq!(l.abstract_name(), Some(name.as_str()));
+        assert!(l.unix_path().is_none());
+        assert!(l.accept_unix().expect("idle").is_none());
+
+        let dup = l.borrowed_fd().try_clone_to_owned().expect("dup");
+        let adopted = Listener::adopt_abstract(dup, &name, 16, 3).expect("adopt_abstract");
+        assert!(adopted.is_unix());
+        assert_eq!(adopted.abstract_name(), Some(name.as_str()));
+        let _c = UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&name).expect("addr")).expect("connect");
+        assert!(adopted.accept_unix().expect("accept_unix").is_some(), "abstract listener must accept");
+        drop(adopted);
+        drop(l);
+
+        // Padded bind: the name is NUL-padded to the whole sun_path, so a padded connect
+        // succeeds and an exact-length one is refused.
+        let padded_name = format!("alcyon-test-abstract-padded-{}", std::process::id());
+        let p = Listener::bind_abstract(&padded_name, true, 16, 3).expect("bind_abstract padded");
+        assert!(p.is_unix());
+        let mut padded_bytes = padded_name.as_bytes().to_vec();
+        padded_bytes.resize(107, 0);
+        let padded_addr = std::os::unix::net::SocketAddr::from_abstract_name(&padded_bytes).expect("padded addr");
+        let _c = std::os::unix::net::UnixStream::connect_addr(&padded_addr).expect("padded connect");
+        assert!(p.accept_unix().expect("accept").is_some(), "padded listener must accept");
+        let _exact = UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&padded_name).expect("addr"));
+        drop(p);
+
+        // adopt_abstract refuses datagram, non-listening, and inet sockets.
+        let dgram = net::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
+        assert!(Listener::adopt_abstract(dgram, &name, 16, 0).is_err());
+        let idle_ux = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
+        assert!(Listener::adopt_abstract(idle_ux, &name, 16, 0).is_err());
+        let tcp = Listener::bind(loopback0(), 16, 0).expect("tcp");
+        let tcp_dup = tcp.borrowed_fd().try_clone_to_owned().expect("dup tcp");
+        assert!(Listener::adopt_abstract(tcp_dup, &name, 16, 0).is_err());
+
+        // A second listener on the same abstract name is refused (EADDRINUSE).
+        let _held = Listener::bind_abstract(&name, false, 16, 0).expect("first bind");
+        assert!(Listener::bind_abstract(&name, false, 16, 0).is_err());
     }
 }

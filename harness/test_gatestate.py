@@ -108,6 +108,8 @@ class TestTreeKey(unittest.TestCase):
         # insreq-quick: its skip and its reference change its verdict; unset keeps old keys.
         self.assertNotEqual(self.key(ALCYON_GATE_SKIP_INSREQ="1"), k1)
         self.assertNotEqual(self.key(ALCYON_MEASURE_REF="HEAD"), k1)
+        # Its budget too (a local-model case's share, 11-28).
+        self.assertNotEqual(self.key(ALCYON_INSREQ_BUDGET="0.1"), k1)
         self.assertEqual(self.key(ALCYON_GATE_SKIP_INSREQ=""), k1)
         before = git(self.r.path, "rev-parse", "HEAD")
         self.r.write("crates/x/src/lib.rs", "fn a() {}\nfn c() {}\n")
@@ -349,13 +351,21 @@ class DriverCase(unittest.TestCase):
             os.unlink(ran)
         p = subprocess.run(["bash", "tools/checkin.sh", *args], cwd=self.r.path, env=self.env,
                            capture_output=True, text=True, timeout=60)
-        stages = open(ran).read().split() if os.path.exists(ran) else []
+        if os.path.exists(ran):
+            with open(ran) as f:
+                stages = f.read().split()
+        else:
+            stages = []
         return p.returncode, p.stdout + p.stderr, stages
 
+    _ALL_STAGES: list[str] | None = None
+
     def all_stages(self) -> list[str]:
-        p = subprocess.run(["bash", "tools/checkin.sh", "--list"], cwd=self.r.path,
-                           env=self.env, capture_output=True, text=True, check=True)
-        return [line.split()[0] for line in p.stdout.splitlines() if line.strip()]
+        if DriverCase._ALL_STAGES is None:
+            p = subprocess.run(["bash", "tools/checkin.sh", "--list"], cwd=self.r.path,
+                               env=self.env, capture_output=True, text=True, check=True)
+            DriverCase._ALL_STAGES = [line.split()[0] for line in p.stdout.splitlines() if line.strip()]
+        return list(DriverCase._ALL_STAGES)
 
 
 class TestCheckinDriver(DriverCase):
@@ -437,16 +447,62 @@ class TestCheckinDriver(DriverCase):
 
 class TestCarryFromParent(DriverCase):
     """T608: a child whose diff from the parent is only crates/*/tests/** carries the stages
-    that read no test file (smoke, diff-fuzz, surface) from the parent's full gate."""
+    that read no test file (smoke, diff-fuzz, surface, measure) and passed on the parent."""
 
-    CARRIED = ["smoke", "diff-fuzz", "surface"]
+    CARRIED = ["smoke", "diff-fuzz", "surface", "measure"]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Build the template repo + passed parent gate state once, then copy per test.
+        cls._tpl_r = Repo()
+        root = os.path.dirname(HERE)
+        for rel in ("tools/checkin.sh", "harness/gatestate.py", "harness/covercheck.py"):
+            os.makedirs(os.path.join(cls._tpl_r.path, os.path.dirname(rel)), exist_ok=True)
+            shutil.copy2(os.path.join(root, rel), os.path.join(cls._tpl_r.path, rel))
+        cls._tpl_r.commit("gate")
+        cls._tpl_aux = tempfile.TemporaryDirectory()
+        cls._tpl_base = git(cls._tpl_r.path, "rev-parse", "HEAD")
+        fake = os.path.join(cls._tpl_aux.name, "fake")
+        os.makedirs(fake)
+        env = dict(os.environ, ALCYON_CHECKIN_FAKE=fake,
+                   ALCYON_GATE_STATE=os.path.join(cls._tpl_aux.name, "state"),
+                   ALCYON_GATE_HISTORY=os.path.join(cls._tpl_aux.name, "history.tsv"),
+                   CARGO_TARGET_DIR=os.path.join(cls._tpl_aux.name, "target"),
+                   ALCYON_COVERCHECK_BASE=cls._tpl_base, PYTHONDONTWRITEBYTECODE="1")
+        env.pop("ALCYON_GATE_SKIP_MEASURE", None)
+        env.pop("COVERCHECK", None)
+        p = subprocess.run(["bash", "tools/checkin.sh"], cwd=cls._tpl_r.path, env=env,
+                           capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0, p.stdout + p.stderr
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tpl_r.close()
+        cls._tpl_aux.cleanup()
 
     def setUp(self) -> None:
-        super().setUp()
-        # A base that does not move with HEAD, as on a branch (the key holds it).
-        self.env["ALCYON_COVERCHECK_BASE"] = git(self.r.path, "rev-parse", "HEAD")
-        rc, out, _ran = self.run_gate()
-        self.assertEqual(rc, 0, out)
+        self.aux = tempfile.TemporaryDirectory()
+        repo_path = os.path.join(self.aux.name, "repo")
+        shutil.copytree(self._tpl_r.path, repo_path)
+        self.r = Repo.__new__(Repo)
+        self.r._td = None
+        self.r.path = repo_path
+        state_src = os.path.join(self._tpl_aux.name, "state")
+        state_dst = os.path.join(self.aux.name, "state")
+        if os.path.exists(state_src):
+            shutil.copytree(state_src, state_dst)
+        self.fake = os.path.join(self.aux.name, "fake")
+        os.makedirs(self.fake)
+        self.env = dict(os.environ, ALCYON_CHECKIN_FAKE=self.fake,
+                        ALCYON_GATE_STATE=state_dst,
+                        ALCYON_GATE_HISTORY=os.path.join(self.aux.name, "history.tsv"),
+                        CARGO_TARGET_DIR=os.path.join(self.aux.name, "target"),
+                        ALCYON_COVERCHECK_BASE=self._tpl_base, PYTHONDONTWRITEBYTECODE="1")
+        self.env.pop("ALCYON_GATE_SKIP_MEASURE", None)
+        self.env.pop("COVERCHECK", None)
+
+    def tearDown(self) -> None:
+        self.aux.cleanup()
 
     def rest(self):
         return [s for s in self.all_stages() if s not in self.CARRIED]
@@ -466,7 +522,7 @@ class TestCarryFromParent(DriverCase):
         self.r.commit("test-only fix")
         _rc, out, ran = self.run_gate()
         for s in ("tripwire", "suite", "covercheck", "lint", "findings", "harness-tests",
-                  "oracles", "haproxy", "measure", "stray"):
+                  "oracles", "haproxy", "stray"):
             self.assertIn(s, ran, out)
 
     def test_a_src_change_carries_nothing(self):
@@ -496,16 +552,45 @@ class TestCarryFromParent(DriverCase):
         self.assertEqual(ran, self.all_stages(), out)
         self.assertNotIn("carried", out)
 
-    def test_a_parent_with_a_failed_stage_carries_nothing(self):
+    def test_a_parent_that_failed_on_covercheck_still_carries_its_passed_stages(self):
+        # 12-05: the measuring gate failed on covercheck alone; the test-only fix must not
+        # pay for a second measurement.
         self.r.write("crates/x/src/lib.rs", "fn a() {}\nfn b() {}\n")
         self.r.commit("src")
-        self.stage("suite", "exit 1\n")
+        self.stage("covercheck", "exit 1\n")
         self.run_gate()
-        os.unlink(os.path.join(self.fake, "suite"))
+        os.unlink(os.path.join(self.fake, "covercheck"))
+        self.r.write("crates/x/tests/it/a.rs", "// t\n")
+        self.r.commit("test-only fix")
+        rc, out, ran = self.run_gate()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(ran, self.rest(), out)
+        self.assertRegex(out, r"measure\s+PASS \(carried from [0-9a-f]+\)")
+
+    def test_a_stage_that_failed_on_the_parent_is_not_carried(self):
+        self.r.write("crates/x/src/lib.rs", "fn a() {}\nfn b() {}\n")
+        self.r.commit("src")
+        self.stage("smoke", "exit 1\n")
+        self.run_gate()
+        os.unlink(os.path.join(self.fake, "smoke"))
         self.r.write("crates/x/tests/it/a.rs", "// t\n")
         self.r.commit("test-only fix")
         _rc, out, ran = self.run_gate()
-        self.assertEqual(ran, self.all_stages(), out)
+        self.assertIn("smoke", ran, out)
+        self.assertNotIn("measure", ran, out)
+
+    def test_a_measure_skipped_on_the_parent_is_not_carried(self):
+        # A non-exclusive gate skips measure; that is no measurement to carry.
+        self.r.write("crates/x/src/lib.rs", "fn a() {}\nfn b() {}\n")
+        self.r.commit("src")
+        self.stage("measure", 'echo "non-exclusive" > "$ALCYON_CHECKIN_SKIP_FILE"\n')
+        self.run_gate()
+        os.unlink(os.path.join(self.fake, "measure"))
+        self.r.write("crates/x/tests/it/a.rs", "// t\n")
+        self.r.commit("test-only fix")
+        _rc, out, ran = self.run_gate()
+        self.assertIn("measure", ran, out)
+        self.assertNotIn("smoke", ran, out)
 
     def test_a_failure_in_a_rerun_stage_still_fails_the_verdict(self):
         self.r.write("crates/x/tests/it/a.rs", "// t\n")

@@ -100,7 +100,9 @@ pub fn is_server_available(proxy: &Proxy, idx: usize) -> bool {
     } else {
         return false;
     }
-    if let Some(mc) = proxy.srv_set().maxconn_at(idx) {
+    // The dynamic limit: with `minconn` set, the server takes its `maxconn` only once the
+    // backend's connection count reaches `fullconn` (`srv_dynamic_maxconn`).
+    if let Some(mc) = proxy.srv_set().dynamic_maxconn(idx) {
         if mc > 0 {
             let act = proxy.srv_set().actconn_at(idx);
             if act >= mc {
@@ -136,9 +138,8 @@ pub fn any_full(proxy: &Proxy) -> bool {
         is_server_up(proxy, idx)
             && !avoided(proxy, idx)
             && proxy.srv_set().weight_at(idx).unwrap_or(1) > 0
-            && proxy.srv_set().maxconn_at(idx).is_some_and(|mc| {
-                mc > 0 && proxy.srv_set().actconn_at(idx) >= mc
-            })
+            && proxy.srv_set().dynamic_maxconn(idx)
+                .is_some_and(|mc| mc > 0 && proxy.srv_set().actconn_at(idx) >= mc)
     })
 }
 
@@ -561,15 +562,22 @@ pub fn random(proxy: &Proxy, draws: u32) -> Option<usize> {
 }
 
 /// Weighted Least Connections (`balance leastconn`).
-/// Selects the server with the lowest connection load relative to its configured weight.
-/// Conforms to HAProxy's `fwlc` algorithm (comparing `(actconn + 1) / weight`).
+/// Selects the server with the lowest connection load relative to its configured weight,
+/// rotating the scan start across picks so equal-load ties (e.g. `actconn == 0`) distribute
+/// across all eligible servers rather than starving later/added slots, matching `HAProxy` `fwlc`.
 #[must_use]
 pub fn leastconn(proxy: &Proxy) -> Option<usize> {
+    let n = proxy.srv_set().len();
+    if n == 0 {
+        return first_backup(proxy);
+    }
+    let start = proxy.next_server_idx.fetch_add(1, Ordering::Relaxed) % n;
     let mut best_idx = None;
     let mut best_load_metric = (u64::MAX, 1u64); // (load * other_weight, weight)
 
     // First pass: try primary (non-backup) servers
-    for idx in 0..proxy.srv_set().len() {
+    for step in 0..n {
+        let idx = (start + step) % n;
         let is_backup = proxy.srv_set().backup_at(idx);
         if !is_backup && is_selectable(proxy, idx) {
             let conn = u64::from(proxy.srv_set().actconn_at(idx));
@@ -917,10 +925,75 @@ fn consistent_pick(proxy: &Proxy, hash: impl FnOnce(usize) -> u32, cache: &mut L
     let start = if dp <= dn { prev } else { next };
 
     match proxy.hash_preserve_affinity {
-        HashPreserveAffinity::MaxConn | HashPreserveAffinity::Always => (0..points.len())
-            .map(|step| points[(start + step) % points.len()].1 as usize)
-            .find(|&idx| is_server_available(proxy, idx)),
+        HashPreserveAffinity::MaxConn | HashPreserveAffinity::Always => {
+            // At factor 0 (the default) every server is eligible: the walk is the plain
+            // available-only one, no count is read.
+            let factor = proxy.hash_balance_factor;
+            (0..points.len())
+                .map(|step| points[(start + step) % points.len()].1 as usize)
+                .find(|&idx| {
+                    is_server_available(proxy, idx) && (factor == 0 || chash_server_is_eligible(ring, proxy, idx))
+                })
+        }
+        HashPreserveAffinity::MaxQueue => {
+            // `chash_get_server_hash` (`PR_O3_HASHAFNTY_MAXQUEUE`): a server is skipped only
+            // once both its `maxconn` and its `maxqueue` are full -- `served + queueslength`
+            // at or past `srv_dynamic_maxconn + maxqueue`. A server with no `maxconn` or no
+            // `maxqueue` is never skipped by this rule.
+            let factor = proxy.hash_balance_factor;
+            (0..points.len())
+                .map(|step| points[(start + step) % points.len()].1 as usize)
+                .find(|&idx| {
+                    if !is_server_up(proxy, idx) || avoided(proxy, idx) {
+                        return false;
+                    }
+                    if factor != 0 && !chash_server_is_eligible(ring, proxy, idx) {
+                        return false;
+                    }
+                    let srv_set = proxy.srv_set();
+                    let mc = srv_set.maxconn_at(idx).unwrap_or(0);
+                    let mq = srv_set.maxqueue_at(idx);
+                    if mc > 0 && mq > 0 {
+                        let dyn_mc = srv_set.dynamic_maxconn(idx).unwrap_or(mc);
+                        let used = u64::from(srv_set.actconn_at(idx)) + u64::from(srv_set.queue_len(idx));
+                        if used >= u64::from(dyn_mc) + u64::from(mq) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+        }
     }
+}
+
+/// The slots a server may hold under `hash-balance-factor` (`src/lb_chash.c` `chash_server_is_eligible`):
+/// the backend's current `served` count (the request being placed included) times the factor,
+/// rounded up, split over the ring's total weight, the remainder distributed proportionally to
+/// each server's weight, and never left at zero.
+fn chash_slots(be_served: u64, factor: u32, ew: u64, cum: u64, tot_weight: u64) -> u64 {
+    let tot_slots = (be_served * u64::from(factor) + 99) / 100;
+    let slots_per_weight = tot_slots / tot_weight;
+    let remainder = tot_slots % tot_weight;
+    let mut slots = ew * slots_per_weight;
+    slots += ((cum + ew) * remainder) / tot_weight - (cum * remainder) / tot_weight;
+    if slots == 0 {
+        slots = 1;
+    }
+    slots
+}
+
+/// With `hash-balance-factor <f>` (`f` above 0), a server whose share of the backend's current
+/// connections is full is skipped, so the ring walk tries the next server on the ring. The
+/// caller only invokes this when the factor is non-zero; at factor 0 (the default) every server
+/// is eligible and no count is read.
+fn chash_server_is_eligible(ring: &Ring, proxy: &Proxy, idx: usize) -> bool {
+    // The backend's `served` excludes the request being placed; in Alcyon `be_streams` was
+    // already incremented for it by `enter_backend` before the pick, so it already equals
+    // HAProxy's `served + 1`.
+    let be_served = proxy.counters().be_streams.load(Ordering::Relaxed) as u64;
+    let slots =
+        chash_slots(be_served, proxy.hash_balance_factor, ring.eweight[idx], ring.cumulative_weight[idx], ring.tot_weight);
+    (proxy.srv_set().actconn_at(idx) as u64) < slots
 }
 
 /// `hash_sdbm` (`src/hash.c`), `HAProxy`'s default hash function for `balance uri`, folded
@@ -1046,6 +1119,55 @@ fn full_hash(mut a: u32) -> u32 {
 const BE_WEIGHT_SCALE: u32 = 16;
 const SRV_EWGHT_RANGE: u32 = 256 * BE_WEIGHT_SCALE;
 
+/// The server's base key for the consistent-hash ring, as `chash_compute_server_key`
+/// (src/lb_chash.c) computes it: what `hash-key` selects determines the key, and `addr`/
+/// `addr-port` fall back to `id` when the server has no IPv4/IPv6 address.
+fn chash_server_key(proxy: &Proxy, idx: usize) -> u32 {
+    let puid = proxy.server_puid(idx);
+    match proxy.server_hash_key(idx) {
+        alcyon_config::ast::HashKey::Id => puid.wrapping_mul(SRV_EWGHT_RANGE),
+        // `full_hash(htonl(puid))`: the id in network byte order.
+        alcyon_config::ast::HashKey::Id32 => full_hash(puid.to_be()),
+        alcyon_config::ast::HashKey::Guid => match proxy.server_guid(idx) {
+            Some(guid) => alcyon_sample::hash::hash_xxh32(guid.as_bytes(), 0),
+            None => puid.wrapping_mul(SRV_EWGHT_RANGE),
+        },
+        // `addr`/`addr-port` fall back to `id` when the server has no address: its name did
+        // not resolve (`SRV_ADMF_RMAINT`, so `server_rmaint`), which is how HAProxy tells
+        // `AF_UNSPEC` apart from `AF_INET`/`AF_INET6` (`chash_compute_server_key`).
+        alcyon_config::ast::HashKey::Addr => match proxy.srv_set().addr_get(idx).filter(|_| !proxy.server_rmaint(idx)) {
+            Some(addr) => server_addr_key(addr, 0),
+            None => puid.wrapping_mul(SRV_EWGHT_RANGE),
+        },
+        alcyon_config::ast::HashKey::AddrPort => match proxy.srv_set().addr_get(idx).filter(|_| !proxy.server_rmaint(idx)) {
+            Some(addr) => server_addr_key(addr, full_hash(addr.port() as u32)),
+            None => puid.wrapping_mul(SRV_EWGHT_RANGE),
+        },
+    }
+}
+
+/// The IPv4 address bytes in network byte order, read as a host-ordered u32, as
+/// `in_addr.s_addr` is (src/lb_chash.c): on a little-endian host that is the byte-swap of
+/// the natural value.
+fn v4_s_addr(octets: [u8; 4]) -> u32 {
+    #[cfg(target_endian = "little")]
+    { u32::from_le_bytes(octets) }
+
+    #[cfg(target_endian = "big")]
+    { u32::from_be_bytes(octets) }
+}
+
+/// The address part of the server key, seeded at `0` for `addr` and `full_hash(port)` for
+/// `addr-port`. For IPv4 the address folds into the seed with `full_hash`; for IPv6 with
+/// XXH32 (seeded). In both cases the address bytes are in network byte order, read as a
+/// host-ordered value (as `in_addr.s_addr` is, src/lb_chash.c).
+fn server_addr_key(addr: std::net::SocketAddr, seed: u32) -> u32 {
+    match addr {
+        std::net::SocketAddr::V4(a) => full_hash(seed.wrapping_add(v4_s_addr(a.ip().octets()))),
+        std::net::SocketAddr::V6(a) => alcyon_sample::hash::hash_xxh32(&a.ip().octets(), seed),
+    }
+}
+
 /// Who the ring serves, as `chash_get_server_hash` decides it.
 #[derive(Debug, Default)]
 enum RingMembers {
@@ -1068,6 +1190,14 @@ struct Ring {
     /// How many servers hold points (`tot_used`), counted when the ring is built so that
     /// a request does not count them.
     servers: usize,
+    /// `hash-balance-factor`: the sum of the ring members' effective weights
+    /// (`cur_eweight`), and, per server index, the member's own effective weight and the
+    /// sum of the weights of the members before it (`cumulative_weight`), in the same
+    /// units as HAProxy's `recount_servers`. Built once per generation; per request the
+    /// pick only reads them.
+    tot_weight: u64,
+    eweight: Vec<u64>,
+    cumulative_weight: Vec<u64>,
 }
 
 impl Ring {
@@ -1086,16 +1216,28 @@ impl Ring {
         self.built_from.extend((0..proxy.srv_set().len()).map(in_ring));
         self.points.clear();
         self.servers = 0;
+        self.tot_weight = 0;
+        self.eweight = vec![0; proxy.srv_set().len()];
+        self.cumulative_weight = vec![0; proxy.srv_set().len()];
+        let mut cum = 0u64;
         for idx in (0..proxy.srv_set().len()).filter(|&i| self.built_from[i]) {
-            // `puid`: the server's id, from 1 in declaration order around the ones
-            // with an `id`; `hash-key id` is the default.
-            let puid = proxy.server_puid(idx);
-            let base = puid.wrapping_mul(SRV_EWGHT_RANGE);
+            // `chash_compute_server_key`: the server's base key, keyed by what `hash-key`
+            // selects (`id` the default); see `chash_server_key`.
+            let base = chash_server_key(proxy, idx);
             let nodes = proxy.srv_set().weight_at(idx).unwrap_or(1) * BE_WEIGHT_SCALE;
             let server = u32::try_from(idx).unwrap_or(u32::MAX);
             self.points.extend((0..nodes).map(|j| (full_hash(base.wrapping_add(j)), server)));
             self.servers += usize::from(nodes > 0);
+            // `hash-balance-factor`: the member's effective weight and the sum of the
+            // members' weights before it (`cumulative_weight`), the same units as
+            // HAProxy's `recount_servers`; weight-0 members are not on the ring and add
+            // nothing to the cumulative sum, so the members cover them.
+            let ew = u64::from(nodes);
+            self.eweight[idx] = ew;
+            self.cumulative_weight[idx] = cum;
+            cum += ew;
         }
+        self.tot_weight = cum;
         // Stable, so equal keys keep HAProxy's insertion order.
         self.points.sort_by_key(|&(k, _)| k);
         self.members = if !self.points.is_empty() {
@@ -1179,6 +1321,27 @@ impl LbSnapCache {
         let mut slots = Vec::new();
         slots.reserve(hash_proxies);
         Self { slots, ..Default::default() }
+    }
+
+    /// Ensures `slots` can hold every hash-balanced proxy in `table` without allocating on a
+    /// request pick, pruning slots whose backend was deleted (`Msg::Table` worker swap).
+    pub fn reserve_for_table(&mut self, table: &crate::table::Table) {
+        let hash_proxies = table.hash_proxies();
+        if hash_proxies == 0 && self.slots.is_empty() {
+            return;
+        }
+        self.slots.retain(|s| {
+            table.get(s.key as usize).is_some_and(|p| {
+                p.has_backend
+                    && matches!(
+                        p.balance,
+                        alcyon_config::BalanceAlgorithm::Uri | alcyon_config::BalanceAlgorithm::Source
+                    )
+            })
+        });
+        if self.slots.capacity() < hash_proxies {
+            self.slots.reserve(hash_proxies - self.slots.len());
+        }
     }
 
     /// Publishes the slot counts to `show pools` (once per loop pass, only when moved).
@@ -1416,6 +1579,31 @@ mod fwrr_tests {
 }
 
 #[cfg(test)]
+mod chash_factor_tests {
+    use super::chash_slots;
+
+    /// A server whose weight range holds none of the remainder and whose `slots_per_weight` is
+    /// zero would compute zero slots; HAProxy clamps to one ("But never leave a server with 0."),
+    /// so the server is never dropped.
+    #[test]
+    fn a_server_never_drops_below_one_slot() {
+        // tot_slots = (1 * 1 + 99) / 100 = 1 < tot_weight = 1000, so slots_per_weight = 0 and
+        // the single remainder slot lands on another server: this one gets 0 before the clamp.
+        assert_eq!(chash_slots(1, 1, 1, 0, 1000), 1);
+    }
+
+    /// The whole-slot and remainder parts add up, matching HAProxy's formula.
+    #[test]
+    fn slots_split_whole_and_remainder() {
+        // 10 served, factor 150: tot_slots = (10 * 150 + 99) / 100 = 15, whole 5, no remainder.
+        assert_eq!(chash_slots(10, 150, 1, 0, 3), 5);
+        // 15 served: tot_slots = 23, whole 7, remainder 2 -> the last server (cum 2, ew 1)
+        // takes the remainder (6/3 - 4/3 = 1), so 8.
+        assert_eq!(chash_slots(15, 150, 1, 2, 3), 8);
+    }
+}
+
+#[cfg(test)]
 mod uri_tests {
     use super::{full_hash, hash_key, hash_none, uri_hash_parts};
     use alcyon_config::{HashFunction, UriHash};
@@ -1502,5 +1690,62 @@ mod uri_tests {
         assert_eq!(hash_none(b"18446744073709551619", &[]), i64::MAX as u32, "overflow at the add, not the multiply");
         assert_eq!(hash_none(b"999999999999999999999", &[]), i64::MAX as u32, "digits after the overflow are eaten");
         assert_eq!(hash_none(b"", b""), 0, "an empty key");
+    }
+
+    #[test]
+    fn reserve_for_table_grows_capacity_and_prunes_deleted_backend() {
+        use super::LbSnapCache;
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\nbackend h1\n  balance uri\n  hash-type consistent\n  server s1 127.0.0.1:80\n",
+        )
+        .expect("parse");
+        let tbl = crate::engine::Engine::build_shared_state(&cfg).expect("proxies").arc();
+        let mut cache = LbSnapCache::with_hash_proxies(0);
+        assert_eq!(cache.slots.capacity(), 0);
+        cache.reserve_for_table(&tbl);
+        assert!(cache.slots.capacity() >= 1);
+        let _ = tbl[0].select_server_with_key_idx(None, Some("/a"), &mut cache);
+        assert_eq!(cache.slots.len(), 1);
+        let gone = tbl.remove(0);
+        cache.reserve_for_table(&gone);
+        assert!(cache.slots.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chash_tests {
+    use super::{chash_server_key, full_hash, server_addr_key, SRV_EWGHT_RANGE};
+
+    /// A server with no address (an unresolvable `init-addr none`, in `SRV_ADMF_RMAINT`)
+    /// falls back to the `id` key for `addr` and `addr-port`, as `chash_compute_server_key`
+    /// does when the family is neither `AF_INET` nor `AF_INET6`.
+    #[test]
+    fn addr_and_addr_port_fall_back_to_id_without_an_address() {
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\nbackend b\n  balance uri\n  hash-type consistent\n\
+             server s1 a.test:80 init-addr none hash-key addr\n\
+             server s2 127.0.0.1:2 hash-key addr\n\
+             server s3 127.0.0.2:3 hash-key addr-port\n\
+             server s4 a.test:81 init-addr none hash-key addr-port\n",
+        )
+        .expect("parse");
+        let tbl = crate::engine::Engine::build_shared_state(&cfg).expect("proxies").arc();
+        let p = &tbl[0];
+        // No address: the `id` fallback.
+        assert_eq!(chash_server_key(p, 0), p.server_puid(0).wrapping_mul(SRV_EWGHT_RANGE));
+        assert_eq!(chash_server_key(p, 3), p.server_puid(3).wrapping_mul(SRV_EWGHT_RANGE));
+        // Has an address: keyed by the address, not the id.
+        assert_ne!(chash_server_key(p, 1), p.server_puid(1).wrapping_mul(SRV_EWGHT_RANGE));
+        assert_ne!(chash_server_key(p, 2), p.server_puid(2).wrapping_mul(SRV_EWGHT_RANGE));
+    }
+
+    /// An IPv6 address is folded with XXH32 (seeded by the port for `addr-port`), not by the
+    /// IPv4 `full_hash` path.
+    #[test]
+    fn ipv6_addresses_are_xxh32() {
+        let v6: std::net::SocketAddr = "[::1]:80".parse().unwrap();
+        let addr = server_addr_key(v6, 0);
+        let addr_port = server_addr_key(v6, full_hash(80));
+        assert_ne!(addr, addr_port, "the port seed distinguishes addr from addr-port");
     }
 }

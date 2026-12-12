@@ -162,6 +162,7 @@ impl Format {
                     Part::Sample(e) => {
                         if let Some(smp) = e.eval_smp(registry, ctx) {
                             crate::engine::push_smp(out, &smp, &push);
+                            alcyon_sample::spare::give_smp(smp);
                         }
                     }
                 }
@@ -279,6 +280,15 @@ pub fn reply_pages(pages: &std::collections::HashMap<u16, alcyon_config::ErrorPa
         .collect()
 }
 
+/// A `force-persist` / `ignore-persist` rule, compiled (its condition resolved against the
+/// proxy's ACLs). The two results are one bit each per request; which wins is the first rule
+/// whose condition matches (`src/stream.c`).
+#[derive(Debug, Clone)]
+pub struct CompiledPersistRule {
+    pub is_force: bool,
+    pub cond: Cond,
+}
+
 /// A proxy's rule lists, compiled ([`crate::engine::Proxy::rules`]): one entry per rule of
 /// each list, in its order.
 #[derive(Debug, Clone, Default)]
@@ -298,6 +308,8 @@ pub struct Rules {
     pub use_backend: Vec<Rule>,
     pub use_server: Vec<Rule>,
     pub force_be: Vec<Cond>,
+    /// `force-persist` / `ignore-persist` rules, in order (the first matching rule wins).
+    pub persist_rules: Vec<CompiledPersistRule>,
     /// The `http-error` / `errorfiles` templates of `Proxy::error_replies`, by status.
     pub reply_pages: std::collections::HashMap<u16, std::sync::Arc<Reply>>,
     /// Some response rule's format reads the stream's measures: the response context then
@@ -311,6 +323,10 @@ pub struct Rules {
     pub res_uses_log_level: bool,
     /// Some `http-response` rule sets task nice (`set-nice`).
     pub res_has_set_nice: bool,
+    /// The stick-counter slots the `http-request` rules track (`track-sc<n>`), one bit per
+    /// slot: the request path tests one bit instead of scanning the rule list. Here rather
+    /// than on `Proxy`, whose size is bounded (`tests/it/struct_sizes.rs`).
+    pub sc_deferred: u128,
 }
 
 impl Rules {
@@ -334,8 +350,8 @@ impl Rules {
     #[must_use]
     pub fn with_res_actions(
         mut self,
-        http_res: &[alcyon_config::HttpResRule],
-        http_after_res: &[alcyon_config::HttpAfterResRule],
+        http_res: &[alcyon_config::Located<alcyon_config::HttpResRule>],
+        http_after_res: &[alcyon_config::Located<alcyon_config::HttpAfterResRule>],
     ) -> Self {
         self.res_uses_log_level = http_res.iter().any(|r| {
             matches!(r.action, HttpResAction::SetLogLevel(_) | HttpResAction::DoLog)
@@ -467,7 +483,7 @@ use alcyon_sample::patref;
 
 /// The `http-request` rules', in their order.
 #[must_use]
-pub fn http_req(rules: &[alcyon_config::HttpReqRule], acls: &Acls) -> Vec<Rule> {
+pub fn http_req(rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
@@ -475,9 +491,7 @@ pub fn http_req(rules: &[alcyon_config::HttpReqRule], acls: &Acls) -> Vec<Rule> 
                 HttpReqAction::Capture { expr, .. }
                 | HttpReqAction::DoResolve(alcyon_config::ast::DoResolve { expr, .. })
                 | HttpReqAction::SetVar { expr, .. }
-                | HttpReqAction::TrackSc0 { expr, .. }
-                | HttpReqAction::TrackSc1 { expr, .. }
-                | HttpReqAction::TrackSc2 { expr, .. }
+                | HttpReqAction::TrackSc { expr, .. }
                 | HttpReqAction::SetSrc { expr }
                 | HttpReqAction::SetDst { expr }
                 | HttpReqAction::SetSrcPort { expr }
@@ -490,7 +504,13 @@ pub fn http_req(rules: &[alcyon_config::HttpReqRule], acls: &Acls) -> Vec<Rule> 
                 | HttpReqAction::ScSetGpt { expr, .. }
                 | HttpReqAction::Pause { expr: Some(expr), .. }
                 | HttpReqAction::HeadersBin { expr, .. }
-                | HttpReqAction::SetTimeout { timeout_val: expr, .. } => (Some(expr.as_str()), None),
+                | HttpReqAction::SetTimeout { timeout_val: expr, .. }
+                | HttpReqAction::SetFcTos { expr }
+                | HttpReqAction::SetBcTos { expr }
+                | HttpReqAction::SetFcMark { expr }
+                | HttpReqAction::SetBcMark { expr }
+                | HttpReqAction::SetTos { expr }
+                | HttpReqAction::SetMark { expr } => (Some(expr.as_str()), None),
                 HttpReqAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
                 HttpReqAction::ReplaceHeader { repl, .. }
                 | HttpReqAction::ReplaceValue { repl, .. }
@@ -499,6 +519,7 @@ pub fn http_req(rules: &[alcyon_config::HttpReqRule], acls: &Acls) -> Vec<Rule> 
                 | HttpReqAction::ReplaceUri { repl, .. } => (None, Some((repl.as_str(), true))),
                 HttpReqAction::SetHeader { fmt, .. }
                 | HttpReqAction::AddHeader { fmt, .. }
+                | HttpReqAction::EarlyHint { fmt, .. }
                 | HttpReqAction::SetPath { fmt }
                 | HttpReqAction::SetPathq { fmt }
                 | HttpReqAction::SetQuery { fmt }
@@ -552,13 +573,21 @@ fn res_header(cond: Option<&AclCondition>, acls: &Acls, name: &str, fmt: &str) -
 
 /// The `http-response` rules', in their order.
 #[must_use]
-pub fn http_res(rules: &[alcyon_config::HttpResRule], acls: &Acls) -> Vec<Rule> {
+pub fn http_res(rules: &[alcyon_config::Located<alcyon_config::HttpResRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| match &r.action {
             HttpResAction::SetHeader { name, fmt } | HttpResAction::AddHeader { name, fmt } => res_header(r.cond.as_ref(), acls, name, fmt),
+            HttpResAction::TrackSc { expr, .. }
+            | HttpResAction::ScSetGpt0 { expr, .. } | HttpResAction::ScAddGpc { expr, .. } | HttpResAction::ScSetGpt { expr, .. } => {
+                Rule::new(r.cond.as_ref(), acls, Some(expr), None)
+            }
             HttpResAction::Capture { expr, .. } | HttpResAction::Pause { expr: Some(expr), .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
-            HttpResAction::Return { lf_string, error_page, .. } => Rule::new(r.cond.as_ref(), acls, None, None).with_reply(lf_string.as_deref(), error_page.as_ref()),
+            HttpResAction::SetFcTos { expr } | HttpResAction::SetFcMark { expr } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            // `set-timeout`: the rule's expression is the timeout value, evaluated at fire.
+            HttpResAction::SetTimeout { timeout_val, .. } => Rule::new(r.cond.as_ref(), acls, Some(timeout_val), None),
+            HttpResAction::Return { lf_string, error_page, .. }
+            | HttpResAction::Deny { lf_string, error_page, .. } => Rule::new(r.cond.as_ref(), acls, None, None).with_reply(lf_string.as_deref(), error_page.as_ref()),
             HttpResAction::Redirect { location, cookie, .. } => {
                 let cookie = match cookie {
                     Some(alcyon_config::RedirectCookie::SetFmt(f)) => Some(f.as_str()),
@@ -573,7 +602,7 @@ pub fn http_res(rules: &[alcyon_config::HttpResRule], acls: &Acls) -> Vec<Rule> 
 
 /// The `http-after-response` rules', in their order.
 #[must_use]
-pub fn http_after_res(rules: &[alcyon_config::HttpAfterResRule], acls: &Acls) -> Vec<Rule> {
+pub fn http_after_res(rules: &[alcyon_config::Located<alcyon_config::HttpAfterResRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| match &r.action {
@@ -589,6 +618,15 @@ pub fn http_after_res(rules: &[alcyon_config::HttpAfterResRule], acls: &Acls) ->
             HttpAfterResAction::DoLog | HttpAfterResAction::SetLogLevel(_) => {
                 Rule::new(r.cond.as_ref(), acls, None, None)
             }
+            // The stick-counter actions: the `sc-*` action itself is read from the AST at
+            // run time; the three that carry a value compile that value as a sample, as the
+            // `http-request` forms do.
+            HttpAfterResAction::ScSetGpt0 { expr, .. }
+            | HttpAfterResAction::ScAddGpc { expr, .. }
+            | HttpAfterResAction::ScSetGpt { expr, .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            HttpAfterResAction::ScIncGpc0 { .. }
+            | HttpAfterResAction::ScIncGpc1 { .. }
+            | HttpAfterResAction::ScIncGpc { .. } => Rule::new(r.cond.as_ref(), acls, None, None),
         })
         .collect()
 }
@@ -620,7 +658,8 @@ pub fn server_name_lookups_on_this_thread() -> u64 {
     SERVER_NAME_LOOKUPS.with(std::cell::Cell::get)
 }
 
-/// The `use-server` rules', in their order: the condition and resolved server index.
+/// The `use-server` rules', in their order: the condition and the resolved server index
+/// (static name) or the log-format to build the name per request (dynamic name).
 pub fn use_server(
     rules: &[alcyon_config::UseServerRule],
     acls: &Acls,
@@ -628,9 +667,17 @@ pub fn use_server(
     section: &str,
     name: &str,
 ) -> Result<Vec<Rule>, String> {
-    rules
-        .iter()
-        .map(|r| {
+    let mut out = Vec::with_capacity(rules.len());
+    for r in rules {
+        if r.server.contains('%') {
+            // A log-format name: `HAProxy` builds it per request (`process_server_rules`,
+            // `src/stream.c`) and looks the result up by name. It must parse at load, as the
+            // expression `HAProxy` parses there; no static lookup here.
+            let fmt = Format::compile_checked(&r.server, false)?;
+            let mut rule = Rule::new(Some(&r.cond), acls, None, None);
+            rule.fmt = Some(fmt);
+            out.push(rule);
+        } else {
             #[cfg(debug_assertions)]
             SERVER_NAME_LOOKUPS.with(|n| n.set(n.get() + 1));
             let idx = servers.iter().position(|s| s.id == r.server).ok_or_else(|| {
@@ -638,15 +685,22 @@ pub fn use_server(
             })?;
             let mut rule = Rule::new(Some(&r.cond), acls, None, None);
             rule.server = Some(idx);
-            Ok(rule)
-        })
-        .collect()
+            out.push(rule);
+        }
+    }
+    Ok(out)
 }
 
 /// The `force-be-switch` conditions, compiled.
 #[must_use]
 pub fn force_be(conds: &[AclCondition], acls: &Acls) -> Vec<Cond> {
     conds.iter().map(|c| Cond::compile(c, acls)).collect()
+}
+
+/// The `force-persist` / `ignore-persist` rules, in order.
+#[must_use]
+pub fn persist_rules(rules: &[alcyon_config::PersistRule], acls: &Acls) -> Vec<CompiledPersistRule> {
+    rules.iter().map(|r| CompiledPersistRule { is_force: r.is_force, cond: Cond::compile(&r.cond, acls) }).collect()
 }
 
 /// The `stick` rules', in their order: the condition, the key's expression.
@@ -658,35 +712,44 @@ pub fn stick(rules: &[alcyon_config::StickRule], acls: &Acls) -> Vec<Rule> {
 /// The `tcp-request connection` rules', in their order: the condition, and the expression of
 /// `track-sc`, `set-src`, `set-dst` and their ports.
 #[must_use]
-pub fn tcp_req_conn(rules: &[alcyon_config::TcpReqConnRule], acls: &Acls) -> Vec<Rule> {
+pub fn tcp_req_conn(rules: &[alcyon_config::Located<alcyon_config::TcpReqConnRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
-            let expr = match &r.action {
-                TcpReqConnAction::TrackSc0 { expr, .. }
-                | TcpReqConnAction::TrackSc1 { expr, .. }
-                | TcpReqConnAction::TrackSc2 { expr, .. }
+            let (expr, fmt) = match &r.action {
+                TcpReqConnAction::TrackSc { expr, .. }
                 | TcpReqConnAction::SetSrc { expr }
                 | TcpReqConnAction::SetDst { expr }
                 | TcpReqConnAction::SetSrcPort { expr }
-                | TcpReqConnAction::SetDstPort { expr } => Some(expr.as_str()),
-                _ => None,
+                | TcpReqConnAction::SetDstPort { expr }
+                | TcpReqConnAction::SetFcTos { expr }
+                | TcpReqConnAction::SetFcMark { expr }
+                | TcpReqConnAction::SetTos { expr }
+                | TcpReqConnAction::SetMark { expr }
+                | TcpReqConnAction::ScSetGpt0 { expr, .. }
+                | TcpReqConnAction::ScAddGpc { expr, .. }
+                | TcpReqConnAction::ScSetGpt { expr, .. }
+                | TcpReqConnAction::SetVar { expr, .. } => (Some(expr.as_str()), None),
+                TcpReqConnAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
+                _ => (None, None),
             };
-            Rule::new(r.cond.as_ref(), acls, expr, None)
+            let rule = Rule::new(r.cond.as_ref(), acls, expr, fmt);
+            match &r.action {
+                TcpReqConnAction::SetVar { var_name, .. } | TcpReqConnAction::SetVarFmt { var_name, .. } | TcpReqConnAction::UnsetVar { var_name } => rule.with_var(var_name),
+                _ => rule,
+            }
         })
         .collect()
 }
 
 /// The `tcp-request session` rules', in their order.
 #[must_use]
-pub fn tcp_req_session(rules: &[alcyon_config::TcpReqSessionRule], acls: &Acls) -> Vec<Rule> {
+pub fn tcp_req_session(rules: &[alcyon_config::Located<alcyon_config::TcpReqSessionRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
             let (expr, fmt) = match &r.action {
-                TcpReqSessionAction::TrackSc0 { expr, .. }
-                | TcpReqSessionAction::TrackSc1 { expr, .. }
-                | TcpReqSessionAction::TrackSc2 { expr, .. }
+                TcpReqSessionAction::TrackSc { expr, .. }
                 | TcpReqSessionAction::SetVar { expr, .. }
                 | TcpReqSessionAction::SetSrc { expr }
                 | TcpReqSessionAction::SetDst { expr }
@@ -694,7 +757,11 @@ pub fn tcp_req_session(rules: &[alcyon_config::TcpReqSessionRule], acls: &Acls) 
                 | TcpReqSessionAction::SetDstPort { expr }
                 | TcpReqSessionAction::ScSetGpt0 { expr, .. }
                 | TcpReqSessionAction::ScAddGpc { expr, .. }
-                | TcpReqSessionAction::ScSetGpt { expr, .. } => (Some(expr.as_str()), None),
+                | TcpReqSessionAction::ScSetGpt { expr, .. }
+                | TcpReqSessionAction::SetFcTos { expr }
+                | TcpReqSessionAction::SetFcMark { expr }
+                | TcpReqSessionAction::SetTos { expr }
+                | TcpReqSessionAction::SetMark { expr } => (Some(expr.as_str()), None),
                 TcpReqSessionAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
                 _ => (None, None),
             };
@@ -709,14 +776,12 @@ pub fn tcp_req_session(rules: &[alcyon_config::TcpReqSessionRule], acls: &Acls) 
 
 /// The `tcp-request content` rules', in their order.
 #[must_use]
-pub fn tcp_req_content(rules: &[alcyon_config::TcpReqContentRule], acls: &Acls) -> Vec<Rule> {
+pub fn tcp_req_content(rules: &[alcyon_config::Located<alcyon_config::TcpReqContentRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
             let (expr, fmt) = match &r.action {
-                TcpReqContentAction::TrackSc0 { expr, .. }
-                | TcpReqContentAction::TrackSc1 { expr, .. }
-                | TcpReqContentAction::TrackSc2 { expr, .. }
+                TcpReqContentAction::TrackSc { expr, .. }
                 | TcpReqContentAction::SetVar { expr, .. }
                 | TcpReqContentAction::DoResolve(alcyon_config::ast::DoResolve { expr, .. })
                 | TcpReqContentAction::SetSrc { expr }
@@ -726,7 +791,13 @@ pub fn tcp_req_content(rules: &[alcyon_config::TcpReqContentRule], acls: &Acls) 
                 | TcpReqContentAction::Capture { expr, .. }
                 | TcpReqContentAction::ScSetGpt0 { expr, .. }
                 | TcpReqContentAction::ScAddGpc { expr, .. }
-                | TcpReqContentAction::ScSetGpt { expr, .. } => (Some(expr.as_str()), None),
+                | TcpReqContentAction::ScSetGpt { expr, .. }
+                | TcpReqContentAction::SetFcTos { expr }
+                | TcpReqContentAction::SetFcMark { expr }
+                | TcpReqContentAction::SetTos { expr }
+                | TcpReqContentAction::SetMark { expr }
+                | TcpReqContentAction::SetBcTos { expr }
+                | TcpReqContentAction::SetBcMark { expr } => (Some(expr.as_str()), None),
                 TcpReqContentAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
                 _ => (None, None),
             };
@@ -741,7 +812,7 @@ pub fn tcp_req_content(rules: &[alcyon_config::TcpReqContentRule], acls: &Acls) 
 
 /// The `tcp-response content` rules', in their order.
 #[must_use]
-pub fn tcp_res_content(rules: &[alcyon_config::TcpResContentRule], acls: &Acls) -> Vec<Rule> {
+pub fn tcp_res_content(rules: &[alcyon_config::Located<alcyon_config::TcpResContentRule>], acls: &Acls) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| match &r.action {
@@ -751,7 +822,11 @@ pub fn tcp_res_content(rules: &[alcyon_config::TcpResContentRule], acls: &Acls) 
             // The value is compiled once, as `tcp_req_content` does for its twins.
             TcpResAction::ScSetGpt0 { expr, .. }
             | TcpResAction::ScAddGpc { expr, .. }
-            | TcpResAction::ScSetGpt { expr, .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            | TcpResAction::ScSetGpt { expr, .. }
+            | TcpResAction::SetFcTos { expr }
+            | TcpResAction::SetFcMark { expr }
+            | TcpResAction::SetTos { expr }
+            | TcpResAction::SetMark { expr } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
             _ => Rule::new(r.cond.as_ref(), acls, None, None),
         })
         .collect()

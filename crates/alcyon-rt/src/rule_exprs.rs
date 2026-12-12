@@ -19,10 +19,12 @@
 //! here; ACLs and the log-format family in [`crate::proxy_state::check_sample_refs`] (T343).
 
 use alcyon_config::{
-    Config, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
-    HttpResRule, RetriesValue, TcpReqConnAction, TcpReqConnRule, TcpReqContentAction,
+    Config, AclCondition, AclRule, AclTerm, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
+    HttpResRule, Located, RetriesValue, TcpReqConnAction, TcpReqConnRule, TcpReqContentAction,
     TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, TcpResAction, TcpResContentRule,
 };
+use std::cell::Cell;
+use std::num::NonZeroU32;
 use crate::proxy_state::{check_expr, Where};
 use alcyon_config::SectionKind;
 use alcyon_sample::Registry;
@@ -59,44 +61,19 @@ fn leading_name(s: &str) -> &str {
     &s[..end]
 }
 
-fn bind_is_h2_only(b: &alcyon_config::ast::BindConfig) -> bool {
-    b.proto.as_deref() == Some("h2")
-        || (b.ssl && !b.alpn.is_empty() && b.alpn.iter().all(|a| a == "h2"))
-}
-
 /// Rule 5: the client connection view (`FrontConnState`) reaches only `http-request` and
 /// `http-response` rules, so `fc_glitches` and `fc_settings_streams_limit` are refused under
 /// any other `directive` (`tcp-request`, `use_backend`, a log format, `http-after-response`),
-/// where they would answer nothing. Alcyon also counts no HTTP/1 glitches, so `fc_glitches`
-/// is refused on a frontend or listen section whose binds can accept HTTP/1.
-pub fn check_fc_glitches(config: &Config, section: SectionKind, proxy: Option<&str>, directive: &str, fetch: &str) -> Result<(), String> {
+/// where they would answer nothing. `fc_glitches` is answered on every protocol (HTTP/1, HTTP/2
+/// and HTTP/3), so the HTTP/1 part of the old refusal is gone.
+pub fn check_fc_glitches(_config: &Config, _section: SectionKind, _proxy: Option<&str>, directive: &str, fetch: &str) -> Result<(), String> {
     if !matches!(fetch, "fc_glitches" | "fc_settings_streams_limit") {
         return Ok(());
     }
     if !matches!(directive, "http-request" | "http-response") {
         return Err(format!("'{fetch}' : not implemented in Alcyon (Alcyon reads the client connection only in 'http-request' and 'http-response' rules)"));
     }
-    if fetch != "fc_glitches" {
-        return Ok(());
-    }
-    let h2_only = match (section, proxy) {
-        (SectionKind::Frontend, Some(name)) => config
-            .frontends
-            .iter()
-            .find(|f| f.name == name)
-            .is_some_and(|f| !f.binds.is_empty() && f.binds.iter().all(bind_is_h2_only)),
-        (SectionKind::Listen, Some(name)) => config
-            .listens
-            .iter()
-            .find(|l| l.name == name)
-            .is_some_and(|l| !l.binds.is_empty() && l.binds.iter().all(bind_is_h2_only)),
-        _ => return Ok(()),
-    };
-    if h2_only {
-        Ok(())
-    } else {
-        Err("'fc_glitches' : not implemented in Alcyon (Alcyon counts no HTTP/1 glitches; requires 'proto h2' on bind)".to_string())
-    }
+    Ok(())
 }
 
 /// The `fc_*` TCP_INFO fetches on a QUIC frontend. `HAProxy` answers `fc_rtt`,
@@ -173,7 +150,7 @@ pub fn check_sample_expr(expr: &str, registry: &Registry) -> Result<(), String> 
     alcyon_sample::check_typed_expr(word, false).map_err(|e| format!("{e}."))?;
     // An expression that does not parse would answer nothing on every request (T341:
     // `hmac(sha256,var(txn.k))`, an unclosed argument, text after one).
-    let parsed = alcyon_sample::Expr::parse(word)?;
+    let parsed = alcyon_sample::Expr::parse_syntax(word)?;
     if let Some(msg) = registry.check_converters(&parsed.converters) {
         return Err(msg);
     }
@@ -201,6 +178,54 @@ pub fn response_part(fetch: &str) -> Option<&'static str> {
         // logged -- a request rule or a `tcp-request` has not got them either.
         "res.timer.data" => Some("response buffer statistics"),
         _ => None,
+    }
+}
+
+/// The part of the stream a rule's expression needs but cannot have at its checkpoint `kw`
+/// (`http-request`, `http-response`, `http-after-response`, `tcp-request content`/`session`/
+/// `connection`, `tcp-response content`), or `None`. `action` matters only for `set-src`/`set-dst`;
+/// `has_backend` is the section's backend capability. The one matrix for both the rules' bare
+/// expressions (`Section::check`) and the `%[...]` of a `set-var-fmt` format (`check_sample_refs`
+/// in `proxy_state.rs`): `HAProxy` compiles both against the same checkpoint flags.
+#[must_use]
+pub fn checkpoint_part(kw: &str, action: &str, fetch: &str, has_backend: bool) -> Option<&'static str> {
+    match kw {
+        "http-request" | "tcp-request content" => {
+            response_part(fetch)
+                .or_else(|| server_part(fetch))
+                .or_else(|| if has_backend { None } else { backend_part(fetch) })
+        }
+        // The `content` checkpoint runs once the request's first bytes are in,
+        // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
+        // fetches are admitted there (measured on the oracle). `session` and
+        // `connection` have none of it yet. `set-src`/`set-dst` are the only
+        // session/connection actions that parse their expression with the request
+        // available (see `tcp_parse_set_src_dst` in `HAProxy`'s `tcp_act.c`), so
+        // every other action (`track-sc`, `sc-*`, `set-var`) refuses request
+        // fetches there.
+        "tcp-request session" | "tcp-request connection" => {
+            let request = if action == "set-src" || action == "set-dst" {
+                None
+            } else {
+                request_part(fetch, true)
+            };
+            // The connection checkpoint runs before the session exists and
+            // before any request: client-side connection fetches are refused
+            // there (measured on the oracle). `session` accepts them.
+            let client_side = if kw == "tcp-request connection" {
+                client_side_connection_part(fetch)
+            } else {
+                None
+            };
+            response_part(fetch)
+                .or_else(|| server_part(fetch))
+                .or_else(|| tcp_request_part(fetch))
+                .or_else(|| if has_backend { None } else { backend_part(fetch) })
+                .or(request)
+                .or(client_side)
+        }
+        "http-response" | "http-after-response" => request_part(fetch, false),
+        _ => request_part(fetch, true), // "tcp-response content", the last of the seven
     }
 }
 
@@ -235,7 +260,30 @@ pub fn server_part(fetch: &str) -> Option<&'static str> {
         | "ssl_bc" | "ssl_bc_alg_keysize" | "ssl_bc_alpn" | "ssl_bc_cipher" | "ssl_bc_client_random" | "ssl_bc_curve"
         | "ssl_bc_err" | "ssl_bc_err_str" | "ssl_bc_is_resumed" | "ssl_bc_npn" | "ssl_bc_protocol"
         | "ssl_bc_server_random" | "ssl_bc_session_id" | "ssl_bc_session_key" | "ssl_bc_sni" | "ssl_bc_unique_id"
-        | "ssl_bc_use_keysize" => Some("server-side connection"),
+        | "ssl_bc_use_keysize" | "ssl_s_der" | "ssl_s_sha1" | "ssl_s_serial" | "ssl_s_version"
+        | "ssl_s_notbefore" | "ssl_s_notafter" | "ssl_s_key_alg" | "ssl_s_sig_alg" => Some("server-side connection"),
+        _ => None,
+    }
+}
+
+/// What a request rule in a section without backend capability (a frontend) cannot read: the
+/// backend itself (`SMP_USE_BKEND`), in `HAProxy`'s words: "backend". A backend and a listen are
+/// backends, so their request rules may read these; a frontend's may not ("fetch method ...
+/// extracts information from 'backend', none of which is available here"). A response rule may
+/// read them even in a frontend, because the response comes from a backend. [`Section::check`]
+/// only asks this of a section without backend capability.
+#[must_use]
+pub fn backend_part(fetch: &str) -> Option<&'static str> {
+    match fetch {
+        // `SMP_USE_BKEND` in `src/backend.c`: the backend itself and its timeouts and retry
+        // limit.
+        "be_id" | "be_name" | "be_connect_timeout" | "be_max_retries" | "be_queue_timeout"
+        | "be_server_timeout" | "be_tarpit_timeout" | "be_tunnel_timeout" => Some("backend"),
+        // `SMP_USE_BKEND` in `src/stream.c`: the current backend's timeouts and retry limit.
+        // `cur_tarpit_timeout` is `SMP_USE_FTEND | SMP_USE_BKEND` and so loads in a frontend,
+        // as does `cur_client_timeout` (`SMP_USE_FTEND`): neither is here.
+        "cur_connect_timeout" | "cur_max_retries" | "cur_queue_timeout" | "cur_server_timeout"
+        | "cur_tunnel_timeout" => Some("backend"),
         _ => None,
     }
 }
@@ -370,8 +418,66 @@ fn check_int_or_expr(value: &str, registry: &Registry) -> Result<(), String> {
     check_sample_expr(v, registry)
 }
 
+/// A base-0 integer (decimal, `0x` hex, `0b` binary, or leading-`0` octal) that consumes the
+/// whole trimmed string. `HAProxy` reads the `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/`set-bc-mark`
+/// value with `strtol(arg, base 0)` (`tcp_parse_set_tos`/`tcp_parse_set_mark`), so `0xffffffff`
+/// and `0x100000000` load even though they are not decimal (row 23 of the oracle).
+pub(crate) fn parse_int_const(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (neg, digits) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let n = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()?
+    } else if let Some(bin) = digits.strip_prefix("0b").or_else(|| digits.strip_prefix("0B")) {
+        i64::from_str_radix(bin, 2).ok()?
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        i64::from_str_radix(&digits[1..], 8).ok()?
+    } else {
+        digits.parse::<i64>().ok()?
+    };
+    Some(if neg { -n } else { n })
+}
+
+/// The actions whose value is an integer or expression read with `strtol(base 0)`; `HAProxy`
+/// reports the action name, not the expression, as the "fetch method" in their scope errors.
+fn is_tos_mark_action(action: &str) -> bool {
+    matches!(action, "set-fc-tos" | "set-bc-tos" | "set-fc-mark" | "set-bc-mark" | "set-tos" | "set-mark")
+}
+
 /// The expressions one rule carries, with the action keyword `HAProxy` names in its error.
 type Exprs<'a> = Vec<(String, &'a str, bool)>;
+
+/// One rule's expressions together with the 1-based configuration line the rule was written on.
+type LocatedExprs<'a> = (Exprs<'a>, NonZeroU32);
+
+/// How a refusal is printed: a rule's (`config : parsing [<file>:<line>] : <text>`) or a
+/// log-format/unique-id's (`Parsing [<file>:<line>]: <text>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleErrorKind {
+    /// A rule's refusal: the caller prints `config : parsing [<file>:<line>] : <text>`.
+    Rule,
+    /// A `log-format`/`unique-id-format` refusal: the caller prints `Parsing [<file>:<line>]: <text>`.
+    Format,
+}
+
+/// A refusal of a rule, with the line it is about. `HAProxy` prefixes its alert with
+/// `parsing [<file>:<line>] : `; the file is resolved by the caller, which knows the
+/// configuration's line-to-file map.
+#[derive(Debug, Clone)]
+pub struct RuleError {
+    /// The 1-based line of the joined configuration, or `None` for checks that have no rule line.
+    pub line: Option<NonZeroU32>,
+    /// The sentence that follows the `parsing [<file>:<line>] : ` prefix.
+    pub text: String,
+    /// Which of the two alert styles prints this refusal.
+    pub kind: RuleErrorKind,
+}
 
 fn track(n: u8, expr: &str) -> (String, &str, bool) {
     (format!("track-sc{n}"), expr, false)
@@ -379,9 +485,7 @@ fn track(n: u8, expr: &str) -> (String, &str, bool) {
 
 fn http_req(a: &HttpReqAction) -> Exprs<'_> {
     match a {
-        HttpReqAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        HttpReqAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        HttpReqAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        HttpReqAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         HttpReqAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],
         HttpReqAction::SetDst { expr } => vec![("set-dst".into(), expr, false)],
         HttpReqAction::SetDstPort { expr } => vec![("set-dst-port".into(), expr, false)],
@@ -398,6 +502,12 @@ fn http_req(a: &HttpReqAction) -> Exprs<'_> {
         HttpReqAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         HttpReqAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         HttpReqAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        HttpReqAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        HttpReqAction::SetBcTos { expr } => vec![("set-bc-tos".into(), expr, true)],
+        HttpReqAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        HttpReqAction::SetBcMark { expr } => vec![("set-bc-mark".into(), expr, true)],
+        HttpReqAction::SetTos { expr } => vec![("set-tos".into(), expr, true)],
+        HttpReqAction::SetMark { expr } => vec![("set-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -418,8 +528,14 @@ fn res_set_var<'a>(name: &str, fmt: &'a str) -> Exprs<'a> {
 fn http_res(a: &HttpResAction) -> Exprs<'_> {
     match a {
         HttpResAction::SetHeader { name, fmt } => res_set_var(name, fmt),
+        HttpResAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         HttpResAction::Capture { expr, .. } => vec![("capture".into(), expr, false)],
         HttpResAction::Pause { expr: Some(expr), .. } => vec![("pause".into(), expr, false)],
+        HttpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
+        HttpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
+        HttpResAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        HttpResAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        HttpResAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -434,35 +550,38 @@ fn http_after_res(a: &HttpAfterResAction) -> Exprs<'_> {
 
 fn tcp_conn(a: &TcpReqConnAction) -> Exprs<'_> {
     match a {
-        TcpReqConnAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        TcpReqConnAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        TcpReqConnAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        TcpReqConnAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         TcpReqConnAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],
         TcpReqConnAction::SetDst { expr } => vec![("set-dst".into(), expr, false)],
+        TcpReqConnAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpReqConnAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        TcpReqConnAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
+        TcpReqConnAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
+        TcpReqConnAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        TcpReqConnAction::SetVar { var_name, expr } => vec![(format!("set-var({var_name})"), expr, false)],
+        TcpReqConnAction::SetVarFmt { .. } => Vec::new(),
         _ => Vec::new(),
     }
 }
 
 fn tcp_session(a: &TcpReqSessionAction) -> Exprs<'_> {
     match a {
-        TcpReqSessionAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        TcpReqSessionAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        TcpReqSessionAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        TcpReqSessionAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         TcpReqSessionAction::SetVar { var_name, expr } => vec![(format!("set-var({var_name})"), expr, false)],
         TcpReqSessionAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],
         TcpReqSessionAction::SetDst { expr } => vec![("set-dst".into(), expr, false)],
         TcpReqSessionAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         TcpReqSessionAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         TcpReqSessionAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        TcpReqSessionAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpReqSessionAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
 
 fn tcp_content(a: &TcpReqContentAction) -> Exprs<'_> {
     match a {
-        TcpReqContentAction::TrackSc0 { expr, .. } => vec![track(0, expr)],
-        TcpReqContentAction::TrackSc1 { expr, .. } => vec![track(1, expr)],
-        TcpReqContentAction::TrackSc2 { expr, .. } => vec![track(2, expr)],
+        TcpReqContentAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         TcpReqContentAction::SetVar { var_name, expr } => vec![(format!("set-var({var_name})"), expr, false)],
         TcpReqContentAction::DoResolve(d) => vec![("do-resolve".into(), &d.expr, false)],
         TcpReqContentAction::SetSrc { expr } => vec![("set-src".into(), expr, false)],
@@ -471,6 +590,12 @@ fn tcp_content(a: &TcpReqContentAction) -> Exprs<'_> {
         TcpReqContentAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         TcpReqContentAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         TcpReqContentAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        TcpReqContentAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpReqContentAction::SetBcTos { expr } => vec![("set-bc-tos".into(), expr, true)],
+        TcpReqContentAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        TcpReqContentAction::SetBcMark { expr } => vec![("set-bc-mark".into(), expr, true)],
+        TcpReqContentAction::SetTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpReqContentAction::SetMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         _ => Vec::new(),
     }
 }
@@ -482,11 +607,20 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
         TcpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         TcpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
         TcpResAction::ScSetGpt { idx, sc, expr } => vec![(format!("sc-set-gpt({idx},{sc})"), expr, true)],
+        TcpResAction::SetFcTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpResAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        TcpResAction::SetTos { expr } => vec![("set-fc-tos".into(), expr, true)],
+        TcpResAction::SetMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         TcpResAction::Accept
         | TcpResAction::Reject
         | TcpResAction::SilentDrop
+        | TcpResAction::SilentDropTtl(_)
+        | TcpResAction::Close
         | TcpResAction::SetVarFmt { .. }
         | TcpResAction::UnsetVar { .. }
+        | TcpResAction::SetLogLevel(_)
+        | TcpResAction::DoLog
+        | TcpResAction::SetVarsFromMap { .. }
         | TcpResAction::ScIncGpc0 { .. }
         | TcpResAction::ScIncGpc1 { .. }
         | TcpResAction::ScIncGpc { .. } => Vec::new(),
@@ -497,91 +631,159 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
 struct Section<'a> {
     what: String,
     at: Where<'a>,
-    http_req: &'a [HttpReqRule],
-    http_res: &'a [HttpResRule],
-    http_after_res: &'a [HttpAfterResRule],
-    tcp_conn: &'a [TcpReqConnRule],
-    tcp_session: &'a [TcpReqSessionRule],
-    tcp_content: &'a [TcpReqContentRule],
-    tcp_res_content: &'a [TcpResContentRule],
+    http_req: &'a [Located<HttpReqRule>],
+    http_res: &'a [Located<HttpResRule>],
+    http_after_res: &'a [Located<HttpAfterResRule>],
+    tcp_conn: &'a [Located<TcpReqConnRule>],
+    tcp_session: &'a [Located<TcpReqSessionRule>],
+    tcp_content: &'a [Located<TcpReqContentRule>],
+    tcp_res_content: &'a [Located<TcpResContentRule>],
 }
 
 impl Section<'_> {
-    fn check(&self, config: &Config, registry: &Registry) -> Result<(), String> {
-        let lists: [(&str, Vec<Exprs<'_>>); 7] = [
-            ("http-request", self.http_req.iter().map(|r| http_req(&r.action)).collect()),
-            ("http-response", self.http_res.iter().map(|r| http_res(&r.action)).collect()),
-            ("http-after-response", self.http_after_res.iter().map(|r| http_after_res(&r.action)).collect()),
-            ("tcp-request connection", self.tcp_conn.iter().map(|r| tcp_conn(&r.action)).collect()),
-            ("tcp-request session", self.tcp_session.iter().map(|r| tcp_session(&r.action)).collect()),
-            ("tcp-request content", self.tcp_content.iter().map(|r| tcp_content(&r.action)).collect()),
-            ("tcp-response content", self.tcp_res_content.iter().map(|r| tcp_res(&r.action)).collect()),
+    fn check(&self, config: &Config, registry: &Registry, line: &Cell<Option<NonZeroU32>>) -> Result<(), String> {
+        let lists: [(&str, Vec<LocatedExprs<'_>>); 7] = [
+            ("http-request", self.http_req.iter().map(|r| (http_req(&r.action), r.line)).collect()),
+            (
+                "http-response",
+                self.http_res.iter().map(|r| (http_res(&r.action), r.line)).collect(),
+            ),
+            (
+                "http-after-response",
+                self.http_after_res.iter().map(|r| (http_after_res(&r.action), r.line)).collect(),
+            ),
+            (
+                "tcp-request connection",
+                self.tcp_conn
+                    .iter()
+                    .map(|r| (tcp_conn(&r.action), r.line))
+                    .collect(),
+            ),
+            (
+                "tcp-request session",
+                self.tcp_session
+                    .iter()
+                    .map(|r| (tcp_session(&r.action), r.line))
+                    .collect(),
+            ),
+            (
+                "tcp-request content",
+                self.tcp_content
+                    .iter()
+                    .map(|r| (tcp_content(&r.action), r.line))
+                    .collect(),
+            ),
+            (
+                "tcp-response content",
+                self.tcp_res_content
+                    .iter()
+                    .map(|r| (tcp_res(&r.action), r.line))
+                    .collect(),
+            ),
         ];
         for (kw, rules) in &lists {
-            for (action, expr, int_ok) in rules.iter().flatten() {
-                let res = if *int_ok {
-                    check_int_or_expr(expr, registry)
-                } else {
-                    check_sample_expr(expr, registry)
-                }
-                .and_then(|()| {
-                    if *int_ok && expr.trim().trim_start_matches(['-', '+']).bytes().all(|b| b.is_ascii_digit()) {
+            for (exprs, rule_line) in rules {
+                for (action, expr, int_ok) in exprs {
+                    // The `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/`set-bc-mark` value (and the
+                    // deprecated `set-tos`/`set-mark`) is an integer read in base 0 or an
+                    // expression; the other integer-able actions read a decimal integer only.
+                    let is_int = if *int_ok {
+                        if is_tos_mark_action(action) {
+                            parse_int_const(expr).is_some()
+                        } else {
+                            let digits = expr.trim().strip_prefix(['-', '+']).unwrap_or(expr.trim());
+                            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                        }
+                    } else {
+                        false
+                    };
+
+                    // How this rule's refusal reads. An `http-*` rule is reported as
+                    // `error detected in <where> while parsing '<keyword> <action>' rule :
+                    // <text>.`. A `tcp-*` rule is reported without that wrapper: `HAProxy`
+                    // names the file and the line in front of it instead
+                    // (`parsing [t.cfg:10] : `, added by the caller from `rule_line`, which is
+                    // what it is set to here), and names the rule itself only for `track-sc`
+                    // (`tcp_parse_request_rule`, `tcp_parse_response_rule`).
+                    let wrap = |e: String| -> String {
+                        line.set(Some(*rule_line));
+                        if kw.starts_with("http-") {
+                            let stop = if e.ends_with('.') { "" } else { "." };
+                            format!("error detected in {} while parsing '{kw} {action}' rule : {e}{stop}", self.what)
+                        } else {
+                            tcp_named(kw, action, &e)
+                        }
+                    };
+                    let res = if is_int {
                         Ok(())
                     } else {
-                        check_expr(config, registry, self.at, expr, false)
-                    }
-                });
-                res.map_err(|e| {
-                    // `parse_http_pause` reports any expression it cannot parse by its first
-                    // character.
-                    let e = if action == "pause" {
-                        format!("unexpected character '{}' in rule 'pause'.", expr.chars().next().unwrap_or('\0'))
-                    } else {
-                        e
+                        (if *int_ok {
+                            check_int_or_expr(expr, registry)
+                        } else {
+                            check_sample_expr(expr, registry)
+                        })
+                        .and_then(|()| check_expr(config, registry, self.at, expr, false))
                     };
-                    // The `http-*` parsers end the text with a full stop (`memprintf("%s.")`).
-                    let stop = if kw.starts_with("http-") && !e.ends_with('.') { "." } else { "" };
-                    format!("error detected in {} while parsing '{kw} {action}' rule : {e}{stop}", self.what)
-                })?;
-                // A request rule has no response to read: its fetches would read the one of
-                // whatever stream ran last on the thread (T156); a response rule has no
-                // request headers left, and a `tcp-response` no request at all. `HAProxy`
-                // names the action for `set-var`, the expression for the others.
-                let fetch = leading_fetch(expr);
-                check_fc_glitches(config, self.at.section, self.at.proxy, kw, fetch).map_err(|e| {
-                    let stop = if kw.starts_with("http-") && !e.ends_with('.') { "." } else { "" };
-                    format!("error detected in {} while parsing '{kw} {action}' rule : {e}{stop}", self.what)
-                })?;
-                let part = match *kw {
-                    "http-request" | "tcp-request content" => response_part(fetch).or_else(|| server_part(fetch)),
-                    // The `content` checkpoint runs once the request's first bytes are in,
-                    // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
-                    // fetches are admitted there (measured on the oracle). `session` and
-                    // `connection` have none of it yet.
-                    "tcp-request session" | "tcp-request connection" => {
-                        response_part(fetch)
-                            .or_else(|| server_part(fetch))
-                            .or_else(|| tcp_request_part(fetch))
+                    res.map_err(|e| {
+                        // `parse_http_pause` reports any expression it cannot parse by its first
+                        // character.
+                        let e = if action == "pause" {
+                            format!("unexpected character '{}' in rule 'pause'.", expr.chars().next().unwrap_or('\0'))
+                        } else {
+                            e
+                        };
+                        // The `http-*` parsers end the text with a full stop and name the rule
+                        // (`memprintf("%s.")`); a `tcp-*` rule gets `wrap` instead.
+                        wrap(e)
+                    })?;
+                    // A request rule has no response to read: its fetches would read the one of
+                    // whatever stream ran last on the thread (T156); a response rule has no
+                    // request headers left, and a `tcp-response` no request at all. `HAProxy`
+                    // names the action for `set-var`, the expression for the others.
+                    let fetch = leading_fetch(expr);
+                    check_fc_glitches(config, self.at.section, self.at.proxy, kw, fetch).map_err(|e| {
+                        wrap(e)
+                    })?;
+                    // A section without backend capability (a frontend) cannot read the backend's
+                    // data in a request rule: "fetch method ... extracts information from 'backend',
+                    // none of which is available here". A response rule may read it even in a
+                    // frontend, because the response comes from a backend.
+                    let part = checkpoint_part(kw, action, fetch, self.at.section.has_backend());
+                    if let Some(part) = part {
+                        // `set-var` names itself, and so do `set-fc-tos`/`set-bc-tos`/`set-fc-mark`/
+                        // `set-bc-mark` (and their deprecated `set-tos`/`set-mark`): the value is an
+                        // integer or expression, and `HAProxy` reports the action, not the
+                        // expression, as the "fetch method" (`tcp_parse_set_tos`/`set_mark`).
+                        let name = if action.starts_with("set-var(")
+                            || action == "set-fc-tos"
+                            || action == "set-bc-tos"
+                            || action == "set-fc-mark"
+                            || action == "set-bc-mark"
+                            || action == "set-tos"
+                            || action == "set-mark"
+                        {
+                            action.as_str()
+                        } else {
+                            split_top_level(expr.trim(), char::is_whitespace).into_iter().next().unwrap_or("")
+                        };
+                        let msg = format!("fetch method '{name}' extracts information from '{part}', none of which is available here");
+                        return Err(wrap(msg));
                     }
-                    "http-response" | "http-after-response" => request_part(fetch, false),
-                    _ => request_part(fetch, true), // "tcp-response content", the last of the seven
-                };
-                if let Some(part) = part {
-                    let name = if action.starts_with("set-var(") {
-                        action.as_str()
-                    } else {
-                        split_top_level(expr.trim(), char::is_whitespace).into_iter().next().unwrap_or("")
-                    };
-                    let msg = format!("fetch method '{name}' extracts information from '{part}', none of which is available here");
-                    return Err(if kw.starts_with("http-") {
-                        format!("error detected in {} while parsing '{kw} {action}' rule : {msg}.", self.what)
-                    } else {
-                        msg
-                    });
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// How `HAProxy` reports a refusal of a `tcp-*` rule: the rule's own name in front for a
+/// `track-sc*` (`"'tcp-request connection track-sc0' : unknown fetch method 'nosuchfetch'"`) and
+/// the sentence alone for every other action.
+fn tcp_named(kw: &str, action: &str, text: &str) -> String {
+    if action.starts_with("track-sc") {
+        format!("'{kw} {action}' : {text}")
+    } else {
+        text.to_string()
     }
 }
 
@@ -594,6 +796,15 @@ impl Section<'_> {
 /// `HAProxy` names them: "error detected in backend 'be' while parsing 'http-request
 /// set-retries' rule : unknown fetch method 'nosuch'".
 pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), String> {
+    validate_rule_exprs_line(config, registry, &Cell::new(None))
+}
+
+/// As [`validate_rule_exprs`], but also reports the line the first refusal is about.
+fn validate_rule_exprs_line(
+    config: &Config,
+    registry: &Registry,
+    line: &Cell<Option<NonZeroU32>>,
+) -> Result<(), String> {
     let mut sections = Vec::new();
     if let Some(d) = &config.defaults {
         sections.push(Section {
@@ -661,7 +872,157 @@ pub fn validate_rule_exprs(config: &Config, registry: &Registry) -> Result<(), S
                 .map_err(|e| format!("{what}: failed to parse 'option forwarded' expression '{expr}' in : {e}"))?;
         }
     }
-    sections.iter().try_for_each(|s| s.check(config, registry))
+    sections.iter().try_for_each(|s| s.check(config, registry, line))
+}
+
+/// The client-side connection fetches (`SMP_USE_L5CLI`, `src/ssl_sample.c`, `src/connection.c`,
+/// `src/mux_*.c`): every one of the 92 is refused with "client-side connection" by
+/// `tcp-request connection` (`SMP_VAL_FE_CON_ACC` carries none of them) and by `tcp-check
+/// expect status-code` (measured on 3.5-dev11, 12-06). Names Alcyon does not implement yet are
+/// listed too, so a fetch added later is refused where `HAProxy` refuses it.
+#[must_use]
+pub fn client_side_connection_part(fetch: &str) -> Option<&'static str> {
+    match fetch {
+        "fc_pp_tlv" | "fc_settings_streams_limit" | "fs.aborted" | "fs.debug_str" | "fs.id"
+        | "fs.rst_code" | "ssl_bc_client_early_traffic_secret"
+        | "ssl_bc_client_handshake_traffic_secret" | "ssl_bc_client_traffic_secret_0"
+        | "ssl_bc_early_exporter_secret" | "ssl_bc_exporter_secret"
+        | "ssl_bc_server_handshake_traffic_secret" | "ssl_bc_server_traffic_secret_0"
+        | "ssl_c_ca_err" | "ssl_c_ca_err_depth" | "ssl_c_chain_der" | "ssl_c_der" | "ssl_c_err"
+        | "ssl_c_i_dn" | "ssl_c_key_alg" | "ssl_c_notafter" | "ssl_c_notbefore" | "ssl_c_policies"
+        | "ssl_c_r_dn" | "ssl_c_san" | "ssl_c_s_dn" | "ssl_c_serial" | "ssl_c_sha1"
+        | "ssl_c_sig_alg" | "ssl_c_used" | "ssl_c_verify" | "ssl_c_version" | "ssl_fc"
+        | "ssl_fc_alg_keysize" | "ssl_fc_alpn" | "ssl_fc_cipher" | "ssl_fc_cipherlist_bin"
+        | "ssl_fc_cipherlist_hex" | "ssl_fc_cipherlist_str" | "ssl_fc_cipherlist_xxh"
+        | "ssl_fc_client_early_traffic_secret" | "ssl_fc_client_handshake_traffic_secret"
+        | "ssl_fc_client_random" | "ssl_fc_client_traffic_secret_0" | "ssl_fc_crtname"
+        | "ssl_fc_curve" | "ssl_fc_early_exporter_secret" | "ssl_fc_early_rcvd"
+        | "ssl_fc_ecformats_bin" | "ssl_fc_eclist_bin" | "ssl_fc_err" | "ssl_fc_err_str"
+        | "ssl_fc_exporter_secret" | "ssl_fc_extlist_bin" | "ssl_fc_has_crt" | "ssl_fc_has_early"
+        | "ssl_fc_has_sni" | "ssl_fc_is_resumed" | "ssl_fc_npn" | "ssl_fc_protocol"
+        | "ssl_fc_protocol_hello_id" | "ssl_fc_server_handshake_traffic_secret"
+        | "ssl_fc_server_random" | "ssl_fc_server_traffic_secret_0" | "ssl_fc_session_id"
+        | "ssl_fc_session_key" | "ssl_fc_sigalgs_bin" | "ssl_fc_sni"
+        | "ssl_fc_supported_versions_bin" | "ssl_fc_unique_id" | "ssl_fc_use_keysize"
+        | "ssl_f_der" | "ssl_f_i_dn" | "ssl_f_key_alg" | "ssl_f_notafter" | "ssl_f_notbefore"
+        | "ssl_f_s_dn" | "ssl_f_serial" | "ssl_f_sha1" | "ssl_f_sig_alg" | "ssl_f_version"
+        | "ssl_s_chain_der" | "ssl_s_der" | "ssl_s_i_dn" | "ssl_s_key_alg" | "ssl_s_notafter"
+        | "ssl_s_notbefore" | "ssl_s_s_dn" | "ssl_s_serial" | "ssl_s_sha1" | "ssl_s_sig_alg"
+        | "ssl_s_version" => Some("client-side connection"),
+        _ => None,
+    }
+}
+
+/// What a `tcp-check expect status-code` expression cannot read: `parse_tcpcheck_expect`
+/// refuses a fetch whose sources do not carry `SMP_VAL_BE_CHK_RUL`, which (`fetch_cap`,
+/// `src/sample.c`) the backend, the constants, the internal samples, the response (a
+/// check's own), the client and server addresses, the server-side connection and the
+/// server do carry, and the request side and the client-side connection do not. Measured
+/// on 3.5-dev11: `req.hdr(host)` "HTTP request headers", `req.len` and `req.payload`
+/// "request buffer", `method`, `req.ver` and `req.proto_http` "HTTP request",
+/// `req.bytes_in()` "request buffer statistics", `fe_name` "frontend", `ssl_fc_cipher`
+/// "client-side connection"; `env(X)`, `be_name`, `srv_name`, `src` and
+/// `req.timer.queue` load.
+#[must_use]
+pub fn tcp_check_unavailable(fetch: &str) -> Option<&'static str> {
+    if let Some(part) = request_part(fetch, true)
+        .or_else(|| tcp_request_part(fetch))
+        .or_else(|| client_side_connection_part(fetch))
+    {
+        return Some(part);
+    }
+    match fetch {
+        // The request line's persistent facts (`SMP_USE_HRQHP`).
+        "method" | "req.ver" | "req.proto_http" => Some("HTTP request"),
+        // `SMP_USE_RQFIN`.
+        "req.bytes_in" | "req.bytes_out" => Some("request buffer statistics"),
+        // `SMP_USE_FTEND`.
+        "fe_name" | "fe_id" | "fe_conn" | "fe_sess_rate" => Some("frontend"),
+        _ => None,
+    }
+}
+
+/// The `on-success` / `on-error` log-format of a `tcp-check expect` / `http-check expect`
+/// rule: `parse_tcpcheck_expect` compiles it with `SMP_VAL_BE_CHK_RUL` and refuses a fetch
+/// the check rule cannot read (`add_sample_to_logformat_list`).
+///
+/// # Errors
+/// `'<directive>' : '<fmt>' invalid log-format string (<inner>).`, the outer text of
+/// `parse_tcpcheck_expect`'s refusal.
+fn check_expect_fmt(directive: &str, fmt: &str, registry: &Registry) -> Result<(), String> {
+    crate::logfmt::LogFormat::check_check_rule(fmt, registry, tcp_check_unavailable).map_err(|e| {
+        let inner = e
+            .strip_prefix("failed to parse sample expression <")
+            .and_then(|rest| rest.split_once("> :"))
+            .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
+            .unwrap_or(e);
+        format!("'{directive}' : '{fmt}' invalid log-format string ({inner}).")
+    })
+}
+
+/// The `status-code` expression of every `tcp-check expect` rule: `parse_tcpcheck_expect`
+/// refuses an unknown fetch or converter, an expression that does not parse, and a fetch
+/// whose sources do not carry `SMP_VAL_BE_CHK_RUL`.
+///
+/// # Errors
+/// The first refused expression, in `HAProxy`'s text ("error detected while parsing
+/// status-code expression : unknown fetch method 'bogus'."), with the line of the
+/// `tcp-check expect` directive.
+pub fn validate_tcp_check_status_codes(config: &Config, registry: &Registry) -> Result<(), String> {
+    use alcyon_config::ast::checks::TcpCheckAction;
+    let rules = config
+        .defaults
+        .iter()
+        .map(|d| &d.tcp_checks)
+        .chain(config.listens.iter().map(|l| &l.tcp_checks))
+        .chain(config.backends.iter().map(|b| &b.tcp_checks));
+    for rules in rules {
+        for rule in rules {
+            let (line, expr, pattern, on_success, on_error) = match rule {
+                TcpCheckAction::Expect { pattern, status_code, line, on_success, on_error, .. } => {
+                    (*line, status_code.as_ref().map(|(e, _)| e.as_str()), pattern, on_success.as_deref(), on_error.as_deref())
+                }
+                _ => continue,
+            };
+            if let Some(expr) = expr {
+                let e = match check_sample_expr(expr, registry) {
+                    Err(e) => e,
+                    Ok(_) => match tcp_check_unavailable(leading_fetch(expr)) {
+                        Some(part) => format!(
+                            " fetch method '{expr}' extracts information from '{part}', none of \
+                             which is available here."
+                        ),
+                        None => {
+                            if pattern.is_none() {
+                                return Err(format!(
+                                    "parsing [line {line}]: 'tcp-check expect' : pattern not found."
+                                ));
+                            }
+                            continue;
+                        }
+                    },
+                };
+                let mut e = e;
+                if !e.ends_with('.') {
+                    e.push_str(".");
+                }
+                return Err(format!(
+                    "parsing [line {line}]: 'tcp-check expect' : error detected while parsing \
+                     status-code expression : {e}"
+                ));
+            }
+            for fmt in [on_success, on_error].into_iter().flatten() {
+                check_expect_fmt("tcp-check expect", fmt, registry)
+                    .map_err(|e| format!("parsing [line {line}]: {e}"))?;
+            }
+            if pattern.is_none() {
+                return Err(format!(
+                    "parsing [line {line}]: 'tcp-check expect' : pattern not found."
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks the pattern of every `stick on|match|store-request|store-response` rule: the fetch
@@ -698,12 +1059,264 @@ pub fn validate_stick_rules(config: &Config, registry: &Registry) -> Result<(), 
 /// # Errors
 /// As [`validate_rule_exprs`].
 pub fn validate_config(config: &Config) -> Result<(), String> {
+    validate_config_line(config).map_err(|e| e.text)
+}
+
+/// As [`validate_config`], but a refusal of a `tcp-*` rule also carries the line the rule is on.
+///
+/// # Errors
+/// The first refusal, with its line (`0` when it is about a rule that carries none).
+pub fn validate_config_line(config: &Config) -> Result<(), RuleError> {
+    let line = Cell::new(None);
+    let kind = Cell::new(RuleErrorKind::Rule);
     let registry = crate::engine::sample_registry();
-    crate::proxy_state::check_sample_refs(config, registry)?;
-    validate_acls(config)?;
-    validate_rule_exprs(config, registry)?;
-    validate_stick_rules(config, registry)?;
-    validate_formats(config, registry)
+    let run = || -> Result<(), String> {
+        crate::proxy_state::check_sample_refs(config, registry, &line)?;
+        validate_acls(config)?;
+        validate_rule_exprs_line(config, registry, &line)?;
+        validate_tcp_check_status_codes(config, registry)?;
+        validate_stick_rules(config, registry)?;
+        validate_pool_conn_name(config, registry)?;
+        validate_formats(config, registry, &line, &kind)
+    };
+    run().map_err(|text| RuleError { line: line.get(), text, kind: kind.get() })
+}
+
+/// Where a `tcp-request`/`tcp-response` condition is evaluated, which is what
+/// `acl_cond_kw_conflicts` is given in `HAProxy`: the rule set's `SMP_VAL_*`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CondWhere {
+    /// `tcp-request connection`: only the L4 connection is known.
+    ConnAcc,
+    /// `tcp-request session`: the request head is still on its way.
+    SesAcc,
+    /// `tcp-request content`: the request head is in, none of the response's.
+    ReqCnt,
+    /// `tcp-response content`: the response's headers are in, the request is gone.
+    ResCnt,
+}
+
+/// Whether this fetch conflicts with `where`, i.e. whether `!(fetch->val & where)` in
+/// `acl_cond_kw_conflicts`. Measured on the oracle, one fetch per rule set.
+fn cond_fetch_conflicts(fetch: &str, where_: CondWhere) -> bool {
+    match where_ {
+        // `SMP_VAL_FE_CON_ACC`/`SMP_VAL_FE_SES_ACC` carry neither the request's headers nor the
+        // response's, so anything but the connection and the request line's facts conflicts.
+        // `req.ver` is deliberately outside [`request_part`] -- a response rule still has it --
+        // and a `tcp-request connection` rule has it not either.
+        CondWhere::ConnAcc | CondWhere::SesAcc => {
+            matches!(fetch, "method" | "req.ver" | "req.proto_http")
+                || request_part(fetch, true).is_some()
+                || response_part(fetch).is_some()
+        }
+        // `SMP_VAL_FE_REQ_CNT` carries `SMP_USE_HRQHV`: only the response's samples conflict.
+        CondWhere::ReqCnt => response_part(fetch).is_some(),
+        // `SMP_VAL_BE_RES_CNT` carries the response headers only. The request's are gone -- and
+        // the request line's facts survive, as they do in a response rule, so `method` and
+        // `req.ver` are the two that stay.
+        CondWhere::ResCnt => {
+            !matches!(fetch, "method" | "req.ver" | "req.proto_http")
+                && request_part(fetch, true).is_some()
+        }
+    }
+}
+
+/// The fetch of an expression, for [`cond_fetch_conflicts`]: the sample fetch it starts with.
+fn expr_fetch(expr: &str) -> Option<&str> {
+    let word = split_top_level(expr.trim(), char::is_whitespace)
+        .into_iter()
+        .next()
+        .unwrap_or("");
+    let fetch = leading_name(
+        split_top_level(word, |c| c == ',').into_iter().next().unwrap_or(""),
+    );
+    // An empty fetch is not a fetch: a term that holds no sample expression at all
+    // (`-m found` with nothing to test) cannot conflict with anything.
+    (!fetch.is_empty()).then_some(fetch)
+}
+
+/// The fetches of every expression in a term, in order: an inline `{ ... }` term's own, or the
+/// named ACL's -- a name declared by several `acl` lines carries one entry per line, as in
+/// `HAProxy` (`acl->expr` is the list of every expression of the ACL).
+fn term_fetches<'a>(term: &'a AclTerm, acls: &'a [AclRule]) -> Vec<&'a str> {
+    if term.name.starts_with('{') {
+        let expr = term.name.trim().trim_start_matches('{').trim_end_matches('}');
+        return expr_fetch(expr).into_iter().collect();
+    }
+    let mut out = Vec::new();
+    for rule in acls.iter().filter(|a| a.name == term.name) {
+        out.extend(expr_fetch(&rule.expr));
+    }
+    out
+}
+
+/// One section's condition warnings, as `(line, text)`: a condition that can never match in
+/// the rule set, which `HAProxy` warns about from `tcp_parse_tcp_req`/`tcp_parse_tcp_rep` and
+/// `warnif_misplaced_{conn,ses,req}_cond`.
+fn section_cond_warnings(
+    kind: &str,
+    res_kind: &str,
+    acls: &[AclRule],
+    conn: &[Located<TcpReqConnRule>],
+    session: &[Located<TcpReqSessionRule>],
+    content: &[Located<TcpReqContentRule>],
+    rep_content: &[Located<TcpResContentRule>],
+) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let rules: Vec<(&str, &str, u32, Option<&AclCondition>)> = conn
+        .iter()
+        .map(|r| ("tcp-request", "connection", r.line.get(), r.cond.as_ref()))
+        .chain(session.iter().map(|r| ("tcp-request", "session", r.line.get(), r.cond.as_ref())))
+        .chain(content.iter().map(|r| ("tcp-request", "content", r.line.get(), r.cond.as_ref())))
+        .chain(rep_content.iter().map(|r| ("tcp-response", "content", r.line.get(), r.cond.as_ref())))
+        .collect();
+    for (directive, action, line, cond) in rules {
+        let cond = match cond {
+            Some(c) => c,
+            None => continue,
+        };
+        let where_ = match (directive, action) {
+            ("tcp-request", "connection") => CondWhere::ConnAcc,
+            ("tcp-request", "session") => CondWhere::SesAcc,
+            ("tcp-request", "content") => CondWhere::ReqCnt,
+            _ => CondWhere::ResCnt,
+        };
+        // A `listen` section is both a frontend and a backend: its request rules are checked
+        // as frontend rules, its response rules as backend rules (`HAProxy`: `PR_CAP_FE` and
+        // `PR_CAP_BE` together, `sample_ckp_names(where)`).
+        let kind = if directive == "tcp-response" { res_kind } else { kind };
+        // `HAProxy`'s `acl_cond_conflicts`: the first term (in the first suite) whose ACL does
+        // not intersect the rule's place -- every expression of the term is incompatible.
+        let mut all_incompatible: Option<(&str, &str)> = None;
+        for suite in cond.suites() {
+            for term in suite {
+                let fetches = term_fetches(term, acls);
+                if fetches.is_empty() {
+                    continue;
+                }
+                if fetches.iter().all(|f| cond_fetch_conflicts(f, where_)) {
+                    all_incompatible = Some((term.name.as_str(), fetches[0]));
+                    break;
+                }
+            }
+            if all_incompatible.is_some() {
+                break;
+            }
+        }
+        if let Some((name, fetch)) = all_incompatible {
+            out.push((
+                line,
+                if name.starts_with('{') {
+                    format!(
+                        "anonymous acl will never match in '{directive} {action}' because it uses \
+                         keyword '{fetch}' which is incompatible with '{kind} {directive} {action} rule'"
+                    )
+                } else {
+                    format!(
+                        "acl '{name}' will never match in '{directive} {action}' because it only \
+                         involves keywords that are incompatible with '{kind} {directive} {action} rule'"
+                    )
+                },
+            ));
+            continue;
+        }
+        // `HAProxy`'s `acl_cond_kw_conflicts`: the first expression (in the first suite) that
+        // conflicts with the rule's place.
+        let mut partial: Option<(&str, &str)> = None;
+        for suite in cond.suites() {
+            for term in suite {
+                for fetch in term_fetches(term, acls) {
+                    if cond_fetch_conflicts(fetch, where_) {
+                        partial = Some((term.name.as_str(), fetch));
+                        break;
+                    }
+                }
+                if partial.is_some() {
+                    break;
+                }
+            }
+            if partial.is_some() {
+                break;
+            }
+        }
+        // An anonymous term is one expression and is already all-incompatible when it
+        // conflicts, so a partial conflict is only ever a named ACL.
+        if let Some((name, fetch)) = partial {
+            out.push((
+                line,
+                format!(
+                    "acl '{name}' involves keyword '{fetch}' which is incompatible with \
+                     '{kind} {directive} {action} rule'"
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// Every proxy's [`section_cond_warnings`], in configuration order: the warnings `HAProxy`
+/// prints while it reads the file, so that they come before the errors and `zero-warning`
+/// refuses a configuration that carries one.
+#[must_use]
+pub fn cond_warnings(config: &Config) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for f in &config.frontends {
+        out.extend(section_cond_warnings(
+            "frontend",
+            "frontend",
+            &f.acls,
+            &f.tcp_req_conn_rules,
+            &f.tcp_req_session_rules,
+            &f.tcp_req_content_rules,
+            &[],
+        ));
+    }
+    for b in &config.backends {
+        out.extend(section_cond_warnings(
+            "backend",
+            "backend",
+            &b.acls,
+            &[],
+            &[],
+            &b.tcp_req_content_rules,
+            &b.tcp_res_content_rules,
+        ));
+    }
+    for l in &config.listens {
+        out.extend(section_cond_warnings(
+            "frontend",
+            "backend",
+            &l.acls,
+            &l.tcp_req_conn_rules,
+            &l.tcp_req_session_rules,
+            &l.tcp_req_content_rules,
+            &l.tcp_res_content_rules,
+        ));
+    }
+    out
+}
+
+/// Compiles every server's `pool-conn-name` expression (`server ... pool-conn-name <expr>`, or
+/// `default-server pool-conn-name <expr>` inherited by its servers), as `HAProxy` does in
+/// `srv_parse_pool_conn_name`: the expression is parsed and its fetches and converters checked
+/// at load, so a bad one refuses the configuration (`unknown fetch method '...'`) instead of
+/// answering nothing on every request.
+///
+/// # Errors
+/// The first `pool-conn-name` that does not compile, with its proxy and server named.
+pub fn validate_pool_conn_name(config: &Config, registry: &Registry) -> Result<(), String> {
+    let sections = config
+        .listens
+        .iter()
+        .map(|l| (&l.name, &l.servers, &l.server_extras))
+        .chain(config.backends.iter().map(|b| (&b.name, &b.servers, &b.server_extras)));
+    for (name, servers, extras) in sections {
+        for (idx, expr) in &extras.pool_conn_name {
+            let srv = servers.get(*idx as usize).map(|s| s.id.as_str()).unwrap_or("");
+            check_sample_expr(expr.as_ref(), registry).map_err(|e| format!("'server {srv}' (proxy '{name}'): pool-conn-name: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Compiles every `acl` line. An ACL that does not compile is left out when its proxy is
@@ -719,7 +1332,7 @@ pub fn validate_acls(config: &Config) -> Result<(), String> {
     let backends = config.backends.iter().map(|b| ("backend", &b.name, &b.acls));
     for (kind, name, acls) in listens.chain(frontends).chain(backends) {
         for rule in acls {
-            alcyon_sample::Expr::parse(&rule.expr).map_err(|e| {
+            alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| {
                 format!("error detected in {kind} '{name}' while parsing ACL '{}' : {e}", rule.name)
             })?;
         }
@@ -735,38 +1348,58 @@ pub fn validate_acls(config: &Config) -> Result<(), String> {
 ///
 /// # Errors
 /// The first format that does not compile.
-pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), String> {
+pub fn validate_formats(
+    config: &Config,
+    registry: &Registry,
+    line: &std::cell::Cell<Option<std::num::NonZeroU32>>,
+    kind_cell: &std::cell::Cell<RuleErrorKind>,
+) -> Result<(), String> {
     use crate::logfmt::{format_string, LogFormat};
+    // `HAProxy` reports a bad `log-format`/`unique-id-format` as
+    // `Parsing [<file>:<line>]: failed to parse <kind> : <text>.`, with the line of the
+    // directive that wrote it and no proxy name.
+    // `at` is the directive's line; a built-in format (`option httplog`) has none and
+    // always compiles.
+    let check_fmt = |kind: &str, at: Option<NonZeroU32>, e: String| {
+        line.set(at);
+        kind_cell.set(RuleErrorKind::Format);
+        let e = crate::proxy_state::close_failed_expr(e);
+        let stop = if e.ends_with('.') { "" } else { "." };
+        format!("failed to parse {kind} : {e}{stop}")
+    };
     let check = |what: &str, name: &str, kind: &str, fmt: &str| {
-        LogFormat::compile(fmt, registry).map(|_| ()).map_err(|e| format!("{what} '{name}': failed to parse {kind} : {e}"))
+        LogFormat::check(fmt, registry).map_err(|e| format!("{what} '{name}': failed to parse {kind} : {e}"))
     };
     let sections = config
         .frontends
         .iter()
-        .map(|f| ("frontend", &f.name, f.mode, &f.log_format, &f.unique_id_format, &f.error_log_format, &f.log_format_sd))
-        .chain(config.listens.iter().map(|l| ("proxy", &l.name, l.mode, &l.log_format, &l.unique_id_format, &l.error_log_format, &l.log_format_sd)));
-    for (what, name, mode, log_format, unique_id_format, error_log_format, log_format_sd) in sections {
-        if let Some(fmt) = error_log_format {
-            check(what, name, "error-log-format", fmt)?;
-        }
-        if let Some(fmt) = log_format_sd {
-            check(what, name, "log-format-sd", fmt)?;
+        .map(|f| (f.mode, &f.log_format, &f.unique_id_format, &f.error_log_format, &f.log_format_sd))
+        .chain(config.listens.iter().map(|l| (l.mode, &l.log_format, &l.unique_id_format, &l.error_log_format, &l.log_format_sd)));
+    for (mode, log_format, unique_id_format, error_log_format, log_format_sd) in sections {
+        for (kind, fmt) in [("error-log-format", error_log_format), ("log-format-sd", log_format_sd)] {
+            if let Some(f) = fmt {
+                LogFormat::check(f, registry).map_err(|e| check_fmt(kind, Some(f.line), e))?;
+            }
         }
         if let Some(spec) = log_format {
-            check(what, name, "log-format", format_string(spec, mode == alcyon_config::Mode::Http))?;
+            let (fmt, at) = match spec {
+                alcyon_config::LogFormatSpec::Custom(f) => (f.as_str(), Some(f.line)),
+                _ => (format_string(spec, mode == alcyon_config::Mode::Http), None),
+            };
+            LogFormat::check(fmt, registry).map_err(|e| check_fmt("log-format", at, e))?;
         }
-        if let Some(fmt) = unique_id_format {
-            check(what, name, "unique-id", fmt)?;
+        if let Some(f) = unique_id_format {
+            LogFormat::check(f, registry).map_err(|e| check_fmt("unique-id", Some(f.line), e))?;
         }
     }
     for b in &config.backends {
-        if let Some(fmt) = &b.unique_id_format {
-            check("backend", &b.name, "unique-id", fmt)?;
+        if let Some(f) = &b.unique_id_format {
+            LogFormat::check(f, registry).map_err(|e| check_fmt("unique-id", Some(f.line), e))?;
         }
     }
     for lp in &config.log_profiles {
         for (line, fmt) in &lp.format_strings {
-            LogFormat::compile(fmt, registry).map(|_| ()).map_err(|e| {
+            LogFormat::check(fmt, registry).map_err(|e| {
                 format!("parsing [line {line}]: log-profile '{}': failed to parse logformat: {e}", lp.name)
             })?;
         }
@@ -787,8 +1420,7 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
                 if tlv.fmt.is_empty() {
                     continue;
                 }
-                LogFormat::compile_tlv(&tlv.fmt, registry)
-                    .map(|_| ())
+                LogFormat::check_tlv(&tlv.fmt, registry)
                     .map_err(|e| format!("'server {name}/{srv}' : {e}"))?;
             }
         }
@@ -859,9 +1491,41 @@ pub fn validate_formats(config: &Config, registry: &Registry) -> Result<(), Stri
                 check_sample_expr(expr, registry)
                     .map_err(|e| format!("{what} '{name}': error detected while parsing http-check set-var({var_name}) : {e}"))?;
             }
-            if let alcyon_config::ast::HttpCheckAction::Expect { pattern, .. } = act {
+            if let alcyon_config::ast::HttpCheckAction::Expect { pattern, status_code, on_success, on_error, .. } = act {
+                // `HAProxy` parses the `status-code` expression at load (`sample_parse_expr`):
+                // `'http-check expect' : error detected while parsing status-code expression : unknown fetch method 'bogus'.`
+                if let Some(expr) = status_code {
+                    let e = match check_sample_expr(expr, registry) {
+                        Err(e) => e,
+                        Ok(_) => match tcp_check_unavailable(leading_fetch(expr)) {
+                            Some(part) => format!(
+                                " fetch method '{expr}' extracts information from '{part}', none of \
+                                 which is available here."
+                            ),
+                            None => String::new(),
+                        },
+                    };
+                    if !e.is_empty() {
+                        let mut e = e;
+                        if !e.ends_with('.') {
+                            e.push_str(".");
+                        }
+                        return Err(format!(
+                            "{what} '{name}': error detected while parsing status-code expression : {e}"
+                        ));
+                    }
+                }
+                // `on-success` / `on-error` log-formats, after the token loop, before the
+                // `pattern not found` refusal.
+                for fmt in [on_success.as_deref(), on_error.as_deref()].into_iter().flatten() {
+                    check_expect_fmt("http-check expect", fmt, registry)
+                        .map_err(|e| format!("{what} '{name}': {e}"))?;
+                }
+                if pattern.is_none() {
+                    return Err(format!("{what} '{name}': 'http-check expect' : pattern not found."));
+                }
                 use alcyon_config::ast::HttpCheckExpectPattern as P;
-                let lfs: Vec<&str> = match pattern {
+                let lfs: Vec<&str> = match pattern.as_ref().unwrap() {
                     P::StringLf(t) => vec![t.as_str()],
                     P::Hdr { name, value, .. } => [Some(name), value.as_ref()]
                         .into_iter()
@@ -912,5 +1576,22 @@ mod tests {
         assert_eq!(check_sample_expr("%[src]", &reg), Err("missing fetch method".into()));
         assert_eq!(check_int_or_expr("-1", &reg), Ok(()));
         assert_eq!(check_int_or_expr("0x10", &reg), Err("unknown fetch method '0x10'".into()));
+    }
+
+    /// The `on-success` / `on-error` refusal text: `parse_tcpcheck_expect` wraps the
+    /// log-format error in `'<directive>' : '<fmt>' invalid log-format string (<inner>).`,
+    /// and the sample-expression error is rewritten to HAProxy's `<sample]>` form.
+    #[test]
+    fn expect_log_format_refusal_text_matches_haproxy() {
+        let reg = Registry::new();
+        assert_eq!(
+            check_expect_fmt("tcp-check expect", "%[bogus]", &reg),
+            Err("'tcp-check expect' : '%[bogus]' invalid log-format string (failed to parse sample expression <bogus]> : unknown fetch method 'bogus').".into())
+        );
+        assert_eq!(
+            check_expect_fmt("http-check expect", "%[ssl_fc]", &reg),
+            Err("'http-check expect' : '%[ssl_fc]' invalid log-format string (sample fetch <ssl_fc> may not be reliably used here because it needs 'client-side connection' which is not available here).".into())
+        );
+        assert_eq!(check_expect_fmt("tcp-check expect", "ok", &reg), Ok(()));
     }
 }

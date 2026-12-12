@@ -31,8 +31,7 @@ pub fn cast(smp: Sample, target_type: SampleType) -> Option<Sample> {
 
 /// [`cast`] of a sample in its bytes form (R2): between text and binary the bytes are moved
 /// (borrowed ones stay borrowed); `bin` to `str` stops at the first NUL as `c_bin2str` does.
-/// Every other cast is [`cast`]'s, through the text form (the callers cast only to another
-/// type).
+/// String-to-integer/address casts borrow the bytes without copying into a spare string.
 #[must_use]
 pub fn cast_smp(smp: Smp<'_>, target_type: SampleType) -> Option<Smp<'_>> {
     match (smp, target_type) {
@@ -47,7 +46,38 @@ pub fn cast_smp(smp: Smp<'_>, target_type: SampleType) -> Option<Smp<'_>> {
             },
             None => b,
         })),
+        (Smp::Str(b), SampleType::Sint) => {
+            let res = (!b.is_empty()).then(|| Smp::Sint(read_int64(&b)));
+            crate::spare::give_smp(Smp::Str(b));
+            res
+        }
+        (Smp::Str(b), SampleType::Ipv4) => {
+            let res = std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<Ipv4Addr>().ok()).map(Smp::Ipv4);
+            crate::spare::give_smp(Smp::Str(b));
+            res
+        }
+        (Smp::Str(b), SampleType::Ipv6) => {
+            let res = std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<Ipv6Addr>().ok()).map(Smp::Ipv6);
+            crate::spare::give_smp(Smp::Str(b));
+            res
+        }
         (smp, t) => cast(smp.into_sample(), t).map(Smp::from_sample),
+    }
+}
+
+/// Casts `smp` to an address (`Ipv4` preferred, else `Ipv6`) without cloning an owned text buffer.
+pub(crate) fn cast_addr_smp(smp: Smp<'_>) -> Option<Smp<'_>> {
+    if let Smp::Str(b) = smp {
+        let res = std::str::from_utf8(&b).ok().and_then(|s| {
+            let s = s.trim();
+            s.parse::<Ipv4Addr>().map(Smp::Ipv4).or_else(|_| s.parse::<Ipv6Addr>().map(Smp::Ipv6)).ok()
+        });
+        crate::spare::give_smp(Smp::Str(b));
+        return res;
+    }
+    match cast_smp(smp.clone(), SampleType::Ipv4) {
+        Some(v4) => Some(v4),
+        None => cast_smp(smp, SampleType::Ipv6),
     }
 }
 
@@ -393,5 +423,10 @@ mod tests {
             Some(Sample::Ipv4(Ipv4Addr::LOCALHOST))
         );
         assert_eq!(cast(Sample::Str("invalid".into()), SampleType::Ipv4), None);
+        assert_eq!(
+            cast_smp(Smp::str(b"::1"), SampleType::Ipv6),
+            Some(Smp::Ipv6(Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(cast_addr_smp(Smp::Bool(true)), None);
     }
 }

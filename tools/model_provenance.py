@@ -15,6 +15,10 @@ A model commit is recognised by any of:
   * a subject "..., as written by <model> (<CASE> case, unmodified)";
   * a body line "Written by <model> (local, ..." (TRACKSC, 2026-11-14).
 
+A `Supervisor-Messages: <n>` trailer on the model's commit records how many supervisor messages
+the harness passed to the model during its run (`supervisor_message_count` in the run's
+result.json, since 2026-12-06); commits without it show "not recorded".
+
 Usage: tools/model_provenance.py [--check]   (--check: exit 1 if the file is out of date)
 """
 import argparse
@@ -28,10 +32,10 @@ OUT = "docs/provenance/LOCAL-MODELS.md"
 SEP = "\x1e"
 
 PATTERNS = [
-    ("trailer", re.compile(r"^(?P<model>[^\n(]+?)\s*(\((?P<case>\w+)|$)")),
+    ("trailer", re.compile(r"^(?P<model>[^\n(]+?)\s*(\((?P<case>C\d{4}-[A-Z0-9]+|[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)+|\w+)|$)")),
     ("queue", re.compile(r"^(?P<case>[\w.-]+): (?:\w+ )?patch from the (?P<model>[\w. -]+?) queue \(unreviewed\)")),
-    ("as-written", re.compile(r"as written by (?P<model>[\w.-]+) \((?P<case>\w+) case, unmodified\)")),
-    ("body", re.compile(r"^Written by (?P<model>[\w.-]+) \(local, \S+ (?P<case>\w+) run", re.M)),
+    ("as-written", re.compile(r"as written by (?P<model>[\w.-]+) \((?P<case>C\d{4}-[A-Z0-9]+|[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)+|\w+) case, unmodified\)")),
+    ("body", re.compile(r"^Written by (?P<model>[\w.-]+) \(local, \S+ (?P<case>C\d{4}-[A-Z0-9]+|[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)+|\w+) run", re.M)),
 ]
 
 # The 2026-10-15 Qwen queue commits did not record the model's version. The queue that day ran
@@ -91,18 +95,19 @@ def git(*args):
 
 
 def model_commits():
-    log = git("log", f"--format=%H{SEP}%ad{SEP}%s{SEP}%B{SEP}%(trailers:key=Model-Authored-By,valueonly,separator=;){SEP}\x1d", "--date=short", "HEAD")
+    log = git("log", f"--format=%H{SEP}%ad{SEP}%s{SEP}%B{SEP}%(trailers:key=Model-Authored-By,valueonly,separator=;){SEP}%(trailers:key=Supervisor-Messages,valueonly,separator=;){SEP}\x1d", "--date=short", "HEAD")
     found = []
     for rec in log.split("\x1d"):
         rec = rec.strip("\n")
         if not rec:
             continue
-        h, date, subj, body, trailer, _ = rec.split(SEP)
+        h, date, subj, body, trailer, supervised, _ = rec.split(SEP)
         if subj.startswith("Merge "):
             continue
         mixed = next((v for k, v in MIXED.items() if subj.startswith(k)), None)
         if mixed:
-            found.append(dict(hash=h, date=date, subject=subj, model=mixed[0], case=mixed[1], note=mixed[2], paths=mixed[3]))
+            found.append(dict(hash=h, date=date, subject=subj, model=mixed[0], case=mixed[1], note=mixed[2], paths=mixed[3],
+                              supervisor=supervised))
             continue
         for kind, pat in PATTERNS:
             text = {"trailer": trailer.strip(), "queue": subj, "as-written": subj}.get(kind, body)
@@ -113,7 +118,8 @@ def model_commits():
                 model = model.replace("Muse-Glimmer-30B", "Muse Glimmer 30B")
                 model = AGY_NAMES.get(model, model)
                 case = m.groupdict().get("case") or subj.split(":")[0]
-                found.append(dict(hash=h, date=date, subject=subj, model=model, case=case, note="", paths={}))
+                found.append(dict(hash=h, date=date, subject=subj, model=model, case=case, note="", paths={},
+                                  supervisor=supervised))
                 break
     return found
 
@@ -147,6 +153,12 @@ def blame_counts(path):
                 counts[m.group(1)] += 1
         _blame[path] = counts
     return _blame[path]
+
+
+def supervisor_cell(value):
+    """The Supervisor messages cell: the trailer's value, or "not recorded" without one."""
+    value = value.strip()
+    return value or "not recorded"
 
 
 def render(commits):
@@ -199,6 +211,8 @@ def render(commits):
         "- `3895f6eb` (SOCKS4 fixes) has the trailer `Gemini 4` with no variant, so the table lists",
         "  it under that name. The Antigravity session log (e696050d) records Gemini 4 Hydrogen,",
         "  effort high.",
+        "- **Supervisor messages** counts the messages the supervisor (a Claude model) sent the model",
+        "  during its run, from the commit's `Supervisor-Messages:` trailer (recorded since 2026-12-06).",
         "- **Lines on HEAD** counts the model's lines that are still unchanged in the current tree",
         "  (`git blame`). A line edited later is attributed to the later commit.",
         "",
@@ -211,10 +225,10 @@ def render(commits):
         lines.append(f"| {model} | {n} | {add} | {alive} |")
     lines += ["", "## Commits", "",
               "Each file is shown as `path +added/still-on-HEAD`.", "",
-              "| Date | Case | Model | Commit | Lines added | On HEAD | Files | Note |",
-              "|---|---|---|---|---:|---:|---|---|"]
+              "| Date | Case | Model | Commit | Lines added | On HEAD | Supervisor messages | Files | Note |",
+              "|---|---|---|---|---:|---:|---:|---|---|"]
     for c, add, alive, files in rows:
-        lines.append(f"| {c['date']} | {c['case']} | {c['model']} | `{c['hash'][:10]}` | {add} | {alive} | {'<br>'.join(files)} | {c['note'] or 'unmodified model output'} |")
+        lines.append(f"| {c['date']} | {c['case']} | {c['model']} | `{c['hash'][:10]}` | {add} | {alive} | {supervisor_cell(c.get('supervisor', ''))} | {'<br>'.join(files)} | {c['note'] or 'unmodified model output'} |")
     squashed = squashed_commits()
     if squashed:
         lines += ["", "## Squashed in this history", "",

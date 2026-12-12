@@ -440,6 +440,7 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
                                 ServerStatus::Up => total_up += 1,
                                 ServerStatus::Down => total_down += 1,
                                 ServerStatus::Drain => total_drain += 1,
+                                ServerStatus::Nolb => total_drain += 1,
                                 ServerStatus::Maint => total_maint += 1,
                             }
                         }
@@ -698,9 +699,11 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
                     // `p` is the proxy whose head was the last unit: the list never changes.
                     let p_idx = self.p as usize;
                     let proxy = &proxies[p_idx];
-                    let s_idx = self.s as usize;
-                    let srv = proxy.srv_set().at(s_idx);
-                    let Some(srv_addr) = srv.and_then(|s| s.addr()) else {
+                    let pos = self.s as usize;
+                    let next_srv = proxy.srv_set().listing_slot(pos).and_then(|s_idx| {
+                        proxy.srv_set().at(s_idx).and_then(|s| s.addr().map(|a| (s_idx, Some(s), a)))
+                    });
+                    let Some((s_idx, srv, srv_addr)) = next_srv else {
                         self.p += 1;
                         self.step = H_BE;
                         out.push_str(
@@ -761,6 +764,7 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
                         ServerStatus::Up => "badge-up",
                         ServerStatus::Down => "badge-down",
                         ServerStatus::Drain => "badge-drain",
+                        ServerStatus::Nolb => "badge-drain",
                         ServerStatus::Maint => "badge-maint",
                     };
 
@@ -1265,6 +1269,7 @@ impl JsonCursor {
                             ServerStatus::Up => count_up += 1,
                             ServerStatus::Down => count_down += 1,
                             ServerStatus::Drain => count_drain += 1,
+                            ServerStatus::Nolb => count_drain += 1,
                             ServerStatus::Maint => count_maint += 1,
                         }
                     }
@@ -1304,18 +1309,24 @@ impl JsonCursor {
             }
             J_SRV => {
                 let p_idx = self.p as usize;
-                let s_idx = self.s as usize;
-                let Some(proxy) = proxies.get(p_idx).filter(|p| s_idx < p.srv_set().len()) else {
+                let pos = self.s as usize;
+                let next_srv = proxies.get(p_idx).and_then(|proxy| {
+                    proxy
+                        .srv_set()
+                        .listing_slot(pos)
+                        .and_then(|s_idx| proxy.srv_set().at(s_idx).map(|srv| (proxy, s_idx, srv)))
+                });
+                let Some((proxy, s_idx, srv)) = next_srv else {
                     out.push_str("]}");
                     self.p += 1;
                     self.step = J_PX;
                     return true;
                 };
                 self.s += 1;
-                if s_idx > 0 {
+                if pos > 0 {
                     out.push(',');
                 }
-                let srv = proxy.srv_set().at(s_idx);
+                let srv = Some(srv);
                 let srv_id = srv.map_or("srv", |s| s.name());
                 let srv_status = srv.and_then(|s| s.raw_status()).map_or(ServerStatus::Up, ServerStatus::from);
                 let weight = srv.and_then(|s| s.weight()).unwrap_or(1);

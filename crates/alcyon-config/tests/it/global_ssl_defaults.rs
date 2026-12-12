@@ -23,9 +23,15 @@ fn refused(line: &str, needle: &str) {
 #[test]
 fn bind_options_other_than_versions_are_refused_by_name() {
     refused("ssl-default-bind-options strict-sni", "'strict-sni' is not supported");
-    refused("ssl-default-bind-options no-tls-tickets prefer-client-ciphers", "'no-tls-tickets'");
+    refused("ssl-default-bind-options no-tls-tickets prefer-client-ciphers", "'prefer-client-ciphers'");
     refused("ssl-default-bind-options ssl-min-ver TLSv1.2 prefer-client-ciphers", "'prefer-client-ciphers'");
     refused("ssl-default-bind-options strict-sni", "'ssl-default-bind-options'");
+}
+
+#[test]
+fn bind_option_no_tls_tickets_is_accepted() {
+    assert!(global("ssl-default-bind-options no-tls-tickets").is_ok());
+    assert!(global("ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets").is_ok());
 }
 
 #[test]

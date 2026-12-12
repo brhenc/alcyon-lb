@@ -493,6 +493,18 @@ fn locate(starts: &[(u32, String)], line: usize) -> (&str, usize) {
 /// Reports a configuration that does not load as `HAProxy` does and exits 1: the alerts, then
 /// the file the errors are in.
 fn config_failed(starts: &[(u32, String)], at: Option<usize>, msg: &str) -> ! {
+    config_failed_kind(starts, at, msg, false)
+}
+
+/// `config_failed`, with `format` true for a `log-format`/`unique-id-format` refusal:
+/// `HAProxy` prints `Parsing [<file>:<line>]: <text>.` and nothing else.
+fn config_failed_kind(starts: &[(u32, String)], at: Option<usize>, msg: &str, format: bool) -> ! {
+    // A format refusal carries the line of its directive (`validate_formats` sets it with
+    // the error); one without falls through to the plain alert below.
+    if let (true, Some((file, line))) = (format, at.map(|line| locate(starts, line))) {
+        config_alert_plain(&format!("Parsing [{file}:{line}]: {msg}"));
+        process::exit(1);
+    }
     match at.map(|line| locate(starts, line)) {
         Some((file, line)) => {
             config_alert(&format!("parsing [{file}:{line}] : {msg}"));
@@ -580,6 +592,45 @@ enum Start {
     Wait,
     Go,
     Abort,
+}
+
+/// Applies `tune.renice.startup` and `tune.renice.runtime`, mirroring HAProxy's
+/// `cfg_parse_tune_renice` (src/cfgparse-global.c) and the runtime application in
+/// src/haproxy.c. A failure to set the value is a warning, never fatal (an unprivileged
+/// user cannot lower the nice value). This runs on the main thread before any worker thread
+/// is spawned, so `setpriority(PRIO_PROCESS, ...)`, which only affects the calling thread,
+/// covers every thread the process creates.
+fn apply_renice(global: &alcyon_config::ast::GlobalSection) {
+    // `tune.renice.startup`: set the priority now (while the configuration is known). If it
+    // fails, warn. Then read the priority back and store it as the runtime value unless one
+    // was given explicitly -- the binary stores the `getpriority` result, so with no explicit
+    // runtime value the runtime value becomes the startup value.
+    let mut runtime = global.renice_runtime;
+    if let Some(startup) = global.renice_startup {
+        if let Err(err) = rustix::process::setpriority_process(None, startup) {
+            alcyon_rt::stderr_line!("[WARNING]  ({}) : couldn't set the startup nice value to {}: {}", std::process::id(), startup, strerror_text(&err));
+        }
+        if let Ok(prio) = rustix::process::getpriority_process(None) {
+            if runtime.is_none() {
+                runtime = Some(prio);
+            }
+        }
+    }
+    // `tune.renice.runtime`: applied once, after parsing, before the threads are started.
+    if let Some(r) = runtime {
+        if let Err(err) = rustix::process::setpriority_process(None, r) {
+            let argv0 = env::args().next().unwrap_or_else(|| "<alcyon>".to_string());
+            alcyon_rt::stderr_line!("[WARNING]  ({}) : [{}.main()] couldn't set the runtime nice value to {}: {}", std::process::id(), argv0, r, strerror_text(&err));
+        }
+    }
+}
+
+/// The bare `strerror(errno)` text, without the `" (os error N)"` that `io::Error`'s Display
+/// appends -- HAProxy reports the former.
+fn strerror_text(err: &rustix::io::Errno) -> String {
+    // The part of the `io::Error` display before `" (os error N)"`; the whole text when the
+    // marker is absent.
+    err.to_string().split(" (os error ").next().unwrap_or_default().to_string()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -682,6 +733,14 @@ fn main() {
         alcyon_config::env::set_file(&config_files[0].display().to_string());
     }
     alcyon_config::set_resolve_dontfail(opts.ignore_resolve_fail);
+    // Set up the `default-path` context: the file starts of the merged configuration and the
+    // working directory (after any `-C`), so the relative paths named in the configuration are
+    // resolved against the right base when they are read. Alcyon does not `chdir()`, so every
+    // read site resolves the path itself.
+    alcyon_config::set_path_ctx(
+        Some(config_starts.iter().map(|(l, p)| (*l as usize, p.clone())).collect()),
+        std::env::current_dir().ok(),
+    );
     let parsed = alcyon_config::parse_str(&combined_config);
     for name in ["HAPROXY_HTTP_LOG_FMT", "HAPROXY_HTTP_CLF_LOG_FMT", "HAPROXY_HTTPS_LOG_FMT", "HAPROXY_TCP_LOG_FMT", "HAPROXY_TCP_CLF_LOG_FMT"] {
         std::env::remove_var(name);
@@ -699,6 +758,16 @@ fn main() {
             process::exit(1);
         }
         Err(err) => {
+            if let Some(def_line) = err.defaults_line {
+                // An inheritance refusal: `HAProxy` prints `parsing [file:line]: <text>.` and
+                // `Error(s) found` with no `Fatal errors` line (`ERR_ALERT | ERR_ABORT`).
+                let (file, line) = locate(&config_starts, err.line);
+                let (dfile, dline) = locate(&config_starts, def_line);
+                let text = err.message.replace("{defaults_at}", &format!("{dfile}:{dline}"));
+                config_alert(&format!("parsing [{file}:{line}]: {text}"));
+                config_alert(&format!("Error(s) found in configuration file : {file}"));
+                process::exit(1);
+            }
             config_failed(&config_starts, Some(err.line), &err.message);
         }
     };
@@ -707,20 +776,49 @@ fn main() {
     // and of the children it starts. No thread exists yet, which `set_var` needs.
     alcyon_config::env::apply_to_process(&config.env_ops);
 
+    // The startup switches, read once from the global section: `quiet` (or the `-q`
+    // command-line option) silences everything the configuration load prints on stderr, as
+    // `HAProxy`'s `MODE_QUIET` does -- alerts included, which is why `zero-warning` and
+    // `quiet` together exit 1 with an empty stderr. `zero_warning` makes any warning fatal,
+    // decided below, after the whole file is parsed.
+    let global = config.global.as_ref();
+    let quiet = opts.quiet || global.map(|g| g.quiet).unwrap_or(false);
+    let zero_warning = global.map(|g| g.zero_warning).unwrap_or(false);
+
     // 5-bis. `.warning` and `.notice` lines of the configuration, as HAProxy prints them
     //     while it loads (`.alert` has failed the parse).
+    // Under `quiet` they still go into the startup log (`show startup-logs`).
     for m in &config.directive_messages {
         let file = if config_files.len() == 1 { config_files[0].display().to_string() } else { "<config>".to_string() };
         let (sev, pad) = if m.warning { ("WARNING", " ") } else { ("NOTICE", "  ") };
-        alcyon_rt::stderr_line!("[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
+        alcyon_rt::startup_line!(quiet, "[{sev}]{pad} ({}) : config : parsing [{file}:{}]: '{}'.", process::id(), m.line, m.text);
     }
+
+    // A `tcp-request`/`tcp-response` condition that can never match in this rule set: `HAProxy`
+    // warns from `tcp_parse_tcp_req`/`tcp_parse_tcp_rep` while it reads the rule, so its message
+    // goes out with the load ones, in the order of the lines, and `zero-warning` refuses it.
+    let cond_msgs: Vec<alcyon_config::ast::global::LoadWarning> = alcyon_rt::cond_warnings(&config)
+        .into_iter()
+        .map(|(line, text)| alcyon_config::ast::global::LoadWarning {
+            line: line as usize,
+            text,
+            style: alcyon_config::ast::global::WarnStyle::Spaced,
+            alert: false,
+        })
+        .collect();
 
     // 5-ter. What the keywords printed while they were parsed and went on (a second `user`,
     //     a `uid` that is not a number, `cookie` in a frontend), in the order of the lines,
     //     each in the frame HAProxy gives it; then what it finds once everything is read
     //     (no `bind`, missing timeouts).
     let mut load_msgs: Vec<&alcyon_config::ast::global::LoadWarning> =
-        config.global.iter().flat_map(|g| &g.load_warnings).chain(&config.proxy_warnings).collect();
+        config
+            .global
+            .iter()
+            .flat_map(|g| &g.load_warnings)
+            .chain(&config.proxy_warnings)
+            .chain(cond_msgs.iter())
+            .collect();
     load_msgs.sort_by_key(|w| w.line);
     let mut warned = config.directive_messages.iter().any(|m| m.warning);
     for w in load_msgs {
@@ -730,25 +828,39 @@ fn main() {
         let pid = process::id();
         match w.style {
             WarnStyle::Bare | WarnStyle::Notice => {
-                alcyon_rt::stderr_line!("{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
+                alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
             }
-            WarnStyle::Spaced => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
-            WarnStyle::SpacedBlank => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
-            WarnStyle::Tight => alcyon_rt::stderr_line!("{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
-            WarnStyle::At => alcyon_rt::stderr_line!("{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
+            WarnStyle::Spaced => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
+            WarnStyle::SpacedBlank => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
+            WarnStyle::Tight => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
+            WarnStyle::At => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
         }
         warned |= !w.alert && w.style != WarnStyle::Notice;
     }
     for text in config.check_warnings() {
-        alcyon_rt::stderr_line!("[WARNING]  ({}) : {text}", process::id());
+        alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
         warned = true;
+    }
+
+    // `zero-warning`: any warning at load is fatal. Decided here, after the whole file is
+    // parsed, so a warning emitted by a frontend or backend (not the global section) counts.
+    // The alert goes through the same startup log, so `quiet` silences it too.
+    if warned && zero_warning {
+        if !quiet {
+            config_alert_plain("Some warnings were found and 'zero-warning' is set. Aborting.");
+        }
+        process::exit(1);
     }
 
     // 5a. Every rule action's expression must name fetches and converters that exist.
     //     `HAProxy` refuses the configuration otherwise; checked here so that `-c` reports
     //     it and a start fails before anything is daemonized, signalled or bound.
-    if let Err(e) = alcyon_rt::rule_exprs::validate_config(&config) {
-        config_failed(&config_starts, None, &e);
+    //     A refusal of a `tcp-*` rule carries the line the rule is on, and `HAProxy` puts the
+    //     file and the line in front of it ("parsing [t.cfg:10] : ...").
+    if let Err(e) = alcyon_rt::rule_exprs::validate_config_line(&config) {
+        let at = e.line.map(|n| n.get() as usize);
+        let format = e.kind == alcyon_rt::rule_exprs::RuleErrorKind::Format;
+        config_failed_kind(&config_starts, at, &e.text, format);
     }
 
     // 5a-bis. `default_backend`, `use_backend` and `track-sc` tables that name nothing: what
@@ -846,6 +958,12 @@ fn main() {
 
     // 9. Handle check-only syntax validation (-c)
     if opts.check_only {
+        // A ring's backing file must be openable, as `HAProxy` checks at parse time. This
+        // runs under `-c` only, and creates or truncates nothing.
+        if let Err(e) = alcyon_rt::ring::validate_backing_files(&config) {
+            alcyon_rt::stderr_line!("[ALERT]    ({}) : {e}", process::id());
+            process::exit(1);
+        }
         // Certificates are loaded here, not just parsed. Reporting a config valid and
         // then failing to start on it moves the discovery from CI to production.
         if let Err(e) = alcyon_rt::validate_tls(&config) {
@@ -870,6 +988,20 @@ fn main() {
             }
         }
         process::exit(0);
+    }
+
+    // M1. A `mailers` section referenced by at least one proxy's complete `email-alert`:
+    // `HAProxy` warns, at start-up (not under `-c`), that the mailers are ignored because Lua
+    // mailers are not configured. Alcyon has no Lua, so this always applies. `HAProxy` warns
+    // once, for the first such section.
+    for m in &config.mailers {
+        if config.mailers_referenced(&m.name) {
+            alcyon_rt::stderr_line!(
+                "[WARNING]  ({}) : mailers '{}' is referenced on at least one proxy but Lua mailers are not configured so the setting will be ignored. Use 'examples/lua/mailers.lua' file for basic mailers support.",
+                process::id(), m.name
+            );
+            break;
+        }
     }
 
     // A `log ... profile <name>` is resolved at startup, not under `-c`: the oracle starts,
@@ -932,11 +1064,28 @@ fn main() {
     if master_dir.is_none() && (master_sock.is_some() || (opts.master_worker && identity.any())) {
         master::run(master_sock.as_ref(), &raw_args[1..], start_dir, opts.systemd_notify) }
 
+    // `tune.renice.startup` and `tune.renice.runtime`: applied on the main thread before any
+    // worker thread is spawned, so `setpriority(PRIO_PROCESS, ...)` (which only affects the
+    // calling thread) covers every thread the process creates (src/cfgparse-global.c,
+    // src/haproxy.c).
+    if let Some(global) = config.global.as_ref() {
+        apply_renice(global);
+    }
+
     // 9b. The ACL and map files the configuration reads become the objects `show map`,
     //     `add acl` and the other runtime commands work on, numbered in the order written.
     alcyon_sample::patref::scan_config(&combined_config, &|line| {
         let (file, l) = locate(&config_starts, line);
         (file.to_string(), l)
+    }, &|path, line| {
+        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
+        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
+        // sees the resolved path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let (file, _) = locate(&config_starts, line);
+        config.global.as_ref()
+            .map(|g| g.default_path.resolve(path, &file, &cwd))
+            .unwrap_or_else(|| path.to_string())
     });
 
     // 10. Enforce memory limits if requested (-m <megabytes>): a budget for `maxconn`
@@ -964,13 +1113,17 @@ fn main() {
     let capacity = opts.maxconn.unwrap_or(65536) as usize;
     // HAProxy: without `nbthread`, one thread per CPU in the affinity mask, capped at
     // MAX_THREADS_DEFAULT (64); an explicit value is taken as is. `available_parallelism`
-    // reads sched_getaffinity on Linux (also cgroup quotas).
+    // reads sched_getaffinity on Linux (also cgroup quotas). `thread-hard-limit` cuts both
+    // (an explicit `nbthread` higher than the limit was already cut at load, with a
+    // warning; the automatic count here).
+    let auto_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 64);
     let nbthread = config
         .global
         .as_ref()
         .and_then(|g| g.nbthread)
         .map(|n| n as usize)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 64));
+        .unwrap_or(auto_threads)
+        .min(config.global.as_ref().and_then(|g| g.thread_hard_limit).map_or(usize::MAX, |l| l as usize));
     alcyon_rt::stats::set_identity(
         config.global.as_ref().and_then(|g| g.node.as_deref()),
         config.global.as_ref().and_then(|g| g.description.as_deref()),
@@ -979,16 +1132,23 @@ fn main() {
 
     // The soft limit on open files goes up to `maxsock` before any socket is opened;
     // `maxsock` counts `maxconn`, settled first.
-    // A `maxconn` computed from the hard limit fits it: only a configured one is refused.
-    let strict = config.global.as_ref().is_some_and(|g| g.maxconn.is_some() && !g.no_strict_limits);
+    // `strict-limits` (`HAProxy`'s `GTUNE_STRICT_LIMITS`, on by default; `no strict-limits`
+    // clears it) only makes the failed raise fatal when an explicit limit that can be too high
+    // was given: `maxconn` (its `maxsock` may overshoot the hard limit) or `ulimit-n` (it may
+    // exceed the hard limit). Without one, an overshoot from the automatic `maxconn` is only a
+    // warning, as `HAProxy` never has it (its `maxsock` always fits the hard limit).
+    let strict = config.global.as_ref().is_some_and(|g| (g.maxconn.is_some() || g.rlimit_nofile.is_some()) && !g.no_strict_limits);
     if let Err(alert) = alcyon_rt::engine::apply_memmax(&mut config) {
         config_alert_plain(&alert);
         process::exit(1);
     }
-    if let Some(Err(alert)) = opts.memory_limit_mb.map(alcyon_rt::globalconn::apply_memmax_rlimit) {
-        config_alert_plain(&alert);
-        process::exit(1);
-    }
+    // One configuration for every worker, as the proxies are (T160): a worker reads it while
+    // it starts, and a copy each held it for the life of the process. It is moved into an
+    // `Arc` *before* the `-m` limit is applied (after `build_shared_state`, below), so the
+    // config's own size never counts against the budget: it is loaded at startup and the
+    // limit is for the runtime (`maxconn`, connections), as in HAProxy. An allocation that
+    // fails after the limit is set aborts the process (T557); the config must not be one of them.
+    let config = std::sync::Arc::new(config);
     // Under `-m` the session arenas are presized for the cleartext sessions the budget holds
     // (as `maxconn` without one is sized), not for 65536 (100 MiB a worker, past a 64 MB
     // `RLIMIT_DATA` before the first accept; T465). Past the presize they grow fallibly.
@@ -999,7 +1159,12 @@ fn main() {
     alcyon_rt::engine::configure_maxconn(&config);
     alcyon_rt::engine::configure_rate_limits(&config);
     let maxsock = alcyon_rt::engine::config_maxsock(&config, nbthread);
-    match alcyon_rt::globalconn::apply_nofile_limit(u64::try_from(maxsock).unwrap_or(u64::MAX), strict) {
+    match alcyon_rt::globalconn::apply_nofile_limit(
+        u64::try_from(maxsock).unwrap_or(u64::MAX),
+        config.global.as_ref().and_then(|g| g.rlimit_nofile).map(u64::from),
+        config.global.as_ref().and_then(|g| g.fd_hard_limit).map(u64::from),
+        strict,
+    ) {
         Ok(None) => {}
         Ok(Some(warning)) => alcyon_rt::stderr_line!("[WARNING]  ({}) : {warning}", process::id()),
         Err(alert) => {
@@ -1024,6 +1189,11 @@ fn main() {
         mode: None,
         level: Some("admin".into()),
         expose_fd: true,
+        maxconn: None,
+        backlog: None,
+        // A socket made in code, not from a configuration file: no line to point at.
+        line: 0,
+        severity_output: alcyon_config::SeverityOutput::None,
     }));
     let stats_socket_mode = config.global.as_ref().and_then(|g| g.stats_socket_mode);
     let stats_timeout = config.global.as_ref().and_then(|g| g.stats_timeout);
@@ -1083,6 +1253,15 @@ fn main() {
             process::exit(1);
         }
     };
+    // The `-m` limit (`RLIMIT_DATA`) is set once the startup state is built, the proxies'
+    // tables as the config above: whether a 1 MB limit set before them left room for them
+    // depended on the host's heap layout, and when it did not the start aborted ("memory
+    // allocation of 8208 bytes failed", exit 134, 12-12 on a 12-core host) where the threads'
+    // own refusal below exits 1 with an `[ALERT]` (T508).
+    if let Some(Err(alert)) = opts.memory_limit_mb.map(alcyon_rt::globalconn::apply_memmax_rlimit) {
+        config_alert_plain(&alert);
+        process::exit(1);
+    }
 
     // 12c. Every worker's QUIC socket is bound here, before the first worker starts, so the
     //      reuseport group a client's datagrams are hashed over is whole from its first
@@ -1092,11 +1271,24 @@ fn main() {
         alcyon_rt::stderr_line!("[ALERT] [haproxy.main()] Some protocols failed to start their listeners! Exiting.");
         process::exit(1);
     }
-    if let Err(err) = alcyon_rt::engine::prebind_unix(&config) {
-        alcyon_rt::stderr_line!("[ALERT] {err}");
-        alcyon_rt::stderr_line!("[ALERT] [haproxy.main()] Some protocols failed to start their listeners! Exiting.");
-        process::exit(1);
-    }
+    // 12c2. Every TCP bind (IPv4 and IPv6) is checked here too, with the workers' own
+    //      options (`Listener::bind_tuned`), so a failure is reported the way
+    //      `protocol_bind_all` reports it -- every failure, before the last line --
+    //      instead of surfacing late in a worker. `HAProxy` binds every listener before
+    //      it starts its threads; Alcyon binds every listener in the workers and listens
+    //      on all of them once every worker has bound (T281), so every bind is listening
+    //      before the first one accepts.
+    let tcp_failures = alcyon_rt::engine::prebind_tcp(&config);
+    // Every UNIX bind as well: all the failures are collected (not just the first). An
+    // `expose`/`dup` failure (a poisoned lock, not a bind) keeps the old single-alert.
+    let unix_failures = match alcyon_rt::engine::prebind_unix(&config) {
+        Ok(failures) => failures,
+        Err(err) => {
+            alcyon_rt::stderr_line!("[ALERT] {err}");
+            alcyon_rt::stderr_line!("[ALERT] [haproxy.main()] Some protocols failed to start their listeners! Exiting.");
+            process::exit(1);
+        }
+    };
 
     // 12d. Every stats socket is bound here too (T220), so the file exists before any worker
     //      accepts a client and an unbindable path stops the start before any port listens
@@ -1109,7 +1301,7 @@ fn main() {
     let replaced: Vec<u32> = opts.sf_pids.iter().chain(&opts.st_pids).copied().collect();
     // A start that fails after a bind, as HAProxy's `main` ends one (src/haproxy.c:2113-2117,
     // 3779-3780, 3822-3823), but with every socket this process bound closed *before* the
-    // old processes are told to resume (T370): an abstract name is free only once its
+    // old processes are told to resume (T370): an abstract_bind name is free only once its
     // socket is closed, and HAProxy's order (SIGTTIN, then `protocol_unbind_all`) lets the
     // old process's one bind race the exit. The workers are told to abort and joined, so
     // their listeners are gone, then the signal goes out.
@@ -1126,22 +1318,31 @@ fn main() {
         send_signals_to_pids(&replaced, Signal::Ttin, true);
         process::exit(1);
     };
-    let bind_cli = |addr: &alcyon_config::StatsAddr, mode: Option<u32>| -> Result<(alcyon_rt::cli_listener::CliListener, String, Option<PathBuf>), ()> {
+    let bind_cli = |addr: &alcyon_config::StatsAddr,
+                    mode: Option<u32>,
+                    backlog: i32,
+                    line: usize| -> Result<(alcyon_rt::cli_listener::CliListener, String, Option<PathBuf>), alcyon_rt::engine::BindFailure> {
         use alcyon_config::StatsAddr;
         use alcyon_rt::cli_listener::CliListener;
         let name = addr.name();
         let old_pids = &replaced;
-        let fail = |proto: &str, what: &str, err: std::io::Error, at: &str| -> Result<(CliListener, String, Option<PathBuf>), ()> {
+        // A failed stats socket is not printed yet: it is collected and printed with
+        // every other failed bind, in `protocol_bind_all`'s order.
+        let fail = |proto: &'static str, errmsg: String| alcyon_rt::engine::BindFailure {
+            line,
+            proxy_type: "frontend",
+            proxy: "GLOBAL".to_string(),
+            proto,
+            errmsg,
+        };
+        let why = |err: &std::io::Error| -> String {
             let why = err.to_string();
-            let why = why.split(" (os error").next().unwrap_or(&why).to_string();
-            alcyon_rt::stderr_line!("[ALERT] Binding for frontend GLOBAL: protocol {proto}: {what} ({why}) [{at}].");
-            alcyon_rt::stderr_line!("[ALERT] [haproxy.main()] Some protocols failed to start their listeners! Exiting.");
-            Err(())
+            why.split(" (os error").next().unwrap_or(&why).to_string()
         };
         match addr {
             StatsAddr::Unix(p) => {
                 let path = Path::new(p);
-                match alcyon_rt::engine::bind_unix_listener(path) {
+                match alcyon_rt::engine::bind_unix_listener(path, backlog) {
                     Ok((l, path)) => {
                         if let Some(mode) = mode {
                             use std::os::unix::fs::PermissionsExt;
@@ -1149,11 +1350,11 @@ fn main() {
                         }
                         Ok((l.into(), name, Some(path)))
                     }
-                    Err(err) => fail("unix_stream", "cannot bind UNIX socket", err, p),
+                    Err(err) => Err(fail("unix_stream", format!("cannot bind UNIX socket ({}) [{p}]", why(&err)))),
                 }
             }
             StatsAddr::Abstract { name: n, padded } => {
-                // An abstract name cannot be shared, so when a process we replace (`-sf`,
+                // An abstract_bind name cannot be shared, so when a process we replace (`-sf`,
                 // `-st`) still holds it, it is told to pause (SIGTTOU: it lets go of its
                 // abstract stats sockets) and the bind is retried, as HAProxy does (T354).
                 let mut paused = false;
@@ -1172,13 +1373,16 @@ fn main() {
                             }
                             std::thread::sleep(std::time::Duration::from_millis(20));
                         }
-                        Err(err) => break fail("abns", "cannot bind UNIX socket", err, &name),
+                        Err(err) => break Err(fail("abns", format!("cannot bind UNIX socket ({}) [{name}]", why(&err)))),
                     }
                 }
             }
-            StatsAddr::Tcp(a) => match CliListener::bind_tcp(*a) {
+            StatsAddr::Tcp(a) => match CliListener::bind_tcp(*a, backlog) {
                 Ok(l) => Ok((l, name, None)),
-                Err(err) => fail(if a.is_ipv4() { "tcpv4" } else { "tcpv6" }, "cannot bind socket", err, &a.to_string()),
+                Err(err) => Err(fail(
+                    if a.is_ipv4() { "tcpv4" } else { "tcpv6" },
+                    format!("cannot bind socket ({}) for [{}:{}]", why(&err), a.ip(), a.port()),
+                )),
             },
         }
     };
@@ -1186,26 +1390,54 @@ fn main() {
     // own (in the spawn loop). `-sf` and READY=1 wait for all of them. And then it waits for `go` before it accepts anything: the process changes root, group
     // and user in between (see identity.rs), and nothing is served before it has.
     let go = std::sync::Arc::new((std::sync::Mutex::new(Start::Wait), std::sync::Condvar::new()));
-    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode)).transpose() {
-        Ok(pre) => pre,
-        Err(()) => abort_start(&go, Vec::new()),
+    // The line of the first `stats socket` (0 when it comes from the command line, or is
+    // not from a configuration file at all).
+    let cli_socket_line = if opts.stats_socket.is_some() {
+        0
+    } else {
+        config.global.as_ref().map_or(0, |g| g.stats_socket_line)
     };
-    let extra_bound: Result<Vec<_>, ()> = extra_sockets
-        .iter()
-        .map(|x| {
-            let level = x.level.as_deref().and_then(alcyon_rt::applet::CliLevel::parse).unwrap_or(alcyon_rt::applet::CliLevel::Operator);
-            let (l, name, file) = bind_cli(&x.addr, x.mode)?;
-            Ok((l, name, file, level))
-        })
-        .collect();
-    let mut extra_pre: Option<Vec<_>> = match extra_bound {
-        Ok(v) => Some(v),
-        Err(()) => {
-            // The sockets bound so far are dropped with the partial list and `cli_pre`.
-            drop(cli_pre);
-            abort_start(&go, Vec::new())
+    // A failed stats socket is not reported yet: `protocol_bind_all` reports every failed
+    // receiver (of every protocol) before the last line, so it is collected with the
+    // proxy binds' failures and printed with them.
+    let mut cli_failures: Vec<alcyon_rt::engine::BindFailure> = Vec::new();
+    let stats_socket_backlog = config.global.as_ref().and_then(|g| g.stats_socket_backlog);
+    let cli_backlog = stats_socket_backlog.map_or(128, |b| b.max(1) as i32);
+    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode, cli_backlog, cli_socket_line)).transpose() {
+        Ok(pre) => pre,
+        Err(f) => {
+            cli_failures.push(f);
+            None
         }
     };
+    let mut extra_pre: Vec<_> = Vec::new();
+    for x in &extra_sockets {
+        let level = x.level.as_deref().and_then(alcyon_rt::applet::CliLevel::parse).unwrap_or(alcyon_rt::applet::CliLevel::Operator);
+        match bind_cli(&x.addr, x.mode, x.backlog.map_or(128, |b| b.max(1) as i32), x.line) {
+            Ok((l, name, file)) => extra_pre.push((l, name, file, level, alcyon_rt::applet::SeverityOutput::from_config(x.severity_output))),
+            Err(f) => cli_failures.push(f),
+        }
+    }
+    if !tcp_failures.is_empty() || !unix_failures.is_empty() || !cli_failures.is_empty() {
+        // `protocol_bind_all` reports by protocol -- `tcpv6`, then `tcpv4`, then
+        // `unix_stream` -- and, within one protocol, in configuration order. The sort is
+        // stable, so the order in which the binds were checked (stats sockets first, then
+        // the proxies in file order) is kept inside each protocol.
+        let mut failures: Vec<alcyon_rt::engine::BindFailure> = Vec::new();
+        failures.extend(cli_failures);
+        failures.extend(tcp_failures);
+        failures.extend(unix_failures);
+        failures.sort_by_key(|f| match f.proto { "tcpv6" => 0, "tcpv4" => 1, _ => 2 });
+        for f in &failures {
+            let (file, line) = locate(&config_starts, f.line);
+            config_alert_plain(&f.sentence(file, line));
+        }
+        config_alert_plain("[haproxy.main()] Some protocols failed to start their listeners! Exiting.");
+        // The sockets this run bound are closed on exit; the socket files it created
+        // stay behind, as on the oracle.
+        drop(cli_pre);
+        abort_start(&go, Vec::new());
+    }
 
     let mut threads = Vec::new();
     // The idle server connections, one slot per worker, taken across workers unless
@@ -1218,9 +1450,6 @@ fn main() {
     if let Ok(boxes) = &mailboxes {
         lifecycle.attach_workers(boxes);
     }
-    // One configuration for every worker, as the proxies are (T160): a worker reads it
-    // while it starts, and a copy each held it for the life of the process.
-    let config = std::sync::Arc::new(config);
     alcyon_rt::watchdog::init(nbthread);
     // What the first worker cost under `-m` (`VmData` growth while it started), the measure of
     // what each later one needs (T557).
@@ -1230,7 +1459,8 @@ fn main() {
         let proxies_clone = shared_proxies.clone();
         let idle_pools = std::sync::Arc::clone(&idle_pools);
         let mailboxes = mailboxes.clone();
-        let (cli_pre, extra_pre) = if worker_id == 0 { (cli_pre.take(), extra_pre.take()) } else { (None, None) };
+        let (cli_pre, extra_pre) =
+            if worker_id == 0 { (cli_pre.take(), Some(std::mem::replace(&mut extra_pre, Vec::new()))) } else { (None, None) };
         let lifecycle_clone = lifecycle.clone();
         // A channel per worker, its only sender moved into it: a worker that panics in its
         // setup closes it, and the wait for it below ends.
@@ -1281,11 +1511,14 @@ fn main() {
                     if let Some(level) = stats_socket_level {
                         engine.set_cli_level(level);
                     }
+                    if let Some(g) = config_clone.global.as_ref() {
+                        engine.set_cli_severity_output(alcyon_rt::applet::SeverityOutput::from_config(g.stats_socket_severity_output));
+                    }
                     // Only an epoll_ctl failure on a fresh descriptor can fail here.
                     engine.adopt_cli(listener, name, file)?;
                 }
-                for (listener, name, file, level) in extra_pre.into_iter().flatten() {
-                    engine.adopt_extra_cli(listener, name, file, level)?;
+                for (listener, name, file, level, severity_output) in extra_pre.into_iter().flatten() {
+                    engine.adopt_extra_cli(listener, name, file, level, severity_output)?;
                 }
                 Ok(())
             })();
@@ -1397,6 +1630,10 @@ fn main() {
     let respawn = Respawn { args: raw_args[1..].to_vec(), dir: start_dir };
     // A master's worker leaves reloads to the master, and goes when the master does.
     let master_ppid = master_dir.as_ref().map(|_| rustix::process::Pid::as_raw(rustix::process::getppid()));
+    // Every worker has finished its setup and the main thread has finished its own: freeze the
+    // startup log, so the messages recorded by `show startup-logs` are exactly the ones printed
+    // while the process was starting (the ring is frozen after startup, as in HAProxy).
+    alcyon_config::startup_logs::mark_started();
     supervise(threads, &lifecycle, opts.master_worker && master_ppid.is_none(), &respawn, opts.quiet, master_ppid);
 }
 

@@ -158,7 +158,7 @@ impl QuicServerConfig {
 /// The TLS state of a session.
 enum State {
     /// Waiting for more of the client's flight.
-    Hs(rq::NeedsInput),
+    Hs(rq::NeedsInput<ServerSide>),
     /// The handshake is complete.
     Done(Connection<ServerSide, rq::Quic>),
     /// The handshake failed; the connection is being closed.

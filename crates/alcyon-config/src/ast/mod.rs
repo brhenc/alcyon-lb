@@ -49,6 +49,67 @@ pub use ring::*;
 
 pub mod resolvers;
 pub use resolvers::*;
+pub mod http_hardening;
+pub use http_hardening::*;
+
+pub mod crt_store;
+pub use crt_store::*;
+pub mod mailers;
+pub use mailers::*;
+
+/// A parsed rule paired with the 1-based configuration line it was written on.
+///
+/// Using [`std::num::NonZeroU32`] eliminates the `line: 0` sentinel: a rule cannot be
+/// constructed without a line, and the outer rule parser is the only place that wraps a
+/// rule in `Located` from the directive keyword's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located<T> {
+    /// 1-based configuration line the rule was written on.
+    pub line: std::num::NonZeroU32,
+    pub rule: T,
+}
+
+impl<T> Located<T> {
+    #[must_use]
+    pub const fn new(line: std::num::NonZeroU32, rule: T) -> Self {
+        Self { line, rule }
+    }
+
+    /// Wraps `rule` with a 1-based `usize` line number, rejecting `0` or lines that
+    /// overflow `u32`.
+    ///
+    /// # Errors
+    /// Returns a [`crate::ConfigError`] when `line` is `0` or exceeds `u32::MAX`.
+    pub fn at(line: usize, rule: T) -> Result<Self, crate::ConfigError> {
+        let n = u32::try_from(line)
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .ok_or_else(|| {
+                crate::ConfigError::new(
+                    line,
+                    1,
+                    format!("rule line number {line} is out of range (must be 1..={})", u32::MAX),
+                )
+            })?;
+        Ok(Self { line: n, rule })
+    }
+}
+
+impl<T> std::ops::Deref for Located<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.rule
+    }
+}
+
+impl<T> std::ops::DerefMut for Located<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.rule
+    }
+}
 
 /// Full `HAProxy` configuration containing one or more proxy sections.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -77,6 +138,10 @@ pub struct Config {
     pub log_profiles: Vec<LogProfileSection>,
     /// `resolvers` sections, in the order written.
     pub resolvers: Vec<ResolversSection>,
+    /// `crt-store` sections, in the order written.
+    pub crt_stores: Vec<CrtStoreSection>,
+    /// `mailers` sections, in the order written.
+    pub mailers: Vec<MailersSection>,
     /// Every ACL and log-format sample expression in the proxy and defaults sections, in
     /// the order written. Empty for a configuration not built by the parser.
     pub sample_refs: Vec<SampleRef>,
@@ -97,6 +162,8 @@ pub struct Config {
     /// Warnings of the proxy sections' keywords (`stats show-desc` without text), printed
     /// by the caller as `HAProxy` prints them while it loads.
     pub proxy_warnings: Vec<crate::ast::global::LoadWarning>,
+    /// The `healthcheck <name>` sections, in the order written.
+    pub healthchecks: Vec<crate::ast::HealthcheckSection>,
 }
 
 /// A `.warning` or `.notice` directive that was in force.
@@ -142,6 +209,8 @@ pub struct ProxyIds {
     pub frontends: Vec<ProxyId>,
     /// `Config::backends`.
     pub backends: Vec<ProxyId>,
+    /// Next numeric id for dynamically added backends (`dynpx_next_id`).
+    pub next_dyn_id: u32,
 }
 
 impl Config {
@@ -162,7 +231,7 @@ impl Config {
         } else {
             self.proxy_order.clone()
         };
-        crate::parser::refs::validate_references(&order, &self.listens, &self.frontends, &self.backends, &self.defaults_sections)
+        crate::parser::refs::validate_references(&order, &self.listens, &self.frontends, &self.backends, &self.defaults_sections, &self.mailers)
     }
 
     /// What `HAProxy` warns about once the whole configuration is read, in proxy order
@@ -184,19 +253,19 @@ impl Config {
         };
         let mut out = Vec::new();
         for (kind, i) in order {
-            // (type word, name, disabled, mode, has frontend cap, has servers, timeouts, unused tcp-check rules)
-            let (word, name, disabled, mode, fe, servers, t, unused_rules) = match kind {
+            // (type word, name, disabled, mode, has frontend cap, has servers, timeouts, unused tcp-check rules, has a cookie capture, incomplete email-alert)
+            let (word, name, disabled, mode, fe, servers, t, unused_rules, cookie_capture, email_alert_incomplete) = match kind {
                 ProxyKind::Listen => {
                     let l = &self.listens[i];
-                    ("proxy", &l.name, l.disabled, l.mode, !l.binds.is_empty(), !l.servers.is_empty(), l.timeouts, !l.tcp_checks.is_empty() && !l.tcp_check)
+                    ("proxy", &l.name, l.disabled, l.mode, !l.binds.is_empty(), !l.servers.is_empty(), l.timeouts, !l.tcp_checks.is_empty() && !l.tcp_check, l.cookie_capture.is_some(), l.email_alert.is_set() && !l.email_alert.is_complete())
                 }
                 ProxyKind::Frontend => {
                     let f = &self.frontends[i];
-                    ("frontend", &f.name, f.disabled, f.mode, !f.binds.is_empty(), false, f.timeouts, false)
+                    ("frontend", &f.name, f.disabled, f.mode, !f.binds.is_empty(), false, f.timeouts, false, f.cookie_capture.is_some(), f.email_alert.is_set() && !f.email_alert.is_complete())
                 }
                 ProxyKind::Backend => {
                     let b = &self.backends[i];
-                    ("backend", &b.name, b.disabled, b.mode, false, !b.servers.is_empty(), b.timeouts, !b.tcp_checks.is_empty() && !b.tcp_check)
+                    ("backend", &b.name, b.disabled, b.mode, false, !b.servers.is_empty(), b.timeouts, !b.tcp_checks.is_empty() && !b.tcp_check, false, b.email_alert.is_set() && !b.email_alert.is_complete())
                 }
             };
             if disabled {
@@ -219,8 +288,47 @@ impl Config {
             if unused_rules {
                 out.push(format!("{word} '{name}' uses tcp-check rules without 'option tcp-check', so the rules are ignored."));
             }
+            // A `capture cookie` only runs the HTTP cookie scan, which a non-HTTP proxy never
+            // does (`proxy_finalize`, `src/proxy.c`): the capture is kept but warned of.
+            if has_fe_cap && cookie_capture && !matches!(mode, Mode::Http) {
+                out.push(format!("'capture' statement ignored for {word} '{name}' as it requires HTTP mode."));
+            }
+            // An `email-alert` that is not complete (`from`, `mailers` and `to` all present)
+            // is ignored and warned of (`proxy_finalize`, `src/proxy.c`).
+            if email_alert_incomplete {
+                out.push(format!(
+                    "'email-alert' will be ignored for {word} '{name}' (the presence any of \
+                     'email-alert from', 'email-alert level' 'email-alert mailers', \
+                     'email-alert myhostname', or 'email-alert to' requires each of \
+                     'email-alert from', 'email-alert mailers' and 'email-alert to' to be present)."
+                ));
+            }
+        }
+        // A `mailers` section that no complete `email-alert` references is dropped with a
+        // warning (`cfg_parse_mailers` / `mailers` post-check): the reference is only counted
+        // when the alert that names it is complete.
+        for m in &self.mailers {
+            if !self.mailers_referenced(&m.name) {
+                out.push(format!("Removing incomplete section 'mailers {}'.", m.name));
+            }
         }
         out
+    }
+
+    /// Whether a `mailers` section named `name` is referenced by at least one proxy's complete
+    /// `email-alert` (an `email-alert mailers <name>` that also has `from` and `to`). `HAProxy`
+    /// counts the section as used only in that case: an incomplete alert is dropped before the
+    /// reference is resolved, so it leaves the section unreferenced.
+    pub fn mailers_referenced(&self, name: &str) -> bool {
+        self.listens
+            .iter()
+            .any(|l| l.email_alert.is_complete() && l.email_alert.mailers.as_deref() == Some(name))
+            || self.frontends
+                .iter()
+                .any(|f| f.email_alert.is_complete() && f.email_alert.mailers.as_deref() == Some(name))
+            || self.backends
+                .iter()
+                .any(|b| b.email_alert.is_complete() && b.email_alert.mailers.as_deref() == Some(name))
     }
 
     /// Numbers the proxies as `check_config_validity` does (`src/cfgparse.c`): the
@@ -250,6 +358,7 @@ impl Config {
             listens: vec![ProxyId::default(); self.listens.len()],
             frontends: vec![ProxyId::default(); self.frontends.len()],
             backends: vec![ProxyId::default(); self.backends.len()],
+            next_dyn_id: 2,
         };
         let mut next = 2u32;
         for (decl, &(k, i)) in order.iter().enumerate() {
@@ -270,6 +379,7 @@ impl Config {
             };
             *slot = ProxyId { iid, decl: u32::try_from(decl).unwrap_or(u32::MAX), forced: forced.is_some() };
         }
+        ids.next_dyn_id = next;
         ids
     }
 }
@@ -319,4 +429,7 @@ pub fn listener_ids(binds: &[BindConfig]) -> Vec<u32> {
     }
     ids
 }
+
+
+
 

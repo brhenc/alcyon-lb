@@ -4,6 +4,36 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::default_path::DefaultPath;
+
+/// Which HTTP/2 decoding errors get a log line (`tune.h2.log-errors`): `none` (no error is
+/// logged), `connection` (only the errors that kill the connection), or `stream` (the
+/// default: the connection errors and the stream errors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum H2LogErrors {
+    /// No error is logged (`tune.h2.log-errors none`).
+    None,
+    /// Only errors that kill the connection are logged (`tune.h2.log-errors connection`).
+    Connection,
+    /// The default: connection errors and stream errors are logged
+    /// (`tune.h2.log-errors stream`).
+    #[default]
+    Stream,
+}
+
+impl H2LogErrors {
+    /// Whether a stream error (a stream reset before it became a request) gets a line.
+    #[must_use]
+    pub fn logs_stream(self) -> bool {
+        self == H2LogErrors::Stream
+    }
+
+    /// Whether a connection error gets a line.
+    #[must_use]
+    pub fn logs_connection(self) -> bool {
+        self != H2LogErrors::None
+    }
+}
 
 /// A set of HTTP status codes (100..=599), as `http-err-codes` and `http-fail-codes` build it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -113,7 +143,7 @@ impl StatusCodeSet {
 /// and its companions).
 /// `tune.vars.*-max-size` and `tune.vars.from-map.max`: `unsigned int` in `HAProxy` (src/vars.c),
 /// 0 for no limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VarsLimits {
     pub global: u32,
     pub proc_: u32,
@@ -121,8 +151,22 @@ pub struct VarsLimits {
     pub txn: u32,
     pub reqres: u32,
     pub check: u32,
-    /// `tune.vars.from-map.max`; `set-vars-from-map` is refused by the parser, so nothing reads it yet.
+    /// `tune.vars.from-map.max`; HAProxy's `svfm_max`, 100 when the config does not set it.
     pub from_map_max: u32,
+}
+
+impl Default for VarsLimits {
+    fn default() -> Self {
+        Self {
+            global: 0,
+            proc_: 0,
+            sess: 0,
+            txn: 0,
+            reqres: 0,
+            check: 0,
+            from_map_max: 100,
+        }
+    }
 }
 
 /// Where `alcyon.debug.panic` makes a stream's run panic (T447): when a request whose path
@@ -135,6 +179,19 @@ pub struct DebugPanic {
     pub path: String,
 }
 
+/// The `severity-output` format a `stats socket` binds (`bind_parse_severity_output`,
+/// src/cli.c): the prefix CLI feedback messages carry. `None` is the default (no prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeverityOutput {
+    /// No prefix.
+    #[default]
+    None,
+    /// `[<number>]: ` (e.g. `[6]: `).
+    Number,
+    /// `[<name>]: ` (e.g. `[info]: `).
+    String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatsSocket {
     /// The unix socket path; for the other forms, [`StatsAddr::name`].
@@ -144,6 +201,15 @@ pub struct StatsSocket {
     pub mode: Option<u32>,
     pub level: Option<String>,
     pub expose_fd: bool,
+    /// `maxconn <n>`: the concurrent CLI connections the socket serves (`0` is unlimited).
+    pub maxconn: Option<u32>,
+    /// `backlog <n>`: the listen backlog for the socket's `listen` call.
+    pub backlog: Option<u32>,
+    /// The `severity-output` format the socket binds; `None` is the default.
+    pub severity_output: SeverityOutput,
+    /// The line of the `stats socket` in the merged configuration text (0 for sockets
+    /// created in code, such as the master's worker socket).
+    pub line: usize,
 }
 
 /// What a `stats socket` listens on (`str2sa_range`, src/tools.c, with the forms Alcyon serves).
@@ -217,12 +283,82 @@ impl Default for DnsAcceptFamily {
     }
 }
 
+/// Global `unix-bind`: the default ownership and permissions for every UNIX-socket bind, plus
+/// an optional path prefix. `mode` is the socket file's permission bits (octal); `uid`/`gid`
+/// the owner ids. `None` on any of them means "not set" (in which case the socket keeps the
+/// process's uid/gid and the default mode), matching `HAProxy`'s `global.unix_bind` defaults
+/// (`uid`/`gid` = -1, `mode` = 0).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnixBind {
+    /// `unix-bind prefix <path>`: prepended to UNIX-socket bind paths (a plain string
+    /// concatenation, no `/` added).
+    pub prefix: Option<String>,
+    /// `unix-bind mode <mode>`: the UNIX socket file's permission bits (octal).
+    pub mode: Option<u32>,
+    /// `unix-bind uid <uid>` (or `user <user>`): the UNIX socket file's owner uid.
+    pub uid: Option<i32>,
+    /// `unix-bind gid <gid>` (or `group <group>`): the UNIX socket file's owner gid.
+    pub gid: Option<i32>,
+}
+
+/// The extra files `ssl-load-extra-files` makes `HAProxy` look for when a `crt` PEM has no
+/// private key. The default (keyword absent) is `all`, i.e. `SSL_GF_ALL`. Only `key` is
+/// implemented in Alcyon (it loads `<crt>.key`); the others are accepted so the keyword
+/// parses but load no file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SslExtraFiles {
+    /// `key`: look for the private key in `<crt>.key`.
+    pub key: bool,
+    /// `bundle`: load a `bundle` file (not implemented; accepted).
+    pub bundle: bool,
+    /// `sctl`: load an `sctl` file (not implemented; accepted).
+    pub sctl: bool,
+    /// `ocsp`: load an `ocsp` file (not implemented; accepted).
+    pub ocsp: bool,
+    /// `issuer`: load an `issuer` file (not implemented; accepted).
+    pub issuer: bool,
+}
+
+impl SslExtraFiles {
+    /// `HAProxy`'s `SSL_GF_ALL`: every extra file is looked for.
+    pub fn all() -> Self {
+        Self {
+            key: true,
+            bundle: true,
+            sctl: true,
+            ocsp: true,
+            issuer: true,
+        }
+    }
+
+    /// `none`: look for no extra file.
+    pub fn none() -> Self {
+        Self {
+            key: false,
+            bundle: false,
+            sctl: false,
+            ocsp: false,
+            issuer: false,
+        }
+    }
+}
+
+impl Default for SslExtraFiles {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalSection {
     /// `node <name>`: the name `show info` and the stats page report (`global.node`); `None` is the host name.
     pub node: Option<String>,
     /// `description <text>`: `show info`'s `description` and the stats page's `show-desc` text (`global.desc`).
     pub description: Option<String>,
+    /// `default-path { current | config | parent | origin <path> }`: where files named by a
+    /// relative path in the configuration are loaded from. `DefaultPath::default()` (`current`)
+    /// when unset.
+    pub default_path: DefaultPath,
     /// `h1-case-adjust` and `h1-case-adjust-file`: `(from, to)` pairs in the order given, `from`
     /// unique (`add_hdr_case_adjust`).
     pub h1_case_adjust: Vec<(String, String)>,
@@ -232,33 +368,69 @@ pub struct GlobalSection {
     /// `tune.resolvers.cache-size` (Alcyon-only, T489): the `do-resolve` answers each worker
     /// keeps (default 1024).
     pub resolvers_cache_size: Option<usize>,
+    /// `tune.stick-counters`: how many stick counters `track-sc*` and the `sc-inc-gpc*` /
+    /// `sc-add-gpc*` / `sc-set-gpt*` actions may use (0 disables them). Default 3,
+    /// `MAX_SESS_STKCTR`; `None` is that default. `HAProxy` allows up to 100; Alcyon
+    /// implements 0..=100.
+    pub stick_counters: Option<u8>,
     /// `http-err-codes`: the statuses that count as an error (`http_err_cnt`), if set.
     pub http_err_codes: Option<StatusCodeSet>,
     /// `http-fail-codes`: the statuses that count as a failure (`http_fail_cnt`), if set.
     pub http_fail_codes: Option<StatusCodeSet>,
     /// Number of worker threads.
     pub nbthread: Option<u32>,
+    /// `thread-hard-limit <n>`: the most threads the process runs, cutting the automatic
+    /// count and an explicit `nbthread` (with a warning) to `<n>`; `None` is no limit, and
+    /// the value is capped at `HAProxy`'s `MAX_THREADS` (1024) at parse time.
+    pub thread_hard_limit: Option<u32>,
     /// Runtime admin socket path (for a TCP or abstract socket, [`StatsAddr::name`]).
     pub stats_socket: Option<String>,
     /// What the first `stats socket` listens on; set whenever `stats_socket` is.
     pub stats_socket_addr: Option<StatsAddr>,
+    /// The line of the first `stats socket` in the merged configuration text (0 when it
+    /// comes from the command line or from code).
+    pub stats_socket_line: usize,
     /// Permissions mode for admin socket.
     pub stats_socket_mode: Option<u32>,
     /// Privilege level for admin socket.
     pub stats_socket_level: Option<String>,
+    /// Global `unix-bind`: default ownership/permissions and path prefix for UNIX-socket binds.
+    pub unix_bind: UnixBind,
+    /// `stats socket ... maxconn <n>`: the concurrent CLI connections the socket serves
+    /// (`0` is unlimited).
+    pub stats_socket_maxconn: Option<u32>,
+    /// `stats socket ... backlog <n>`: the listen backlog for the socket.
+    pub stats_socket_backlog: Option<u32>,
     /// `stats socket ... expose-fd listeners`: the socket may hand this process's listening
     /// sockets to a new process during a reload (`_getsocks`, `-x`).
     pub stats_socket_expose_fd: bool,
+    /// `stats socket ... severity-output`: the format the first socket's CLI replies carry.
+    pub stats_socket_severity_output: SeverityOutput,
     /// `stats timeout`: how long a CLI connection may stay idle, on every stats socket
     /// (`HAProxy`'s CLI frontend `timeout client`, 10 s when unset).
     pub stats_timeout: Option<Duration>,
     /// `stats maxconn`: how many CLI connections are served at once, on every stats socket
     /// (10 when unset, `HAProxy`'s default).
     pub stats_maxconn: Option<u32>,
+    /// `stats calculate-max-counters`: whether the high-water mark counters (`smax`, `qmax`,
+    /// `max_conn`, `rate_max`, `conn_rate_max`, `req_rate_max`, `SSL_MAX`) are computed on the
+    /// data path. `false` sets `GTUNE_NO_MAX_COUNTER`; the totals keep updating.
+    pub stats_calculate_max_counters: bool,
     /// The `stats socket` lines after the first, in order: `HAProxy` binds every one.
     pub extra_stats_sockets: Vec<StatsSocket>,
     /// Maximum rewrite size in bytes.
     pub maxrewrite: Option<usize>,
+    /// `tune.http.logurilen <n>`: how many bytes of the request line are kept for the log
+    /// (`%r`, `%HU`, `%HP`, `%HM`, `%HV` and `capture.req.uri` are cut to `<n>` bytes); `None`
+    /// is the default, 1023 bytes.
+    pub logurilen: Option<usize>,
+    /// `tune.http.cookielen <n>`: the longest `capture cookie <name> len <len>` allowed; a
+    /// longer `len` is cut to `<n>` with a warning. `None` is the default, 63.
+    pub cookielen: Option<usize>,
+    /// `tune.http.maxhdr`: how many header lines a request or response head may carry, plus
+    /// one (a head may hold the value minus one; the default is 101, so 100 lines). `None`
+    /// is the default.
+    pub max_http_hdr: Option<u16>,
     /// `tune.quic.fe.sec.retry-threshold`: half-open QUIC connections past which a new one
     /// is answered by a Retry; `None` is the default, 100.
     pub quic_retry_threshold: Option<u64>,
@@ -291,6 +463,13 @@ pub struct GlobalSection {
     /// default (`HAProxy`'s `MAX_ACCEPT`, 4; Alcyon: no limit, `docs/differences.md`). The
     /// first one set stays (`HAProxy` warns on a second and continues).
     pub maxaccept: Option<i32>,
+    /// `tune.renice.startup <v>`: the nice value applied while the configuration is parsed
+    /// (`setpriority`, `PRIO_PROCESS`); `-20` to `19` inclusive. `None` when unset.
+    pub renice_startup: Option<i32>,
+    /// `tune.renice.runtime <v>`: the nice value applied once after parsing, before the
+    /// workers start (`setpriority`, `PRIO_PROCESS`); `-20` to `19` inclusive. `None` when
+    /// unset.
+    pub renice_runtime: Option<i32>,
     /// `tune.idle-pool.shared off`: each worker takes only the idle server connections it
     /// released itself (the default, `on` or `full`, lets it take another worker's).
     pub idle_pool_unshared: bool,
@@ -298,12 +477,32 @@ pub struct GlobalSection {
     /// warn and run with the hard limit instead of refusing to start (`strict-limits`, the
     /// default).
     pub no_strict_limits: bool,
+    /// `zero-warning`: any warning at load is fatal -- `HAProxy` prints the warnings, then an
+    /// alert and exits 1, both under `-c` and at a normal start (`MODE_ZERO_WARNING`).
+    pub zero_warning: bool,
+    /// `quiet`: nothing is printed at startup (as the `-q` command-line option); the startup
+    /// log on stderr, including the `zero-warning` alert, is silenced (`MODE_QUIET`).
+    pub quiet: bool,
+    /// `h1-accept-payload-with-any-method`: accept a HTTP/1.0 `GET`/`HEAD`/`DELETE` request
+    /// that carries a body instead of refusing it with `413 Payload Too Large`.
+    pub h1_accept_payload_with_any_method: bool,
+    /// `h1-do-not-close-on-insecure-transfer-encoding`: when a request carries both
+    /// `Transfer-Encoding` and `Content-Length`, its `Content-Length` is still dropped but
+    /// the connection is not closed after the response.
+    pub h1_do_not_close_on_insecure_t_e: bool,
+    /// `pp2-never-send-local`: a PROXY protocol v2 header sent by a check (which is not a
+    /// proxied client) carries the `PROXY` command and the check connection's addresses,
+    /// instead of the `LOCAL` command without addresses.
+    pub pp2_never_send_local: bool,
     /// `tune.pool-high-fd-ratio`: the percentage of `maxsock` in use past which no released
     /// server connection is kept idle (25 when unset).
     pub pool_high_fd_ratio: Option<u8>,
     /// `tune.pool-low-fd-ratio`: the percentage of `maxsock` in use past which a server keeps
     /// no more idle connections than it was seen to need (20 when unset).
     pub pool_low_fd_ratio: Option<u8>,
+    /// `tune.max-checks-per-thread`: at most this many health checks per thread at once
+    /// (`0`, the default, is no limit; `-1` is read with `atoi` into `u32::MAX`, so no limit).
+    pub max_checks_per_thread: Option<u32>,
     /// The `tune.vars.*` limits (T364 S5).
     pub vars_limits: VarsLimits,
     /// `tune.alcyon.h1-lowercase-headers on|off` (Alcyon-only, X5, D-E): `Some(true)` writes every
@@ -356,6 +555,19 @@ pub struct GlobalSection {
     pub bufsize_small: Option<usize>,
     /// Large buffer size in bytes (`tune.bufsize.large`).
     pub bufsize_large: Option<usize>,
+    /// `tune.rcvbuf.client`: the `SO_RCVBUF` of each accepted client connection (0 = unset).
+    pub rcvbuf_client: Option<usize>,
+    /// `tune.sndbuf.client`: the `SO_SNDBUF` of each accepted client connection (0 = unset).
+    pub sndbuf_client: Option<usize>,
+    /// `tune.notsent-lowat.client`: the `TCP_NOTSENT_LOWAT` of each accepted client connection
+    /// (IPv4/IPv6 only) (0 = unset).
+    pub notsent_lowat_client: Option<usize>,
+    /// `tune.rcvbuf.server`: the `SO_RCVBUF` of each connection to a server (0 = unset).
+    pub rcvbuf_server: Option<usize>,
+    /// `tune.sndbuf.server`: the `SO_SNDBUF` of each connection to a server (0 = unset).
+    pub sndbuf_server: Option<usize>,
+    /// `tune.notsent-lowat.server`: the `TCP_NOTSENT_LOWAT` of each connection to a server (0 = unset).
+    pub notsent_lowat_server: Option<usize>,
     /// `tune.h2.max-concurrent-streams`: the HTTP/2 concurrent-stream limit of both sides (0: none given). Default: 100.
     pub h2_max_concurrent_streams: Option<u32>,
     /// `tune.h2.fe.max-concurrent-streams`: the same for frontends, over the global one when not 0.
@@ -366,6 +578,26 @@ pub struct GlobalSection {
     pub h2_max_total_streams: Option<usize>,
     /// Glitches threshold before graceful GOAWAY and hard close (`tune.h2.fe.glitches-threshold`). Default: 0 (disabled).
     pub h2_glitches_threshold: Option<usize>,
+    /// `tune.h2.header-table-size`: the HPACK dynamic table size (4096..=65536). Default: 4096.
+    pub h2_header_table_size: Option<u32>,
+    /// `tune.h2.initial-window-size`: the common initial window size (default: 16384).
+    pub h2_initial_window_size: Option<u32>,
+    /// `tune.h2.fe.initial-window-size`: the frontend's initial window size, over the common one.
+    pub h2_fe_initial_window_size: Option<u32>,
+    /// `tune.h2.max-frame-size`: the advertised maximum frame size (16384..=16777215),
+    /// advertised capped at `tune.bufsize`. Default: 16384 (the protocol default; Alcyon does not
+    /// change the announcement with `tune.bufsize`).
+    pub h2_max_frame_size: Option<u32>,
+    /// Which HTTP/2 decoding errors get a log line (`tune.h2.log-errors`): `None` (unset,
+    /// the default is `stream`), `connection` (only the connection errors), `none` (no error).
+    pub h2_log_errors: Option<H2LogErrors>,
+    /// HTTP/1 frontend glitch threshold (`tune.h1.fe.glitches-threshold`). Default: 0 (disabled).
+    /// Stored as `u16`: the threshold only needs to compare against the per-connection glitch
+    /// count (itself a `u16`), so a value above `u16::MAX` is capped at `u16::MAX` at parse time.
+    pub h1_fe_glitches_threshold: Option<u16>,
+    /// HTTP/1 backend glitch threshold (`tune.h1.be.glitches-threshold`). Default: 0 (disabled).
+    /// See `h1_fe_glitches_threshold` for the `u16` storage note.
+    pub h1_be_glitches_threshold: Option<u16>,
     /// Global maximum connection limit.
     pub maxconn: Option<u32>,
     /// `maxconnrate`: the per-process connection rate ceiling per second (`global.cps_lim`).
@@ -379,6 +611,13 @@ pub struct GlobalSection {
     /// `maxsslrate`: the per-process SSL-session rate ceiling per second (`global.ssl_lim`);
     /// it applies to `ssl` binds only, stored and limited as `maxconnrate`.
     pub maxsslrate: Option<i32>,
+    /// `fd-hard-limit <n>`: the cap on the descriptors the process plans for when computing
+    /// `maxsock` and the automatic `maxconn` (only when no `maxconn` is given); the soft limit
+    /// is also refused above it (`global.fd_hard_limit`).
+    pub fd_hard_limit: Option<u32>,
+    /// `ulimit-n <n>`: the soft `RLIMIT_NOFILE` to set at start (`global.rlimit_nofile`);
+    /// `show info` `Ulimit-n` reports it. Startup fails when the hard limit is lower.
+    pub rlimit_nofile: Option<u32>,
     /// The memory budget in megabytes, `-m` on the command line (`global.rlimit_memmax`): it
     /// sizes `maxconn` and is what `Memmax_MB` shows; it is not a limit on the process.
     pub memmax_mb: Option<u32>,
@@ -405,8 +644,14 @@ pub struct GlobalSection {
     /// `server-state-base` (T490): the directory of the server-state files whose name does
     /// not start with `/`.
     pub server_state_base: Option<String>,
+    /// `stats-file` (T281): the file whose counters are preloaded at startup for the
+    /// frontends, backends and servers that have a `guid`.
+    pub stats_file: Option<String>,
     /// Hard stop timeout on reload/exit.
     pub hard_stop_after: Option<Duration>,
+    /// `grace`: how long to keep accepting and serving connections after a soft stop, before
+    /// the listeners close (a bare number is milliseconds; 0 is no grace).
+    pub grace: Option<Duration>,
     /// `warn-blocked-traffic-after`: the watchdog's tick and warning delay, 1 to 1000 ms.
     pub warn_blocked_traffic_after: Option<Duration>,
     /// `alcyon.watchdog-warn-only` (Alcyon only): the watchdog warns but never aborts.
@@ -417,6 +662,12 @@ pub struct GlobalSection {
     pub tune_ssl_capture_buffer_size: usize,
     /// One of the two spellings was given: a second one is refused (`pool_head_ssl_capture`).
     pub tune_ssl_capture_configured: bool,
+    /// `tune.ssl.cachesize`: the number of entries in the session-ID cache. `None`, the default,
+    /// is 20000; an explicit 0 turns the cache off (no session ID is handed out).
+    pub tune_ssl_cachesize: Option<usize>,
+    /// `tune.ssl.lifetime`: how long a session (or ticket) can be resumed, in seconds. `None`,
+    /// the default, is 7200; an explicit 0 keeps the default (like `if (global_ssl.life_time)`).
+    pub tune_ssl_lifetime: Option<u32>,
     /// `alcyon.ja4-compat spec` (Alcyon-only): `ssl_fc_ja4` follows the JA4 specification text where
     /// FoxIO's tools differ; false (`foxio`, the default) follows the tools.
     pub alcyon_ja4_compat_spec: bool,
@@ -426,6 +677,17 @@ pub struct GlobalSection {
     pub ssl_default_bind_versions: TlsRange,
     /// The version bounds `ssl-default-server-options` sets, for `server` lines.
     pub ssl_default_server_versions: TlsRange,
+    /// `ssl-default-bind-options no-tls-tickets`: binds that name neither `tls-tickets` nor
+    /// `no-tls-tickets` issue no TLS 1.2 session tickets (RFC 5077); session-ID resumption
+    /// still works.
+    pub no_tls_tickets: bool,
+    /// `tune.ssl.maxrecord` (`global_ssl.max_record`): the maximum number of bytes of plaintext
+    /// in a single TLS record; 0 means no limit. Alcyon has no streamer flag, so it is applied
+    /// to every record (HAProxy stops limiting once a stream is detected).
+    pub tune_ssl_maxrecord: usize,
+    /// `tune.ssl.hard-maxrecord` (`global_ssl.hard_max_record`): the maximum number of bytes of
+    /// plaintext in a TLS record that is never exceeded; 0 means no limit.
+    pub tune_ssl_hard_maxrecord: usize,
     /// Syslog targets declared here. Proxy sections inherit these with `log global`,
     /// which is how the canonical `HAProxy` configuration declares logging.
     pub logs: Vec<LogConfig>,
@@ -435,13 +697,37 @@ pub struct GlobalSection {
     pub crt_base: Option<String>,
     /// `ca-base <dir>`: where a relative `ca-file` / `crl-file` path of a `server` is read.
     pub ca_base: Option<String>,
+    /// `issuers-chain-path <dir>`: the directory of issuer certificates used to complete the
+    /// chain of a `bind ... ssl crt` file that carries no chain (indexed by Subject Key
+    /// Identifier, as in `HAProxy`).
+    pub issuers_chain_path: Option<String>,
+    /// `ssl-skip-self-issued-ca`: do not send the self-issued certificates of the chain.
+    pub skip_self_issued_ca: bool,
+    /// `ssl-load-extra-files`: which extra files are looked for when a `crt` PEM has no
+    /// private key. Defaults to `all`.
+    pub ssl_load_extra_files: SslExtraFiles,
+    /// `ssl-load-extra-del-ext`: remove the `.crt` extension before looking for `<crt>.key`.
+    pub ssl_load_extra_del_ext: bool,
     /// `ssl-server-verify`: the `verify` of a `server` line that does not say; `None` is
     /// the keyword absent, which is `required`.
     pub ssl_server_verify: Option<crate::SslVerify>,
     /// Global log tag (`log-tag`). Defaults to "haproxy".
     pub log_tag: Option<std::sync::Arc<str>>,
+    /// `log-send-hostname [<name>]`: the hostname field of the syslog header, as written.
+    /// `None` is the keyword absent; an empty string is the keyword with no argument, and
+    /// the system's hostname is used then (the engine resolves it, as `%H` does).
+    pub log_send_hostname: Option<String>,
     /// `no-memory-trimming`: never call the allocator's `malloc_trim`.
     pub no_memory_trimming: bool,
+    /// `h2-workaround-bogus-websocket-clients`: do not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL`
+    /// (RFC 8441, id 8) on HTTP/2 frontends, and refuse an extended `CONNECT` from the client
+    /// with a stream `PROTOCOL_ERROR` (it does not reach the backend). On when set (the default
+    /// is off, matching `HAProxy`).
+    pub h2_workaround_bogus_websocket_clients: bool,
+    /// `anonkey <n>`: the global anonymization key (`global.anon_key`); `0` means no global key
+    /// (an `anonkey 0` explicitly clears it). `set anon on` without a key falls back to this,
+    /// and `set anon global-key <n>` changes it at runtime.
+    pub anon_key: u32,
 }
 
 /// Global variable initialized at startup via `set-var` or `set-var-fmt`.
@@ -524,6 +810,150 @@ impl TlsCryptoProvider {
         match self {
             Self::Ring => "ring",
             Self::RingAlcyon => "ring-alcyon",
+        }
+    }
+}
+
+
+
+
+impl Default for GlobalSection {
+    fn default() -> Self {
+        Self {
+            node: Default::default(),
+            description: Default::default(),
+            default_path: Default::default(),
+            h1_case_adjust: Default::default(),
+            dns_accept_family: Default::default(),
+            resolvers_cache_size: Default::default(),
+            stick_counters: Default::default(),
+            http_err_codes: Default::default(),
+            http_fail_codes: Default::default(),
+            nbthread: Default::default(),
+            thread_hard_limit: Default::default(),
+            stats_socket: Default::default(),
+            stats_socket_addr: Default::default(),
+            stats_socket_line: Default::default(),
+            stats_socket_mode: Default::default(),
+            stats_socket_level: Default::default(),
+            unix_bind: Default::default(),
+            stats_socket_maxconn: Default::default(),
+            stats_socket_severity_output: Default::default(),
+            stats_socket_backlog: Default::default(),
+            stats_socket_expose_fd: Default::default(),
+            stats_timeout: Default::default(),
+            stats_maxconn: Default::default(),
+            stats_calculate_max_counters: true,
+            extra_stats_sockets: Default::default(),
+            maxrewrite: Default::default(),
+            logurilen: Default::default(),
+            cookielen: Default::default(),
+            max_http_hdr: Default::default(),
+            quic_retry_threshold: Default::default(),
+            quic_max_idle_timeout: Default::default(),
+            quic_stream_max_concurrent: Default::default(),
+            quic_stream_max_total: Default::default(),
+            quic_ack_frequency: Default::default(),
+            quic_ack_frequency_threshold: Default::default(),
+            quic_ack_frequency_max_delay_ms: Default::default(),
+            quic_listen: Default::default(),
+            debug_panic: Default::default(),
+            maxaccept: Default::default(),
+            renice_startup: Default::default(),
+            renice_runtime: Default::default(),
+            idle_pool_unshared: Default::default(),
+            no_strict_limits: Default::default(),
+            zero_warning: Default::default(),
+            quiet: Default::default(),
+            h1_accept_payload_with_any_method: Default::default(),
+            h1_do_not_close_on_insecure_t_e: Default::default(),
+            pp2_never_send_local: Default::default(),
+            pool_high_fd_ratio: Default::default(),
+            pool_low_fd_ratio: Default::default(),
+            max_checks_per_thread: Default::default(),
+            vars_limits: Default::default(),
+            h1_lowercase_headers: Default::default(),
+            zero_buffers: Default::default(),
+            zero_spares: Default::default(),
+            ssl_zero_buffers: Default::default(),
+            ssl_zero_on_free: Default::default(),
+            h3_mux: Default::default(),
+            zero_on_free: Default::default(),
+            counters: Default::default(),
+            hot_size: Default::default(),
+            fail_alloc: Default::default(),
+            buffers_limit: Default::default(),
+            buffers_reserve: Default::default(),
+            memory_prealloc: Default::default(),
+            crypto_provider: Default::default(),
+            bufsize: Default::default(),
+            bufsize_small: Default::default(),
+            bufsize_large: Default::default(),
+            rcvbuf_client: Default::default(),
+            sndbuf_client: Default::default(),
+            notsent_lowat_client: Default::default(),
+            rcvbuf_server: Default::default(),
+            sndbuf_server: Default::default(),
+            notsent_lowat_server: Default::default(),
+            h2_max_concurrent_streams: Default::default(),
+            h2_fe_max_concurrent_streams: Default::default(),
+            h2_fe_rxbuf: Default::default(),
+            h2_max_total_streams: Default::default(),
+            h2_glitches_threshold: Default::default(),
+            h2_header_table_size: Default::default(),
+            h2_initial_window_size: Default::default(),
+            h2_fe_initial_window_size: Default::default(),
+            h2_max_frame_size: Default::default(),
+            h2_log_errors: Default::default(),
+            h1_fe_glitches_threshold: Default::default(),
+            h1_be_glitches_threshold: Default::default(),
+            maxconn: Default::default(),
+            maxconnrate: Default::default(),
+            maxsessrate: Default::default(),
+            maxsslrate: Default::default(),
+            fd_hard_limit: Default::default(),
+            rlimit_nofile: Default::default(),
+            memmax_mb: Default::default(),
+            daemon: Default::default(),
+            user: Default::default(),
+            group: Default::default(),
+            chroot: Default::default(),
+            uid: Default::default(),
+            gid: Default::default(),
+            load_warnings: Default::default(),
+            pidfile: Default::default(),
+            server_state_file: Default::default(),
+            server_state_base: Default::default(),
+            stats_file: Default::default(),
+            hard_stop_after: Default::default(),
+            grace: Default::default(),
+            warn_blocked_traffic_after: Default::default(),
+            alcyon_watchdog_warn_only: Default::default(),
+            tune_ssl_capture_buffer_size: Default::default(),
+            tune_ssl_capture_configured: Default::default(),
+            tune_ssl_cachesize: Default::default(),
+            tune_ssl_lifetime: Default::default(),
+            alcyon_ja4_compat_spec: Default::default(),
+            alcyon_ja4_compat_configured: Default::default(),
+            ssl_default_bind_versions: Default::default(),
+            ssl_default_server_versions: Default::default(),
+            no_tls_tickets: Default::default(),
+            tune_ssl_maxrecord: Default::default(),
+            tune_ssl_hard_maxrecord: Default::default(),
+            logs: Default::default(),
+            set_vars: Default::default(),
+            crt_base: Default::default(),
+            ca_base: Default::default(),
+            issuers_chain_path: Default::default(),
+            skip_self_issued_ca: Default::default(),
+            ssl_load_extra_files: Default::default(),
+            ssl_load_extra_del_ext: Default::default(),
+            ssl_server_verify: Default::default(),
+            log_tag: Default::default(),
+            log_send_hostname: Default::default(),
+            no_memory_trimming: Default::default(),
+            h2_workaround_bogus_websocket_clients: Default::default(),
+            anon_key: Default::default(),
         }
     }
 }

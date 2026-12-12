@@ -13,7 +13,9 @@ pub(crate) fn parse_stick_table(
     let mut key_type: Option<String> = None;
     let mut key_len = None;
     let mut size = 0usize;
-    let mut expire = Duration::from_secs(300);
+    // `HAProxy` leaves `t->expire` at 0 when `expire` is absent, and `!t->expire` means the
+    // entries never expire (it shows `exp=0` and keeps them); 0 here matches that default.
+    let mut expire = Duration::ZERO;
     let mut store_fields = Vec::new();
 
     let mut i = 1;
@@ -118,7 +120,7 @@ pub(crate) fn parse_stick_rule(
 
 /// A rule that looks keys up or stores them with a server: not `track-sc*`.
 fn is_sticking(r: &StickRule) -> bool {
-    !matches!(r.rule_type, StickRuleType::TrackSc0 | StickRuleType::TrackSc1 | StickRuleType::TrackSc2)
+    !matches!(r.rule_type, StickRuleType::TrackSc(_))
 }
 
 /// Checked when the configuration loads, as `HAProxy` checks it after parsing
@@ -203,9 +205,22 @@ pub(crate) fn parse_track_rule(
         ));
     }
     let rule_type = match kw.text.as_str() {
-        "track-sc1" => StickRuleType::TrackSc1,
-        "track-sc2" => StickRuleType::TrackSc2,
-        _ => StickRuleType::TrackSc0,
+        "track-sc0" => StickRuleType::TrackSc(0),
+        "track-sc1" => StickRuleType::TrackSc(1),
+        "track-sc2" => StickRuleType::TrackSc(2),
+        other => {
+            let slot = other.strip_prefix("track-sc").and_then(|n| n.parse::<u8>().ok());
+            match slot {
+                Some(n) => StickRuleType::TrackSc(n),
+                None => {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!("unknown keyword '{other}'"),
+                    ))
+                }
+            }
+        }
     };
     let expr_tokens: Vec<&str> = tokens[1..].iter().map(|t| t.text.as_str()).collect();
     let expr = expr_tokens.join(" ");

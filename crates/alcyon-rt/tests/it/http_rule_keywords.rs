@@ -360,7 +360,7 @@ fn http_auth_names_a_userlist_that_exists() {
     };
     let check = |acl: &str| {
         let config = alcyon_config::parse_config(&cfg(acl)).expect("parses");
-        alcyon_rt::proxy_state::check_sample_refs(&config, alcyon_sample::sample_registry())
+        alcyon_rt::proxy_state::check_sample_refs(&config, alcyon_sample::sample_registry(), &std::cell::Cell::new(None))
     };
     assert!(check("http_auth(ul)").is_ok());
     assert!(check("http_auth_group(ul) g").is_ok());

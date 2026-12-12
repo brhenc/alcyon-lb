@@ -22,7 +22,9 @@ fn hash_options_are_read_in_listen_and_inherited_from_defaults() {
             avalanche: true,
         })
     );
-    assert_eq!(cfg.backends[0].hash_preserve_affinity, Some(HashPreserveAffinity::MaxConn));
+    // HAProxy does not inherit `hash-preserve-affinity` from defaults (it is not part of
+    // the defaults-copy list), so the backend sees `None`.
+    assert_eq!(cfg.backends[0].hash_preserve_affinity, None);
     assert_eq!(
         cfg.listens[0].hash_type,
         Some(HashType {
@@ -208,4 +210,57 @@ fn balance_uri_options_follow_the_balance_line() {
     assert_eq!(cfg.backends[2].balance_uri, UriHash::default());
     assert_eq!(cfg.listens[0].balance_uri, UriHash { path_only: true, ..UriHash::default() });
     assert_eq!(cfg.listens[1].balance_uri, UriHash { len: 5, ..UriHash::default() });
+}
+
+/// `hash-balance-factor` (read by `chash_server_is_eligible` in `lb_chash.c`): read in a
+/// backend, inherited from `defaults`, and validated by `proxy_parse_balance`.
+#[test]
+fn hash_balance_factor_is_read_and_inherited() {
+    // backend-level
+    let cfg = parse_str(
+        "backend b\n  balance uri\n  hash-type consistent\n  hash-balance-factor 150\n\
+         server s1 127.0.0.1:8001\n  server s2 127.0.0.1:8002\n",
+    )
+    .expect("parse");
+    assert_eq!(cfg.backends[0].hash_balance_factor, 150);
+    // inherited from defaults
+    let cfg = parse_str(
+        "defaults\n  hash-balance-factor 150\n backend b\n  server s1 127.0.0.1:8001\n",
+    )
+    .expect("parse");
+    assert_eq!(cfg.backends[0].hash_balance_factor, 150);
+    // backend-level overrides defaults
+    let cfg = parse_str(
+        "defaults\n  hash-balance-factor 150\n backend b\n  hash-balance-factor 101\n\
+         server s1 127.0.0.1:8001\n",
+    )
+    .expect("parse");
+    assert_eq!(cfg.backends[0].hash_balance_factor, 101);
+}
+
+/// `hash-balance-factor` validation, as `proxy_parse_balance` (`cfgparse-listen.c`) refuses it;
+/// the messages are `haproxy -c`'s (3.5-dev11, 2026-11-30).
+#[test]
+fn hash_balance_factor_refuses_what_haproxy_refuses() {
+    for line in ["hash-balance-factor", "hash-balance-factor 100", "hash-balance-factor 50", "hash-balance-factor -5"] {
+        let cfg = format!("backend b\n  {line}\n  server s 127.0.0.1:8001\n");
+        match parse_str(&cfg) {
+            Ok(_) => panic!("{line}: accepted"),
+            Err(e) => assert!(e.to_string().ends_with(
+                "'hash-balance-factor' must be 0 or greater than 100."
+            ) || e.to_string().ends_with("'hash-balance-factor' expects an integer argument."),
+                "{line}: {e}"),
+        }
+    }
+    // `atol`: a non-numeric argument reads as 0, which is accepted.
+    let cfg = parse_str("backend b\n  hash-balance-factor abc\n  server s 127.0.0.1:8001\n")
+        .expect("parse");
+    assert_eq!(cfg.backends[0].hash_balance_factor, 0);
+    // valid values: 0 and anything above 100.
+    for (line, expected) in [("hash-balance-factor 0", 0u32), ("hash-balance-factor 101", 101u32), ("hash-balance-factor 150", 150u32)] {
+        let cfg = parse_str(&format!("backend b\n  {line}\n  server s 127.0.0.1:8001\n")).expect("parse");
+        assert_eq!(cfg.backends[0].hash_balance_factor, expected, "{line}");
+    }
+    // A frontend has no backend capability: the line is warned about, not an error.
+    assert!(parse_str("frontend f\n  bind 127.0.0.1:8080\n  hash-balance-factor 150\n").is_ok());
 }

@@ -60,6 +60,7 @@ pub mod proxy;
 pub mod proxy_state;
 pub mod srvlog;
 pub mod track;
+pub mod tune;
 pub mod server_state;
 pub mod txn;
 pub mod probe;
@@ -81,6 +82,7 @@ pub mod table;
 pub mod srv_h2;
 pub mod srv_tls;
 pub mod stats;
+pub mod stats_file;
 pub mod promex;
 mod promex_tables;
 pub mod statcnt;
@@ -115,6 +117,7 @@ pub use poller::{Event, Poller};
 pub use proxy::{find_eoh, Ending, TcpSession, Timeouts, Want, Which};
 pub use raw::Io;
 pub use rule_exprs::validate_rule_exprs;
+pub use rule_exprs::cond_warnings;
 pub use xprt::{accept_tls, connect_tls, ClientXprt, ServerXprt, TlsConn};
 pub use stats::{
     format_show_info, format_show_stat, format_show_stat_as, format_show_stat_filtered, stats_csv_header, StatRow,

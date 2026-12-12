@@ -22,7 +22,7 @@ fn action(line: &str) -> HttpResAction {
 }
 
 fn redirect(location: &str, code: u16, cookie: Option<RedirectCookie>) -> HttpResAction {
-    HttpResAction::Redirect { location: location.to_string(), code, cookie }
+    HttpResAction::Redirect { location: location.to_string(), code, cookie, ignore_empty: false }
 }
 
 #[test]
@@ -48,6 +48,11 @@ fn the_location_forms_haproxy_accepts_are_accepted_with_their_values() {
         ("http-response redirect location /x set-cookie a=1 clear-cookie b", redirect("/x", 302, clear("b"))),
         ("http-response redirect location /x clear-cookie a set-cookie b=1", redirect("/x", 302, set("b=1"))),
         ("http-response redirect location /x unless { status 200 }", redirect("/x", 302, None)),
+        // `ignore-empty`: an empty location skips the rule (the flag is set, the redirect kept).
+        (
+            "http-response redirect location /x ignore-empty",
+            HttpResAction::Redirect { location: "/x".to_string(), code: 302, cookie: None, ignore_empty: true },
+        ),
     ] {
         assert_eq!(action(line), want, "{line}");
     }
@@ -72,8 +77,10 @@ fn the_lines_haproxy_refuses_are_refused_with_its_message() {
             "expects 'code', 'prefix', 'location', 'scheme', 'set-cookie', 'set-cookie-fmt', 'clear-cookie', 'drop-query', 'keep-query', 'ignore-empty' or 'append-slash' (was 'bogus').",
         ),
         ("http-response redirect location /x set-cookie-fmt", "missing argument for 'set-cookie-fmt'."),
-        // Accepted by HAProxy, not done by Alcyon: refused rather than ignored.
-        ("http-response redirect location /x ignore-empty", "not implemented"),
+        // `ignore-empty` with a `prefix`/`scheme` redirect is refused for the type, as
+        // without it.
+        ("http-response redirect prefix /p ignore-empty", "response only supports redirect type 'location'."),
+        ("http-response redirect scheme https ignore-empty", "response only supports redirect type 'location'."),
     ] {
         let err = parse_config(&cfg(line)).err().unwrap_or_else(|| panic!("{line}: accepted")).to_string();
         assert!(err.contains(message), "{line}: {err}");
@@ -106,11 +113,11 @@ fn every_kind_of_rule_knows_its_own_line() {
     .join("\n");
     let c = parse_config(&text).unwrap_or_else(|e| panic!("{e}"));
     let fe = &c.frontends[0];
-    assert_eq!(fe.tcp_req_content_rules[0].line, 8);
-    assert_eq!(fe.http_req_rules.iter().map(|r| r.line).collect::<Vec<_>>(), [9, 11]);
+    assert_eq!(fe.tcp_req_content_rules[0].line.get(), 8);
+    assert_eq!(fe.http_req_rules.iter().map(|r| r.line.get()).collect::<Vec<_>>(), [9, 11]);
     let be = &c.backends[0];
-    assert_eq!(be.tcp_res_content_rules[0].line, 14);
-    assert_eq!(be.http_res_rules.iter().map(|r| r.line).collect::<Vec<_>>(), [15, 16, 17]);
+    assert_eq!(be.tcp_res_content_rules[0].line.get(), 14);
+    assert_eq!(be.http_res_rules.iter().map(|r| r.line.get()).collect::<Vec<_>>(), [15, 16, 17]);
 }
 
 #[test]
@@ -122,16 +129,21 @@ fn a_rule_inherited_from_defaults_keeps_the_line_it_was_written_on() {
         "  timeout client 5s",
         "  timeout server 5s",
         "  http-request deny if FALSE",
+        "defaults e",
+        "  mode http",
+        "  timeout connect 1s",
+        "  timeout client 5s",
+        "  timeout server 5s",
         "frontend fe from d",
         "  bind 127.0.0.1:8080",
         "  default_backend be",
-        "backend be",
+        "backend be from e",
         "  server s 127.0.0.1:9",
         "",
     ]
     .join("\n");
     let c = parse_config(&text).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(c.frontends[0].http_req_rules[0].line, 6);
+    assert_eq!(c.frontends[0].http_req_rules[0].line.get(), 6);
 }
 
 #[test]
@@ -147,6 +159,52 @@ fn every_http_request_action_knows_its_own_line() {
     let text = cfg("").replace("    default_backend be\n", &format!("    {}\n    default_backend be\n", rules.join("\n    ")));
     let c = parse_config(&text).unwrap_or_else(|e| panic!("{e}"));
     // `cfg` puts the frontend's first rule on line 9.
-    let lines: Vec<u32> = c.frontends[0].http_req_rules.iter().map(|r| r.line).collect();
+    let lines: Vec<u32> = c.frontends[0].http_req_rules.iter().map(|r| r.line.get()).collect();
     assert_eq!(lines, [9, 10, 11, 12, 13, 14]);
+}
+
+#[test]
+fn all_seven_rule_families_record_their_source_line() {
+    let text = [
+        "defaults",                                             // 1
+        "  mode http",                                          // 2
+        "  timeout connect 1s",                                 // 3
+        "  timeout client 5s",                                  // 4
+        "  timeout server 5s",                                  // 5
+        "frontend fe",                                          // 6
+        "  bind 127.0.0.1:8080",                                // 7
+        "  tcp-request connection accept",                      // 8
+        "  tcp-request session accept",                         // 9
+        "  tcp-request content accept",                         // 10
+        "  http-request set-header X-Req 1",                    // 11
+        "  http-response set-header X-Res 1",                   // 12
+        "  http-after-response set-header X-After 1",           // 13
+        "  default_backend be",                                 // 14
+        "backend be",                                           // 15
+        "  tcp-response content accept",                        // 16
+        "  server s 127.0.0.1:9",                               // 17
+        "",
+    ]
+    .join("\n");
+    let c = parse_config(&text).unwrap_or_else(|e| panic!("{e}"));
+    let fe = &c.frontends[0];
+    let be = &c.backends[0];
+    assert_eq!(fe.tcp_req_conn_rules[0].line.get(), 8);
+    assert_eq!(fe.tcp_req_session_rules[0].line.get(), 9);
+    assert_eq!(fe.tcp_req_content_rules[0].line.get(), 10);
+    assert_eq!(fe.http_req_rules[0].line.get(), 11);
+    assert_eq!(fe.http_res_rules[0].line.get(), 12);
+    assert_eq!(fe.http_after_res_rules[0].line.get(), 13);
+    assert_eq!(be.tcp_res_content_rules[0].line.get(), 16);
+}
+
+#[test]
+fn located_at_rejects_zero_and_overflow() {
+    assert!(alcyon_config::Located::at(0, ()).is_err());
+    if usize::BITS > 32 {
+        assert!(alcyon_config::Located::at((u32::MAX as usize) + 1, ()).is_err());
+    }
+    let ok = alcyon_config::Located::at(7, 42u8).unwrap();
+    assert_eq!(ok.line.get(), 7);
+    assert_eq!(*ok, 42u8);
 }

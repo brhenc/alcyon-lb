@@ -1,0 +1,51 @@
+The following commands are valid at this level:
+  show acl [@<ver>] <acl>                 : report available acls or dump an acl's contents
+  show activity [-1|0|thread_num]         : show per-thread activity stats (for support/developers)
+  show anon                               : display the current state of anonymized mode
+  show backend                            : list backends in the current running config
+  show cache                              : show cache status
+  show cli level                          : display the level of the current CLI session
+  show cli sockets                        : dump list of cli sockets
+  show default-server [<backend>]         : list default-server instances in all or a single backend
+  show defaults                           : list all proxies defaults sections
+  show dev                                : show debug info for developers
+  show env [var]                          : dump environment variables known to the process
+  show errors [<px>] [request|response]   : report last request and/or response errors for each proxy
+  show events [-0hnrsw]* [<sink>]         : show event sink state
+  show fd [-!plcfbs]* [num]               : dump list of file descriptors in use or a specific one
+  show filter classes [global|request|response] : display all filter classes
+  show filter instance <px> <class[/id]> : display a filter instance of a proxy
+  show filter instances <px> [global|request|response] : display the filter instances of a proxy
+  show http-hardening [name]              : lists the profiles, or dumps one of them's rules
+  show info [desc|json|typed|float]*      : report information about the running process
+  show libs                               : show loaded object files and libraries
+  show map [@<ver>] [map]                 : report available maps or dump a map's contents
+  show peers [dict|-] [section]           : dump some information about all the peers or this peers section
+  show pools [by*] [match <pfx>] [nb]     : report information about the memory pools usage
+  show profiling [<what>|<#lines>|<opts>]*: show profiling state (all,status,tasks,memory)
+  show resolvers [id]                     : dumps counters from all resolvers section and associated name servers
+  show schema json                        : report schema used for stats
+  show servers conn [<backend>]           : dump server connections status (all or for a single backend)
+  show servers state [<backend>]          : dump volatile server information (all or for a single backend)
+  show sess [help|<id>|all] [opts...]     : report the list of current streams or dump this exact stream
+  show ssl ca-file [<cafile>[:<index>]]   : display the SSL CA files used in memory, or the details of a <cafile>, or a single certificate of index <index> of a CA file <cafile>
+  show ssl cert [<certfile>]              : display the SSL certificates used in memory, or the details of a file
+  show ssl crl-file [<crlfile[:<index>>]] : display the SSL CRL files used in memory, or the details of a <crlfile>, or a single CRL of index <index> of CRL file <crlfile>
+  show ssl crt-list [-n] [<list>]         : show the list of crt-lists or the content of a crt-list file <list>
+  show ssl jwt                            : show list of certificates used for JWT validation
+  show ssl ocsp-response [[text|base64] id]  : display the IDs of the OCSP responses used in memory, or the details of a single OCSP response (in text or base64 format)
+  show ssl ocsp-updates                      : display information about the next 'nb' ocsp responses that will be updated automatically
+  show ssl providers                      : show loaded SSL providers
+  show ssl sni [-f <frontend>] [-A]       : display the list of SNI and their corresponding filename
+  show startup-logs                       : report logs emitted during HAProxy startup
+  show stat [desc|json|no-maint|typed|up]*: report counters for each proxy and server
+  show table [<table> [<filter>]*]        : report table usage stats or dump this table's contents (filter: data/key)
+  show tasks                              : show running tasks
+  show threads                            : show some threads debugging information
+  show tls-keys [id|*]                    : show tls keys references or dump tls ticket keys when id specified
+  show trace [<module>]                   : show live tracing state
+  show version                            : show version of the current process
+  help [<command>]                        : list matching or all commands
+  prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt
+  quit                                    : disconnect
+

@@ -78,6 +78,12 @@ if [ ! -x "$BENCH" ]; then
     --manifest-path "$(dirname "$0")/bench/Cargo.toml" || exit 1
 fi
 IFS=, read -r CPU_P CPU_C CPU_B <<< "${ALCYON_MEASURE_CPUS:-4,5,6}"
+# 11-29: a CPU the host lacks (slot B's 12-14 on a 12-CPU host) made `taskset` fail, and the
+# error below blamed the backend. Say which CPUs instead (ALCYON_MEASURE_CPUS, ALCYON_SLOT_B_CPUS).
+taskset -c "$CPU_P,$CPU_C,$CPU_B" true 2>/dev/null || {
+  echo "insreq.sh: CPUs ${ALCYON_MEASURE_CPUS:-4,5,6} not on this host (allowed: $(taskset -cp $$ | sed 's/.*: //')); set ALCYON_MEASURE_CPUS, or ALCYON_SLOT_B_CPUS for the gate's slot B" >&2
+  exit 1
+}
 port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 FE=$(port); BE=$(port); TP=$(port)
 CFG=$OUT/$LABEL.cfg
@@ -91,10 +97,10 @@ taskset -c "$CPU_B" "$BENCH" backend "$BE" >/dev/null 2>&1 & BEPID=$!
 # T639: wait for the backend's port the way the proxy's is waited for below, so a backend
 # that never listens fails here, not after the warm-up ab has waited forever.
 BEUP=0
-for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$BE") 2>/dev/null && { BEUP=1; break; }; sleep 0.1; done
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$BE") 2>/dev/null && { BEUP=1; break; }; kill -0 "$BEPID" 2>/dev/null || break; sleep 0.1; done
 [ "$BEUP" = 1 ] || { echo "insreq.sh: backend did not start: $BENCH" >&2; kill "$BEPID" 2>/dev/null; exit 1; }
 taskset -c "$CPU_P" "$BIN" -f "$CFG" > "$OUT/$LABEL.proxy.log" 2>&1 & P=$!
-for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$FE") 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$FE") 2>/dev/null && break; kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
 client() {
   case $CL in
     mb50) taskset -c "$CPU_C" "$BENCH" fixed 127.0.0.1:"$FE" 50 "$1" ;;

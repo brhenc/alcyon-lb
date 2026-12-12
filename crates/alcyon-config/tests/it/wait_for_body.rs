@@ -22,7 +22,7 @@ fn req_action(line: &str) -> HttpReqAction {
 
 #[test]
 fn the_request_forms_haproxy_accepts_are_accepted_with_their_values() {
-    let wait = |time_ms, at_least| HttpReqAction::WaitForBody { time_ms: Some(time_ms), at_least };
+    let wait = |time_ms, at_least| HttpReqAction::WaitForBody { time_ms: Some(time_ms), at_least, no_fail: false };
     for (line, want) in [
         ("http-request wait-for-body time 1s", wait(1000, 0)),
         ("http-request wait-for-body time 1", wait(1, 0)),
@@ -110,11 +110,11 @@ fn the_response_form_is_accepted_and_refused_like_the_request_one() {
     let c = parse_config(&cfg("http-response wait-for-body at-least 5 time 1s")).expect("parses");
     assert_eq!(
         c.frontends[0].http_res_rules[0].action,
-        HttpResAction::WaitForBody { time_ms: 1000, at_least: 5 }
+        HttpResAction::WaitForBody { time_ms: 1000, at_least: 5, no_fail: false }
     );
     assert_eq!(
         c.backends[0].http_res_rules[0].action,
-        HttpResAction::WaitForBody { time_ms: 1000, at_least: 5 }
+        HttpResAction::WaitForBody { time_ms: 1000, at_least: 5, no_fail: false }
     );
     for (line, msg) in [
         ("http-response wait-for-body", "expects time <time> [ at-least <bytes> ]."),
@@ -150,4 +150,24 @@ fn the_option_is_accepted_where_haproxy_accepts_it_and_inherited_from_defaults()
     assert_eq!((c.frontends[0].buffer_request, c.backends[0].buffer_request, c.listens[0].buffer_request), (true, true, true));
     let c = parsed(on, off, off);
     assert_eq!((c.frontends[0].buffer_request, c.backends[0].buffer_request, c.listens[0].buffer_request), (false, false, true));
+}
+
+
+#[test]
+fn no_fail_is_accepted_in_any_order_and_with_a_condition() {
+    let wait = |time_ms, at_least, no_fail| HttpReqAction::WaitForBody { time_ms: Some(time_ms), at_least, no_fail };
+    for (line, want) in [
+        ("http-request wait-for-body time 1s no-fail", wait(1000, 0, true)),
+        ("http-request wait-for-body no-fail time 1s", wait(1000, 0, true)),
+        ("http-request wait-for-body time 1s at-least 5 no-fail", wait(1000, 5, true)),
+        ("http-request wait-for-body time 1s no-fail if { path /a }", wait(1000, 0, true)),
+        ("http-request wait-for-body no-fail time 1s at-least 5", wait(1000, 5, true)),
+    ] {
+        assert_eq!(req_action(line), want, "{line}");
+    }
+    let c = parse_config(&cfg("http-response wait-for-body time 1s no-fail")).expect("parses");
+    assert_eq!(
+        c.frontends[0].http_res_rules[0].action,
+        HttpResAction::WaitForBody { time_ms: 1000, at_least: 0, no_fail: true }
+    );
 }

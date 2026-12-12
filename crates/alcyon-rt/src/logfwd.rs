@@ -175,7 +175,7 @@ fn accept_failed(e: &io::Error) {
 /// process handed over, or one bound here with `SO_REUSEPORT`, so that a process started
 /// without `-x` (`-sf` alone) can bind beside the old one. Each is exposed for the next
 /// reload.
-fn sockets(kind: Kind, addr: SocketAddr) -> io::Result<Vec<OwnedFd>> {
+fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<Vec<OwnedFd>> {
     use rustix::net::{self as net, sockopt, AddressFamily, SocketFlags, SocketType};
     let want = if kind == Kind::Udp { SocketType::DGRAM } else { SocketType::STREAM };
     let mut out: Vec<OwnedFd> = crate::handover::take_inherited_all(kind, addr)
@@ -193,7 +193,7 @@ fn sockets(kind: Kind, addr: SocketAddr) -> io::Result<Vec<OwnedFd>> {
         sockopt::set_socket_reuseport(&fd, true)?;
         net::bind(&fd, &addr)?;
         if kind == Kind::Tcp {
-            net::listen(&fd, 128)?;
+            net::listen(&fd, backlog)?;
         }
         out.push(fd);
     }
@@ -233,7 +233,7 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
 /// listener whose certificate cannot be loaded: the same things `HAProxy` refuses to start on.
 pub fn start(config: &Config) -> io::Result<()> {
     for ring in &config.rings {
-        crate::ring::start(ring);
+        crate::ring::start(ring)?;
     }
     check_ring_targets(config)?;
     check_debug_sinks(config)?;
@@ -362,7 +362,7 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
         timeout: section.timeout_client,
     });
     for addr in &section.dgram_binds {
-        let socks = sockets(Kind::Udp, *addr).map_err(|e| bind_error(&section.name, &addr.to_string(), &e))?;
+        let socks = sockets(Kind::Udp, *addr, 0).map_err(|e| bind_error(&section.name, &addr.to_string(), &e))?;
         for fd in socks {
             serve_dgram(&section.name, UdpSocket::from(fd), Arc::clone(&fwd))?;
         }
@@ -380,25 +380,29 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
                     let mut b = b.clone();
                     // A syslog stream has no application protocol to negotiate.
                     b.alpn = vec!["http/1.1".to_string()];
-                    // rustls 0.24 on the active provider, rebuilt by a swap (T461).
-                    Some(alcyon_tls::tcp::from_bind_config(&b).map_err(|e| {
+                    // rustls 0.24 on the active provider, rebuilt by a swap (T461), with the
+                    // global `tune.ssl.cachesize` and `tune.ssl.lifetime`.
+                    let global = config.global.as_ref();
+                    Some(alcyon_tls::tcp::from_bind_config_with(&b, alcyon_tls::provider::active(), global.and_then(|g| g.tune_ssl_cachesize), global.and_then(|g| g.tune_ssl_lifetime)).map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidInput, format!("'{}': bind {} ssl: {e}", section.name, b.addr))
                     })?)
                 } else {
                     None
                 };
-                let socks = sockets(Kind::Tcp, b.addr).map_err(|e| bind_error(&section.name, &b.addr.to_string(), &e))?;
+                let socks = sockets(Kind::Tcp, b.addr, section.backlog.unwrap_or(128) as i32).map_err(|e| bind_error(&section.name, &b.addr.to_string(), &e))?;
                 for fd in socks {
                     serve_tcp(&section.name, TcpListener::from(fd), Arc::clone(&fwd), tls.clone())?;
                 }
             }
-            LogForwardBind::Unix { path, mode } => {
+            LogForwardBind::Unix { path, mode, uid, gid } => {
                 let _ = std::fs::remove_file(path);
-                let listener = UnixListener::bind(path).map_err(|e| bind_error(&section.name, path, &e))?;
-                if let Some(m) = mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(*m))?;
-                }
+                let listener = unix_listener(path, section.backlog.unwrap_or(128) as i32).map_err(|e| bind_error(&section.name, path, &e))?;
+                crate::listener::apply_unix_socket_owner_mode(
+                    std::path::Path::new(path),
+                    *mode,
+                    uid.map(|u| u as i32),
+                    gid.map(|g| g as i32),
+                ).map_err(|e| bind_error(&section.name, path, &e))?;
                 listener.set_nonblocking(true)?;
                 let fwd = Arc::clone(&fwd);
                 spawn(&format!("logfwd-{}", section.name), move || {
@@ -424,6 +428,16 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+/// A UNIX stream listener bound to `path`, listening with `backlog`.
+fn unix_listener(path: &str, backlog: i32) -> io::Result<UnixListener> {
+    use rustix::net::{self as net, AddressFamily, SocketFlags, SocketType};
+    let fd = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
+    let addr = net::SocketAddrUnix::new(path)?;
+    net::bind_unix(&fd, &addr)?;
+    net::listen(&fd, backlog)?;
+    Ok(UnixListener::from(fd))
 }
 
 fn bind_error(section: &str, addr: &str, e: &io::Error) -> io::Error {
