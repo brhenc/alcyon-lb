@@ -60,10 +60,12 @@ impl Proxy {
         ));
         let _ = std::fs::remove_file(&sock);
         let cfg = format!(
-        "global\n  stats socket {sock} mode 600 level admin\n\
+        "global\n  nbthread 1\n  stats socket {sock} mode 600 level admin\n\
          defaults\n  mode http\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n{defaults_options}\
          frontend f\n  bind {fe}\n  http-request return status 200 content-type text/plain \
-         lf-string \"%[be_conn_free(be)] %[connslots(be)]\" if {{ path /slots }}\n  default_backend be\n\
+         lf-string \"%[be_conn_free(be)] %[connslots(be)]\" if {{ path /slots }}\n  \
+         http-request return status 200 content-type text/plain lf-string \"%[nbsrv(be)]\" if {{ path /nb }}\n  \
+         default_backend be\n\
          backend be\n  balance {balance}\n  {options}\
          server p1 {p1_line}\n\
          server b1 {b1} backup weight 1 maxconn 3 maxqueue 2\n\
@@ -171,6 +173,8 @@ fn by_default_only_the_first_backup_serves() {
         "roundrobin without allbackups: {got:?}"
     );
     assert_eq!(body(p.fe, "/slots"), "3 12");
+    // `nbsrv` is the first backup alone.
+    assert_eq!(body(p.fe, "/nb"), "1");
 }
 
 #[test]
@@ -184,6 +188,8 @@ fn allbackups_roundrobin_balances_all_backups() {
         "roundrobin allbackups: {got:?}"
     );
     assert_eq!(body(p.fe, "/slots"), "7 12");
+    // `nbsrv` counts every usable backup.
+    assert_eq!(body(p.fe, "/nb"), "2");
 }
 
 #[test]

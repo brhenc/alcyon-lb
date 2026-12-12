@@ -2,7 +2,7 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 //! Which backup server takes the traffic when every active server is down.
 //!
-//! Without `option allbackups` (which Alcyon refuses), `HAProxy` sends everything to the
+//! Without `option allbackups` (see `option_allbackups.rs` for the option), `HAProxy` sends everything to the
 //! first usable backup in declaration order (`lbprm.fbck`, set by `recount_servers`), under
 //! every balance algorithm. Measured on `HAProxy 3.5-dev8-885761-29` on 2026-10-03: an
 //! active server on a closed port with `check inter 100ms fall 1`, three backups, a second
