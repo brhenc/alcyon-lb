@@ -398,9 +398,10 @@ impl QueueSlot {
 
     /// Puts the request of `task` in the queue of backend `be_idx` (`stats` are the
     /// backend's, where `qcur` and `qmax` are kept), waiting for server `srv` if it is
-    /// assigned one (`srv_q` its queue counter, so it is counted there too); returns its
+    /// assigned one (`srv_q` its queue counter, so it is counted there too, unless `counted`: the
+    /// caller reserved its place already); returns its
     /// place in it, for `%bq`.
-    pub fn enter(&mut self, task: alcyon_sched::TaskRef, be_idx: usize, srv: Option<usize>, stats: Arc<Vec<crate::engine::ProxyStats>>, srv_q: Option<crate::srv_set::SrvQueue>, deadline: Tick, calculate_max: bool) -> u32 {
+    pub fn enter(&mut self, task: alcyon_sched::TaskRef, be_idx: usize, srv: Option<usize>, stats: Arc<Vec<crate::engine::ProxyStats>>, srv_q: Option<crate::srv_set::SrvQueue>, counted: bool, deadline: Tick, calculate_max: bool) -> u32 {
         self.leave();
         let mut q = PENDCONN.take_raw(<Box<QueueWait> as alcyon_alloc::Poolable>::try_new).unwrap_or_else(QueueWait::blank);
         let st = &stats[0];
@@ -409,7 +410,7 @@ impl QueueSlot {
             st.queue_max.fetch_max(pos, std::sync::atomic::Ordering::Relaxed);
         }
         QUEUED.with(|l| l.borrow_mut().push((task, be_idx, srv)));
-        if let Some(q) = srv_q.as_ref() {
+        if let (Some(q), false) = (srv_q.as_ref(), counted) {
             q.inc();
         }
         *q = QueueWait { deadline, pos, task, stats: Some(stats), be_idx, srv, srv_q };
@@ -6027,13 +6028,13 @@ fn h3_log_line(line: &str, host: Option<&str>) -> String {
         let stats = Arc::new(vec![crate::engine::ProxyStats::default()]);
         let mut slot = QueueSlot::default();
         assert!(!slot.leave() && slot.deadline().is_none() && !QueueWait::any());
-        assert_eq!(slot.enter(alcyon_sched::TaskRef(1), 0, None, stats.clone(), None, Tick::ETERNITY, true), 1);
+        assert_eq!(slot.enter(alcyon_sched::TaskRef(1), 0, None, stats.clone(), None, false, Tick::ETERNITY, true), 1);
         assert!(slot.is_some() && QueueWait::any());
         assert_eq!(PENDCONN.local_count(), 0);
         assert!(slot.leave());
         assert!(!QueueWait::any());
         assert_eq!(PENDCONN.local_count(), 1, "the box went back to the pool");
-        assert_eq!(slot.enter(alcyon_sched::TaskRef(2), 0, None, stats.clone(), None, Tick::ETERNITY, true), 1, "the queue length went down with the first");
+        assert_eq!(slot.enter(alcyon_sched::TaskRef(2), 0, None, stats.clone(), None, false, Tick::ETERNITY, true), 1, "the queue length went down with the first");
         assert_eq!(PENDCONN.local_count(), 0, "the box came from the pool");
         drop(slot);
         assert!(!QueueWait::any());

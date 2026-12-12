@@ -318,6 +318,15 @@ impl SrvQueue {
         self.counter().fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One more request on this server's queue, only if it holds fewer than `max` (`0`:
+    /// unlimited), decided and counted in one step so that requests arriving together on
+    /// different threads cannot all see room for one more.
+    pub(crate) fn try_inc_below(&self, max: u32) -> bool {
+        self.counter()
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (max == 0 || n < max).then_some(n + 1))
+            .is_ok()
+    }
+
     /// One less.
     #[inline]
     pub(crate) fn dec(&self) {
@@ -1930,6 +1939,13 @@ impl<'a> ServerSet<'a> {
             idx: i,
         })
         .filter(|_| self.cell(i).is_some())
+    }
+
+    /// Counts one more request on slot `i`'s queue if it holds fewer than its `maxqueue`
+    /// (`0`: unlimited); the caller then passes `counted` to `QueueWait::enter`.
+    pub(crate) fn try_reserve_queue(&self, i: usize) -> bool {
+        let max = self.maxqueue_at(i);
+        self.queue_ref(i).is_some_and(|q| q.try_inc_below(max))
     }
 
     /// Whether slot `i` is a `backup` server.

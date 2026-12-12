@@ -20125,6 +20125,7 @@ impl EngineDispatcher<'_> {
             let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
             let mut tries = 0..3;
             let mut queued_srv = None;
+            let mut queued_counted = false;
             let mut t = None;
             loop {
                 let picked = be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap);
@@ -20135,13 +20136,15 @@ impl EngineDispatcher<'_> {
                 };
                 if t_take.is_none() {
                     if let Some((Some(i), _)) = picked {
-                        let mq = be.srv_set().maxqueue_at(i);
-                        let ql = be.srv_set().queue_len(i);
-                        if mq == 0 || ql < mq {
+                        // Room in the queue is decided and counted in one step: requests
+                        // arriving together on other threads must not all see room for one.
+                        let waiting = entry.sess.queue.deadline().is_some();
+                        if waiting || be.srv_set().try_reserve_queue(i) {
                             // The picked server is at its `maxconn` but its queue has room:
                             // the request waits in that server's queue (`pendconn_add` with
                             // the server set, `assign_server_and_queue`).
                             queued_srv = Some(i);
+                            queued_counted = !waiting;
                             break;
                         }
                     }
@@ -20150,7 +20153,7 @@ impl EngineDispatcher<'_> {
                 if t_take.is_some() || full || tries.next().is_none() || !limited() { t = t_take; break; }
             }
             if let Some(i) = queued_srv {
-                return Self::wait_in_queue(entry, proxies, now, be_idx, Some(i), step_emit);
+                return Self::wait_in_queue(entry, proxies, now, be_idx, Some(i), queued_counted, step_emit);
             }
             t
         };
@@ -20216,7 +20219,7 @@ impl EngineDispatcher<'_> {
 
         let Some(((picked_idx, target_addr), counted)) = target else {
             if full {
-                return Self::wait_in_queue(entry, proxies, now, be_idx, cookie_server, step_emit);
+                return Self::wait_in_queue(entry, proxies, now, be_idx, cookie_server, false, step_emit);
             }
             proxies[be_idx].counters().failed_conn.fetch_add(1, Ordering::Relaxed);
             // No server to connect to: `SC`, whatever the stream's progress.
@@ -20494,7 +20497,7 @@ impl EngineDispatcher<'_> {
 
     /// The request found every server full: it waits for a slot, or, once there, gives up
     /// when `timeout queue` is over (`503`, `sQ`; `econ` counts it, as for a failed connect).
-    fn wait_in_queue(entry: &mut SessionEntry, proxies: &Proxies, now: Tick, be_idx: usize, srv: Option<usize>, step_emit: Option<&LogEmit<'_>>) -> Option<crate::stats_html::AdminAction> {
+    fn wait_in_queue(entry: &mut SessionEntry, proxies: &Proxies, now: Tick, be_idx: usize, srv: Option<usize>, counted: bool, step_emit: Option<&LogEmit<'_>>) -> Option<crate::stats_html::AdminAction> {
         if let Some(deadline) = entry.sess.queue.deadline() {
             if deadline.is_expired(now) {
                 entry.sess.queue.leave();
@@ -20510,7 +20513,7 @@ impl EngineDispatcher<'_> {
         // `srv->queueslength`: the request counted on the server it waits for, not only on
         // the backend's queue (`pendconn_add`).
         let srv_q = srv.and_then(|i| proxies[be_idx].srv_set().queue_ref(i));
-        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, deadline, proxies[be_idx].calculate_max_counters);
+        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, counted, deadline, proxies[be_idx].calculate_max_counters);
         entry.sess.strm.log.queue_is_srv = srv.is_some();
         None
     }
