@@ -178,6 +178,7 @@ pub(crate) fn parse_log_forward_header(
         log_global: false,
         assume_ntf: false,
         dont_parse: false,
+        backlog: None,
         host: LogForwardHost::Fill,
     })
 }
@@ -207,17 +208,58 @@ pub(crate) fn parse_log_forward_directive(
             let unix = addr.text.strip_prefix("unix@").or_else(|| addr.text.starts_with('/').then_some(addr.text.as_str()));
             if let Some(path) = unix {
                 let mut mode = None;
+                let mut uid = None;
+                let mut gid = None;
                 let mut i = 2;
                 while i < tokens.len() {
-                    if tokens[i].text == "mode" {
-                        let m = tokens.get(i + 1).and_then(|t| u32::from_str_radix(&t.text, 8).ok());
-                        mode = Some(m.ok_or_else(|| err(&tokens[i], "'mode' expects an octal file mode"))?);
-                        i += 2;
-                    } else {
-                        return Err(err(&tokens[i], format!("'bind' parameter '{}' is not implemented on a UNIX socket", tokens[i].text)));
+                    let key = tokens[i].text.as_str();
+                    let value = tokens.get(i + 1).filter(|t| !t.text.is_empty());
+                    match key {
+                        "mode" => {
+                            let m = value.and_then(|t| u32::from_str_radix(&t.text, 8).ok());
+                            mode = Some(m.ok_or_else(|| err(&tokens[i], "'mode' expects an octal file mode"))?);
+                            i += 2;
+                        }
+                        "uid" => {
+                            let Some(a) = value else {
+                                return Err(err(&tokens[i], "'uid' : missing value"));
+                            };
+                            uid = Some(super::server_keywords::atol(&a.text) as u32);
+                            i += 2;
+                        }
+                        "gid" => {
+                            let Some(a) = value else {
+                                return Err(err(&tokens[i], "'gid' : missing value"));
+                            };
+                            gid = Some(super::server_keywords::atol(&a.text) as u32);
+                            i += 2;
+                        }
+                        "user" => {
+                            let Some(a) = value else {
+                                return Err(err(&tokens[i], "'user' : missing user name"));
+                            };
+                            match super::proxy::lookup_user_uid(&a.text) {
+                                Some(u) => uid = Some(u),
+                                None => return Err(err(&a, format!("'user' : unknown user name '{}'", a.text))),
+                            }
+                            i += 2;
+                        }
+                        "group" => {
+                            let Some(a) = value else {
+                                return Err(err(&tokens[i], "'group' : missing group name"));
+                            };
+                            match super::proxy::lookup_group_gid(&a.text) {
+                                Some(g) => gid = Some(g),
+                                None => return Err(err(&a, format!("'group' : unknown group name '{}'", a.text))),
+                            }
+                            i += 2;
+                        }
+                        other => {
+                            return Err(err(&tokens[i], format!("unknown keyword '{other}'")));
+                        }
                     }
                 }
-                lf.binds.push(LogForwardBind::Unix { path: path.to_string(), mode });
+                lf.binds.push(LogForwardBind::Unix { path: path.to_string(), mode, uid, gid });
             } else {
                 let binds = super::proxy::parse_bind(tokens, kw, "log-forward", "")?;
                 // Refused above: no comma, no range, so the line is one listener.
@@ -252,7 +294,12 @@ pub(crate) fn parse_log_forward_directive(
             };
             lf.maxconn = a.text.parse().unwrap_or(0);
         }
-        "backlog" => return Err(err(kw, "'backlog' is not implemented in a log-forward section")),
+        "backlog" => {
+            let Some(a) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(err(kw, "'backlog' expects an integer argument."));
+            };
+            lf.backlog = Some(super::scalars::parse_u32(a, "backlog")?);
+        }
         "timeout" => {
             if tokens.get(1).map(|t| t.text.as_str()) == Some("client") {
                 let Some(t) = tokens.get(2).filter(|t| !t.text.is_empty()) else {

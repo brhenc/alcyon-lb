@@ -673,7 +673,7 @@ impl Listener {
 /// # Errors
 /// Returns an `io::Error` with message `cannot change UNIX socket ownership (<reason>)` where
 /// `<reason>` is the OS error text, matching `HAProxy`'s wording (the caller appends the path).
-fn apply_unix_socket_owner_mode(path: &Path, mode: Option<u32>, uid: Option<i32>, gid: Option<i32>) -> io::Result<()> {
+pub(crate) fn apply_unix_socket_owner_mode(path: &Path, mode: Option<u32>, uid: Option<i32>, gid: Option<i32>) -> io::Result<()> {
     if uid.is_some() || gid.is_some() {
         // `chown` leaves a component unchanged when given `None`, so only the requested
         // owner/group is changed, as `HAProxy` does (it only chowns when a uid or gid is set).

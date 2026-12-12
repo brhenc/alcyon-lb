@@ -1244,6 +1244,16 @@ fn client_auth_mut<'a>(bind: &'a mut BindConfig, bind_arg: &str) -> &'a mut crat
 /// increasing order — in the order they must be numbered, all carrying the line's keywords.
 /// Each listener then behaves exactly as if the line had been written as several `bind`
 /// lines with one address each.
+/// Look up a user name to its numeric uid (`None` if the name does not resolve).
+pub(crate) fn lookup_user_uid(name: &str) -> Option<u32> {
+    nix::unistd::User::from_name(name).ok().flatten().map(|u| u.uid.as_raw())
+}
+
+/// Look up a group name to its numeric gid (`None` if the name does not resolve).
+pub(crate) fn lookup_group_gid(name: &str) -> Option<u32> {
+    nix::unistd::Group::from_name(name).ok().flatten().map(|g| g.gid.as_raw())
+}
+
 pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &str) -> Result<Vec<BindConfig>, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
