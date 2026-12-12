@@ -4592,6 +4592,11 @@ impl Registry {
             out_type: SampleType::Sint,
             func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.tls_info).and_then(|i| i.keysize).map(|v| Sample::Sint(v as i64)),
         });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_is_resumed",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| Some(Sample::Bool(ctx.ssl_bc.is_some_and(|f| f.resumed))),
+        });
 
         // --- 13. System, Primitive & Time Fetches ---
         self.register_fetch(FetchDesc {

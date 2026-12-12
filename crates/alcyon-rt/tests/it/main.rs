@@ -558,6 +558,7 @@ mod soft_stop_h2;
 mod soft_stop_h3;
 mod spawned_alcyon_stopped_on_panic;
 mod srv_weights;
+mod ssl_bc_is_resumed;
 mod ssl_bases;
 mod ssl_capture;
 mod ssl_capture_table;
