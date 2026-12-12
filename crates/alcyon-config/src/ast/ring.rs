@@ -91,8 +91,8 @@ pub struct RingSection {
 pub enum LogForwardBind {
     /// A TCP listener, plain or `ssl crt ...`.
     Tcp(BindConfig),
-    /// A UNIX stream listener, with its `mode`.
-    Unix { path: String, mode: Option<u32> },
+    /// A UNIX stream listener, with its `mode` and ownership.
+    Unix { path: String, mode: Option<u32>, uid: Option<u32>, gid: Option<u32> },
 }
 
 /// A `log-forward` section: it receives syslog messages and sends each to its `log` targets.
@@ -113,6 +113,8 @@ pub struct LogForwardSection {
     pub assume_ntf: bool,
     /// `option dont-parse-log`: messages are relayed without being parsed.
     pub dont_parse: bool,
+    /// `backlog <n>`: the listen backlog of the stream listeners (`listener_backlog`).
+    pub backlog: Option<u32>,
     /// `option host`.
     pub host: LogForwardHost,
 }
