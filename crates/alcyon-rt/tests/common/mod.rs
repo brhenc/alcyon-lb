@@ -117,7 +117,15 @@ pub fn drive_until(engine: &mut alcyon_rt::engine::Engine, mut done: impl FnMut(
 /// Waits up to five seconds for something to accept connections on `addr`. The probe
 /// connection is closed without sending anything.
 pub fn wait_listening(addr: SocketAddr) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    wait_listening_for(addr, std::time::Duration::from_secs(5))
+}
+
+/// [`wait_listening`] with its own deadline, for a configuration that takes long to load: an
+/// 8 MiB `tcp-check send-lf` took 5.3 s to listen in a debug build on a slower host (12-12),
+/// past the 5 s that is enough for everything else. A configuration that is refused takes the
+/// whole deadline to fail, so keep it to tests that expect to listen.
+pub fn wait_listening_for(addr: SocketAddr, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
     while std::time::Instant::now() < deadline {
         if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok() {
             return true;
