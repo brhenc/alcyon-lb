@@ -4681,6 +4681,14 @@ impl TcpSession {
                                 return Err(crate::buf::oom());
                             }
                         }
+                        txn::BodyCheck::Held { trailer: false, .. } if self.req.len() >= self.bufsize => {
+                            // A chunk-size line that fills the buffer cannot complete: it is
+                            // longer than the whole buffer can hold with the head in it, so
+                            // HAProxy answers 400 at once (h1_parse_chunk_size cannot make
+                            // progress on an incomplete line in a full buffer).
+                            self.fail_request(400);
+                            return Ok(true);
+                        }
                         txn::BodyCheck::Fine | txn::BodyCheck::Held { .. } => {}
                     }
                 }
