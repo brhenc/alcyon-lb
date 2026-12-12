@@ -310,6 +310,60 @@ pub(crate) fn parse_global_directive(
                             i += 1;
                             sock.expose_fd = true;
                         }
+                        "maxconn" => {
+                            // `bind_parse_maxconn` (src/listener.c): `atol`, `val < 0` is
+                            // refused (`must be >= 0`); `0` is accepted (unlimited).
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''maxconn' : missing value'".to_string(),
+                                ));
+                            }
+                            // `atol`: a prefix of digits counts.
+                            let digits: String = word.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                            let val = digits.parse::<i64>().unwrap_or(0);
+                            if val < 0 {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    format!(
+                                        "'stats socket' : ''maxconn' : invalid value {}, must be >= 0'",
+                                        val
+                                    ),
+                                ));
+                            }
+                            i += 1;
+                            sock.maxconn = Some(u32::try_from(val).unwrap_or(u32::MAX));
+                        }
+                        "backlog" => {
+                            // `bind_parse_backlog` (src/listener.c): `atol`, `val < 0` is
+                            // refused (`must be > 0`; the check is `val < 0`, so 0 is accepted).
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''backlog' : missing value'".to_string(),
+                                ));
+                            }
+                            // `atol`: a prefix of digits counts.
+                            let digits: String = word.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                            let val = digits.parse::<i64>().unwrap_or(0);
+                            if val < 0 {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    format!(
+                                        "'stats socket' : ''backlog' : invalid value {}, must be > 0'",
+                                        val
+                                    ),
+                                ));
+                            }
+                            i += 1;
+                            sock.backlog = Some(u32::try_from(val).unwrap_or(u32::MAX));
+                        }
                         word => {
                             // A keyword `HAProxy` knows after `bind` that Alcyon does not
                             // implement on `stats socket`: refuse it, like
@@ -335,6 +389,8 @@ pub(crate) fn parse_global_directive(
                     global.stats_socket_mode = sock.mode;
                     global.stats_socket_level = sock.level;
                     global.stats_socket_expose_fd = sock.expose_fd;
+                    global.stats_socket_maxconn = sock.maxconn;
+                    global.stats_socket_backlog = sock.backlog;
                     global.stats_socket_line = sock.line;
                 } else {
                     global.extra_stats_sockets.push(sock);

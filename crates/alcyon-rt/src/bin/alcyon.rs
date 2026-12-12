@@ -1142,6 +1142,8 @@ fn main() {
         mode: None,
         level: Some("admin".into()),
         expose_fd: true,
+        maxconn: None,
+        backlog: None,
         // A socket made in code, not from a configuration file: no line to point at.
         line: 0,
     }));
@@ -1260,6 +1262,7 @@ fn main() {
     };
     let bind_cli = |addr: &alcyon_config::StatsAddr,
                     mode: Option<u32>,
+                    backlog: i32,
                     line: usize| -> Result<(alcyon_rt::cli_listener::CliListener, String, Option<PathBuf>), alcyon_rt::engine::BindFailure> {
         use alcyon_config::StatsAddr;
         use alcyon_rt::cli_listener::CliListener;
@@ -1281,7 +1284,7 @@ fn main() {
         match addr {
             StatsAddr::Unix(p) => {
                 let path = Path::new(p);
-                match alcyon_rt::engine::bind_unix_listener(path) {
+                match alcyon_rt::engine::bind_unix_listener(path, backlog) {
                     Ok((l, path)) => {
                         if let Some(mode) = mode {
                             use std::os::unix::fs::PermissionsExt;
@@ -1316,7 +1319,7 @@ fn main() {
                     }
                 }
             }
-            StatsAddr::Tcp(a) => match CliListener::bind_tcp(*a) {
+            StatsAddr::Tcp(a) => match CliListener::bind_tcp(*a, backlog) {
                 Ok(l) => Ok((l, name, None)),
                 Err(err) => Err(fail(
                     if a.is_ipv4() { "tcpv4" } else { "tcpv6" },
@@ -1340,7 +1343,9 @@ fn main() {
     // receiver (of every protocol) before the last line, so it is collected with the
     // proxy binds' failures and printed with them.
     let mut cli_failures: Vec<alcyon_rt::engine::BindFailure> = Vec::new();
-    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode, cli_socket_line)).transpose() {
+    let stats_socket_backlog = config.global.as_ref().and_then(|g| g.stats_socket_backlog);
+    let cli_backlog = stats_socket_backlog.map_or(128, |b| b.max(1) as i32);
+    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode, cli_backlog, cli_socket_line)).transpose() {
         Ok(pre) => pre,
         Err(f) => {
             cli_failures.push(f);
@@ -1350,7 +1355,7 @@ fn main() {
     let mut extra_pre: Vec<_> = Vec::new();
     for x in &extra_sockets {
         let level = x.level.as_deref().and_then(alcyon_rt::applet::CliLevel::parse).unwrap_or(alcyon_rt::applet::CliLevel::Operator);
-        match bind_cli(&x.addr, x.mode, x.line) {
+        match bind_cli(&x.addr, x.mode, x.backlog.map_or(128, |b| b.max(1) as i32), x.line) {
             Ok((l, name, file)) => extra_pre.push((l, name, file, level)),
             Err(f) => cli_failures.push(f),
         }
