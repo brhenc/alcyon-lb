@@ -2542,6 +2542,21 @@ pub(crate) fn validate_config(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
 ) -> Result<(), ConfigError> {
+    // `option allbackups` is implemented for `balance roundrobin` only: another algorithm
+    // would still send everything to the first backup, which the option exists to prevent.
+    for (name, balance, allbackups) in listens
+        .iter()
+        .map(|l| (&l.name, l.balance, l.allbackups))
+        .chain(backends.iter().map(|b| (&b.name, b.balance, b.allbackups)))
+    {
+        if allbackups && balance != crate::ast::BalanceAlgorithm::RoundRobin {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("'option allbackups' on proxy '{name}' is only implemented for 'balance roundrobin' in Alcyon"),
+            ));
+        }
+    }
     // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
     // Alcyon does not implement; a mode-http proxy that sets or inherits either is refused.
     for (mode, timeouts) in frontends

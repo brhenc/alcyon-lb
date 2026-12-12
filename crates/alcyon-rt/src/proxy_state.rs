@@ -54,12 +54,12 @@ fn cur_sess(p: &Proxy, i: usize) -> u32 {
     p.srv_set().at(i).map_or(0, |s| s.actconn())
 }
 
-/// The usable active servers, and the first usable backup (`lbprm.fbck`: Alcyon has no
-/// `option allbackups`, so the first one is the one that takes traffic).
+/// The usable active servers, and the first usable backup (`lbprm.fbck`, `recount_servers`:
+/// the one that takes the traffic alone; none with `option allbackups`, where they all do).
 fn recount(p: &Proxy) -> (usize, Option<usize>) {
     let n = p.srv_set().len();
     let act = (0..n).filter(|&i| !is_backup(p, i) && usable(p, i)).count();
-    let fbck = (0..n).find(|&i| is_backup(p, i) && usable(p, i));
+    let fbck = if p.allbackups { None } else { (0..n).find(|&i| is_backup(p, i) && usable(p, i)) };
     (act, fbck)
 }
 
@@ -76,6 +76,9 @@ impl<'a> ProxiesView<'a> {
 pub fn usable_servers(p: &Proxy) -> i64 {
     match recount(p) {
         (0, Some(_)) => 1,
+        // No usable active server and no `fbck`: the usable backups (`srv_bck`), 0 without any.
+        (0, None) => i64::try_from((0..p.srv_set().len()).filter(|&i| is_backup(p, i) && usable(p, i)).count())
+            .unwrap_or(i64::MAX),
         (act, _) => i64::try_from(act).unwrap_or(i64::MAX),
     }
 }
@@ -87,7 +90,8 @@ pub fn total_weight(p: &Proxy) -> u32 {
     let weight = |i: usize| p.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1);
     match recount(p) {
         (0, Some(b)) => weight(b),
-        (0, None) => 0,
+        // `tot_wbck`: all the usable backups, 0 when there is none (`update_backend_weight`).
+        (0, None) => (0..p.srv_set().len()).filter(|&i| is_backup(p, i) && usable(p, i)).map(weight).sum(),
         _ => (0..p.srv_set().len()).filter(|&i| !is_backup(p, i) && usable(p, i)).map(weight).sum(),
     }
 }
@@ -144,7 +148,7 @@ impl ProxyState for ProxiesView<'_> {
         let (act, fbck) = recount(p);
         let mut free = 0i64;
         for i in 0..p.srv_set().len() {
-            if !usable(p, i) || (is_backup(p, i) && (act > 0 || fbck != Some(i))) {
+            if !usable(p, i) || (is_backup(p, i) && (act > 0 || (fbck != Some(i) && !p.allbackups))) {
                 continue;
             }
             match p.srv_set().at(i).and_then(|s| s.maxconn()) {
