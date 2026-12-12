@@ -3018,6 +3018,9 @@ pub struct Engine {
     /// The `level` of the stats socket (`stats socket ... level`): what each new CLI connection
     /// may do. Unset means admin, as before the level was honoured.
     pub cli_level: crate::applet::CliLevel,
+    /// The `severity-output` format of the first stats socket: what new CLI connections prefix
+    /// their feedback with. `None` (`none`): no prefix.
+    pub cli_severity_output: Option<crate::applet::SeverityOutput>,
     /// `stats timeout`, in ms: how long a CLI connection may stay idle.
     pub cli_timeout_ms: u32,
     /// `stats maxconn`: CLI connections served at once; the listeners stop accepting at it.
@@ -3133,6 +3136,8 @@ struct ExtraCli {
     name: String,
     ident: Option<(u64, u64)>,
     level: crate::applet::CliLevel,
+    /// The `severity-output` format this socket binds (`None`: no prefix).
+    severity_output: Option<crate::applet::SeverityOutput>,
 }
 
 impl Engine {
@@ -7662,6 +7667,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             rate_paused: false,
             backlog_waits: false,
             cli_level: crate::applet::CliLevel::Admin,
+            cli_severity_output: None,
             cli_timeout_ms: crate::applet::DEFAULT_CLI_TIMEOUT_MS,
             cli_maxconn: crate::applet::DEFAULT_CLI_MAXCONN,
             cli_paused: false,
@@ -7815,19 +7821,25 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         name: String,
         file: Option<PathBuf>,
         level: crate::applet::CliLevel,
+        severity_output: Option<crate::applet::SeverityOutput>,
     ) -> io::Result<()> {
         let raw_fd = listener.as_raw_fd();
         let idx = u32::try_from(self.extra_cli.len()).unwrap_or(u32::MAX);
         self.fdtab.insert(raw_fd, FdState::CliExtra(idx), Interest::READ);
         self.poller.add(listener.as_fd(), raw_fd_to_u64(raw_fd), true, false)?;
         let ident = file.as_deref().and_then(socket_file_ident);
-        self.extra_cli.push(ExtraCli { listener: Some(listener), path: file, name, ident, level });
+        self.extra_cli.push(ExtraCli { listener: Some(listener), path: file, name, ident, level, severity_output });
         Ok(())
     }
 
     /// Sets the level new CLI connections start at (`stats socket ... level`).
     pub fn set_cli_level(&mut self, level: crate::applet::CliLevel) {
         self.cli_level = level;
+    }
+
+    /// Sets the `severity-output` format new CLI connections start at (`stats socket ... severity-output`).
+    pub fn set_cli_severity_output(&mut self, fmt: Option<crate::applet::SeverityOutput>) {
+        self.cli_severity_output = fmt;
     }
 
     /// `stats timeout`, for every CLI connection this worker accepts from now on.
@@ -9146,10 +9158,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 self.set_cli_listening(false);
                 return;
             }
-            let (listener, level, name) = match which {
-                None => (self.cli_listener.as_ref(), self.cli_level, self.cli_socket_name.as_ref()),
+            let (listener, level, name, severity_output) = match which {
+                None => (self.cli_listener.as_ref(), self.cli_level, self.cli_socket_name.as_ref(), self.cli_severity_output),
                 // `FdState::CliExtra(i)` is registered by `adopt_extra_cli` with `i` its index.
-                Some(i) => (self.extra_cli[i].listener.as_ref(), self.extra_cli[i].level, Some(&self.extra_cli[i].name)),
+                Some(i) => (self.extra_cli[i].listener.as_ref(), self.extra_cli[i].level, Some(&self.extra_cli[i].name), self.extra_cli[i].severity_output),
             };
             let Some(listener) = listener else {
                 return;
@@ -9162,6 +9174,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     count_global_stream();
                     applet.timeout_ms = self.cli_timeout_ms;
                     applet.level = level;
+                    applet.severity_output = severity_output;
                     applet.socket_name = name.cloned();
                     applet.socket_list = self.cli_sockets_text();
                     let raw_fd = applet.raw_fd;

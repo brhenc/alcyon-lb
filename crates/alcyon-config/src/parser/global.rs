@@ -310,6 +310,34 @@ pub(crate) fn parse_global_directive(
                             i += 1;
                             sock.expose_fd = true;
                         }
+                        // `bind_parse_severity_output` (src/cli.c): `none`, `number` or
+                        // `string`; anything else is refused, like the other keywords.
+                        "severity-output" => {
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''severity-output' : missing severity format'".to_string(),
+                                ));
+                            }
+                            let fmt = match word {
+                                "none" => crate::ast::SeverityOutput::None,
+                                "number" => crate::ast::SeverityOutput::Number,
+                                "string" => crate::ast::SeverityOutput::String,
+                                _ => {
+                                    return Err(ConfigError::new(
+                                        tokens[i].line,
+                                        tokens[i].col,
+                                        format!(
+                                            "'stats socket' : ''severity-output' only supports 'none', 'number', and 'string' (got '{word}')'"
+                                        ),
+                                    ));
+                                }
+                            };
+                            i += 1;
+                            sock.severity_output = fmt;
+                        }
                         word => {
                             // A keyword `HAProxy` knows after `bind` that Alcyon does not
                             // implement on `stats socket`: refuse it, like
@@ -335,6 +363,7 @@ pub(crate) fn parse_global_directive(
                     global.stats_socket_mode = sock.mode;
                     global.stats_socket_level = sock.level;
                     global.stats_socket_expose_fd = sock.expose_fd;
+                    global.stats_socket_severity_output = sock.severity_output;
                     global.stats_socket_line = sock.line;
                 } else {
                     global.extra_stats_sockets.push(sock);

@@ -165,6 +165,19 @@ pub struct DebugPanic {
     pub path: String,
 }
 
+/// The `severity-output` format a `stats socket` binds (`bind_parse_severity_output`,
+/// src/cli.c): the prefix CLI feedback messages carry. `None` is the default (no prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeverityOutput {
+    /// No prefix.
+    #[default]
+    None,
+    /// `[<number>]: ` (e.g. `[6]: `).
+    Number,
+    /// `[<name>]: ` (e.g. `[info]: `).
+    String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatsSocket {
     /// The unix socket path; for the other forms, [`StatsAddr::name`].
@@ -174,6 +187,8 @@ pub struct StatsSocket {
     pub mode: Option<u32>,
     pub level: Option<String>,
     pub expose_fd: bool,
+    /// The `severity-output` format the socket binds; `None` is the default.
+    pub severity_output: SeverityOutput,
     /// The line of the `stats socket` in the merged configuration text (0 for sockets
     /// created in code, such as the master's worker socket).
     pub line: usize,
@@ -366,6 +381,8 @@ pub struct GlobalSection {
     /// `stats socket ... expose-fd listeners`: the socket may hand this process's listening
     /// sockets to a new process during a reload (`_getsocks`, `-x`).
     pub stats_socket_expose_fd: bool,
+    /// `stats socket ... severity-output`: the format the first socket's CLI replies carry.
+    pub stats_socket_severity_output: SeverityOutput,
     /// `stats timeout`: how long a CLI connection may stay idle, on every stats socket
     /// (`HAProxy`'s CLI frontend `timeout client`, 10 s when unset).
     pub stats_timeout: Option<Duration>,
