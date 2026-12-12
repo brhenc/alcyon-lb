@@ -434,9 +434,29 @@ pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Res
 
 /// The address of a `socks4 <addr>:<port>` keyword: as [`parse_server_addr`], but
 /// `str2sa_range` without `PA_O_PORT_OFS` (`srv_parse_socks4`), so a port offset is
-/// refused with `port offset not permitted here`.
-pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool, Option<String>), ConfigError> {
-    parse_addr(token, None, true, false).map(|(a, q, n, _, _, _, _)| (a, q, n))
+/// refused with `port offset not permitted here`. A host name is resolved at once
+/// (`PA_O_RESOLVE`), limited to the family a `tcp4@`/`tcp6@`/`ipv4@`/`ipv6@` prefix forces;
+/// a datagram prefix is refused (`PA_O_STREAM`).
+pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool), ConfigError> {
+    let (addr, is_quic, name, _, family, is_udp, _) = parse_addr(token, None, true, false)?;
+    if is_udp {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("stream-type address not acceptable in '{}'", token.text),
+        ));
+    }
+    let Some(name) = name else {
+        return Ok((addr, is_quic));
+    };
+    let Some(ip) = libc_resolve_family(&name, family) else {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("invalid address: '{name}' in '{}'", token.text),
+        ));
+    };
+    Ok((SocketAddr::new(ip, addr.port()), is_quic))
 }
 
 /// The address (and optionally the port, or a port range on a `server` line) of a `source

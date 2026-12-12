@@ -430,14 +430,33 @@ fn socks4_default_server_and_literal_proxy_validation() {
     ]);
     assert_eq!(extras.check_via_socks4, vec![0, 1]);
 
-    for bad in [
-        format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 proxy.example.com:1080\n"),
-        format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 quic+127.0.0.1:1080\n"),
-        format!("{DEFAULTS}backend b\n  default-server socks4 proxy.example.com:1080\n  server s1 127.0.0.1:8080\n"),
-    ] {
-        let err = parse_str(&bad).expect_err(&bad);
-        assert!(err.message.contains("'socks4'"), "{bad}: {}", err.message);
-    }
+    // A name that cannot be resolved is refused (`PA_O_RESOLVE`); a datagram prefix is
+    // refused (`PA_O_STREAM`). Both keep the `'socks4'` keyword in their message.
+    let bad = format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 quic+127.0.0.1:1080\n");
+    let err = parse_str(&bad).expect_err(&bad);
+    assert!(err.message.contains("'socks4'"), "{bad}: {}", err.message);
+    let bad = format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 udp@127.0.0.1:1080\n");
+    let err = parse_str(&bad).expect_err(&bad);
+    assert!(err.message.contains("stream-type"), "{bad}: {}", err.message);
+    // An unresolvable name is refused (`PA_O_RESOLVE`).
+    let bad = format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 nosuch.invalid:1080\n");
+    let err = parse_str(&bad).expect_err(&bad);
+    assert!(err.message.contains("invalid address: 'nosuch.invalid'"), "{bad}: {}", err.message);
+
+    // A name that resolves is accepted, on the server line and on `default-server`.
+    let cfg = parse_str(&format!(
+        "{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 ipv4@localhost:1080\n"
+    ))
+    .expect("an ipv4@localhost socks4 proxy loads");
+    assert_eq!(cfg.backends[0].server_extras.socks4, vec![
+        (0, "127.0.0.1:1080".parse().unwrap()),
+    ]);
+    let cfg = parse_str(&format!(
+        "{DEFAULTS}backend b\n  default-server socks4 localhost:1080\n  server s1 127.0.0.1:8080\n"
+    ))
+    .expect("a localhost socks4 proxy loads");
+    assert_eq!(cfg.backends[0].server_extras.socks4.len(), 1);
+    assert_eq!(cfg.backends[0].server_extras.socks4[0].1.port(), 1080);
 }
 
 /// `socks4` takes `str2sa_range` with `PA_O_PORT_MAND` (`srv_parse_socks4`): the proxy's

@@ -1551,17 +1551,17 @@ pub(crate) fn parse_source_arg(tokens: &[Token], server: Option<&str>, allow_ran
     }
 }
 
-/// Parses `socks4 <addr>:<port>`, refusing hostnames and QUIC prefixes because proxy
-/// addresses are not DNS-resolved.
+/// Parses `socks4 <addr>:<port>`: the proxy's name is resolved at load (`PA_O_RESOLVE`),
+/// and a QUIC (datagram) prefix is refused (`PA_O_STREAM`).
 fn parse_socks4_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<SocketAddr, ConfigError> {
     let tok = server_kw_arg(tokens, i, who, "expects <addr>:<port> as argument.")?;
-    let (addr, is_quic, name) = address::parse_socks4_addr(tok)?;
-    if is_quic || name.is_some() {
+    let (addr, is_quic) = address::parse_socks4_addr(tok)?;
+    if is_quic {
         let prefix = server_keywords::server_prefix(who);
         return Err(ConfigError::new(
             tok.line,
             tok.col,
-            format!("{prefix}'socks4' : the proxy must be a literal <addr>:<port>; resolving its name is not supported"),
+            format!("{prefix}'socks4' : stream-type address not acceptable in '{}'", tok.text),
         ));
     }
     // `PA_O_PORT_MAND` (`srv_parse_socks4`): an empty port (`stream+`, `127.0.0.1:`) is

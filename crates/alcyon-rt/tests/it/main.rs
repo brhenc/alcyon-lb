@@ -128,6 +128,7 @@ mod server_from;
 mod server_non_stick;
 mod server_name_from_errors;
 mod server_socks4;
+mod socks4_host;
 mod server_cc_tcp_ut;
 mod server_state_log;
 mod stats_file;
