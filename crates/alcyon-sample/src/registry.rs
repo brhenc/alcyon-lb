@@ -2727,6 +2727,22 @@ impl Registry {
             out_type: SampleType::Sint,
             func: |ctx, _args| ctx.bc_http_major.map(|m| Sample::Sint(i64::from(m))),
         });
+        // `smp_fetch_fc_streams_limit` / `smp_fetch_fc_glitches` (src/connection.c), the
+        // backend connection's half: `bc_settings_streams_limit` is 1 on an HTTP/1.1
+        // backend connection (the only one Alcyon makes) and `bc_glitches` is the backend
+        // connection's glitch count (0: Alcyon counts no backend glitches). Both are absent
+        // where there is no backend connection: both follow `bc_http_major`, so the request
+        // path fills nothing for them.
+        self.register_fetch(FetchDesc {
+            name: "bc_settings_streams_limit",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.bc_http_major.map(|_| Sample::Sint(1)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "bc_glitches",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.bc_http_major.map(|_| Sample::Sint(0)),
+        });
 
         // `smp_fetch_strm_aborted` / `smp_fetch_strm_rst_code` (`src/stconn.c`): whether the
         // frontend or backend stream was aborted by an H2 `RST_STREAM` (`fs.aborted`,
