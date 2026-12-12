@@ -4911,7 +4911,7 @@ fn stream_log_line_unchecked(entry: &SessionEntry, proxies: &crate::table::Table
     // `HAProxy` logs it with `error-log-format` when there is one (`_sess_log`, not
     // embryonic), whatever the `log-format`.
     let refused = entry.sess.mode == Mode::Http && entry.sess.strm.log.request.is_none();
-    let fmt = fe.error_log_format().filter(|_| refused).or(fe.log_format.as_deref())?;
+    let fmt = fe.error_log_format().filter(|_| refused).or(fe.log_format.as_deref());
     // `abort_keep_alive` clears the stream's log (`logwait`, `level`): the client retries,
     // and the retry is the request that gets logged (T229).
     if entry.sess.strm.txn.as_ref().is_some_and(|t| t.keepalive_lost) {
@@ -4937,6 +4937,15 @@ fn stream_log_line_unchecked(entry: &SessionEntry, proxies: &crate::table::Table
     // when the line was built, the way `HAProxy` sends each line at its own `s->logs.level`
     // -- so a later rule may not change the level of a line already queued.
     let Some(level) = stream_log_level(entry.sess.strm.log.log_level, fe, err) else {
+        return None;
+    };
+    let Some(fmt) = fmt else {
+        // No `log-format`: the close step goes to `log-profile` targets only (an empty
+        // fallback line, which `send_stream_log_profiled` discards), never to a plain
+        // target -- `strm_log` writes nothing for a target that has no profile.
+        if fe.any_log_profile {
+            return Some((Vec::new(), 0, err, level));
+        }
         return None;
     };
     // `%sc` counts the other streams on the server: `HAProxy` logs after this one has
@@ -5840,7 +5849,7 @@ fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarg
                 // it stands in for `logasap`'s connect too.
                 flags |= STEP_LOG_CONNECT;
             }
-            if proxy.log_format.is_some() || proxy.error_log_format().is_some() {
+            if proxy.log_format.is_some() || proxy.error_log_format().is_some() || proxy.any_log_profile {
                 flags |= STEP_LOG_STREAM_LINE;
             }
         }
@@ -16654,6 +16663,9 @@ impl EngineDispatcher<'_> {
             }
         }
         txn.status = status;
+        // The transaction is taken before the close line is built (`end_txn`), so the status
+        // the close's `%ST` reads must live in the stream's log state too.
+        entry.sess.strm.log.status = Some(status);
         // A head back from a `wait-for-body` has lost the server's `close` (T439): what was
         // read of the head the server sent stands.
         txn.srv_reusable = (resume.is_none() || txn.srv_reusable)
@@ -18519,6 +18531,10 @@ impl EngineDispatcher<'_> {
                                 }
                             }
                         }
+                        // The transaction is taken before the close line is built (`end_txn`
+                        // takes it), so the status the close's `%ST` reads must live in the
+                        // stream's log state too.
+                        sess.strm.log.status = Some(*status);
                         // `http_req_get_intercept_rule` sets `last_entity` once `http_action_return`
                         // returns, so `http-after-response` inside `return` sees nothing, while the
                         // log line sees the rule.
