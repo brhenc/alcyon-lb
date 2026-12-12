@@ -403,6 +403,7 @@ mod live_migration;
 mod load_balancing;
 mod log_encodings;
 mod log_filtering;
+mod log_backend_target;
 mod log_forward;
 mod logfwd_unix_own;
 mod ring_server_tls;

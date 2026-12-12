@@ -217,6 +217,8 @@ pub enum LogTarget {
     Unix(String),
     /// `ring@<name>`: the events go into that `ring` section's buffer.
     Ring(String),
+    /// `backend@<name>`: the events go to the servers of that `mode log` backend.
+    Backend(String),
 }
 
 impl LogTarget {
@@ -225,6 +227,15 @@ impl LogTarget {
     pub const fn udp_addr(&self) -> Option<SocketAddr> {
         match self {
             LogTarget::Udp(a) => Some(*a),
+            _ => None,
+        }
+    }
+
+    /// The `mode log` backend's name, if this is one.
+    #[must_use]
+    pub const fn backend_name(&self) -> Option<&str> {
+        match self {
+            LogTarget::Backend(n) => Some(n.as_str()),
             _ => None,
         }
     }
@@ -274,7 +285,8 @@ pub enum LogLevel {
 
 #[cfg(test)]
 mod tests {
-    use super::LogProfileStepKind;
+    use super::{LogTarget, LogProfileStepKind};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     #[test]
     fn every_step_kind_has_non_empty_name_and_og_name() {
@@ -284,6 +296,17 @@ mod tests {
         }
         assert_eq!(LogProfileStepKind::Any.og_name(), "any");
         assert_eq!(LogProfileStepKind::TcpResCont.og_name(), "tcp-res-cont");
+    }
+
+    #[test]
+    fn backend_name_is_some_only_for_a_backend_target() {
+        assert_eq!(LogTarget::Backend("log_be".to_string()).backend_name(), Some("log_be"));
+        let udp = LogTarget::Udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5140));
+        assert_eq!(udp.backend_name(), None);
+        assert_eq!(udp.udp_addr(), Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5140)));
+        assert_eq!(LogTarget::Ring("r".to_string()).backend_name(), None);
+        assert_eq!(LogTarget::Fd(1).backend_name(), None);
+        assert_eq!(LogTarget::Unix("/run/x".to_string()).backend_name(), None);
     }
 }
 

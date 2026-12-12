@@ -219,11 +219,12 @@ pub(crate) fn parse_server(
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
-    // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use.
+    // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use --
+    // except in a `mode log` backend, whose whole job is to be a syslog collector.
     // HAProxy reports this as a check that names its own place (one alert, its `[file:line]` in
     // the text) followed by the `Fatal errors found in configuration.` summary line. The parser
     // stops at the first such server, so the summary is emitted exactly once.
-    if is_udp {
+    if is_udp && mode != Mode::Log {
         return Err(ConfigError::alerts(vec![
             (kw.line, format!(
                 "{{at}} : unsupported transport for server address in '{}' backend.",

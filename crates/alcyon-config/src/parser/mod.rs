@@ -1902,6 +1902,7 @@ pub(crate) fn parse_mode(mode: &mut Mode, tokens: &[Token], kw: &Token) -> Resul
         "http" => *mode = Mode::Http,
         "tcp" => *mode = Mode::Tcp,
         "health" => *mode = Mode::Health,
+        "log" => *mode = Mode::Log,
         other => {
             return Err(ConfigError::new(
                 mode_token.line,
@@ -2770,6 +2771,41 @@ pub(crate) fn validate_config(
                 ),
             ));
         }
+    }
+    // `log backend@<name>`: the target must name a `mode log` backend (`src/log.c`,
+    // `resolve_logger`). One alert per broken reference, named with the section that
+    // declared the line, as HAProxy prints it.
+    let mut log_alerts: Vec<(usize, String)> = Vec::new();
+    let mut check_log_target = |section: &str, name: &str, logs: &[crate::ast::LogConfig]| {
+        for cfg in logs {
+            let Some(target_name) = cfg.target.backend_name() else { continue };
+            let Some(be) = backends.iter().find(|b| b.name == target_name) else {
+                log_alerts.push((cfg.line, format!(
+                    "log directive declared in {section} section '{name}' at line {} uses unknown log backend '{target_name}'.",
+                    cfg.line)));
+                continue;
+            };
+            if be.mode != Mode::Log {
+                log_alerts.push((cfg.line, format!(
+                    "log directive declared in {section} section '{name}' at line {} uses incompatible log backend '{target_name}'.",
+                    cfg.line)));
+            }
+        }
+    };
+    if let Some(g) = global {
+        check_log_target("global", "global", &g.logs);
+    }
+    for l in listens {
+        check_log_target("proxy", &l.name, &l.logs);
+    }
+    for f in frontends {
+        check_log_target("frontend", &f.name, &f.logs);
+    }
+    for b in backends {
+        check_log_target("backend", &b.name, &b.logs);
+    }
+    if !log_alerts.is_empty() {
+        return Err(ConfigError::alerts(log_alerts));
     }
     Ok(())
 }

@@ -5819,7 +5819,11 @@ fn syslog_tag(tag: &str) -> Arc<str> {
 /// Targets are deduplicated by address and facility so two sections pointing at the same
 /// collector share one socket rather than opening one each -- at 60k backends that
 /// distinction is the difference between one fd and thousands.
-fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarget> {
+fn resolve_log_targets(
+    config: &Config,
+    proxies: &mut [Proxy],
+    table: Option<std::sync::Arc<crate::table::Table>>,
+) -> Vec<SyslogTarget> {
     let mut targets: Vec<SyslogTarget> = Vec::new();
     let intern = |cfg: &alcyon_config::LogConfig, targets: &mut Vec<SyslogTarget>| -> usize {
         // Interned by target and facility, so two sections naming the same collector
@@ -5836,7 +5840,7 @@ fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarg
         {
             return i;
         }
-        targets.push(SyslogTarget::new(cfg, profile));
+        targets.push(SyslogTarget::new_with_table(cfg, profile, table.clone()));
         targets.len() - 1
     };
 
@@ -7523,7 +7527,7 @@ impl Engine {
     crate::track::attach(&mut proxies, config);
     link_declaration_order(&mut proxies);
     crate::logfwd::start(config)?;
-    let _ = resolve_log_targets(config, &mut proxies);
+    let _ = resolve_log_targets(config, &mut proxies, None);
     Ok(Proxies::with_next_dyn_id(proxies, ids.next_dyn_id))
 }
 
@@ -7785,7 +7789,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         crate::logfwd::start(config)?;
         // The sockets are this worker's; the proxies' indices into them were resolved once,
         // by `build_shared_state`, and interning gives the same order here.
-        let log_targets = resolve_log_targets(config, &mut []);
+        let log_targets = resolve_log_targets(config, &mut [], Some(proxies.arc()));
 
         let start_time = Instant::now();
         crate::stats::note_process_start(start_time);

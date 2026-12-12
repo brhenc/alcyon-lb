@@ -142,6 +142,12 @@ pub(crate) fn parse_log_target(tok: &Token) -> Result<LogTarget, ConfigError> {
         }
         return Ok(LogTarget::Ring(name.to_string()));
     }
+    if let Some(name) = t.strip_prefix("backend@") {
+        if name.is_empty() {
+            return Err(ConfigError::new(tok.line, tok.col, "missing backend name after 'backend@'"));
+        }
+        return Ok(LogTarget::Backend(name.to_string()));
+    }
     if let Some(path) = t.strip_prefix("unix@") {
         return Ok(LogTarget::Unix(path.to_string()));
     }

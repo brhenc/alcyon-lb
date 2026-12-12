@@ -23,7 +23,7 @@
 use alcyon_config::{LogConfig, LogFacility, LogLevel, LogSample, LogTarget, RingFormat};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::net::UnixDatagram;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::os::fd::AsFd;
 use std::sync::Arc;
 
@@ -133,6 +133,44 @@ fn send_unix(sock: &UnixDatagram, path: &str, line: &[u8]) -> bool {
     }
 }
 
+/// Sends `line` to the `mode log` backend at `slot` of `table`, round-robin over its
+/// active servers, falling back to `backup` servers when no primary is active.
+fn send_backend(
+    table: &crate::table::Table,
+    slot: usize,
+    sock: Option<&UdpSocket>,
+    cursor: &AtomicUsize,
+    line: &[u8],
+) -> bool {
+    let Some(sock) = sock else { return false };
+    let Some(proxy) = table.get(slot) else { return false };
+    let srv_set = proxy.srv_set();
+    let n = srv_set.len();
+    if n == 0 {
+        return false;
+    }
+    let start = cursor.fetch_add(1, Ordering::Relaxed) % n;
+    for i in 0..n {
+        let idx = (start + i) % n;
+        if !srv_set.backup_at(idx)
+            && crate::lb::is_server_available(proxy, idx)
+            && srv_set.weight_at(idx).unwrap_or(1) > 0
+        {
+            return sock.send_to(line, srv_set.addr_at(idx)).is_ok();
+        }
+    }
+    for i in 0..n {
+        let idx = (start + i) % n;
+        if srv_set.backup_at(idx)
+            && crate::lb::is_server_available(proxy, idx)
+            && srv_set.weight_at(idx).unwrap_or(1) > 0
+        {
+            return sock.send_to(line, srv_set.addr_at(idx)).is_ok();
+        }
+    }
+    false
+}
+
 /// Splits the `name[pid]` tag the engine hands over into its two header fields.
 fn split_tag(tag: &str) -> (&str, &str) {
     match tag.strip_suffix(']').and_then(|t| t.rsplit_once('[')) {
@@ -212,6 +250,9 @@ enum Sink {
     Stderr,
     /// A `ring` section's buffer (`ring@<name>`).
     Ring(Arc<Ring>),
+    /// A `mode log` backend (`backend@<name>`): the table, the slot of the backend, the
+    /// socket the datagrams leave from and the round-robin cursor over its servers.
+    Backend(Arc<crate::table::Table>, usize, Option<UdpSocket>, AtomicUsize),
     /// Configured but unwritable: `fd@<n>` for some other descriptor. Lines are dropped rather than sent somewhere they were not addressed to.
     ///
     /// Writing to an arbitrary inherited descriptor needs `BorrowedFd::borrow_raw`, which
@@ -316,6 +357,18 @@ impl SyslogTarget {
     /// its `on` formats are compiled here, once.
     #[must_use]
     pub fn new(cfg: &LogConfig, profile: Option<&alcyon_config::ast::logging::LogProfileSection>) -> Self {
+        Self::new_with_table(cfg, profile, None)
+    }
+
+    /// [`SyslogTarget::new`] with the live proxy table, for a `log backend@<name>` target:
+    /// the sink holds the table so a send can resolve the backend's servers, and the
+    /// round-robin cursor is per target (per worker).
+    #[must_use]
+    pub fn new_with_table(
+        cfg: &LogConfig,
+        profile: Option<&alcyon_config::ast::logging::LogProfileSection>,
+        table: Option<Arc<crate::table::Table>>,
+    ) -> Self {
         let sink = match &cfg.target {
             LogTarget::Udp(addr) => {
                 let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
@@ -332,6 +385,17 @@ impl SyslogTarget {
                     Sink::Discard
                 }
             },
+            LogTarget::Backend(name) => match table.as_ref().and_then(|t| t.slot_by_name(name)) {
+                Some(slot) => {
+                    let sock = UdpSocket::bind("0.0.0.0:0")
+                        .ok()
+                        .and_then(|s| s.set_nonblocking(true).ok().map(|()| s));
+                    Sink::Backend(table.unwrap(), slot, sock, AtomicUsize::new(0))
+                }
+                // The parser refuses `log backend@<name>` for a backend that does not
+                // exist, so this is only the build path (no table): the sink is discarded.
+                None => Sink::Discard,
+            }
             LogTarget::Fd(1) => Sink::Stdout,
             LogTarget::Fd(2) => Sink::Stderr,
             LogTarget::Fd(other) => {
@@ -443,6 +507,9 @@ impl SyslogTarget {
             Sink::Discard | Sink::Udp(_, None) | Sink::Unix(_, None) => false,
             Sink::Unix(path, Some(sock)) => self.with_line(level, facility, meta, msg, |line| send_unix(sock, path, line)),
             Sink::Udp(addr, Some(sock)) => self.with_line(level, facility, meta, msg, |line| sock.send_to(line, *addr).is_ok()),
+            Sink::Backend(table, slot, sock, cursor) => {
+                self.with_line(level, facility, meta, msg, |line| send_backend(table, *slot, sock.as_ref().map(|s| s), cursor, line))
+            }
             // A descriptor is a stream, so unlike a datagram there is no frame boundary to mark
             // the end of the line: a newline terminates the record.
             // Flushed on every line. Rust's stdout is block-buffered when it is a pipe, which is
@@ -496,6 +563,9 @@ impl SyslogTarget {
             (Sink::Unix(a, _), LogTarget::Unix(b)) => a == b,
             (Sink::Stdout, LogTarget::Fd(1)) | (Sink::Stderr, LogTarget::Fd(2)) => true,
             (Sink::Ring(r), LogTarget::Ring(n)) => r.name == *n,
+            (Sink::Backend(table, slot, _, _), LogTarget::Backend(name)) => {
+                table.get(*slot).is_some_and(|p| p.name == *name)
+            }
             _ => false,
         }
     }
@@ -547,6 +617,7 @@ impl SyslogTarget {
             _ => None,
         }
     }
+
 }
 
 /// Formats an RFC 3164 line.

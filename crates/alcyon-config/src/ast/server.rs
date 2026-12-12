@@ -397,6 +397,9 @@ pub enum Mode {
     Http,
     /// Health check responder (replies OK and closes).
     Health,
+    /// Syslog log target: accepts only `udp@` servers and is reached through
+    /// `log backend@<name>`, never through HTTP/TCP request routing.
+    Log,
 }
 
 impl Mode {
@@ -408,6 +411,7 @@ impl Mode {
             Mode::Tcp => "tcp",
             Mode::Http => "http",
             Mode::Health => "health",
+            Mode::Log => "log",
         }
     }
 }
@@ -421,6 +425,7 @@ mod tests {
         assert_eq!(Mode::Tcp.name(), "tcp");
         assert_eq!(Mode::Http.name(), "http");
         assert_eq!(Mode::Health.name(), "health");
+        assert_eq!(Mode::Log.name(), "log");
     }
 }
 
