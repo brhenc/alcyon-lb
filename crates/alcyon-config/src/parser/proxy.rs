@@ -1306,6 +1306,14 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 bind.crt.push(arg(i, "missing certificate location")?.text.clone());
                 i += 1;
             }
+            // `default-crt` loads the certificate as the fallback for SNI that does not
+            // match (`bind_parse_crt` with `CKCH_INST_EXPL_DEFAULT`). The first certificate
+            // loaded on the line is the default fallback, so like `crt` it is pushed onto
+            // the same list in line order; the TLS build makes the first pair the default.
+            "default-crt" => {
+                bind.crt.push(arg(i, "missing certificate location")?.text.clone());
+                i += 1;
+            }
             "verify" => {
                 let a = arg(i, "missing verify method")?;
                 let mode = match a.text.as_str() {
