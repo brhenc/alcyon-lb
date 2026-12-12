@@ -337,7 +337,7 @@ pub(crate) fn check_no_option<'t>(section: OptSection, tokens: &'t [Token], kw: 
 pub(crate) fn parse_forward_option(
     tokens: &[Token],
     kw: &Token,
-) -> Result<(String, bool, Option<String>), ConfigError> {
+) -> Result<(String, bool, Option<Box<str>>), ConfigError> {
     let name = tokens[1].text.as_str();
     let allowed = if name == "forwardfor" { "'except', 'header' and 'if-none'" } else { "'except' and 'header'" };
     let mut except = String::new();
@@ -357,7 +357,7 @@ pub(crate) fn parse_forward_option(
                 let hdr = tokens.get(i + 1).map(|t| t.text.as_str()).filter(|n| !n.is_empty()).ok_or_else(|| {
                     err(kw, format!("'option {name} header' expects <header_name> as argument."))
                 })?;
-                header = Some(hdr.to_string());
+                header = Some(Box::from(hdr));
                 i += 2;
             }
             "if-none" if name == "forwardfor" => {

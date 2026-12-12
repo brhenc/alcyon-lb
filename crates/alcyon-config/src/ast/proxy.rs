@@ -146,14 +146,14 @@ pub struct DefaultsSection {
     pub forwardfor_if_none: bool,
     /// `option forwardfor header <name>` in `defaults`: the header to write the address in;
     /// `None` when the standard `X-Forwarded-For` is used.
-    pub forwardfor_header_name: Option<String>,
+    pub forwardfor_header_name: Option<Box<str>>,
     /// `option forwarded`: the RFC 7239 header parameters to add; `None` when it is off.
     pub forwarded: Option<Box<Forwarded>>,
     /// `option originalto` in `defaults`: the `except` network, empty for none.
     pub originalto: Option<String>,
     /// `option originalto header <name>` in `defaults`: the header to write the address in;
     /// `None` when the standard `X-Original-To` is used.
-    pub originalto_header_name: Option<String>,
+    pub originalto_header_name: Option<Box<str>>,
     /// Default TCP request inspection delay.
     pub tcp_req_inspect_delay: Option<Duration>,
     /// Default HTTP connection reuse strategy (`http-reuse`).
@@ -866,14 +866,14 @@ pub struct ListenSection {
     pub forwardfor_if_none: bool,
     /// `option forwardfor header <name>`: the header to write the address in; `None` when the
     /// standard `X-Forwarded-For` is used.
-    pub forwardfor_header_name: Option<String>,
+    pub forwardfor_header_name: Option<Box<str>>,
     /// `option forwarded`: the RFC 7239 header parameters to add; `None` when it is off.
     pub forwarded: Option<Box<Forwarded>>,
     /// Originalto header options.
     pub originalto: Option<String>,
     /// `option originalto header <name>`: the header to write the address in; `None` when the
     /// standard `X-Original-To` is used.
-    pub originalto_header_name: Option<String>,
+    pub originalto_header_name: Option<Box<str>>,
     /// Default server options applied to all servers in this listen section.
     pub default_server: Option<DefaultServerConfig>,
     /// Named `default-server` settings (`default-server name <n>`), used only by `server ... from`.
@@ -961,13 +961,13 @@ pub struct StatsConfig {
     pub forwardfor_if_none: bool,
     /// `option forwardfor header <name>`: the header to write the address in; `None` when the
     /// standard `X-Forwarded-For` is used.
-    pub forwardfor_header_name: Option<String>,
+    pub forwardfor_header_name: Option<Box<str>>,
     /// `option forwarded`: the RFC 7239 header parameters to add; `None` when it is off.
     pub forwarded: Option<Box<Forwarded>>,
     pub originalto: Option<String>,
     /// `option originalto header <name>`: the header to write the address in; `None` when the
     /// standard `X-Original-To` is used.
-    pub originalto_header_name: Option<String>,
+    pub originalto_header_name: Option<Box<str>>,
     pub maxrewrite: Option<usize>,
     /// `option accept-unsafe-violations-in-http-request`: a `#` in the request target (and a
     /// forbidden character in an absolute-form authority) is let through, not refused.
@@ -1306,12 +1306,12 @@ pub struct FrontendSection {
     pub forwardfor_if_none: bool,
     /// `option forwardfor header <name>`: the header to write the address in; `None` when the
     /// standard `X-Forwarded-For` is used.
-    pub forwardfor_header_name: Option<String>,
+    pub forwardfor_header_name: Option<Box<str>>,
     /// Originalto header options.
     pub originalto: Option<String>,
     /// `option originalto header <name>`: the header to write the address in; `None` when the
     /// standard `X-Original-To` is used.
-    pub originalto_header_name: Option<String>,
+    pub originalto_header_name: Option<Box<str>>,
     /// Stats applet and dashboard configuration.
     pub stats: StatsConfig,
     /// Custom error pages (`errorfile`/`errorfiles`), keyed by status code.
@@ -1550,14 +1550,14 @@ pub struct BackendSection {
     pub forwardfor_if_none: bool,
     /// `option forwardfor header <name>`: the header to write the address in; `None` when the
     /// standard `X-Forwarded-For` is used.
-    pub forwardfor_header_name: Option<String>,
+    pub forwardfor_header_name: Option<Box<str>>,
     /// `option forwarded`: the RFC 7239 header parameters to add; `None` when it is off.
     pub forwarded: Option<Box<Forwarded>>,
     /// Originalto header options.
     pub originalto: Option<String>,
     /// `option originalto header <name>`: the header to write the address in; `None` when the
     /// standard `X-Original-To` is used.
-    pub originalto_header_name: Option<String>,
+    pub originalto_header_name: Option<Box<str>>,
     /// HTTP connection reuse strategy (`http-reuse`).
     pub http_reuse: Option<HttpReuse>,
     /// `option prefer-last-server`: a request may go to the server the client's session
