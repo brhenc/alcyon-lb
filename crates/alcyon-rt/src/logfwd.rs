@@ -233,7 +233,7 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
 /// listener whose certificate cannot be loaded: the same things `HAProxy` refuses to start on.
 pub fn start(config: &Config) -> io::Result<()> {
     for ring in &config.rings {
-        crate::ring::start(ring);
+        crate::ring::start(ring)?;
     }
     check_ring_targets(config)?;
     check_debug_sinks(config)?;
