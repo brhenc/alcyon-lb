@@ -501,6 +501,7 @@ mod rule_format_options;
 mod rule_format_render;
 mod rule_error_prefix;
 mod logfmt_error_prefix;
+mod listen_acl_warn;
 mod res_cook_cnt;
 mod res_hdrs_bin;
 mod response_fetch_in_request;
