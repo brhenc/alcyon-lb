@@ -147,6 +147,7 @@ mod bytes_fetches;
 mod bytes_out_fetches;
 mod bytes_out_unsent;
 mod chunked_body_errors;
+mod h1_big_chunk_line;
 mod chunked_resp_to_http10;
 mod h1_compat_globals;
 mod default_path;
