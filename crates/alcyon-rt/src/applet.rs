@@ -444,7 +444,7 @@ impl CliLevel {
     pub fn required_for(cmd: &str) -> Self {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
         for p in [
-            "show info", "show stat", "show servers state", "show table", "show pools", "show version",
+            "show info", "show stat", "dump stats-file", "show servers state", "show table", "show pools", "show version",
             "show backend", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
             "set severity-output", "set timeout", "user",
             // `set anon global-key` is not listed here, so it stays admin-only.
@@ -1265,6 +1265,8 @@ impl CliApplet {
         } else if cmd == "show schema json" || cmd.starts_with("show schema json ") {
             // The schema of `show stat json` / `show info json`, as the stats page's `;json-schema`.
             self.finish_raw(include_str!("stats_json_schema.json").trim_end_matches('\n'));
+        } else if cmd == "dump stats-file" {
+            self.finish_raw(&crate::stats_file::dump(ctx.proxies.iter().collect::<Vec<_>>().as_slice()));
         } else if cmd == "show stat" || cmd.starts_with("show stat ") {
             self.handle_show_stat(cmd, ctx);
         } else if cmd == "show table" || cmd.starts_with("show table ") {

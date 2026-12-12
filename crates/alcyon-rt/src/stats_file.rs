@@ -436,3 +436,207 @@ fn load_counter(col: &str, value: &str, hot: &crate::statcnt::HotRow) -> bool {
         _ => false,
     }
 }
+// Dump section: `dump stats-file`.
+
+const DUMP_FE_COLS: &[&str] = &[
+    "stot", "bin", "bout", "dreq", "dresp", "ereq", "rate",
+    "hrsp_1xx", "hrsp_2xx", "hrsp_3xx", "hrsp_4xx", "hrsp_5xx", "hrsp_other",
+    "req_rate", "req_tot", "comp_in", "comp_out", "comp_byp", "comp_rsp",
+    "conn_rate", "conn_tot", "intercepted", "dcon", "dses", "wrew",
+    "cache_lookups", "cache_hits", "eint", "h1sess", "h2sess", "h3sess",
+    "req_other", "h1req", "h2req", "h3req",
+    "reqbin", "reqbout", "resbin", "resbout", "cache_hint_hits",
+];
+
+const DUMP_BE_COLS: &[&str] = &[
+    "stot", "bin", "bout", "dreq", "dresp", "econ", "eresp", "wretr", "wredis",
+    "chkfail", "chkdown", "lastchg", "lbtot", "rate",
+    "hrsp_1xx", "hrsp_2xx", "hrsp_3xx", "hrsp_4xx", "hrsp_5xx", "hrsp_other",
+    "hanafail", "req_tot", "cli_abrt", "srv_abrt",
+    "comp_in", "comp_out", "comp_byp", "comp_rsp",
+    "lastsess", "wrew", "connect", "reuse",
+    "cache_lookups", "cache_hits", "eint",
+    "reqbin", "reqbout", "resbin", "resbout", "cache_hint_hits",
+];
+
+fn sum_stats(p: &Proxy, f: impl Fn(&crate::engine::ProxyStats) -> u64) -> u64 {
+    p.stats.iter().map(f).sum()
+}
+/// Format one `#fe` row: `<guid>,<val>,...,` with a trailing comma.
+fn fe_row(p: &Proxy, guid: &str) -> String {
+    let n = crate::statcnt::snapshot(p, crate::statcnt::FE);
+    let cum_conn = sum_stats(p, |s| s.cum_conn.load(Ordering::Relaxed));
+    let failed_hs = sum_stats(p, |s| s.ssl_failed_hs.load(Ordering::Relaxed));
+    let denied_conn = sum_stats(p, |s| s.denied_conn.load(Ordering::Relaxed));
+    let denied_req = sum_stats(p, |s| s.denied_req.load(Ordering::Relaxed));
+    let denied_resp = sum_stats(p, |s| s.denied_resp.load(Ordering::Relaxed));
+    let intercepted = sum_stats(p, |s| s.intercepted_req.load(Ordering::Relaxed));
+    let denied_sess = sum_stats(p, |s| s.denied_sess.load(Ordering::Relaxed));
+    let rate = sum_stats(p, |s| s.fe_sess_rate.rate());
+    let req_rate = sum_stats(p, |s| s.fe_req_rate.rate());
+    let conn_rate = sum_stats(p, |s| s.fe_conn_rate.rate());
+    let stot = cum_conn.saturating_sub(failed_hs).saturating_sub(denied_conn);
+    let values = [
+        stot,
+        n.bin,
+        n.bout,
+        denied_req,
+        denied_resp,
+        n.ereq,
+        rate,
+        n.hrsp[0],
+        n.hrsp[1],
+        n.hrsp[2],
+        n.hrsp[3],
+        n.hrsp[4],
+        n.hrsp[5],
+        req_rate,
+        n.req_tot,
+        0,
+        0,
+        0,
+        0,
+        conn_rate,
+        cum_conn,
+        intercepted,
+        denied_conn,
+        denied_sess,
+        0,
+        0,
+        0,
+        n.eint,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        n.bin,
+        n.bin.wrapping_add(n.req_out_d),
+        n.bout,
+        n.bout.wrapping_add(n.res_out_d),
+        0,
+    ];
+    let mut row = String::with_capacity(128);
+    row.push_str(guid);
+    for v in values {
+        row.push(',');
+        row.push_str(&v.to_string());
+    }
+    row.push(',');
+    row.push('\n');
+    row
+}
+/// Format one `#be` row: `<guid>,<val>,...,` with a trailing comma.
+fn be_row(p: &Proxy, guid: &str, n: &crate::statcnt::Snapshot, c: Option<&crate::statcnt::TxnCounters>, econ: u64, wretr: u64, wredis: u64, extra_resp: u64) -> String {
+    let denied_req = sum_stats(p, |s| s.denied_req.load(Ordering::Relaxed));
+    let denied_resp = sum_stats(p, |s| s.denied_resp.load(Ordering::Relaxed));
+    let lastchg = c.map(|c| crate::statcnt::TxnCounters::since_secs(c.last_chg.load(Ordering::Relaxed)).unwrap_or(0)).unwrap_or(0);
+    let lastsess = crate::statcnt::TxnCounters::since_secs(n.last_sess).unwrap_or(0);
+    let values = [
+        n.stot,
+        n.bin,
+        n.bout,
+        denied_req,
+        denied_resp.wrapping_add(extra_resp),
+        econ,
+        n.eresp,
+        wretr,
+        wredis,
+        0,
+        c.map(|c| c.chkdown.load(Ordering::Relaxed)).unwrap_or(0),
+        lastchg,
+        n.lbtot,
+        n.rate,
+        n.hrsp[0],
+        n.hrsp[1],
+        n.hrsp[2],
+        n.hrsp[3],
+        n.hrsp[4],
+        n.hrsp[5],
+        0,
+        n.req_tot,
+        n.cli_abrt,
+        n.srv_abrt,
+        0,
+        0,
+        0,
+        0,
+        lastsess,
+        0,
+        n.connect,
+        n.reuse,
+        0,
+        0,
+        n.eint,
+        n.bin,
+        n.bin.wrapping_add(n.req_out_d),
+        n.bout,
+        n.bout.wrapping_add(n.res_out_d),
+        0,
+    ];
+    let mut row = String::with_capacity(128);
+    row.push_str(guid);
+    for v in values {
+        row.push(',');
+        row.push_str(&v.to_string());
+    }
+    row.push(',');
+    row.push('\n');
+    row
+}
+/// Emit the `#fe` section: the header, then one row per frontend that carries a `guid`.
+fn dump_fe(proxies: &[&Proxy], out: &mut String) {
+    out.push_str("#fe guid,");
+    for col in DUMP_FE_COLS {
+        out.push_str(col);
+        out.push(',');
+    }
+    out.push('\n');
+    for p in proxies {
+        if !p.has_frontend {
+            continue;
+        }
+        let Some(guid) = p.ids.guid.as_deref() else { continue };
+        out.push_str(&fe_row(p, guid));
+    }
+}
+
+/// Emit the `#be` section: the header, then one row per server that carries a `guid`,
+/// then one row per backend that carries a `guid`.
+fn dump_be(proxies: &[&Proxy], out: &mut String) {
+    out.push_str("#be guid,");
+    for col in DUMP_BE_COLS {
+        out.push_str(col);
+        out.push(',');
+    }
+    out.push('\n');
+    for p in proxies {
+        if !p.has_backend {
+            continue;
+        }
+        for (slot, guid) in p.ids.srv.guids() {
+            let n = crate::statcnt::snapshot(p, crate::statcnt::SRV + *slot as usize);
+            let c = p.srv_counters_if_init(*slot as usize);
+            let (wretr, wredis, econ) = p.srv_set().retr(*slot as usize);
+            out.push_str(&be_row(p, guid, &n, c, econ, wretr, wredis, 0));
+        }
+        let Some(guid) = p.ids.guid.as_deref() else { continue };
+        let c = &p.txn_counters().be;
+        let n = crate::statcnt::snapshot(p, crate::statcnt::BE);
+        let failed_conn = sum_stats(p, |s| s.failed_conn.load(Ordering::Relaxed));
+        let retries = sum_stats(p, |s| s.retries_count.load(Ordering::Relaxed));
+        let redispatches = sum_stats(p, |s| s.redispatches.load(Ordering::Relaxed));
+        out.push_str(&be_row(p, guid, &n, Some(c), failed_conn, retries, redispatches, 0));
+    }
+}
+
+/// Emit the `dump stats-file` output for every proxy with a `guid`.
+pub fn dump(proxies: &[&Proxy]) -> String {
+    let mut out = String::new();
+    dump_fe(proxies, &mut out);
+    out.push('\n');
+    dump_be(proxies, &mut out);
+    out
+}
