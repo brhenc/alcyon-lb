@@ -630,6 +630,7 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
         | TcpResAction::UnsetVar { .. }
         | TcpResAction::SetLogLevel(_)
         | TcpResAction::DoLog
+        | TcpResAction::SetVarsFromMap { .. }
         | TcpResAction::ScIncGpc0 { .. }
         | TcpResAction::ScIncGpc1 { .. }
         | TcpResAction::ScIncGpc { .. } => Vec::new(),

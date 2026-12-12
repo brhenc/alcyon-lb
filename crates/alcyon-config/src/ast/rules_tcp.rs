@@ -63,6 +63,8 @@ pub enum TcpReqSessionAction {
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
     SetSrc { expr: String },
     SetDst { expr: String },
     SetSrcPort { expr: String },
@@ -114,6 +116,8 @@ pub enum TcpReqContentAction {
     DoResolve(crate::ast::DoResolve),
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
     SetSrc { expr: String },
     SetDst { expr: String },
     SetSrcPort { expr: String },
@@ -172,6 +176,8 @@ pub enum TcpResAction {
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
     /// `set-log-level <level>|silent`: the stream's log level from the next line on, as
     /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name.
     SetLogLevel(i8),

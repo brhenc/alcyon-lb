@@ -977,6 +977,19 @@ pub fn set_limits(global: u32, proc_: u32, sess: u32, txn: u32, reqres: u32, che
     }
 }
 
+static SVFM_MAX: AtomicU32 = AtomicU32::new(100);
+
+/// Sets `tune.vars.from-map.max` (default 100).
+pub fn set_from_map_max(max: u32) {
+    SVFM_MAX.store(max, Ordering::Relaxed);
+}
+
+/// The `tune.vars.from-map.max` limit.
+#[must_use]
+pub fn from_map_max() -> u32 {
+    SVFM_MAX.load(Ordering::Relaxed)
+}
+
 fn limit(i: usize) -> u64 {
     u64::from(LIMITS[i].load(Ordering::Relaxed))
 }
@@ -1391,5 +1404,130 @@ mod tests {
         assert!(set_in(&mut s, "txn.t363ref2", In::Ref(&Sample::Meth(HttpMethod::Other("PURGE".to_string())))));
         let z = s.sizes();
         assert_eq!(z.all, 2 * VAR_STRUCT_COST + 5);
+    }
+}
+
+
+// -------------------------------------------------------------------------------------------------
+// `set-vars-from-map`
+
+/// `HAProxy`'s `var_name_is_valid`: the part following the scope, `[A-Za-z0-9_.]`, non-empty.
+fn valid_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+/// `HAProxy`'s `read_uint64`/`read_int64` with full-string consumption: optional `-`/`+`, then
+/// decimal digits, all of them consumed.
+fn parse_int_strict(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let neg = if bytes.first() == Some(&b'-') {
+        i = 1;
+        true
+    } else if bytes.first() == Some(&b'+') {
+        i = 1;
+        false
+    } else {
+        false
+    };
+    let mut value: u64 = 0;
+    while i < bytes.len() {
+        let j = bytes[i].wrapping_sub(b'0');
+        if j > 9 {
+            return None;
+        }
+        let tmp = value.saturating_mul(10);
+        if tmp / 10 != value || u64::MAX - tmp < u64::from(j) {
+            value = u64::MAX;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            break;
+        }
+        value = tmp + u64::from(j);
+        i += 1;
+    }
+    if neg {
+        if value >= 0x8000_0000_0000_0000u64 {
+            return Some(i64::MIN);
+        }
+        return Some(-(value as i64));
+    }
+    if value > 0x7fff_ffff_ffff_ffffu64 {
+        return Some(i64::MAX);
+    }
+    Some(value as i64)
+}
+
+/// `HAProxy`'s `c_str2bool`: `true`/`false` (any case), else a strict integer that is 0 or 1.
+fn parse_bool_strict(s: &str) -> Option<bool> {
+    if s.eq_ignore_ascii_case("true") {
+        return Some(true);
+    }
+    if s.eq_ignore_ascii_case("false") {
+        return Some(false);
+    }
+    let i = parse_int_strict(s)?;
+    if i != 0 && i != 1 {
+        return None;
+    }
+    Some(i == 1)
+}
+
+/// `set-vars-from-map(<scope>,<file>[,<type>])`: stores one variable per entry, in `scope`,
+/// with the value converted as `type_` (`str` default, `int`, `bool`), up to `max` entries.
+/// Entries with an invalid variable name and entries whose value does not parse are silently
+/// skipped, as `HAProxy` does, and the count is taken before the validity check.
+pub fn set_from_map<'a>(
+    vars: &mut VarStore,
+    scope: &str,
+    entries: impl Iterator<Item = (&'a str, &'a str)>,
+    type_: &str,
+    max: u32,
+) {
+    let mut count = 0u32;
+    let mut buf = [0u8; 256];
+    for (key, val) in entries {
+        if count >= max {
+            break;
+        }
+        count += 1;
+        if !valid_var_name(key) {
+            continue;
+        }
+        let total = scope.len() + 1 + key.len();
+        let name: Cow<'_, str> = if total <= buf.len() {
+            buf[..scope.len()].copy_from_slice(scope.as_bytes());
+            buf[scope.len()] = b'.';
+            buf[scope.len() + 1..total].copy_from_slice(key.as_bytes());
+            // Scope and key are both ASCII by construction, so the bytes are valid UTF-8.
+            String::from_utf8_lossy(&buf[..total])
+        } else {
+            Cow::Owned(format!("{scope}.{key}"))
+        };
+        let Some(id) = intern(&name) else { continue };
+        let scope_enum = Scope::of(&name);
+        let procs = if limits_set() { proc_size() } else { 0 };
+        match type_ {
+            "int" => {
+                let Some(i) = parse_int_strict(val) else { continue };
+                with_stream(vars, |m| put_id(m, id, scope_enum, In::Owned(Sample::Sint(i)), procs));
+            }
+            "bool" => {
+                let Some(b) = parse_bool_strict(val) else { continue };
+                with_stream(vars, |m| put_id(m, id, scope_enum, In::Owned(Sample::Bool(b)), procs));
+            }
+            _ => {
+                if val.is_ascii() {
+                    with_stream(vars, |m| put_ascii(m, id, scope_enum, val.as_bytes(), procs));
+                } else {
+                    with_stream(vars, |m| put_id(m, id, scope_enum, In::Owned(Sample::Str(val.to_string())), procs));
+                }
+            }
+        }
     }
 }

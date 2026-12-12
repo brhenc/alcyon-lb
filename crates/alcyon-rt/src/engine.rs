@@ -7509,6 +7509,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         crate::buf::init_buffer_sizes(bufsize, bufsize_small, bufsize_large);
         let vl = config.global.as_ref().map(|g| g.vars_limits).unwrap_or_default();
         alcyon_sample::vars::set_limits(vl.global, vl.proc_, vl.sess, vl.txn, vl.reqres, vl.check);
+        alcyon_sample::vars::set_from_map_max(config.global.as_ref().map(|g| g.vars_limits.from_map_max).unwrap_or(100));
         if bufsize_large.is_some() {
             crate::buf::preallocate_large_buffers();
         }
@@ -10697,6 +10698,11 @@ fn eval_tcp_req_session_rules(
                     ctx.server_addr = Some(new_addr);
                 }
             }
+            alcyon_config::TcpReqSessionAction::SetVarsFromMap { scope, file, type_ } => {
+                let mut vars = std::mem::take(&mut sess.strm.vars);
+                set_vars_from_map(&mut vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+                sess.strm.vars = vars;
+            }
             alcyon_config::TcpReqSessionAction::SetVar { var_name, expr: _ } => {
                 // The value borrows the session through the live context: the stream's
                 // variables are taken out for the store (a swap of an empty `Vec`, no
@@ -11019,6 +11025,9 @@ fn eval_tcp_req_content_rules(
             alcyon_config::TcpReqContentAction::UnsetVar { var_name } => {
                 unset_var(&mut sess.strm.vars, &rc.var(var_name));
             }
+            alcyon_config::TcpReqContentAction::SetVarsFromMap { scope, file, type_ } => {
+                set_vars_from_map(&mut sess.strm.vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+            }
             alcyon_config::TcpReqContentAction::ScIncGpc0 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Zero, GpcOp::Inc),
             alcyon_config::TcpReqContentAction::ScIncGpc1 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::One, GpcOp::Inc),
             alcyon_config::TcpReqContentAction::ScSetGpt0 { sc, expr } => {
@@ -11228,6 +11237,9 @@ fn eval_tcp_res_content_rules(
                 store_var(&mut sess.strm.vars, &rc.var(var_name), render_rule_fmt(rc, &ctx, registry));
             }
             alcyon_config::TcpResAction::UnsetVar { var_name } => unset_var(&mut sess.strm.vars, &rc.var(var_name)),
+            alcyon_config::TcpResAction::SetVarsFromMap { scope, file, type_ } => {
+                set_vars_from_map(&mut sess.strm.vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+            }
             alcyon_config::TcpResAction::SetLogLevel(level) => {
                 // The stream's log level from the next line on (`s->logs.level`).
                 sess.strm.log.log_level = *level;
@@ -11366,6 +11378,17 @@ fn store_var_smp(vars: &mut VarStore, spec: &alcyon_sample::vars::VarRef, val: S
     store_var_in(vars, spec, alcyon_sample::vars::In::Owned(val));
 }
 
+/// `set-vars-from-map(<scope>,<file>[,<type>])`: loads the two-column map file (registering
+/// it in the map store so `add map` sees it) and stores one variable per entry, in `<scope>`,
+/// up to `max` entries and silently skipping invalid names and unparsable values. The map is
+/// read fresh on every call, so CLI `add map` updates take effect on the next request.
+fn set_vars_from_map(vars: &mut VarStore, scope: &str, file: &str, type_: &str, max: u32) {
+    if let Some(map) = alcyon_sample::patref::map_file(file, alcyon_sample::patref::MapKeys::Str, None) {
+        let table = map.table();
+        alcyon_sample::vars::set_from_map(vars, scope, table.iter().map(|(_, e)| (e.key.as_ref(), e.val.as_ref())), type_, max);
+    }
+}
+
 /// [`store_var_smp`] of a sample to keep or to copy. `vars` is the session's store; while the
 /// stream runs its variables are the thread's (`alcyon_sample::vars::with_stream`).
 /// `set-var(<name>) <expr>` of every `tcp-request` rule set (`action_store`, src/vars.c): a
@@ -11471,7 +11494,7 @@ fn stream_timeouts_enter(proxies: &crate::table::Table, fe_idx: usize, be_idx: u
 /// Readies a TCP-mode stream for `proxy`'s `tcp-response content` rules, if it has any
 /// (`AN_RES_INSPECT`, set with the backend); they start when the server connects.
 fn arm_res_inspect(proxy: &Proxy, sess: &mut TcpSession) {
-    if sess.mode == Mode::Tcp && !proxy.tcp_res_content_rules.is_empty() {
+    if !proxy.tcp_res_content_rules.is_empty() {
         let Some(r) = sess.res_inspect.get_or_init(&crate::proxy::RES_INSPECT_POOL) else { return };
         r.armed = Some(proxy.tcp_res_inspect_delay.map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)));
     }
@@ -17174,6 +17197,9 @@ impl EngineDispatcher<'_> {
                     alcyon_config::TcpResAction::UnsetVar { var_name } => {
                         unset_var(&mut entry.sess.strm.vars, &rc.var(var_name));
                     }
+                    alcyon_config::TcpResAction::SetVarsFromMap { scope, file, type_ } => {
+                        set_vars_from_map(&mut entry.sess.strm.vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+                    }
                     alcyon_config::TcpResAction::SetLogLevel(level) => {
                         // The stream's log level from the next line on (`s->logs.level`).
                         // Sync `RES_LOG_LEVEL` too so a conditional `http-response set-log-level`
@@ -18956,6 +18982,14 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::UnsetVar { var_name } => {
                         unset_var(&mut sess.strm.vars, &rc.var(var_name));
+                    }
+                    alcyon_config::HttpReqAction::SetVarsFromMap { scope, file, type_ } => {
+                        // The value borrows the stream through `ctx`: the stream's variables
+                        // are taken out for the store (a swap of an empty `Vec`, no allocation)
+                        // and put back, as the `set-var` arm does.
+                        let mut vars = std::mem::take(&mut sess.strm.vars);
+                        set_vars_from_map(&mut vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+                        sess.strm.vars = vars;
                     }
                     alcyon_config::HttpReqAction::StrictMode { on } => {
                         STRICT_MODE.set(*on);
@@ -22602,6 +22636,9 @@ enum ResOp<'a> {
     /// The `http-after-response` pattern-file actions (`set-map`, `del-map`, `del-acl`), and
     /// what the rule compiled of them.
     MapAction(&'a crate::rule_compiled::Rule),
+    /// `http-response set-vars-from-map(<scope>,<file>[,<type>])`: the scope, the file and the
+    /// type, as written.
+    SetVarsFromMap(&'a str, &'a str, &'a str),
 }
 
 /// The `wait-for-body` of a response rule list: the rule the pass starts at, and the check a
@@ -22716,6 +22753,9 @@ impl<'a> ResOp<'a> {
                 return ResRule::SetTimeout(timeout_type.as_str(), timeout_val.as_str(), rc.expr.as_ref())
             }
             alcyon_config::HttpResAction::DoLog => return ResRule::DoLog,
+            alcyon_config::HttpResAction::SetVarsFromMap { scope, file, type_ } => {
+                return ResRule::Op(ResOp::SetVarsFromMap(scope, file, type_))
+            }
             alcyon_config::HttpResAction::ScIncGpc0 { sc } => return ResRule::ScIncGpc0(*sc),
             alcyon_config::HttpResAction::ScIncGpc1 { sc } => return ResRule::ScIncGpc1(*sc),
             alcyon_config::HttpResAction::ScSetGpt0 { sc, expr } => return ResRule::ScSetGpt0(*sc, expr, rc.expr.as_ref()),
@@ -23271,6 +23311,10 @@ fn res_action(
             if let Some(op) = rc.pat.as_ref() {
                 apply_pat_op(op, |f, out| render_res_format(f, out, ctx, registry, *status));
             }
+            return Ok(true);
+        }
+        ResOp::SetVarsFromMap(scope, file, type_) => {
+            set_vars_from_map(vars, scope, file, type_, alcyon_sample::vars::from_map_max());
             return Ok(true);
         }
         ResOp::Del(name) => {
