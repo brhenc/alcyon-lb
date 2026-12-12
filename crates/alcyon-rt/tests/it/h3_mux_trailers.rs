@@ -317,6 +317,18 @@ impl Client {
     }
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        // Close the connection (`H3_NO_ERROR`) and let the endpoint send it, so alcyon sees
+        // the client go away. Without this the never-closed client connection keeps the
+        // proxy's QUIC connection alive past the soft-stop window and `common::stop`
+        // SIGKILLs alcyon. `Client` is declared after `alcyon` in every test, so it is
+        // dropped -- and this runs -- before `alcyon`'s Drop calls `common::stop`.
+        self.conn.close(Instant::now(), 0u32.into(), b"".to_vec().into());
+        self.step();
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Item {
     Headers(Vec<(String, String)>),

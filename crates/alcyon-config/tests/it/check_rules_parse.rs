@@ -37,6 +37,7 @@ fn http_check_rules_haproxy_accepts() {
         "http-check connect port 7\n  http-check send meth GET",
         "http-check connect port 7\n  http-check send meth GET\n  http-check expect status 200",
         "http-check comment hi\n  http-check connect addr 127.0.0.1:1234",
+        "http-check disable-on-404",
     ] {
         parse("http", "option httpchk", rule).unwrap_or_else(|e| panic!("HAProxy accepts `{rule}`: {e}"));
     }
@@ -176,7 +177,7 @@ fn tcp_check_expect_lf_patterns_keep_the_format() {
         };
         assert_eq!(*n, negate, "`{rule}`");
         assert!(min_recv.is_none() || min_recv == &Some(-1), "`{rule}`");
-        assert_eq!(*pattern, want, "`{rule}`");
+        assert_eq!(*pattern, Some(want), "`{rule}`");
     }
 }
 
@@ -190,6 +191,8 @@ fn tcp_check_rules_haproxy_refuses() {
         "tcp-check expect min-recv -2 string a",
         "tcp-check expect",
         "tcp-check expect string",
+        "tcp-check expect binary",
+        "tcp-check expect rstring",
         "tcp-check expect rstring (",
         "tcp-check expect binary zz",
         "tcp-check expect string a rstring b",
@@ -217,7 +220,6 @@ fn unimplemented_rules_are_refused() {
         "http-check expect ! on-success x",
         "http-check expect status 200 on-success",
         "http-check expect status 200 on-error",
-        "http-check disable-on-404",
         "http-check set-var(txn.x) str(a)",
         "http-check connect ssl",
     ] {

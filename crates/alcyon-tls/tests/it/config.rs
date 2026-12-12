@@ -30,6 +30,7 @@ fn default_bind() -> BindConfig {
         client_auth: None,
         addr: "127.0.0.1:443".parse().unwrap(),
         unix: None,
+        abstract_bind: None,
         quic: false, ssl: true,
         crt: vec![],
         issuers_chain_path: None,
@@ -51,6 +52,8 @@ fn default_bind() -> BindConfig {
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        guid: None,
+        http_hardening: 0,
     }
 }
 
@@ -255,6 +258,7 @@ mod alpn {
             client_auth: None,
             addr: "127.0.0.1:8443".parse().expect("addr"),
             unix: None,
+        abstract_bind: None,
             quic: false, ssl: true,
             crt: vec![crt],
             issuers_chain_path: None,
@@ -276,6 +280,8 @@ mod alpn {
             unix_gid: None,
             ssl_load_extra_files: None,
             ssl_load_extra_del_ext: None,
+            guid: None,
+            http_hardening: 0,
         }
     }
 
@@ -338,6 +344,7 @@ mod versions {
             client_auth: None,
             addr: "127.0.0.1:8443".parse().expect("addr"),
             unix: None,
+        abstract_bind: None,
             quic,
             ssl: true,
             crt: vec![path.to_string_lossy().to_string()],
@@ -360,6 +367,8 @@ mod versions {
             unix_gid: None,
             ssl_load_extra_files: None,
             ssl_load_extra_del_ext: None,
+            guid: None,
+            http_hardening: 0,
         };
         (dir, b)
     }

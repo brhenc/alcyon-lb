@@ -263,6 +263,19 @@ Turn M1's remaining refusals into support, in order of how often real configs us
 or never: an embedded Lua means a C library or a pure-Rust Lua engine, and that is a
 memory-safety decision for the user to make.
 
+Lua (user, 2026-12-06; after M2): try **piccolo** (pure-Rust, stackless VM) first, and possibly
+build an FFI backend on **mlua** (vendored C Lua 5.4) to A/B against it. Start with a spike: run
+the 31 Lua reg-tests' scripts and the `doc/lua-api` examples on piccolo, record what breaks
+(standard library, integers, `string.format`, goto, yield/resume points), and compare
+compatibility, memory and instructions per request with mlua behind a feature flag. Then the
+structural core: `lua-load`/`lua-load-per-thread`/`lua-prepend-path` and `tune.lua.*`, per-process
+and per-thread states, yield/resume driven by the stream and task scheduler with timeouts and
+memory caps, `Fetches`/`Converters` generated from the sample registry, error/`core.log`
+plumbing, zero insreq cost without `lua-load`. After that, 40-60 local-model cases over the API
+classes (actions, services/applets, TXN/HTTP/vars, tasks, Socket, HTTPClient, Proxy/Server/events,
+Map/Regex/StickTable/Queue/Patref, CLI/init), with `register_filter` (HTTPMessage/Channel) as a
+second structural piece. Until then `lua-load` stays refused (`parser/global.rs`).
+
 Compression (user, 2026-10-18: not in M1; T428): `compression algo/type/offload/direction` and
 `filter compression`. Start from `crates/slz` (an allocation-free port of libslz, compress
 only, already in the tree); decompression (`compression direction request`, the

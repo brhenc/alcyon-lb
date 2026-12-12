@@ -499,7 +499,7 @@ fn the_master_cli_needs_master_worker_mode() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("Can't create the master's CLI."), "{err:?}");
     for bad in [
-        format!("{},level,admin", dir.join("m.sock").display()),
+        format!("{},level,bogus", dir.join("m.sock").display()),
         "ipv4@127.0.0.1:9999".to_string(),
         format!("{},mode,9z", dir.join("m.sock").display()),
         "/nonexistent-t200/m.sock".to_string(),

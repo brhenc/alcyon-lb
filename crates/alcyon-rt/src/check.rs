@@ -43,6 +43,12 @@ pub enum ServerStatus {
     Drain,
     /// Server is in maintenance mode.
     Maint,
+    /// Server is stopping: a `disable-on-404` health check saw a `404` and passed
+    /// conditionally (`L7OKC`). New non-persistent requests skip it (like `DRAIN`), but
+    /// cookie-persistent requests still route to it. `HAProxy` calls this `SRV_ST_STOPPING`.
+    /// Discriminant 6: 4 is `DRAIN_DOWN` and 5 is `RETIRING`, which are special values read as
+    /// `Down` by [`ServerStatus::from`].
+    Nolb = 6,
 }
 
 impl ServerStatus {
@@ -53,6 +59,7 @@ impl ServerStatus {
             ServerStatus::Down => "DOWN",
             ServerStatus::Drain => "DRAIN",
             ServerStatus::Maint => "MAINT",
+            ServerStatus::Nolb => "NOLB",
         }
     }
 }
@@ -107,6 +114,7 @@ impl From<u8> for ServerStatus {
             0 => ServerStatus::Up,
             2 => ServerStatus::Drain,
             3 => ServerStatus::Maint,
+            6 => ServerStatus::Nolb,
             _ => ServerStatus::Down,
         }
     }
@@ -452,6 +460,8 @@ pub enum CheckEvent {
     WentUp,
     /// Server transitioned Up -> Down.
     WentDown,
+    /// Server transitioned to NOLB (stopping) after a conditional pass.
+    WentNolb,
 }
 
 impl CheckEvent {
@@ -608,6 +618,12 @@ impl ServerCheckState {
         self.check_duration_ms = duration_ms;
 
         if self.health >= self.full_health() {
+            // A success at the full counter recovers a stopping (NOLB) server to running,
+            // matching `check_notify_success` -> `srv_set_running` (src/check.c).
+            if self.status == ServerStatus::Nolb {
+                self.status = self.running();
+                return Some(CheckEvent::WentUp);
+            }
             return if status_changed {
                 Some(CheckEvent::Succeeded)
             } else {
@@ -617,12 +633,54 @@ impl ServerCheckState {
         self.health += 1;
         if self.health >= self.config.rise {
             self.health = self.full_health();
-            if self.status == ServerStatus::Down {
+            if matches!(self.status, ServerStatus::Down | ServerStatus::Nolb) {
                 self.status = self.running();
                 return Some(CheckEvent::WentUp);
             }
         }
         Some(CheckEvent::Succeeded)
+    }
+
+    /// Handles a conditional health-check success: a `404` when `http-check disable-on-404`
+    /// is set. The health counter is raised as for a success (the server must not go down),
+    /// but the server is marked stopping (`NOLB`) instead of `UP`, matching HAProxy's
+    /// `HCHK_STATUS_L7OKC` / `SRV_ST_STOPPING` (src/check.c, src/tcpcheck.c). The counter is
+    /// set to `rise` so a following `2xx` (a full success) brings the server back to `UP`.
+    pub fn on_conditional_success_full(
+        &mut self,
+        duration_ms: u32,
+        http_code: Option<i16>,
+        info: Option<String>,
+    ) -> Option<CheckEvent> {
+        self.total_checks += 1;
+        self.fall_count = 0;
+        self.rise_count += 1;
+        let status_changed = self.last_status_code != "L7OKC";
+        self.last_status_code = "L7OKC";
+        self.last_status_desc = "Layer7 check conditionally passed";
+        self.http_code = http_code;
+        self.last_status_info = info.map(|i| cut_check_desc(i).into_boxed_str());
+        self.check_duration_ms = duration_ms;
+        // `set_server_check_status` (src/check.c): a conditional pass counts the same as a
+        // full pass -- the counter climbs to the full counter, capped at `rise + fall - 1`.
+        if self.health < self.full_health() {
+            self.health += 1;
+            if self.health >= self.config.rise {
+                self.health = self.full_health();
+            }
+        }
+        // `check_notify_stopping` (src/check.c): once the counter is up, a conditional pass
+        // marks a running server stopping (`NOLB`); it keeps serving cookie-persistent
+        // traffic but stops accepting new non-persistent requests.
+        if self.status == ServerStatus::Up && self.health >= self.config.rise {
+            self.status = ServerStatus::Nolb;
+            return Some(CheckEvent::WentNolb);
+        }
+        return if status_changed {
+            Some(CheckEvent::Succeeded)
+        } else {
+            None
+        };
     }
 
     /// Handles a health check failure with detailed status code, description, and info.
@@ -650,7 +708,7 @@ impl ServerCheckState {
             // new one) goes down on its first failure -- but the failure is not counted
             // (`set_server_check_status` increments `failed_checks` only for `health > 0`),
             // which is why a fresh server's first failed check shows `chkdown=1, chkfail=0`.
-            if matches!(self.status, ServerStatus::Up | ServerStatus::Drain) {
+            if matches!(self.status, ServerStatus::Up | ServerStatus::Drain | ServerStatus::Nolb) {
                 self.status = ServerStatus::Down;
                 self.down_transitions += 1;
                 return Some(CheckEvent::WentDown);
@@ -668,7 +726,7 @@ impl ServerCheckState {
         self.health -= 1;
         if self.health < self.config.rise {
             self.health = 0;
-            if matches!(self.status, ServerStatus::Up | ServerStatus::Drain) {
+            if matches!(self.status, ServerStatus::Up | ServerStatus::Drain | ServerStatus::Nolb) {
                 self.status = ServerStatus::Down;
                 self.down_transitions += 1;
                 return Some(CheckEvent::WentDown);
@@ -762,7 +820,7 @@ impl ServerCheckState {
     #[must_use]
     pub fn log_line(&self, backend: &str, server: &str, event: CheckEvent) -> String {
         let verb = match event {
-            CheckEvent::Succeeded | CheckEvent::WentUp => "succeeded",
+            CheckEvent::Succeeded | CheckEvent::WentUp | CheckEvent::WentNolb => "succeeded",
             CheckEvent::Failed | CheckEvent::WentDown => "failed",
         };
         let (count, threshold) = if self.health >= self.config.rise {
@@ -916,6 +974,29 @@ impl HttpSendFormats {
     }
 }
 
+/// The compiled `set-var-fmt` log-formats of one resolved HTTP check, indexed by step
+/// index in `ResolvedHttpCheck::steps` (`None` for a step without one).
+#[derive(Debug, Clone)]
+pub struct SetVarFmtFormats {
+    steps: Vec<Option<LogFormat>>,
+}
+
+impl SetVarFmtFormats {
+    fn for_config(chk: &ResolvedHttpCheck) -> Self {
+        let reg = crate::engine::sample_registry();
+        let compile = |f: &str| LogFormat::compile(f, reg).ok();
+        let steps = chk
+            .steps
+            .iter()
+            .map(|step| match step {
+                ResolvedHttpStep::SetVarFmt { fmt, .. } => compile(fmt),
+                _ => None,
+            })
+            .collect();
+        SetVarFmtFormats { steps }
+    }
+}
+
 /// The compiled `on-success` / `on-error` log-formats of one `tcp-check expect` step.
 #[derive(Debug, Clone)]
 pub struct TcpExpectStepFormats {
@@ -958,6 +1039,7 @@ impl TcpExpectMsgFormats {
 pub struct CheckFormats {
     pub http_send: Option<HttpSendFormats>,
     pub tcp_expect: Option<TcpExpectMsgFormats>,
+    pub set_var_fmt: Option<SetVarFmtFormats>,
 }
 
 impl CheckFormats {
@@ -985,10 +1067,12 @@ impl CheckFormats {
             ResolvedCheckConfig::Http(chk) => CheckFormats {
                 http_send: Some(HttpSendFormats::for_config(chk)),
                 tcp_expect: None,
+                set_var_fmt: Some(SetVarFmtFormats::for_config(chk)),
             },
             ResolvedCheckConfig::TcpSteps(steps) => CheckFormats {
                 http_send: None,
                 tcp_expect: Some(TcpExpectMsgFormats::for_config(steps)),
+                set_var_fmt: None,
             },
             _ => return None,
         })
@@ -1147,11 +1231,13 @@ fn render_tcp_check_format<'a>(
     Some(scratch.as_str())
 }
 
-/// Evaluates one `set-var` / `unset-var` step on `vars`; a `set-var` sees `resp` when there is one.
+/// Evaluates one `set-var` / `unset-var` / `set-var-fmt` step on `vars`; a `set-var` /
+/// `set-var-fmt` sees `resp` when there is one.
 fn run_var_step(
     check: &ServerCheckState,
     proxies: &crate::table::Table,
     step: &ResolvedHttpStep,
+    step_idx: usize,
     vars: &mut alcyon_sample::VarStore,
     resp: Option<&HttpResp>,
 ) {
@@ -1166,6 +1252,20 @@ fn run_var_step(
         // An expression that gives no sample leaves the variable as it was.
         if let Some(v) = val {
             alcyon_sample::vars::set_in(vars, var_name, alcyon_sample::vars::In::Owned(v));
+        }
+    } else if let ResolvedHttpStep::SetVarFmt { var_name, .. } = step {
+        let fmt = check
+            .formats
+            .as_ref()
+            .and_then(|f| f.set_var_fmt.as_ref())
+            .and_then(|f| f.steps.get(step_idx))
+            .and_then(|s| s.as_ref());
+        if let Some(fmt) = fmt {
+            let mut scratch = String::new();
+            with_check_ctx(check, px, proxies, vars, resp, |data, ctx| {
+                fmt.render_value_into(&mut scratch, data, reg, ctx);
+            });
+            alcyon_sample::vars::set_in(vars, var_name, alcyon_sample::vars::In::Owned(alcyon_sample::Sample::Str(scratch)));
         }
     } else if let ResolvedHttpStep::UnsetVar { var_name } = step {
         vars.remove(var_name);
@@ -1888,6 +1988,9 @@ fn http_expect(rule: &ResolvedHttpExpectRule, resp: &HttpResp, last_read: bool, 
 /// `steps[0]` against `buf`. Returns `(verdict, consumed_steps, updated_vars)`.
 fn http_verdict_slice(
     check: &ServerCheckState,
+    // `steps` starts at `first`, the index of its first step in the check's whole list
+    // (the per-step compiled formats are indexed by that absolute index).
+    first: usize,
     steps: &[ResolvedHttpStep],
     buf: &[u8],
     last_read: bool,
@@ -1924,17 +2027,17 @@ fn http_verdict_slice(
         return (verdict, 0, None);
     }
 
-    let group_len = steps.iter().take_while(|s| matches!(s, ResolvedHttpStep::Expect(_) | ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. })).count();
+    let group_len = steps.iter().take_while(|s| matches!(s, ResolvedHttpStep::Expect(_) | ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. } | ResolvedHttpStep::SetVarFmt { .. })).count();
     let group = &steps[..group_len];
     let has_vars = group
         .iter()
-        .any(|s| matches!(s, ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. }));
+        .any(|s| matches!(s, ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. } | ResolvedHttpStep::SetVarFmt { .. }));
 
     let px = &proxies[check.proxy()];
     let reg = crate::engine::sample_registry();
     let mut local_vars = has_vars.then(|| check.run.vars.clone());
 
-    for step in group {
+    for (i, step) in group.iter().enumerate() {
         if let ResolvedHttpStep::Expect(e) = step {
             let vars_ref = local_vars.as_ref().unwrap_or(&check.run.vars);
             let render = |fmt: &str| {
@@ -1962,7 +2065,7 @@ fn http_verdict_slice(
                 }
             }
         } else if let Some(ref mut vars) = local_vars {
-            run_var_step(check, proxies, step, vars, Some(&resp));
+            run_var_step(check, proxies, step, first + i, vars, Some(&resp));
         }
     }
     // `HAProxy` reports a passed check through `tcpcheck_expect_onsuccess_message` on
@@ -2491,6 +2594,26 @@ fn fail_http_step(
     CheckStep { next: Some(next), event }
 }
 
+/// A `404` received by the HTTP check while `http-check disable-on-404` is set: the check is
+/// a conditional pass (`L7OKC`) that stops the server from new non-persistent traffic
+/// (`NOLB`) without marking it down. Mirrors `fail_http_step`, except it completes as a
+/// conditional success.
+fn conditional_success_http_step(
+    check: &mut ServerCheckState,
+    fdtab: &mut FdTab,
+    poller: &mut Poller,
+    now: Tick,
+    duration: u32,
+    status: Option<i16>,
+    info: Option<String>,
+) -> CheckStep {
+    cleanup_check_socket(check, fdtab, poller);
+    let event = check.on_conditional_success_full(duration, status, info);
+    let next = check.schedule_next(now);
+    check.next_check = next;
+    CheckStep { next: Some(next), event }
+}
+
 #[allow(clippy::too_many_lines)]
 fn progress_http_check(
     check: &mut ServerCheckState,
@@ -2545,7 +2668,11 @@ fn progress_http_check(
                 }
 
                 // New connect step (initial or mid-sequence): close any previous connection.
+                // The check's variables live on the ruleset, not the connection (`HAProxy`
+                // keeps them across a mid-check `connect`), so carry them over.
+                let saved_vars = std::mem::take(&mut check.run.vars);
                 cleanup_check_socket(check, fdtab, poller);
+                check.run.vars = saved_vars;
                 check.in_progress = true;
                 let timeout_ms = u32::try_from(check.config.timeout.as_millis()).unwrap_or(u32::MAX);
                 check.exp = now.add(timeout_ms);
@@ -2589,9 +2716,9 @@ fn progress_http_check(
                     }
                 }
             }
-            step @ (ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. }) => {
+            step @ (ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. } | ResolvedHttpStep::SetVarFmt { .. }) => {
                 let mut vars = std::mem::take(&mut check.run.vars);
-                run_var_step(check, proxies, step, &mut vars, None);
+                run_var_step(check, proxies, step, step_idx, &mut vars, None);
                 check.run.vars = vars;
                 step_idx += 1;
             }
@@ -2665,7 +2792,7 @@ fn progress_http_check(
                 let (verdict, consumed, updated_vars) = if broken && recv_buf.is_empty() {
                     (HttpVerdict::Fail { code: "SOCKERR", desc: "Socket error", status: None, info: None }, 0, None)
                 } else {
-                    http_verdict_slice(check, &chk.steps[step_idx..], &recv_buf, last_read, proxies)
+                    http_verdict_slice(check, step_idx, &chk.steps[step_idx..], &recv_buf, last_read, proxies)
                 };
                 check.run.recv_buf = recv_buf;
 
@@ -2689,6 +2816,14 @@ fn progress_http_check(
                     }
                     HttpVerdict::Fail { code, desc, status, info } => {
                         check.http_code = status;
+                        // `http-check disable-on-404`: a `404` is a conditional pass (`L7OKC`)
+                        // that stops the server from new non-persistent traffic (`NOLB`) instead
+                        // of failing it. A server that is already `DOWN` keeps failing its
+                        // checks (HAProxy only accepts `404` as "stopping" when the server is
+                        // not in `SRV_ST_STOPPED`), so its `404` is a normal failure here.
+                        if chk.disable_on_404 && status == Some(404) && check.status != ServerStatus::Down {
+                            return Ok(conditional_success_http_step(check, fdtab, poller, now, duration, status, info));
+                        }
                         return Ok(fail_http_step(check, fdtab, poller, now, duration, code, desc, status, info));
                     }
                 }
@@ -2828,7 +2963,11 @@ fn tcp_expect_head(steps: &[ResolvedTcpStep], idx: usize) -> usize {
     for j in (0..idx).rev() {
         match &steps[j] {
             ResolvedTcpStep::Expect { negate: true, .. } => head = j,
-            ResolvedTcpStep::Expect { .. } | ResolvedTcpStep::Comment(_) => {}
+            ResolvedTcpStep::Expect { .. }
+            | ResolvedTcpStep::Comment(_)
+            | ResolvedTcpStep::SetVar { .. }
+            | ResolvedTcpStep::SetVarFmt { .. }
+            | ResolvedTcpStep::UnsetVar { .. } => {}
             _ => break,
         }
     }
@@ -3054,7 +3193,12 @@ fn progress_tcp_check(
                 }
 
                 // If connecting a new connection mid-check:
+                // `HAProxy` keeps the preset variables across the connect (they live on the
+                // check's ruleset, not the connection), so carry them across the buffer
+                // release.
+                let saved_vars = std::mem::take(&mut check.run.vars);
                 cleanup_check_socket(check, fdtab, poller);
+                check.run.vars = saved_vars;
                 check.in_progress = true;
                 let timeout_ms =
                     u32::try_from(check.config.timeout.as_millis()).unwrap_or(u32::MAX);
@@ -3341,7 +3485,7 @@ fn progress_tcp_check(
                         check.run.scratch = scratch;
                         d
                     }
-                    _ => check_reply::tcp_expect(pattern, *min_recv, &recv_buf, last_read),
+                    p => check_reply::tcp_expect(p, *min_recv, &recv_buf, last_read),
                 };
                 if let Some(info) = lf_error {
                     cleanup_check_socket(check, fdtab, poller);
@@ -3412,6 +3556,37 @@ fn progress_tcp_check(
                     });
                 }
             }
+            ResolvedTcpStep::SetVar { var_name, expr } => {
+                if let Some(px) = proxies.get(check.proxy()) {
+                    let val = with_check_ctx(check, px, proxies, &check.run.vars, None, |_, ctx| {
+                        alcyon_sample::Expr::cached(expr)
+                            .ok()
+                            .and_then(|e| e.eval_sample(crate::engine::sample_registry(), ctx))
+                    });
+                    // An expression that gives no sample leaves the variable as it was.
+                    if let Some(v) = val {
+                        alcyon_sample::vars::set_in(&mut check.run.vars, var_name, alcyon_sample::vars::In::Owned(v));
+                    }
+                }
+                step_idx += 1;
+            }
+            ResolvedTcpStep::SetVarFmt { var_name, fmt } => {
+                if let Some(px) = proxies.get(check.proxy()) {
+                    if let Some(lf) = LogFormat::compile(fmt, crate::engine::sample_registry()).ok() {
+                        let mut rendered = String::new();
+                        with_check_ctx(check, px, proxies, &check.run.vars, None, |data, ctx| {
+                            lf.render_value_into(&mut rendered, data, crate::engine::sample_registry(), ctx);
+                        });
+                        let v = alcyon_sample::Sample::Str(rendered);
+                        alcyon_sample::vars::set_in(&mut check.run.vars, var_name, alcyon_sample::vars::In::Owned(v));
+                    }
+                }
+                step_idx += 1;
+            }
+            ResolvedTcpStep::UnsetVar { var_name } => {
+                check.run.vars.remove(var_name);
+                step_idx += 1;
+            }
             ResolvedTcpStep::Comment(_) => {
                 step_idx += 1;
             }
@@ -3431,7 +3606,15 @@ fn progress_tcp_check(
     let last = steps
         .iter()
         .rev()
-        .find(|s| !matches!(s, ResolvedTcpStep::Comment(_)))
+        .find(|s| {
+            !matches!(
+                s,
+                ResolvedTcpStep::Comment(_)
+                    | ResolvedTcpStep::SetVar { .. }
+                    | ResolvedTcpStep::SetVarFmt { .. }
+                    | ResolvedTcpStep::UnsetVar { .. }
+            )
+        })
         .expect("the parser always holds the implicit connect");
     let last_code = match last {
         ResolvedTcpStep::Expect { status_code: Some(e), .. } => tcp_status_code(check, proxies, e),
@@ -3581,6 +3764,7 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
         source,
         srv.as_ref().and_then(|s| s.cc_at(check.server())),
         srv.as_ref().and_then(|s| s.tcp_ut_at(check.server())),
+        srv.as_ref().and_then(|s| s.unix_path_at(check.server())),
     )?;
     if check.run.socks4.is_some() {
         immediate = false;
@@ -4883,6 +5067,71 @@ mod tests {
         assert_eq!([r("L7OKC"), r("L7OKCD")], [4; 2]);
     }
 
+    /// `on_conditional_success_full` (a `404` with `http-check disable-on-404`): the health
+    /// counter climbs the same way a full success does, and an `UP` server at the counter
+    /// moves to `NOLB`. The counter-climb branch is only hit when a server is below the full
+    /// counter and the fallthrough is only hit for a non-`UP` server -- neither is reached by
+    /// the integration tests (a server is always at full counter when a `404` stops it) --
+    /// so they are exercised here directly.
+    #[test]
+    fn conditional_success_climbs_the_counter_and_stops_an_up_server() {
+        // rise 1, fall 2 -> full counter 2. An `UP` server at health 1 climbs to 2 and goes NOLB.
+        let config = ServerCheckConfig {
+            rise: 1,
+            fall: 2,
+            ..ServerCheckConfig::default()
+        };
+        let mut state = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), config, Tick(0));
+        state.status = ServerStatus::Up;
+        state.health = 1;
+        assert_eq!(
+            state.on_conditional_success_full(5, Some(404), None),
+            Some(CheckEvent::WentNolb)
+        );
+        assert_eq!(state.status, ServerStatus::Nolb);
+        assert_eq!(state.health, 2);
+    }
+
+    #[test]
+    fn conditional_success_at_full_counter_stops_the_server() {
+        // An `UP` server already at the full counter: no climb, straight to NOLB.
+        let config = ServerCheckConfig {
+            rise: 1,
+            fall: 2,
+            ..ServerCheckConfig::default()
+        };
+        let mut state = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), config, Tick(0));
+        state.status = ServerStatus::Up;
+        state.health = 2;
+        assert_eq!(
+            state.on_conditional_success_full(5, Some(404), None),
+            Some(CheckEvent::WentNolb)
+        );
+        assert_eq!(state.status, ServerStatus::Nolb);
+    }
+
+    #[test]
+    fn conditional_success_reports_the_status_change_when_not_stopping() {
+        // A non-`UP` server at the counter is not stopped by a `404`; the status change is
+        // reported on the first pass and not on a repeat (no change).
+        let config = ServerCheckConfig {
+            rise: 1,
+            fall: 2,
+            ..ServerCheckConfig::default()
+        };
+        let mut state = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), config, Tick(0));
+        state.status = ServerStatus::Drain;
+        state.health = 2;
+        assert_eq!(
+            state.on_conditional_success_full(5, Some(404), None),
+            Some(CheckEvent::Succeeded)
+        );
+        assert_eq!(
+            state.on_conditional_success_full(5, Some(404), None),
+            None
+        );
+    }
+
     /// A named `ok-status`/`error-status`/`tout-status` reads its description from
     /// [`CHECK_STATUSES`], so the reason text a check logs for it is the table's, word for
     /// word.
@@ -5293,6 +5542,7 @@ mod tests {
                 body_lf: false,
             })],
             ok_status: None,
+            disable_on_404: false,
         }))));
         let mut fdtab = FdTab::with_capacity(16);
         let mut poller = Poller::new(4).unwrap();
@@ -5351,6 +5601,7 @@ mod tests {
                 }),
             ],
             ok_status: None,
+            disable_on_404: false,
         };
         let proxies = crate::table::Table::new(Vec::new());
         let mut payload = Vec::new();
@@ -5864,7 +6115,7 @@ impl std::fmt::Display for StatusWord<'_> {
             ServerStatus::Down if s.health > 0 => write!(f, "DOWN {health}/{rise}"),
             ServerStatus::Down => f.write_str("DOWN"),
             ServerStatus::Up if !s.enabled => f.write_str("no check"),
-            st @ (ServerStatus::Up | ServerStatus::Drain) if full => f.write_str(st.as_str()),
+            st @ (ServerStatus::Up | ServerStatus::Drain | ServerStatus::Nolb) if full => f.write_str(st.as_str()),
             st => write!(f, "{} {}/{fall}", st.as_str(), health - rise + 1),
         }
     }

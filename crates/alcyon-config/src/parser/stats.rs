@@ -96,7 +96,11 @@ pub(crate) fn parse_stats_directive(
             if stats.auth.get_or_insert_default().users.iter().any(|(u, _)| &**u == user) {
                 warn::push(kw.line, WarnStyle::Spaced, &format!("uri auth: ignoring duplicated user '{user}'."));
             } else {
-                stats.auth.get_or_insert_default().users.push((user.into(), pass.into()));
+                let auth = stats.auth.get_or_insert_default();
+                if auth.auth_line.is_none() {
+                    auth.auth_line = Some(Located::at(kw.line, ())?.line);
+                }
+                auth.users.push((user.into(), pass.into()));
             }
             Ok(())
         }
@@ -211,14 +215,14 @@ pub(crate) fn finish_stats_auth(
                 .collect(),
             ..Userlist::default()
         });
-        auth.http_req_rules.push(HttpReqRule {
+        let line = auth.auth_line.unwrap_or(std::num::NonZeroU32::MIN);
+        auth.http_req_rules.push(Located::new(line, HttpReqRule {
             action: HttpReqAction::Auth { realm: auth.realm.as_deref().map(str::to_string) },
             cond: Some(AclCondition {
                 is_if: false,
                 terms: vec![AclTerm { negated: false, name: format!("{{ http_auth({list}) }}") }],
             }),
-            line: 0,
-        });
+        }));
     }
     Ok(())
 }

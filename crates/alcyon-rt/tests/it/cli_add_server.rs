@@ -1414,3 +1414,37 @@ fn add_server_s5d_tcp_connect_port_and_tcp_check_send_proxy() {
     }
     assert!(saw_proxy.load(Ordering::Relaxed) >= 1, "TCP check-send-proxy must send PROXY TCP4 header");
 }
+
+/// A dynamic server cannot take a UNIX socket address yet: the dynamic path does not carry
+/// the path to the connect side, so `add server` refuses it instead of registering a
+/// server that would connect to its placeholder address (grading fix on C0312). `HAProxy`
+/// accepts it; this row is Alcyon-only until the dynamic path carries the path.
+#[test]
+fn add_server_unix_address_is_refused_until_the_dynamic_path_carries_it() {
+    if is_oracle() {
+        return;
+    }
+    let fe = common::reserve_addr();
+    let li = common::reserve_addr();
+    let (o1, _) = count_origin("O1\n");
+    let (o2, _) = count_origin("O2\n");
+    let (o3, _) = count_origin("O3\n");
+    let (_p, sock) = start(
+        "unixdyn",
+        &[
+            ("fe", &fe.to_string()),
+            ("li", &li.to_string()),
+            ("o1", &o1.to_string()),
+            ("o2", &o2.to_string()),
+            ("o3", &o3.to_string()),
+        ],
+    );
+    for addr in ["unix@/tmp/alcyon-no-such.sock", "/tmp/alcyon-no-such.sock"] {
+        let out = cli(&sock, &format!("add server be/u1 {addr}"));
+        assert!(
+            out.contains("UNIX socket address is not supported on a dynamic server"),
+            "add server with {addr}: {out:?}"
+        );
+        assert!(!cli(&sock, "show servers state be").contains(" u1 "), "u1 must not exist after {addr}");
+    }
+}

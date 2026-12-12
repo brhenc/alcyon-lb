@@ -52,3 +52,44 @@ fn a_backend_inherits_the_defaults_cookie_and_a_frontend_has_none() {
     assert_eq!(cfg.backends[1].cookie.as_ref().map(|c| (c.name.as_str(), c.rewrite)), Some(("O", true)));
     assert!(cfg.frontends[0].default_backend.is_some());
 }
+
+/// `cookie <name> insert dynamic` reads the `dynamic` option (`PR_CK_DYNAMIC`); the key is a
+/// backend directive (`dynamic-cookie-key`), not a cookie option.
+#[test]
+fn dynamic_is_read_and_the_key_is_a_backend_directive() {
+    let c = backend_cookie("cookie S insert dynamic");
+    assert!(c.dynamic);
+
+    let cfg = parse_str("backend b\n  cookie S insert dynamic\n  dynamic-cookie-key secret\n  server s 127.0.0.1:8001\n").expect("parse");
+    assert_eq!(cfg.backends[0].dynamic_cookie_key.as_deref(), Some("secret"));
+
+    // A frontend warns and ignores the key, like HAProxy does (`warnifnotcap`).
+    let cfg = parse_str("frontend f\n  bind 127.0.0.1:8080\n  dynamic-cookie-key secret\n").expect("parse");
+    assert_eq!(cfg.frontends[0].name, "f");
+    let w: Vec<(usize, &str)> = cfg.proxy_warnings.iter().map(|w| (w.line, w.text.as_str())).collect();
+    assert_eq!(w, [(3, "'dynamic-cookie-key' ignored because frontend 'f' has no backend capability.")]);
+
+    // A listen section keeps the key (both capabilities).
+    let cfg = parse_str("listen l\n  bind 127.0.0.1:8080\n  dynamic-cookie-key secret\n").expect("parse");
+    assert_eq!(cfg.listens[0].dynamic_cookie_key.as_deref(), Some("secret"));
+}
+
+#[test]
+fn dynamic_cookie_key_without_argument_is_refused() {
+    let e = match parse_str("backend b\n  dynamic-cookie-key\n") {
+        Err(e) => e.message,
+        Ok(_) => panic!("accepted"),
+    };
+    assert_eq!(e, "'dynamic-cookie-key' expects <secret_key> as argument.");
+}
+
+/// `dynamic-cookie-key` with no argument is a fatal error in a listen section and in a
+/// frontend (HAProxy parses it in both, warning on the frontend, and fails the load either way).
+#[test]
+fn dynamic_cookie_key_without_argument_is_fatal_in_listen_and_frontend() {
+    let err = parse_str("listen l\n  bind 127.0.0.1:19899\n  dynamic-cookie-key\n").unwrap_err();
+    assert!(err.to_string().contains("'dynamic-cookie-key' expects <secret_key> as argument."), "{err}");
+
+    let err = parse_str("frontend f\n  bind 127.0.0.1:19899\n  dynamic-cookie-key\n").unwrap_err();
+    assert!(err.to_string().contains("'dynamic-cookie-key' expects <secret_key> as argument."), "{err}");
+}

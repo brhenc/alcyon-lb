@@ -117,7 +117,15 @@ pub fn drive_until(engine: &mut alcyon_rt::engine::Engine, mut done: impl FnMut(
 /// Waits up to five seconds for something to accept connections on `addr`. The probe
 /// connection is closed without sending anything.
 pub fn wait_listening(addr: SocketAddr) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    wait_listening_for(addr, std::time::Duration::from_secs(5))
+}
+
+/// [`wait_listening`] with its own deadline, for a configuration that takes long to load: an
+/// 8 MiB `tcp-check send-lf` took 5.3 s to listen in a debug build on a slower host (12-12),
+/// past the 5 s that is enough for everything else. A configuration that is refused takes the
+/// whole deadline to fail, so keep it to tests that expect to listen.
+pub fn wait_listening_for(addr: SocketAddr, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
     while std::time::Instant::now() < deadline {
         if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok() {
             return true;
@@ -205,19 +213,6 @@ const SLOW_STOP_BACKLOG: &[&str] = &[
     "h3_mux_edges::retry_on_empty_response_serves_every_stream::relay",
     "h3_mux_edges::stop_sending_on_a_response_ends_its_server_connection::mux",
     "h3_mux_edges::stop_sending_on_a_response_ends_its_server_connection::relay",
-    "h3_mux_trailers::a_100_continue_is_an_interim_headers",
-    "h3_mux_trailers::an_early_hint_and_the_final_response_in_one_segment_are_both_forwarded",
-    "h3_mux_trailers::an_early_hint_is_an_interim_headers_before_the_final_response",
-    "h3_mux_trailers::a_te_other_than_trailers_is_a_message_error",
-    "h3_mux_trailers::a_trailer_section_that_arrives_in_two_reads_is_one_headers_frame",
-    "h3_mux_trailers::connect_is_a_rejected_request",
-    "h3_mux_trailers::connect_on_the_relay_is_a_400",
-    "h3_mux_trailers::drop_response_trailers_leaves_the_data_to_end_the_stream",
-    "h3_mux_trailers::extended_connect_is_a_message_error",
-    "h3_mux_trailers::request_trailers_reach_an_h1_server_as_chunked_trailers",
-    "h3_mux_trailers::response_trailers_are_a_headers_frame_after_the_data",
-    "h3_mux_trailers::response_trailers_from_an_h2_server_reach_the_h3_client",
-    "h3_mux_trailers::trailers_after_a_content_length_body_reach_the_h3_client",
     "h3_owner_close_counters::reject_releases_the_slot::mux",
     "h3_owner_close_counters::reject_releases_the_slot::relay",
     "h3_port_reuse::a_new_client_on_the_source_port_of_a_pinned_peer_is_served_by_the_stopping_process",

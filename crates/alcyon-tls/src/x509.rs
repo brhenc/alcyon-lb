@@ -12,6 +12,16 @@
 use crate::config::{Der, OID_SUBJECT_ALT_NAME};
 use std::fmt::Write as _;
 
+/// The serial number's content octets, with the sign padding removed (as OpenSSL's
+/// `c2i_ASN1_INTEGER` does): a leading `0x00` that only guards the sign is not part of the
+/// value.
+fn strip_sign_padding(serial: &[u8]) -> &[u8] {
+    match serial {
+        [0x00, rest @ ..] if !rest.is_empty() && rest[0] & 0x80 != 0 => rest,
+        _ => serial,
+    }
+}
+
 /// The parts of a certificate the `ssl_*_` fetches read. Everything borrows from the DER.
 #[derive(Debug, Clone, Copy)]
 pub struct Cert<'a> {
@@ -42,9 +52,9 @@ impl<'a> Cert<'a> {
         let first = tbs.tlv()?;
         let (version, serial) = if first.tag == 0xA0 {
             let v = Der::new(first.value).tlv()?;
-            (*v.value.last()?, tbs.tlv()?.value)
+            (*v.value.last()?, strip_sign_padding(tbs.tlv()?.value))
         } else {
-            (0, first.value)
+            (0, strip_sign_padding(first.value))
         };
         let sig = tbs.tlv()?;
         let sig_oid = Der::new(sig.value).tlv()?.value;
@@ -250,6 +260,72 @@ pub fn san_oneline(der: &[u8]) -> Option<String> {
                 }
             }
             i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// `ssl_sock_get_san`: the subjectAltName extension as a comma-space-separated string,
+/// matching OpenSSL's `X509V3_EXT_print` (`DNS:a, DNS:b, IP Address:127.0.0.1`). Every
+/// GeneralName type OpenSSL prints is shown: `dNSName` (`[2]`), `rfc822Name` (`[1]`),
+/// `uniformResourceIdentifier` (`[6]`) and `iPAddress` (`[7]`, 4-byte IPv4 or 16-byte IPv6).
+/// Entries of any other type are skipped. `None` when the certificate carries no SAN
+/// extension at all; an empty string when it carries one with no printable entries.
+#[must_use]
+pub fn san_full(der: &[u8]) -> Option<String> {
+    // Certificate ::= SEQUENCE { tbsCertificate, ... }
+    let mut cert = Der::new(der).child()?;
+    // TBSCertificate ::= SEQUENCE { ... [3] EXPLICIT extensions OPTIONAL }
+    let mut tbs = cert.child()?;
+    let mut extensions = None;
+    while !tbs.is_empty() {
+        let el = tbs.tlv()?;
+        if el.tag == 0xA3 {
+            extensions = Some(Der::new(el.value));
+            break;
+        }
+    }
+    let mut seq = extensions?.child()?; // Extensions ::= SEQUENCE OF Extension
+    let mut out = String::new();
+    let mut first = true;
+    while !seq.is_empty() {
+        // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN, extnValue OCTET STRING }
+        let Some(ext) = seq.tlv() else { break };
+        let mut ext = Der::new(ext.value);
+        let Some(oid) = ext.tlv() else { continue };
+        if oid.value != OID_SUBJECT_ALT_NAME {
+            continue;
+        }
+        // `critical` is optional and defaults to false, so take whichever comes next and
+        // step past it if it turns out to be the boolean.
+        let Some(mut next) = ext.tlv() else { continue };
+        if next.tag == 0x01 {
+            let Some(after) = ext.tlv() else { continue };
+            next = after;
+        }
+        if next.tag != 0x04 {
+            continue;
+        }
+        let mut names = Der::new(next.value).child()?; // SEQUENCE OF GeneralName
+        while !names.is_empty() {
+            let Some(gn) = names.tlv() else { break };
+            let text = match gn.tag {
+                0x82 => std::str::from_utf8(gn.value).ok().map(|n| format!("DNS:{n}")),
+                0x81 => std::str::from_utf8(gn.value).ok().map(|n| format!("email:{n}")),
+                0x86 => std::str::from_utf8(gn.value).ok().map(|n| format!("URI:{n}")),
+                0x87 => match gn.value.len() {
+                    4 => Some(format!("IP Address:{}", std::net::Ipv4Addr::new(gn.value[0], gn.value[1], gn.value[2], gn.value[3]))),
+                    16 => <[u8; 16]>::try_from(gn.value).ok().map(|a| format!("IP Address:{}", std::net::Ipv6Addr::from(a))),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(text) = text else { continue };
+            if !first {
+                out.push_str(", ");
+            }
+            out.push_str(&text);
+            first = false;
         }
     }
     Some(out)
@@ -860,6 +936,76 @@ mod tests {
         let exts = tlv(0x30, &bad);
         let der = cert_with_extensions(&exts);
         assert_eq!(san_oneline(&der), Some("".to_string()));
+    }
+
+    #[test]
+    fn san_full_formats_every_general_name_type() {
+        let san_oid: &[u8] = &[0x55, 0x1d, 0x11];
+        let mut gns = Vec::new();
+        gns.extend(tlv(0x82, b"localhost"));
+        gns.extend(tlv(0x81, b"user@example.com"));
+        gns.extend(tlv(0x86, b"https://example.com/a"));
+        gns.extend(tlv(0x87, &[127, 0, 0, 1]));
+        gns.extend(tlv(0x87, &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        let extn_value = tlv(0x04, &tlv(0x30, &gns));
+        let ext = tlv(0x30, &[tlv(0x06, san_oid), extn_value].concat());
+        let exts = tlv(0x30, &ext);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(
+            san_full(&der),
+            Some("DNS:localhost, email:user@example.com, URI:https://example.com/a, IP Address:127.0.0.1, IP Address:2001:db8::1".to_string())
+        );
+    }
+
+    #[test]
+    fn san_full_skips_unknown_general_name_types() {
+        let san_oid: &[u8] = &[0x55, 0x1d, 0x11];
+        let gns = [tlv(0x82, b"localhost"), tlv(0x80, b"other"), tlv(0x82, b"example.com")].concat();
+        let extn_value = tlv(0x04, &tlv(0x30, &gns));
+        let ext = tlv(0x30, &[tlv(0x06, san_oid), extn_value].concat());
+        let exts = tlv(0x30, &ext);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_full(&der), Some("DNS:localhost, DNS:example.com".to_string()));
+    }
+
+    #[test]
+    fn san_full_handles_a_critical_extension() {
+        let san_oid: &[u8] = &[0x55, 0x1d, 0x11];
+        let gns = tlv(0x82, b"localhost");
+        let extn_value = tlv(0x04, &tlv(0x30, &gns));
+        let critical = tlv(0x01, &[0x01]);
+        let ext = tlv(0x30, &[tlv(0x06, san_oid), critical, extn_value].concat());
+        let exts = tlv(0x30, &ext);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_full(&der), Some("DNS:localhost".to_string()));
+    }
+
+    #[test]
+    fn san_full_skips_a_non_octet_string_value() {
+        let san_oid: &[u8] = &[0x55, 0x1d, 0x11];
+        let bad = tlv(0x30, &[tlv(0x06, san_oid), tlv(0x30, b"xx")].concat());
+        let exts = tlv(0x30, &bad);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_full(&der), Some("".to_string()));
+    }
+
+    #[test]
+    fn san_full_skips_an_ip_address_of_an_unknown_length() {
+        let san_oid: &[u8] = &[0x55, 0x1d, 0x11];
+        let gns = [tlv(0x87, &[1, 2, 3, 4, 5]), tlv(0x82, b"localhost")].concat();
+        let extn_value = tlv(0x04, &tlv(0x30, &gns));
+        let ext = tlv(0x30, &[tlv(0x06, san_oid), extn_value].concat());
+        let exts = tlv(0x30, &ext);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_full(&der), Some("DNS:localhost".to_string()));
+    }
+
+    #[test]
+    fn san_full_without_a_san_extension_is_empty() {
+        let other = tlv(0x30, &[tlv(0x06, &[0x55, 0x1d, 0x0f]), tlv(0x04, b"xx")].concat());
+        let exts = tlv(0x30, &other);
+        let der = cert_with_extensions(&exts);
+        assert_eq!(san_full(&der), Some("".to_string()));
     }
 
     #[test]

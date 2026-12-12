@@ -7,7 +7,7 @@ use super::{
     parse_gpc_array_action, parse_sc_counter_action, parse_sc_counter_action_oracle, parse_u16,
     ConfigError, ErrorPageSource,
     AclCondition, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
-    HttpResRule, LogLevel, RedirectCookie, RedirectKind, RedirectRule, RetriesValue, Token,
+    HttpResRule, Located, LogLevel, RedirectCookie, RedirectKind, RedirectRule, RetriesValue, Token,
 };
 
 /// The single sample expression at `tokens[2]` and the optional condition after it, as
@@ -546,21 +546,31 @@ fn parse_wait_for_body(
     tokens: &[Token],
     side: &str,
     act_token: &Token,
-) -> Result<(u32, u32, Option<AclCondition>), ConfigError> {
+) -> Result<(u32, u32, bool, Option<AclCondition>), ConfigError> {
     let fail = |t: &Token, msg: String| ConfigError::new(t.line, t.col, msg);
     let mut time = None;
     let mut at_least = 0;
+    let mut no_fail = false;
     let mut i = 2;
-    while let Some(t) = tokens.get(i).filter(|t| matches!(t.text.as_str(), "time" | "at-least")) {
-        let Some(arg) = tokens.get(i + 1).filter(|a| !a.text.is_empty()) else {
-            return Err(fail(t, format!("missing argument for '{}'.", t.text)));
-        };
-        if t.text == "time" {
-            time = Some(parse_time_ms(&arg.text).map_err(|m| fail(arg, m))?);
-        } else {
-            at_least = parse_size_u32(&arg.text).map_err(|m| fail(arg, m))?;
+    while let Some(t) = tokens.get(i) {
+        match t.text.as_str() {
+            "time" | "at-least" => {
+                let Some(arg) = tokens.get(i + 1).filter(|a| !a.text.is_empty()) else {
+                    return Err(fail(t, format!("missing argument for '{}'.", t.text)));
+                };
+                if t.text == "time" {
+                    time = Some(parse_time_ms(&arg.text).map_err(|m| fail(arg, m))?);
+                } else {
+                    at_least = parse_size_u32(&arg.text).map_err(|m| fail(arg, m))?;
+                }
+                i += 2;
+            }
+            "no-fail" => {
+                no_fail = true;
+                i += 1;
+            }
+            _ => break,
         }
-        i += 2;
     }
     let Some(time) = time else {
         return Err(fail(act_token, format!("error detected while parsing '{side} wait-for-body' rule : expects time <time> [ at-least <bytes> ].")));
@@ -578,7 +588,7 @@ fn parse_wait_for_body(
             ));
         }
     };
-    Ok((time, at_least, cond))
+    Ok((time, at_least, no_fail, cond))
 }
 
 /// `parse_http_pause` (src/http_act.c): a time (ms by default), else a sample expression.
@@ -613,24 +623,20 @@ fn parse_pause(tokens: &[Token], side: &str, act_token: &Token) -> Result<(u32, 
 #[allow(clippy::too_many_lines)]
 /// Parses one rule and gives what it pushed the line it was written on.
 pub(crate) fn parse_http_req_rule(
-    rules: &mut Vec<HttpReqRule>,
+    rules: &mut Vec<Located<HttpReqRule>>,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let before = rules.len();
-    let res = parse_http_req_rule_at(rules, tokens, kw);
-    let line = u32::try_from(kw.line).unwrap_or(u32::MAX);
-    for r in rules.iter_mut().skip(before) {
-        r.line = line;
-    }
-    res
+    let rule = parse_http_req_rule_at(tokens, kw)?;
+    rules.push(Located::at(kw.line, rule)?);
+    Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_http_req_rule_at(
-    rules: &mut Vec<HttpReqRule>,
     tokens: &[Token],
     kw: &Token,
-) -> Result<(), ConfigError> {
+) -> Result<HttpReqRule, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
             kw.line,
@@ -669,37 +675,36 @@ fn parse_http_req_rule_at(
             None
         };
         let action = HttpReqAction::TrackSc { slot: num as u8, expr, table };
-        rules.push(HttpReqRule { action, cond, line: 0 });
+        return Ok(HttpReqRule { action, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc0", act_token)? {
         let cond = expect_cond_at(tokens, 2, act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::ScIncGpc0 { sc }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ScIncGpc0 { sc }, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc1", act_token)? {
         let cond = expect_cond_at(tokens, 2, act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::ScIncGpc1 { sc }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ScIncGpc1 { sc }, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-set-gpt0", act_token)? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-request", act_token)?;
         // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpReqRule { action: HttpReqAction::ScSetGpt0 { sc, expr }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ScSetGpt0 { sc, expr }, cond });
     } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-inc-gpc", act_token, "http-request")? {
         let cond = expect_cond_at(tokens, 2, act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::ScIncGpc { idx, sc }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ScIncGpc { idx, sc }, cond });
     } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-add-gpc", act_token, "http-request")? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-request", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpReqRule { action: HttpReqAction::ScAddGpc { idx, sc, expr }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ScAddGpc { idx, sc, expr }, cond });
     } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-set-gpt", act_token, "http-request")? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-request", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpReqRule { action: HttpReqAction::ScSetGpt { idx, sc, expr }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ScSetGpt { idx, sc, expr }, cond });
     } else if act_str == "return" {
         let (status, content_type, lf_string, error_page, cond) = parse_return_action("http-request", tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::Return { status, content_type, lf_string, error_page },
             cond,
-            line: 0,
         });
     } else if act_str == "deny" || act_str == "tarpit" {
         // `tarpit` takes the arguments of `deny`; its default status is 500, not 403.
@@ -750,14 +755,13 @@ fn parse_http_req_rule_at(
         } else {
             None
         };
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: if act_str == "tarpit" {
                 HttpReqAction::Tarpit { deny_status, content_type, lf_string, error_page }
             } else {
                 HttpReqAction::Deny { deny_status, content_type, lf_string, error_page }
             },
             cond,
-            line: 0,
         });
     } else if act_str == "use-service" {
         // `http_parse_use_service` (src/http_act.c) takes the name, then looks it up with
@@ -778,13 +782,12 @@ fn parse_http_req_rule_at(
             ));
         }
         let cond = expect_cond_at(tokens, 3, act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::UseServicePrometheus, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::UseServicePrometheus, cond });
     } else if act_str == "allow" {
         let cond = expect_cond_in("http-request", tokens, 2, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::Allow,
             cond,
-            line: 0,
         });
     } else if act_str == "set-header" || act_str == "add-header" {
         if tokens.len() < 4 {
@@ -802,7 +805,7 @@ fn parse_http_req_rule_at(
         } else {
             HttpReqAction::AddHeader { name, fmt }
         };
-        rules.push(HttpReqRule { action, cond, line: 0 });
+        return Ok(HttpReqRule { action, cond });
     } else if act_str == "early-hint" {
         if tokens.len() < 4 {
             return Err(ConfigError::new(
@@ -814,10 +817,9 @@ fn parse_http_req_rule_at(
         let name = tokens[2].text.clone();
         let fmt = tokens[3].text.clone();
         let cond = expect_cond_in("http-request", tokens, 4, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::EarlyHint { name, fmt },
             cond,
-            line: 0,
         });
     } else if act_str == "del-header" {
         if tokens.len() < 3 {
@@ -846,14 +848,13 @@ fn parse_http_req_rule_at(
             Some("str") | None => name,
             Some(m) => format!("\0m:{m}:{name}"),
         };
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::DelHeader { name: encoded_name },
             cond,
-            line: 0,
         });
     } else if matches!(act_str, "add-headers-bin" | "set-headers-bin" | "del-headers-bin") {
         let (op, expr, prefix, cond) = parse_headers_bin("http-request", tokens, act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::HeadersBin { op, expr, prefix }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::HeadersBin { op, expr, prefix }, cond });
     } else if act_str == "replace-header" {
         if tokens.len() < 5 {
             return Err(ConfigError::new(
@@ -869,10 +870,9 @@ fn parse_http_req_rule_at(
         let regex = tokens[3].text.clone();
         let repl = tokens[4].text.clone();
         let cond = expect_cond_in("http-request", tokens, 5, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::ReplaceHeader { name, regex, repl },
             cond,
-            line: 0,
         });
     } else if act_str == "replace-value" {
         if tokens.len() < 5 {
@@ -889,10 +889,9 @@ fn parse_http_req_rule_at(
         let regex = tokens[3].text.clone();
         let repl = tokens[4].text.clone();
         let cond = expect_cond_in("http-request", tokens, 5, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::ReplaceValue { name, regex, repl },
             cond,
-            line: 0,
         });
     } else if act_str == "set-path" {
         if tokens.len() < 3 {
@@ -904,14 +903,13 @@ fn parse_http_req_rule_at(
         }
         let fmt = tokens[2].text.clone();
         let cond = one_fmt_cond(tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetPath { fmt },
             cond,
-            line: 0,
         });
     } else if act_str == "replace-path" {
         let (regex, repl, cond) = parse_replace_uri(tokens, "replace-path")?;
-        rules.push(HttpReqRule { action: HttpReqAction::ReplacePath { regex, repl }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ReplacePath { regex, repl }, cond });
     } else if act_str == "set-pathq" {
         if tokens.len() < 3 {
             return Err(ConfigError::new(
@@ -922,17 +920,16 @@ fn parse_http_req_rule_at(
         }
         let fmt = tokens[2].text.clone();
         let cond = one_fmt_cond(tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetPathq { fmt },
             cond,
-            line: 0,
         });
     } else if act_str == "replace-pathq" {
         let (regex, repl, cond) = parse_replace_uri(tokens, "replace-pathq")?;
-        rules.push(HttpReqRule { action: HttpReqAction::ReplacePathq { regex, repl }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ReplacePathq { regex, repl }, cond });
     } else if act_str == "replace-uri" {
         let (regex, repl, cond) = parse_replace_uri(tokens, "replace-uri")?;
-        rules.push(HttpReqRule { action: HttpReqAction::ReplaceUri { regex, repl }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::ReplaceUri { regex, repl }, cond });
     } else if act_str == "set-query" {
         if tokens.len() < 3 {
             return Err(ConfigError::new(
@@ -943,10 +940,9 @@ fn parse_http_req_rule_at(
         }
         let fmt = tokens[2].text.clone();
         let cond = one_fmt_cond(tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetQuery { fmt },
             cond,
-            line: 0,
         });
     } else if act_str == "set-uri" {
         if tokens.len() < 3 {
@@ -958,10 +954,9 @@ fn parse_http_req_rule_at(
         }
         let fmt = tokens[2].text.clone();
         let cond = one_fmt_cond(tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetUri { fmt },
             cond,
-            line: 0,
         });
     } else if act_str == "set-method" {
         if tokens.len() < 3 {
@@ -973,65 +968,57 @@ fn parse_http_req_rule_at(
         }
         let fmt = tokens[2].text.clone();
         let cond = one_fmt_cond(tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetMethod { fmt },
             cond,
-            line: 0,
         });
     } else if act_str == "set-src" {
         // One sample expression (`parse_set_src_dst` takes `args[2]` only): a second word
         // that is not `if`/`unless` is refused, not joined into the expression.
         let (expr, cond) = one_arg_and_cond(tokens, "http-request", act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetSrc { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-dst" {
         // One sample expression (`parse_set_src_dst` takes `args[2]` only): a second word
         // that is not `if`/`unless` is refused, not joined into the expression.
         let (expr, cond) = one_arg_and_cond(tokens, "http-request", act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetDst { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-src-port" {
         let (expr, cond) = parse_one_expr_and_cond(tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetSrcPort { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-fc-tos" || act_str == "set-tos" {
         // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
         let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetFcTos { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-bc-tos" {
         let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetBcTos { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-fc-mark" || act_str == "set-mark" {
         // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
         let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetFcMark { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-bc-mark" {
         let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetBcMark { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-priority-class" || act_str == "set-priority-offset" {
         let (expr, cond) = parse_one_expr_and_cond(tokens, act_token)?;
@@ -1040,13 +1027,12 @@ fn parse_http_req_rule_at(
         } else {
             HttpReqAction::SetPriorityOffset { expr }
         };
-        rules.push(HttpReqRule { action, cond, line: 0 });
+        return Ok(HttpReqRule { action, cond });
     } else if act_str == "set-dst-port" {
         let (expr, cond) = parse_one_expr_and_cond(tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetDstPort { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-retries" {
         // `stream_parse_set_retries` (src/stream.c): an integer as `strtol(.., 0)` reads
@@ -1072,31 +1058,28 @@ fn parse_http_req_rule_at(
             None => RetriesValue::Expr(parse_one_expr_and_cond(tokens, act_token)?.0),
         };
         let cond = expect_cond_at(tokens, 3, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetRetries { value },
             cond,
-            line: 0,
         });
     } else if act_str == "redirect" {
         let (rule, cond) = parse_req_redirect(tokens)?;
-        rules.push(HttpReqRule { action: HttpReqAction::Redirect(rule), cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::Redirect(rule), cond });
     } else if act_str == "strict-mode" {
         let (on, cond) = strict_mode_arg("http-request", tokens, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::StrictMode { on },
             cond,
-            line: 0,
         });
     } else if act_str == "disable-l7-retry" {
         let cond = expect_cond_at(tokens, 2, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::DisableL7Retry,
             cond,
-            line: 0,
         });
     } else if act_str == "do-resolve" || act_str.starts_with("do-resolve(") {
         let (dr, cond) = super::resolvers::parse_do_resolve("http-request", tokens, 2)?;
-        rules.push(HttpReqRule { action: HttpReqAction::DoResolve(dr), cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::DoResolve(dr), cond });
     } else if act_str.starts_with("set-var(") || act_str.starts_with("set-var-fmt(") {
         let is_fmt = act_str.starts_with("set-var-fmt(");
         let var_name = act_token
@@ -1115,7 +1098,15 @@ fn parse_http_req_rule_at(
         } else {
             HttpReqAction::SetVar { var_name, expr }
         };
-        rules.push(HttpReqRule { action, cond, line: 0 });
+        return Ok(HttpReqRule { action, cond });
+    } else if act_str.starts_with("set-vars-from-map(") {
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act_token)?
+            .expect("set-vars-from-map action");
+        let cond = expect_cond_in("http-request", tokens, 2, act_token)?;
+        return Ok(HttpReqRule {
+            action: HttpReqAction::SetVarsFromMap { scope, file, type_ },
+            cond,
+        });
     } else if act_str.starts_with("unset-var(") {
         let var_name = act_token
             .text
@@ -1123,10 +1114,9 @@ fn parse_http_req_rule_at(
             .trim_end_matches(')')
             .to_string();
         let cond = expect_cond_in("http-request", tokens, 2, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::UnsetVar { var_name },
             cond,
-            line: 0,
         });
     } else if act_str == "normalize-uri" {
         // An experimental action: `HAProxy` refuses it before it reads an argument, unless a
@@ -1194,14 +1184,13 @@ fn parse_http_req_rule_at(
         } else {
             None
         };
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::NormalizeUri {
                 normalizer,
                 full,
                 strict,
             },
             cond,
-            line: 0,
         });
     } else if act_str == "set-timeout" {
         if tokens.len() < 4 {
@@ -1235,13 +1224,12 @@ fn parse_http_req_rule_at(
             ));
         }
         let cond = expect_cond_at(tokens, cond_at, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::SetTimeout {
                 timeout_type,
                 timeout_val,
             },
             cond,
-            line: 0,
         });
     } else if act_str == "auth" {
         // `parse_http_auth` (src/http_act.c): `auth [realm <realm>]`, then a condition.
@@ -1260,10 +1248,9 @@ fn parse_http_req_rule_at(
             (None, 2)
         };
         let cond = expect_cond_at(tokens, at, act_token)?;
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::Auth { realm },
             cond,
-            line: 0,
         });
     } else if act_str == "capture" {
         // `parse_http_req_capture`: `capture <sample> [ len <n> | id <idx> ]`, then nothing but
@@ -1306,25 +1293,24 @@ fn parse_http_req_rule_at(
                 ))
             }
         };
-        rules.push(HttpReqRule {
+        return Ok(HttpReqRule {
             action: HttpReqAction::Capture { expr: tokens[2].text.clone(), len, id },
             cond,
-            line: 0,
         });
     } else if act_str == "reject" {
         let cond = expect_cond_at(tokens, 2, act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::Reject, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::Reject, cond });
     } else if act_str == "silent-drop" {
         let ttl = parse_rst_ttl(tokens, 2)?;
         let cond = expect_cond_at(tokens, ttl.map_or(2, |t| t.1), act_token)?;
         let action = ttl.map_or(HttpReqAction::SilentDrop, |t| HttpReqAction::SilentDropTtl(t.0));
-        rules.push(HttpReqRule { action, cond, line: 0 });
+        return Ok(HttpReqRule { action, cond });
     } else if act_str == "wait-for-body" {
-        let (time, at_least, cond) = parse_wait_for_body(tokens, "http-request", act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::WaitForBody { time_ms: Some(time), at_least }, cond, line: 0 });
+        let (time, at_least, no_fail, cond) = parse_wait_for_body(tokens, "http-request", act_token)?;
+        return Ok(HttpReqRule { action: HttpReqAction::WaitForBody { time_ms: Some(time), at_least, no_fail }, cond });
     } else if act_str == "pause" {
         let (time_ms, expr, cond) = parse_pause(tokens, "http-request", act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::Pause { time_ms, expr }, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::Pause { time_ms, expr }, cond });
     } else if act_str.starts_with("add-acl(")
         || act_str.starts_with("del-acl(")
         || act_str.starts_with("set-map(")
@@ -1337,21 +1323,21 @@ fn parse_http_req_rule_at(
             Some("del-map") => HttpReqAction::DelMap { file, key },
             _ => HttpReqAction::SetMap { file, key, value: value.unwrap_or_default() },
         };
-        rules.push(HttpReqRule { action, cond, line: 0 });
+        return Ok(HttpReqRule { action, cond });
     } else if act_str == "do-log" {
         // HAProxy 3.1+: send the stream's line for the `http-req` step, no argument.
         let cond = expect_cond_in("http-request", tokens, 2, act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::DoLog, cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::DoLog, cond });
     } else if act_str == "set-log-level" {
         // `stream_parse_set_log_level` (src/stream.c): the stream's lines go out at the
         // named level, `silent` sends none of them.
         let (level, cond) = parse_set_log_level_arg("http-request", tokens, act_token, false)?;
-        rules.push(HttpReqRule { action: HttpReqAction::SetLogLevel(level), cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::SetLogLevel(level), cond });
     } else if act_str == "set-nice" {
         // `stream_parse_set_nice` (src/stream.c): the stream's task runs with the nice from
         // its next wakeup on.
         let (nice, cond) = parse_set_nice_arg("http-request", tokens, act_token)?;
-        rules.push(HttpReqRule { action: HttpReqAction::SetNice(nice), cond, line: 0 });
+        return Ok(HttpReqRule { action: HttpReqAction::SetNice(nice), cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,
@@ -1359,30 +1345,25 @@ fn parse_http_req_rule_at(
             format!("unknown http-request action <{act_str}>"),
         ));
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
 /// Parses one rule and gives what it pushed the line it was written on.
 pub(crate) fn parse_http_res_rule(
-    rules: &mut Vec<HttpResRule>,
+    rules: &mut Vec<Located<HttpResRule>>,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let before = rules.len();
-    let res = parse_http_res_rule_at(rules, tokens, kw);
-    let line = u32::try_from(kw.line).unwrap_or(u32::MAX);
-    for r in rules.iter_mut().skip(before) {
-        r.line = line;
-    }
-    res
+    let rule = parse_http_res_rule_at(tokens, kw)?;
+    rules.push(Located::at(kw.line, rule)?);
+    Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_http_res_rule_at(
-    rules: &mut Vec<HttpResRule>,
     tokens: &[Token],
     kw: &Token,
-) -> Result<(), ConfigError> {
+) -> Result<HttpResRule, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
             kw.line,
@@ -1410,7 +1391,7 @@ fn parse_http_res_rule_at(
         } else {
             HttpResAction::AddHeader { name, fmt }
         };
-        rules.push(HttpResRule { action, cond, line: 0 });
+        return Ok(HttpResRule { action, cond });
     } else if act_str == "del-header" {
         if tokens.len() < 3 {
             return Err(ConfigError::new(
@@ -1438,14 +1419,13 @@ fn parse_http_res_rule_at(
             Some("str") | None => name,
             Some(m) => format!("\0m:{m}:{name}"),
         };
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::DelHeader { name: encoded_name },
             cond,
-            line: 0,
         });
     } else if matches!(act_str, "add-headers-bin" | "set-headers-bin" | "del-headers-bin") {
         let (op, expr, prefix, cond) = parse_headers_bin("http-response", tokens, act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::SetHeader { name: op.encode_name(&prefix), fmt: expr }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::SetHeader { name: op.encode_name(&prefix), fmt: expr }, cond });
     } else if act_str == "set-status" {
         if tokens.len() < 3 {
             return Err(ConfigError::new(
@@ -1457,14 +1437,13 @@ fn parse_http_res_rule_at(
         let status = parse_u16(&tokens[2], "set-status")?;
         let reason = set_status_reason(tokens, "http-response")?;
         let cond = expect_cond_in("http-response", tokens, if reason.is_some() { 5 } else { 3 }, act_token)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetStatus { status, reason },
             cond,
-            line: 0,
         });
     } else if act_str == "capture" {
         let (expr, id, cond) = parse_res_capture(tokens, act_token, "http-response")?;
-        rules.push(HttpResRule { action: HttpResAction::Capture { expr, id }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::Capture { expr, id }, cond });
     } else if act_str == "replace-header" {
         if tokens.len() < 5 {
             return Err(ConfigError::new(
@@ -1480,13 +1459,12 @@ fn parse_http_res_rule_at(
         let regex = tokens[3].text.clone();
         let repl = tokens[4].text.clone();
         let cond = expect_cond_in("http-response", tokens, 5, act_token)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetHeader {
                 name: format!("\0replace-header:{name}"),
                 fmt: format!("{regex}\t{repl}"),
             },
             cond,
-            line: 0,
         });
     } else if act_str == "replace-value" {
         if tokens.len() < 5 {
@@ -1503,13 +1481,12 @@ fn parse_http_res_rule_at(
         let regex = tokens[3].text.clone();
         let repl = tokens[4].text.clone();
         let cond = expect_cond_in("http-response", tokens, 5, act_token)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetHeader {
                 name: format!("\0replace-value:{name}"),
                 fmt: format!("{regex}\t{repl}"),
             },
             cond,
-            line: 0,
         });
     } else if act_str.starts_with("set-var(") || act_str.starts_with("set-var-fmt(") {
         // `set-var-fmt` takes a log-format string, `set-var` a sample expression; they are
@@ -1524,13 +1501,20 @@ fn parse_http_res_rule_at(
             .to_string();
         super::check_set_var_conds(act_token, &var_name)?;
         let (expr, cond) = one_arg_and_cond(tokens, "http-response", act_token)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetHeader {
                 name: format!("\0{marker}:{var_name}"),
                 fmt: expr,
             },
             cond,
-            line: 0,
+        });
+    } else if act_str.starts_with("set-vars-from-map(") {
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act_token)?
+            .expect("set-vars-from-map action");
+        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
+        return Ok(HttpResRule {
+            action: HttpResAction::SetVarsFromMap { scope, file, type_ },
+            cond,
         });
     } else if act_str.starts_with("unset-var(") {
         let var_name = act_token
@@ -1539,37 +1523,34 @@ fn parse_http_res_rule_at(
             .trim_end_matches(')')
             .to_string();
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::DelHeader {
                 name: format!("\0unset-var:{var_name}"),
             },
             cond,
-            line: 0,
         });
     } else if act_str == "strict-mode" {
         let (on, cond) = strict_mode_arg("http-response", tokens, act_token)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetHeader {
                 name: "\0strict-mode".to_string(),
                 fmt: if on { "on".into() } else { "off".into() },
             },
             cond,
-            line: 0,
         });
     } else if act_str == "silent-drop" {
         let ttl = parse_rst_ttl(tokens, 2)?;
         let cond = expect_cond_in("http-response", tokens, ttl.map_or(2, |t| t.1), act_token)?;
         let action = ttl.map_or(HttpResAction::SilentDrop, |t| HttpResAction::SilentDropTtl(t.0));
-        rules.push(HttpResRule { action, cond, line: 0 });
+        return Ok(HttpResRule { action, cond });
     } else if act_str == "allow" {
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetHeader {
                 name: "\0allow".to_string(),
                 fmt: String::new(),
             },
             cond,
-            line: 0,
         });
     } else if act_str == "deny" {
         // `parse_http_deny` (`src/http_act.c`): with nothing, or only `deny_status <code>`,
@@ -1621,7 +1602,7 @@ fn parse_http_res_rule_at(
         } else {
             None
         };
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::Deny {
                 status: deny_status.unwrap_or(502),
                 content_type,
@@ -1629,45 +1610,42 @@ fn parse_http_res_rule_at(
                 error_page,
             },
             cond,
-            line: 0,
         });
     } else if act_str == "redirect" {
         let (action, cond) = parse_res_redirect(tokens)?;
-        rules.push(HttpResRule { action, cond, line: 0 });
+        return Ok(HttpResRule { action, cond });
     } else if act_str == "return" {
         let (status, content_type, lf_string, error_page, cond) = parse_return_action("http-response", tokens, act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::Return { status, content_type, lf_string, error_page }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::Return { status, content_type, lf_string, error_page }, cond });
     } else if act_str == "wait-for-body" {
-        let (time_ms, at_least, cond) = parse_wait_for_body(tokens, "http-response", act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::WaitForBody { time_ms, at_least }, cond, line: 0 });
+        let (time_ms, at_least, no_fail, cond) = parse_wait_for_body(tokens, "http-response", act_token)?;
+        return Ok(HttpResRule { action: HttpResAction::WaitForBody { time_ms, at_least, no_fail }, cond });
     } else if act_str == "pause" {
         let (time_ms, expr, cond) = parse_pause(tokens, "http-response", act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::Pause { time_ms, expr }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::Pause { time_ms, expr }, cond });
     } else if act_str == "do-log" {
         // HAProxy 3.1+: send the stream's line for the `http-res` step, no argument.
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::DoLog, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::DoLog, cond });
     } else if act_str == "set-log-level" {
         let (level, cond) = parse_set_log_level_arg("http-response", tokens, act_token, false)?;
-        rules.push(HttpResRule { action: HttpResAction::SetLogLevel(level), cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::SetLogLevel(level), cond });
     } else if act_str == "set-nice" {
         let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::SetNice(nice), cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::SetNice(nice), cond });
     } else if act_str == "set-fc-tos" || act_str == "set-tos" {
         // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
         let (expr, cond) = parse_tos_mark_arg("http-response", tokens, act_token, false)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetFcTos { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-fc-mark" || act_str == "set-mark" {
         // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
         let (expr, cond) = parse_tos_mark_arg("http-response", tokens, act_token, false)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetFcMark { expr },
             cond,
-            line: 0,
         });
     } else if act_str == "set-timeout" {
         // `parse_http_set_timeout` (src/http_act.c), shared with `http-request`. Which side
@@ -1701,13 +1679,12 @@ fn parse_http_res_rule_at(
             ));
         }
         let cond = expect_cond_in("http-response", tokens, cond_at, act_token)?;
-        rules.push(HttpResRule {
+        return Ok(HttpResRule {
             action: HttpResAction::SetTimeout {
                 timeout_type,
                 timeout_val,
             },
             cond,
-            line: 0,
         });
     } else if act_str.starts_with("track-sc") {
         // `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`: `HAProxy` registers
@@ -1737,31 +1714,31 @@ fn parse_http_res_rule_at(
             None
         };
         let action = HttpResAction::TrackSc { slot: sc, expr, table };
-        rules.push(HttpResRule { action, cond, line: 0 });
+        return Ok(HttpResRule { action, cond });
     } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-inc-gpc0", act_token)? {
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::ScIncGpc0 { sc }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::ScIncGpc0 { sc }, cond });
     } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-inc-gpc1", act_token)? {
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::ScIncGpc1 { sc }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::ScIncGpc1 { sc }, cond });
     } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-set-gpt0", act_token)? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
         // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpResRule { action: HttpResAction::ScSetGpt0 { sc, expr }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::ScSetGpt0 { sc, expr }, cond });
     } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-inc-gpc", act_token, "http-response")? {
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
-        rules.push(HttpResRule { action: HttpResAction::ScIncGpc { idx, sc }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::ScIncGpc { idx, sc }, cond });
     } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-add-gpc", act_token, "http-response")? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpResRule { action: HttpResAction::ScAddGpc { idx, sc, expr }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::ScAddGpc { idx, sc, expr }, cond });
     } else if let Some((idx, sc)) = http_gpc_action(act_str, "sc-set-gpt", act_token, "http-response")? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-response", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpResRule { action: HttpResAction::ScSetGpt { idx, sc, expr }, cond, line: 0 });
+        return Ok(HttpResRule { action: HttpResAction::ScSetGpt { idx, sc, expr }, cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,
@@ -1769,7 +1746,6 @@ fn parse_http_res_rule_at(
             format!("unknown http-response action <{act_str}>"),
         ));
     }
-    Ok(())
 }
 
 /// `http-request replace-path|replace-pathq|replace-uri <match-regex> <replace-format>
@@ -1993,12 +1969,21 @@ fn parse_res_redirect(tokens: &[Token]) -> Result<(HttpResAction, Option<AclCond
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn parse_http_after_res_rule(
-    rules: &mut Vec<HttpAfterResRule>,
+    rules: &mut Vec<Located<HttpAfterResRule>>,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
+    let rule = parse_http_after_res_rule_at(tokens, kw)?;
+    rules.push(Located::at(kw.line, rule)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_http_after_res_rule_at(
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<HttpAfterResRule, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
             kw.line,
@@ -2026,7 +2011,7 @@ pub(crate) fn parse_http_after_res_rule(
         } else {
             HttpAfterResAction::AddHeader { name, fmt }
         };
-        rules.push(HttpAfterResRule { action, cond });
+        return Ok(HttpAfterResRule { action, cond });
     } else if act_str == "del-header" {
         if tokens.len() < 3 {
             return Err(ConfigError::new(
@@ -2054,13 +2039,13 @@ pub(crate) fn parse_http_after_res_rule(
             Some("str") | None => name,
             Some(m) => format!("\0m:{m}:{name}"),
         };
-        rules.push(HttpAfterResRule {
+        return Ok(HttpAfterResRule {
             action: HttpAfterResAction::DelHeader { name: encoded_name },
             cond,
         });
     } else if matches!(act_str, "add-headers-bin" | "set-headers-bin" | "del-headers-bin") {
         let (op, expr, prefix, cond) = parse_headers_bin("http-after-response", tokens, act_token)?;
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::SetHeader { name: op.encode_name(&prefix), fmt: expr }, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::SetHeader { name: op.encode_name(&prefix), fmt: expr }, cond });
     } else if act_str == "set-status" {
         if tokens.len() < 3 {
             return Err(ConfigError::new(
@@ -2072,7 +2057,7 @@ pub(crate) fn parse_http_after_res_rule(
         let status = parse_u16(&tokens[2], "set-status")?;
         let reason = set_status_reason(tokens, "http-after-response")?;
         let cond = expect_cond_in("http-after-response", tokens, if reason.is_some() { 5 } else { 3 }, act_token)?;
-        rules.push(HttpAfterResRule {
+        return Ok(HttpAfterResRule {
             action: HttpAfterResAction::SetHeader {
                 name: "\0set-status".to_string(),
                 // Read back by `res_action` (`engine.rs`): `<code>` or `<code>\0<reason>`.
@@ -2098,7 +2083,7 @@ pub(crate) fn parse_http_after_res_rule(
         let regex = tokens[3].text.clone();
         let repl = tokens[4].text.clone();
         let cond = expect_cond_in("http-after-response", tokens, 5, act_token)?;
-        rules.push(HttpAfterResRule {
+        return Ok(HttpAfterResRule {
             action: HttpAfterResAction::SetHeader {
                 name: format!("\0replace-header:{name}"),
                 fmt: format!("{regex}\t{repl}"),
@@ -2120,7 +2105,7 @@ pub(crate) fn parse_http_after_res_rule(
         let regex = tokens[3].text.clone();
         let repl = tokens[4].text.clone();
         let cond = expect_cond_in("http-after-response", tokens, 5, act_token)?;
-        rules.push(HttpAfterResRule {
+        return Ok(HttpAfterResRule {
             action: HttpAfterResAction::SetHeader {
                 name: format!("\0replace-value:{name}"),
                 fmt: format!("{regex}\t{repl}"),
@@ -2140,7 +2125,7 @@ pub(crate) fn parse_http_after_res_rule(
             .to_string();
         super::check_set_var_conds(act_token, &var_name)?;
         let (expr, cond) = one_arg_and_cond(tokens, "http-after-response", act_token)?;
-        rules.push(HttpAfterResRule {
+        return Ok(HttpAfterResRule {
             action: HttpAfterResAction::SetHeader {
                 name: format!("\0{marker}:{var_name}"),
                 fmt: expr,
@@ -2154,7 +2139,7 @@ pub(crate) fn parse_http_after_res_rule(
             .trim_end_matches(')')
             .to_string();
         let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
-        rules.push(HttpAfterResRule {
+        return Ok(HttpAfterResRule {
             action: HttpAfterResAction::DelHeader {
                 name: format!("\0unset-var:{var_name}"),
             },
@@ -2162,7 +2147,7 @@ pub(crate) fn parse_http_after_res_rule(
         });
     } else if act_str == "strict-mode" {
         let (on, cond) = strict_mode_arg("http-after-response", tokens, act_token)?;
-        rules.push(HttpAfterResRule {
+        return Ok(HttpAfterResRule {
             action: HttpAfterResAction::SetHeader {
                 name: "\0strict-mode".to_string(),
                 fmt: if on { "on".into() } else { "off".into() },
@@ -2171,7 +2156,7 @@ pub(crate) fn parse_http_after_res_rule(
         });
     } else if act_str == "allow" {
         let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
-        rules.push(HttpAfterResRule {
+        return Ok(HttpAfterResRule {
             action: HttpAfterResAction::SetHeader {
                 name: "\0allow".to_string(),
                 fmt: String::new(),
@@ -2180,7 +2165,7 @@ pub(crate) fn parse_http_after_res_rule(
         });
     } else if act_str == "capture" {
         let (expr, id, cond) = parse_res_capture(tokens, act_token, "http-after-response")?;
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::Capture { expr, id }, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::Capture { expr, id }, cond });
     } else if act_str.starts_with("del-acl(")
         || act_str.starts_with("set-map(")
         || act_str.starts_with("del-map(")
@@ -2193,40 +2178,40 @@ pub(crate) fn parse_http_after_res_rule(
             Some("del-map") => HttpAfterResAction::DelMap { file, key },
             _ => HttpAfterResAction::SetMap { file, key, value: value.unwrap_or_default() },
         };
-        rules.push(HttpAfterResRule { action, cond });
+        return Ok(HttpAfterResRule { action, cond });
     } else if act_str == "do-log" {
         // HAProxy 3.1+: send the stream's line for the `http-after-res` step, no argument.
         let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::DoLog, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::DoLog, cond });
     } else if act_str == "set-log-level" {
         // `HAProxy` lists `set-log-level` for `http-after-response` (not `set-nice`, which
         // the fall-through below refuses).
         let (level, cond) = parse_set_log_level_arg("http-after-response", tokens, act_token, false)?;
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::SetLogLevel(level), cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::SetLogLevel(level), cond });
     } else if let Some(sc) = after_res_sc_counter(act_str, "sc-inc-gpc0", act_token)? {
         let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc0 { sc }, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc0 { sc }, cond });
     } else if let Some(sc) = after_res_sc_counter(act_str, "sc-inc-gpc1", act_token)? {
         let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc1 { sc }, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc1 { sc }, cond });
     } else if let Some(sc) = after_res_sc_counter(act_str, "sc-set-gpt0", act_token)? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
         // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt0 { sc, expr }, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt0 { sc, expr }, cond });
     } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-inc-gpc", act_token)? {
         let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc { idx, sc }, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::ScIncGpc { idx, sc }, cond });
     } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-add-gpc", act_token)? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScAddGpc { idx, sc, expr }, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::ScAddGpc { idx, sc, expr }, cond });
     } else if let Some((idx, sc)) = after_res_gpc_action(act_str, "sc-set-gpt", act_token)? {
         let (expr, cond) = sc_value_and_cond(tokens, "http-after-response", act_token)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt { idx, sc, expr }, cond });
+        return Ok(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt { idx, sc, expr }, cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,
@@ -2234,15 +2219,14 @@ pub(crate) fn parse_http_after_res_rule(
             format!("unknown http-after-response action <{act_str}>"),
         ));
     }
-    Ok(())
 }
 
 
 /// `cfg_parse_rule_set_timeout`: a `set-timeout` of the server side (`server`, `connect`,
 /// `queue`, `tunnel`) needs a proxy with a backend, one of the client side a proxy with a
 /// frontend. Run on the rule `parse_http_req_rule` has just added to `rules`.
-pub(crate) fn set_timeout_sides(rules: &[HttpReqRule], kw: &Token, name: &str, has_fe: bool, has_be: bool) -> Result<(), ConfigError> {
-    let Some(HttpReqRule { action: HttpReqAction::SetTimeout { timeout_type, .. }, .. }) = rules.last() else {
+pub(crate) fn set_timeout_sides(rules: &[Located<HttpReqRule>], kw: &Token, name: &str, has_fe: bool, has_be: bool) -> Result<(), ConfigError> {
+    let Some(HttpReqRule { action: HttpReqAction::SetTimeout { timeout_type, .. }, .. }) = rules.last().map(|r| &r.rule) else {
         return Ok(());
     };
     let missing = match timeout_type.as_str() {
@@ -2259,8 +2243,8 @@ pub(crate) fn set_timeout_sides(rules: &[HttpReqRule], kw: &Token, name: &str, h
 
 /// The same capability check for `http-response set-timeout` (`parse_http_set_timeout`
 /// serves both rule lists): a `client` needs a frontend, the rest a backend.
-pub(crate) fn set_timeout_sides_res(rules: &[HttpResRule], kw: &Token, name: &str, has_fe: bool, has_be: bool) -> Result<(), ConfigError> {
-    let Some(HttpResRule { action: HttpResAction::SetTimeout { timeout_type, .. }, .. }) = rules.last() else {
+pub(crate) fn set_timeout_sides_res(rules: &[Located<HttpResRule>], kw: &Token, name: &str, has_fe: bool, has_be: bool) -> Result<(), ConfigError> {
+    let Some(HttpResRule { action: HttpResAction::SetTimeout { timeout_type, .. }, .. }) = rules.last().map(|r| &r.rule) else {
         return Ok(());
     };
     let missing = match timeout_type.as_str() {

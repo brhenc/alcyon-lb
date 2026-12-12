@@ -6,12 +6,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use alcyon_config::ast::{BackendSection, Config, FrontendSection, HttpReqAction, HttpReqRule, Mode, Server};
+use alcyon_config::ast::{BackendSection, Config, FrontendSection, HttpReqAction, HttpReqRule, Located, Mode, Server};
 use alcyon_rt::engine::Engine;
 
 thread_local! {
@@ -228,11 +229,10 @@ fn main() {
     // that rule's per-request cost (T105).
     let mut http_req_rules = Vec::new();
     if std::env::var_os("ALLOCPROFILE_CAPTURE").is_some() {
-        http_req_rules.push(HttpReqRule {
+        http_req_rules.push(Located::new(NonZeroU32::MIN, HttpReqRule {
             action: HttpReqAction::Capture { expr: "req.hdr(host)".into(), len: Some(20), id: None },
             cond: None,
-            line: 0,
-        });
+        }));
     }
     let cfg = Config {
         frontends: vec![FrontendSection { name: "fe".into(), bind: Some(fa), mode: Mode::Http,

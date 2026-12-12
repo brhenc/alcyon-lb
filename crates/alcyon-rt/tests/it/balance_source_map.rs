@@ -58,11 +58,12 @@ fn from(src: &str, port: u16) -> char {
 fn from_v6_proxy(v6_src: &str, port: u16) -> char {
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    write!(
-        s,
+    // Send the PROXY header in one write: like HAProxy, alcyon refuses a truncated PROXY header
+    // if the first recv sees only the prefix before `{v6_src}` (write! splits across syscalls).
+    let req = format!(
         "PROXY TCP6 {v6_src} ::1 50000 80\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-    )
-    .expect("write");
+    );
+    s.write_all(req.as_bytes()).expect("write");
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
     if out.starts_with("HTTP/1.1 200") { out.chars().last().unwrap_or('x') } else { 'x' }

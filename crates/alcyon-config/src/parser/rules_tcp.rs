@@ -4,10 +4,20 @@
 use super::*;
 
 pub(crate) fn parse_tcp_req_connection(
-    rules: &mut Vec<TcpReqConnRule>,
+    rules: &mut Vec<Located<TcpReqConnRule>>,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
+    let rule = parse_tcp_req_connection_at(tokens, kw)?;
+    rules.push(Located::at(kw.line, rule)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_tcp_req_connection_at(
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<TcpReqConnRule, ConfigError> {
     if tokens.len() < 3 {
         return Err(ConfigError::new(
             kw.line,
@@ -16,6 +26,21 @@ pub(crate) fn parse_tcp_req_connection(
         ));
     }
     let act_tok = &tokens[2];
+    if let Some((var, cond)) = parse_tcp_var(tokens)? {
+        let action = match var {
+            TcpVarAction::Set { var_name, expr } => TcpReqConnAction::SetVar { var_name, expr },
+            TcpVarAction::SetFmt { var_name, fmt } => TcpReqConnAction::SetVarFmt { var_name, fmt },
+            TcpVarAction::Unset { var_name } => TcpReqConnAction::UnsetVar { var_name },
+            TcpVarAction::SetVarsFromMap { .. } => {
+                return Err(ConfigError::new(
+                    act_tok.line,
+                    act_tok.col,
+                    "'tcp-request connection set-vars-from-map' is not supported",
+                ))
+            }
+        };
+        return Ok(TcpReqConnRule { action, cond });
+    }
     match act_tok.text.as_str() {
         _ if act_tok.text.starts_with("track-sc") => {
             // `track-sc<n>`: any `n`, read as in `cfg_parse_track_sc_num`; the error puts the
@@ -33,43 +58,43 @@ pub(crate) fn parse_tcp_req_connection(
                 None => None,
             };
             let action = TcpReqConnAction::TrackSc { slot: num as u8, expr, table };
-            rules.push(TcpReqConnRule { action, cond });
+            return Ok(TcpReqConnRule { action, cond });
         }
         "silent-drop" => {
             let ttl = parse_rst_ttl(tokens, 3)?;
             let (_, cond) = parse_rule_condition(tokens, ttl.map_or(3, |t| t.1))?;
             let action = ttl.map_or(TcpReqConnAction::SilentDrop, |t| TcpReqConnAction::SilentDropTtl(t.0));
-            rules.push(TcpReqConnRule { action, cond });
+            return Ok(TcpReqConnRule { action, cond });
         }
         "reject" => {
             let (_, cond) = parse_rule_condition(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::Reject, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::Reject, cond });
         }
         "accept" => {
             let (_, cond) = parse_rule_condition(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::Accept, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::Accept, cond });
         }
         "set-src" => {
             let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::SetSrc { expr }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::SetSrc { expr }, cond });
         }
         "set-src-port" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "missing fetch method"));
                 }
-                rules.push(TcpReqConnRule { action: TcpReqConnAction::SetSrcPort { expr }, cond });
+                return Ok(TcpReqConnRule { action: TcpReqConnAction::SetSrcPort { expr }, cond });
             }
             "set-dst-port" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "missing fetch method"));
                 }
-                rules.push(TcpReqConnRule { action: TcpReqConnAction::SetDstPort { expr }, cond });
+                return Ok(TcpReqConnRule { action: TcpReqConnAction::SetDstPort { expr }, cond });
             }
             "set-dst" => {
             let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::SetDst { expr }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::SetDst { expr }, cond });
         }
         "set-fc-tos" | "set-tos" => {
             // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
@@ -81,7 +106,7 @@ pub(crate) fn parse_tcp_req_connection(
                     "expects an argument",
                 ));
             }
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::SetFcTos { expr }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::SetFcTos { expr }, cond });
         }
         "set-fc-mark" | "set-mark" => {
             // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
@@ -93,7 +118,7 @@ pub(crate) fn parse_tcp_req_connection(
                     "expects an argument",
                 ));
             }
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::SetFcMark { expr }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::SetFcMark { expr }, cond });
         }
         "expect-proxy" => {
             // HAProxy: only `layer4`, then `if`/`unless` or nothing.
@@ -106,7 +131,7 @@ pub(crate) fn parse_tcp_req_connection(
                 ));
             }
             let (_, cond) = parse_rule_condition(tokens, 4)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::ExpectProxy, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::ExpectProxy, cond });
         }
         "expect-netscaler-cip" => {
             // HAProxy: only `layer4`, then `if`/`unless` or nothing.
@@ -119,50 +144,50 @@ pub(crate) fn parse_tcp_req_connection(
                 ));
             }
             let (_, cond) = parse_rule_condition(tokens, 4)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::ExpectNetscalerCip, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::ExpectNetscalerCip, cond });
         }
         "do-log" => {
             // HAProxy 3.1+: send the stream's line for the `tcp-req-conn` step, no argument.
             let (_, cond) = parse_rule_condition(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::DoLog, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::DoLog, cond });
         }
         _ if act_tok.text.starts_with("sc-inc-gpc0") => {
             // `parse_sc_counter_action` only returns `None` when the prefix is missing; the
             // guard above implies it is present, so this is always `Some`.
             let sc = parse_sc_counter_action(act_tok.text.as_str(), "sc-inc-gpc0", act_tok)?.expect("guard");
             let (_, cond) = parse_rule_condition(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc0 { sc }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc0 { sc }, cond });
         }
         _ if act_tok.text.starts_with("sc-inc-gpc1") => {
             let sc = parse_sc_counter_action(act_tok.text.as_str(), "sc-inc-gpc1", act_tok)?.expect("guard");
             let (_, cond) = parse_rule_condition(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc1 { sc }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc1 { sc }, cond });
         }
         _ if act_tok.text.starts_with("sc-set-gpt0") => {
             let sc = parse_sc_counter_action(act_tok.text.as_str(), "sc-set-gpt0", act_tok)?.expect("guard");
             let (expr, cond) = sc_value_and_cond(tokens)?;
             // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
             let expr = if expr.is_empty() { "0".to_string() } else { expr };
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScSetGpt0 { sc, expr }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::ScSetGpt0 { sc, expr }, cond });
         }
         _ if act_tok.text.starts_with("sc-inc-gpc") => {
             let (idx, sc) = parse_gpc_array_action(act_tok.text.as_str(), "sc-inc-gpc", act_tok)?.expect("guard");
             let (_, cond) = parse_rule_condition(tokens, 3)?;
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc { idx, sc }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::ScIncGpc { idx, sc }, cond });
         }
         _ if act_tok.text.starts_with("sc-add-gpc") => {
             let (idx, sc) = parse_gpc_array_action(act_tok.text.as_str(), "sc-add-gpc", act_tok)?.expect("guard");
             let (expr, cond) = sc_value_and_cond(tokens)?;
             // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
             let expr = if expr.is_empty() { "0".to_string() } else { expr };
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScAddGpc { idx, sc, expr }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::ScAddGpc { idx, sc, expr }, cond });
         }
         _ if act_tok.text.starts_with("sc-set-gpt") => {
             let (idx, sc) = parse_gpc_array_action(act_tok.text.as_str(), "sc-set-gpt", act_tok)?.expect("guard");
             let (expr, cond) = sc_value_and_cond(tokens)?;
             // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
             let expr = if expr.is_empty() { "0".to_string() } else { expr };
-            rules.push(TcpReqConnRule { action: TcpReqConnAction::ScSetGpt { idx, sc, expr }, cond });
+            return Ok(TcpReqConnRule { action: TcpReqConnAction::ScSetGpt { idx, sc, expr }, cond });
         }
         other => {
             if other.starts_with("lua.") {
@@ -179,15 +204,24 @@ pub(crate) fn parse_tcp_req_connection(
             ));
         }
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_tcp_req_session(
-    rules: &mut Vec<TcpReqSessionRule>,
+    rules: &mut Vec<Located<TcpReqSessionRule>>,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
+    let rule = parse_tcp_req_session_at(tokens, kw)?;
+    rules.push(Located::at(kw.line, rule)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_tcp_req_session_at(
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<TcpReqSessionRule, ConfigError> {
     if tokens.len() < 3 {
         return Err(ConfigError::new(
             kw.line,
@@ -197,52 +231,40 @@ pub(crate) fn parse_tcp_req_session(
     }
     let act_tok = &tokens[2];
     let act_str = &act_tok.text;
-    if act_str.starts_with("set-var(") || act_str.starts_with("set-var-fmt(") {
-        let is_fmt = act_str.starts_with("set-var-fmt(");
-        let var_name = act_str
-            .trim_start_matches("set-var(")
-            .trim_start_matches("set-var-fmt(")
-            .trim_end_matches(')')
-            .to_string();
-        check_set_var_conds(&tokens[2], &var_name)?;
-        let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-        let action = if is_fmt {
-            TcpReqSessionAction::SetVarFmt { var_name, fmt: expr }
-        } else {
-            TcpReqSessionAction::SetVar { var_name, expr }
+    if let Some((var, cond)) = parse_tcp_var(tokens)? {
+        let action = match var {
+            TcpVarAction::Set { var_name, expr } => TcpReqSessionAction::SetVar { var_name, expr },
+            TcpVarAction::SetFmt { var_name, fmt } => TcpReqSessionAction::SetVarFmt { var_name, fmt },
+            TcpVarAction::Unset { var_name } => TcpReqSessionAction::UnsetVar { var_name },
+            TcpVarAction::SetVarsFromMap { scope, file, type_ } => {
+                TcpReqSessionAction::SetVarsFromMap { scope, file, type_ }
+            }
         };
-        rules.push(TcpReqSessionRule { action, cond });
-    } else if act_str.starts_with("unset-var(") {
-        let var_name = act_str
-            .trim_start_matches("unset-var(")
-            .trim_end_matches(')')
-            .to_string();
-        let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpReqSessionRule { action: TcpReqSessionAction::UnsetVar { var_name }, cond });
+        return Ok(TcpReqSessionRule { action, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc0", act_tok)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpReqSessionRule { action: TcpReqSessionAction::ScIncGpc0 { sc }, cond });
+        return Ok(TcpReqSessionRule { action: TcpReqSessionAction::ScIncGpc0 { sc }, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc1", act_tok)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpReqSessionRule { action: TcpReqSessionAction::ScIncGpc1 { sc }, cond });
+        return Ok(TcpReqSessionRule { action: TcpReqSessionAction::ScIncGpc1 { sc }, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-set-gpt0", act_tok)? {
         let (expr, cond) = sc_value_and_cond(tokens)?;
         // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(TcpReqSessionRule { action: TcpReqSessionAction::ScSetGpt0 { sc, expr }, cond });
+        return Ok(TcpReqSessionRule { action: TcpReqSessionAction::ScSetGpt0 { sc, expr }, cond });
     } else if let Some((idx, sc)) = parse_gpc_array_action(act_str, "sc-inc-gpc", act_tok)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpReqSessionRule { action: TcpReqSessionAction::ScIncGpc { idx, sc }, cond });
+        return Ok(TcpReqSessionRule { action: TcpReqSessionAction::ScIncGpc { idx, sc }, cond });
     } else if let Some((idx, sc)) = parse_gpc_array_action(act_str, "sc-add-gpc", act_tok)? {
         let (expr, cond) = sc_value_and_cond(tokens)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(TcpReqSessionRule { action: TcpReqSessionAction::ScAddGpc { idx, sc, expr }, cond });
+        return Ok(TcpReqSessionRule { action: TcpReqSessionAction::ScAddGpc { idx, sc, expr }, cond });
     } else if let Some((idx, sc)) = parse_gpc_array_action(act_str, "sc-set-gpt", act_tok)? {
         let (expr, cond) = sc_value_and_cond(tokens)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(TcpReqSessionRule { action: TcpReqSessionAction::ScSetGpt { idx, sc, expr }, cond });
+        return Ok(TcpReqSessionRule { action: TcpReqSessionAction::ScSetGpt { idx, sc, expr }, cond });
     } else {
         match act_str.as_str() {
             _ if act_str.starts_with("track-sc") => {
@@ -261,43 +283,43 @@ pub(crate) fn parse_tcp_req_session(
                     None => None,
                 };
                 let action = TcpReqSessionAction::TrackSc { slot: num as u8, expr, table };
-                rules.push(TcpReqSessionRule { action, cond });
+                return Ok(TcpReqSessionRule { action, cond });
             }
             "silent-drop" => {
                 let ttl = parse_rst_ttl(tokens, 3)?;
                 let (_, cond) = parse_rule_condition(tokens, ttl.map_or(3, |t| t.1))?;
                 let action = ttl.map_or(TcpReqSessionAction::SilentDrop, |t| TcpReqSessionAction::SilentDropTtl(t.0));
-                rules.push(TcpReqSessionRule { action, cond });
+                return Ok(TcpReqSessionRule { action, cond });
             }
             "reject" => {
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::Reject, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::Reject, cond });
             }
             "accept" => {
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::Accept, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::Accept, cond });
             }
             "set-src" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetSrc { expr }, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::SetSrc { expr }, cond });
             }
             "set-src-port" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "missing fetch method"));
                 }
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetSrcPort { expr }, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::SetSrcPort { expr }, cond });
             }
             "set-dst-port" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "missing fetch method"));
                 }
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetDstPort { expr }, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::SetDstPort { expr }, cond });
             }
             "set-dst" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetDst { expr }, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::SetDst { expr }, cond });
             }
             "set-fc-tos" | "set-tos" => {
                 // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
@@ -309,7 +331,7 @@ pub(crate) fn parse_tcp_req_session(
                         "expects an argument",
                     ));
                 }
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetFcTos { expr }, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::SetFcTos { expr }, cond });
             }
             "set-fc-mark" | "set-mark" => {
                 // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
@@ -321,7 +343,7 @@ pub(crate) fn parse_tcp_req_session(
                         "expects an argument",
                     ));
                 }
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::SetFcMark { expr }, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::SetFcMark { expr }, cond });
             }
             "expect-proxy" => {
                 return Err(ConfigError::new(
@@ -347,7 +369,7 @@ pub(crate) fn parse_tcp_req_session(
             "do-log" => {
                 // HAProxy 3.1+: send the stream's line for the `tcp-req-sess` step.
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
-                rules.push(TcpReqSessionRule { action: TcpReqSessionAction::DoLog, cond });
+                return Ok(TcpReqSessionRule { action: TcpReqSessionAction::DoLog, cond });
             }
             other => {
                 if other.starts_with("lua.") {
@@ -365,42 +387,53 @@ pub(crate) fn parse_tcp_req_session(
             }
         }
     }
-    Ok(())
 }
 
-pub(crate) fn parse_tcp_content_var(
-    tokens: &[Token],
-    act_str: &str,
-) -> Result<Option<TcpReqContentRule>, ConfigError> {
-    if act_str.starts_with("set-var(") || act_str.starts_with("set-var-fmt(") {
-        let is_fmt = act_str.starts_with("set-var-fmt(");
-        let var_name = act_str
-            .trim_start_matches("set-var(")
-            .trim_start_matches("set-var-fmt(")
-            .trim_end_matches(')')
-            .to_string();
-        check_set_var_conds(&tokens[2], &var_name)?;
+/// The variable actions every `tcp-request` rule set shares: `set-var(<name>[,<cond>...])
+/// <expr>`, `set-var-fmt(<name>[,<cond>...]) <fmt>` and `unset-var(<name>)`, each followed by
+/// an optional `if`/`unless` condition. `None` when the action (`tokens[2]`) is none of them.
+pub(crate) enum TcpVarAction {
+    Set { var_name: String, expr: String },
+    SetFmt { var_name: String, fmt: String },
+    Unset { var_name: String },
+    SetVarsFromMap { scope: String, file: String, type_: String },
+}
+
+pub(crate) fn parse_tcp_var(tokens: &[Token]) -> Result<Option<(TcpVarAction, Option<AclCondition>)>, ConfigError> {
+    let act = &tokens[2];
+    let spec = |prefix: &str| act.text.strip_prefix(prefix).map(|n| n.trim_end_matches(')').to_string());
+    if let Some(var_name) = spec("set-var(").or_else(|| spec("set-var-fmt(")) {
+        check_set_var_conds(act, &var_name)?;
         let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-        let action = if is_fmt {
-            TcpReqContentAction::SetVarFmt { var_name, fmt: expr }
+        let action = if act.text.starts_with("set-var-fmt(") {
+            TcpVarAction::SetFmt { var_name, fmt: expr }
         } else {
-            TcpReqContentAction::SetVar { var_name, expr }
+            TcpVarAction::Set { var_name, expr }
         };
-        Ok(Some(TcpReqContentRule { action, cond, line: 0 }))
-    } else if act_str.starts_with("unset-var(") {
-        let var_name = act_str
-            .trim_start_matches("unset-var(")
-            .trim_end_matches(')')
-            .to_string();
+        Ok(Some((action, cond)))
+    } else if let Some(var_name) = spec("unset-var(") {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        Ok(Some(TcpReqContentRule {
-            action: TcpReqContentAction::UnsetVar { var_name },
-            cond,
-            line: 0,
-        }))
+        Ok(Some((TcpVarAction::Unset { var_name }, cond)))
+    } else if let Some((scope, file, type_)) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act)? {
+        let (_, cond) = parse_rule_condition(tokens, 3)?;
+        Ok(Some((TcpVarAction::SetVarsFromMap { scope, file, type_ }, cond)))
     } else {
         Ok(None)
     }
+}
+
+pub(crate) fn parse_tcp_content_var(tokens: &[Token]) -> Result<Option<TcpReqContentRule>, ConfigError> {
+    Ok(parse_tcp_var(tokens)?.map(|(var, cond)| {
+        let action = match var {
+            TcpVarAction::Set { var_name, expr } => TcpReqContentAction::SetVar { var_name, expr },
+            TcpVarAction::SetFmt { var_name, fmt } => TcpReqContentAction::SetVarFmt { var_name, fmt },
+            TcpVarAction::Unset { var_name } => TcpReqContentAction::UnsetVar { var_name },
+            TcpVarAction::SetVarsFromMap { scope, file, type_ } => {
+                TcpReqContentAction::SetVarsFromMap { scope, file, type_ }
+            }
+        };
+        TcpReqContentRule { action, cond }
+    }))
 }
 
 pub(crate) fn parse_tcp_content_switch_mode(
@@ -417,7 +450,6 @@ pub(crate) fn parse_tcp_content_switch_mode(
     Ok(TcpReqContentRule {
         action: TcpReqContentAction::SwitchModeHttp { proto },
         cond,
-        line: 0,
     })
 }
 
@@ -427,30 +459,25 @@ pub(crate) fn parse_tcp_content_switch_mode(
 /// (`tcp_parse_tcp_rep`, `src/tcp_rules.c`).
 /// Parses one rule and gives what it pushed the line it was written on.
 pub(crate) fn parse_tcp_res_content(
-    rules: &mut Vec<TcpResContentRule>,
+    rules: &mut Vec<Located<TcpResContentRule>>,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let before = rules.len();
-    let res = parse_tcp_res_content_at(rules, tokens, kw);
-    let line = u32::try_from(kw.line).unwrap_or(u32::MAX);
-    for r in rules.iter_mut().skip(before) {
-        r.line = line;
-    }
-    res
+    let rule = parse_tcp_res_content_at(tokens, kw)?;
+    rules.push(Located::at(kw.line, rule)?);
+    Ok(())
 }
 
 fn parse_tcp_res_content_at(
-    rules: &mut Vec<TcpResContentRule>,
     tokens: &[Token],
     kw: &Token,
-) -> Result<(), ConfigError> {
+) -> Result<TcpResContentRule, ConfigError> {
     let at = tokens.get(2).unwrap_or(kw);
     let act = at.text.as_str();
     let name = act.split('(').next().unwrap_or(act);
     if matches!(
         name,
-        "send-spoe-group" | "set-nice" | "set-vars-from-map" | "set-bandwidth-limit"
+        "send-spoe-group" | "set-nice" | "set-bandwidth-limit"
     ) {
         return Err(ConfigError::new(at.line, at.col, format!("'tcp-response content {name}' is not implemented")));
     }
@@ -460,80 +487,74 @@ fn parse_tcp_res_content_at(
     // own words (`'tcp-response content close' only accepts 'if' or 'unless', ...`).
     if name == "close" {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpResContentRule { action: TcpResAction::Close, cond, line: 0 });
-        return Ok(());
+        return Ok(TcpResContentRule { action: TcpResAction::Close, cond });
     }
-    let mut parsed = Vec::new();
-    parse_tcp_req_content(&mut parsed, tokens, kw)?;
-    for TcpReqContentRule { action, cond, line } in parsed {
-        let action = match action {
-            TcpReqContentAction::Accept => TcpResAction::Accept,
-            TcpReqContentAction::Reject => TcpResAction::Reject,
-            TcpReqContentAction::SilentDrop => TcpResAction::SilentDrop,
-            TcpReqContentAction::SilentDropTtl(ttl) => TcpResAction::SilentDropTtl(ttl),
-            TcpReqContentAction::SetVar { var_name, expr } => TcpResAction::SetVar { var_name, expr },
-            TcpReqContentAction::SetVarFmt { var_name, fmt } => TcpResAction::SetVarFmt { var_name, fmt },
-            TcpReqContentAction::UnsetVar { var_name } => TcpResAction::UnsetVar { var_name },
-            TcpReqContentAction::SetLogLevel(level) => TcpResAction::SetLogLevel(level),
-            TcpReqContentAction::DoLog => TcpResAction::DoLog,
-            TcpReqContentAction::SetFcTos { expr } => TcpResAction::SetFcTos { expr },
-            TcpReqContentAction::SetFcMark { expr } => TcpResAction::SetFcMark { expr },
-            // The bc actions apply to the connection to the server; they make no sense on the
-            // response path, so they are refused (HAProxy refuses them here too).
-            TcpReqContentAction::SetBcTos { .. } => {
-                return Err(ConfigError::new(at.line, at.col, "'tcp-response content set-bc-tos' is not supported"))
-            }
-            TcpReqContentAction::SetBcMark { .. } => {
-                return Err(ConfigError::new(at.line, at.col, "'tcp-response content set-bc-mark' is not supported"))
-            }
-            // The stick-counter actions run on the response side too, on the tracked entries
-            // (`tcp-request content track-sc* src`), with the expression samples the response
-            // (`SMP_OPT_DIR_RES` in `action_set_gpt`, src/stick_table.c).
-            TcpReqContentAction::ScIncGpc0 { sc } => TcpResAction::ScIncGpc0 { sc },
-            TcpReqContentAction::ScIncGpc1 { sc } => TcpResAction::ScIncGpc1 { sc },
-            TcpReqContentAction::ScSetGpt0 { sc, expr } => TcpResAction::ScSetGpt0 { sc, expr },
-            TcpReqContentAction::ScIncGpc { idx, sc } => TcpResAction::ScIncGpc { idx, sc },
-            TcpReqContentAction::ScAddGpc { idx, sc, expr } => TcpResAction::ScAddGpc { idx, sc, expr },
-            TcpReqContentAction::ScSetGpt { idx, sc, expr } => TcpResAction::ScSetGpt { idx, sc, expr },
-            _ => {
-                return Err(ConfigError::new(
-                    at.line,
-                    at.col,
-                    format!(
-                        "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'close', \
-                         'set-var(*)', 'set-var-fmt(*)', 'unset-var(*)', 'sc-inc-gpc0(*)', \
-                         'sc-inc-gpc1(*)', 'sc-set-gpt0(*)', 'sc-inc-gpc(*)', 'sc-add-gpc(*)', \
-                         'sc-set-gpt(*)', 'set-log-level' or 'do-log' (got '{act}')"
-                    ),
-                ))
-            }
-        };
-        rules.push(TcpResContentRule { action, cond, line });
-    }
-    Ok(())
+    let TcpReqContentRule { action, cond } = parse_tcp_req_content_at(tokens, kw)?;
+    let action = match action {
+        TcpReqContentAction::Accept => TcpResAction::Accept,
+        TcpReqContentAction::Reject => TcpResAction::Reject,
+        TcpReqContentAction::SilentDrop => TcpResAction::SilentDrop,
+        TcpReqContentAction::SilentDropTtl(ttl) => TcpResAction::SilentDropTtl(ttl),
+        TcpReqContentAction::SetVar { var_name, expr } => TcpResAction::SetVar { var_name, expr },
+        TcpReqContentAction::SetVarFmt { var_name, fmt } => TcpResAction::SetVarFmt { var_name, fmt },
+        TcpReqContentAction::UnsetVar { var_name } => TcpResAction::UnsetVar { var_name },
+        TcpReqContentAction::SetVarsFromMap { scope, file, type_ } => {
+            TcpResAction::SetVarsFromMap { scope, file, type_ }
+        }
+        TcpReqContentAction::SetLogLevel(level) => TcpResAction::SetLogLevel(level),
+        TcpReqContentAction::DoLog => TcpResAction::DoLog,
+        TcpReqContentAction::SetFcTos { expr } => TcpResAction::SetFcTos { expr },
+        TcpReqContentAction::SetFcMark { expr } => TcpResAction::SetFcMark { expr },
+        // The bc actions apply to the connection to the server; they make no sense on the
+        // response path, so they are refused (HAProxy refuses them here too).
+        TcpReqContentAction::SetBcTos { .. } => {
+            return Err(ConfigError::new(at.line, at.col, "'tcp-response content set-bc-tos' is not supported"))
+        }
+        TcpReqContentAction::SetBcMark { .. } => {
+            return Err(ConfigError::new(at.line, at.col, "'tcp-response content set-bc-mark' is not supported"))
+        }
+        // The stick-counter actions run on the response side too, on the tracked entries
+        // (`tcp-request content track-sc* src`), with the expression samples the response
+        // (`SMP_OPT_DIR_RES` in `action_set_gpt`, src/stick_table.c).
+        TcpReqContentAction::ScIncGpc0 { sc } => TcpResAction::ScIncGpc0 { sc },
+        TcpReqContentAction::ScIncGpc1 { sc } => TcpResAction::ScIncGpc1 { sc },
+        TcpReqContentAction::ScSetGpt0 { sc, expr } => TcpResAction::ScSetGpt0 { sc, expr },
+        TcpReqContentAction::ScIncGpc { idx, sc } => TcpResAction::ScIncGpc { idx, sc },
+        TcpReqContentAction::ScAddGpc { idx, sc, expr } => TcpResAction::ScAddGpc { idx, sc, expr },
+        TcpReqContentAction::ScSetGpt { idx, sc, expr } => TcpResAction::ScSetGpt { idx, sc, expr },
+        _ => {
+            return Err(ConfigError::new(
+                at.line,
+                at.col,
+                format!(
+                    "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'close', \
+                     'set-var(*)', 'set-var-fmt(*)', 'unset-var(*)', 'sc-inc-gpc0(*)', \
+                     'sc-inc-gpc1(*)', 'sc-set-gpt0(*)', 'sc-inc-gpc(*)', 'sc-add-gpc(*)', \
+                     'sc-set-gpt(*)', 'set-log-level' or 'do-log' (got '{act}')"
+                ),
+            ))
+        }
+    };
+    Ok(TcpResContentRule { action, cond })
 }
 
 #[allow(clippy::too_many_lines)]
 /// Parses one rule and gives what it pushed the line it was written on.
 pub(crate) fn parse_tcp_req_content(
-    rules: &mut Vec<TcpReqContentRule>,
+    rules: &mut Vec<Located<TcpReqContentRule>>,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let before = rules.len();
-    let res = parse_tcp_req_content_at(rules, tokens, kw);
-    let line = u32::try_from(kw.line).unwrap_or(u32::MAX);
-    for r in rules.iter_mut().skip(before) {
-        r.line = line;
-    }
-    res
+    let rule = parse_tcp_req_content_at(tokens, kw)?;
+    rules.push(Located::at(kw.line, rule)?);
+    Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_tcp_req_content_at(
-    rules: &mut Vec<TcpReqContentRule>,
     tokens: &[Token],
     kw: &Token,
-) -> Result<(), ConfigError> {
+) -> Result<TcpReqContentRule, ConfigError> {
     if tokens.len() < 3 {
         return Err(ConfigError::new(
             kw.line,
@@ -545,33 +566,33 @@ fn parse_tcp_req_content_at(
     let act_str = &act_tok.text;
     if act_str == "do-resolve" || act_str.starts_with("do-resolve(") {
         let (dr, cond) = super::resolvers::parse_do_resolve("tcp-request content", tokens, 3)?;
-        rules.push(TcpReqContentRule { action: TcpReqContentAction::DoResolve(dr), cond, line: 0 });
-    } else if let Some(rule) = parse_tcp_content_var(tokens, act_str)? {
-        rules.push(rule);
+        return Ok(TcpReqContentRule { action: TcpReqContentAction::DoResolve(dr), cond });
+    } else if let Some(rule) = parse_tcp_content_var(tokens)? {
+        return Ok(rule);
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc0", act_tok)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpReqContentRule { action: TcpReqContentAction::ScIncGpc0 { sc }, cond, line: 0 });
+        return Ok(TcpReqContentRule { action: TcpReqContentAction::ScIncGpc0 { sc }, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc1", act_tok)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpReqContentRule { action: TcpReqContentAction::ScIncGpc1 { sc }, cond, line: 0 });
+        return Ok(TcpReqContentRule { action: TcpReqContentAction::ScIncGpc1 { sc }, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-set-gpt0", act_tok)? {
         let (expr, cond) = sc_value_and_cond(tokens)?;
         // No value is 0, as `HAProxy` reads it (`strtol` stops at the end of the line).
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(TcpReqContentRule { action: TcpReqContentAction::ScSetGpt0 { sc, expr }, cond, line: 0 });
+        return Ok(TcpReqContentRule { action: TcpReqContentAction::ScSetGpt0 { sc, expr }, cond });
     } else if let Some((idx, sc)) = parse_gpc_array_action(act_str, "sc-inc-gpc", act_tok)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
-        rules.push(TcpReqContentRule { action: TcpReqContentAction::ScIncGpc { idx, sc }, cond, line: 0 });
+        return Ok(TcpReqContentRule { action: TcpReqContentAction::ScIncGpc { idx, sc }, cond });
     } else if let Some((idx, sc)) = parse_gpc_array_action(act_str, "sc-add-gpc", act_tok)? {
         let (expr, cond) = sc_value_and_cond(tokens)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(TcpReqContentRule { action: TcpReqContentAction::ScAddGpc { idx, sc, expr }, cond, line: 0 });
+        return Ok(TcpReqContentRule { action: TcpReqContentAction::ScAddGpc { idx, sc, expr }, cond });
     } else if let Some((idx, sc)) = parse_gpc_array_action(act_str, "sc-set-gpt", act_tok)? {
         let (expr, cond) = sc_value_and_cond(tokens)?;
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
-        rules.push(TcpReqContentRule { action: TcpReqContentAction::ScSetGpt { idx, sc, expr }, cond, line: 0 });
+        return Ok(TcpReqContentRule { action: TcpReqContentAction::ScSetGpt { idx, sc, expr }, cond });
     } else if act_str.starts_with("lua.") {
         return Err(ConfigError::new(
             act_tok.line,
@@ -596,43 +617,43 @@ fn parse_tcp_req_content_at(
                     None => None,
                 };
                 let action = TcpReqContentAction::TrackSc { slot: num as u8, expr, table };
-                rules.push(TcpReqContentRule { action, cond, line: 0 });
+                return Ok(TcpReqContentRule { action, cond });
             }
             "silent-drop" => {
                 let ttl = parse_rst_ttl(tokens, 3)?;
                 let (_, cond) = parse_rule_condition(tokens, ttl.map_or(3, |t| t.1))?;
                 let action = ttl.map_or(TcpReqContentAction::SilentDrop, |t| TcpReqContentAction::SilentDropTtl(t.0));
-                rules.push(TcpReqContentRule { action, cond, line: 0 });
+                return Ok(TcpReqContentRule { action, cond });
             }
             "reject" => {
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::Reject, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::Reject, cond });
             }
             "accept" => {
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::Accept, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::Accept, cond });
             }
             "set-src" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetSrc { expr }, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetSrc { expr }, cond });
             }
             "set-src-port" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "missing fetch method"));
                 }
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetSrcPort { expr }, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetSrcPort { expr }, cond });
             }
             "set-dst-port" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "missing fetch method"));
                 }
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetDstPort { expr }, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetDstPort { expr }, cond });
             }
             "set-dst" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetDst { expr }, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetDst { expr }, cond });
             }
             "set-fc-tos" | "set-tos" => {
                 // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
@@ -640,7 +661,7 @@ fn parse_tcp_req_content_at(
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
                 }
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetFcTos { expr }, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetFcTos { expr }, cond });
             }
             "set-fc-mark" | "set-mark" => {
                 // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
@@ -648,21 +669,21 @@ fn parse_tcp_req_content_at(
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
                 }
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetFcMark { expr }, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetFcMark { expr }, cond });
             }
             "set-bc-tos" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
                 }
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetBcTos { expr }, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetBcTos { expr }, cond });
             }
             "set-bc-mark" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));
                 }
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetBcMark { expr }, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetBcMark { expr }, cond });
             }
             "capture" => {
                 // `tcp_parse_capture`: `capture <sample> len <n>`, the length is mandatory.
@@ -692,10 +713,10 @@ fn parse_tcp_req_content_at(
                 }
                 let (_, cond) = parse_rule_condition(tokens, next)?;
                 let action = TcpReqContentAction::Capture { expr: tokens[3].text.clone(), len, id: None };
-                rules.push(TcpReqContentRule { action, cond, line: 0 });
+                return Ok(TcpReqContentRule { action, cond });
             }
             "switch-mode" => {
-                rules.push(parse_tcp_content_switch_mode(tokens)?);
+                return Ok(parse_tcp_content_switch_mode(tokens)?);
             }
             "use-service" => {
                 return Err(ConfigError::new(
@@ -707,7 +728,7 @@ fn parse_tcp_req_content_at(
             "do-log" => {
                 // HAProxy 3.1+: send the stream's line for the `tcp-req-cont` step.
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::DoLog, cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::DoLog, cond });
             }
             "set-log-level" => {
                 // One argument, `silent` or a level name, then the condition.
@@ -717,7 +738,7 @@ fn parse_tcp_req_content_at(
                     "tcp-request content"
                 };
                 let (level, cond) = super::rules_http::parse_set_log_level_arg(side, tokens, act_tok, true)?;
-                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetLogLevel(level), cond, line: 0 });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetLogLevel(level), cond });
             }
             other => {
                 return Err(ConfigError::new(
@@ -728,7 +749,6 @@ fn parse_tcp_req_content_at(
             }
         }
     }
-    Ok(())
 }
 
 pub(crate) fn parse_listen_tcp_request(

@@ -41,8 +41,6 @@ struct Row {
 // the keyword had taken effect.
 const MSG_USER: &str = "'stats socket' : 'user' is not supported: Alcyon does not implement it, and would serve the socket without it.";
 const MSG_UID: &str = "'stats socket' : 'uid' is not supported: Alcyon does not implement it, and would serve the socket without it.";
-const MSG_MAXCONN: &str = "'stats socket' : 'maxconn' is not supported: Alcyon does not implement it, and would serve the socket without it.";
-const MSG_SEVERITY: &str = "'stats socket' : 'severity-output' is not supported: Alcyon does not implement it, and would serve the socket without it.";
 const MSG_TFO: &str = "'stats socket' : 'tfo' is not supported: Alcyon does not implement it, and would serve the socket without it.";
 const MSG_SSL: &str = "'stats socket' : 'ssl' is not supported: Alcyon does not implement it, and would serve the socket without it.";
 const MSG_PROCESS: &str = "'stats socket' : 'process' is not supported: Alcyon does not implement it, and would serve the socket without it.";
@@ -72,8 +70,9 @@ const ROWS: &[Row] = &[
     Row { line: "@@DIR@@/c.sock mode 0660 level admin expose-fd listeners", oracle: (true, ""), alcyon: (true, "") },
     Row { line: "@@DIR@@/c.sock user root", oracle: (true, ""), alcyon: (false, MSG_USER) },
     Row { line: "@@DIR@@/c.sock uid 0", oracle: (true, ""), alcyon: (false, MSG_UID) },
-    Row { line: "@@DIR@@/c.sock maxconn 5", oracle: (true, ""), alcyon: (false, MSG_MAXCONN) },
-    Row { line: "@@DIR@@/c.sock severity-output number", oracle: (true, ""), alcyon: (false, MSG_SEVERITY) },
+    Row { line: "@@DIR@@/c.sock maxconn 5", oracle: (true, ""), alcyon: (true, "") },
+    Row { line: "@@DIR@@/c.sock backlog 16", oracle: (true, ""), alcyon: (true, "") },
+    Row { line: "@@DIR@@/c.sock severity-output number", oracle: (true, ""), alcyon: (true, "") },
     Row { line: "@@DIR@@/c.sock tfo", oracle: (true, ""), alcyon: (false, MSG_TFO) },
     Row { line: "127.0.0.1:18450 ssl crt /nonexist.pem", oracle: (false, "unable to stat SSL certificate from file '/nonexist.pem' : No such file or directory"), alcyon: (false, MSG_SSL) },
     Row { line: "@@DIR@@/c.sock process 1", oracle: (false, "'stats socket' : ''process 1' on 'bind' lines is not supported anymore, please use 'thread' instead.'"), alcyon: (false, MSG_PROCESS) },

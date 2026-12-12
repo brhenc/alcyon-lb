@@ -17,6 +17,7 @@ pub mod aes;
 pub mod auth;
 pub mod capture_write;
 pub mod cast;
+pub mod curve;
 mod cookie_names;
 pub mod expr;
 pub mod fix;

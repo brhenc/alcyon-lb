@@ -203,6 +203,14 @@ impl CertResolver {
         // `resolve_domain` falls back to the default itself.
         hello.server_name().map_or_else(|| self.default_cert(), |name| self.resolve_domain(name.as_ref()))
     }
+
+    /// The configured path/name of the certificate a `ClientHello` gets: by its SNI, else the
+    /// default's. What `ssl_fc_crtname` reads.
+    #[must_use]
+    pub fn name_for(&self, hello: &ClientHello<'_>) -> Option<Arc<str>> {
+        // `path_for_domain` falls back to the default itself.
+        hello.server_name().map_or_else(|| self.default_path(), |name| self.path_for_domain(name.as_ref()))
+    }
 }
 
 impl ServerCredentialResolver for CertResolver {
@@ -436,12 +444,13 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
             _ => wrong_tag(file_path),
         })?;
         let creds = Arc::new(creds);
+        let path: Arc<str> = Arc::from(file_path.to_string_lossy().into_owned());
         if is_first {
-            resolver.set_default_cert(Arc::clone(&creds));
+            resolver.set_default_cert_with_path(Arc::clone(&creds), Some(Arc::clone(&path)));
             is_first = false;
         }
         for domain in cert_names(certs) {
-            resolver.add_cert(&domain, Arc::clone(&creds));
+            resolver.add_cert_with_path(&domain, Arc::clone(&creds), Some(Arc::clone(&path)));
         }
     }
     let resolver = Arc::new(resolver);

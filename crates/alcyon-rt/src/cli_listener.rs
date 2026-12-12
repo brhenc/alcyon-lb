@@ -109,7 +109,7 @@ impl CliListener {
     ///
     /// # Errors
     /// Socket creation, bind or listen failure.
-    pub fn bind_tcp(addr: SocketAddr) -> io::Result<Self> {
+    pub fn bind_tcp(addr: SocketAddr, backlog: i32) -> io::Result<Self> {
         use rustix::net::{AddressFamily, SocketFlags, SocketType};
         let fd: OwnedFd = if let Some(fd) = crate::handover::take_inherited(0, addr).pop() {
             fd
@@ -119,7 +119,7 @@ impl CliListener {
             rustix::net::sockopt::set_socket_reuseaddr(&fd, true)?;
             rustix::net::sockopt::set_socket_reuseport(&fd, true)?;
             rustix::net::bind(&fd, &addr)?;
-            rustix::net::listen(&fd, TCP_BACKLOG)?;
+            rustix::net::listen(&fd, backlog)?;
             fd
         };
         crate::handover::expose(addr, fd.as_fd())?;

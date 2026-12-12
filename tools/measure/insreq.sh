@@ -97,10 +97,10 @@ taskset -c "$CPU_B" "$BENCH" backend "$BE" >/dev/null 2>&1 & BEPID=$!
 # T639: wait for the backend's port the way the proxy's is waited for below, so a backend
 # that never listens fails here, not after the warm-up ab has waited forever.
 BEUP=0
-for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$BE") 2>/dev/null && { BEUP=1; break; }; sleep 0.1; done
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$BE") 2>/dev/null && { BEUP=1; break; }; kill -0 "$BEPID" 2>/dev/null || break; sleep 0.1; done
 [ "$BEUP" = 1 ] || { echo "insreq.sh: backend did not start: $BENCH" >&2; kill "$BEPID" 2>/dev/null; exit 1; }
 taskset -c "$CPU_P" "$BIN" -f "$CFG" > "$OUT/$LABEL.proxy.log" 2>&1 & P=$!
-for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$FE") 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$FE") 2>/dev/null && break; kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
 client() {
   case $CL in
     mb50) taskset -c "$CPU_C" "$BENCH" fixed 127.0.0.1:"$FE" 50 "$1" ;;

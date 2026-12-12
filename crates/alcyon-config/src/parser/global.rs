@@ -198,13 +198,16 @@ pub(crate) fn parse_global_directive(
                     return Ok(());
                 }
                 "calculate-max-counters" => {
-                    return if arg.eq_ignore_ascii_case("on") {
-                        Ok(()) // what HAProxy does without the line
-                    } else if arg.eq_ignore_ascii_case("off") {
-                        refuse("'stats calculate-max-counters off' is not supported by Alcyon".to_string())
-                    } else {
-                        refuse(format!("'calculate-max-counters' only supports 'on' and 'off', received '{arg}'"))
-                    };
+                    // `cli.c`: the `on` branch only returns 0 -- it does not clear the
+                    // flag, so `off` followed by `on` keeps the max counters off.
+                    if arg.eq_ignore_ascii_case("off") {
+                        global.stats_calculate_max_counters = false;
+                        return Ok(());
+                    }
+                    if arg.eq_ignore_ascii_case("on") {
+                        return Ok(());
+                    }
+                    return refuse(format!("'calculate-max-counters' only supports 'on' and 'off', received '{arg}'"));
                 }
                 "bind-process" => return refuse("'stats bind-process' is not supported anymore.".to_string()),
                 _ => {
@@ -310,6 +313,88 @@ pub(crate) fn parse_global_directive(
                             i += 1;
                             sock.expose_fd = true;
                         }
+                        // `bind_parse_severity_output` (src/cli.c): `none`, `number` or
+                        // `string`; anything else is refused, like the other keywords.
+                        "severity-output" => {
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''severity-output' : missing severity format'".to_string(),
+                                ));
+                            }
+                            let fmt = match word {
+                                "none" => crate::ast::SeverityOutput::None,
+                                "number" => crate::ast::SeverityOutput::Number,
+                                "string" => crate::ast::SeverityOutput::String,
+                                _ => {
+                                    return Err(ConfigError::new(
+                                        tokens[i].line,
+                                        tokens[i].col,
+                                        format!(
+                                            "'stats socket' : ''severity-output' only supports 'none', 'number', and 'string' (got '{word}')'"
+                                        ),
+                                    ));
+                                }
+                            };
+                            i += 1;
+                            sock.severity_output = fmt;
+                        }
+                        "maxconn" => {
+                            // `bind_parse_maxconn` (src/listener.c): `atol`, `val < 0` is
+                            // refused (`must be >= 0`); `0` is accepted (unlimited).
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''maxconn' : missing value'".to_string(),
+                                ));
+                            }
+                            // `atol`: a prefix of digits counts.
+                            let digits: String = word.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                            let val = digits.parse::<i64>().unwrap_or(0);
+                            if val < 0 {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    format!(
+                                        "'stats socket' : ''maxconn' : invalid value {}, must be >= 0'",
+                                        val
+                                    ),
+                                ));
+                            }
+                            i += 1;
+                            sock.maxconn = Some(u32::try_from(val).unwrap_or(u32::MAX));
+                        }
+                        "backlog" => {
+                            // `bind_parse_backlog` (src/listener.c): `atol`, `val < 0` is
+                            // refused (`must be > 0`; the check is `val < 0`, so 0 is accepted).
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''backlog' : missing value'".to_string(),
+                                ));
+                            }
+                            // `atol`: a prefix of digits counts.
+                            let digits: String = word.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                            let val = digits.parse::<i64>().unwrap_or(0);
+                            if val < 0 {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    format!(
+                                        "'stats socket' : ''backlog' : invalid value {}, must be > 0'",
+                                        val
+                                    ),
+                                ));
+                            }
+                            i += 1;
+                            sock.backlog = Some(u32::try_from(val).unwrap_or(u32::MAX));
+                        }
                         word => {
                             // A keyword `HAProxy` knows after `bind` that Alcyon does not
                             // implement on `stats socket`: refuse it, like
@@ -335,6 +420,9 @@ pub(crate) fn parse_global_directive(
                     global.stats_socket_mode = sock.mode;
                     global.stats_socket_level = sock.level;
                     global.stats_socket_expose_fd = sock.expose_fd;
+                    global.stats_socket_severity_output = sock.severity_output;
+                    global.stats_socket_maxconn = sock.maxconn;
+                    global.stats_socket_backlog = sock.backlog;
                     global.stats_socket_line = sock.line;
                 } else {
                     global.extra_stats_sockets.push(sock);

@@ -55,10 +55,22 @@ fn a_ring_refuses_what_haproxy_refuses() {
 
 #[test]
 fn a_ring_refuses_what_alcyon_does_not_do_rather_than_dropping_it() {
-    assert!(refused("ring r\n  backing-file /tmp/x\n").contains("backing-file"));
     assert!(refused("ring r\n  server s 127.0.0.1:1 check\n").contains("'check'"));
     assert!(refused("ring r\n  server s 127.0.0.1:1 ssl verify required\n").contains("verify"));
     assert!(refused("ring r\n  server s 127.0.0.1:1 log-proto bogus\n").contains("log-proto"));
+}
+
+#[test]
+fn a_ring_reads_its_backing_file() {
+    let cfg = parse_str("ring r\n  size 4096\n  backing-file /tmp/x.bin\n").expect("parses");
+    assert_eq!(cfg.rings[0].backing_file.as_deref(), Some("/tmp/x.bin"));
+    assert_eq!(cfg.rings[0].size, 4096);
+}
+
+#[test]
+fn a_ring_refuses_a_size_after_its_backing_file_and_a_second_backing_file() {
+    assert!(refused("ring r\n  backing-file /tmp/x.bin\n  size 4096\n").contains("cannot resize an already mapped file"));
+    assert!(refused("ring r\n  backing-file /tmp/x.bin\n  backing-file /tmp/y.bin\n").contains("'backing-file' already specified"));
 }
 
 #[test]
@@ -80,7 +92,7 @@ fn a_log_forward_section_reads_every_keyword() {
     assert_eq!(f.name, "f");
     assert_eq!(f.dgram_binds.len(), 1);
     assert!(matches!(&f.binds[0], LogForwardBind::Tcp(b) if b.addr.port() == 2514 && !b.ssl));
-    assert_eq!(f.binds[1], LogForwardBind::Unix { path: "/tmp/f.sock".into(), mode: Some(0o660) });
+    assert_eq!(f.binds[1], LogForwardBind::Unix { path: "/tmp/f.sock".into(), mode: Some(0o660), uid: None, gid: None });
     assert_eq!(f.logs.len(), 1);
     assert!(f.log_global && f.assume_ntf && f.dont_parse);
     assert_eq!((f.maxconn, f.timeout_client.map(|t| t.as_secs())), (20, Some(5)));
@@ -98,7 +110,7 @@ fn a_log_forward_refuses_what_haproxy_refuses_and_what_alcyon_lacks() {
     assert_eq!(refused("log-forward\n"), "missing name for log-forward section.");
     assert_eq!(refused("log-forward f\n  foo\n"), "unknown keyword 'foo' in log-forward section.");
     assert!(refused("log-forward f\nlog-forward f\n").contains("same name"));
-    assert!(refused("log-forward f\n  backlog 10\n").contains("backlog"));
+    assert_eq!(parse_str("log-forward f\n  backlog 10\n").expect("backlog parses").log_forwards[0].backlog, Some(10));
     assert!(refused("log-forward f\n  option host sideways\n").contains("option host"));
     assert!(refused("log-forward f\n  dgram-bind 127.0.0.1:1 interface lo\n").contains("interface"));
 }
@@ -146,5 +158,5 @@ fn every_malformed_log_forward_line_is_refused() {
         assert_eq!(cfg.log_forwards[0].host, want);
     }
     let cfg = parse_str("log-forward f\n  bind /tmp/f.sock\n").expect("a bare path is a UNIX socket");
-    assert_eq!(cfg.log_forwards[0].binds[0], LogForwardBind::Unix { path: "/tmp/f.sock".into(), mode: None });
+    assert_eq!(cfg.log_forwards[0].binds[0], LogForwardBind::Unix { path: "/tmp/f.sock".into(), mode: None, uid: None, gid: None });
 }

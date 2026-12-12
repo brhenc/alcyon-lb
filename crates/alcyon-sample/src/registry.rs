@@ -76,6 +76,34 @@ pub use crate::vars::{
 };
 pub use crate::vars::conds_hold as var_conds_hold;
 
+/// An RFC 9562 version 7 UUID (time-ordered), the same shape `HAProxy`'s
+/// `ha_generate_uuid_v7` (src/tools.c) writes: the millisecond timestamp in the first
+/// 48 bits, 12 random bits in the version group, and 62 random bits in the rest.
+fn generate_uuid_v7() -> String {
+    let time_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0) as u64;
+    let mut b = [0u8; 16];
+    let _ = getrandom::getrandom(&mut b);
+    let l = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let h = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let time_hi = (time_ms >> 16) as u32;
+    let time_lo = (time_ms & 0xFFFF) as u32;
+    let ver = ((l >> 16) & 0xFFF) as u32 | 0x7000;
+    let variant = (h & 0x3FFF) as u32 | 0x8000;
+    let low = h.rotate_left(50) & 0xFFFF_FFFF_FFFF;
+    format!("{time_hi:08x}-{time_lo:04x}-{ver:04x}-{variant:04x}-{low:012x}")
+}
+
+/// The process's `worker_id`: a UUIDv7 generated once when the process starts, identical
+/// across all requests handled by it.
+static WORKER_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn worker_id() -> &'static str {
+    WORKER_ID.get_or_init(generate_uuid_v7)
+}
+
 pub static SAMPLE_REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 
 #[must_use]
@@ -397,6 +425,9 @@ pub struct PhaseCtx<'a> {
     /// The stream's server connection was taken over from an earlier one (`SF_SRV_REUSED`);
     /// `None` where there is no stream. What `bc_reused` reads.
     pub bc_reused: Option<bool>,
+    /// The backend connection's request index (`bs.id`): the number of requests this
+    /// backend connection has already carried. `None` where there is no stream.
+    pub bs_id: Option<i64>,
     /// The stream's termination state as it stands: the cause and the phase (`%ts`), what
     /// `txn.sess_term_state` reads. `None` where there is no stream.
     pub term_state: Option<[u8; 2]>,
@@ -449,12 +480,30 @@ pub struct PhaseCtx<'a> {
     /// T326: the same for the server connection (`bc_http_major`); `None` where there is none
     /// yet or it is not HTTP.
     pub bc_http_major: Option<u8>,
+    /// T326: whether the frontend stream was aborted by an H2 `RST_STREAM` (`fs.aborted`):
+    /// `Some(true)` when the client reset the stream, `Some(false)` when it did not,
+    /// `None` where the stream has no H2 mux (TCP mode, HTTP/1).
+    pub fs_aborted: Option<bool>,
+    /// T326: the 32-bit H2 error code of that `RST_STREAM` (`fs.rst_code`): `Some(code)`
+    /// only when the stream was aborted with an error code, else `None`.
+    pub fs_rst_code: Option<u32>,
+    /// T326: whether the backend stream was aborted by an H2 `RST_STREAM` (`bs.aborted`).
+    pub bs_aborted: Option<bool>,
+    /// T326: the 32-bit H2 error code of that `RST_STREAM` (`bs.rst_code`).
+    pub bs_rst_code: Option<u32>,
     /// The client connection's TLS session, for `ssl_fc*` and `ssl_c_used`; the default
     /// (`used` false, nothing else) for a plaintext one.
     pub ssl_fc: SslFacts<'a>,
+    /// The configured path/name of the certificate the client connection presented
+    /// (`ssl_fc_crtname`); `None` for plaintext and for a bind with no `crt` path. Read
+    /// beside `ssl_fc`, not inside it, so the `SslFacts` copy stays as it was.
+    pub ssl_fc_crt_name: Option<&'a str>,
     /// The server connection's TLS session, for `ssl_bc*`; `None` where there is no TLS
     /// server connection (a plaintext one, or none yet).
     pub ssl_bc: Option<SslFacts<'a>>,
+    /// The backend server's leaf certificate DER (`ssl_s_*`), read from the transport's own
+    /// rustls state; `None` for plaintext or a peer that presented no certificate.
+    pub ssl_s_leaf: Option<&'a [u8]>,
     /// T569: the QUIC connection's acknowledgement counts, on an HTTP/3 stream; `None`
     /// elsewhere, and the `alcyon_fc_quic_ack_*` fetches then give no sample.
     pub quic_acks: Option<QuicAckFacts>,
@@ -468,6 +517,9 @@ pub struct PhaseCtx<'a> {
     /// Read-only view of the stream's front connection (`fc_nb_streams`,
     /// `fc_settings_streams_limit`, `fc_glitches`). `None` where no front connection is attached.
     pub fc: Option<&'a dyn FrontConnState>,
+    /// The frontend stream ID (`fs.id`): the H1 per-connection request counter (0, 1, ...)
+    /// or the H2 stream ID (1, 3, ...). `None` where the phase has no stream.
+    pub sid: Option<i64>,
     /// Counts the copies of the context ([`crate::work::Op::CtxClone`]).
     pub clones: crate::work::CloneCount,
     /// The stream's transaction id, the process stream counter as the stream took it (the
@@ -479,6 +531,10 @@ pub struct PhaseCtx<'a> {
     /// its own analyser, an `inspect-delay` data wait holds no rule, no stream filters
     /// exist), and the fetch then gives no sample.
     pub waiting_entity: Option<WaitEntity<'a>>,
+    /// `option http-use-proxy-header` (`TX_USE_PX_CONN`): the request's target is not
+    /// origin-form, so it is treated as a forward-proxy request; basic auth then reads
+    /// `Proxy-Authorization` instead of `Authorization`.
+    pub use_proxy_header: bool,
 }
 
 
@@ -522,6 +578,7 @@ impl PhaseCtx<'_> {
         tcp_info: None,
         bc_err: None,
         bc_reused: None,
+        bs_id: None,
         term_state: None,
         bc_dst: None,
         bc_src: None,
@@ -544,15 +601,23 @@ impl PhaseCtx<'_> {
         act_conn: 0,
         fc_http_major: None,
         bc_http_major: None,
+        fs_aborted: None,
+        fs_rst_code: None,
+        bs_aborted: None,
+        bs_rst_code: None,
         ssl_fc: SslFacts::NONE,
+        ssl_fc_crt_name: None,
         ssl_bc: None,
+        ssl_s_leaf: None,
         quic_acks: None,
         proxies: None,
         stick: None,
         fc: None,
+        sid: None,
         clones: crate::work::CloneCount,
         uniq_id: None,
         waiting_entity: None,
+        use_proxy_header: false,
     };
 }
 
@@ -590,6 +655,9 @@ pub trait LiveReq {
     fn saved_syn(&self) -> Option<&[u8]>;
     /// The client connection's TLS session.
     fn ssl_fc(&self) -> SslFacts<'_>;
+    /// The configured path/name of the certificate the client connection presented
+    /// (`ssl_fc_crtname`); `None` for plaintext.
+    fn ssl_fc_crt_name(&self) -> Option<&str>;
     /// The request head as HTX, as the rules before have edited it.
     fn htx_slice(&self) -> Option<HtxSliceRef<'_>>;
     /// The request URI kept apart from the HTX.
@@ -698,6 +766,16 @@ impl<'a> SampleContext<'a> {
         match self.live {
             Some(l) => l.ssl_fc(),
             None => self.phase.ssl_fc,
+        }
+    }
+
+    /// [`LiveReq::ssl_fc_crt_name`] from the live request, else [`PhaseCtx::ssl_fc_crt_name`].
+    #[inline]
+    #[must_use]
+    pub fn ssl_fc_crt_name(&self) -> Option<&'a str> {
+        match self.live {
+            Some(l) => l.ssl_fc_crt_name(),
+            None => self.phase.ssl_fc_crt_name,
         }
     }
 
@@ -845,6 +923,11 @@ pub struct SslFacts<'a> {
     pub cipher: Option<&'a str>,
     /// The negotiated protocol, `TLSv1.3` (`ssl_fc_protocol`).
     pub protocol: Option<&'a str>,
+    /// The TLS info this session negotiated, for `ssl_bc_curve` and
+    /// `ssl_bc_use_keysize`/`ssl_bc_alg_keysize`; `None` on a plaintext connection.
+    /// The two fetches read the negotiated group name and cipher key bits out of
+    /// it, so the plaintext path never carries them.
+    pub tls_info: Option<&'a alcyon_tls::RustlsTlsInfo>,
     /// The negotiated application protocol, `h2` (`ssl_fc_alpn`); none when not negotiated.
     pub alpn: Option<&'a [u8]>,
     /// The peer sent a certificate (`ssl_c_used`).
@@ -852,6 +935,9 @@ pub struct SslFacts<'a> {
     /// The DER of the certificate the client presented (`cert-cn` PROXY v2 sub-TLV, derived
     /// zero-copy); `None` when the client sent no certificate.
     pub client_cert: Option<&'a [u8]>,
+    /// The DER of the subject DN of the root CA the client certificate chain verified to
+    /// (`ssl_c_r_dn`); `None` when no client certificate was verified.
+    pub client_root_dn: Option<&'a [u8]>,
     /// Client certificate verification result (`ssl_c_verify`, OpenSSL `X509_V_ERR`, 0 = OK).
     pub c_verify: i32,
     /// First verification error on the client leaf certificate (`ssl_c_err`, 0 = OK).
@@ -874,9 +960,11 @@ impl SslFacts<'_> {
         sni: None,
         cipher: None,
         protocol: None,
+        tls_info: None,
         alpn: None,
         has_crt: false,
         client_cert: None,
+        client_root_dn: None,
         c_verify: 0,
         c_err: 0,
         c_ca_err: 0,
@@ -1139,6 +1227,20 @@ fn server_arg<'a>(ctx: &'a SampleContext, arg: &'a str) -> Option<(&'a str, &'a 
 /// The certificate this side presented, as DER and parsed (`ssl_f_*`).
 fn local_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x509::Cert<'a>)> {
     let der = ctx.ssl_fc().local_crt?;
+    Some((der, alcyon_tls::x509::Cert::parse(der)?))
+}
+
+/// The backend server's leaf certificate, as DER and parsed (`ssl_s_*`). Read from the live
+/// request's server transport, never from a copy.
+fn server_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x509::Cert<'a>)> {
+    let der = ctx.ssl_s_leaf?;
+    Some((der, alcyon_tls::x509::Cert::parse(der)?))
+}
+
+/// The certificate the client presented, as DER and parsed (`ssl_c_*`).
+/// The certificate the peer (the client) presented, as DER and parsed (`ssl_c_*`).
+fn client_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x509::Cert<'a>)> {
+    let der = ctx.ssl_fc().client_cert?;
     Some((der, alcyon_tls::x509::Cert::parse(der)?))
 }
 
@@ -2421,6 +2523,14 @@ impl Registry {
                     .map(|n| Sample::Sint(i64::try_from(n).unwrap_or(i64::MAX)))
             },
         });
+        // `smp_fetch_sid` (src/stconn.c): the frontend stream ID -- the H1 per-connection
+        // request counter (0, 1, ...) or the H2 stream ID (1, 3, ...). `None` where the
+        // phase has no stream.
+        self.register_fetch(FetchDesc {
+            name: "fs.id",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.sid.map(Sample::Sint),
+        });
         // T331: the backend connection (`SMP_USE_L4SRV`). Without one, none has a value;
         // `bc_reused` is 0 on any stream (`smp_fetch_reused`).
         self.register_fetch(FetchDesc {
@@ -2445,6 +2555,13 @@ impl Registry {
             name: "bc_reused",
             out_type: SampleType::Bool,
             func: |ctx, _args| ctx.bc_reused.map(Sample::Bool),
+        });
+        // `smp_fetch_sid` with the 'b' in the kw (`bs.id`): the backend connection's
+        // request index, `None` before the stream has a server connection.
+        self.register_fetch(FetchDesc {
+            name: "bs.id",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.bs_id.map(Sample::Sint),
         });
         self.register_fetch(FetchDesc {
             name: "bc_dst",
@@ -2609,6 +2726,32 @@ impl Registry {
             name: "bc_http_major",
             out_type: SampleType::Sint,
             func: |ctx, _args| ctx.bc_http_major.map(|m| Sample::Sint(i64::from(m))),
+        });
+
+        // `smp_fetch_strm_aborted` / `smp_fetch_strm_rst_code` (`src/stconn.c`): whether the
+        // frontend or backend stream was aborted by an H2 `RST_STREAM` (`fs.aborted`,
+        // `bs.aborted`), and the 32-bit error code of that `RST_STREAM` (`fs.rst_code`,
+        // `bs.rst_code`): only when the stream was aborted with an error code, otherwise no
+        // sample.
+        self.register_fetch(FetchDesc {
+            name: "fs.aborted",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| Some(Sample::Sint(i64::from(ctx.fs_aborted.unwrap_or(false) as u8))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "bs.aborted",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| Some(Sample::Sint(i64::from(ctx.bs_aborted.unwrap_or(false) as u8))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "fs.rst_code",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.fs_rst_code.map(|c| Sample::Sint(i64::from(c))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "bs.rst_code",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.bs_rst_code.map(|c| Sample::Sint(i64::from(c))),
         });
 
         // `smp_fetch_bc_nb_streams` (src/connection.c): the stream's server connection
@@ -2956,8 +3099,9 @@ impl Registry {
             name: "http_auth_bearer",
             out_type: SampleType::Str,
             func: |ctx, args| {
-                let name = args.first().map_or("authorization", String::as_str);
-                let name = if name.is_empty() { "authorization" } else { name };
+                let default_hdr = if ctx.phase.use_proxy_header { "proxy-authorization" } else { "authorization" };
+                let name = args.first().map_or(default_hdr, String::as_str);
+                let name = if name.is_empty() { default_hdr } else { name };
                 let hdrs = get_all_req_headers(ctx, name);
                 let value = hdrs.first()?;
                 let (scheme, rest) = value.split_at_checked(6)?;
@@ -4212,6 +4356,11 @@ impl Registry {
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().used)),
         });
         self.register_fetch(FetchDesc {
+            name: "ssl_fc_crtname",
+            out_type: SampleType::Str,
+            func: |ctx, _args| ctx.ssl_fc_crt_name().map(|v| Sample::Str(v.to_string())),
+        });
+        self.register_fetch(FetchDesc {
             name: "ssl_fc_sni",
             out_type: SampleType::Str,
             func: |ctx, _args| ctx.ssl_fc().sni.map(|v| Sample::Str(v.to_string())),
@@ -4380,10 +4529,50 @@ impl Registry {
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().used && ctx.ssl_fc().resumed)),
         });
+        // `ssl_fc_has_crt`: no SSL context (plaintext) is no sample, as `HAProxy`'s
+        // `smp_fetch_ssl_fc_has_crt` returns 0; otherwise the client certificate was verified.
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_has_crt",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| {
+                let ssl = ctx.ssl_fc();
+                ssl.used.then(|| Sample::Bool(ssl.has_crt))
+            },
+        });
+        // `ssl_fc_has_sni`: `HAProxy` always answers, `0` on a plaintext connection.
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_has_sni",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().sni.is_some())),
+        });
+        // `ssl_fc_has_early`: no 0-RTT in Alcyon/rustls, so a TLS connection reports `0`;
+        // a plaintext one yields no sample (`ssl_fc`'s `used` is the TLS test).
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_has_early",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| ctx.ssl_fc().used.then_some(Sample::Bool(false)),
+        });
         self.register_fetch(FetchDesc {
             name: "ssl_c_used",
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().has_crt)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_san",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let der = ctx.ssl_fc().client_cert?;
+                alcyon_tls::x509::san_full(der).map(Sample::Str)
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_r_dn",
+            out_type: SampleType::Str,
+            func: |ctx, args| {
+                let ssl = ctx.ssl_fc();
+                let der = ssl.client_root_dn?;
+                dn_sample(der, args)
+            },
         });
         // T398: `ssl_f_*`, the certificate the frontend presented (`SSL_get_certificate`):
         // `SslFacts::local_crt`, set from the resolver's answer to the ClientHello. No sample on a
@@ -4434,6 +4623,55 @@ impl Registry {
             out_type: SampleType::Str,
             func: |ctx, _args| local_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::key_alg_name(c.key_oid).to_string())),
         });
+        // T398: `ssl_c_*`, the certificate the client presented (`SSL_get_peer_certificate`):
+        // `SslFacts::client_cert`, derived zero-copy from the resolver's answer to the
+        // ClientHello. No sample when the client presented no certificate.
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_der",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| client_cert(ctx).map(|(der, _)| Sample::Bin(der.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_sha1",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| client_cert(ctx).map(|(der, _)| Sample::Bin(sha1_digest(der).to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_serial",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| client_cert(ctx).map(|(_, c)| Sample::Bin(c.serial.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_version",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| client_cert(ctx).map(|(_, c)| Sample::Sint(i64::from(c.version) + 1)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_notafter",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let (_, c) = client_cert(ctx)?;
+                alcyon_tls::x509::time_text(c.not_after).map(|t| Sample::Str(String::from_utf8_lossy(t).into_owned()))
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_notbefore",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let (_, c) = client_cert(ctx)?;
+                alcyon_tls::x509::time_text(c.not_before).map(|t| Sample::Str(String::from_utf8_lossy(t).into_owned()))
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_sig_alg",
+            out_type: SampleType::Str,
+            func: |ctx, _args| client_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::sig_alg_name(c.sig_oid).to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_key_alg",
+            out_type: SampleType::Str,
+            func: |ctx, _args| client_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::key_alg_name(c.key_oid).to_string())),
+        });
         self.register_fetch(FetchDesc {
             name: "ssl_f_s_dn",
             out_type: SampleType::Str,
@@ -4451,6 +4689,22 @@ impl Registry {
             },
         });
         self.register_fetch(FetchDesc {
+            name: "ssl_c_s_dn",
+            out_type: SampleType::Str,
+            func: |ctx, args| {
+                let (_, c) = client_cert(ctx)?;
+                dn_sample(c.subject, args)
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_i_dn",
+            out_type: SampleType::Str,
+            func: |ctx, args| {
+                let (_, c) = client_cert(ctx)?;
+                dn_sample(c.issuer, args)
+            },
+        });
+        self.register_fetch(FetchDesc {
             name: "ssl_bc",
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_bc.is_some())),
@@ -4464,6 +4718,84 @@ impl Registry {
             name: "ssl_bc_protocol",
             out_type: SampleType::Str,
             func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.protocol).map(|v| Sample::Str(v.to_string())),
+        });
+        // The backend server's leaf certificate (`ssl_s_*`), read from the backend connection's
+        // peer identity: the same helpers as `ssl_f_*`, no duplicate X.509 parsing.
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_der",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| server_cert(ctx).map(|(der, _)| Sample::Bin(der.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_sha1",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| server_cert(ctx).map(|(der, _)| Sample::Bin(sha1_digest(der).to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_serial",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Bin(c.serial.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_version",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Sint(i64::from(c.version) + 1)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_notafter",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let (_, c) = server_cert(ctx)?;
+                alcyon_tls::x509::time_text(c.not_after).map(|t| Sample::Str(String::from_utf8_lossy(t).into_owned()))
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_notbefore",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let (_, c) = server_cert(ctx)?;
+                alcyon_tls::x509::time_text(c.not_before).map(|t| Sample::Str(String::from_utf8_lossy(t).into_owned()))
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_sig_alg",
+            out_type: SampleType::Str,
+            func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::sig_alg_name(c.sig_oid).to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_key_alg",
+            out_type: SampleType::Str,
+            func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::key_alg_name(c.key_oid).to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_curve",
+            out_type: SampleType::Str,
+            func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.tls_info).and_then(|i| i.curve).map(|v| Sample::Str(v.to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_use_keysize",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.tls_info).and_then(|i| i.keysize).map(|v| Sample::Sint(v as i64)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_alg_keysize",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.tls_info).and_then(|i| i.keysize).map(|v| Sample::Sint(v as i64)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_is_resumed",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| Some(Sample::Bool(ctx.ssl_bc.is_some_and(|f| f.resumed))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_sni",
+            out_type: SampleType::Str,
+            func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.sni).map(|v| Sample::Str(v.to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_bc_alpn",
+            out_type: SampleType::Str,
+            func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.alpn).map(|v| Sample::Str(String::from_utf8_lossy(v).into_owned())),
         });
 
         // --- 13. System, Primitive & Time Fetches ---
@@ -4583,6 +4915,12 @@ impl Registry {
                 );
                 Some(Sample::Str(s))
             },
+        });
+        // `smp_fetch_worker_id`: `global.worker_id`, generated once per worker.
+        self.register_fetch(FetchDesc {
+            name: "worker_id",
+            out_type: SampleType::Str,
+            func: |_ctx, _args| Some(Sample::Str(worker_id().to_string())),
         });
         // `smp_fetch_fc_pp_unique_id`: `fc_pp_tlv(PP2_TYPE_UNIQUE_ID)`, first occurrence only.
         self.register_fetch(FetchDesc {
@@ -5565,6 +5903,28 @@ impl Registry {
             func: |smp, _args| match smp {
                 Sample::Str(s) => hex_decode(&s).map(Sample::Bin),
                 _ => None,
+            },
+        });
+
+        self.register_converter(ConvDesc {
+            name: "curve2name",
+            in_type: TypeSpec::Any,
+            out_type: TypeSpec::Exact(SampleType::Str),
+            func: |smp, args| {
+                let format = args.first().map(String::as_str).unwrap_or("");
+                match smp {
+                    Sample::Sint(n) => match crate::curve::curve2name_by_id(n, format) {
+                        Some(name) => Some(Sample::Str(name.to_string())),
+                        // Unknown or out-of-range ID: the decimal string passes through.
+                        None => Some(Sample::Str(n.to_string())),
+                    },
+                    Sample::Str(s) => match crate::curve::curve2name_by_name(&s, format) {
+                        Some(name) => Some(Sample::Str(name.to_string())),
+                        // Unknown name or a group with no name in `format`: the input passes through.
+                        None => Some(Sample::Str(s)),
+                    },
+                    _ => None,
+                }
             },
         });
 

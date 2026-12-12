@@ -121,6 +121,7 @@ pub(crate) fn parse_listen_header(
         retries: defaults.and_then(|d| d.retries).unwrap_or(3),
         load_server_state: defaults.and_then(|d| d.load_server_state).unwrap_or_default(),
         server_state_file_name: None,
+        dynamic_cookie_key: None,
         retry_on: defaults.and_then(|d| d.retry_on).unwrap_or(crate::ast::RE_CONN_FAILED),
         redisp: defaults.map_or(false, |d| d.redisp),
         redisp_after: defaults.map_or(-1, |d| if d.redisp { d.redisp_after } else { -1 }),
@@ -148,7 +149,9 @@ pub(crate) fn parse_listen_header(
         cookie_capture: None,
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
+        use_proxy_header: defaults.is_some_and(|d| d.use_proxy_header),
         abortonclose: defaults.and_then(|d| d.abortonclose),
+        nolinger: defaults.and_then(|d| d.nolinger),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
@@ -156,6 +159,8 @@ pub(crate) fn parse_listen_header(
         checkcache: defaults.is_some_and(|d| d.checkcache),
         prefer_last_server: defaults.is_some_and(|d| d.prefer_last_server),
         max_keep_alive_queue: defaults.and_then(|d| d.max_keep_alive_queue),
+        rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
+        inherited_rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
@@ -187,12 +192,14 @@ pub(crate) fn parse_listen_header(
         accept_proxy_v2,
         http_reuse: defaults.and_then(|d| d.http_reuse),
         hash_type: defaults.and_then(|d| d.hash_type),
-        hash_preserve_affinity: defaults.and_then(|d| d.hash_preserve_affinity),
+        hash_preserve_affinity: None,
         hash_balance_factor: defaults.map_or(0, |d| d.hash_balance_factor),
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
         forwardfor_if_none: defaults.is_some_and(|d| d.forwardfor_if_none),
+        forwardfor_header_name: defaults.and_then(|d| d.forwardfor_header_name.clone()),
         forwarded: defaults.and_then(|d| d.forwarded.clone()),
         originalto: defaults.and_then(|d| d.originalto.clone()),
+        originalto_header_name: defaults.and_then(|d| d.originalto_header_name.clone()),
         stats: defaults.map_or_else(StatsConfig::default, |d| d.stats.inherited()),
         error_files: defaults.map_or_else(HashMap::new, |d| d.error_files.clone()),
         error_replies: defaults.map_or_else(HashMap::new, |d| d.error_replies.clone()),
@@ -253,6 +260,8 @@ pub(crate) fn parse_frontend_header(
         clitimeout: timeouts.client,
         timeouts,
         maxconn: defaults.and_then(|d| d.maxconn).unwrap_or(0),
+        rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
+        inherited_rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         backlog: defaults.and_then(|d| d.backlog).unwrap_or(0),
         default_backend: defaults.and_then(|d| d.default_backend.clone()),
         use_backends: Vec::new(),
@@ -276,6 +285,7 @@ pub(crate) fn parse_frontend_header(
         cookie_capture: None,
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
+        use_proxy_header: defaults.is_some_and(|d| d.use_proxy_header),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
@@ -283,6 +293,7 @@ pub(crate) fn parse_frontend_header(
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
+        nolinger: defaults.and_then(|d| d.nolinger),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         stick_table: None,
         stick_rules: Vec::new(),
@@ -297,7 +308,9 @@ pub(crate) fn parse_frontend_header(
         accept_proxy_v2: false,
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
         forwardfor_if_none: defaults.is_some_and(|d| d.forwardfor_if_none),
+        forwardfor_header_name: defaults.and_then(|d| d.forwardfor_header_name.clone()),
         originalto: defaults.and_then(|d| d.originalto.clone()),
+        originalto_header_name: defaults.and_then(|d| d.originalto_header_name.clone()),
         stats: defaults.map_or_else(StatsConfig::default, |d| d.stats.inherited()),
         error_files: defaults.map_or_else(HashMap::new, |d| d.error_files.clone()),
         error_replies: defaults.map_or_else(HashMap::new, |d| d.error_replies.clone()),
@@ -396,6 +409,7 @@ fn backend_from_parts(
         log_health_checks: defaults.map_or(false, |d| d.log_health_checks),
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         abortonclose: defaults.and_then(|d| d.abortonclose),
+        nolinger: defaults.and_then(|d| d.nolinger),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_SERVER | crate::ast::H1_DROP_REQ_TRAILERS)),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
@@ -419,11 +433,12 @@ fn backend_from_parts(
         retries: defaults.and_then(|d| d.retries).unwrap_or(3),
         load_server_state: defaults.and_then(|d| d.load_server_state).unwrap_or_default(),
         server_state_file_name: None,
+        dynamic_cookie_key: None,
         retry_on: defaults.and_then(|d| d.retry_on).unwrap_or(crate::ast::RE_CONN_FAILED),
         redisp: defaults.map_or(false, |d| d.redisp),
         redisp_after: defaults.map_or(-1, |d| if d.redisp { d.redisp_after } else { -1 }),
         dispatch: None,
-        default_server: defaults.and_then(|d| d.default_server.clone()),
+        default_server: defaults.and_then(|d| d.default_server.clone().map(Box::new)),
         use_servers: Vec::new(),
         servers: Vec::new(),
         server_extras: ServerExtras { proxy_source: defaults.and_then(|d| d.source), ..ServerExtras::default() },
@@ -442,13 +457,17 @@ fn backend_from_parts(
         http_reuse: defaults.and_then(|d| d.http_reuse),
         prefer_last_server: defaults.is_some_and(|d| d.prefer_last_server),
         max_keep_alive_queue: defaults.and_then(|d| d.max_keep_alive_queue),
+        rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
+        inherited_rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         hash_type: defaults.and_then(|d| d.hash_type),
-        hash_preserve_affinity: defaults.and_then(|d| d.hash_preserve_affinity),
+        hash_preserve_affinity: None,
         hash_balance_factor: defaults.map_or(0, |d| d.hash_balance_factor),
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
         forwardfor_if_none: defaults.is_some_and(|d| d.forwardfor_if_none),
+        forwardfor_header_name: defaults.and_then(|d| d.forwardfor_header_name.clone()),
         forwarded: defaults.and_then(|d| d.forwarded.clone()),
         originalto: defaults.and_then(|d| d.originalto.clone()),
+        originalto_header_name: defaults.and_then(|d| d.originalto_header_name.clone()),
         stats: defaults.map_or_else(StatsConfig::default, |d| d.stats.inherited()),
         error_files: defaults.map_or_else(HashMap::new, |d| d.error_files.clone()),
         error_replies: defaults.map_or_else(HashMap::new, |d| d.error_replies.clone()),
@@ -514,7 +533,13 @@ pub(crate) fn parse_listen_directive(
     prefix: &str,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
-        "mode" => parse_mode(&mut proxy.mode, tokens, kw),
+        "mode" => parse_mode(&mut proxy.mode, tokens, kw).and_then(|()| {
+            if proxy.mode == Mode::Log {
+                Err(ConfigError::new(kw.line, kw.col, "mode syslog is only applicable on proxies with backend capability.".to_string()))
+            } else {
+                Ok(())
+            }
+        }),
         "description" => {
             proxy.description = Some(super::global::parse_description(tokens, kw)?);
             Ok(())
@@ -538,12 +563,23 @@ pub(crate) fn parse_listen_directive(
         "timeout" => parse_timeout_directive(&mut proxy.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => parse_retries(&mut proxy.retries, tokens, kw),
         "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut proxy.max_keep_alive_queue, tokens, kw),
+        "rate-limit" => {
+            let inherited = proxy.inherited_rate_limit_sessions;
+            parse_rate_limit(&mut proxy.rate_limit_sessions, inherited, true, &proxy.name, tokens, kw)
+        }
         "load-server-state-from-file" => {
             proxy.load_server_state = super::server_state::parse_load(tokens, kw)?;
             Ok(())
         }
         "server-state-file-name" => {
             proxy.server_state_file_name = Some(super::server_state::parse_file_name(tokens, &proxy.name)?);
+            Ok(())
+        }
+        "dynamic-cookie-key" => {
+            let Some(v) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'dynamic-cookie-key' expects <secret_key> as argument.")));
+            };
+            proxy.dynamic_cookie_key = Some(v.text.clone().into_boxed_str());
             Ok(())
         }
         "retry-on" => super::parse_retry_on(&mut proxy.retry_on, tokens, kw),
@@ -600,6 +636,9 @@ pub(crate) fn parse_listen_directive(
             &mut proxy.servers,
             &mut proxy.server_extras,
             proxy.default_server.as_ref(),
+            &proxy.named_default_servers,
+            others.0,
+            others.1,
             &proxy.name,
             proxy.mode,
             tokens,
@@ -695,19 +734,19 @@ pub(crate) fn parse_listen_directive(
             parse_proxy_error_page(&mut proxy.error_files, &mut proxy.error_replies, tokens, kw)
         }
         "log-format" => {
-            proxy.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?));
+            proxy.log_format = Some(LogFormatSpec::Custom(Located::at(kw.line, parse_format_arg(tokens, kw)?)?));
             Ok(())
         }
         "log-format-sd" => {
-            proxy.log_format_sd = Some(parse_format_arg(tokens, kw)?);
+            proxy.log_format_sd = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "error-log-format" => {
-            proxy.error_log_format = Some(parse_format_arg(tokens, kw)?);
+            proxy.error_log_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-format" => {
-            proxy.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            proxy.unique_id_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {
@@ -752,11 +791,24 @@ pub(crate) fn parse_frontend_directive(
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "bind" => parse_frontend_bind(fe, tokens, kw, prefix),
+        "rate-limit" => {
+            let inherited = fe.inherited_rate_limit_sessions;
+            parse_rate_limit(&mut fe.rate_limit_sessions, inherited, true, &fe.name, tokens, kw)
+        }
         // `HAProxy` checks the line, warns, and runs without it: persistence is the
         // backend's (`warnifnotcap(curproxy, PR_CAP_BE, ...)`).
         "cookie" => {
             parse_cookie(&mut None, tokens, kw)?;
             warn::push(kw.line, WarnStyle::Spaced, &format!("'cookie' ignored because frontend '{}' has no backend capability.", fe.name));
+            Ok(())
+        }
+        // `HAProxy` checks the line, warns, and runs without it (`warnifnotcap(curpx, PR_CAP_BE, ...)`).
+        "dynamic-cookie-key" => {
+            let Some(v) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'dynamic-cookie-key' expects <secret_key> as argument.")));
+            };
+            let _ = v;
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'dynamic-cookie-key' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
         // `HAProxy` checks the line, warns, and runs without it: persistence is the
@@ -805,7 +857,13 @@ pub(crate) fn parse_frontend_directive(
         "http-after-response" => {
             in_section(parse_http_after_res_rule(&mut fe.http_after_res_rules, tokens, kw), "frontend", &fe.name)
         }
-        "mode" => parse_mode(&mut fe.mode, tokens, kw),
+        "mode" => parse_mode(&mut fe.mode, tokens, kw).and_then(|()| {
+            if fe.mode == Mode::Log {
+                Err(ConfigError::new(kw.line, kw.col, "mode syslog is only applicable on proxies with backend capability.".to_string()))
+            } else {
+                Ok(())
+            }
+        }),
         "description" => {
             fe.description = Some(super::global::parse_description(tokens, kw)?);
             Ok(())
@@ -891,19 +949,19 @@ pub(crate) fn parse_frontend_directive(
             parse_proxy_error_page(&mut fe.error_files, &mut fe.error_replies, tokens, kw)
         }
         "log-format" => {
-            fe.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?));
+            fe.log_format = Some(LogFormatSpec::Custom(Located::at(kw.line, parse_format_arg(tokens, kw)?)?));
             Ok(())
         }
         "log-format-sd" => {
-            fe.log_format_sd = Some(parse_format_arg(tokens, kw)?);
+            fe.log_format_sd = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "error-log-format" => {
-            fe.error_log_format = Some(parse_format_arg(tokens, kw)?);
+            fe.error_log_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-format" => {
-            fe.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            fe.unique_id_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {
@@ -1002,6 +1060,10 @@ pub(crate) fn parse_backend_directive(
         "timeout" => parse_timeout_directive(&mut be.timeouts, tokens, kw, &TimeoutCap::Backend(&be.name)),
         "retries" => parse_retries(&mut be.retries, tokens, kw),
         "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut be.max_keep_alive_queue, tokens, kw),
+        "rate-limit" => {
+            let inherited = be.inherited_rate_limit_sessions;
+            parse_rate_limit(&mut be.rate_limit_sessions, inherited, false, &be.name, tokens, kw)
+        }
         "load-server-state-from-file" => {
             be.load_server_state = super::server_state::parse_load(tokens, kw)?;
             Ok(())
@@ -1010,31 +1072,45 @@ pub(crate) fn parse_backend_directive(
             be.server_state_file_name = Some(super::server_state::parse_file_name(tokens, &be.name)?);
             Ok(())
         }
+        "dynamic-cookie-key" => {
+            let Some(v) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'dynamic-cookie-key' expects <secret_key> as argument.")));
+            };
+            be.dynamic_cookie_key = Some(v.text.clone().into_boxed_str());
+            Ok(())
+        }
         "retry-on" => super::parse_retry_on(&mut be.retry_on, tokens, kw),
         "redisp" => parse_redisp(kw),
         "dispatch" => parse_dispatch(kw),
-        "default-server" => parse_default_server_in_section(
-            &be.name,
-            &mut be.default_server,
-            &mut be.named_default_servers,
-            &be.servers,
-            &mut be.server_extras,
-            others,
-            tokens,
-            kw,
-        ),
+        "default-server" => {
+            // The backend keeps its `default-server` boxed (most backends have none, and
+            // the section is paid for once per backend); the shared parser takes it unboxed.
+            let mut ds = be.default_server.take().map(|b| *b);
+            let r = parse_default_server_in_section(
+                &be.name,
+                &mut ds,
+                &mut be.named_default_servers,
+                &be.servers,
+                &mut be.server_extras,
+                others,
+                tokens,
+                kw,
+            );
+            be.default_server = ds.map(Box::new);
+            r
+        }
         "server" => {
             let scope = FromScope {
                 name: &be.name,
                 servers: &be.servers,
                 extras: &be.server_extras,
                 named: &be.named_default_servers,
-                default_server: be.default_server.as_ref(),
+                default_server: be.default_server.as_deref(),
                 backends: others.0,
                 listens: others.1,
             };
             let from = parse_server_from(&scope, tokens, kw)?;
-            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, be.mode, tokens, kw)
+            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_deref(), &from, &be.name, be.mode, tokens, kw)
         },
         // The backend's `source` applies to every server of the proxy and is inherited by
         // them; it is a single address/port (no range) on this line.
@@ -1042,7 +1118,7 @@ pub(crate) fn parse_backend_directive(
             be.server_extras.proxy_source = Some(server::parse_source_arg(&tokens[..], None, false)?);
             Ok(())
         }
-        "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.name, be.mode, tokens, kw),
+        "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_deref(), &be.named_default_servers, others.0, others.1, &be.name, be.mode, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
         "http-request" => in_section(
             parse_http_req_rule(&mut be.http_req_rules, tokens, kw)
@@ -1122,7 +1198,7 @@ pub(crate) fn parse_backend_directive(
         // in backends"): a backend's transactions log through their frontend.
         "log-format" | "error-log-format" | "log-format-sd" => parse_format_arg(tokens, kw).map(|_| ()),
         "unique-id-format" => {
-            be.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            be.unique_id_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {
@@ -1244,6 +1320,16 @@ fn client_auth_mut<'a>(bind: &'a mut BindConfig, bind_arg: &str) -> &'a mut crat
 /// increasing order — in the order they must be numbered, all carrying the line's keywords.
 /// Each listener then behaves exactly as if the line had been written as several `bind`
 /// lines with one address each.
+/// Look up a user name to its numeric uid (`None` if the name does not resolve).
+pub(crate) fn lookup_user_uid(name: &str) -> Option<u32> {
+    nix::unistd::User::from_name(name).ok().flatten().map(|u| u.uid.as_raw())
+}
+
+/// Look up a group name to its numeric gid (`None` if the name does not resolve).
+pub(crate) fn lookup_group_gid(name: &str) -> Option<u32> {
+    nix::unistd::Group::from_name(name).ok().flatten().map(|g| g.gid.as_raw())
+}
+
 pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &str) -> Result<Vec<BindConfig>, ConfigError> {
     if tokens.len() < 2 || tokens[1].text.is_empty() {
         return Err(ConfigError::new(
@@ -1263,6 +1349,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         line: kw.line,
         addr: first.addr,
         unix: first.unix.as_ref().map(|p| Box::new(p.clone())),
+        abstract_bind: first.abstract_bind.as_ref().map(|a| Box::new(a.clone())),
         quic: first.quic,
         ssl: false,
         crt: Vec::new(),
@@ -1285,7 +1372,10 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        guid: None,
+        http_hardening: 0,
     };
+    let mut guid_prefix: Option<String> = None;
     let prefix = format!("'bind {}' in section '{section}'", tokens[1].text);
     let arg = |i: usize, what: &str| -> Result<&Token, ConfigError> {
         tokens.get(i + 1).filter(|t| !t.text.is_empty()).ok_or_else(|| {
@@ -1303,6 +1393,14 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         match tokens[i].text.as_str() {
             "ssl" => bind.ssl = true,
             "crt" => {
+                bind.crt.push(arg(i, "missing certificate location")?.text.clone());
+                i += 1;
+            }
+            // `default-crt` loads the certificate as the fallback for SNI that does not
+            // match (`bind_parse_crt` with `CKCH_INST_EXPL_DEFAULT`). The first certificate
+            // loaded on the line is the default fallback, so like `crt` it is pushed onto
+            // the same list in line order; the TLS build makes the first pair the default.
+            "default-crt" => {
                 bind.crt.push(arg(i, "missing certificate location")?.text.clone());
                 i += 1;
             }
@@ -1381,6 +1479,15 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             }
             "name" => {
                 bind.name = Some(arg(i, "missing name")?.text.clone());
+                i += 1;
+            }
+            // `bind_parse_guid_prefix`: the keyword takes the prefix as its argument and
+            // stores it; the per-listener GUID is generated once the listeners are known
+            // (`bind_generate_guid`), and its format is checked then, on the generated
+            // `<prefix>-<n>`, exactly as `HAProxy` does.
+            "guid-prefix" => {
+                let a = arg(i, "expects an argument")?;
+                guid_prefix = Some(a.text.clone());
                 i += 1;
             }
             "id" => {
@@ -1592,6 +1699,18 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 }
                 i += 1;
             }
+            // NEW-IN-3.5: apply an `http-hardening` profile to the requests received on this
+            // listener. The profile is resolved against the registry of declared sections
+            // (the implicit `trusted`/`untrusted` and, for a local client, `auto`); a profile
+            // that is not yet declared is refused (`L11`).
+            "http-hardening" => {
+                let a = arg(i, "expects a profile name as argument")?;
+                let mask = crate::ast::http_hardening::resolve_profile_mask(&a.text, true).map_err(|e| {
+                    ConfigError::new(a.line, a.col, format!("{prefix} : 'http-hardening' : {e}"))
+                })?;
+                bind.http_hardening = mask;
+                i += 1;
+            }
             _ => return Err(super::bind_keywords::unimplemented_bind_keyword(tokens, i, section)),
         }
         i += 1;
@@ -1606,26 +1725,52 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
     // proxy's `binds` by the caller, so `listener_ids` (`alcyon_config::ast`) numbers them one
     // after the other and the next `bind` line goes on from the last of these.
     let mut binds = Vec::new();
+    let mut idx = 0usize;
     for el in &elements {
         let mut b = bind.clone();
         b.addr = el.addr;
         b.quic = el.quic;
         b.unix = el.unix.as_ref().map(|p| Box::new(p.clone()));
+        b.abstract_bind = el.abstract_bind.as_ref().map(|a| Box::new(a.clone()));
         match el.port_end {
-            None => binds.push(b),
+            None => {
+                assign_guid(&mut b, guid_prefix.as_deref(), idx, kw)?;
+                binds.push(b);
+                idx += 1;
+            }
             Some(end) => {
                 let start = el.addr.port();
+                assign_guid(&mut b, guid_prefix.as_deref(), idx, kw)?;
                 binds.push(b);
+                idx += 1;
                 let first = binds.len() - 1;
                 for port in (start + 1)..=end {
                     let mut one = binds[first].clone();
                     one.addr.set_port(port);
+                    assign_guid(&mut one, guid_prefix.as_deref(), idx, kw)?;
                     binds.push(one);
+                    idx += 1;
                 }
             }
         }
     }
     Ok(binds)
+}
+
+/// `bind_generate_guid`: `<prefix>-<idx>`, checked for format exactly as `HAProxy` checks
+/// the generated GUID (`guid_is_valid_fmt`), and stored on the listener.
+fn assign_guid(bind: &mut BindConfig, prefix: Option<&str>, idx: usize, kw: &Token) -> Result<(), ConfigError> {
+    let Some(prefix) = prefix else { return Ok(()) };
+    let uid = format!("{prefix}-{idx}");
+    validate_guid_fmt(&uid).map_err(|e| {
+        ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("error on GUID generation : {e}. You may fix it by adjusting guid-prefix."),
+        )
+    })?;
+    bind.guid = Some(uid.into_boxed_str());
+    Ok(())
 }
 
 /// `bind_parse_id`: a listener id may be given once in a proxy.
@@ -1716,15 +1861,22 @@ pub(crate) fn parse_option_listen(
     }
     match tokens[1].text.as_str() {
         "forwardfor" => {
-            let (except, if_none) = parse_forward_option(tokens, kw)?;
+            let (except, if_none, header) = parse_forward_option(tokens, kw)?;
             proxy.forwardfor = Some(except);
             proxy.forwardfor_if_none = if_none;
+            proxy.forwardfor_header_name = header;
         }
-        "originalto" => proxy.originalto = Some(parse_forward_option(tokens, kw)?.0),
+        "originalto" => {
+            let (except, _, header) = parse_forward_option(tokens, kw)?;
+            proxy.originalto = Some(except);
+            proxy.originalto_header_name = header;
+        }
         "forwarded" => proxy.forwarded = Some(Box::new(parse_forwarded_option(tokens)?)),
         "redispatch" => set_redispatch(&mut proxy.redisp, &mut proxy.redisp_after, tokens),
         "http-buffer-request" => proxy.buffer_request = true,
+        "http-use-proxy-header" => proxy.use_proxy_header = true,
         "abortonclose" => proxy.abortonclose = Some(true),
+        "nolinger" => proxy.nolinger = Some(true),
         "http-server-close" => proxy.http_mode = HttpMode::ServerClose,
         "httpclose" => proxy.http_mode = HttpMode::Close,
         "persist" => proxy.persist = true,
@@ -1796,6 +1948,14 @@ pub(crate) fn parse_option_frontend(
         fe.buffer_request = true;
         return Ok(());
     }
+    if tokens[1].text == "http-use-proxy-header" {
+        fe.use_proxy_header = true;
+        return Ok(());
+    }
+    if tokens[1].text == "nolinger" {
+        fe.nolinger = Some(true);
+        return Ok(());
+    }
     if tokens[1].text == "abortonclose" {
         // A frontend's own `abortonclose` decides only whether a TLS handshake goes on once
         // the client has shut its side (`ssl_sock_to_buf`); Alcyon does not look (T227).
@@ -1842,12 +2002,14 @@ pub(crate) fn parse_option_frontend(
         fe.log_opts |= crate::ast::log_opt_bit(&tokens[1].text);
         return Ok(());
     }
-    let (except, if_none) = parse_forward_option(tokens, kw)?;
+    let (except, if_none, header) = parse_forward_option(tokens, kw)?;
     if tokens[1].text == "forwardfor" {
         fe.forwardfor = Some(except);
         fe.forwardfor_if_none = if_none;
+        fe.forwardfor_header_name = header;
     } else {
         fe.originalto = Some(except);
+        fe.originalto_header_name = header;
     }
     Ok(())
 }
@@ -1871,15 +2033,21 @@ pub(crate) fn parse_option_backend(
     }
     match tokens[1].text.as_str() {
         "forwardfor" => {
-            let (except, if_none) = parse_forward_option(tokens, kw)?;
+            let (except, if_none, header) = parse_forward_option(tokens, kw)?;
             be.forwardfor = Some(except);
             be.forwardfor_if_none = if_none;
+            be.forwardfor_header_name = header;
         }
-        "originalto" => be.originalto = Some(parse_forward_option(tokens, kw)?.0),
+        "originalto" => {
+            let (except, _, header) = parse_forward_option(tokens, kw)?;
+            be.originalto = Some(except);
+            be.originalto_header_name = header;
+        }
         "forwarded" => be.forwarded = Some(Box::new(parse_forwarded_option(tokens)?)),
         "redispatch" => set_redispatch(&mut be.redisp, &mut be.redisp_after, tokens),
         "http-buffer-request" => be.buffer_request = true,
         "abortonclose" => be.abortonclose = Some(true),
+        "nolinger" => be.nolinger = Some(true),
         "http-server-close" => be.http_mode = HttpMode::ServerClose,
         "httpclose" => be.http_mode = HttpMode::Close,
         "persist" => be.persist = true,
@@ -1922,7 +2090,9 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
     match check_no_option(OptSection::Listen, tokens, kw)? {
         Some("redispatch") => (proxy.redisp, proxy.redisp_after) = (false, -1),
         Some("http-buffer-request") => proxy.buffer_request = false,
+        Some("http-use-proxy-header") => proxy.use_proxy_header = false,
         Some("abortonclose") => proxy.abortonclose = Some(false),
+        Some("nolinger") => proxy.nolinger = Some(false),
         Some("http-server-close") if proxy.http_mode == HttpMode::ServerClose => proxy.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if proxy.http_mode == HttpMode::Close => proxy.http_mode = HttpMode::KeepAlive,
         Some("persist") => proxy.persist = false,
@@ -1960,6 +2130,8 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
     match check_no_option(OptSection::Frontend, tokens, kw)? {
         Some("accept-unsafe-violations-in-http-request") => fe.stats.accept_unsafe_request = false,
         Some("http-buffer-request") => fe.buffer_request = false,
+        Some("http-use-proxy-header") => fe.use_proxy_header = false,
+        Some("nolinger") => fe.nolinger = Some(false),
         Some("http-server-close") if fe.http_mode == HttpMode::ServerClose => fe.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if fe.http_mode == HttpMode::Close => fe.http_mode = HttpMode::KeepAlive,
         Some("dontlognull") => fe.dontlognull = false,
@@ -1988,6 +2160,7 @@ pub(crate) fn parse_no_backend(be: &mut BackendSection, tokens: &[Token], kw: &T
         Some("redispatch") => (be.redisp, be.redisp_after) = (false, -1),
         Some("http-buffer-request") => be.buffer_request = false,
         Some("abortonclose") => be.abortonclose = Some(false),
+        Some("nolinger") => be.nolinger = Some(false),
         Some("http-server-close") if be.http_mode == HttpMode::ServerClose => be.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if be.http_mode == HttpMode::Close => be.http_mode = HttpMode::KeepAlive,
         Some("persist") => be.persist = false,
@@ -2210,6 +2383,84 @@ pub(crate) fn parse_max_keep_alive_queue(max_ka_queue: &mut Option<i32>, tokens:
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let v = v.min(i64::MAX) as i32;
     *max_ka_queue = Some(v.saturating_add(1));
+    Ok(())
+}
+
+/// `rate-limit sessions <n>` (`src/proxy.c` `proxy_parse_rate_limit`): the per-frontend
+/// session-rate ceiling. `0` disables the limit. The backend-only warning runs before the
+/// duplicate-override warning; a backend's `rate-limit` is accepted with a warning and
+/// ignored.
+pub(crate) fn parse_rate_limit(
+    current: &mut Option<u32>,
+    defaults_value: Option<u32>,
+    has_frontend_capability: bool,
+    proxy_name: &str,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    let sub = tokens.get(1).map(|t| t.text.as_str()).unwrap_or("");
+    if sub != "sessions" {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'rate-limit' only supports 'sessions' (got '{sub}')"),
+        ));
+    }
+    let Some(value_token) = tokens.get(2).filter(|t| !t.text.is_empty()) else {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            "'rate-limit sessions' expects expects an integer value (in sessions/second)".to_string(),
+        ));
+    };
+    // `strtoul(args[2], &res, 0)`: an optional sign, then `0x`/`0X` for hex, a leading `0` for
+    // octal, decimal otherwise. The first character the base does not take is the one the
+    // error names.
+    let text = &value_token.text;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let neg = match bytes.first() {
+        Some(b'-') => { i = 1; true }
+        Some(b'+') => { i = 1; false }
+        _ => false,
+    };
+    let radix = if bytes.get(i) == Some(&b'0') && matches!(bytes.get(i + 1), Some(b'x' | b'X')) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        i += 2;
+        16
+    } else if bytes.get(i) == Some(&b'0') {
+        8
+    } else {
+        10
+    };
+    let mut v: u64 = 0;
+    for c in text[i..].chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                format!("'rate-limit sessions' : unexpected character '{c}' in integer value '{text}'"),
+            ));
+        };
+        v = v.wrapping_mul(u64::from(radix)).wrapping_add(u64::from(d));
+    }
+    // `strtoul` keeps the low 32 bits; a negative value is the negation modulo 2^32.
+    #[allow(clippy::cast_possible_truncation)]
+    let val = if neg { 0u32.wrapping_sub(v as u32) } else { v as u32 };
+
+    if !has_frontend_capability {
+        warn::push(
+            kw.line,
+            WarnStyle::Spaced,
+            &format!("rate-limit sessions will be ignored because backend '{proxy_name}' has no frontend capability"),
+        );
+    } else if current.unwrap_or(0) != defaults_value.unwrap_or(0) {
+        warn::push(
+            kw.line,
+            WarnStyle::Spaced,
+            "overwriting rate-limit sessions which was already specified",
+        );
+    }
+    *current = Some(val);
     Ok(())
 }
 

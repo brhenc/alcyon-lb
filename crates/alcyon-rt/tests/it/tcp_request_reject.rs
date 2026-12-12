@@ -92,8 +92,13 @@ fn client(port: u16) -> (End, Vec<u8>, Duration) {
         Err(_) => return (End::Other, Vec::new(), start.elapsed()),
     };
     let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
-    let _ = s.write_all(b"x\n");
-    let _ = s.flush();
+    // If the proxy already sent RST before we write, write_all consumes SO_ERROR
+    // (ECONNRESET/EPIPE) and clears it, so a following read() would return Ok(0) (Eof).
+    if let Err(e) = s.write_all(b"x\n").and_then(|()| s.flush()) {
+        if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe) {
+            return (End::Reset, Vec::new(), start.elapsed());
+        }
+    }
     let mut out = Vec::new();
     let mut tmp = [0u8; 512];
     let end = loop {
@@ -124,7 +129,11 @@ fn tls_client(port: u16, root: rustls::pki_types::CertificateDer<'static>) -> (E
     };
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
     let mut tls = rustls::StreamOwned::new(conn, tcp);
-    let _ = tls.write_all(b"x\n");
+    if let Err(e) = tls.write_all(b"x\n") {
+        if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe) {
+            return (End::Reset, Vec::new(), start.elapsed());
+        }
+    }
     let mut out = Vec::new();
     let mut tmp = [0u8; 512];
     let end = loop {

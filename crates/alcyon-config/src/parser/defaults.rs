@@ -57,6 +57,10 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "max-keep-alive-queue" => parse_max_keep_alive_queue(&mut defaults.max_keep_alive_queue, tokens, kw),
+        "rate-limit" => {
+            let inherited = defaults.rate_limit_sessions;
+            parse_rate_limit(&mut defaults.rate_limit_sessions, inherited, true, "", tokens, kw)
+        }
         "balance" => {
             let mut b = defaults.balance.unwrap_or(BalanceAlgorithm::RoundRobin);
             parse_balance(&mut b, &mut defaults.balance_uri, tokens, kw)?;
@@ -210,19 +214,19 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "log-format" => {
-            defaults.log_format = Some(LogFormatSpec::Custom(parse_format_arg(tokens, kw)?));
+            defaults.log_format = Some(LogFormatSpec::Custom(Located::at(kw.line, parse_format_arg(tokens, kw)?)?));
             Ok(())
         }
         "log-format-sd" => {
-            defaults.log_format_sd = Some(parse_format_arg(tokens, kw)?);
+            defaults.log_format_sd = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "error-log-format" => {
-            defaults.error_log_format = Some(parse_format_arg(tokens, kw)?);
+            defaults.error_log_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-format" => {
-            defaults.unique_id_format = Some(parse_format_arg(tokens, kw)?);
+            defaults.unique_id_format = Some(Located::at(kw.line, parse_format_arg(tokens, kw)?)?);
             Ok(())
         }
         "unique-id-header" => match tokens.get(1) {
@@ -280,15 +284,22 @@ pub(crate) fn parse_option_defaults(
     }
     match tokens[1].text.as_str() {
         "forwardfor" => {
-            let (except, if_none) = parse_forward_option(tokens, kw)?;
+            let (except, if_none, header) = parse_forward_option(tokens, kw)?;
             defaults.forwardfor = Some(except);
             defaults.forwardfor_if_none = if_none;
+            defaults.forwardfor_header_name = header;
         }
-        "originalto" => defaults.originalto = Some(parse_forward_option(tokens, kw)?.0),
+        "originalto" => {
+            let (except, _, header) = parse_forward_option(tokens, kw)?;
+            defaults.originalto = Some(except);
+            defaults.originalto_header_name = header;
+        }
         "forwarded" => defaults.forwarded = Some(Box::new(parse_forwarded_option(tokens)?)),
         "redispatch" => set_redispatch(&mut defaults.redisp, &mut defaults.redisp_after, tokens),
         "http-buffer-request" => defaults.buffer_request = true,
+        "http-use-proxy-header" => defaults.use_proxy_header = true,
         "abortonclose" => defaults.abortonclose = Some(true),
+        "nolinger" => defaults.nolinger = Some(true),
         "http-server-close" => defaults.http_mode = HttpMode::ServerClose,
         "httpclose" => defaults.http_mode = HttpMode::Close,
         "persist" => defaults.persist = true,
@@ -340,7 +351,9 @@ pub(crate) fn parse_no_defaults(defaults: &mut DefaultsSection, tokens: &[Token]
     match check_no_option(OptSection::Defaults, tokens, kw)? {
         Some("redispatch") => (defaults.redisp, defaults.redisp_after) = (false, -1),
         Some("http-buffer-request") => defaults.buffer_request = false,
+        Some("http-use-proxy-header") => defaults.use_proxy_header = false,
         Some("abortonclose") => defaults.abortonclose = Some(false),
+        Some("nolinger") => defaults.nolinger = Some(false),
         Some("http-server-close") if defaults.http_mode == HttpMode::ServerClose => defaults.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if defaults.http_mode == HttpMode::Close => defaults.http_mode = HttpMode::KeepAlive,
         Some("persist") => defaults.persist = false,

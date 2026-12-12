@@ -5,7 +5,7 @@
 //! The answer to an unknown command on the stats socket (T597): `HAProxy` lists the commands
 //! that begin with the words typed so far, or else the five whose remaining words are nearest
 //! to the ones typed, by the distance between the fingerprints of their letter transitions.
-//! The commands are those of `HAProxy` 3.5-dev8 at the `admin` level (`cli_usage.txt`: its `help`
+//! The commands are those of `HAProxy` 3.5-dev11 at the `admin` level (`cli_usage.txt`: its `help`
 //! output, in the order the commands register, which breaks ties); the text is what is listed,
 //! not what Alcyon runs, and it is the same at every level.
 
@@ -58,14 +58,20 @@ fn distance(a: &[u8; 1024], b: &[u8; 1024]) -> usize {
     a.iter().zip(b).map(|(&x, &y)| usize::from(x.abs_diff(y))).sum()
 }
 
-/// The answer to `args` (the words of the command line, the first being unknown).
-#[must_use]
-pub fn answer(args: &[String]) -> String {
-    let kws = table();
+/// The heading `help` prints (`cli_gen_usage_msg` with `ishelp` set).
+const HELP_HEADING: &str = "The following commands are valid at this level:\n";
+/// The three lines `help` and the unknown-command answer both end with, then the empty line.
+/// The caller appends the framework's trailing newline (non-interactive) or the prompt
+/// (`\n> `, interactive) after it.
+const TAIL_LINES: &str = "  help [<command>]                        : list matching or all commands\n  \
+       prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt\n  \
+       quit                                    : disconnect\n";
+
+/// The longest run of words of `args` that some command begins with.
+fn longest_match_length(args: &[String], kws: &[Kw]) -> usize {
     let arg = |i: usize| args.get(i).map(String::as_str).filter(|a| !a.is_empty());
-    // The longest run of words that some command begins with.
     let mut length = 0;
-    for kw in &kws {
+    for kw in kws {
         for (idx, w) in kw.words.iter().enumerate() {
             if arg(idx).is_none_or(|a| a != *w) {
                 break;
@@ -73,12 +79,15 @@ pub fn answer(args: &[String]) -> String {
             length = length.max(idx + 1);
         }
     }
-    let mut out = format!("Unknown command: '{}'", args.first().map_or("", String::as_str));
-    if length == 0 && arg(0).is_none() {
-        out.push_str(". Please enter one of the following commands only:\n");
-    } else {
-        out.push_str(", but maybe one of the following ones is a better match:\n");
-    }
+    length
+}
+
+/// The commands that match `args`: the ones that begin with the longest matched run, fuzzy-matched
+/// when the command line has more words than that run, sorted by usage line.
+fn matching_lines(args: &[String]) -> Vec<&'static str> {
+    let kws = table();
+    let arg = |i: usize| args.get(i).map(String::as_str).filter(|a| !a.is_empty());
+    let length = longest_match_length(args, &kws);
     // Commands that begin with the first `length` words.
     let begins = |kw: &Kw| kw.words.len() >= length && kw.words[..length].iter().enumerate().all(|(i, w)| arg(i) == Some(*w));
     let mut matches: Vec<(usize, &Kw)> = Vec::new();
@@ -112,16 +121,41 @@ pub fn answer(args: &[String]) -> String {
         lines.extend(kws.iter().filter(|kw| begins(kw)).map(|kw| kw.usage));
     }
     lines.sort_unstable();
-    for l in lines {
+    lines
+}
+
+/// The answer to `args` (the words of the command line, the first being unknown).
+#[must_use]
+pub fn answer(args: &[String]) -> String {
+    let kws = table();
+    let arg = |i: usize| args.get(i).map(String::as_str).filter(|a| !a.is_empty());
+    let length = longest_match_length(args, &kws);
+    let mut out = format!("Unknown command: '{}'", args.first().map_or("", String::as_str));
+    if length == 0 && arg(0).is_none() {
+        out.push_str(". Please enter one of the following commands only:\n");
+    } else {
+        out.push_str(", but maybe one of the following ones is a better match:\n");
+    }
+    for l in matching_lines(args) {
         out.push_str("  ");
         out.push_str(l);
         out.push('\n');
     }
-    out.push_str(
-        "  help [<command>]                        : list matching or all commands\n  \
-         prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt\n  \
-         quit                                    : disconnect\n\n",
-    );
+    out.push_str(TAIL_LINES);
+    out
+}
+
+/// The answer to `help [<words>]`: the oracle's usage list, with the same matcher as the
+/// unknown-command answer but the oracle's heading.
+#[must_use]
+pub fn help_answer(args: &[String]) -> String {
+    let mut out = String::from(HELP_HEADING);
+    for l in matching_lines(args) {
+        out.push_str("  ");
+        out.push_str(l);
+        out.push('\n');
+    }
+    out.push_str(TAIL_LINES);
     out
 }
 

@@ -1,0 +1,7 @@
+The following commands are valid at this level:
+  show servers conn [<backend>]           : dump server connections status (all or for a single backend)
+  show servers state [<backend>]          : dump volatile server information (all or for a single backend)
+  help [<command>]                        : list matching or all commands
+  prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt
+  quit                                    : disconnect
+

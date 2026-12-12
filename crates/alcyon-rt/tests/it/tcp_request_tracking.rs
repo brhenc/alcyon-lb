@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use alcyon_config::ast::{
+use alcyon_config::ast::{Located, 
     BackendSection, Config, FrontendSection, HttpReqAction, HttpReqRule, Mode, Server,
     StickRule, StickRuleType, StickTableConfigAst, TcpReqContentAction, TcpReqContentRule,
 };
@@ -260,14 +260,13 @@ fn an_unrelated_http_request_rule_does_not_switch_off_tracking() {
     let fe_addr2 = common::reserve_addr();
     let mut with_header = tracked();
     with_header.bind = Some(fe_addr2);
-    with_header.http_req_rules = vec![HttpReqRule {
+    with_header.http_req_rules = vec![Located::new(std::num::NonZeroU32::MIN, HttpReqRule {
         action: HttpReqAction::SetHeader {
             name: "X-Unrelated".into(),
             fmt: "1".into(),
         },
         cond: None,
-        line: 0,
-    }];
+    })];
     let with = run_and_show_table(with_header, fe_addr2, 3);
 
     assert_eq!(
@@ -307,14 +306,13 @@ fn track_sc0_at_content_scope_populates_the_stick_table() {
             default_backend: Some("be_track".into()),
             stick_table: Some(table_config()),
             // No stick_rules: the content rule is the only thing that could track.
-            tcp_req_content_rules: vec![TcpReqContentRule {
+            tcp_req_content_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqContentRule {
                 action: TcpReqContentAction::TrackSc { slot: 0,
                     expr: "src".into(),
                     table: None,
                 },
                 cond: None,
-                line: 0,
-            }],
+            })],
             ..Default::default()
         },
         fe_addr,

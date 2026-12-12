@@ -9,7 +9,8 @@
 //! `HAProxy` has and Alcyon does not is refused rather than read and dropped.
 
 use super::*;
-use crate::ast::{LogForwardBind, LogForwardHost, RingFormat, RingServer, RingServerAddr};
+use crate::ast::{LogForwardBind, LogForwardHost, RingFormat, RingServer, RingServerAddr, TlsRange};
+use crate::parser::tls_versions::version_keyword;
 
 /// The sinks `HAProxy` always has: a ring cannot take their names.
 const BUILTIN_SINKS: &[&str] = &["stdout", "stderr", "buf0", "dpapi"];
@@ -39,6 +40,7 @@ pub(crate) fn parse_ring_header(tokens: &[Token], kw: &Token, rings: &[RingSecti
         format: RingFormat::Raw,
         maxlen: None,
         size: 16384,
+        backing_file: None,
         timeout_connect: Duration::from_millis(5000),
         timeout_server: Duration::from_millis(5000),
         servers: Vec::new(),
@@ -68,6 +70,9 @@ pub(crate) fn parse_ring_directive(ring: &mut RingSection, tokens: &[Token], kw:
             ring.maxlen = Some(n);
         }
         "size" => {
+            if ring.backing_file.is_some() {
+                return Err(err(kw, "cannot resize an already mapped file, please specify 'size' before 'backing-file'."));
+            }
             let n = arg.and_then(|a| parse_size(a).ok()).filter(|n| *n > 0);
             let Some(n) = n else {
                 return Err(err(kw, format!("invalid size '{}' for new sink buffer.", arg.map_or("", |a| a.text.as_str()))));
@@ -93,7 +98,14 @@ pub(crate) fn parse_ring_directive(ring: &mut RingSection, tokens: &[Token], kw:
             // Any other `timeout` is read and ignored by `HAProxy` itself.
         }
         "server" => ring.servers.push(parse_ring_server(tokens, kw)?),
-        "backing-file" => return Err(err(kw, "'backing-file' is not implemented: a ring lives in memory only")),
+        "backing-file" => {
+            if ring.backing_file.is_some() {
+                return Err(err(kw, format!("'backing-file' already specified for ring '{}' (was '{}').", ring.name, ring.backing_file.as_deref().unwrap_or(""))));
+            }
+            // An absent argument is the empty path, which the open refuses with
+            // "No such file or directory", exactly as `HAProxy` does.
+            ring.backing_file = Some(arg.map(|a| a.text.clone()).unwrap_or_default());
+        }
         other => return Err(err(kw, format!("unknown statement '{other}'."))),
     }
     Ok(())
@@ -122,16 +134,43 @@ fn parse_ring_server(tokens: &[Token], kw: &Token) -> Result<RingServer, ConfigE
         }
         RingServerAddr::Tcp(sa)
     };
-    let mut server = RingServer { name: name.text.clone(), addr: target, ssl: false, octet_count: false };
+    let mut server = RingServer { name: name.text.clone(), line: kw.line, addr: target, ssl: false, verify_required: false, verify_explicit: false, ca_file: None, octet_count: false, sni: None, ssl_min_ver: None, ssl_max_ver: None };
     let mut i = 3;
     while i < tokens.len() {
+        // The TLS version keywords (`ssl-min-ver`, `ssl-max-ver`, `force-tlsv12`, ...):
+        // the same parser the backend server lines use.
+        let mut range = TlsRange { min: server.ssl_min_ver, max: server.ssl_max_ver };
+        if let Some(last) = version_keyword(&mut range, tokens, i, "'server'")? {
+            server.ssl_min_ver = range.min;
+            server.ssl_max_ver = range.max;
+            i = last + 1;
+            continue;
+        }
         match tokens[i].text.as_str() {
             "ssl" => server.ssl = true,
+            "sni" => {
+                let Some(a) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) else {
+                    return Err(err(&tokens[i], "'sni' expects an expression as argument."));
+                };
+                server.sni = Some(a.text.clone());
+                i += 1;
+            }
             "verify" => {
                 let v = tokens.get(i + 1).map(|t| t.text.as_str());
-                if v != Some("none") {
-                    return Err(err(&tokens[i], "'verify' on a ring server is not implemented: only 'verify none' is"));
+                match v {
+                    Some("none") => (server.verify_required, server.verify_explicit) = (false, true),
+                    Some("required") => (server.verify_required, server.verify_explicit) = (true, true),
+                    other => {
+                        return Err(err(&tokens[i], format!("'verify' : unknown verify method '{}', only 'none' and 'required' are supported.", other.unwrap_or(""))));
+                    }
                 }
+                i += 1;
+            }
+            "ca-file" => {
+                let Some(path) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) else {
+                    return Err(err(&tokens[i], "'ca-file' expects a path as argument."));
+                };
+                server.ca_file = Some(path.text.clone());
                 i += 1;
             }
             "log-proto" => {
@@ -178,6 +217,7 @@ pub(crate) fn parse_log_forward_header(
         log_global: false,
         assume_ntf: false,
         dont_parse: false,
+        backlog: None,
         host: LogForwardHost::Fill,
     })
 }
@@ -192,40 +232,83 @@ pub(crate) fn parse_log_forward_directive(
             let Some(addr) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
                 return Err(err(kw, "<bind> expects <addr:port> as argument."));
             };
-            // A comma list or a `<port>-<end>` range makes several listeners; a
-            // `log-forward` takes one address (Alcyon keeps the single one). A unix path
-            // may carry `:` or `-` in its name and stays a single address.
+            // A UNIX path may carry `:` or `-` in its name and stays a single address,
+            // handled here with its `mode`; every other address goes through the standard
+            // bind parser, which expands a comma list and a `<port>-<end>` range into one
+            // listener per address and per port.
             let expanded = expand_vars(addr.text.as_str());
             let is_unix = expanded.starts_with("unix@") || expanded.starts_with('/');
-            let ranged = !is_unix && expanded.rsplit_once(':').is_some_and(|(_, p)| p.contains('-'));
-            if expanded.contains(',') || ranged {
-                return Err(err(addr, format!(
-                    "'bind {}' in section 'log-forward' : address lists and port ranges are not implemented in Alcyon here.",
-                    addr.text
-                )));
-            }
             let unix = addr.text.strip_prefix("unix@").or_else(|| addr.text.starts_with('/').then_some(addr.text.as_str()));
-            if let Some(path) = unix {
+            if is_unix && unix.is_some() {
+                let path = unix.expect("is_unix");
                 let mut mode = None;
+                let mut uid = None;
+                let mut gid = None;
                 let mut i = 2;
                 while i < tokens.len() {
-                    if tokens[i].text == "mode" {
-                        let m = tokens.get(i + 1).and_then(|t| u32::from_str_radix(&t.text, 8).ok());
-                        mode = Some(m.ok_or_else(|| err(&tokens[i], "'mode' expects an octal file mode"))?);
-                        i += 2;
-                    } else {
-                        return Err(err(&tokens[i], format!("'bind' parameter '{}' is not implemented on a UNIX socket", tokens[i].text)));
+                    let key = tokens[i].text.as_str();
+                    let value = tokens.get(i + 1).filter(|t| !t.text.is_empty());
+                    match key {
+                        "mode" => {
+                            let m = value.and_then(|t| u32::from_str_radix(&t.text, 8).ok());
+                            mode = Some(m.ok_or_else(|| err(&tokens[i], "'mode' expects an octal file mode"))?);
+                            i += 2;
+                        }
+                        "uid" => {
+                            let Some(a) = value else {
+                                return Err(err(&tokens[i], "'uid' : missing value"));
+                            };
+                            uid = Some(super::server_keywords::atol(&a.text) as u32);
+                            i += 2;
+                        }
+                        "gid" => {
+                            let Some(a) = value else {
+                                return Err(err(&tokens[i], "'gid' : missing value"));
+                            };
+                            gid = Some(super::server_keywords::atol(&a.text) as u32);
+                            i += 2;
+                        }
+                        "user" => {
+                            let Some(a) = value else {
+                                return Err(err(&tokens[i], "'user' : missing user name"));
+                            };
+                            match super::proxy::lookup_user_uid(&a.text) {
+                                Some(u) => uid = Some(u),
+                                None => return Err(err(&a, format!("'user' : unknown user name '{}'", a.text))),
+                            }
+                            i += 2;
+                        }
+                        "group" => {
+                            let Some(a) = value else {
+                                return Err(err(&tokens[i], "'group' : missing group name"));
+                            };
+                            match super::proxy::lookup_group_gid(&a.text) {
+                                Some(g) => gid = Some(g),
+                                None => return Err(err(&a, format!("'group' : unknown group name '{}'", a.text))),
+                            }
+                            i += 2;
+                        }
+                        other => {
+                            return Err(err(&tokens[i], format!("unknown keyword '{other}'")));
+                        }
                     }
                 }
-                lf.binds.push(LogForwardBind::Unix { path: path.to_string(), mode });
+                lf.binds.push(LogForwardBind::Unix { path: path.to_string(), mode, uid, gid });
             } else {
                 let binds = super::proxy::parse_bind(tokens, kw, "log-forward", "")?;
-                // Refused above: no comma, no range, so the line is one listener.
-                let bind = binds.into_iter().next().expect("one listener: lists and ranges are refused");
-                if bind.quic {
-                    return Err(err(addr, "QUIC is not supported in a log-forward section"));
+                for bind in binds {
+                    if bind.quic {
+                        return Err(err(addr, "QUIC is not supported in a log-forward section"));
+                    }
+                    if bind.unix.is_some() {
+                        // UNIX address lists are not implemented in Alcyon here.
+                        return Err(err(addr, format!(
+                            "'bind {}' in section 'log-forward' : UNIX address lists are not implemented in Alcyon here.",
+                            addr.text
+                        )));
+                    }
+                    lf.binds.push(LogForwardBind::Tcp(bind));
                 }
-                lf.binds.push(LogForwardBind::Tcp(bind));
             }
         }
         "dgram-bind" => {
@@ -252,7 +335,12 @@ pub(crate) fn parse_log_forward_directive(
             };
             lf.maxconn = a.text.parse().unwrap_or(0);
         }
-        "backlog" => return Err(err(kw, "'backlog' is not implemented in a log-forward section")),
+        "backlog" => {
+            let Some(a) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(err(kw, "'backlog' expects an integer argument."));
+            };
+            lf.backlog = Some(super::scalars::parse_u32(a, "backlog")?);
+        }
         "timeout" => {
             if tokens.get(1).map(|t| t.text.as_str()) == Some("client") {
                 let Some(t) = tokens.get(2).filter(|t| !t.text.is_empty()) else {

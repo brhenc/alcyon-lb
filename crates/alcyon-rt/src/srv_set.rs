@@ -57,6 +57,9 @@ struct Cell {
     status: AtomicU8,
     actconn: AtomicU32,
     rate: RateCtr,
+    /// Set by `purge server` on a server with active streams: it accepts no new requests and
+    /// is deleted once its active stream count drops to zero (`hk::PURGE`).
+    to_purge: std::sync::atomic::AtomicBool,
 }
 
 /// Shared runtime state of one server added after startup (`idx >= base.len()`).
@@ -315,6 +318,15 @@ impl SrvQueue {
         self.counter().fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One more request on this server's queue, only if it holds fewer than `max` (`0`:
+    /// unlimited), decided and counted in one step so that requests arriving together on
+    /// different threads cannot all see room for one more.
+    pub(crate) fn try_inc_below(&self, max: u32) -> bool {
+        self.counter()
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (max == 0 || n < max).then_some(n + 1))
+            .is_ok()
+    }
+
     /// One less.
     #[inline]
     pub(crate) fn dec(&self) {
@@ -345,6 +357,10 @@ pub struct ServerArrays {
     /// Each server's persistence cookie value (`server ... cookie <value>`). A server
     /// without one is never chosen by a cookie, not even by its name.
     server_cookies: Vec<Option<Box<str>>>,
+    /// Each server's dynamic cookie value (`cookie ... dynamic`): what the backend's
+    /// `dynamic-cookie-key` computes for a server without a `cookie` value of its own.
+    /// `None` for a server that has one, or that has no dynamic value.
+    server_dyn_cookies: crate::srv_rt::ServerDynCookies,
     /// `track` of each server (`None` for one that tracks nothing; empty when none does).
     server_track: Option<Arc<Vec<Option<crate::track::Track>>>>,
     /// Each server's current weight and its configured one (`iweight`: what `set server
@@ -380,6 +396,11 @@ pub struct ServerArrays {
     /// Each server's health-check TLS (`check-ssl`, or `ssl` inherited), `None` for
     /// plaintext checks.
     server_check_tls: Vec<Option<Arc<crate::srv_tls::CheckTls>>>,
+    /// Each server's `pool-conn-name` sample expression (`server ... pool-conn-name <expr>`),
+    /// `None` for a server without one: its idle pool is shared across requests (the common
+    /// case, no evaluation on the request path). `None` when no server has one: one pointer
+    /// on every proxy (`struct_sizes.rs`), as `server_track`.
+    server_pool_conn_name: Option<Arc<Vec<Option<Arc<alcyon_sample::Expr>>>>>,
 }
 
 /// One server's `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` TLVs (`srv->pp_tlvs`), compiled once
@@ -517,6 +538,10 @@ pub struct ServerIdArrays {
     server_port_ofst: Vec<i32>,
     /// Sparse `(slot, guid)` for servers configured with `guid <val>` (Decision P3).
     server_guids: Vec<(u32, Box<str>)>,
+    /// Sparse `(slot, path)` for servers whose address is a UNIX socket (`unix@<path>` or
+    /// bare `/<path>`); the server's `SocketAddr` is a placeholder and the path is what the
+    /// connect path uses. Empty when no server of the section is one.
+    server_unix: Vec<(u32, Box<str>)>,
     /// Each server's consistent-hash ring key (`hash-key`); empty when every server uses the
     /// default (`id`), else one per server (read with [`Proxy::server_hash_key`]).
     server_hash_keys: Vec<alcyon_config::ast::HashKey>,
@@ -529,6 +554,7 @@ impl Default for ServerArrays {
             servers: Vec::new().into(),
             server_ids: crate::srv_rt::ServerNames::default(),
             server_cookies: Vec::new(),
+            server_dyn_cookies: crate::srv_rt::ServerDynCookies::default(),
             server_track: None,
             server_weights: std::iter::empty().collect(),
             server_send_proxy: Vec::new(),
@@ -542,6 +568,7 @@ impl Default for ServerArrays {
             server_check_configs: Vec::new(),
             server_tls: Vec::new(),
             server_check_tls: Vec::new(),
+            server_pool_conn_name: None,
         }
     }
 }
@@ -549,7 +576,7 @@ impl Default for ServerArrays {
 impl ServerArrays {
     /// The arrays of a section's `servers`. `fullconn` is the backend's `fullconn` (at least 1
     /// for a backend, `0` for a proxy that is not a dynamic backend).
-    pub(crate) fn build(servers: &[alcyon_config::Server], extras: &alcyon_config::ast::ServerExtras, check_timeout: Option<Duration>, fullconn: u32) -> Self {
+    pub(crate) fn build(servers: &[alcyon_config::Server], extras: &alcyon_config::ast::ServerExtras, check_timeout: Option<Duration>, fullconn: u32, dynamic_cookie_key: Option<&str>, dynamic_enabled: bool) -> Self {
         let status = |i: usize, s: &alcyon_config::Server| AtomicU8::new(initial_status(s, extras.unresolved(i)));
         let n = servers.len();
         // Each server's `minconn` and post-`srv_minmax_conn_apply` `maxconn`: when the
@@ -668,6 +695,19 @@ impl ServerArrays {
             }
             flags.into_boxed_slice()
         });
+        // Each server's `pool-conn-name` expression, in `base` order; `None` when no server has
+        // one. `extras.pool_conn_name` is sparse (server index, expression), as `redir` above.
+        // The expression was already validated by `validate_config` (a bad one refuses the
+        // load), so `parse` cannot fail here.
+        let server_pool_conn_name = (!extras.pool_conn_name.is_empty()).then(|| {
+            let mut exprs: Vec<Option<Arc<alcyon_sample::Expr>>> = vec![None; n];
+            for &(i, ref expr) in &extras.pool_conn_name {
+                if let Some(slot) = exprs.get_mut(i as usize) {
+                    *slot = Some(Arc::new(alcyon_sample::Expr::parse(expr.as_ref()).expect("pool-conn-name expression validated at load")));
+                }
+            }
+            exprs
+        });
         Self {
             cells: Arc::new(ServerCells {
                 base,
@@ -684,6 +724,11 @@ impl ServerArrays {
             servers: servers.iter().map(|s| s.addr).collect(),
             server_ids: servers.iter().map(|s| s.id.clone()).collect(),
             server_cookies: servers.iter().map(|s| s.cookie.as_deref().map(Box::from)).collect(),
+            server_dyn_cookies: if dynamic_cookie_key.is_some() && dynamic_enabled {
+                servers.iter().map(|s| dyn_cookie_value(dynamic_cookie_key, dynamic_enabled, s.addr, s.cookie.is_some())).collect()
+            } else {
+                crate::srv_rt::ServerDynCookies::default()
+            },
             server_track: None,
             server_weights: servers.iter().map(|s| s.weight.unwrap_or(1)).collect(),
             server_send_proxy: servers.iter().map(|s| s.send_proxy).collect(),
@@ -697,6 +742,7 @@ impl ServerArrays {
             server_check_configs: server_check_configs(servers, check_timeout),
             server_tls: Vec::new(),
             server_check_tls: Vec::new(),
+            server_pool_conn_name: server_pool_conn_name.map(Arc::new),
         }
     }
 
@@ -714,6 +760,8 @@ impl ServerArrays {
         tls: Option<Arc<crate::srv_tls::ServerTls>>,
         check_tls: Option<Arc<crate::srv_tls::CheckTls>>,
         observe: Option<ObserveSlot>,
+        dynamic_cookie_key: Option<&str>,
+        dynamic_enabled: bool,
     ) -> (usize, u64) {
         let len = self.server_cookies.len();
         let slot = reuse_slot.unwrap_or(len);
@@ -785,6 +833,8 @@ impl ServerArrays {
 
         let rename_gen = self.cells.current_rename_gen(slot);
         set_or_push(&mut self.server_cookies, slot, s.cookie.as_deref().map(Box::from));
+        let dyn_val = dyn_cookie_value(dynamic_cookie_key, dynamic_enabled, s.addr, s.cookie.is_some());
+        self.server_dyn_cookies.set_or_push(slot, dyn_val.as_deref());
         set_track_slot(&mut self.server_track, slot, None);
         set_or_push(&mut self.server_send_proxy, slot, s.send_proxy);
         set_or_push(&mut self.server_tfo, slot, s.tfo);
@@ -961,6 +1011,7 @@ impl ServerIdArrays {
                 ofst
             },
             server_guids: extras.guid.clone(),
+            server_unix: extras.unix.clone(),
             // `extras.hash_key` is sparse (server index, key); the set keeps one per server, or
             // none when no server of the section sets a non-default key.
             server_hash_keys: if extras.hash_key.is_empty() {
@@ -976,6 +1027,15 @@ impl ServerIdArrays {
             },
         }
     }
+
+    /// The UNIX socket path of server `slot`, if its address is one.
+    #[must_use]
+    pub fn unix_path_at(&self, slot: usize) -> Option<&str> {
+        let s32 = u32::try_from(slot).ok()?;
+        self.server_unix.iter().find(|(i, _)| *i == s32).map(|(_, p)| &**p)
+    }
+
+    /// The `guid` of server `slot`, if configured.
 
     /// The `guid` of server `slot`, if configured.
     #[must_use]
@@ -1032,6 +1092,34 @@ fn pool_cfgs(servers: &[alcyon_config::Server], mode_http: bool) -> Vec<SrvPoolC
     } else {
         servers.iter().map(|s| pool_cfg(s, mode_http)).collect()
     }
+}
+
+/// The dynamic cookie value for `s`: `XXH64(key || addr || htonl(port), 0)` as 16 hex digits,
+/// or `None` when the backend has no dynamic cookie (`dynamic` not set, or no key), when the
+/// server has its own `cookie` value, or when the address is not IPv4/IPv6. Load-time and
+/// CLI-time only: never on the request path.
+pub(crate) fn dyn_cookie_value(key: Option<&str>, enabled: bool, addr: SocketAddr, has_own_cookie: bool) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    let key = key?;
+    if has_own_cookie {
+        return None;
+    }
+    let (addr_bytes, addr_len) = match addr.ip() {
+        IpAddr::V4(a) => {
+            let mut b = [0u8; 16];
+            b[..4].copy_from_slice(&a.octets());
+            (b, 4)
+        }
+        IpAddr::V6(a) => (a.octets(), 16),
+    };
+    let mut buf = Vec::with_capacity(key.len() + addr_len + 4);
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(&addr_bytes[..addr_len]);
+    buf.extend_from_slice(&u32::from(addr.port()).to_be_bytes());
+    let hash = alcyon_sample::hash::hash_xxh64(&buf, 0);
+    Some(format!("{hash:016x}"))
 }
 
 #[allow(clippy::too_many_lines)] // a field-by-field mirror of the section
@@ -1310,6 +1398,7 @@ impl Proxy {
         self.ids.srv.server_guid(idx)
     }
 
+
     /// Whether the configuration disabled the server at `idx` (`SRV_ADMF_CMAINT`).
     #[must_use]
     pub fn server_cmaint(&self, idx: usize) -> bool {
@@ -1490,6 +1579,35 @@ impl Proxy {
     /// The places where the load writes into the set (the proxy is not shared yet).
     pub fn srv_set_mut(&mut self) -> ServerSetMut<'_> {
         ServerSetMut(self)
+    }
+
+    /// Recomputes every server's dynamic cookie from `key` and `enabled` (the CLI's
+    /// `set dynamic-cookie-key` and `enable|disable dynamic-cookie`). A server with its own
+    /// `cookie` value keeps it; a server whose address is not IPv4/IPv6 gets none.
+    pub fn set_dynamic_cookie_key(&mut self, key: Option<&str>) {
+        let enabled = self.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire);
+        let key = key.map(str::to_owned);
+        *self.dynamic_cookie_key.write().expect("dynamic_cookie_key lock") = key.clone().map(Into::into);
+        self.recompute_dynamic_cookies(enabled, key.as_deref());
+    }
+
+    /// Turns the dynamic cookie on or off, then recomputes every server's value.
+    pub fn set_dynamic_cookie_enabled(&mut self, enabled: bool) {
+        self.dynamic_cookie_enabled.store(enabled, std::sync::atomic::Ordering::Release);
+        let key = self.dynamic_cookie_key.read().expect("dynamic_cookie_key lock").clone();
+        self.recompute_dynamic_cookies(enabled, key.as_deref());
+    }
+
+    /// Rebuilds every server's dynamic cookie value from `key` and `enabled`. Called by the
+    /// CLI's `set dynamic-cookie-key` and `enable|disable dynamic-cookie`, on the clone that
+    /// the CLI publishes.
+    fn recompute_dynamic_cookies(&mut self, enabled: bool, key: Option<&str>) {
+        let mut vals: Vec<Option<String>> = Vec::new();
+        for i in 0..self.srv_set().len() {
+            let Some(addr) = self.srv_set().addr_get(i) else { vals.push(None); continue };
+            vals.push(dyn_cookie_value(key, enabled, addr, self.srv_set().own_cookie_at(i).is_some()));
+        }
+        self.srv.server_dyn_cookies = vals.into_iter().collect();
     }
 }
 
@@ -1716,6 +1834,22 @@ impl<'a> ServerSet<'a> {
         }
     }
 
+    /// Whether slot `i` is flagged for purge (`purge server` on an active server).
+    #[inline]
+    #[must_use]
+    pub fn to_purge(&self, i: usize) -> bool {
+        self.cell(i).is_some_and(|c| c.to_purge.load(Ordering::Acquire))
+    }
+
+    /// Flags slot `i` for purge: it accepts no new requests and is deleted once its active
+    /// stream count drops to zero.
+    #[inline]
+    pub fn set_to_purge(&self, i: usize, on: bool) {
+        if let Some(c) = self.cell(i) {
+            c.to_purge.store(on, Ordering::Release);
+        }
+    }
+
     /// Slot `i`'s current weight.
     #[inline]
     #[must_use]
@@ -1827,6 +1961,13 @@ impl<'a> ServerSet<'a> {
         .filter(|_| self.cell(i).is_some())
     }
 
+    /// Counts one more request on slot `i`'s queue if it holds fewer than its `maxqueue`
+    /// (`0`: unlimited); the caller then passes `counted` to `QueueWait::enter`.
+    pub(crate) fn try_reserve_queue(&self, i: usize) -> bool {
+        let max = self.maxqueue_at(i);
+        self.queue_ref(i).is_some_and(|q| q.try_inc_below(max))
+    }
+
     /// Whether slot `i` is a `backup` server.
     #[inline]
     #[must_use]
@@ -1865,13 +2006,24 @@ impl<'a> ServerSet<'a> {
     }
 
     /// Changes slot `i`'s address in place for every worker; false when there is no such slot.
+    /// Recomputes the slot's dynamic cookie for the new address (`srv_set_dyncookie` in
+    /// HAProxy): the value is derived from the address, so it moves with it. An explicit
+    /// server `cookie`, a disabled dynamic cookie, or a missing key leaves the slot empty,
+    /// as `dyn_cookie_value` says.
     #[must_use]
     pub fn set_addr_at(&self, i: usize, a: SocketAddr) -> bool {
-        if i < self.base_len() {
+        let ok = if i < self.base_len() {
             self.0.srv.servers.set(i, a)
         } else {
             self.set_added_addr(i, a)
+        };
+        if ok {
+            let key = self.0.dynamic_cookie_key.read().expect("dynamic_cookie_key lock");
+            let enabled = self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire);
+            let val = dyn_cookie_value(key.as_deref(), enabled, a, self.own_cookie_at(i).is_some());
+            self.0.srv.server_dyn_cookies.set(i, val.as_deref());
         }
+        ok
     }
 
     /// The address of every slot, in order.
@@ -1912,10 +2064,29 @@ impl<'a> ServerSet<'a> {
         self.0.srv.server_check_tls.get(i).and_then(Option::as_ref)
     }
 
-    /// Slot `i`'s persistence cookie value.
+    /// Slot `i`'s `pool-conn-name` expression, `None` when the server has no such expression.
+    #[must_use]
+    pub fn pool_conn_name_at(&self, i: usize) -> Option<&'a Arc<alcyon_sample::Expr>> {
+        self.0.srv.server_pool_conn_name.as_deref().and_then(|v| v.get(i)).and_then(Option::as_ref)
+    }
+
+    /// Slot `i`'s persistence cookie value: the server's own `cookie` value, or the dynamic
+    /// one the backend's `cookie ... dynamic` line computed for a server without one.
     #[inline]
     #[must_use]
     pub fn cookie_at(&self, i: usize) -> Option<&'a str> {
+        self.0
+            .srv
+            .server_cookies
+            .get(i)
+            .and_then(Option::as_deref)
+            .or_else(|| self.0.srv.server_dyn_cookies.get(i))
+    }
+
+    /// Slot `i`'s own `cookie` value (`server ... cookie <value>`), never the dynamic one.
+    #[inline]
+    #[must_use]
+    pub fn own_cookie_at(&self, i: usize) -> Option<&'a str> {
         self.0.srv.server_cookies.get(i).and_then(Option::as_deref)
     }
 
@@ -1944,6 +2115,14 @@ impl<'a> ServerSet<'a> {
     #[must_use]
     pub fn send_proxy_v2_at(&self, i: usize) -> bool {
         self.0.srv.server_send_proxy_v2.get(i).copied().unwrap_or(false)
+    }
+
+    /// Slot `i`'s UNIX socket path (`unix@<path>` or bare `/<path>`), `None` for a server
+    /// whose address is not one. The connect path uses it instead of the placeholder
+    /// `SocketAddr`.
+    #[must_use]
+    pub fn unix_path_at(&self, i: usize) -> Option<&'a str> {
+        self.0.ids.srv.unix_path_at(i)
     }
 
     /// Slot `i`'s SOCKS4 proxy (`socks4 <addr>:<port>`), `None` for a server without one.
@@ -2542,6 +2721,7 @@ impl ServerSetMut<'_> {
         if let Some(ck) = self.0.srv.server_cookies.get_mut(slot) {
             *ck = None;
         }
+        self.0.srv.server_dyn_cookies.set(slot, None);
         self.0.ids.srv.server_guids.retain(|(i, _)| *i != slot32);
         set_track_slot(&mut self.0.srv.server_track, slot, None);
         self.0.srv_set().retr_remove(slot);
@@ -2591,6 +2771,7 @@ impl ServerSetMut<'_> {
             self.0.has_observe = true;
         }
         let check_cfg = build_check_config(s, check_timeout).map(Arc::new);
+        let (dyn_key, dyn_enabled) = (self.0.dynamic_cookie_key.read().unwrap().clone(), self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire));
         let (slot, rename_gen) = self.0.srv.insert_at(
             reuse_slot,
             s,
@@ -2601,6 +2782,8 @@ impl ServerSetMut<'_> {
             tls,
             check_tls,
             observe,
+            dyn_key.as_deref(),
+            dyn_enabled,
         );
         if track.is_some() {
             set_track_slot(&mut self.0.srv.server_track, slot, track);
@@ -3293,5 +3476,32 @@ mod tests {
         assert_eq!((p.server_init_health(0), p.server_init_health(slot)), (0, 9));
         assert_eq!(p.srv_set().port_ofst_at(1), 5, "the configured slot keeps its offset");
         assert_eq!(p.srv_set().port_ofst_at(0), 0);
+    }
+}
+
+#[cfg(test)]
+mod dyn_cookie_tests {
+    use super::*;
+    use std::net::{IpAddr, SocketAddr};
+
+    #[test]
+    fn disabled_or_keyless_or_own_cookie_give_no_value() {
+        let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)), 18661);
+        assert_eq!(dyn_cookie_value(Some("secret"), false, addr, false), None);
+        assert_eq!(dyn_cookie_value(None, true, addr, false), None);
+        assert_eq!(dyn_cookie_value(Some("secret"), true, addr, true), None);
+    }
+
+    #[test]
+    fn v4_and_v6_values_are_16_hex_digits() {
+        let v4 = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)), 18661);
+        let v4_value = dyn_cookie_value(Some("secret"), true, v4, false).expect("a value");
+        assert_eq!(v4_value.len(), 16);
+        assert!(v4_value.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let v6 = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::new(0x7f00, 0, 0, 0, 0, 0, 0, 1)), 18661);
+        let v6_value = dyn_cookie_value(Some("secret"), true, v6, false).expect("a value");
+        assert_eq!(v6_value.len(), 16);
+        assert_ne!(v4_value, v6_value);
     }
 }

@@ -69,6 +69,7 @@ fn test_sni_multi_cert_dispatch() {
         client_auth: None,
         addr: "127.0.0.1:443".parse().expect("addr"),
         unix: None,
+        abstract_bind: None,
         quic: false,
         ssl: true,
         crt,
@@ -91,6 +92,8 @@ fn test_sni_multi_cert_dispatch() {
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        guid: None,
+        http_hardening: 0,
     };
     let bind = alcyon_tls::tcp::from_bind_config(&bind).expect("bind");
 

@@ -16,6 +16,7 @@ fn bind(crt: Vec<String>) -> BindConfig {
         client_auth: None,
         addr: "127.0.0.1:443".parse().unwrap(),
         unix: None,
+        abstract_bind: None,
         quic: false,
         ssl: true,
         crt,
@@ -38,6 +39,8 @@ fn bind(crt: Vec<String>) -> BindConfig {
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        guid: None,
+        http_hardening: 0,
     }
 }
 

@@ -49,11 +49,67 @@ pub use ring::*;
 
 pub mod resolvers;
 pub use resolvers::*;
+pub mod http_hardening;
+pub use http_hardening::*;
 
 pub mod crt_store;
 pub use crt_store::*;
 pub mod mailers;
 pub use mailers::*;
+
+/// A parsed rule paired with the 1-based configuration line it was written on.
+///
+/// Using [`std::num::NonZeroU32`] eliminates the `line: 0` sentinel: a rule cannot be
+/// constructed without a line, and the outer rule parser is the only place that wraps a
+/// rule in `Located` from the directive keyword's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located<T> {
+    /// 1-based configuration line the rule was written on.
+    pub line: std::num::NonZeroU32,
+    pub rule: T,
+}
+
+impl<T> Located<T> {
+    #[must_use]
+    pub const fn new(line: std::num::NonZeroU32, rule: T) -> Self {
+        Self { line, rule }
+    }
+
+    /// Wraps `rule` with a 1-based `usize` line number, rejecting `0` or lines that
+    /// overflow `u32`.
+    ///
+    /// # Errors
+    /// Returns a [`crate::ConfigError`] when `line` is `0` or exceeds `u32::MAX`.
+    pub fn at(line: usize, rule: T) -> Result<Self, crate::ConfigError> {
+        let n = u32::try_from(line)
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .ok_or_else(|| {
+                crate::ConfigError::new(
+                    line,
+                    1,
+                    format!("rule line number {line} is out of range (must be 1..={})", u32::MAX),
+                )
+            })?;
+        Ok(Self { line: n, rule })
+    }
+}
+
+impl<T> std::ops::Deref for Located<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.rule
+    }
+}
+
+impl<T> std::ops::DerefMut for Located<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.rule
+    }
+}
 
 /// Full `HAProxy` configuration containing one or more proxy sections.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -106,6 +162,8 @@ pub struct Config {
     /// Warnings of the proxy sections' keywords (`stats show-desc` without text), printed
     /// by the caller as `HAProxy` prints them while it loads.
     pub proxy_warnings: Vec<crate::ast::global::LoadWarning>,
+    /// The `healthcheck <name>` sections, in the order written.
+    pub healthchecks: Vec<crate::ast::HealthcheckSection>,
 }
 
 /// A `.warning` or `.notice` directive that was in force.

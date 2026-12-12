@@ -87,6 +87,9 @@ pub struct IdleKey {
     pub addr: SocketAddr,
     /// The SNI of a TLS connection.
     pub name: Option<String>,
+    /// The `pool-conn-name` sample's hash for this request (0: the server has no
+    /// `pool-conn-name`); a pooled connection is only reused for a request with the same key.
+    pub pool_key: u64,
 }
 
 /// An idle server connection: its socket and, for TLS, its session.
@@ -97,6 +100,9 @@ pub struct IdleConn {
     /// Its local address (`%bi`/`%bp`), read when it was opened: the stream that takes it
     /// again has it without a `getsockname` (T550 Q8).
     pub src: Option<SocketAddr>,
+    /// The number of requests this connection has already carried (`bs.id` of the next
+    /// request that takes it).
+    pub req_count: u16,
 }
 
 impl IdleConn {
@@ -133,6 +139,9 @@ struct Pooled {
     addr: SocketAddr,
     name: Option<String>,
     safe: bool,
+    /// The `pool-conn-name` sample's hash for the request that kept this connection (0: the
+    /// server has no `pool-conn-name`); reused only for a request with the same key.
+    pool_key: u64,
     conn: IdleConn,
 }
 
@@ -257,6 +266,22 @@ struct WorkerPool {
 
 impl WorkerPool {
     /// Server `srv`'s lists, if it has any: by index, hashed only for a server the pool was
+    /// not sized for. Read-only, for the CLI's `show servers conn` dump.
+    fn srv_ref(&self, srv: (usize, usize)) -> Option<&SrvIdle> {
+        if let Some(d) = self.dense.as_ref() {
+            if let Some(i) = d.at(srv) {
+                let k = *self.slot.get(i)?;
+                return self.slab.get(k as usize).map(|e| &e.1);
+            }
+            if let Some(off) = d.added_offset(srv) {
+                let k = *self.added_slots.get(srv.0)?.get(off)?;
+                return self.slab.get(k as usize).map(|e| &e.1);
+            }
+        }
+        self.servers.get(&srv)
+    }
+
+    /// Server `srv`'s lists, if it has any: by index, hashed only for a server the pool was
     /// not sized for.
     fn srv_mut(&mut self, srv: (usize, usize)) -> Option<&mut SrvIdle> {
         if let Some(d) = self.dense.as_ref() {
@@ -366,7 +391,7 @@ impl WorkerPool {
         if s.conns.try_reserve(1).is_err() {
             return Err((conn, key));
         }
-        s.conns.push_back(Pooled { addr: key.addr, name: key.name, safe: is_safe, conn });
+        s.conns.push_back(Pooled { addr: key.addr, name: key.name, safe: is_safe, pool_key: key.pool_key, conn });
         s.safe += usize::from(is_safe);
         let mut armed = None;
         if s.purge_at.is_none() {
@@ -399,7 +424,7 @@ impl WorkerPool {
             (true, Always) => &[true, false],
         };
         for &safe in order {
-            if let Some(pos) = s.conns.iter().position(|p| p.safe == safe && p.addr == key.addr && p.name == key.name) {
+            if let Some(pos) = s.conns.iter().position(|p| p.safe == safe && p.addr == key.addr && p.name == key.name && p.pool_key == key.pool_key) {
                 let p = s.conns.remove(pos)?;
                 s.safe -= usize::from(safe);
                 self.conns -= 1;
@@ -537,6 +562,10 @@ impl SrvIdleCount {
 }
 
 impl IdlePools {
+    /// The number of workers (`nbthread`); the header prints `idle_per_thr[%d]`.
+    #[must_use]
+    pub fn workers(&self) -> usize { self.slots.len() }
+
     /// The pools of `workers` workers, `tune.idle-pool.shared` read from `config`, with
     /// `tune.pool-low-fd-ratio` and `tune.pool-high-fd-ratio` of the `maxsock` the
     /// configuration gives (`global maxconn` as [`crate::globalconn`] settled it).
@@ -601,9 +630,17 @@ impl IdlePools {
         (idle, peak)
     }
 
+    /// Read-only [`IdlePools::srv_need`]: the same three values, without raising the
+    /// server's peak and estimate (the dump must not move the counters it prints).
+    pub fn srv_need_read(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
+        self.with_count(proxies, srv, |n| {
+            (n.idle.load(Ordering::Relaxed), n.peak.load(Ordering::Relaxed).max(used), n.est_need.load(Ordering::Relaxed).max(used))
+        })
+    }
+
     /// [`IdlePools::srv_seen`], with the server's estimated need, also raised to `used`
     /// (`srv_use_conn`).
-    fn srv_need(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
+    pub fn srv_need(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
         self.with_count(proxies, srv, |n| {
             let peak = n.peak.fetch_max(used, Ordering::Relaxed).max(used);
             let est = n.est_need.fetch_max(used, Ordering::Relaxed).max(used);
@@ -620,6 +657,24 @@ impl IdlePools {
             n.idle.fetch_add(added, Ordering::Relaxed);
             let _ = n.idle.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(removed)));
         });
+    }
+
+    /// Per-worker idle connection counts for server `srv` (`idle_per_thr[thr]`), read at
+    /// dump time: one entry per worker, zero where the pool has no lists for the server.
+    pub fn per_thread_idle(&self, srv: (usize, usize)) -> Vec<usize> {
+        self.slots.iter().map(|slot| {
+            let pool = Self::lock(slot);
+            pool.srv_ref(srv).map_or(0, |s| s.conns.len())
+        }).collect()
+    }
+
+    /// Per-worker safe idle connection counts for server `srv` (`safe_nb`): the connections
+    /// that carried two or more requests, summed over the workers.
+    pub fn per_thread_safe(&self, srv: (usize, usize)) -> Vec<usize> {
+        self.slots.iter().map(|slot| {
+            let pool = Self::lock(slot);
+            pool.srv_ref(srv).map_or(0, |s| s.safe)
+        }).collect()
     }
 
     /// Worker `wid`'s handle.
@@ -647,18 +702,19 @@ mod hk {
     pub const STICK: usize = 1;
     /// The idle server connections beyond need (`pool-purge-delay`): at the pool's own time.
     pub const IDLE_PURGE: usize = 2;
-    pub const N: usize = 3;
+    pub const PURGE: usize = 3;
+    pub const N: usize = 4;
     /// The period of each periodic concern, in ms (`IDLE_PURGE` has none: the pool says).
-    pub const PERIOD_MS: [u32; N] = [100, 250, 0];
+    pub const PERIOD_MS: [u32; N] = [100, 250, 0, 100];
     /// Runs a periodic concern makes with no work since its last before its timer stops (an
     /// idle worker sleeps until something is due): the trim's 600 ms; the stick tables' expiry is
     /// armed as long as a table exists.
-    pub const TAIL: [u8; N] = [6, u8::MAX, 0];
+    pub const TAIL: [u8; N] = [6, u8::MAX, 0, 0];
 }
 
 /// The housekeeping tasks and what decides their timers.
-#[derive(Debug)]
 struct Housekeeping {
+    // Gather is not Debug; the field is only read on the cold path.
     tasks: [TaskRef; hk::N],
     /// Concerns whose task has a timer queued.
     armed: u8,
@@ -674,6 +730,9 @@ struct Housekeeping {
     /// The last pass did work: the pools' counts it left may not be published yet, and the
     /// poller must not sleep past the publish interval (T659).
     worked: bool,
+    /// A server flagged for purge whose idle-connection close is in flight: the gather it
+    /// answers with the per-worker stream count, and the server it is for.
+    purge_pending: Option<(usize, usize, std::sync::Arc<crate::mailbox::Gather<u64>>)>,
 }
 
 impl Housekeeping {
@@ -692,7 +751,7 @@ impl Housekeeping {
         }
         // Without a table the expiry counts as armed: nothing ever arms it.
         let armed = if stick { armed } else { armed | (1 << hk::STICK) };
-        Housekeeping { tasks, armed, seen_runs: [0; hk::N], idle_runs: [0; hk::N], purge_at: None, own_runs: 0, worked: false }
+        Housekeeping { tasks, armed, seen_runs: [0; hk::N], idle_runs: [0; hk::N], purge_at: None, own_runs: 0, worked: false, purge_pending: None }
     }
 }
 
@@ -1008,11 +1067,11 @@ mod shared_pool_tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().expect("pair");
         // Non-blocking, as every server socket is: an event's read must not wait.
         a.set_nonblocking(true).expect("nonblocking");
-        (IdleConn { fd: OwnedFd::from(a), xprt: crate::xprt::ServerXprt::Plain, src: None }, b)
+        (IdleConn { fd: OwnedFd::from(a), xprt: crate::xprt::ServerXprt::Plain, src: None, req_count: 0 }, b)
     }
 
     fn key() -> IdleKey {
-        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None }
+        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0 }
     }
 
     const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1 };
@@ -1346,11 +1405,11 @@ mod pool_tests {
     use super::*;
 
     fn conn() -> IdleConn {
-        IdleConn { fd: OwnedFd::from(std::fs::File::open("/dev/null").expect("open")), xprt: crate::xprt::ServerXprt::Plain, src: None }
+        IdleConn { fd: OwnedFd::from(std::fs::File::open("/dev/null").expect("open")), xprt: crate::xprt::ServerXprt::Plain, src: None, req_count: 0 }
     }
 
     fn key() -> IdleKey {
-        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None }
+        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0 }
     }
 
     const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1 };
@@ -1399,7 +1458,7 @@ mod pool_tests {
         let mut pool = WorkerPool::default();
         // A socket pair: the idle connection must look alive to be taken.
         let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
-        let c = IdleConn { fd: OwnedFd::from(a), xprt: crate::xprt::ServerXprt::Plain, src: None };
+        let c = IdleConn { fd: OwnedFd::from(a), xprt: crate::xprt::ServerXprt::Plain, src: None, req_count: 0 };
         assert!(pool.keep(key(), c, false, CFG, 3, t0).is_ok());
         assert!(pool.take(&key(), false, alcyon_config::HttpReuse::Safe).is_some());
         pool.purge(t0 + Duration::from_millis(500), |_| 0);
@@ -1448,6 +1507,7 @@ fn attach_server_to(
     srv_fd: OwnedFd,
     now: Tick,
 ) {
+    sess.set_nolinger_srv(proxies[be_idx].nolinger);
     // `option srvtcpka` (src/proto_tcp.c, `tcp_connect_server`): the keepalive options are
     // set on the freshly connected socket, so a connection later reused from the idle pool
     // keeps them.
@@ -1593,9 +1653,52 @@ fn with_server_sni<R>(
 }
 
 /// The pool key of a connection to `addr` for server `s_idx` of backend `be_idx`, opened
-/// with `sni` (a plaintext connection has none); none without a server.
-fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>) -> Option<IdleKey> {
-    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni })
+/// with `sni` (a plaintext connection has none) and the `pool-conn-name` sample's hash for
+/// `pool_key` (0: no `pool-conn-name`); none without a server.
+fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>, pool_key: u64) -> Option<IdleKey> {
+    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni, pool_key })
+}
+
+/// The `pool-conn-name` sample's hash for the request `sess` carries to server `s_idx` of
+/// backend `be_idx` (0: the server has no `pool-conn-name`, the common case: a single lookup,
+/// no evaluation). A request whose expression has no sample is pooled apart from one whose
+/// sample is empty, as `HAProxy`'s `conn_hash` does.
+#[inline]
+fn pool_conn_key(sess: &TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, s_idx: Option<usize>) -> u64 {
+    let Some(expr) = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().pool_conn_name_at(i))) else {
+        return 0;
+    };
+    pool_conn_key_eval(sess, proxies, fe_idx, be_idx, expr)
+}
+
+/// [`pool_conn_key`], when the server has a `pool-conn-name`: the sample evaluated at the
+/// acquire (where the request is still the session's) and hashed (a `None` sample is a
+/// sentinel distinct from an empty string). The result is stored on the session and read at
+/// the release, when the request's sample is no longer available.
+#[inline]
+fn pool_conn_hash(sample: &Sample) -> u64 {
+    match sample {
+        Sample::Str(s) => alcyon_sample::hash::hash_xxh64(s.as_bytes(), 0),
+        Sample::Bin(b) => alcyon_sample::hash::hash_xxh64(&b, 0),
+        Sample::Sint(i) => alcyon_sample::hash::hash_xxh64(&i.to_le_bytes(), 0),
+        Sample::Bool(b) => alcyon_sample::hash::hash_xxh64(&[*b as u8], 0),
+        Sample::Ipv4(ip) => alcyon_sample::hash::hash_xxh64(&ip.octets(), 0),
+        Sample::Ipv6(ip) => alcyon_sample::hash::hash_xxh64(&ip.octets(), 0),
+        Sample::Meth(m) => alcyon_sample::hash::hash_xxh64(m.as_str().as_bytes(), 0),
+    }
+}
+
+#[inline(never)]
+fn pool_conn_key_eval(sess: &TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, expr: &Expr) -> u64 {
+    let stick = StickView::new(proxies, &sess.tracked_sc);
+    let fc = crate::proxy::ConnView::from_conn(sess);
+    let pv = ProxiesView(proxies);
+    let phase = stream_sample_ctx(sess, &proxies[fe_idx], &proxies[be_idx], &pv, &stick, fc.as_ref());
+    let ctx = phase.as_ctx();
+    match expr.eval_sample(sample_registry(), &ctx) {
+        Some(sample) => pool_conn_hash(&sample),
+        None => u64::MAX,
+    }
 }
 
 #[inline]
@@ -1748,7 +1851,7 @@ thread_local! {
     };
 }
 
-fn tick_local(pick: impl Fn(&ThreadRates) -> (&RateCtr, &AtomicU32)) {
+fn tick_local(pick: impl Fn(&ThreadRates) -> (&RateCtr, &AtomicU32), calculate_max: bool) {
     LOCAL_RATES.with(|r| {
         let epoch = CLEAR_EPOCH.load(Ordering::Relaxed);
         if r.epoch.load(Ordering::Relaxed) != epoch {
@@ -1758,9 +1861,11 @@ fn tick_local(pick: impl Fn(&ThreadRates) -> (&RateCtr, &AtomicU32)) {
         }
         let (ctr, max) = pick(r);
         ctr.tick();
-        let rate = u32::try_from(ctr.rate()).unwrap_or(u32::MAX);
-        if rate > max.load(Ordering::Relaxed) {
-            max.store(rate, Ordering::Relaxed);
+        if calculate_max {
+            let rate = u32::try_from(ctr.rate()).unwrap_or(u32::MAX);
+            if rate > max.load(Ordering::Relaxed) {
+                max.store(rate, Ordering::Relaxed);
+            }
         }
     });
 }
@@ -1817,13 +1922,13 @@ pub fn clear_rate_maxima() {
 /// One accepted client connection, counted before `tcp-request connection` rules run
 /// (`listener_accept`: rejected and silently dropped connections are in `ConnRate`).
 /// Not for the CLI, which `HAProxy` binds unlimited (`BC_O_UNLIMITED`).
-pub(crate) fn count_global_conn() {
-    tick_local(|r| (&r.conn, &r.max_conn));
+pub(crate) fn count_global_conn(calculate_max: bool) {
+    tick_local(|r| (&r.conn, &r.max_conn), calculate_max);
 }
 
 /// One session, counted once the connection survived the `tcp-request connection` rules.
-pub(crate) fn count_global_sess() {
-    tick_local(|r| (&r.sess, &r.max_sess));
+pub(crate) fn count_global_sess(calculate_max: bool) {
+    tick_local(|r| (&r.sess, &r.max_sess), calculate_max);
 }
 
 /// Accumulated statistics per proxy.
@@ -1971,6 +2076,10 @@ pub struct ProxyIdInfo {
     /// listener, and with one thread group (all Alcyon runs) that is one listener for all
     /// threads (`l->nbconn` against `bind_conf->maxconn`). Unlimited when not set.
     pub bind_maxconn: Vec<crate::srv_rt::ConnLimit>,
+    /// The listeners' live active connection counts, one per `bind` line (same order as
+    /// `listener_ids`): what `%[dst_conn]` reads. Always present (one `AtomicU32` per bind),
+    /// unlike `li_rows`, which is only built with `socket-stats`.
+    pub listener_act_conn: Vec<Arc<AtomicU32>>,
     /// `option socket-stats`: the per-listener counters, one row per `bind` line (same order
     /// as `listener_ids`), or `None` when the proxy does not set the option: no allocation and
     /// no cost to the rest of the frontend.
@@ -2190,6 +2299,10 @@ pub struct Proxy {
     pub has_frontend: bool,
     /// A `backend` or a `listen`: what the server-state fetches' backend arguments name.
     pub has_backend: bool,
+    /// `stats calculate-max-counters`: when `false`, the high-water mark counters (`smax`,
+    /// `qmax`, `max_conn`, `rate_max`, `conn_rate_max`, `req_rate_max`, `SSL_MAX`) are not
+    /// computed on the data path (`GTUNE_NO_MAX_COUNTER`); totals keep updating.
+    pub calculate_max_counters: bool,
     /// The frontend's control state (`disable`/`enable`/`shutdown frontend`): only a
     /// frontend or a `listen` carries it; backends stay `OPEN` and are never reported.
     pub frontend_state: FrontendState,
@@ -2210,6 +2323,12 @@ pub struct Proxy {
     /// The `cookie` line (`ck_opts`, `cookie_*`): persistence by a cookie. Only a backend
     /// (or a `listen`) has one.
     pub cookie: Option<alcyon_config::CookieConfig>,
+    /// `dynamic-cookie-key`: the secret the dynamic cookie values are computed from.
+    /// Shared by every worker clone; changed only by the CLI's `set dynamic-cookie-key`.
+    pub dynamic_cookie_key: Arc<std::sync::RwLock<Option<Box<str>>>>,
+    /// `cookie ... dynamic`: whether the dynamic cookie is computed at all. Shared by every
+    /// worker clone; changed only by the CLI's `enable|disable dynamic-cookie`.
+    pub dynamic_cookie_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub cliexp: Vec<alcyon_proto::CompiledExp>,
     pub srvexp: Vec<alcyon_proto::CompiledExp>,
     pub next_server_idx: Arc<AtomicUsize>,
@@ -2241,15 +2360,15 @@ pub struct Proxy {
     pub acls: alcyon_sample::Acls,
     pub stick_table: Option<Arc<StickTable>>,
     pub stick_rules: Vec<StickRule>,
-    pub tcp_req_conn_rules: Vec<alcyon_config::TcpReqConnRule>,
-    pub tcp_req_session_rules: Vec<alcyon_config::TcpReqSessionRule>,
-    pub tcp_req_content_rules: Vec<alcyon_config::TcpReqContentRule>,
+    pub tcp_req_conn_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqConnRule>>,
+    pub tcp_req_session_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqSessionRule>>,
+    pub tcp_req_content_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqContentRule>>,
     pub tcp_req_inspect_delay: Option<Duration>,
-    pub tcp_res_content_rules: Vec<alcyon_config::TcpResContentRule>,
+    pub tcp_res_content_rules: Vec<alcyon_config::Located<alcyon_config::TcpResContentRule>>,
     pub tcp_res_inspect_delay: Option<Duration>,
-    pub http_req_rules: Vec<alcyon_config::HttpReqRule>,
-    pub http_res_rules: Vec<alcyon_config::HttpResRule>,
-    pub http_after_res_rules: Vec<alcyon_config::HttpAfterResRule>,
+    pub http_req_rules: Vec<alcyon_config::Located<alcyon_config::HttpReqRule>>,
+    pub http_res_rules: Vec<alcyon_config::Located<alcyon_config::HttpResRule>>,
+    pub http_after_res_rules: Vec<alcyon_config::Located<alcyon_config::HttpAfterResRule>>,
     /// The three HTTP rule lists' conditions, expressions (`capture`, `set-var`) and formats,
     /// compiled when the proxy is built.
     pub rules: Box<crate::rule_compiled::Rules>,
@@ -2269,10 +2388,18 @@ pub struct Proxy {
     /// server before the request is load-balanced instead. Stored as `n + 1`; `0` (`n = -1`) is no
     /// limit, `1` (`n = 0`) is never queue (T281).
     pub max_ka_queue: i32,
+    /// `rate-limit sessions <n>` (`fe_sps_lim`): the per-frontend session-rate ceiling in
+    /// sessions/second. `0` (the default) is no limit. Read on the accept path; written once at
+    /// load.
+    pub rate_limit_sessions: u32,
     /// Whether a client that leaves aborts its request at the server, in the queue or while
     /// connecting (`option abortonclose`, on for HTTP unless `no option abortonclose`). A
     /// backend's: the stream's backend decides, as `proxy_abrt_close(s->be)`.
     pub abortonclose: bool,
+    /// `option nolinger`: close sockets with `SO_LINGER { l_onoff = 1, l_linger = 0 }` instead
+    /// of a FIN, so the kernel sends a TCP RST (`PR_O_TCP_NOLING`). Off unless the section
+    /// says so.
+    pub nolinger: bool,
     /// `option h1-case-adjust-bogus-client` / `-server` ([`alcyon_config::H1_ADJ_CLIENT`], `_SERVER`).
     pub h1_adjust: u8,
     /// The global `h1-case-adjust` table: lower-case name to the name to write. Set on every
@@ -2306,6 +2433,11 @@ pub struct Proxy {
     /// `option disable-h2-upgrade`: forbid the implicit h2c upgrade on a plain HTTP/1
     /// listener; a preface is answered with `405` instead. Set at load; read only.
     pub disable_h2_upgrade: bool,
+    /// `option http-use-proxy-header`: a request whose target is not origin-form (an
+    /// absolute URI, or `CONNECT x:443`) is treated as a forward-proxy request
+    /// (`TX_USE_PX_CONN`): basic auth reads `Proxy-Authorization` and the auth reply is
+    /// `407` with `Proxy-Authenticate`. Set at load; read only.
+    pub use_proxy_header: bool,
     /// `option dontlog-normal`, `option log-separate-errors`, `option logasap`: the
     /// `alcyon_config::LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -2414,6 +2546,17 @@ impl Proxy {
     #[must_use]
     pub fn counters(&self) -> &ProxyStats {
         &self.stats[0]
+    }
+
+    /// The listener's live active connection count (`l->nbconn`), as `%[dst_conn]` reads it.
+    /// `0` when the session came in on no listener (a QUIC stream) or the listener is not
+    /// one of this proxy's binds.
+    #[inline]
+    #[must_use]
+    pub fn listener_act_conn(&self, luid: Option<u32>) -> u32 {
+        let Some(luid) = luid else { return 0 };
+        let Some(idx) = self.ids.listener_ids.iter().position(|&id| id == luid) else { return 0 };
+        self.ids.listener_act_conn.get(idx).map(|c| c.load(Ordering::Relaxed)).unwrap_or(0)
     }
 
     /// `option socket-stats`: the counters of the listener a session came in on (`luid`), or
@@ -2620,6 +2763,9 @@ pub struct SessionEntry {
     /// Requests the server connection has carried (saturating at 2): from the second it is
     /// kept in the server's safe list (`http-reuse`).
     pub srv_served: u8,
+    /// The number of requests the server connection has carried (`bs.id`): 0 on a fresh
+    /// connection, incremented once per request, and handed to the pool on release.
+    pub bs_id: u16,
     /// A finished transaction's log line, waiting to be sent to its frontend's targets.
     pub log_line: Option<Vec<u8>>,
     /// `log_line` is a failed stream's: `option log-separate-errors` sends it at `err`.
@@ -3022,6 +3168,9 @@ pub struct Engine {
     /// The `level` of the stats socket (`stats socket ... level`): what each new CLI connection
     /// may do. Unset means admin, as before the level was honoured.
     pub cli_level: crate::applet::CliLevel,
+    /// The `severity-output` format of the first stats socket: what new CLI connections prefix
+    /// their feedback with. `None` (`none`): no prefix.
+    pub cli_severity_output: Option<crate::applet::SeverityOutput>,
     /// `stats timeout`, in ms: how long a CLI connection may stay idle.
     pub cli_timeout_ms: u32,
     /// `stats maxconn`: CLI connections served at once; the listeners stop accepting at it.
@@ -3137,6 +3286,8 @@ struct ExtraCli {
     name: String,
     ident: Option<(u64, u64)>,
     level: crate::applet::CliLevel,
+    /// The `severity-output` format this socket binds (`None`: no prefix).
+    severity_output: Option<crate::applet::SeverityOutput>,
 }
 
 impl Engine {
@@ -3276,7 +3427,7 @@ impl Engine {
         }
     }
 
-    /// The stats sockets' part of a `SIGTTIN`, and all of one after a resume an abstract
+    /// The stats sockets' part of a `SIGTTIN`, and all of one after a resume an abstract_bind
     /// name refused (still held): that name is tried again (T370), and only `GLOBAL` is
     /// reported.
     fn resume_cli_again(&mut self) {
@@ -3320,7 +3471,7 @@ impl Engine {
         );
     }
 
-    /// The stats sockets' part of [`Self::pause_on_signal`]: the abstract ones let go of
+    /// The stats sockets' part of [`Self::pause_on_signal`]: the abstract_bind ones let go of
     /// their names, whose successor started with `-sf` cannot share them; it sends this
     /// when its bind finds one in use, as `HAProxy`'s does (T354). The TCP ones stop
     /// listening (unless handed over). Both leave the poller until `SIGTTIN`.
@@ -3473,8 +3624,6 @@ fn listeners_for(
     let mut out = Vec::new();
     for fd in crate::handover::take_inherited(worker_id, addr) {
         match Listener::adopt(fd, addr, proxy, tuning) {
-            // The backlog it keeps is its first process's; a resume after SIGTTOU
-            // `listen()`s with this configuration's, as `tcp_resume_receiver` does.
             Ok(mut l) => {
                 l.backlog = backlog;
                 out.push(l);
@@ -3483,7 +3632,7 @@ fn listeners_for(
         }
     }
     if out.is_empty() {
-        out.push(Listener::bind_tuned(addr, backlog, proxy, tuning)?);
+        out.push(Listener::bind_tuned_no_listen(addr, backlog, proxy, tuning)?);
     }
     for l in &out {
         crate::handover::expose(l.addr(), l.borrowed_fd())?;
@@ -3549,50 +3698,15 @@ fn proxy_binds<'a>(config: &'a Config) -> Vec<(&'static str, &'a str, u32, u32, 
     out
 }
 
-/// One TCP bind, checked the way a worker would bind it (same socket options,
-/// [`crate::listener::Listener::bind_tuned`]); the [`BindFailure`] when it fails. The
-/// check socket is closed as soon as the `bind` returns: the workers open the real
-/// listening sockets. On a reload the replaced process's sockets are handed over with
-/// `SO_REUSEPORT` set, so the check bind on the same address only ever succeeds.
-fn prebind_tcp_one(
-    line: usize,
-    addr: SocketAddr,
-    sock: Option<&alcyon_config::ast::SocketTuning>,
-    p_backlog: u32,
-    p_maxconn: u32,
-    proxy_type: &'static str,
-    proxy: &str,
-) -> Option<BindFailure> {
-    let backlog = crate::listener::listener_backlog(sock.and_then(|s| s.backlog), p_backlog, sock.and_then(|s| s.maxconn).unwrap_or(0), p_maxconn);
-    let err = crate::listener::Listener::bind_tuned(
-        addr,
-        backlog,
-        0,
-        sock.unwrap_or(&alcyon_config::ast::SocketTuning::default()),
-    )
-    .err()?;
-    let why = err.to_string();
-    let why = why.split(" (os error").next().unwrap_or(&why);
-    Some(BindFailure {
-        line,
-        proxy_type,
-        proxy: proxy.to_string(),
-        proto: if addr.is_ipv4() { "tcpv4" } else { "tcpv6" },
-        // `sock_inet.c`: the address is printed without brackets, so an IPv6 listener
-        // ends `for [::1:port]`.
-        errmsg: format!("cannot bind socket ({why}) for [{}:{}]", addr.ip(), addr.port()),
-    })
-}
-
-/// Checks every TCP `bind` (IPv4 and IPv6) once before the worker threads start, so a
-/// failure is reported as `HAProxy`'s `protocol_bind_all` reports it -- one `[ALERT]`
-/// line per failed bind, **all** of them, before the last line -- instead of surfacing
-/// late in a worker. Each check performs the socket creation, options and `bind` a
-/// worker would ([`crate::listener::Listener::bind_tuned`]), closes the socket, and
-/// moves on to the next bind.
-///
-/// QUIC binds are pre-bound separately ([`prebind_quic`]); unix binds by
+/// Checks every TCP `bind` (IPv4 and IPv6) before the worker threads start, the way
+/// `HAProxy`'s `protocol_bind_all` does: every failure is collected and reported, before
+/// the last line, instead of surfacing late in a worker. The sockets are not kept: the
+/// workers bind their own (without listening) and listen once every worker has bound
+/// (T281). QUIC binds are pre-bound separately ([`prebind_quic`]); unix binds by
 /// [`prebind_unix`].
+///
+/// # Errors
+/// Returns the failures; does not fail.
 pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
     let mut failures = Vec::new();
     for (ptype, name, p_backlog, p_maxconn, binds) in proxy_binds(config) {
@@ -3600,8 +3714,19 @@ pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
             if b.quic || b.unix.is_some() {
                 continue;
             }
-            if let Some(f) = prebind_tcp_one(b.line, b.addr, b.sock.as_deref(), p_backlog, p_maxconn, ptype, name) {
-                failures.push(f);
+            let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), p_backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), p_maxconn);
+            let default_tuning = alcyon_config::ast::SocketTuning::default();
+            let tuning = b.sock.as_deref().unwrap_or(&default_tuning);
+            if let Err(e) = Listener::bind_tuned_no_listen(b.addr, backlog, 0, tuning) {
+                let why = e.to_string();
+                let why = why.split(" (os error").next().unwrap_or(&why);
+                failures.push(BindFailure {
+                    line: b.line,
+                    proxy_type: ptype,
+                    proxy: name.to_string(),
+                    proto: if b.addr.is_ipv4() { "tcpv4" } else { "tcpv6" },
+                    errmsg: format!("cannot bind socket ({why}) for [{}:{}]", b.addr.ip(), b.addr.port()),
+                });
             }
         }
     }
@@ -3609,6 +3734,9 @@ pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
 }
 
 static PREBOUND_UNIX: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::os::fd::OwnedFd>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// The abstract sockets prebound by [`prebind_unix`], keyed by the abstract name.
+static PREBOUND_ABSTRACT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Box<str>, std::os::fd::OwnedFd>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Binds every enabled UNIX domain `bind` once before worker threads start, adopting any
@@ -3626,6 +3754,32 @@ pub fn prebind_unix(config: &Config) -> io::Result<Vec<BindFailure>> {
     let mut failures = Vec::new();
     for (ptype, name, p_backlog, p_maxconn, binds) in proxy_binds(config) {
         for b in binds {
+            if let Some(abstract_bind) = b.abstract_bind.as_deref() {
+                let backlog = crate::listener::listener_backlog(
+                    b.sock.as_deref().and_then(|s| s.backlog),
+                    p_backlog,
+                    b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0),
+                    p_maxconn,
+                );
+                let listener = match Listener::bind_abstract(abstract_bind.name(), abstract_bind.padded(), backlog, 0) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let why = e.to_string();
+                        let why = why.split(" (os error").next().unwrap_or(&why);
+                        failures.push(BindFailure {
+                            line: b.line,
+                            proxy_type: ptype,
+                            proxy: name.to_string(),
+                            proto: "unix_stream",
+                            errmsg: format!("cannot bind abstract UNIX socket ({why}) [{}]", abstract_bind.name()),
+                        });
+                        continue;
+                    }
+                };
+                let fd = listener.borrowed_fd().try_clone_to_owned()?;
+                PREBOUND_ABSTRACT.lock().map_err(|_| io::Error::other("poisoned"))?.insert(abstract_bind.name().into(), fd);
+                continue;
+            }
             let Some(path) = b.unix_path() else { continue };
             let backlog = crate::listener::listener_backlog(
                 b.sock.as_deref().and_then(|s| s.backlog),
@@ -3671,6 +3825,9 @@ pub fn finish_prebind_unix() {
     if let Ok(mut map) = PREBOUND_UNIX.lock() {
         map.clear();
     }
+    if let Ok(mut map) = PREBOUND_ABSTRACT.lock() {
+        map.clear();
+    }
 }
 
 fn bind_or_adopt_unix(
@@ -3707,6 +3864,18 @@ fn listeners_for_unix(
     let listener = bind_or_adopt_unix(path, backlog, proxy, mode, uid, gid)?;
     crate::handover::expose_unix(path, listener.borrowed_fd())?;
     Ok(listener)
+}
+
+/// The per-worker listener for an abstract_bind `AF_UNIX` bind: the prebound descriptor, duped
+/// into this worker, or a fresh bind when the main thread did not prebind one.
+fn listeners_for_abstract(abstract_bind: &alcyon_config::ast::AbstractBind, proxy: u32, backlog: i32) -> io::Result<Listener> {
+    if let Ok(map) = PREBOUND_ABSTRACT.lock() {
+        if let Some(fd) = map.get(abstract_bind.name()) {
+            let dup = fd.try_clone()?;
+            return Listener::adopt_abstract(dup, abstract_bind.name(), backlog, proxy);
+        }
+    }
+    Listener::bind_abstract(abstract_bind.name(), abstract_bind.padded(), backlog, proxy)
 }
 
 fn socket_file_ident(path: &Path) -> Option<(u64, u64)> {
@@ -3845,17 +4014,20 @@ fn compile_log_format(spec: Option<&alcyon_config::LogFormatSpec>, mode_http: bo
 /// as the rule's `len`, which a later rule writing it by `id` is cut to.
 /// `option http-buffer-request` is a `wait-for-body` ahead of the proxy's request rules
 /// (`time` unset: the wait `wait_for_request_body` gives it).
-fn with_buffered_request(rules: &mut Vec<alcyon_config::HttpReqRule>, on: bool) {
+fn with_buffered_request(rules: &mut Vec<alcyon_config::Located<alcyon_config::HttpReqRule>>, on: bool) {
     if on {
-        let action = alcyon_config::HttpReqAction::WaitForBody { time_ms: None, at_least: 0 };
-        rules.insert(0, alcyon_config::HttpReqRule { action, cond: None, line: 0 });
+        // Synthetic rule for `option http-buffer-request`: identified by `time_ms: None`
+        // (an explicit `http-request wait-for-body` always has `time_ms: Some(_)`), so its
+        // `line` is never reported as `last_rule_line` or `waiting_entity`.
+        let action = alcyon_config::HttpReqAction::WaitForBody { time_ms: None, at_least: 0, no_fail: false };
+        rules.insert(0, alcyon_config::Located::new(std::num::NonZeroU32::MIN, alcyon_config::HttpReqRule { action, cond: None }));
     }
 }
 
 fn capture_slots(
     headers: &[alcyon_config::HeaderCapture],
-    rules: &mut [alcyon_config::HttpReqRule],
-    tcp_rules: &mut [alcyon_config::TcpReqContentRule],
+    rules: &mut [alcyon_config::Located<alcyon_config::HttpReqRule>],
+    tcp_rules: &mut [alcyon_config::Located<alcyon_config::TcpReqContentRule>],
 ) -> Arc<[(String, usize)]> {
     let rule_slots = rules
         .iter()
@@ -4024,7 +4196,7 @@ fn note_last_rule(sess: &mut TcpSession, line: u32) {
 /// where no `waiting_entity` is set; and this codebase has no stream filters, so
 /// `STRM_ENTITY_FILTER` is a claim the fetch never makes. `rules` is the list the wait's
 /// `rule` indexes and `stage` its stage, as `w.backend` says.
-fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::HttpReqRule], stage: bool) -> Option<alcyon_sample::WaitEntity<'static>> {
+fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], stage: bool) -> Option<alcyon_sample::WaitEntity<'static>> {
     if w.inspect || w.backend != stage {
         return None;
     }
@@ -4033,16 +4205,16 @@ fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::HttpReqRu
         // `pause` yields, so the rule is the entity; `tarpit` denies and holds the
         // client in its own analyser, where `HAProxy` sets no `waiting_entity`.
         return matches!(rule.action, alcyon_config::HttpReqAction::Pause { .. })
-            .then(|| last_rule_at(rule.line))
+            .then(|| last_rule_at(rule.line.get()))
             .flatten()
             .map(|(file, line)| alcyon_sample::WaitEntity::Rule(file, line));
     }
-    if rule.line == 0 {
+    if matches!(rule.action, alcyon_config::HttpReqAction::WaitForBody { time_ms: None, .. }) {
         // The implicit `option http-buffer-request` wait is not a rule in `HAProxy`
         // (`http_wait_for_request_body`); it is named for the option.
         return Some(alcyon_sample::WaitEntity::Body);
     }
-    last_rule_at(rule.line).map(|(file, line)| alcyon_sample::WaitEntity::Rule(file, line))
+    last_rule_at(rule.line.get()).map(|(file, line)| alcyon_sample::WaitEntity::Rule(file, line))
 }
 
 /// What `when()` reads of a stream (`sample_conv_when`): an error is a 5xx status; a
@@ -4153,6 +4325,7 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         proxies: Some(view),
         stick: Some(stick),
         fc: fc.map(|c| c as &dyn alcyon_sample::FrontConnState),
+        sid: s.h2_active().map(|a| i64::from(a.id)).or(Some(i64::from(s.req_index))),
         client_addr: s.client_addr,
         server_addr: s.server_addr,
         fc_src: s.fc_src(),
@@ -4161,14 +4334,20 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         proxy_tlvs: s.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
         saved_syn: s.saved_syn(),
         ssl_fc: crate::proxy::ssl_fc(&s.cli_xprt, s.h2_role.as_deref()),
+        ssl_fc_crt_name: crate::proxy::ssl_fc_crt_name(&s.cli_xprt, s.h2_role.as_deref()),
         quic_acks: s.quic_facts(),
         fc_tcp_fd: fc_fd,
         bc_tcp_fd: bc_fd,
         tcp_info: tcp_info_reader,
         fc_http_major: s.fc_http_major(),
         bc_http_major: s.bc_http_major(),
+        fs_aborted: s.h2_child().map(|c| c.reset),
+        fs_rst_code: s.h2_child().and_then(|c| c.rst_code),
+        bs_aborted: s.srv_xprt.h2().map(|h| h.aborted()),
+        bs_rst_code: s.srv_xprt.h2().and_then(|h| h.rst_code()),
         req_version: s.client_version(),
         ssl_bc: s.srv_xprt.ssl_facts(),
+        ssl_s_leaf: s.srv_xprt.peer_leaf(),
         htx_slice: s.htx_slice(),
         req_uri: s.req_uri.as_deref(),
         req_method: s.req_method.as_deref(),
@@ -4195,11 +4374,15 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         // (`req.timer.tq`, `res.timer.data`, ...) read them, and they are `duration_since`
         // on instants the stream already holds, not clock reads.
         stream: Some(stream_facts::<true>(s, None, true)),
+        act_conn: fe.listener_act_conn(s.so_id_opt()),
         uniq_id: stream_has_strm(s).then_some(s.strm.log.uniq_id),
         waiting_entity: s.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| {
             let (rules, stage) = if w.backend { (&be.http_req_rules, true) } else { (&fe.http_req_rules, false) };
             waiting_entity_of(&w, rules, stage)
         }),
+        // `option http-use-proxy-header`: set once from the start line; the auth fetches
+        // read it to pick `Proxy-Authorization` over `Authorization`.
+        use_proxy_header: s.strm.txn.as_ref().is_some_and(|t| t.use_px_conn),
         ..Default::default()
     }
 }
@@ -4224,6 +4407,9 @@ impl alcyon_sample::LiveReq for TcpSession {
     }
     fn ssl_fc(&self) -> alcyon_sample::SslFacts<'_> {
         crate::proxy::ssl_fc(&self.cli_xprt, self.h2_role.as_deref())
+    }
+    fn ssl_fc_crt_name(&self) -> Option<&str> {
+        crate::proxy::ssl_fc_crt_name(&self.cli_xprt, self.h2_role.as_deref())
     }
     fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'_>> {
         TcpSession::htx_slice(self)
@@ -4479,11 +4665,23 @@ fn add_out_diffs<W: crate::statcnt::Write>(w: W, row: &crate::statcnt::HotRow, (
     }
 }
 
-/// A request that never parsed counts nothing (`HAProxy`: `U=0` with `<BADREQ>`).
+/// A request that never parsed counts nothing (`HAProxy`: `U=0` with `<BADREQ>`). A request
+/// refused by a `tcp-request content` rule was never taken in either, but it did cross the
+/// wire, so it counts what the mux parsed of it: the HTX message size, as `HAProxy` counts
+/// it (`U=<htx>` with `<BADREQ>`). A parse failure has a transaction whose `req_htx` is
+/// `HTX_NONE`; a `tcp-request content` reject has no transaction at all.
 fn stream_bytes_in(s: &TcpSession) -> u64 {
     let l = &s.strm.log;
     if s.mode == Mode::Http && l.request.is_none() {
-        0
+        match s.strm.txn.as_ref() {
+            Some(t) if t.req_htx == crate::txn::HTX_NONE => 0,
+            _ => {
+                let data = s.req.readable();
+                let head_len = s.req.eoh().map_or(data.len(), |(h, e)| h + e);
+                crate::txn::htx_head_size(&data[..head_len], true)
+                    .unwrap_or_else(|| s.bytes_in.saturating_sub(l.bytes_in_at_start))
+            }
+        }
     } else {
         s.strm.txn.as_ref().map(|t| t.req_htx).filter(|n| *n != crate::txn::HTX_NONE).unwrap_or_else(|| s.bytes_in.saturating_sub(l.bytes_in_at_start))
     }
@@ -4654,6 +4852,8 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
     }
     let now_ms = crate::statcnt::now_ms();
     let now = RateCtr::at(now_ms);
+    let be = &proxies[be_idx];
+    let calculate_max = be.calculate_max_counters;
     // A server counts each attempt made on it where it is made (`srv_inc_sess_ctr`): the
     // retries that failed on other servers, or on this one, were counted there already
     // ([`count_failed_attempt`]); this is the last attempt.
@@ -4708,21 +4908,28 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
             let ms = |v: i64| u64::try_from(v).unwrap_or(0);
             // The window is the row's own count (`HAProxy`'s per-tgroup rule, design Q2).
             let counted = if http { c.req_tot.load(Ordering::Relaxed) } else { c.lbtot.load(Ordering::Relaxed) };
-            let time = |k: usize, v: u64| {
-                crate::statcnt::swrate_add(&c.tsum[k], v, counted);
-                crate::statcnt::max(&cold.tmax[k], u32::try_from(v).unwrap_or(u32::MAX));
-            };
-            time(crate::statcnt::QTIME, ms(tw));
-            time(crate::statcnt::CTIME, ms(tc));
-            time(crate::statcnt::RTIME, if http { ms(tr) } else { 0 });
-            time(crate::statcnt::TTIME, ms(ta));
+            let q = ms(tw);
+            let t = ms(tc);
+            let r = if http { ms(tr) } else { 0 };
+            let a = ms(ta);
+            crate::statcnt::swrate_add(&c.tsum[crate::statcnt::QTIME], q, counted);
+            crate::statcnt::swrate_add(&c.tsum[crate::statcnt::CTIME], t, counted);
+            crate::statcnt::swrate_add(&c.tsum[crate::statcnt::RTIME], r, counted);
+            crate::statcnt::swrate_add(&c.tsum[crate::statcnt::TTIME], a, counted);
+            if calculate_max {
+                crate::statcnt::max(&cold.tmax[crate::statcnt::QTIME], u32::try_from(q).unwrap_or(u32::MAX));
+                crate::statcnt::max(&cold.tmax[crate::statcnt::CTIME], u32::try_from(t).unwrap_or(u32::MAX));
+                crate::statcnt::max(&cold.tmax[crate::statcnt::RTIME], u32::try_from(r).unwrap_or(u32::MAX));
+                crate::statcnt::max(&cold.tmax[crate::statcnt::TTIME], u32::try_from(a).unwrap_or(u32::MAX));
+            }
         }
         c.last_sess.store(now_ms, Ordering::Relaxed);
         c.sess_rate.tick_at(now);
-        let rate = u32::try_from(c.sess_rate.rate_at(now)).unwrap_or(u32::MAX);
-        w.max(&c.sess_rate.peak, rate);
+        if calculate_max {
+            let rate = u32::try_from(c.sess_rate.rate_at(now)).unwrap_or(u32::MAX);
+            w.max(&c.sess_rate.peak, rate);
+        }
     };
-    let be = &proxies[be_idx];
     let picked = srv_idx.is_some() && entry.sess.flags.has(sess_flags::LB_PICKED);
     if let Some((c, cold)) = rows.obj(be, crate::statcnt::BE) {
         if picked {
@@ -4737,8 +4944,10 @@ fn account_rows<'a, R: crate::statcnt::Rows<'a>>(entry: &SessionEntry, proxies: 
             w.add(&c.lbtot, 1);
         }
         one(c, cold, true);
-        let now_on = sbe.srv_set().actconn_at(i);
-        crate::statcnt::max(&cold.smax, now_on);
+        if calculate_max {
+            let now_on = sbe.srv_set().actconn_at(i);
+            crate::statcnt::max(&cold.smax, now_on);
+        }
     }
 }
 
@@ -4835,7 +5044,7 @@ fn stream_log_line_unchecked(entry: &SessionEntry, proxies: &crate::table::Table
     // `HAProxy` logs it with `error-log-format` when there is one (`_sess_log`, not
     // embryonic), whatever the `log-format`.
     let refused = entry.sess.mode == Mode::Http && entry.sess.strm.log.request.is_none();
-    let fmt = fe.error_log_format().filter(|_| refused).or(fe.log_format.as_deref())?;
+    let fmt = fe.error_log_format().filter(|_| refused).or(fe.log_format.as_deref());
     // `abort_keep_alive` clears the stream's log (`logwait`, `level`): the client retries,
     // and the retry is the request that gets logged (T229).
     if entry.sess.strm.txn.as_ref().is_some_and(|t| t.keepalive_lost) {
@@ -4861,6 +5070,15 @@ fn stream_log_line_unchecked(entry: &SessionEntry, proxies: &crate::table::Table
     // when the line was built, the way `HAProxy` sends each line at its own `s->logs.level`
     // -- so a later rule may not change the level of a line already queued.
     let Some(level) = stream_log_level(entry.sess.strm.log.log_level, fe, err) else {
+        return None;
+    };
+    let Some(fmt) = fmt else {
+        // No `log-format`: the close step goes to `log-profile` targets only (an empty
+        // fallback line, which `send_stream_log_profiled` discards), never to a plain
+        // target -- `strm_log` writes nothing for a target that has no profile.
+        if fe.any_log_profile {
+            return Some((Vec::new(), 0, err, level));
+        }
         return None;
     };
     // `%sc` counts the other streams on the server: `HAProxy` logs after this one has
@@ -4921,7 +5139,7 @@ const STEP_LOG_ANY_DO_LOG: u8 = 1 << 6;
 const STEP_LOG_STREAM_LINE: u8 = 1 << 7;
 
 /// Precomputed bitmask of the stick-counter slots a proxy's `http-request` rules track.
-fn rule_sc_deferred(http_req: &[alcyon_config::HttpReqRule]) -> u128 {
+fn rule_sc_deferred(http_req: &[alcyon_config::Located<alcyon_config::HttpReqRule>]) -> u128 {
     let mut mask = 0u128;
     for r in http_req {
         if let alcyon_config::HttpReqAction::TrackSc { slot, .. } = r.action {
@@ -4932,13 +5150,13 @@ fn rule_sc_deferred(http_req: &[alcyon_config::HttpReqRule]) -> u128 {
 }
 
 fn rule_step_log_flags(
-    http_req: &[alcyon_config::HttpReqRule],
-    http_res: &[alcyon_config::HttpResRule],
-    http_after_res: &[alcyon_config::HttpAfterResRule],
-    tcp_conn: &[alcyon_config::TcpReqConnRule],
-    tcp_sess: &[alcyon_config::TcpReqSessionRule],
-    tcp_cont: &[alcyon_config::TcpReqContentRule],
-    tcp_res: &[alcyon_config::TcpResContentRule],
+    http_req: &[alcyon_config::Located<alcyon_config::HttpReqRule>],
+    http_res: &[alcyon_config::Located<alcyon_config::HttpResRule>],
+    http_after_res: &[alcyon_config::Located<alcyon_config::HttpAfterResRule>],
+    tcp_conn: &[alcyon_config::Located<alcyon_config::TcpReqConnRule>],
+    tcp_sess: &[alcyon_config::Located<alcyon_config::TcpReqSessionRule>],
+    tcp_cont: &[alcyon_config::Located<alcyon_config::TcpReqContentRule>],
+    tcp_res: &[alcyon_config::Located<alcyon_config::TcpResContentRule>],
 ) -> u8 {
     let res_do_log = http_res.iter().any(|r| matches!(r.action, alcyon_config::HttpResAction::DoLog))
         || http_after_res.iter().any(|r| matches!(r.action, alcyon_config::HttpAfterResAction::DoLog))
@@ -5665,7 +5883,11 @@ fn syslog_tag(tag: &str) -> Arc<str> {
 /// Targets are deduplicated by address and facility so two sections pointing at the same
 /// collector share one socket rather than opening one each -- at 60k backends that
 /// distinction is the difference between one fd and thousands.
-fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarget> {
+fn resolve_log_targets(
+    config: &Config,
+    proxies: &mut [Proxy],
+    table: Option<std::sync::Arc<crate::table::Table>>,
+) -> Vec<SyslogTarget> {
     let mut targets: Vec<SyslogTarget> = Vec::new();
     let intern = |cfg: &alcyon_config::LogConfig, targets: &mut Vec<SyslogTarget>| -> usize {
         // Interned by target and facility, so two sections naming the same collector
@@ -5682,7 +5904,7 @@ fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarg
         {
             return i;
         }
-        targets.push(SyslogTarget::new(cfg, profile));
+        targets.push(SyslogTarget::new_with_table(cfg, profile, table.clone()));
         targets.len() - 1
     };
 
@@ -5775,7 +5997,7 @@ fn resolve_log_targets(config: &Config, proxies: &mut [Proxy]) -> Vec<SyslogTarg
                 // it stands in for `logasap`'s connect too.
                 flags |= STEP_LOG_CONNECT;
             }
-            if proxy.log_format.is_some() || proxy.error_log_format().is_some() {
+            if proxy.log_format.is_some() || proxy.error_log_format().is_some() || proxy.any_log_profile {
                 flags |= STEP_LOG_STREAM_LINE;
             }
         }
@@ -5951,6 +6173,7 @@ fn open_quic_bind(
     qc.max_concurrent_bidi_streams = u64::from(streams);
     let mut ql = crate::quic_listener::QuicListener::bind_for_worker(b.addr, tls, Some(qc), Some(worker_id))?;
     ql.set_frontend(proxy_idx);
+    ql.set_calculate_max_counters(config.global.as_ref().map_or(true, |g| g.stats_calculate_max_counters));
     ql.gate_connections();
     ql.set_stream_max_total(total);
     if h3_mux(config.global.as_ref().and_then(|g| g.h3_mux)) {
@@ -6096,6 +6319,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 line: 0,
                 addr: ba,
                 unix: None,
+        abstract_bind: None,
                 quic: false,
                 ssl: false,
                 crt: vec![],
@@ -6104,6 +6328,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 alpn: vec![],
                 proto: None,
                 accept_proxy: frontend.accept_proxy,
+                guid: None,
                 accept_proxy_v2: frontend.accept_proxy_v2,
                 accept_netscaler_cip: None,
                 name: None,
@@ -6118,6 +6343,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 unix_gid: None,
                 ssl_load_extra_files: None,
                 ssl_load_extra_del_ext: None,
+                http_hardening: 0,
             });
         }
     }
@@ -6143,14 +6369,14 @@ fn socket_stats_rows(socket_stats: bool, binds: &[alcyon_config::ast::BindConfig
         .into_iter()
         .zip(binds.iter())
         .map(|(luid, b)| {
-            let (addr, proto) = if b.unix_path().is_some() {
+            let (addr, proto) = if b.unix_path().is_some() || b.abstract_bind.is_some() {
                 ("unix".to_string(), "unix_stream".to_string())
             } else if b.addr.is_ipv4() {
                 (b.addr.to_string(), "tcpv4".to_string())
             } else {
                 (b.addr.to_string(), "tcpv6".to_string())
             };
-            crate::statcnt::LiRow { luid, name: b.name.clone().unwrap_or_else(|| format!("sock-{luid}")), addr, proto, counters: Default::default() }
+            crate::statcnt::LiRow { luid, guid: b.guid.clone(), name: b.name.clone().unwrap_or_else(|| format!("sock-{luid}")), addr, proto, counters: Default::default() }
         })
         .collect();
     Some(rows.into())
@@ -6241,13 +6467,14 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: alcyon_config::ast::listener_ids(&listen.binds),
+            listener_act_conn: (0..listen.binds.len()).map(|_| Arc::new(AtomicU32::new(0))).collect(),
             bind_maxconn: bind_conn_limits(&listen.binds),
             li_rows: socket_stats_rows(listen.socket_stats, &listen.binds),
             http_mode: listen.http_mode,
             persist: listen.persist,
             checkcache: listen.checkcache,
             retry_on: listen.retry_on,
-            first_unix_bind: listen.binds.iter().find_map(|b| b.unix_path()).map(|p| p.display().to_string().into_boxed_str()),
+            first_unix_bind: listen.binds.iter().find_map(|b| b.unix_path().map(|p| p.display().to_string()).or_else(|| b.abstract_bind.as_deref().map(|a| format!("abns@{}", a.name())))).map(|s| s.into_boxed_str()),
             check_timeout_ms: listen.timeouts.check.map_or(0, millis_to_u32),
             check_rules: alcyon_config::ast::ProxyCheckTemplate::from_parts(
                 listen.httpchk.as_ref(),
@@ -6277,9 +6504,11 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         maxconn: effective_fe_maxconn(listen.maxconn).into(),
         dispatch: listen.dispatch,
         cookie: listen.cookie.clone(),
+        dynamic_cookie_key: std::sync::Arc::new(std::sync::RwLock::new(listen.dynamic_cookie_key.clone())),
+        dynamic_cookie_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(listen.cookie.as_ref().map(|c| c.dynamic).unwrap_or(false))),
         cliexp,
         srvexp,
-        srv: ServerArrays::build(&listen.servers, &listen.server_extras, listen.timeouts.check, fullconn),
+        srv: ServerArrays::build(&listen.servers, &listen.server_extras, listen.timeouts.check, fullconn, listen.dynamic_cookie_key.as_deref(), listen.cookie.as_ref().map(|c| c.dynamic).unwrap_or(false)),
         next_server_idx: Arc::new(AtomicUsize::new(0)),
         // `be-unpublished` (T637 DYNUSEBE): the flag the `publish backend` command clears.
         unpublished: SharedFlag::new(listen.be_unpublished),
@@ -6290,10 +6519,13 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             sc.raw_timeouts = Box::new(listen.timeouts);
             sc.forwardfor.clone_from(&listen.forwardfor);
             sc.forwardfor_if_none = listen.forwardfor_if_none;
+            sc.forwardfor_header_name.clone_from(&listen.forwardfor_header_name);
             sc.forwarded.clone_from(&listen.forwarded);
             sc.originalto.clone_from(&listen.originalto);
+            sc.originalto_header_name.clone_from(&listen.originalto_header_name);
             sc
         },
+        calculate_max_counters: true,
         default_backend: listen.default_backend.clone(),
         use_backends: listen.use_backends.clone(),
         use_servers: listen.use_servers.clone(),
@@ -6317,7 +6549,9 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         http_reuse: listen.http_reuse.unwrap_or_default(),
         prefer_last_server: listen.prefer_last_server,
         max_ka_queue: listen.max_keep_alive_queue.unwrap_or(0),
+        rate_limit_sessions: listen.rate_limit_sessions.unwrap_or(0),
         abortonclose: listen.abortonclose.unwrap_or(true),
+        nolinger: listen.nolinger.unwrap_or(false),
         h1_adjust: listen.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -6329,14 +6563,15 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         dont_log_null: listen.dontlognull,
         ignore_probes: listen.http_ignore_probes,
         disable_h2_upgrade: listen.disable_h2_upgrade,
+        use_proxy_header: listen.use_proxy_header,
         log_opts: listen.log_opts,
         log_steps: listen.log_steps,
         any_log_profile: false,
         has_observe,
         step_log_flags,
         sc_deferred,
-        unique_id_format: listen.unique_id_format.as_deref().and_then(compile_unique_id_format),
-        extra_log: extra_log_formats(listen.error_log_format.as_deref(), listen.log_format_sd.as_deref()),
+        unique_id_format: listen.unique_id_format.as_deref().map(String::as_str).and_then(compile_unique_id_format),
+        extra_log: extra_log_formats(listen.error_log_format.as_deref().map(String::as_str), listen.log_format_sd.as_deref().map(String::as_str)),
         unique_id_header: listen.unique_id_header.as_deref().map(Box::from),
         send_name_header: listen.send_name_header.as_deref().map(Box::from),
         req_capture_slots,
@@ -6471,11 +6706,12 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             next_decl: 0,
             forced_id: ids.forced,
             listener_ids: alcyon_config::ast::listener_ids(&frontend_binds(fe)),
+            listener_act_conn: (0..frontend_binds(fe).len()).map(|_| Arc::new(AtomicU32::new(0))).collect(),
             bind_maxconn: bind_conn_limits(&frontend_binds(fe)),
             li_rows: socket_stats_rows(fe.socket_stats, &frontend_binds(fe)),
             http_mode: fe.http_mode,
             retry_on: alcyon_config::RE_CONN_FAILED,
-            first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path()).map(|p| p.display().to_string().into_boxed_str()),
+            first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path().map(|p| p.display().to_string()).or_else(|| b.abstract_bind.as_deref().map(|a| format!("abns@{}", a.name())))).map(|s| s.into_boxed_str()),
             guid: fe.guid.clone(),
             ..ProxyIdInfo::default()
         }),
@@ -6499,6 +6735,8 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         maxconn: effective_fe_maxconn(fe.maxconn).into(),
         dispatch: None,
         cookie: None,
+        dynamic_cookie_key: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        dynamic_cookie_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cliexp,
         srvexp: Vec::new(),
         srv: ServerArrays::default(),
@@ -6511,9 +6749,12 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             sc.raw_timeouts = Box::new(fe.timeouts);
             sc.forwardfor.clone_from(&fe.forwardfor);
             sc.forwardfor_if_none = fe.forwardfor_if_none;
+            sc.forwardfor_header_name.clone_from(&fe.forwardfor_header_name);
             sc.originalto.clone_from(&fe.originalto);
+            sc.originalto_header_name.clone_from(&fe.originalto_header_name);
             sc
         },
+        calculate_max_counters: true,
         default_backend: fe.default_backend.clone(),
         use_backends: fe.use_backends.clone(),
         use_servers: Vec::new(),
@@ -6537,7 +6778,9 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         http_reuse: alcyon_config::HttpReuse::default(),
         prefer_last_server: false,
         max_ka_queue: 0,
+        rate_limit_sessions: fe.rate_limit_sessions.unwrap_or(0),
         abortonclose: true,
+        nolinger: fe.nolinger.unwrap_or(false),
         h1_adjust: fe.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -6549,14 +6792,15 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         dont_log_null: fe.dontlognull,
         ignore_probes: fe.http_ignore_probes,
         disable_h2_upgrade: fe.disable_h2_upgrade,
+        use_proxy_header: fe.use_proxy_header,
         log_opts: fe.log_opts,
         log_steps: fe.log_steps,
         any_log_profile: false,
         has_observe: false,
         step_log_flags,
         sc_deferred,
-        unique_id_format: fe.unique_id_format.as_deref().and_then(compile_unique_id_format),
-        extra_log: extra_log_formats(fe.error_log_format.as_deref(), fe.log_format_sd.as_deref()),
+        unique_id_format: fe.unique_id_format.as_deref().map(String::as_str).and_then(compile_unique_id_format),
+        extra_log: extra_log_formats(fe.error_log_format.as_deref().map(String::as_str), fe.log_format_sd.as_deref().map(String::as_str)),
         unique_id_header: fe.unique_id_header.as_deref().map(Box::from),
         send_name_header: fe.send_name_header.as_deref().map(Box::from),
         req_capture_slots,
@@ -6649,6 +6893,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: Vec::new(),
+            listener_act_conn: Vec::new(),
             bind_maxconn: Vec::new(),
             http_mode: be.http_mode,
             persist: be.persist,
@@ -6683,9 +6928,11 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         maxconn: 2000.into(),
         dispatch: be.dispatch,
         cookie: be.cookie.clone(),
+        dynamic_cookie_key: std::sync::Arc::new(std::sync::RwLock::new(be.dynamic_cookie_key.clone())),
+        dynamic_cookie_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(be.cookie.as_ref().map(|c| c.dynamic).unwrap_or(false))),
         cliexp: Vec::new(),
         srvexp,
-        srv: ServerArrays::build(&be.servers, &be.server_extras, be.timeouts.check, fullconn),
+        srv: ServerArrays::build(&be.servers, &be.server_extras, be.timeouts.check, fullconn, be.dynamic_cookie_key.as_deref(), be.cookie.as_ref().map(|c| c.dynamic).unwrap_or(false)),
         next_server_idx: Arc::new(AtomicUsize::new(0)),
         // `be-unpublished` (T637 DYNUSEBE): the flag the `publish backend` command clears.
         unpublished: SharedFlag::new(be.be_unpublished),
@@ -6696,10 +6943,13 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
             sc.raw_timeouts = Box::new(be.timeouts);
             sc.forwardfor.clone_from(&be.forwardfor);
             sc.forwardfor_if_none = be.forwardfor_if_none;
+            sc.forwardfor_header_name.clone_from(&be.forwardfor_header_name);
             sc.forwarded.clone_from(&be.forwarded);
             sc.originalto.clone_from(&be.originalto);
+            sc.originalto_header_name.clone_from(&be.originalto_header_name);
             sc
         },
+        calculate_max_counters: true,
         default_backend: None,
         use_backends: Vec::new(),
         use_servers: be.use_servers.clone(),
@@ -6723,7 +6973,9 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         http_reuse: be.http_reuse.unwrap_or_default(),
         prefer_last_server: be.prefer_last_server,
         max_ka_queue: be.max_keep_alive_queue.unwrap_or(0),
+        rate_limit_sessions: 0,
         abortonclose: be.abortonclose.unwrap_or(true),
+        nolinger: be.nolinger.unwrap_or(false),
         h1_adjust: be.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -6736,13 +6988,14 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         dont_log_null: false,
         ignore_probes: false,
         disable_h2_upgrade: false,
+        use_proxy_header: false,
         log_opts: 0,
         log_steps: be.log_steps,
         any_log_profile: false,
         has_observe,
         step_log_flags,
         sc_deferred,
-        unique_id_format: be.unique_id_format.as_deref().and_then(compile_unique_id_format),
+        unique_id_format: be.unique_id_format.as_deref().map(String::as_str).and_then(compile_unique_id_format),
         unique_id_header: be.unique_id_header.as_deref().map(Box::from),
         send_name_header: be.send_name_header.as_deref().map(Box::from),
         req_capture_slots: Arc::from([]),
@@ -7278,6 +7531,11 @@ impl Engine {
     for p in &mut proxies {
         p.disabled_backends = Arc::clone(&disabled);
     }
+    // `stats calculate-max-counters`: one flag for every proxy, read per counter update.
+    let calculate_max = config.global.as_ref().map_or(true, |g| g.stats_calculate_max_counters);
+    for p in &mut proxies {
+        p.calculate_max_counters = calculate_max;
+    }
     // `h1-case-adjust`, `h1-case-adjust-file` (global): the table the proxies with a
     // `h1-case-adjust-bogus-*` option write names from (`h1_get_hdrs_map`).
     let h1_table: Arc<std::collections::HashMap<String, String>> =
@@ -7339,7 +7597,7 @@ impl Engine {
     crate::track::attach(&mut proxies, config);
     link_declaration_order(&mut proxies);
     crate::logfwd::start(config)?;
-    let _ = resolve_log_targets(config, &mut proxies);
+    let _ = resolve_log_targets(config, &mut proxies, None);
     Ok(Proxies::with_next_dyn_id(proxies, ids.next_dyn_id))
 }
 
@@ -7428,6 +7686,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         crate::buf::init_buffer_sizes(bufsize, bufsize_small, bufsize_large);
         let vl = config.global.as_ref().map(|g| g.vars_limits).unwrap_or_default();
         alcyon_sample::vars::set_limits(vl.global, vl.proc_, vl.sess, vl.txn, vl.reqres, vl.check);
+        alcyon_sample::vars::set_from_map_max(config.global.as_ref().map(|g| g.vars_limits.from_map_max).unwrap_or(100));
         if bufsize_large.is_some() {
             crate::buf::preallocate_large_buffers();
         }
@@ -7463,6 +7722,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     line: 0,
                     addr: listen.addr,
                     unix: None,
+        abstract_bind: None,
                     quic: false,
                     ssl: false,
                     crt: vec![],
@@ -7485,6 +7745,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     unix_gid: None,
                     ssl_load_extra_files: None,
                     ssl_load_extra_del_ext: None,
+                    guid: None,
+                    http_hardening: 0,
                 }]
             } else {
                 listen.binds.clone()
@@ -7501,6 +7763,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());
                 let bound = if let Some(unix_path) = b.unix_path() {
                     vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog, mode, uid, gid)?]
+                } else if let Some(abstract_bind) = b.abstract_bind.as_deref() {
+                    vec![listeners_for_abstract(abstract_bind, usize_to_u32(proxy_idx), backlog)?]
                 } else {
                     listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                 };
@@ -7517,6 +7781,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
                     listener.accept_netscaler_cip = b.accept_netscaler_cip;
                     listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                    listener.http_hardening = b.http_hardening;
                     listener.tls.clone_from(&tls);
                     let l_idx = listeners.len();
                     let lfd = listener.raw_fd();
@@ -7555,6 +7820,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());
                     let bound = if let Some(unix_path) = b.unix_path() {
                         vec![listeners_for_unix(unix_path, usize_to_u32(proxy_idx), backlog, mode, uid, gid)?]
+                    } else if let Some(abstract_bind) = b.abstract_bind.as_deref() {
+                        vec![listeners_for_abstract(abstract_bind, usize_to_u32(proxy_idx), backlog)?]
                     } else {
                         listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                     };
@@ -7571,6 +7838,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
                         listener.accept_netscaler_cip = b.accept_netscaler_cip;
                         listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                        listener.http_hardening = b.http_hardening;
                         listener.tls.clone_from(&tls);
                         let l_idx = listeners.len();
                         let lfd = listener.raw_fd();
@@ -7591,7 +7859,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         crate::logfwd::start(config)?;
         // The sockets are this worker's; the proxies' indices into them were resolved once,
         // by `build_shared_state`, and interning gives the same order here.
-        let log_targets = resolve_log_targets(config, &mut []);
+        let log_targets = resolve_log_targets(config, &mut [], Some(proxies.arc()));
 
         let start_time = Instant::now();
         crate::stats::note_process_start(start_time);
@@ -7683,6 +7951,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             rate_paused: false,
             backlog_waits: false,
             cli_level: crate::applet::CliLevel::Admin,
+            cli_severity_output: None,
             cli_timeout_ms: crate::applet::DEFAULT_CLI_TIMEOUT_MS,
             cli_maxconn: crate::applet::DEFAULT_CLI_MAXCONN,
             cli_paused: false,
@@ -7786,6 +8055,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             any_log_profile,
             any_set_nice,
         };
+        // T281: every bind is listening before the engine is handed to the caller, so the
+        // first bind to accept implies every bind is listening.
+        engine.listen_all()?;
         Ok(engine)
     }
 
@@ -7794,7 +8066,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// # Errors
     /// Returns an error if binding or setting non-blocking mode fails.
     pub fn bind_cli_socket<P: AsRef<Path>>(&mut self, path: P) -> io::Result<()> {
-        let (listener, path_buf) = bind_unix_listener(path.as_ref())?;
+        let (listener, path_buf) = bind_unix_listener(path.as_ref(), 128)?;
         self.adopt_cli_listener(listener, path_buf)
     }
 
@@ -7836,19 +8108,25 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         name: String,
         file: Option<PathBuf>,
         level: crate::applet::CliLevel,
+        severity_output: Option<crate::applet::SeverityOutput>,
     ) -> io::Result<()> {
         let raw_fd = listener.as_raw_fd();
         let idx = u32::try_from(self.extra_cli.len()).unwrap_or(u32::MAX);
         self.fdtab.insert(raw_fd, FdState::CliExtra(idx), Interest::READ);
         self.poller.add(listener.as_fd(), raw_fd_to_u64(raw_fd), true, false)?;
         let ident = file.as_deref().and_then(socket_file_ident);
-        self.extra_cli.push(ExtraCli { listener: Some(listener), path: file, name, ident, level });
+        self.extra_cli.push(ExtraCli { listener: Some(listener), path: file, name, ident, level, severity_output });
         Ok(())
     }
 
     /// Sets the level new CLI connections start at (`stats socket ... level`).
     pub fn set_cli_level(&mut self, level: crate::applet::CliLevel) {
         self.cli_level = level;
+    }
+
+    /// Sets the `severity-output` format new CLI connections start at (`stats socket ... severity-output`).
+    pub fn set_cli_severity_output(&mut self, fmt: Option<crate::applet::SeverityOutput>) {
+        self.cli_severity_output = fmt;
     }
 
     /// `stats timeout`, for every CLI connection this worker accepts from now on.
@@ -7862,7 +8140,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         self.cli_maxconn = n.max(1);
     }
 
-    /// Arms (`on`) or disarms the CLI listeners in the poller.
+    /// Arms (`on`) or disarms the CLI listeners in the poller. The socket-specific
+    /// `stats socket ... maxconn` is accepted and stored but not enforced (the oracle does
+    /// not enforce it on the prompt connection); the global `stats maxconn` is.
     fn set_cli_listening(&mut self, on: bool) {
         for l in self.cli_listener.iter().chain(self.extra_cli.iter().filter_map(|x| x.listener.as_ref())) {
             let fd = l.as_raw_fd();
@@ -8316,11 +8596,15 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 c.cum_conn.fetch_add(1, Ordering::Relaxed);
                 c.fe_sess_rate.tick();
                 c.fe_conn_rate.tick();
-                count_global_sess();
+                count_global_sess(proxy.calculate_max_counters);
                 let conn_rate = c.fe_conn_rate.rate();
-                proxy.txn_counters().fe.conn_rate_max.fetch_max(u32::try_from(conn_rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                if proxy.calculate_max_counters {
+                    proxy.txn_counters().fe.conn_rate_max.fetch_max(u32::try_from(conn_rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
                 let act = c.act_conn.fetch_add(1, Ordering::Relaxed) + 1;
-                c.max_conn.fetch_max(act, Ordering::Relaxed);
+                if proxy.calculate_max_counters {
+                    c.max_conn.fetch_max(act, Ordering::Relaxed);
+                }
                 ql.admit_next();
             }
         }
@@ -8341,7 +8625,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
                 let step_emit = self.any_step_log.then_some(&emit_val);
                 let admitted = match eval_tcp_req_conn_rules(&self.proxies[proxy_idx], &self.proxies, sample_registry(), Some(peer), Some(local), None, Some(&mut tracked), step_emit, None) {
-                    ConnEvalOutcome::Accept(c, s, fs, fd, _, _) => Some((c, s, fs, fd)),
+                    ConnEvalOutcome::Accept(c, s, fs, fd, _, _, sess_vars) => Some((c, s, fs, fd, sess_vars)),
                     ConnEvalOutcome::Reject | ConnEvalOutcome::SilentDrop(_) => {
                         self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
                         None
@@ -8353,7 +8637,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 let lb_snap = &mut self.lb_snap;
                 // Refused by a rule, no mux context, or no session: one way out, which gives the
                 // tracked slots back and closes the connection.
-                let admitted = admitted.and_then(|(client_addr, server_addr, fc_src, fc_dst)| {
+                let admitted = admitted.and_then(|(client_addr, server_addr, fc_src, fc_dst, sess_vars)| {
                     let mut mux = alcyon_proto::mux_h3::H3MuxContext::take()?;
                     mux.relaxed_path = proxies[proxy_idx].stats_config.accept_unsafe_request;
                     // The request heads go into the buffers their streams adopt (CP2b).
@@ -8380,10 +8664,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         false,
                         (false, false, None),
                         0,
+                        0,
                         None,
                         false,
                         lb_snap,
                         step_emit,
+                        sess_vars,
                     )
                     .map(|(sess, _, _)| (sess, mux))
                 });
@@ -8428,6 +8714,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     connect_log_due: false,
                     rate_max_due: false,
                     srv_served: 0,
+                    bs_id: 0,
                     log_line: None,
                     log_err: false,
                     log_level: LogLevel::Info,
@@ -8495,6 +8782,94 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// Drops the expired entries of every stick table, every 250 ms from the
     /// `hk::STICK` housekeeping task (the expire task of `HAProxy`'s tables): without it an entry stays, and counts as used,
     /// until the table is full.
+    /// Deletes the servers flagged for purge ( on an active server) once their
+    /// active stream count drops to zero: broadcasts the idle-connection close and the stream
+    /// count, then deletes the server once every worker has answered.
+    #[cold]
+    #[inline(never)]
+    fn purge_flagged_servers(&mut self) {
+        // A pending purge: the idle-connection close is in flight; wait for the gather.
+        if let Some((be, srv, gather)) = self.housekeeping.purge_pending.as_ref() {
+            let be = *be;
+            let srv = *srv;
+            let gather = gather.clone();
+            let Some(counts) = gather.take() else {
+                return;
+            };
+            let held: u64 = counts.iter().sum();
+            self.housekeeping.purge_pending = None;
+            if held == 0 {
+                self.delete_server_now(be, srv);
+            } else {
+                // Still attached: leave it flagged and retry on the next pass.
+                self.proxies[be].srv_set().set_to_purge(srv, true);
+            }
+            return;
+        }
+        // Find a flagged server that is idle (no active streams on any worker).
+        let mut found = None;
+        for (be, px) in self.proxies.iter().enumerate() {
+            if !px.has_backend {
+                continue;
+            }
+            for srv in px.srv_set().live() {
+                if px.srv_set().to_purge(srv.index()) && px.srv_set().actconn_at(srv.index()) == 0
+                    && crate::proxy::queued_on(be, srv.index()) == 0
+                {
+                    found = Some((be, srv.index()));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((be, srv)) = found else {
+            return;
+        };
+        // Close the idle connections and count the streams, as the del server path does.
+        let counts = crate::mailbox::Gather::new(&self.mailboxes, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE]);
+        self.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
+            be,
+            srv: Some(srv),
+            gather: std::sync::Arc::clone(&counts),
+        });
+        self.housekeeping.purge_pending = Some((be, srv, counts));
+    }
+
+    /// Deletes one server now (the del server commit, minus the CLI reply): removes its checks,
+    /// its GUID, and publishes the new table.
+    #[cold]
+    #[inline(never)]
+    fn delete_server_now(&mut self, be: usize, srv: usize) {
+        if let Some(ci) = self.check_index.remove(be, srv, &mut self.checks) {
+            if let Some(c) = self.checks.get_mut(ci) {
+                c.enabled = false;
+                c.last_status_code = "RETIRED";
+            }
+        } else {
+            for (ci, c) in self.checks.iter_mut().enumerate() {
+                if c.proxy() == be && c.server() == srv {
+                    c.enabled = false;
+                    c.last_status_code = "RETIRED";
+                }
+            }
+        }
+        if let Some(ai) = self.agent_index.remove(be, srv, &mut self.agent_checks) {
+            if let Some(a) = self.agent_checks.get_mut(ai) {
+                a.enabled = false;
+                a.last_status_code = "RETIRED";
+            }
+        }
+        let mut next_px = self.proxies[be].clone();
+        if let Some(g) = next_px.ids.srv.server_guid(srv) {
+            self.proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(g);
+        }
+        next_px.srv_set_mut().remove(srv);
+        let next = std::sync::Arc::new(self.proxies.table().replace(be, next_px));
+        let _ = crate::table::publish(&self.mailboxes, &next, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE]);
+    }
+
     fn purge_stick_tables(&mut self) {
         let mut purged = 0;
         for p in self.proxies.iter() {
@@ -8606,6 +8981,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             match i {
                 hk::BUF_TRIM => crate::buf::trim_idle(inst),
                 hk::STICK => self.purge_stick_tables(),
+                hk::PURGE => {
+                    // The scheduled purge is driven by the CLI worker only: the gather it
+                    // collects spans every worker, and the deletion is published once.
+                    if self.mailbox_wid == 0 {
+                        self.purge_flagged_servers();
+                    }
+                }
                 _ => {
                     // The idle server connections beyond what their servers need are purged
                     // every `pool-purge-delay` (`srv_cleanup_idle_conns`): this is where that
@@ -8619,6 +9001,20 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
             }
             let h = &mut self.housekeeping;
+            if i == hk::PURGE && self.mailbox_wid != 0 {
+                continue;
+            }
+            if i == hk::PURGE {
+                // The purge concern stays armed only while a server is flagged for purge
+                // (or a purge is in flight): an idle worker must not wake every 100 ms.
+                let pending = h.purge_pending.is_some();
+                let flagged = self.proxies.iter().any(|px| px.has_backend && px.srv_set().live().any(|s| px.srv_set().to_purge(s.index())));
+                if pending || flagged {
+                    self.scheduler.queue_timer(h.tasks[i], now.add(hk::PERIOD_MS[i]));
+                    h.armed |= 1 << i;
+                }
+                continue;
+            }
             if activity_of(i) == h.seen_runs[i] {
                 h.idle_runs[i] = h.idle_runs[i].saturating_add(1);
             } else {
@@ -8633,7 +9029,17 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // A periodic concern asleep wakes with the thread's work.
         for i in 0..hk::N {
             let h = &mut self.housekeeping;
+            if i == hk::PURGE && self.mailbox_wid != 0 {
+                continue;
+            }
             if hk::PERIOD_MS[i] != 0 && h.armed & (1 << i) == 0 && activity_of(i) != h.seen_runs[i] && self.scheduler.is_live(h.tasks[i]) {
+                // The purge concern wakes only while a server is flagged for purge.
+                if i == hk::PURGE {
+                    let flagged = self.proxies.iter().any(|px| px.has_backend && px.srv_set().live().any(|s| px.srv_set().to_purge(s.index())));
+                    if !flagged && h.purge_pending.is_none() {
+                        continue;
+                    }
+                }
                 h.idle_runs[i] = 0;
                 self.scheduler.queue_timer(h.tasks[i], now.add(hk::PERIOD_MS[i]));
                 h.armed |= 1 << i;
@@ -8876,7 +9282,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
                 // Sent at the end of the pass, with what the owner sessions write (Q1).
                 if ql.take_ready() || timer_due {
-                    let _ = ql.serve(inst);
+                    let _ = ql.serve(inst, ql.calculate_max_counters());
                 }
             }
             self.admit_quic_connections();
@@ -9138,6 +9544,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 connect_log_due: false,
                 rate_max_due: false,
                 srv_served: 0,
+                bs_id: 0,
                 log_line: None,
                 log_err: false,
                 log_level: LogLevel::Info,
@@ -9167,10 +9574,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 self.set_cli_listening(false);
                 return;
             }
-            let (listener, level, name) = match which {
-                None => (self.cli_listener.as_ref(), self.cli_level, self.cli_socket_name.as_ref()),
+            let (listener, level, name, severity_output) = match which {
+                None => (self.cli_listener.as_ref(), self.cli_level, self.cli_socket_name.as_ref(), self.cli_severity_output),
                 // `FdState::CliExtra(i)` is registered by `adopt_extra_cli` with `i` its index.
-                Some(i) => (self.extra_cli[i].listener.as_ref(), self.extra_cli[i].level, Some(&self.extra_cli[i].name)),
+                Some(i) => (self.extra_cli[i].listener.as_ref(), self.extra_cli[i].level, Some(&self.extra_cli[i].name), self.extra_cli[i].severity_output),
             };
             let Some(listener) = listener else {
                 return;
@@ -9183,6 +9590,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     count_global_stream();
                     applet.timeout_ms = self.cli_timeout_ms;
                     applet.level = level;
+                    applet.severity_output = severity_output;
                     applet.socket_name = name.cloned();
                     applet.socket_list = self.cli_sockets_text();
                     let raw_fd = applet.raw_fd;
@@ -9298,6 +9706,22 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 None => {}
             }
         }
+        // `rate-limit sessions <n>` (src/listener.c, `limit_proxy`): the frontend's own
+        // per-second session ceiling. Reaching it stops this listener; the connections wait
+        // in the backlog and the poll timeout stays short while this worker is rate-paused,
+        // so the listener is re-armed when the trailing second's rate falls back under the
+        // limit. With no limit set (the default) `rate_limit_sessions` is 0 and this is one
+        // load.
+        let sps_lim = self.proxies[proxy_idx].rate_limit_sessions;
+        if sps_lim > 0 {
+            let rate = self.proxies[proxy_idx].counters().fe_sess_rate.rate();
+            if rate >= u64::from(sps_lim) {
+                self.pause_listener_for_rate(l_idx);
+                return;
+            }
+            let room = u64::from(sps_lim) - rate;
+            left = left.min(room.min(u32::MAX as u64) as u32);
+        }
         while left > 0 && self.listeners[l_idx].try_take() {
             left -= 1;
             if !crate::globalconn::try_acquire() {
@@ -9403,6 +9827,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 continue;
             }
             if crate::globalconn::full() || l.is_full() || matches!(Self::rate_limit_room(l.tls.is_some()), Some(0)) {
+                any = true;
+                continue;
+            }
+            // `rate-limit sessions <n>` (src/listener.c, `limit_proxy`): keep the listener
+            // stopped while the frontend's own trailing-second rate is still at the limit.
+            let sps_lim = self.proxies[l.proxy as usize].rate_limit_sessions;
+            if sps_lim > 0 && self.proxies[l.proxy as usize].counters().fe_sess_rate.rate() >= u64::from(sps_lim) {
                 any = true;
                 continue;
             }
@@ -9532,7 +9963,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         quic_ack: Option<crate::proxy::QuicAckSrc>,
     ) {
         if l_idx.is_some() {
-            count_global_conn();
+            count_global_conn(self.proxies[proxy_idx].calculate_max_counters);
         }
         {
             let mut tracked_sc = crate::proxy::TrackedSc::default();
@@ -9547,7 +9978,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 fc_dst: local_addr,
                 so_id: luid,
                 so_name,
-                act_conn: self.proxies[proxy_idx].counters().act_conn.load(Ordering::Relaxed),
+                act_conn: self.proxies[proxy_idx].listener_act_conn(luid),
                 ..Default::default()
             }, live: None };
 
@@ -9581,7 +10012,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
             let step_emit = self.any_step_log.then_some(&emit_val);
             let client_fd = (!UNIX).then(|| cli_fd.as_raw_fd());
-            let (client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip) = match eval_tcp_req_conn_rules(
+            let (client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip, pending_sess_vars) = match eval_tcp_req_conn_rules(
                 &self.proxies[proxy_idx],
                 &self.proxies,
                 sample_registry(),
@@ -9592,7 +10023,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 step_emit,
                 client_fd,
             ) {
-                ConnEvalOutcome::Accept(c, s, fs, fd, ep, ec) => (c, s, fs, fd, ep, ec),
+                ConnEvalOutcome::Accept(c, s, fs, fd, ep, ec, sess_vars) => (c, s, fs, fd, ep, ec, sess_vars),
                 ConnEvalOutcome::Reject => {
                     raw::abort_with_rst(cli_fd.as_fd());
                     self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
@@ -9629,22 +10060,35 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             // Once per TCP connection; a QUIC connection is counted by the QUIC listener,
             // not per HTTP/3 request stream (`l_idx` is `None` for those).
             if l_idx.is_some() {
-                count_global_sess();
+                count_global_sess(proxy.calculate_max_counters);
             }
             // `rate_max` counts sessions: it is raised once the TLS handshake is done, not here.
             // An HTTP/3 request stream takes no connection slot (`admit_quic_connections`).
             if l_idx.is_some() {
                 let conn_rate = proxy.counters().fe_conn_rate.rate();
-                proxy.txn_counters().fe.conn_rate_max.fetch_max(u32::try_from(conn_rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                if proxy.calculate_max_counters {
+                    proxy.txn_counters().fe.conn_rate_max.fetch_max(u32::try_from(conn_rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
                 proxy.counters().act_conn.fetch_add(1, Ordering::Relaxed);
                 // From the accept loop the slot of `global maxconn` is already taken (`try_acquire`).
-                if proxy.counters().act_conn.load(Ordering::Relaxed) > proxy.counters().max_conn.load(Ordering::Relaxed) {
-                    proxy.counters().max_conn.store(proxy.counters().act_conn.load(Ordering::Relaxed), Ordering::Relaxed);
+                if proxy.calculate_max_counters {
+                    if proxy.counters().act_conn.load(Ordering::Relaxed) > proxy.counters().max_conn.load(Ordering::Relaxed) {
+                        proxy.counters().max_conn.store(proxy.counters().act_conn.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                    proxy.li_counters(luid).map(|li| {
+                        let act = li.act_conn.fetch_add(1, Ordering::Relaxed) + 1;
+                        li.max_conn.fetch_max(act, Ordering::Relaxed);
+                    });
+                } else {
+                    proxy.li_counters(luid).map(|li| {
+                        li.act_conn.fetch_add(1, Ordering::Relaxed);
+                    });
                 }
-                proxy.li_counters(luid).map(|li| {
-                    let act = li.act_conn.fetch_add(1, Ordering::Relaxed) + 1;
-                    li.max_conn.fetch_max(act, Ordering::Relaxed);
-                });
+                if let Some(idx) = luid.and_then(|id| proxy.ids.listener_ids.iter().position(|&i| i == id)) {
+                    if let Some(c) = proxy.ids.listener_act_conn.get(idx) {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
 
             if let Some(l_idx) = l_idx.filter(|&i| self.listeners[i].is_full()) {
@@ -9675,8 +10119,23 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 expect_cip,
                 quic_ack,
                 UNIX,
+                pending_sess_vars,
             );
         }
+    }
+
+    /// T281: listens on every freshly bound listener. The sockets were bound without
+    /// `listen()` in `new_worker`; an adopted socket is already listening and is a
+    /// no-op. Called before the worker signals readiness, so a client that sees the
+    /// first bind accepts has already seen every bind listening.
+    ///
+    /// # Errors
+    /// Propagates a `listen()` failure.
+    pub fn listen_all(&mut self) -> io::Result<()> {
+        for l in &mut self.listeners {
+            l.listen()?;
+        }
+        Ok(())
     }
 
     /// Runs the engine loop until `is_running` is set to false.
@@ -10078,8 +10537,9 @@ fn with_port(addr: Option<SocketAddr>, port: u16) -> SocketAddr {
 #[derive(Debug)]
 enum ConnEvalOutcome {
     /// Client, server, `fc_src`, `fc_dst`, and whether `expect-proxy` or
-    /// `expect-netscaler-cip` matched.
-    Accept(Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>, bool, bool),
+    /// `expect-netscaler-cip` matched. The last field carries the `sess.` variables the
+    /// connection rules set, which the session adopts at creation (`init_client_session`).
+    Accept(Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>, bool, bool, alcyon_sample::VarStore),
     Reject,
     /// `silent-drop`; the TTL of the RST (`rst-ttl`, 0 without it: `TCP_REPAIR` first, then 1).
     SilentDrop(u8),
@@ -10216,6 +10676,9 @@ fn eval_tcp_req_conn_rules(
     let mut fc_dst = local_addr;
     let mut expect_proxy = false;
     let mut expect_cip = false;
+    // `sess.` variables set by the connection rules, carried to the session at creation.
+    // Empty unless a rule sets one: no allocation on a connection that sets nothing.
+    let mut pending = alcyon_sample::VarStore::empty();
 
     let default_tracked = crate::proxy::TrackedSc::default();
     let stick = StickView::new(proxies, tracked.as_deref().unwrap_or(&default_tracked));
@@ -10231,7 +10694,7 @@ fn eval_tcp_req_conn_rules(
         // too (`s->conn_x`); the QUIC and UNIX admission paths have no TCP fd, so no sample there.
         fc_tcp_fd: client_fd,
         tcp_info: client_fd.is_some().then_some(crate::raw::tcp_info_val),
-        act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+        act_conn: proxy.listener_act_conn(so_id),
         ..Default::default()
     };
 
@@ -10362,10 +10825,22 @@ fn eval_tcp_req_conn_rules(
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
                 sc_gpc_rule(proxies, tracked, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
             }
-            _ => {}
+            alcyon_config::TcpReqConnAction::SetVar { var_name, expr: _ } => {
+                // Against the connection's context. The value goes to `pending` (the
+                // session's store, at creation); a `proc.` name goes to the process store
+                // directly, as the session rules do.
+                tcp_set_var(&mut pending, rc, var_name, registry, &ctx.as_ctx());
+            }
+            alcyon_config::TcpReqConnAction::SetVarFmt { var_name, fmt: _ } => {
+                let val = render_rule_fmt(rc, &ctx.as_ctx(), registry);
+                store_var(&mut pending, &rc.var(var_name), val);
+            }
+            alcyon_config::TcpReqConnAction::UnsetVar { var_name } => {
+                unset_var(&mut pending, &rc.var(var_name));
+            }
         }
     }
-    ConnEvalOutcome::Accept(client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip)
+    ConnEvalOutcome::Accept(client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip, pending)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -10395,7 +10870,8 @@ fn eval_tcp_req_session_rules(
         quic_acks: sess.quic_facts(),
         req_version: sess.client_version(),
         ssl_bc: sess.srv_xprt.ssl_facts(),
-        act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+        ssl_s_leaf: sess.srv_xprt.peer_leaf(),
+        act_conn: proxy.listener_act_conn(sess.so_id_opt()),
         unique_id: sess.strm.log.unique_id.as_deref(),
         accept_date: Some(sess.strm.log.date()),
         captures_req_hdr: Some(&sess.strm.log.req_captures),
@@ -10488,25 +10964,18 @@ fn eval_tcp_req_session_rules(
                     ctx.server_addr = Some(new_addr);
                 }
             }
+            alcyon_config::TcpReqSessionAction::SetVarsFromMap { scope, file, type_ } => {
+                let mut vars = std::mem::take(&mut sess.strm.vars);
+                set_vars_from_map(&mut vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+                sess.strm.vars = vars;
+            }
             alcyon_config::TcpReqSessionAction::SetVar { var_name, expr: _ } => {
-                // A sample that cannot be fetched sets nothing (`action_store`, src/vars.c).
-                // The expression is a sample fetch, checked at load; one that cannot be parsed or
-                // fetched sets nothing.
-                // A constant (`str(hello)`) is copied in, with no allocation (T364 S6).
-                let e = rc.expr.as_ref();
-                if let Some(c) = e.and_then(|e| e.constant(registry)) {
-                    store_var_in(&mut sess.strm.vars, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
-                } else {
-                    // The value borrows the session through the live context: the stream's
-                    // variables are taken out for the store (a swap of an empty `Vec`, no
-                    // allocation) and put back, as the `http-request` arm does.
-                    let mut vars = std::mem::take(&mut sess.strm.vars);
-                    let sc = SampleContext::live(&ctx, &*sess);
-                    if let Some(val) = e.and_then(|e| e.eval_smp(registry, &sc)) {
-                        rc.var(var_name).store_smp(&mut vars, val);
-                    }
-                    sess.strm.vars = vars;
-                }
+                // The value borrows the session through the live context: the stream's
+                // variables are taken out for the store (a swap of an empty `Vec`, no
+                // allocation) and put back, as the `http-request` arm does.
+                let mut vars = std::mem::take(&mut sess.strm.vars);
+                tcp_set_var(&mut vars, rc, var_name, registry, &SampleContext::live(&ctx, &*sess));
+                sess.strm.vars = vars;
             }
             alcyon_config::TcpReqSessionAction::SetVarFmt { var_name, fmt: _ } => {
                 let val = render_rule_fmt(rc, &SampleContext::live(&ctx, &*sess), registry);
@@ -10622,6 +11091,7 @@ fn eval_tcp_req_content_rules(
         bc_http_major: sess.bc_http_major(),
         req_version: sess.client_version(),
         ssl_bc: sess.srv_xprt.ssl_facts(),
+        ssl_s_leaf: sess.srv_xprt.peer_leaf(),
         req_body: if has_content { Some(req_bytes) } else { None },
         raw_req: (sess.mode == Mode::Tcp).then_some(req_bytes),
         fc_tcp_fd: sess.fc_tcp_fd(),
@@ -10634,7 +11104,7 @@ fn eval_tcp_req_content_rules(
         req_uri: sess.req_uri.as_deref(),
         req_method: sess.req_method.as_deref(),
         req_headers: sess.req_headers.as_deref(),
-        act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+        act_conn: proxy.listener_act_conn(sess.so_id_opt()),
         unique_id: sess.strm.log.unique_id.as_deref(),
         accept_date: Some(sess.strm.log.date()),
         last_rule: last_rule_at(sess.strm.log.last_rule),
@@ -10663,19 +11133,19 @@ fn eval_tcp_req_content_rules(
         }
         match &rule.action {
             alcyon_config::TcpReqContentAction::SilentDrop => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::SilentDrop(0);
             }
             alcyon_config::TcpReqContentAction::SilentDropTtl(ttl) => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::SilentDrop(*ttl);
             }
             alcyon_config::TcpReqContentAction::Reject => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Reject;
             }
             alcyon_config::TcpReqContentAction::Accept => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Done;
             }
             alcyon_config::TcpReqContentAction::TrackSc { slot: slot_n, table, expr: _ } => {
@@ -10750,17 +11220,7 @@ fn eval_tcp_req_content_rules(
                 }
             }
             alcyon_config::TcpReqContentAction::SetVar { var_name, expr: _ } => {
-                // A sample that cannot be fetched sets nothing (`action_store`, src/vars.c).
-                // The expression is a sample fetch, checked at load; one that cannot be parsed or
-                // fetched sets nothing.
-                // A constant (`str(hello)`) is copied in, with no allocation (T364 S6).
-                let e = rc.expr.as_ref();
-                let sc = ctx.as_ctx();
-                if let Some(c) = e.and_then(|e| e.constant(registry)) {
-                    store_var_in(&mut sess.strm.vars, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
-                } else if let Some(val) = e.and_then(|e| e.eval_smp(registry, &sc)) {
-                    rc.var(var_name).store_smp(&mut sess.strm.vars, val);
-                }
+                tcp_set_var(&mut sess.strm.vars, rc, var_name, registry, &ctx.as_ctx());
             }
             alcyon_config::TcpReqContentAction::DoResolve(d) => {
                 // T489: as `http-request do-resolve`, within the `inspect-delay`: at its end
@@ -10797,6 +11257,9 @@ fn eval_tcp_req_content_rules(
             }
             alcyon_config::TcpReqContentAction::UnsetVar { var_name } => {
                 unset_var(&mut sess.strm.vars, &rc.var(var_name));
+            }
+            alcyon_config::TcpReqContentAction::SetVarsFromMap { scope, file, type_ } => {
+                set_vars_from_map(&mut sess.strm.vars, scope, file, type_, alcyon_sample::vars::from_map_max());
             }
             alcyon_config::TcpReqContentAction::ScIncGpc0 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Zero, GpcOp::Inc),
             alcyon_config::TcpReqContentAction::ScIncGpc1 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::One, GpcOp::Inc),
@@ -10933,12 +11396,13 @@ fn eval_tcp_res_content_rules(
         bc_http_major: sess.bc_http_major(),
         req_version: sess.client_version(),
         ssl_bc: sess.srv_xprt.ssl_facts(),
+        ssl_s_leaf: sess.srv_xprt.peer_leaf(),
         res_body: Some(rep_bytes),
         raw_res: Some(rep_bytes),
         fc_tcp_fd: sess.fc_tcp_fd(),
         bc_tcp_fd: sess.srv.as_ref().map(|f| f.as_raw_fd()),
         tcp_info: tcp_info_reader(sess),
-        act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+        act_conn: proxy.listener_act_conn(sess.so_id_opt()),
         unique_id: sess.strm.log.unique_id.as_deref(),
         accept_date: Some(sess.strm.log.date()),
         captures_req_hdr: Some(&sess.strm.log.req_captures),
@@ -10977,26 +11441,26 @@ fn eval_tcp_res_content_rules(
         }
         match &rule.action {
             alcyon_config::TcpResAction::Accept => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Done;
             }
             alcyon_config::TcpResAction::Reject => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Reject;
             }
             alcyon_config::TcpResAction::SilentDrop => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::SilentDrop(0);
             }
             alcyon_config::TcpResAction::SilentDropTtl(ttl) => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::SilentDrop(*ttl);
             }
             // Final, like `accept`: the analyzer is done and later rules do not run. The
             // server-side close is performed by the caller (Step 3.45), which sees the
             // `Close` result the same way it sees `Reject`.
             alcyon_config::TcpResAction::Close => {
-                note_last_rule(sess, rule.line);
+                note_last_rule(sess, rule.line.get());
                 return ContentEvalResult::Close;
             }
             alcyon_config::TcpResAction::SetVar { var_name, expr: _ } => {
@@ -11006,6 +11470,9 @@ fn eval_tcp_res_content_rules(
                 store_var(&mut sess.strm.vars, &rc.var(var_name), render_rule_fmt(rc, &ctx, registry));
             }
             alcyon_config::TcpResAction::UnsetVar { var_name } => unset_var(&mut sess.strm.vars, &rc.var(var_name)),
+            alcyon_config::TcpResAction::SetVarsFromMap { scope, file, type_ } => {
+                set_vars_from_map(&mut sess.strm.vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+            }
             alcyon_config::TcpResAction::SetLogLevel(level) => {
                 // The stream's log level from the next line on (`s->logs.level`).
                 sess.strm.log.log_level = *level;
@@ -11144,8 +11611,31 @@ fn store_var_smp(vars: &mut VarStore, spec: &alcyon_sample::vars::VarRef, val: S
     store_var_in(vars, spec, alcyon_sample::vars::In::Owned(val));
 }
 
+/// `set-vars-from-map(<scope>,<file>[,<type>])`: loads the two-column map file (registering
+/// it in the map store so `add map` sees it) and stores one variable per entry, in `<scope>`,
+/// up to `max` entries and silently skipping invalid names and unparsable values. The map is
+/// read fresh on every call, so CLI `add map` updates take effect on the next request.
+fn set_vars_from_map(vars: &mut VarStore, scope: &str, file: &str, type_: &str, max: u32) {
+    if let Some(map) = alcyon_sample::patref::map_file(file, alcyon_sample::patref::MapKeys::Str, None) {
+        let table = map.table();
+        alcyon_sample::vars::set_from_map(vars, scope, table.iter().map(|(_, e)| (e.key.as_ref(), e.val.as_ref())), type_, max);
+    }
+}
+
 /// [`store_var_smp`] of a sample to keep or to copy. `vars` is the session's store; while the
 /// stream runs its variables are the thread's (`alcyon_sample::vars::with_stream`).
+/// `set-var(<name>) <expr>` of every `tcp-request` rule set (`action_store`, src/vars.c): a
+/// constant (`str(hello)`) is copied in with no allocation (T364 S6); an expression that cannot
+/// be fetched sets nothing. The expression is a sample fetch, checked at load.
+fn tcp_set_var(vars: &mut VarStore, rc: &crate::rule_compiled::Rule, var_name: &str, registry: &Registry, sc: &SampleContext) {
+    let e = rc.expr.as_ref();
+    if let Some(c) = e.and_then(|e| e.constant(registry)) {
+        store_var_in(vars, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
+    } else if let Some(val) = e.and_then(|e| e.eval_smp(registry, sc)) {
+        rc.var(var_name).store_smp(vars, val);
+    }
+}
+
 fn store_var_in(vars: &mut VarStore, var: &alcyon_sample::vars::VarRef, val: alcyon_sample::vars::In<'_>) {
     var.store(vars, val);
 }
@@ -11237,7 +11727,7 @@ fn stream_timeouts_enter(proxies: &crate::table::Table, fe_idx: usize, be_idx: u
 /// Readies a TCP-mode stream for `proxy`'s `tcp-response content` rules, if it has any
 /// (`AN_RES_INSPECT`, set with the backend); they start when the server connects.
 fn arm_res_inspect(proxy: &Proxy, sess: &mut TcpSession) {
-    if sess.mode == Mode::Tcp && !proxy.tcp_res_content_rules.is_empty() {
+    if !proxy.tcp_res_content_rules.is_empty() {
         let Some(r) = sess.res_inspect.get_or_init(&crate::proxy::RES_INSPECT_POOL) else { return };
         r.armed = Some(proxy.tcp_res_inspect_delay.map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)));
     }
@@ -11369,6 +11859,7 @@ fn register_new_session(
     expect_cip: bool,
     quic_ack: Option<crate::proxy::QuicAckSrc>,
     is_unix: bool,
+    sess_vars: VarStore,
 ) {
     // Cloned out before `proxies` is borrowed mutably. TLS belongs to the bind that
     // accepted, not to the proxy, so it is read from the listener.
@@ -11377,6 +11868,8 @@ fn register_new_session(
         .and_then(|l| l.tls.clone());
     let so_name = listener_idx.and_then(|i| engine.listeners.get(i)).and_then(|l| l.name.clone());
     let so_id = listener_idx.and_then(|i| engine.listeners.get(i)).map_or(0, |l| l.luid);
+    // The listener's `http-hardening` mask: copied onto the session here, once per connection.
+    let http_hardening = listener_idx.and_then(|i| engine.listeners.get(i)).map_or(0, |l| l.http_hardening);
     let cli_raw_fd = cli_fd.as_raw_fd();
     // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the
     // reset with the request, and the stream's state tells it (`client_left`, T231).
@@ -11417,10 +11910,12 @@ fn register_new_session(
             .and_then(|i| engine.listeners.get(i))
             .map_or((false, false, None), |l| (l.accept_proxy, l.accept_proxy_v2, l.accept_netscaler_cip)),
         so_id,
+        http_hardening,
         so_name,
         is_unix,
         &mut engine.lb_snap,
         step_emit,
+        sess_vars,
     ) else {
         // TLS setup failed; the fd is dropped with the session and the connection closes.
         return;
@@ -11482,6 +11977,7 @@ fn register_new_session(
         connect_log_due: proxy.log_format.is_none() && proxy.log_steps.is_none() && !proxy.log_target_idx.is_empty(),
         rate_max_due: true,
         srv_served: 0,
+        bs_id: 0,
         log_line: None,
         log_err: false,
         log_level: LogLevel::Info,
@@ -11885,10 +12381,12 @@ fn init_client_session(
     expect_cip: bool,
     bind_proxy: (bool, bool, Option<u32>),
     so_id: u32,
+    http_hardening: u32,
     so_name: Option<Arc<str>>,
     is_unix: bool,
     lb_snap: &mut crate::lb::LbSnapCache,
     step_emit: Option<&LogEmit<'_>>,
+    sess_vars: VarStore,
 ) -> Option<(TcpSession, Option<SocketAddr>, Option<RawFd>)> {
     let mode = proxies[proxy_idx].mode;
     let timeouts = proxies[proxy_idx].timeouts;
@@ -11916,6 +12414,7 @@ fn init_client_session(
     sess.fc_src = fc_src;
     sess.fc_dst = fc_dst;
     sess.so_id = so_id;
+    sess.http_hardening = http_hardening;
     sess.so_name = so_name;
     sess.flags.set_to(sess_flags::CLI_UNIX, is_unix);
     sess.tracked_sc = tracked_sc;
@@ -11923,6 +12422,8 @@ fn init_client_session(
     sess.h1_fe_glitches_threshold = global_h1_fe_glitches_threshold;
     let fe = &proxies[proxy_idx];
     sess.accept_unsafe_request = fe.stats_config.accept_unsafe_request;
+    sess.use_proxy_header = fe.use_proxy_header;
+    sess.set_nolinger_cli(fe.nolinger);
     sess.flags.set_to(sess_flags::H2_UPGRADE_DISABLED, fe.disable_h2_upgrade);
     sess.http_request_ms = fe.stats_config.raw_timeouts.http_request.map_or(0, millis_to_u32);
     sess.keep_alive_ms = fe.stats_config.raw_timeouts.http_keep_alive.map_or(0, millis_to_u32);
@@ -11949,7 +12450,7 @@ fn init_client_session(
     if let Some(xprt) = tls_xprt {
         sess.cli_xprt = xprt;
         // T320: `SslRate`; `CurrSslConns` and `CumSslConns` are the transport's own.
-        crate::stats::ssl_conn_accepted();
+        crate::stats::ssl_conn_accepted(proxies[proxy_idx].calculate_max_counters);
     }
     // `accept-proxy` belongs to the bind that accepted, not to the frontend.
     if bind_proxy.0 {
@@ -12098,6 +12599,7 @@ fn init_client_session(
                 source,
                 target_slot.and_then(|i| srv_set.cc_at(i)),
                 target_slot.and_then(|i| srv_set.tcp_ut_at(i)),
+                target_slot.and_then(|i| srv_set.unix_path_at(i)),
             )
             .inspect_err(|e| sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)));
             if let Ok((srv_fd, immediate)) = connected {
@@ -12124,6 +12626,11 @@ fn init_client_session(
             sess.srv_state = ScState::Error;
         }
     }
+    // `sess.` variables the connection rules set (`tcp-request connection set-var`),
+    // adopted by the session at creation. Empty unless a rule set one.
+    if !sess_vars.is_empty() {
+        sess.strm.vars.copy_scope_from(&sess_vars, alcyon_sample::vars::Scope::Sess);
+    }
     // In Mode::Http (or Mode::Tcp when accept_proxy is true or has_inspect is true), target connect is deferred
     Some((sess, target_addr, srv_raw_fd))
 }
@@ -12149,6 +12656,11 @@ pub fn shutdown_session_entry(
         // ... nor does an HTTP/3 request stream (T504): its connection does.
         if proxy_idx < proxies.len() && !entry.sess.is_h2_child() && entry.sess.client_proto != ClientProto::H3 {
             proxies[proxy_idx].counters().act_conn.fetch_sub(1, Ordering::Relaxed);
+            if let Some(idx) = entry.sess.so_id_opt().and_then(|id| proxies[proxy_idx].ids.listener_ids.iter().position(|&i| i == id)) {
+                if let Some(c) = proxies[proxy_idx].ids.listener_act_conn.get(idx) {
+                    c.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
             proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| {
                 li.act_conn.fetch_sub(1, Ordering::Relaxed);
             });
@@ -12512,7 +13024,7 @@ fn release_server(
             .sess
             .target_addr
             .filter(|&a| reusable && !maps_destination(a))
-            .and_then(|addr| idle_key(addr, entry.srv_backend_idx, entry.target_server_idx, xprt.sni().map(str::to_string)));
+            .and_then(|addr| idle_key(addr, entry.srv_backend_idx, entry.target_server_idx, xprt.sni().map(str::to_string), entry.sess.pool_conn_key()));
         if let (Some(key), Some(be)) = (key, proxies.get(entry.srv_backend_idx)) {
             let cfg = be.ids.server_pool(key.srv.1);
             let used = be.srv_set().actconn_at(key.srv.1) + u32::from(parked);
@@ -12537,9 +13049,12 @@ fn release_server(
             // 1 connection for 5 clients one after the other; T540).
             let safe = entry.srv_served >= 2 || xprt.is_h2();
             idle_pool.ensure_sized(proxies);
-            if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: entry.sess.bc_src }, safe, cfg, used, crate::txnlog::loop_now()) {
+            if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: entry.sess.bc_src, req_count: entry.bs_id }, safe, cfg, used, crate::txnlog::loop_now()) {
                 // Closing its only descriptor takes it out of the epoll set.
                 fdtab.remove(sfd);
+                if entry.sess.nolinger_srv() {
+                    raw::abort_with_rst(conn.fd.as_fd());
+                }
                 conn.close();
             }
         } else {
@@ -12547,7 +13062,12 @@ fn release_server(
             fdtab.remove(sfd);
             entry.srv_interest = Interest::NONE;
             let mut xprt = xprt;
-            xprt.send_close_notify(srv_fd.as_fd());
+            if entry.sess.nolinger_srv() {
+                // `PR_O_TCP_NOLING`: close with SO_LINGER {1,0}, no close_notify (SE_SHW_SILENT).
+                raw::abort_with_rst(srv_fd.as_fd());
+            } else {
+                xprt.send_close_notify(srv_fd.as_fd());
+            }
         }
     }
     entry.srv_raw_fd = None;
@@ -12607,6 +13127,7 @@ fn move_server(from: &mut SessionEntry, to: &mut SessionEntry, fdtab: &mut FdTab
     to.srv_backend_idx = from.srv_backend_idx;
     to.target_server_idx = from.target_server_idx.take();
     to.srv_served = std::mem::take(&mut from.srv_served);
+    to.bs_id = std::mem::take(&mut from.bs_id);
     if let Some(sfd) = to.srv_raw_fd {
         fdtab.set_task(sfd, to.task);
     }
@@ -12728,13 +13249,16 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
 fn h2_bridge_state(o: &mut SessionEntry, c: &mut SessionEntry, proxies: &crate::table::Table) -> bool {
     let (os, cs) = (&mut o.sess, &mut c.sess);
     let Some(h2) = os.h2_ctx.as_deref() else { return false };
-    let reset = crate::h2_bridge::stream_is_reset(h2, cs.h2_active().map_or(0, |a| a.id));
+    let stream_id = cs.h2_active().map_or(0, |a| a.id);
+    let reset = crate::h2_bridge::stream_is_reset(h2, stream_id);
+    let rst_code = h2.streams.get(&stream_id).and_then(|s| s.reset_reason).map(u32::from);
     let tx_pending = h2.tx_consumed < h2.tx_buf.len();
     let glitches = h2.glitch_count as u32;
     let Some(crate::proxy::H2Role::Child(ch)) = cs.h2_role.as_deref_mut() else { return false };
     let mut wake = false;
     if reset && !ch.reset {
         ch.reset = true;
+        ch.rst_code = rst_code;
         wake = true;
     }
     if ch.owner_tx_pending != tx_pending {
@@ -12925,7 +13449,9 @@ fn enter_backend(entry: &SessionEntry, proxies: &crate::table::Table, be_idx: us
         // `stream_set_backend`: `conn_max` follows `beconn`, the backend's smax, at the one
         // place a stream joins it (O(1); no sum over the servers per request).
         let beconn = p.counters().be_streams.fetch_add(1, Ordering::Relaxed) + 1;
-        crate::statcnt::max(&p.txn_counters().be.smax, beconn);
+        if p.calculate_max_counters {
+            crate::statcnt::max(&p.txn_counters().be.smax, beconn);
+        }
         entry.be_counted.set(u32::try_from(be_idx).unwrap_or(NO_BACKEND));
     }
 }
@@ -13290,6 +13816,7 @@ fn retry_server_connect(
         source,
         s_idx.and_then(|i| be_srv.cc_at(i)),
         s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
+        s_idx.and_then(|i| be_srv.unix_path_at(i)),
     )
     .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {
@@ -13505,6 +14032,11 @@ fn cleanup_done(
     proxies[proxy_idx].counters().bytes_out.fetch_add(entry.sess.bytes_out, Ordering::Relaxed);
     if !entry.actconn_reclaimed && entry.sess.client_proto != ClientProto::H3 {
         proxies[proxy_idx].counters().act_conn.fetch_sub(1, Ordering::Relaxed);
+        if let Some(idx) = entry.sess.so_id_opt().and_then(|id| proxies[proxy_idx].ids.listener_ids.iter().position(|&i| i == id)) {
+            if let Some(c) = proxies[proxy_idx].ids.listener_act_conn.get(idx) {
+                c.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| {
             li.act_conn.fetch_sub(1, Ordering::Relaxed);
         });
@@ -13620,6 +14152,7 @@ impl EngineDispatcher<'_> {
             bc_http_major: sess.bc_http_major(),
             req_version: sess.client_version(),
             ssl_bc: sess.srv_xprt.ssl_facts(),
+        ssl_s_leaf: sess.srv_xprt.peer_leaf(),
             // The body a `wait-for-body` saw; otherwise the bytes in the buffer.
             req_body: match txn_req_body(sess) {
                 Some(body) => Some(body),
@@ -13632,7 +14165,7 @@ impl EngineDispatcher<'_> {
             req_uri: sess.req_uri.as_deref(),
             req_method: sess.req_method.as_deref(),
             req_headers: sess.req_headers.as_deref(),
-            act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+            act_conn: proxy.listener_act_conn(sess.so_id_opt()),
             unique_id: sess.strm.log.unique_id.as_deref(),
             accept_date: Some(sess.strm.log.date()),
             captures_req_hdr: Some(&sess.strm.log.req_captures),
@@ -14019,7 +14552,10 @@ impl EngineDispatcher<'_> {
                     } else {
                         Some(&proxies[entry.proxy_idx].http_req_rules)
                     };
-                    rules.and_then(|r| r.get(w.rule)).map(|rule| rule.line)
+                    rules
+                        .and_then(|r| r.get(w.rule))
+                        .filter(|rule| !matches!(rule.action, alcyon_config::HttpReqAction::WaitForBody { time_ms: None, .. }))
+                        .map(|rule| rule.line.get())
                 })
             {
                 note_last_rule(&mut entry.sess, line);
@@ -14756,6 +15292,9 @@ impl EngineDispatcher<'_> {
         // connects or takes it back): HAProxy leaves it where it is, parked or in the idle
         // lists, for the next request (T491).
         let untouched = txn.local && entry.sess.bc_idle() && entry.sess.srv.is_some();
+        // The connection carried this request: the next one that takes it (or the next
+        // request on this session) sees the count incremented.
+        entry.bs_id = entry.bs_id.saturating_add(1);
         if !untouched && !reusable {
             release_server(entry, proxies, fdtab, poller, idle_pool, false);
         } else if !untouched && entry.sess.req.is_empty() && !private {
@@ -14764,7 +15303,11 @@ impl EngineDispatcher<'_> {
             // no next request to keep the connection for, and parked it is no other stream's
             // (T523: 150 server connections for a burst of 200 where HAProxy opened 115).
             let relayed = entry.sess.client_proto == ClientProto::H3 && !entry.sess.is_h2_child();
-            if keeps && idle_pool.total() == 0 && entry.sess.srv.is_some() && !relayed {
+            // `pool-conn-name` partitions the idle pool by the request's evaluated sample
+            // (`be_calculate_conn_hash`, `connect_server`): a parked connection would be
+            // reused for a request with a different key, so it is not parked here.
+            let no_pool_conn_name = entry.target_server_idx.is_none_or(|i| proxies.get(entry.srv_backend_idx).is_none_or(|p| p.srv_set().pool_conn_name_at(i).is_none()));
+            if keeps && idle_pool.total() == 0 && entry.sess.srv.is_some() && !relayed && no_pool_conn_name {
                 entry.sess.srv_park_exp = now.add(SRV_PARK_MS);
                 // Idle, it is not one of the server's connections in use (`scur`, and
                 // what the lists' rule weighs); the peak in use is noted first, as the
@@ -15246,8 +15789,11 @@ impl EngineDispatcher<'_> {
 
             if entry.sess.flags.has(sess_flags::RARE_ARMED) && entry.rate_max_due && entry.sess.cli_xprt.is_ready() {
                 entry.rate_max_due = false;
-                let rate = self.proxies[entry.proxy_idx].counters().fe_sess_rate.rate();
-                self.proxies[entry.proxy_idx].txn_counters().fe.hot.sess_rate.peak.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                let fe = &self.proxies[entry.proxy_idx];
+                if fe.calculate_max_counters {
+                    let rate = fe.counters().fe_sess_rate.rate();
+                    fe.txn_counters().fe.hot.sess_rate.peak.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
             }
 
             // Step 1: Server connect check if connecting
@@ -15414,6 +15960,17 @@ impl EngineDispatcher<'_> {
                             // not it was set already.
                             entry.sess.reject_client();
                             entry.sess.strm.log.term.get_or_insert(*b"PR");
+                            // The request is refused before the HTTP analysers take it in:
+                            // `txn->uri` is never set, so the request line and the header
+                            // captures are empty (`<BADREQ>`, `{}`), whatever the parser
+                            // recorded. The rules' own captures stay.
+                            entry.sess.strm.log.request = None;
+                            entry.sess.strm.log.request_line.reset();
+                            let slots = self.proxies[proxy_idx].req_capture_slots.len();
+                            let caps = &mut entry.sess.strm.log.req_captures;
+                            if caps.len() < slots {
+                                caps.resize(slots, None);
+                            }
                             self.proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                             self.proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                             entry.sess.cli_state = ScState::Closed;
@@ -15424,6 +15981,14 @@ impl EngineDispatcher<'_> {
                             let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
                             entry.sess.silent_drop_client(is_ipv6, ttl);
                             entry.sess.strm.log.term.get_or_insert(*b"PR");
+                            // As the reject above: refused before the analysers take the request in.
+                            entry.sess.strm.log.request = None;
+                            entry.sess.strm.log.request_line.reset();
+                            let slots = self.proxies[proxy_idx].req_capture_slots.len();
+                            let caps = &mut entry.sess.strm.log.req_captures;
+                            if caps.len() < slots {
+                                caps.resize(slots, None);
+                            }
                             self.proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                             self.proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                             entry.sess.cli_state = ScState::Closed;
@@ -15709,6 +16274,24 @@ impl EngineDispatcher<'_> {
         if close_notify && self.park_in_place(session_idx, now) {
             return;
         }
+        // `option nolinger` on the frontend/listen: close the client socket with
+        // SO_LINGER {1,0} (TCP only, not Unix domain sockets). Done before the session is
+        // freed, which is what closes the descriptor.
+        if let Some(e) = self.sessions.get(session_idx) {
+            if e.sess.nolinger_cli() && !e.sess.flags.has(sess_flags::CLI_UNIX) {
+                if let Some(fd) = e.sess.cli_fd() {
+                    raw::abort_with_rst(fd);
+                }
+            }
+            // `option nolinger` on the backend/listen: close the server socket the same way.
+            // The server socket is dropped when the session is freed, so the flag must be
+            // set before the free.
+            if e.sess.nolinger_srv() {
+                if let Some(fd) = e.sess.srv.as_ref() {
+                    raw::abort_with_rst(fd.as_fd());
+                }
+            }
+        }
         let Some(mut entry) = self.sessions.free(session_idx) else { return };
         if entry.buf_wait.queued() {
             crate::buf_wait::leave(session_idx);
@@ -15804,6 +16387,7 @@ impl EngineDispatcher<'_> {
             connect_log_due,
             rate_max_due,
             srv_served,
+            bs_id,
             log_line,
             log_err,
             log_level,
@@ -15822,6 +16406,7 @@ impl EngineDispatcher<'_> {
         be_counted.set(NO_BACKEND);
         (*connect_log_due, *rate_max_due) = (false, false);
         *srv_served = 0;
+        *bs_id = 0;
         *log_line = None;
         (*log_err, *log_level, *log_sd) = (false, LogLevel::Info, 0);
         *buf_wait = crate::buf_wait::WaitState::default();
@@ -16340,6 +16925,9 @@ impl EngineDispatcher<'_> {
             }
         }
         txn.status = status;
+        // The transaction is taken before the close line is built (`end_txn`), so the status
+        // the close's `%ST` reads must live in the stream's log state too.
+        entry.sess.strm.log.status = Some(status);
         // A head back from a `wait-for-body` has lost the server's `close` (T439): what was
         // read of the head the server sent stands.
         txn.srv_reusable = (resume.is_none() || txn.srv_reusable)
@@ -16733,6 +17321,7 @@ impl EngineDispatcher<'_> {
             bc_http_major: entry.sess.bc_http_major(),
             req_version: entry.sess.client_version(),
             ssl_bc: entry.sess.srv_xprt.ssl_facts(),
+            ssl_s_leaf: entry.sess.srv_xprt.peer_leaf(),
             htx: None,
             htx_slice,
             req_uri: entry.sess.req_uri.as_deref(),
@@ -16751,6 +17340,7 @@ impl EngineDispatcher<'_> {
             stream: Some(stream_facts::<false>(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream))),
             bc_err: entry.sess.bc_err.copied(),
             bc_reused: Some(entry.sess.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
+            bs_id: Some(i64::from(entry.bs_id)),
             term_state: Some(sess_term_state(&entry.sess)),
             bc_dst: entry.sess.bc_dst(|| {
                 let slot = entry.target_server_idx.or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1));
@@ -16768,6 +17358,7 @@ impl EngineDispatcher<'_> {
                 .target_server_idx
                 .and_then(|i| proxies.get(entry.srv_backend_idx)?.srv_set().name_at(i)),
             uniq_id: Some(entry.sess.strm.log.uniq_id),
+            act_conn: proxies[fe_idx].listener_act_conn(entry.sess.so_id_opt()),
             ..Default::default()
         };
         let rh = RepHead {
@@ -16860,9 +17451,7 @@ impl EngineDispatcher<'_> {
                 }
                 match &rule.action {
                     alcyon_config::TcpResAction::Accept => {
-                        if rule.line != 0 {
-                            entry.sess.strm.log.last_rule = rule.line;
-                        }
+                        entry.sess.strm.log.last_rule = rule.line.get();
                         break;
                     }
                     // `close` is terminal and drops the response like `reject` here (the mode
@@ -16870,17 +17459,13 @@ impl EngineDispatcher<'_> {
                     // RST-server / clean-client of Step 3.45); this path does not count a deny.
                     alcyon_config::TcpResAction::Reject | alcyon_config::TcpResAction::SilentDrop
                     | alcyon_config::TcpResAction::Close => {
-                        if rule.line != 0 {
-                            entry.sess.strm.log.last_rule = rule.line;
-                        }
+                        entry.sess.strm.log.last_rule = rule.line.get();
                         rejected = true;
                         break 'tcp true;
                     }
                     // `silent-drop rst-ttl <n>`: the client connection is reset with the TTL.
                     alcyon_config::TcpResAction::SilentDropTtl(ttl) => {
-                        if rule.line != 0 {
-                            entry.sess.strm.log.last_rule = rule.line;
-                        }
+                        entry.sess.strm.log.last_rule = rule.line.get();
                         rejected = true;
                         rejected_ttl = Some(*ttl);
                         break 'tcp true;
@@ -16894,6 +17479,9 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::TcpResAction::UnsetVar { var_name } => {
                         unset_var(&mut entry.sess.strm.vars, &rc.var(var_name));
+                    }
+                    alcyon_config::TcpResAction::SetVarsFromMap { scope, file, type_ } => {
+                        set_vars_from_map(&mut entry.sess.strm.vars, scope, file, type_, alcyon_sample::vars::from_map_max());
                     }
                     alcyon_config::TcpResAction::SetLogLevel(level) => {
                         // The stream's log level from the next line on (`s->logs.level`).
@@ -16968,9 +17556,9 @@ impl EngineDispatcher<'_> {
                     continue;
                 }
                 let start = resume.filter(|w| w.list == list).map_or(0, |w| w.rule);
-                let rules = proxies[px].http_res_rules.iter().zip(&proxies[px].rules.http_res).map(|(r, rc)| (ResOp::of_res(&r.action, rc), rc.cond.as_ref(), r.line));
+                let rules = proxies[px].http_res_rules.iter().zip(&proxies[px].rules.http_res).map(|(r, rc)| (ResOp::of_res(&r.action, rc), rc.cond.as_ref(), r.line.get()));
                 let caps = (!fe_res_slots.is_empty()).then_some((&mut res_caps, &fe_res_slots[..]));
-                let mut check = |rule: usize, time_ms: u32, at_least: u32| -> BodyWait {
+                let mut check = |rule: usize, time_ms: u32, at_least: u32, no_fail: bool| -> BodyWait {
                     let here = resume.filter(|w| w.list == list && w.rule == rule);
                     if at_least == PAUSE_RULE {
                         // `pause`: the deadline is set once, and the body is not waited for.
@@ -16998,6 +17586,13 @@ impl EngineDispatcher<'_> {
                         BodyWait::Ready
                     } else {
                         BodyWait::Pending
+                    };
+                    let outcome = if no_fail && matches!(outcome, BodyWait::TimedOut) {
+                        // `no-fail`: the wait ends without failing the response; the rules
+                        // go on and the rest of the body streams.
+                        BodyWait::Ready
+                    } else {
+                        outcome
                     };
                     match outcome {
                         BodyWait::Pending => held = Some(crate::txn::RspWait { list, rule, deadline, inspect: false }),
@@ -17505,7 +18100,8 @@ impl EngineDispatcher<'_> {
                     if serving == entry.proxy_idx {
                         proxies[serving].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                     }
-                    (401, Some(realm.as_deref().unwrap_or("HAProxy Statistics")))
+                    let use_px_conn = sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn);
+                    (if use_px_conn { 407 } else { 401 }, Some(realm.as_deref().unwrap_or("HAProxy Statistics")))
                 }
                 // `allow` (the parser lets nothing else in): the page follows.
                 _ => return false,
@@ -17524,7 +18120,9 @@ impl EngineDispatcher<'_> {
                 }
             };
             if let Some(realm) = realm {
-                resp = with_header_at_end_of_head(&resp, &format!("www-authenticate: Basic realm=\"{realm}\""));
+                let use_px_conn = sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn);
+                let header = if use_px_conn { "proxy-authenticate" } else { "www-authenticate" };
+                resp = with_header_at_end_of_head(&resp, &format!("{header}: Basic realm=\"{realm}\""));
             }
             send_proxy_reply(sess, &*proxies, fe_idx, serving, &resp, step_emit);
             return true;
@@ -17966,9 +18564,12 @@ impl EngineDispatcher<'_> {
         }
         // `proxy_inc_fe_req_ctr`: the request counts for the frontend before any rule sees it.
         if resume.is_none() {
-            proxies[proxy_idx].counters().fe_req_rate.tick();
-            let rate = proxies[proxy_idx].counters().fe_req_rate.rate();
-            proxies[proxy_idx].txn_counters().fe.req_rate_max.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+            let fe = &proxies[proxy_idx];
+            fe.counters().fe_req_rate.tick();
+            if fe.calculate_max_counters {
+                let rate = fe.counters().fe_req_rate.rate();
+                fe.txn_counters().fe.req_rate_max.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), Ordering::Relaxed);
+            }
         }
 
         // The stream's variables are in `CURRENT_VARS` for this whole run (`step_stream`).
@@ -18066,16 +18667,17 @@ impl EngineDispatcher<'_> {
         let counted = std::cell::Cell::new(0u128);
 
         let stick = StickView::new(proxies, &entry.sess.tracked_sc);
-        let act_conn = proxies[proxy_idx].counters().act_conn.load(Ordering::Relaxed);
+        let act_conn = proxies[proxy_idx].listener_act_conn(entry.sess.so_id_opt());
         // The stream a `do-resolve` wakes (T489).
         let my_task = entry.task;
-        let eval_http_rules_held = |rules: &[alcyon_config::HttpReqRule], compiled: &[crate::rule_compiled::Rule], acls: &alcyon_sample::Acls, sess: &mut TcpSession, be_retries: u16, fe_name: Option<&str>, be_name: Option<&str>, pages_idx: usize, be_stage: bool, start: usize| -> Result<RuleFlow, u16> {
+        let eval_http_rules_held = |rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], compiled: &[crate::rule_compiled::Rule], acls: &alcyon_sample::Acls, sess: &mut TcpSession, be_retries: u16, fe_name: Option<&str>, be_name: Option<&str>, pages_idx: usize, be_stage: bool, start: usize| -> Result<RuleFlow, u16> {
             // CP4a-2: what does not change while the rules run, once for the phase; each rule's
             // context is this and the live session, read at the fetch (`LiveReq`).
             let (fc_fd, bc_fd, tcp_info_reader) = tcp_info_from_sess(sess);
             let phase = alcyon_sample::PhaseCtx {
                 proxies: Some(&ProxiesView(proxies)),
                 fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
+                sid: sess.h2_active().map(|a| i64::from(a.id)).or(Some(i64::from(sess.req_index))),
                 fc_src: sess.fc_src(),
                 so_id: sess.so_id_opt(),
                 fc_dst: sess.fc_dst(),
@@ -18113,6 +18715,7 @@ impl EngineDispatcher<'_> {
                 // names it: `rules` is the list its `rule` indexes and `be_stage` its
                 // stage, so the two never disagree.
                 waiting_entity: sess.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| waiting_entity_of(&w, rules, be_stage)),
+                use_proxy_header: sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn),
                 ..Default::default()
             };
             macro_rules! make_ctx {
@@ -18143,7 +18746,7 @@ impl EngineDispatcher<'_> {
                         | alcyon_config::HttpReqAction::SilentDrop
                         | alcyon_config::HttpReqAction::SilentDropTtl(_)
                 ) {
-                    note_last_rule(sess, rule.line);
+                    note_last_rule(sess, rule.line.get());
                 }
 
 
@@ -18197,10 +18800,14 @@ impl EngineDispatcher<'_> {
                                 }
                             }
                         }
+                        // The transaction is taken before the close line is built (`end_txn`
+                        // takes it), so the status the close's `%ST` reads must live in the
+                        // stream's log state too.
+                        sess.strm.log.status = Some(*status);
                         // `http_req_get_intercept_rule` sets `last_entity` once `http_action_return`
                         // returns, so `http-after-response` inside `return` sees nothing, while the
                         // log line sees the rule.
-                        note_last_rule(sess, rule.line);
+                        note_last_rule(sess, rule.line.get());
                         return Ok(RuleFlow::Replied);
                     }
                     // `use-service prometheus-exporter`: the metrics page answers the request and
@@ -18338,16 +18945,21 @@ impl EngineDispatcher<'_> {
                         if !be_stage {
                             proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                         }
-                        // The 401 page of the proxy with `WWW-Authenticate` added; with no
-                        // realm, the name of the proxy the rule is in (`http_action_auth`).
+                        // The 401 page of the proxy with `WWW-Authenticate` added (a `407`
+                        // page with `Proxy-Authenticate` when the request is a forward-proxy
+                        // one: `TX_USE_PX_CONN`, `http_action_auth`); with no realm, the name
+                        // of the proxy the rule is in.
+                        let use_px_conn = sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn);
+                        let status = if use_px_conn { 407 } else { 401 };
                         let realm = realm.as_deref().or(if be_stage { be_name } else { fe_name }).unwrap_or_default();
-                        let page = match resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], 401, Some(&alcyon_config::ErrorPageSource::DefaultErrorfiles), None, None, None) {
+                        let page = match resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], status, Some(&alcyon_config::ErrorPageSource::DefaultErrorfiles), None, None, None) {
                             ResolvedErrorBody::Raw(bytes) => bytes.to_vec(),
                             ResolvedErrorBody::Custom { content_type, reply } => {
-                                build_templated_error_response(401, content_type, reply, None, &make_ctx!(sess), registry)
+                                build_templated_error_response(status, content_type, reply, None, &make_ctx!(sess), registry)
                             }
                         };
-                        let resp = with_header_at_end_of_head(&page, &format!("www-authenticate: Basic realm=\"{realm}\""));
+                        let header = if use_px_conn { "proxy-authenticate" } else { "www-authenticate" };
+                        let resp = with_header_at_end_of_head(&page, &format!("{header}: Basic realm=\"{realm}\""));
                         for_tracked(proxies, sess, |data| data.count_err());
                         send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
                         return Ok(RuleFlow::Replied);
@@ -18663,6 +19275,14 @@ impl EngineDispatcher<'_> {
                     alcyon_config::HttpReqAction::UnsetVar { var_name } => {
                         unset_var(&mut sess.strm.vars, &rc.var(var_name));
                     }
+                    alcyon_config::HttpReqAction::SetVarsFromMap { scope, file, type_ } => {
+                        // The value borrows the stream through `ctx`: the stream's variables
+                        // are taken out for the store (a swap of an empty `Vec`, no allocation)
+                        // and put back, as the `set-var` arm does.
+                        let mut vars = std::mem::take(&mut sess.strm.vars);
+                        set_vars_from_map(&mut vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+                        sess.strm.vars = vars;
+                    }
                     alcyon_config::HttpReqAction::StrictMode { on } => {
                         STRICT_MODE.set(*on);
                     }
@@ -18875,14 +19495,21 @@ impl EngineDispatcher<'_> {
                             t.body_wait = None;
                         }
                     }
-                    alcyon_config::HttpReqAction::WaitForBody { time_ms, at_least } => {
+                    alcyon_config::HttpReqAction::WaitForBody { time_ms, at_least, no_fail } => {
                         match wait_for_request_body(sess, &proxies[pages_idx], be_stage, rule_idx, *time_ms, *at_least, now) {
                             BodyWait::Ready => {}
                             BodyWait::Pending => return Ok(RuleFlow::Suspend),
                             BodyWait::TimedOut => {
+                                if *no_fail {
+                                    // `no-fail`: the wait ends without failing the request;
+                                    // the analysis goes on and the remaining body streams.
+                                    continue;
+                                }
                                 // The wait ended in `ACT_RET_ABRT`, so the rule is the
                                 // entity that ended the rule set: `last_entity` names it.
-                                note_last_rule(sess, rule.line);
+                                if time_ms.is_some() {
+                                    note_last_rule(sess, rule.line.get());
+                                }
                                 sess.strm.log.term.get_or_insert(*b"cR");
                                 return Err(408);
                             }
@@ -18905,7 +19532,9 @@ impl EngineDispatcher<'_> {
                             // A broken `at_least` expression is an `ACT_RET_INV`: the rule
                             // is the one that ended the set, so `last_entity` names it.
                             BodyWait::Malformed => {
-                                note_last_rule(sess, rule.line);
+                                if time_ms.is_some() {
+                                    note_last_rule(sess, rule.line.get());
+                                }
                                 return Err(400);
                             }
                         }
@@ -19310,14 +19939,21 @@ impl EngineDispatcher<'_> {
                 let sc = &proxies[i].stats_config;
                 sc.forwardfor.is_some() && !sc.forwardfor_if_none
             });
-            let has_own = entry.sess.htx_slice().is_some_and(|s| s.get_header("x-forwarded-for").is_some());
+            // The header name to write: the backend's when it sets the option, else the
+            // frontend's, falling back to the standard name (`http_handle_xff_header`).
+            let hdr = if proxies[be_idx].stats_config.forwardfor.is_some() {
+                proxies[be_idx].stats_config.forwardfor_header_name.as_deref().unwrap_or("X-Forwarded-For")
+            } else {
+                proxies[proxy_idx].stats_config.forwardfor_header_name.as_deref().unwrap_or("X-Forwarded-For")
+            };
+            let has_own = entry.sess.htx_slice().is_some_and(|s| s.get_header(hdr).is_some());
             let client_ip = entry.sess.client_addr.map(|a| a.ip());
             if let Some(ip) = client_ip.filter(|_| always || !has_own) {
                 let in_except = xff_excepts.iter().any(|e| !e.is_empty() && ip_in_cidr(ip, e));
                 if !in_except {
                     let ip_str = ip.to_string();
                     // A new line after the client's own, as `HAProxy` writes it.
-                    if !add_req_header_fit(&mut entry.sess, "X-Forwarded-For", &ip_str) {
+                    if !add_req_header_fit(&mut entry.sess, hdr, &ip_str) {
                         return Self::request_no_room(entry, proxies, step_emit);
                     }
                 }
@@ -19326,6 +19962,13 @@ impl EngineDispatcher<'_> {
 
         let xot_excepts: Vec<&str> = fe_be.iter().filter_map(|&i| proxies[i].stats_config.originalto.as_deref()).collect();
         if !xot_excepts.is_empty() {
+            // The header name to write: the backend's when it sets the option, else the
+            // frontend's, falling back to the standard name (`http_handle_xot_header`).
+            let hdr = if proxies[be_idx].stats_config.originalto.is_some() {
+                proxies[be_idx].stats_config.originalto_header_name.as_deref().unwrap_or("X-Original-To")
+            } else {
+                proxies[proxy_idx].stats_config.originalto_header_name.as_deref().unwrap_or("X-Original-To")
+            };
             let dst_ip = entry
                 .sess
                 .server_addr
@@ -19335,7 +19978,7 @@ impl EngineDispatcher<'_> {
                 let in_except = xot_excepts.iter().any(|e| !e.is_empty() && ip_in_cidr(ip, e));
                 if !in_except {
                     let ip_str = ip.to_string();
-                    if !add_req_header_fit(&mut entry.sess, "X-Original-To", &ip_str) {
+                    if !add_req_header_fit(&mut entry.sess, hdr, &ip_str) {
                         return Self::request_no_room(entry, proxies, step_emit);
                     }
                 }
@@ -19445,8 +20088,7 @@ impl EngineDispatcher<'_> {
         // Only a server with a `maxconn` is counted here; the others are counted once their
         // connection is in use, below (T224). `counted`: the slot is counted already.
         let be = &proxies[be_idx];
-        let mut pick = || be.pick_and_take(false, || be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap));
-        let mut full;
+        let mut full = false;
         let mut cookie_server = cookie_server;
         // `option prefer-last-server` (and a `401` with `www-authenticate: NTLM|Negotiate`):
         // prefer the session's own server connection over the balancer, even when that server
@@ -19503,11 +20145,38 @@ impl EngineDispatcher<'_> {
             // here, not one read again later.
             let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
             let mut tries = 0..3;
+            let mut queued_srv = None;
+            let mut queued_counted = false;
+            let mut t = None;
             loop {
-                let t = pick();
-                full = t.is_none() && be.all_servers_full();
-                if t.is_some() || full || tries.next().is_none() || !limited() { break t; }
+                let picked = be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap);
+                let t_take = match picked {
+                    Some((Some(i), addr)) => be.take_server_slot(i, false).map(|counted| ((Some(i), addr), counted)),
+                    Some((None, addr)) => Some(((None, addr), false)),
+                    None => None,
+                };
+                if t_take.is_none() {
+                    if let Some((Some(i), _)) = picked {
+                        // Room in the queue is decided and counted in one step: requests
+                        // arriving together on other threads must not all see room for one.
+                        let waiting = entry.sess.queue.deadline().is_some();
+                        if waiting || be.srv_set().try_reserve_queue(i) {
+                            // The picked server is at its `maxconn` but its queue has room:
+                            // the request waits in that server's queue (`pendconn_add` with
+                            // the server set, `assign_server_and_queue`).
+                            queued_srv = Some(i);
+                            queued_counted = !waiting;
+                            break;
+                        }
+                    }
+                }
+                full = t_take.is_none() && be.all_servers_full();
+                if t_take.is_some() || full || tries.next().is_none() || !limited() { t = t_take; break; }
             }
+            if let Some(i) = queued_srv {
+                return Self::wait_in_queue(entry, proxies, now, be_idx, Some(i), queued_counted, step_emit);
+            }
+            t
         };
 
         // The server persistence named is at its `maxconn` and the other entries fill its
@@ -19533,7 +20202,7 @@ impl EngineDispatcher<'_> {
                         let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
                         let mut tries = 0..3;
                         loop {
-                            target = pick();
+                            target = be.pick_and_take(false, || be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap));
                             full = target.is_none() && be.all_servers_full();
                             if target.is_some() || full || tries.next().is_none() || !limited() { break; }
                         }
@@ -19571,7 +20240,7 @@ impl EngineDispatcher<'_> {
 
         let Some(((picked_idx, target_addr), counted)) = target else {
             if full {
-                return Self::wait_in_queue(entry, proxies, now, be_idx, cookie_server, step_emit);
+                return Self::wait_in_queue(entry, proxies, now, be_idx, cookie_server, false, step_emit);
             }
             proxies[be_idx].counters().failed_conn.fetch_add(1, Ordering::Relaxed);
             // No server to connect to: `SC`, whatever the stream's progress.
@@ -19706,10 +20375,17 @@ impl EngineDispatcher<'_> {
 
         let mut reused = None;
         entry.srv_served = 0;
+        entry.bs_id = 0;
         idle_pool.ensure_sized(proxies);
+        // `pool-conn-name` partitions the idle pool by the request's evaluated sample
+        // (`be_calculate_conn_hash`): compute the key now so the connection — whether
+        // taken from the pool or newly opened — carries it when released
+        // (`connect_server`, `srv_add_to_idle_list`).
+        let pkey = pool_conn_key(&entry.sess, proxies, entry.proxy_idx, be_idx, s_idx);
+        entry.sess.set_pool_conn_key(pkey);
         if proxies[be_idx].http_reuse != alcyon_config::HttpReuse::Never && idle_pool.may_find() {
             let sni = server_sni(&entry.sess, proxies, entry.proxy_idx, be_idx, s_idx);
-            let key = idle_key(target_addr, be_idx, s_idx, sni);
+            let key = idle_key(target_addr, be_idx, s_idx, sni, pkey);
             // `conn_backend_get` takes none of another thread's while the server keeps fewer
             // idle connections than its `pool-low-conn` and few fds are in use.
             let low = s_idx.map_or(0, |i| proxies[be_idx].ids.server_pool(i).low_conn);
@@ -19722,6 +20398,7 @@ impl EngineDispatcher<'_> {
             let first_req = entry.sess.is_first_req && !entry.sess.is_h2_child() && entry.sess.client_proto != ClientProto::H3;
             if let Some((conn, safe, registered)) = key.and_then(|k| idle_pool.take(Some(proxies), &k, first_req, proxies[be_idx].http_reuse, steal)) {
                 entry.srv_served = if safe { 2 } else { 1 };
+                entry.bs_id = conn.req_count;
                 reused = Some((conn, registered));
             }
             // `connect_server`: past `pool_high_count` fds, one of the server's idle
@@ -19741,9 +20418,10 @@ impl EngineDispatcher<'_> {
 
         count_connect(proxies, be_idx, s_idx, reused.is_some());
         let be_srv = proxies[be_idx].srv_set();
-        if let Some((IdleConn { fd: srv_fd, xprt, src }, registered)) = reused {
+        if let Some((IdleConn { fd: srv_fd, xprt, src, req_count }, registered)) = reused {
             let sfd = srv_fd.as_raw_fd();
             entry.srv_raw_fd = Some(sfd);
+            entry.sess.set_nolinger_srv(proxies[be_idx].nolinger);
             entry.sess.attach_server_from(srv_fd, xprt, src, now);
             entry.sess.server_connected(now);
             if proxies[be_idx].has_observe {
@@ -19792,6 +20470,7 @@ impl EngineDispatcher<'_> {
             s_idx.and_then(|i| be_srv.source_addr_at(i)),
             s_idx.and_then(|i| be_srv.cc_at(i)),
             s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
+            s_idx.and_then(|i| be_srv.unix_path_at(i)),
         )
         .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {
@@ -19845,7 +20524,7 @@ impl EngineDispatcher<'_> {
 
     /// The request found every server full: it waits for a slot, or, once there, gives up
     /// when `timeout queue` is over (`503`, `sQ`; `econ` counts it, as for a failed connect).
-    fn wait_in_queue(entry: &mut SessionEntry, proxies: &Proxies, now: Tick, be_idx: usize, srv: Option<usize>, step_emit: Option<&LogEmit<'_>>) -> Option<crate::stats_html::AdminAction> {
+    fn wait_in_queue(entry: &mut SessionEntry, proxies: &Proxies, now: Tick, be_idx: usize, srv: Option<usize>, counted: bool, step_emit: Option<&LogEmit<'_>>) -> Option<crate::stats_html::AdminAction> {
         if let Some(deadline) = entry.sess.queue.deadline() {
             if deadline.is_expired(now) {
                 entry.sess.queue.leave();
@@ -19861,7 +20540,7 @@ impl EngineDispatcher<'_> {
         // `srv->queueslength`: the request counted on the server it waits for, not only on
         // the backend's queue (`pendconn_add`).
         let srv_q = srv.and_then(|i| proxies[be_idx].srv_set().queue_ref(i));
-        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, deadline);
+        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, counted, deadline, proxies[be_idx].calculate_max_counters);
         entry.sess.strm.log.queue_is_srv = srv.is_some();
         None
     }
@@ -20009,6 +20688,7 @@ impl EngineDispatcher<'_> {
             source,
             s_idx.and_then(|i| be_srv.cc_at(i)),
             s_idx.and_then(|i| be_srv.tcp_ut_at(i)),
+            s_idx.and_then(|i| be_srv.unix_path_at(i)),
         )
         .inspect_err(|e| entry.sess.bc_err = Some(crate::proxy::bc_connect_now_errno(e)))
     {
@@ -20332,6 +21012,7 @@ impl EngineDispatcher<'_> {
             defaults_sections: self.defaults_sections,
             worker_id: self.worker_id,
             task: applet.task,
+            idle_pools: Some(&self.idle_backend_pool.pools),
         };
 
         applet.process_commands(&mut applet_ctx);
@@ -21682,6 +22363,7 @@ fn reject_req_hdr_names(
                 bc_http_major: sess.bc_http_major(),
                 req_version: sess.client_version(),
                 ssl_bc: sess.srv_xprt.ssl_facts(),
+                ssl_s_leaf: sess.srv_xprt.peer_leaf(),
                 htx_slice: sess.htx_slice(),
                 req_uri: sess.req_uri.as_deref(),
                 req_method: sess.req_method.as_deref(),
@@ -22029,7 +22711,8 @@ fn manage_client_cookies_scan(sess: &mut TcpSession, fe: &Proxy, be: &Proxy) -> 
         crate::cookie::SrvCookie {
             value: if gone { None } else { be.srv_set().cookie_at(i).map(str::as_bytes) },
             persistent: be.ids.persist,
-            usable: !gone && st.is_some_and(|s| s == ServerStatus::Up as u8 || s == ServerStatus::Drain as u8),
+            usable: !gone
+                && st.is_some_and(|s| s == ServerStatus::Up as u8 || s == ServerStatus::Drain as u8 || s == ServerStatus::Nolb as u8),
         }
     };
     let n_servers = be.srv_set().len();
@@ -22280,13 +22963,16 @@ enum ResOp<'a> {
     /// The `http-after-response` pattern-file actions (`set-map`, `del-map`, `del-acl`), and
     /// what the rule compiled of them.
     MapAction(&'a crate::rule_compiled::Rule),
+    /// `http-response set-vars-from-map(<scope>,<file>[,<type>])`: the scope, the file and the
+    /// type, as written.
+    SetVarsFromMap(&'a str, &'a str, &'a str),
 }
 
 /// The `wait-for-body` of a response rule list: the rule the pass starts at, and the check a
 /// `wait-for-body` rule (its index in the list, `time` in ms, `at-least`) is put to.
 struct ResWait<'a> {
     start: usize,
-    check: &'a mut dyn FnMut(usize, u32, u32) -> BodyWait,
+    check: &'a mut dyn FnMut(usize, u32, u32, bool) -> BodyWait,
 }
 
 /// The stream's stick counters, for the `http-response` stick-counter actions (`sc-inc-gpc*`,
@@ -22309,8 +22995,8 @@ struct ScCtx<'a> {
 enum ResRule<'a> {
     Op(ResOp<'a>),
     Capture(Option<&'a Expr>, usize),
-    /// `wait-for-body time <ms> at-least <bytes>`.
-    Wait(u32, u32),
+    /// `wait-for-body time <ms> at-least <bytes> [no-fail]`.
+    Wait(u32, u32, bool),
     /// `pause <time|expr>`: the time, the expression.
     Pause(u32, Option<&'a Expr>),
     /// `do-log`: the caller, which has the stream, sends the step's line when this fires.
@@ -22380,7 +23066,7 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::SilentDrop => return ResRule::SilentDrop(0),
             alcyon_config::HttpResAction::SilentDropTtl(ttl) => return ResRule::SilentDrop(*ttl),
             alcyon_config::HttpResAction::Capture { id, .. } => return ResRule::Capture(rc.expr.as_ref(), *id),
-            alcyon_config::HttpResAction::WaitForBody { time_ms, at_least } => return ResRule::Wait(*time_ms, *at_least),
+            alcyon_config::HttpResAction::WaitForBody { time_ms, at_least, no_fail } => return ResRule::Wait(*time_ms, *at_least, *no_fail),
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
@@ -22394,6 +23080,9 @@ impl<'a> ResOp<'a> {
                 return ResRule::SetTimeout(timeout_type.as_str(), timeout_val.as_str(), rc.expr.as_ref())
             }
             alcyon_config::HttpResAction::DoLog => return ResRule::DoLog,
+            alcyon_config::HttpResAction::SetVarsFromMap { scope, file, type_ } => {
+                return ResRule::Op(ResOp::SetVarsFromMap(scope, file, type_))
+            }
             alcyon_config::HttpResAction::ScIncGpc0 { sc } => return ResRule::ScIncGpc0(*sc),
             alcyon_config::HttpResAction::ScIncGpc1 { sc } => return ResRule::ScIncGpc1(*sc),
             alcyon_config::HttpResAction::ScSetGpt0 { sc, expr } => return ResRule::ScSetGpt0(*sc, expr, rc.expr.as_ref()),
@@ -22949,6 +23638,10 @@ fn res_action(
             }
             return Ok(true);
         }
+        ResOp::SetVarsFromMap(scope, file, type_) => {
+            set_vars_from_map(vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+            return Ok(true);
+        }
         ResOp::Del(name) => {
             if let Some(var_name) = name.strip_prefix("\0unset-var:") {
                 alcyon_sample::vars::unset_in(vars, var_name);
@@ -23369,7 +24062,7 @@ fn run_res_rules_in<'a>(
             ResRule::Pause(time_ms, expr) => {
                 let Some(w) = wait.as_mut() else { continue };
                 let ms = pause_ms(time_ms, expr, registry, ctx);
-                match (w.check)(idx, ms, PAUSE_RULE) {
+                match (w.check)(idx, ms, PAUSE_RULE, false) {
                     // Held: the pass resumes at this rule when the pause is over.
                     BodyWait::Pending => {
                         STRICT_MODE.set(true);
@@ -23378,9 +24071,9 @@ fn run_res_rules_in<'a>(
                     _ => continue,
                 }
             }
-            ResRule::Wait(time_ms, at_least) => {
+            ResRule::Wait(time_ms, at_least, no_fail) => {
                 let Some(w) = wait.as_mut() else { continue };
-                match (w.check)(idx, time_ms, at_least) {
+                match (w.check)(idx, time_ms, at_least, no_fail) {
                     BodyWait::Ready => continue,
                     // Held: the pass resumes at this rule.
                     BodyWait::Pending => {
@@ -23910,6 +24603,7 @@ fn after_res_on_reply<'r>(
             bc_http_major: sess.bc_http_major(),
             req_version: sess.client_version(),
             ssl_bc: sess.srv_xprt.ssl_facts(),
+        ssl_s_leaf: sess.srv_xprt.peer_leaf(),
             htx_slice: sess.htx_slice(),
             req_uri: sess.req_uri.as_deref(),
             req_method: sess.req_method.as_deref(),
@@ -24008,6 +24702,7 @@ fn proxy_error_response(sess: &TcpSession, be: &Proxy, fe: &Proxy, proxies: &cra
                     bc_http_major: sess.bc_http_major(),
                     req_version: sess.client_version(),
                     ssl_bc: sess.srv_xprt.ssl_facts(),
+                    ssl_s_leaf: sess.srv_xprt.peer_leaf(),
                     htx_slice: sess.htx_slice(),
                     req_uri: sess.req_uri.as_deref(),
                     req_method: sess.req_method.as_deref(),
@@ -24268,6 +24963,7 @@ mod arena_tests {
                 connect_log_due: false,
                 rate_max_due: false,
                 srv_served: 0,
+                bs_id: 0,
                 log_line: None,
                 log_err: false,
                 log_level: super::LogLevel::Info,
@@ -24284,6 +24980,7 @@ mod arena_tests {
                 late_trailers: None,
                 rsp_head: None,
                 reset: false,
+                rst_code: None,
                 finished: false,
                 conn_end: None,
                 owner_tx_pending: false,
@@ -24899,12 +25596,94 @@ mod idle_poll_tests {
 ///
 /// # Errors
 /// Returns an error if binding or setting non-blocking mode fails.
-pub fn bind_unix_listener(path: &Path) -> io::Result<(UnixListener, PathBuf)> {
+pub fn bind_unix_listener(path: &Path, backlog: i32) -> io::Result<(UnixListener, PathBuf)> {
     let path_buf = path.to_path_buf();
     let _ = std::fs::remove_file(&path_buf);
-    let listener = UnixListener::bind(&path_buf)?;
+    let fd = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
+        None,
+    )?;
+    let addr = rustix::net::SocketAddrUnix::new(&path_buf)?;
+    rustix::net::bind_unix(&fd, &addr)?;
+    rustix::net::listen(&fd, backlog)?;
+    let listener = UnixListener::from(fd);
     listener.set_nonblocking(true)?;
     Ok((listener, path_buf))
+}
+
+#[cfg(test)]
+mod abstract_bind_tests {
+    use super::*;
+
+    /// T281: an abstract `AF_UNIX` bind is prebound by `prebind_unix`, duped into the worker
+    /// by `listeners_for_abstract`, and reported in the socket stats rows.
+    #[test]
+    fn abstract_bind_prebinds_dups_and_reports_stats_rows() {
+        let name = format!("alcyon-test-engine-abstract-{}", std::process::id());
+        let config = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  option socket-stats\n  bind abns@{name}\n  bind abnsz@{name}z\n"
+        ))
+        .expect("parse");
+        let failures = prebind_unix(&config).expect("prebind_unix");
+        assert!(failures.is_empty(), "{failures:?}");
+
+        let binds = frontend_binds(&config.frontends[0]);
+        assert_eq!(binds.len(), 2);
+        for b in &binds {
+            let l = listeners_for_abstract(b.abstract_bind.as_deref().unwrap(), 3, 128).expect("listeners_for_abstract");
+            assert!(l.is_unix());
+            assert_eq!(l.abstract_name(), Some(b.abstract_bind.as_deref().unwrap().name()));
+        }
+
+        // The socket stats row for an abstract bind reads as `unix`/`unix_stream`.
+        let rows = socket_stats_rows(true, &binds).expect("rows");
+        assert_eq!(rows[0].addr, "unix");
+        assert_eq!(rows[0].proto, "unix_stream");
+
+        finish_prebind_unix();
+    }
+
+    /// T281: a failing abstract prebind is reported as a `BindFailure`, not fatal.
+    #[test]
+    fn abstract_bind_worker_binds_fresh_when_not_prebound() {
+        PREBOUND_ABSTRACT.lock().unwrap().clear();
+        let name = format!("alcyon-test-engine-abstract-fresh-{}", std::process::id());
+        let abstract_bind = alcyon_config::ast::AbstractBind { name: name.clone().into(), padded: false };
+        let listener = listeners_for_abstract(&abstract_bind, 0, 16).expect("fresh bind");
+        assert!(listener.is_unix());
+        assert_eq!(listener.abstract_name(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn abstract_bind_listen_section_is_bound_in_process() {
+        let name = format!("alcyon-test-engine-abstract-listen-{}", std::process::id());
+        let config = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nlisten l\n  bind abnsz@{name}\n"
+        ))
+        .expect("parse");
+        let engine = Engine::new(&config, 64).expect("Engine::new");
+        assert_eq!(engine.listeners.len(), 1);
+        assert!(engine.listeners[0].is_unix());
+        assert_eq!(engine.listeners[0].abstract_name(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn abstract_bind_prebind_failure_is_reported() {
+        let name = format!("alcyon-test-engine-abstract-fail-{}", std::process::id());
+        // Hold the abstract socket so the prebind fails with EADDRINUSE.
+        let held = Listener::bind_abstract(&name, false, 16, 0).expect("held");
+        let config = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  bind abnsz@{name}\n"
+        ))
+        .expect("parse");
+        let failures = prebind_unix(&config).expect("prebind_unix");
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].errmsg.contains("cannot bind abstract UNIX socket"), "{}", failures[0].errmsg);
+        drop(held);
+        finish_prebind_unix();
+    }
 }
 
 #[cfg(test)]
@@ -24985,6 +25764,40 @@ mod sample_to_bin_tests {
         assert_eq!(sample_to_bin(Sample::Meth(alcyon_proto::htx::HttpMethod::Get)), b"GET");
         assert_eq!(sample_to_bin(Sample::Str("ab".into())), b"ab");
         assert_eq!(sample_to_bin(Sample::Bin(vec![0, 1])), [0, 1]);
+    }
+}
+
+#[cfg(test)]
+mod pool_conn_hash_tests {
+    use super::*;
+
+    /// `pool_conn_name`'s idle-pool key is the XXH64 of the evaluated sample: the same value
+    /// always hashes to the same key (so a request reuses its pooled connection) and different
+    /// values hash to different keys (so requests with different keys do not share one). An
+    /// absent sample is handled by the caller, which stores `u64::MAX` for the `None` arm.
+    #[test]
+    fn a_pool_conn_hash_is_stable_per_sample() {
+        let str_a = pool_conn_hash(&Sample::Str("alpha".into()));
+        assert_eq!(str_a, pool_conn_hash(&Sample::Str("alpha".into())), "same sample, same key");
+        let str_b = pool_conn_hash(&Sample::Str("beta".into()));
+        assert_ne!(str_a, str_b, "different samples must not share a key");
+        assert_eq!(pool_conn_hash(&Sample::Sint(5)), pool_conn_hash(&Sample::Sint(5)));
+        assert_eq!(pool_conn_hash(&Sample::Sint(-1)), pool_conn_hash(&Sample::Sint(-1)));
+        assert_eq!(pool_conn_hash(&Sample::Bool(true)), pool_conn_hash(&Sample::Bool(true)));
+        assert_eq!(pool_conn_hash(&Sample::Bool(false)), pool_conn_hash(&Sample::Bool(false)));
+        assert_eq!(
+            pool_conn_hash(&Sample::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+            pool_conn_hash(&Sample::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1)))
+        );
+        assert_eq!(
+            pool_conn_hash(&Sample::Ipv6(std::net::Ipv6Addr::LOCALHOST)),
+            pool_conn_hash(&Sample::Ipv6(std::net::Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(
+            pool_conn_hash(&Sample::Meth(alcyon_proto::htx::HttpMethod::Get)),
+            pool_conn_hash(&Sample::Meth(alcyon_proto::htx::HttpMethod::Get))
+        );
+        assert_eq!(pool_conn_hash(&Sample::Bin(vec![1, 2, 3])), pool_conn_hash(&Sample::Bin(vec![1, 2, 3])));
     }
 }
 
@@ -25246,6 +26059,7 @@ mod unpublished_tests {
             connect_log_due: false,
             rate_max_due: false,
             srv_served: 0,
+            bs_id: 0,
             log_line: None,
             log_err: false,
             log_level: LogLevel::Info,
@@ -25314,11 +26128,11 @@ mod unpublished_tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = l.local_addr().expect("addr");
         let stream = std::net::TcpStream::connect(addr).expect("connect");
-        let conn = IdleConn { fd: std::os::fd::OwnedFd::from(stream), xprt: crate::xprt::ServerXprt::Plain, src: None };
+        let conn = IdleConn { fd: std::os::fd::OwnedFd::from(stream), xprt: crate::xprt::ServerXprt::Plain, src: None, req_count: 0 };
         {
             let slot = engine.idle_backend_pool.slot();
             let mut pool = IdlePools::lock(slot);
-            pool.srv_entry((0, 0)).expect("entry").conns.push_back(Pooled { addr, name: None, safe: false, conn });
+            pool.srv_entry((0, 0)).expect("entry").conns.push_back(Pooled { addr, name: None, safe: false, pool_key: 0, conn });
             pool.conns = 1;
         }
         let gather = crate::mailbox::Gather::new(&engine.mailboxes, engine.mailbox_wid, TaskRef::NONE);
@@ -25657,5 +26471,138 @@ mod redir_path_tests {
         assert_eq!(redir_path("https://h"), "/");
         assert_eq!(redir_path("*"), "*");
         assert_eq!(redir_path("h:443"), "h:443");
+    }
+}
+
+#[cfg(test)]
+mod purge_tests {
+    use super::*;
+
+    /// `purge_flagged_servers`: a server flagged for purge is deleted once its active stream
+    /// count drops to zero.
+    #[test]
+    fn a_flagged_server_is_deleted_once_its_streams_are_gone() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+        engine.purge_flagged_servers();
+        let mut gather = None;
+        for m in engine.mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        assert!(engine.proxies[0].srv_set().live().next().is_some(), "the server is still there while the close is in flight");
+        for w in 0..engine.mailboxes.len() { gather.reply(w, 0); }
+        engine.purge_flagged_servers();
+        engine.serve_mailbox();
+        assert!(engine.proxies[0].srv_set().live().next().is_none(), "the flagged server is deleted once its streams are gone");
+    }
+
+    /// A flagged server that still has streams is left in place and re-flagged.
+    #[test]
+    fn a_flagged_server_with_streams_is_reflagged_and_kept() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+        engine.purge_flagged_servers();
+        let mut gather = None;
+        for m in engine.mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        for w in 0..engine.mailboxes.len() { gather.reply(w, 1); }
+        engine.purge_flagged_servers();
+        assert!(engine.proxies[0].srv_set().live().next().is_some(), "a server with active streams is kept");
+        assert!(engine.proxies[0].srv_set().to_purge(0), "and stays flagged for purge");
+    }
+
+    /// A flagged server with a health check and a GUID: the check is retired and the GUID is
+    /// removed from the tree, exactly like `del server`.
+    #[test]
+    fn a_flagged_server_with_a_check_and_a_guid_is_deleted() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 guid g_srv check inter 1s\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        assert!(engine.check_index.get(0, 0, &engine.checks).is_some(), "the check is registered");
+        assert!(engine.proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_srv"), "the GUID is registered");
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+        engine.purge_flagged_servers();
+        let mut gather = None;
+        for m in engine.mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        for w in 0..engine.mailboxes.len() { gather.reply(w, 0); }
+        engine.purge_flagged_servers();
+        engine.serve_mailbox();
+        assert!(engine.proxies[0].srv_set().live().next().is_none(), "the flagged server is deleted");
+        assert!(engine.checks.iter().all(|c| !c.enabled), "the check is retired");
+        assert!(!engine.proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_srv"), "the GUID is gone");
+    }
+
+    /// A purge in flight is re-checked every pass: the gather is not ready yet, so the pass is a no-op.
+    #[test]
+    fn a_purge_in_flight_is_retried_on_the_next_pass() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_some(), "the purge is pending");
+        // The gather has not been replied to: this pass returns without deleting anything.
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_some(), "still pending");
+        assert!(engine.proxies[0].srv_set().live().next().is_some(), "the server is still there");
+    }
+
+    /// A check that is in the checks vec but not in the index is still retired by the fallback.
+    #[test]
+    fn a_check_missing_from_the_index_is_retired_by_the_fallback() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let orphan = crate::check::ServerCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), crate::check::ServerCheckConfig::default(), Tick::ETERNITY);
+        engine.checks.push(orphan);
+        assert!(engine.check_index.get(0, 0, &engine.checks).is_none(), "the orphan is not in the index");
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+        engine.purge_flagged_servers();
+        let mut gather = None;
+        for m in engine.mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        for w in 0..engine.mailboxes.len() { gather.reply(w, 0); }
+        engine.purge_flagged_servers();
+        engine.serve_mailbox();
+        assert!(engine.checks.iter().all(|c| !c.enabled), "the orphan check is retired");
+    }
+
+    /// An agent check is retired by a purge, exactly like a regular check.
+    #[test]
+    fn an_agent_check_is_retired_by_a_purge() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 agent-check agent-port 1234 agent-inter 1s\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        assert!(!engine.agent_checks.is_empty(), "the agent check is registered");
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+        engine.purge_flagged_servers();
+        let mut gather = None;
+        for m in engine.mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        for w in 0..engine.mailboxes.len() { gather.reply(w, 0); }
+        engine.purge_flagged_servers();
+        engine.serve_mailbox();
+        assert!(engine.agent_checks.iter().all(|a| !a.enabled), "the agent check is retired");
+    }
+
+    /// A worker that is not the CLI worker never runs the purge concern.
+    #[test]
+    fn a_non_cli_worker_never_purges() {
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let mut engine = crate::engine::Engine::new_worker(&cfg, 16, 1, proxies).expect("worker");
+        engine.mailbox_wid = 1;
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+        engine.run_housekeeping(1 << hk::PURGE, std::time::Instant::now());
+        assert!(engine.housekeeping.purge_pending.is_none(), "no purge was started");
+        assert!(engine.proxies[0].srv_set().live().next().is_some(), "the server is still there");
     }
 }
