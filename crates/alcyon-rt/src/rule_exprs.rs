@@ -797,7 +797,8 @@ pub fn tcp_check_unavailable(fetch: &str) -> Option<&'static str> {
         | "ssl_fc_cipherlist_str" | "ssl_fc_cipherlist_xxh" | "ssl_fc_ecformats_bin"
         | "ssl_fc_eclist_bin" | "ssl_fc_err" | "ssl_fc_err_str" | "ssl_fc_extlist_bin"
         | "ssl_fc_is_resumed" | "ssl_fc_protocol" | "ssl_fc_protocol_hello_id"
-        | "ssl_fc_sigalgs_bin" | "ssl_fc_sni" | "ssl_fc_supported_versions_bin" => Some("client-side connection"),
+        | "ssl_fc_sigalgs_bin" | "ssl_fc_sni" | "ssl_fc_supported_versions_bin"
+        | "ssl_fc_has_crt" | "ssl_fc_has_sni" => Some("client-side connection"),
         _ => None,
     }
 }
