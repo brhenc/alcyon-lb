@@ -1144,15 +1144,11 @@ fn main() {
     }
     // One configuration for every worker, as the proxies are (T160): a worker reads it while
     // it starts, and a copy each held it for the life of the process. It is moved into an
-    // `Arc` *before* the `-m` limit is applied, so the config's own size never counts against
-    // the budget: it is loaded at startup and the limit is for the runtime (`maxconn`,
-    // connections), as in HAProxy. An allocation that fails after the limit is set aborts the
-    // process (T557); the config must not be one of them.
+    // `Arc` *before* the `-m` limit is applied (after `build_shared_state`, below), so the
+    // config's own size never counts against the budget: it is loaded at startup and the
+    // limit is for the runtime (`maxconn`, connections), as in HAProxy. An allocation that
+    // fails after the limit is set aborts the process (T557); the config must not be one of them.
     let config = std::sync::Arc::new(config);
-    if let Some(Err(alert)) = opts.memory_limit_mb.map(alcyon_rt::globalconn::apply_memmax_rlimit) {
-        config_alert_plain(&alert);
-        process::exit(1);
-    }
     // Under `-m` the session arenas are presized for the cleartext sessions the budget holds
     // (as `maxconn` without one is sized), not for 65536 (100 MiB a worker, past a 64 MB
     // `RLIMIT_DATA` before the first accept; T465). Past the presize they grow fallibly.
@@ -1257,6 +1253,15 @@ fn main() {
             process::exit(1);
         }
     };
+    // The `-m` limit (`RLIMIT_DATA`) is set once the startup state is built, the proxies'
+    // tables as the config above: whether a 1 MB limit set before them left room for them
+    // depended on the host's heap layout, and when it did not the start aborted ("memory
+    // allocation of 8208 bytes failed", exit 134, 12-12 on a 12-core host) where the threads'
+    // own refusal below exits 1 with an `[ALERT]` (T508).
+    if let Some(Err(alert)) = opts.memory_limit_mb.map(alcyon_rt::globalconn::apply_memmax_rlimit) {
+        config_alert_plain(&alert);
+        process::exit(1);
+    }
 
     // 12c. Every worker's QUIC socket is bound here, before the first worker starts, so the
     //      reuseport group a client's datagrams are hashed over is whole from its first
