@@ -1231,11 +1231,6 @@ pub struct TcpSession {
     pub srv: Option<OwnedFd>,
     /// The transport under the backend server socket: plaintext, or TLS over the same fd.
     pub srv_xprt: ServerXprt,
-    /// The `pool-conn-name` key of the server connection held here: the hash of the sample
-    /// expression of the request that opened it, evaluated at connect (`be_calculate_conn_hash`,
-    /// `connect_server`), stored so the idle pool can be keyed by it at release (the request's
-    /// sample is not available then). `0` while the server has no `pool-conn-name`.
-    pub pool_conn_key: u64,
     // A `socks4` tunnel in flight (`socks4 <proxy>`) is signalled by the
     // `SOCKS4_SEND` / `SOCKS4_RECV` bits on `flags`, not a field: the request is rebuilt
     // on the stack from the (fixed) target on every drive, the reply is peeked
@@ -1520,6 +1515,14 @@ pub struct SessAddr {
     /// The SYN the kernel recorded for the connection (`bind tcp-ss`), read once at
     /// accept; `None` on a connection whose bind did not ask for it.
     pub saved_syn: Option<Box<[u8]>>,
+    /// The `pool-conn-name` key of the server connection held by the session: the hash of the
+    /// sample expression of the request that opened it, evaluated at connect
+    /// (`be_calculate_conn_hash`, `connect_server`), kept so the idle pool can be keyed by it at
+    /// release (the request's sample is not available then). `0` while the server has no
+    /// `pool-conn-name`. Here rather than inline on `TcpSession`, which has no 8 bytes to spare
+    /// (`struct_sizes.rs`): only a server with `pool-conn-name` sets it, so the box is
+    /// allocated only for those, once per session (it outlives the request).
+    pub pool_conn_key: u64,
 }
 
 /// TCP mode `tcp-response content` inspection state, held in a [`alcyon_alloc::ColdBox`] on
@@ -1610,6 +1613,23 @@ impl TcpSession {
 
     /// The session's addresses to write, boxed on first use (once per connection that sets
     /// one: a PROXY header or a session-level set-src/dst).
+    /// The `pool-conn-name` key of the attached server connection ([`SessAddr::pool_conn_key`]),
+    /// `0` when none.
+    #[must_use]
+    pub fn pool_conn_key(&self) -> u64 {
+        self.sess_addr.as_deref().map_or(0, |a| a.pool_conn_key)
+    }
+
+    /// Records the `pool-conn-name` key of the server connection being attached: a `0` key
+    /// allocates nothing.
+    pub fn set_pool_conn_key(&mut self, key: u64) {
+        match self.sess_addr.as_deref_mut() {
+            Some(a) => a.pool_conn_key = key,
+            None if key != 0 => self.sess_addr_mut().pool_conn_key = key,
+            None => {}
+        }
+    }
+
     pub fn sess_addr_mut(&mut self) -> &mut SessAddr {
         self.sess_addr.get_or_insert_with(Box::default)
     }
@@ -2072,7 +2092,6 @@ impl TcpSession {
             srvexp,
             srv,
             srv_xprt,
-            pool_conn_key: _,
             req_uri,
             req_method,
             req_body_htx,
@@ -2378,7 +2397,6 @@ impl TcpSession {
             cli_xprt: ClientXprt::Plain,
             srv: None,
             srv_xprt: ServerXprt::Plain,
-            pool_conn_key: 0,
             mode,
             client_addr: None,
             so_name: None,

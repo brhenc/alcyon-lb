@@ -398,8 +398,9 @@ pub struct ServerArrays {
     server_check_tls: Vec<Option<Arc<crate::srv_tls::CheckTls>>>,
     /// Each server's `pool-conn-name` sample expression (`server ... pool-conn-name <expr>`),
     /// `None` for a server without one: its idle pool is shared across requests (the common
-    /// case, no evaluation on the request path).
-    server_pool_conn_name: Vec<Option<Arc<alcyon_sample::Expr>>>,
+    /// case, no evaluation on the request path). `None` when no server has one: one pointer
+    /// on every proxy (`struct_sizes.rs`), as `server_track`.
+    server_pool_conn_name: Option<Arc<Vec<Option<Arc<alcyon_sample::Expr>>>>>,
 }
 
 /// One server's `set-proxy-v2-tlv-fmt(<id>) [<fmt>]` TLVs (`srv->pp_tlvs`), compiled once
@@ -567,7 +568,7 @@ impl Default for ServerArrays {
             server_check_configs: Vec::new(),
             server_tls: Vec::new(),
             server_check_tls: Vec::new(),
-            server_pool_conn_name: Vec::new(),
+            server_pool_conn_name: None,
         }
     }
 }
@@ -741,7 +742,7 @@ impl ServerArrays {
             server_check_configs: server_check_configs(servers, check_timeout),
             server_tls: Vec::new(),
             server_check_tls: Vec::new(),
-            server_pool_conn_name: server_pool_conn_name.unwrap_or_default(),
+            server_pool_conn_name: server_pool_conn_name.map(Arc::new),
         }
     }
 
@@ -2066,7 +2067,7 @@ impl<'a> ServerSet<'a> {
     /// Slot `i`'s `pool-conn-name` expression, `None` when the server has no such expression.
     #[must_use]
     pub fn pool_conn_name_at(&self, i: usize) -> Option<&'a Arc<alcyon_sample::Expr>> {
-        self.0.srv.server_pool_conn_name.get(i).and_then(Option::as_ref)
+        self.0.srv.server_pool_conn_name.as_deref().and_then(|v| v.get(i)).and_then(Option::as_ref)
     }
 
     /// Slot `i`'s persistence cookie value: the server's own `cookie` value, or the dynamic

@@ -13086,7 +13086,7 @@ fn release_server(
             .sess
             .target_addr
             .filter(|&a| reusable && !maps_destination(a))
-            .and_then(|addr| idle_key(addr, entry.srv_backend_idx, entry.target_server_idx, xprt.sni().map(str::to_string), entry.sess.pool_conn_key));
+            .and_then(|addr| idle_key(addr, entry.srv_backend_idx, entry.target_server_idx, xprt.sni().map(str::to_string), entry.sess.pool_conn_key()));
         if let (Some(key), Some(be)) = (key, proxies.get(entry.srv_backend_idx)) {
             let cfg = be.ids.server_pool(key.srv.1);
             let used = be.srv_set().actconn_at(key.srv.1) + u32::from(parked);
@@ -20414,7 +20414,7 @@ impl EngineDispatcher<'_> {
         // taken from the pool or newly opened — carries it when released
         // (`connect_server`, `srv_add_to_idle_list`).
         let pkey = pool_conn_key(&entry.sess, proxies, entry.proxy_idx, be_idx, s_idx);
-        entry.sess.pool_conn_key = pkey;
+        entry.sess.set_pool_conn_key(pkey);
         if proxies[be_idx].http_reuse != alcyon_config::HttpReuse::Never && idle_pool.may_find() {
             let sni = server_sni(&entry.sess, proxies, entry.proxy_idx, be_idx, s_idx);
             let key = idle_key(target_addr, be_idx, s_idx, sni, pkey);
