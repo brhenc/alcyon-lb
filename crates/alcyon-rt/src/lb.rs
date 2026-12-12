@@ -935,6 +935,34 @@ fn consistent_pick(proxy: &Proxy, hash: impl FnOnce(usize) -> u32, cache: &mut L
                     is_server_available(proxy, idx) && (factor == 0 || chash_server_is_eligible(ring, proxy, idx))
                 })
         }
+        HashPreserveAffinity::MaxQueue => {
+            // `chash_get_server_hash` (`PR_O3_HASHAFNTY_MAXQUEUE`): a server is skipped only
+            // once both its `maxconn` and its `maxqueue` are full -- `served + queueslength`
+            // at or past `srv_dynamic_maxconn + maxqueue`. A server with no `maxconn` or no
+            // `maxqueue` is never skipped by this rule.
+            let factor = proxy.hash_balance_factor;
+            (0..points.len())
+                .map(|step| points[(start + step) % points.len()].1 as usize)
+                .find(|&idx| {
+                    if !is_server_up(proxy, idx) || avoided(proxy, idx) {
+                        return false;
+                    }
+                    if factor != 0 && !chash_server_is_eligible(ring, proxy, idx) {
+                        return false;
+                    }
+                    let srv_set = proxy.srv_set();
+                    let mc = srv_set.maxconn_at(idx).unwrap_or(0);
+                    let mq = srv_set.maxqueue_at(idx);
+                    if mc > 0 && mq > 0 {
+                        let dyn_mc = srv_set.dynamic_maxconn(idx).unwrap_or(mc);
+                        let used = u64::from(srv_set.actconn_at(idx)) + u64::from(srv_set.queue_len(idx));
+                        if used >= u64::from(dyn_mc) + u64::from(mq) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+        }
     }
 }
 

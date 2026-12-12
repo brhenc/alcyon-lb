@@ -2234,15 +2234,7 @@ pub(crate) fn parse_hash_preserve_affinity(
     *mode = match tokens[1].text.as_str() {
         "always" => HashPreserveAffinity::Always,
         "maxconn" => HashPreserveAffinity::MaxConn,
-        "maxqueue" => {
-            return Err(ConfigError::new(
-                tokens[1].line,
-                tokens[1].col,
-                "'hash-preserve-affinity maxqueue' is not implemented: Alcyon has no per-server \
-                 request queue, so it cannot hold a request at a saturated server until that \
-                 server's queue fills. Use 'always' or 'maxconn'.",
-            ));
-        }
+        "maxqueue" => HashPreserveAffinity::MaxQueue,
         other => {
             return Err(ConfigError::new(
                 tokens[1].line,

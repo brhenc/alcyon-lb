@@ -760,3 +760,83 @@ fn added_server_idle_connection_reuse_takes_no_lock_and_hashes_nothing() {
     let _ = be2.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+/// A backend with no servers dispatches the request to its dispatch address, exercising
+/// the `Some((None, addr))` arm of the pick in `route_to_server`.
+#[test]
+fn a_backend_without_servers_dispatches_to_its_dispatch_address() {
+    let dispatch_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dispatch_addr = dispatch_listener.local_addr().expect("addr");
+    let running = Arc::new(AtomicBool::new(true));
+    let dispatch_thread = thread::spawn({
+        let running = Arc::clone(&running);
+        move || {
+            dispatch_listener.set_nonblocking(true).expect("nonblocking");
+            let mut conns: Vec<(TcpStream, Vec<u8>)> = Vec::new();
+            while running.load(Ordering::Relaxed) {
+                if let Ok((s, _)) = dispatch_listener.accept() {
+                    s.set_nonblocking(true).expect("nonblocking");
+                    conns.push((s, Vec::new()));
+                }
+                let mut buf = [0u8; 4096];
+                conns.retain_mut(|(s, pending)| {
+                    match s.read(&mut buf) {
+                        Ok(0) => return false,
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        Err(_) => {}
+                    }
+                    while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        pending.drain(..end + 4);
+                        let _ = s.write_all(RESPONSE);
+                    }
+                    true
+                });
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+    });
+    let fe_addr = common::reserve_addr();
+    let config = Config {
+        frontends: vec![FrontendSection {
+            name: "fe".into(),
+            bind: Some(fe_addr),
+            mode: Mode::Http,
+            default_backend: Some("be".into()),
+            clitimeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        }],
+        backends: vec![BackendSection {
+            name: "be".into(),
+            mode: Mode::Http,
+            dispatch: Some(dispatch_addr),
+            contimeout: Some(Duration::from_secs(5)),
+            srvtimeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut engine = Engine::new(&config, 64).expect("Engine::new");
+    let mut client = TcpStream::connect(fe_addr).expect("connect");
+    client.set_nonblocking(true).expect("nonblocking");
+    client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = Vec::new();
+    let mut buf = [0u8; 512];
+    while got.len() < RESPONSE.len() {
+        assert!(Instant::now() < deadline, "no response: {:?}", String::from_utf8_lossy(&got));
+        let _ = engine.run_once();
+        if let Ok(n) = client.read(&mut buf) {
+            if n > 0 {
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+    assert!(got.starts_with(b"HTTP/1.1 200"));
+    drop(client);
+    for _ in 0..5 {
+        let _ = engine.run_once();
+    }
+    running.store(false, Ordering::Relaxed);
+    let _ = dispatch_thread.join();
+}

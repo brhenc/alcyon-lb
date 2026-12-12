@@ -2960,15 +2960,9 @@ backend b2
         let always = parse_str("backend b\n hash-preserve-affinity always\n server s1 127.0.0.1:8001\n").unwrap();
         assert_eq!(always.backends[0].hash_preserve_affinity, Some(HashPreserveAffinity::Always));
 
-        // Alcyon has no per-server request queue, so it cannot hold a request at a saturated
-        // server until that server's own queue fills -- AGENTS.md #5: an unimplemented
-        // action must not parse as if it worked.
-        let maxqueue_err = parse_str("backend b\n hash-preserve-affinity maxqueue\n server s1 127.0.0.1:8001\n").unwrap_err();
-        assert!(
-            maxqueue_err.message.contains("not implemented"),
-            "hash-preserve-affinity maxqueue must be refused, not silently accepted: {}",
-            maxqueue_err.message
-        );
+        // `hash-preserve-affinity maxqueue` is now implemented: it is accepted.
+        let maxqueue = parse_str("backend b\n hash-preserve-affinity maxqueue\n server s1 127.0.0.1:8001\n").unwrap();
+        assert_eq!(maxqueue.backends[0].hash_preserve_affinity, Some(HashPreserveAffinity::MaxQueue));
 
         let bad_hash_type = parse_str("backend b\n hash-type bogus\n server s1 127.0.0.1:8001\n").unwrap_err();
         assert_eq!(bad_hash_type.message, "'hash-type' only supports 'consistent' and 'map-based'.");
