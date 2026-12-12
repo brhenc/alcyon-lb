@@ -449,6 +449,14 @@ pub struct PhaseCtx<'a> {
     /// T326: the same for the server connection (`bc_http_major`); `None` where there is none
     /// yet or it is not HTTP.
     pub bc_http_major: Option<u8>,
+    /// The backend connection's stream limit (`bc_settings_streams_limit`): `1` on an HTTP/1.1
+    /// backend connection (the only one Alcyon makes); `None` where there is no backend
+    /// connection (a local reply, TCP mode, before the connect).
+    pub bc_settings_streams_limit: Option<u8>,
+    /// The backend connection's glitch count (`bc_glitches`): `0` on a clean HTTP/1.1 backend
+    /// connection (Alcyon counts no backend glitches); `None` where there is no backend
+    /// connection.
+    pub bc_glitches: Option<u64>,
     /// The client connection's TLS session, for `ssl_fc*` and `ssl_c_used`; the default
     /// (`used` false, nothing else) for a plaintext one.
     pub ssl_fc: SslFacts<'a>,
@@ -544,6 +552,8 @@ impl PhaseCtx<'_> {
         act_conn: 0,
         fc_http_major: None,
         bc_http_major: None,
+        bc_settings_streams_limit: None,
+        bc_glitches: None,
         ssl_fc: SslFacts::NONE,
         ssl_bc: None,
         quic_acks: None,
@@ -2609,6 +2619,21 @@ impl Registry {
             name: "bc_http_major",
             out_type: SampleType::Sint,
             func: |ctx, _args| ctx.bc_http_major.map(|m| Sample::Sint(i64::from(m))),
+        });
+        // `smp_fetch_fc_streams_limit` / `smp_fetch_fc_glitches` (src/connection.c), the
+        // backend connection's half: `bc_settings_streams_limit` is 1 on an HTTP/1.1
+        // backend connection (the only one Alcyon makes) and `bc_glitches` is the backend
+        // connection's glitch count (0: Alcyon counts no backend glitches). Both are absent
+        // where there is no backend connection.
+        self.register_fetch(FetchDesc {
+            name: "bc_settings_streams_limit",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.bc_settings_streams_limit.map(|n| Sample::Sint(i64::from(n))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "bc_glitches",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.bc_glitches.map(|n| Sample::Sint(i64::try_from(n).unwrap_or(i64::MAX))),
         });
 
         // `smp_fetch_bc_nb_streams` (src/connection.c): the stream's server connection
