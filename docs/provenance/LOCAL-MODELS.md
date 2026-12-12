@@ -42,7 +42,7 @@ How the code came in:
 | Gemini 4 Argon (high), via Antigravity | 1 | 216 | 198 |
 | Gemini 4 Hydrogen (xhigh), via Antigravity | 1 | 337 | 310 |
 | qwen3.8-flash-next | 7 | 4270 | 3789 |
-| Qwen3.8-Flash-Next | 1 | 201 | 194 |
+| Qwen3.8-Flash-Next | 1 | 201 | 193 |
 | Gemini 4 Hydrogen (medium), via Antigravity | 3 | 219 | 100 |
 | Qwen3.8-27B | 70 | 36639 | 34529 |
 | Gemini 4 Hydrogen, xhigh | 31 | 8489 | 6801 |
@@ -106,7 +106,7 @@ Each file is shown as `path +added/still-on-HEAD`.
 | 2026-11-15 | BALSOURCE | Gemini 4 Argon (high), via Antigravity | `0bfb1d2ff0` | 216 | 198 | not recorded | `crates/alcyon-rt/src/engine.rs` +2/1<br>`crates/alcyon-rt/src/lb.rs` +35/22<br>`crates/alcyon-rt/tests/it/balance_source_map.rs` +178/174<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
 | 2026-11-15 | H2URI | Gemini 4 Hydrogen (xhigh), via Antigravity | `1cd3399122` | 337 | 310 | not recorded | `crates/alcyon-proto/src/authority.rs` +16/16<br>`crates/alcyon-proto/src/h2.rs` +5/5<br>`crates/alcyon-proto/src/mux_h2.rs` +3/3<br>`crates/alcyon-rt/src/engine.rs` +18/9<br>`crates/alcyon-rt/src/h2_bridge.rs` +6/6<br>`crates/alcyon-rt/src/lb.rs` +89/72<br>`crates/alcyon-rt/src/proxy.rs` +20/19<br>`crates/alcyon-rt/tests/it/balance_uri_map.rs` +180/180 | unmodified model output |
 | 2026-11-16 | DELBE | qwen3.8-flash-next | `4397540f91` | 569 | 230 | not recorded | `crates/alcyon-rt/src/applet.rs` +105/14<br>`crates/alcyon-rt/src/engine.rs` +70/0<br>`crates/alcyon-rt/src/stats.rs` +13/0<br>`crates/alcyon-rt/tests/it/cli_unpublish_del_backend.rs` +380/215<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
-| 2026-11-16 | REQBUF | Qwen3.8-Flash-Next | `7c6190bed5` | 201 | 194 | not recorded | `crates/alcyon-rt/src/engine.rs` +31/24<br>`crates/alcyon-rt/tests/it/chunked_body_abort.rs` +169/169<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
+| 2026-11-16 | REQBUF | Qwen3.8-Flash-Next | `7c6190bed5` | 201 | 193 | not recorded | `crates/alcyon-rt/src/engine.rs` +31/24<br>`crates/alcyon-rt/tests/it/chunked_body_abort.rs` +169/168<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
 | 2026-11-16 | T632 | Gemini 4 Hydrogen (medium), via Antigravity | `b754147a59` | 79 | 36 | not recorded | `crates/alcyon-rt/src/engine.rs` +16/11<br>`crates/alcyon-rt/src/rule_compiled.rs` +22/20<br>`crates/alcyon-rt/tests/request_allocations.rs` +41/5 | unmodified model output |
 | 2026-11-16 | T632 | Gemini 4 Hydrogen (medium), via Antigravity | `f14870b983` | 90 | 43 | not recorded | `crates/alcyon-rt/src/engine.rs` +36/0<br>`crates/alcyon-rt/src/rule_compiled.rs` +18/9<br>`crates/alcyon-rt/tests/request_allocations.rs` +36/34 | unmodified model output |
 | 2026-11-17 | BADCHUNK | Qwen3.8-27B | `c0337e4598` | 77 | 54 | not recorded | `crates/alcyon-rt/src/proxy.rs` +6/6<br>`crates/alcyon-rt/tests/it/chunked_body_errors.rs` +71/48 | unmodified model output |
