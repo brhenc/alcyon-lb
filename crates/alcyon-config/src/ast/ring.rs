@@ -87,6 +87,8 @@ pub struct RingSection {
     pub maxlen: Option<usize>,
     /// `size`: the storage in bytes (`BUFSIZE`, 16384, by default).
     pub size: usize,
+    /// `backing-file <path>`: the fixed-size file the ring's storage is backed by.
+    pub backing_file: Option<String>,
     pub timeout_connect: Duration,
     pub timeout_server: Duration,
     pub servers: Vec<RingServer>,

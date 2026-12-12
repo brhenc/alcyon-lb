@@ -40,6 +40,7 @@ pub(crate) fn parse_ring_header(tokens: &[Token], kw: &Token, rings: &[RingSecti
         format: RingFormat::Raw,
         maxlen: None,
         size: 16384,
+        backing_file: None,
         timeout_connect: Duration::from_millis(5000),
         timeout_server: Duration::from_millis(5000),
         servers: Vec::new(),
@@ -69,6 +70,9 @@ pub(crate) fn parse_ring_directive(ring: &mut RingSection, tokens: &[Token], kw:
             ring.maxlen = Some(n);
         }
         "size" => {
+            if ring.backing_file.is_some() {
+                return Err(err(kw, "cannot resize an already mapped file, please specify 'size' before 'backing-file'."));
+            }
             let n = arg.and_then(|a| parse_size(a).ok()).filter(|n| *n > 0);
             let Some(n) = n else {
                 return Err(err(kw, format!("invalid size '{}' for new sink buffer.", arg.map_or("", |a| a.text.as_str()))));
@@ -94,7 +98,14 @@ pub(crate) fn parse_ring_directive(ring: &mut RingSection, tokens: &[Token], kw:
             // Any other `timeout` is read and ignored by `HAProxy` itself.
         }
         "server" => ring.servers.push(parse_ring_server(tokens, kw)?),
-        "backing-file" => return Err(err(kw, "'backing-file' is not implemented: a ring lives in memory only")),
+        "backing-file" => {
+            if ring.backing_file.is_some() {
+                return Err(err(kw, format!("'backing-file' already specified for ring '{}' (was '{}').", ring.name, ring.backing_file.as_deref().unwrap_or(""))));
+            }
+            // An absent argument is the empty path, which the open refuses with
+            // "No such file or directory", exactly as `HAProxy` does.
+            ring.backing_file = Some(arg.map(|a| a.text.clone()).unwrap_or_default());
+        }
         other => return Err(err(kw, format!("unknown statement '{other}'."))),
     }
     Ok(())

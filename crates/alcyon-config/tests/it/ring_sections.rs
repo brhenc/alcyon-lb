@@ -55,10 +55,22 @@ fn a_ring_refuses_what_haproxy_refuses() {
 
 #[test]
 fn a_ring_refuses_what_alcyon_does_not_do_rather_than_dropping_it() {
-    assert!(refused("ring r\n  backing-file /tmp/x\n").contains("backing-file"));
     assert!(refused("ring r\n  server s 127.0.0.1:1 check\n").contains("'check'"));
     assert!(refused("ring r\n  server s 127.0.0.1:1 ssl verify required\n").contains("verify"));
     assert!(refused("ring r\n  server s 127.0.0.1:1 log-proto bogus\n").contains("log-proto"));
+}
+
+#[test]
+fn a_ring_reads_its_backing_file() {
+    let cfg = parse_str("ring r\n  size 4096\n  backing-file /tmp/x.bin\n").expect("parses");
+    assert_eq!(cfg.rings[0].backing_file.as_deref(), Some("/tmp/x.bin"));
+    assert_eq!(cfg.rings[0].size, 4096);
+}
+
+#[test]
+fn a_ring_refuses_a_size_after_its_backing_file_and_a_second_backing_file() {
+    assert!(refused("ring r\n  backing-file /tmp/x.bin\n  size 4096\n").contains("cannot resize an already mapped file"));
+    assert!(refused("ring r\n  backing-file /tmp/x.bin\n  backing-file /tmp/y.bin\n").contains("'backing-file' already specified"));
 }
 
 #[test]

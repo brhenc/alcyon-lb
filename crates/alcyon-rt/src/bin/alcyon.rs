@@ -958,6 +958,12 @@ fn main() {
 
     // 9. Handle check-only syntax validation (-c)
     if opts.check_only {
+        // A ring's backing file must be openable, as `HAProxy` checks at parse time. This
+        // runs under `-c` only, and creates or truncates nothing.
+        if let Err(e) = alcyon_rt::ring::validate_backing_files(&config) {
+            alcyon_rt::stderr_line!("[ALERT]    ({}) : {e}", process::id());
+            process::exit(1);
+        }
         // Certificates are loaded here, not just parsed. Reporting a config valid and
         // then failing to start on it moves the discovery from CI to production.
         if let Err(e) = alcyon_rt::validate_tls(&config) {
