@@ -941,7 +941,7 @@ thread_local! {
     /// `sc-inc-gpc*` / `sc-add-gpc*` / `sc-set-gpt*` rule parsers read it the way `HAProxy`
     /// reads the global: at the point the rule line is parsed, so a `tune.stick-counters`
     /// written in a `global` section only binds rules parsed after it. Alcyon implements
-    /// three slots, so only 0..=3 is accepted; `parse_str` resets it to 3.
+    /// 0..=100 slots; `parse_str` resets it to 3.
     static STICK_COUNTERS: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
 }
 
@@ -3256,7 +3256,7 @@ frontend fe_rate
         assert_eq!(st.store_fields, vec!["conn_rate(10s)", "conn_cur"]);
         // `stick on` in a frontend is ignored, as `HAProxy` does; `track-sc0` is kept.
         assert_eq!(fe.stick_rules.len(), 1);
-        assert_eq!(fe.stick_rules[0].rule_type, StickRuleType::TrackSc0);
+        assert_eq!(fe.stick_rules[0].rule_type, StickRuleType::TrackSc(0));
     }
 
     #[test]

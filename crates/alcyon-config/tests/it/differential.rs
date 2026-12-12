@@ -169,7 +169,7 @@ backend be
     // track-sc variants
     assert_eq!(
         fe_rules[4].action,
-        TcpReqContentAction::TrackSc0 {
+        TcpReqContentAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: None,
         }
@@ -178,7 +178,7 @@ backend be
 
     assert_eq!(
         fe_rules[5].action,
-        TcpReqContentAction::TrackSc1 {
+        TcpReqContentAction::TrackSc { slot: 1,
             expr: "src".to_string(),
             table: Some("t1".to_string()),
         }
@@ -187,7 +187,7 @@ backend be
 
     assert_eq!(
         fe_rules[6].action,
-        TcpReqContentAction::TrackSc2 {
+        TcpReqContentAction::TrackSc { slot: 2,
             expr: "src".to_string(),
             table: None,
         }
@@ -297,7 +297,7 @@ backend be
     assert_eq!(be_rules.len(), 2);
     assert_eq!(
         be_rules[0].action,
-        TcpReqContentAction::TrackSc0 {
+        TcpReqContentAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: Some("t_backend".to_string()),
         }
@@ -354,7 +354,7 @@ listen li
     // track-sc variants
     assert_eq!(
         fe_rules[0].action,
-        TcpReqSessionAction::TrackSc0 {
+        TcpReqSessionAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: None,
         }
@@ -363,7 +363,7 @@ listen li
 
     assert_eq!(
         fe_rules[1].action,
-        TcpReqSessionAction::TrackSc1 {
+        TcpReqSessionAction::TrackSc { slot: 1,
             expr: "src".to_string(),
             table: Some("t1".to_string()),
         }
@@ -372,7 +372,7 @@ listen li
 
     assert_eq!(
         fe_rules[2].action,
-        TcpReqSessionAction::TrackSc2 {
+        TcpReqSessionAction::TrackSc { slot: 2,
             expr: "src".to_string(),
             table: None,
         }
@@ -465,7 +465,7 @@ listen li
     assert_eq!(li_rules.len(), 2);
     assert_eq!(
         li_rules[0].action,
-        TcpReqSessionAction::TrackSc0 {
+        TcpReqSessionAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: Some("t_listen".to_string()),
         }
@@ -516,7 +516,7 @@ listen li
     // track-sc variants
     assert_eq!(
         fe_rules[0].action,
-        TcpReqConnAction::TrackSc0 {
+        TcpReqConnAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: None,
         }
@@ -525,7 +525,7 @@ listen li
 
     assert_eq!(
         fe_rules[1].action,
-        TcpReqConnAction::TrackSc1 {
+        TcpReqConnAction::TrackSc { slot: 1,
             expr: "src".to_string(),
             table: Some("t1".to_string()),
         }
@@ -534,7 +534,7 @@ listen li
 
     assert_eq!(
         fe_rules[2].action,
-        TcpReqConnAction::TrackSc2 {
+        TcpReqConnAction::TrackSc { slot: 2,
             expr: "src".to_string(),
             table: None,
         }
@@ -600,7 +600,7 @@ listen li
     assert_eq!(li_rules.len(), 2);
     assert_eq!(
         li_rules[0].action,
-        TcpReqConnAction::TrackSc1 {
+        TcpReqConnAction::TrackSc { slot: 1,
             expr: "src".to_string(),
             table: Some("t_listen".to_string()),
         }

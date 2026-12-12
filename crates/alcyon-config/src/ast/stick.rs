@@ -43,8 +43,7 @@ pub enum StickRuleType {
     StickMatch,
     StickStoreRequest,
     StickStoreResponse,
-    TrackSc0,
-    TrackSc1,
-    TrackSc2,
+    /// `track-sc<n>`: the slot.
+    TrackSc(u8),
 }
 

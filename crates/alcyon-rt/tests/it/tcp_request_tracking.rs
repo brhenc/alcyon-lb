@@ -243,7 +243,7 @@ fn an_unrelated_http_request_rule_does_not_switch_off_tracking() {
         clitimeout: Some(Duration::from_secs(3)),
         default_backend: Some("be_track".into()),
         stick_table: Some(table_config()),
-        stick_rules: vec![StickRule::new(StickRuleType::TrackSc0, "src".into())],
+        stick_rules: vec![StickRule::new(StickRuleType::TrackSc(0), "src".into())],
         ..Default::default()
     };
 
@@ -307,7 +307,7 @@ fn track_sc0_at_content_scope_populates_the_stick_table() {
             stick_table: Some(table_config()),
             // No stick_rules: the content rule is the only thing that could track.
             tcp_req_content_rules: vec![Located::new(std::num::NonZeroU32::MIN, TcpReqContentRule {
-                action: TcpReqContentAction::TrackSc0 {
+                action: TcpReqContentAction::TrackSc { slot: 0,
                     expr: "src".into(),
                     table: None,
                 },

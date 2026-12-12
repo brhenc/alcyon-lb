@@ -323,6 +323,10 @@ pub struct Rules {
     pub res_uses_log_level: bool,
     /// Some `http-response` rule sets task nice (`set-nice`).
     pub res_has_set_nice: bool,
+    /// The stick-counter slots the `http-request` rules track (`track-sc<n>`), one bit per
+    /// slot: the request path tests one bit instead of scanning the rule list. Here rather
+    /// than on `Proxy`, whose size is bounded (`tests/it/struct_sizes.rs`).
+    pub sc_deferred: u128,
 }
 
 impl Rules {
@@ -487,9 +491,7 @@ pub fn http_req(rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], ac
                 HttpReqAction::Capture { expr, .. }
                 | HttpReqAction::DoResolve(alcyon_config::ast::DoResolve { expr, .. })
                 | HttpReqAction::SetVar { expr, .. }
-                | HttpReqAction::TrackSc0 { expr, .. }
-                | HttpReqAction::TrackSc1 { expr, .. }
-                | HttpReqAction::TrackSc2 { expr, .. }
+                | HttpReqAction::TrackSc { expr, .. }
                 | HttpReqAction::SetSrc { expr }
                 | HttpReqAction::SetDst { expr }
                 | HttpReqAction::SetSrcPort { expr }
@@ -576,7 +578,7 @@ pub fn http_res(rules: &[alcyon_config::Located<alcyon_config::HttpResRule>], ac
         .iter()
         .map(|r| match &r.action {
             HttpResAction::SetHeader { name, fmt } | HttpResAction::AddHeader { name, fmt } => res_header(r.cond.as_ref(), acls, name, fmt),
-            HttpResAction::TrackSc0 { expr, .. } | HttpResAction::TrackSc1 { expr, .. } | HttpResAction::TrackSc2 { expr, .. }
+            HttpResAction::TrackSc { expr, .. }
             | HttpResAction::ScSetGpt0 { expr, .. } | HttpResAction::ScAddGpc { expr, .. } | HttpResAction::ScSetGpt { expr, .. } => {
                 Rule::new(r.cond.as_ref(), acls, Some(expr), None)
             }
@@ -715,9 +717,7 @@ pub fn tcp_req_conn(rules: &[alcyon_config::Located<alcyon_config::TcpReqConnRul
         .iter()
         .map(|r| {
             let (expr, fmt) = match &r.action {
-                TcpReqConnAction::TrackSc0 { expr, .. }
-                | TcpReqConnAction::TrackSc1 { expr, .. }
-                | TcpReqConnAction::TrackSc2 { expr, .. }
+                TcpReqConnAction::TrackSc { expr, .. }
                 | TcpReqConnAction::SetSrc { expr }
                 | TcpReqConnAction::SetDst { expr }
                 | TcpReqConnAction::SetSrcPort { expr }
@@ -749,9 +749,7 @@ pub fn tcp_req_session(rules: &[alcyon_config::Located<alcyon_config::TcpReqSess
         .iter()
         .map(|r| {
             let (expr, fmt) = match &r.action {
-                TcpReqSessionAction::TrackSc0 { expr, .. }
-                | TcpReqSessionAction::TrackSc1 { expr, .. }
-                | TcpReqSessionAction::TrackSc2 { expr, .. }
+                TcpReqSessionAction::TrackSc { expr, .. }
                 | TcpReqSessionAction::SetVar { expr, .. }
                 | TcpReqSessionAction::SetSrc { expr }
                 | TcpReqSessionAction::SetDst { expr }
@@ -783,9 +781,7 @@ pub fn tcp_req_content(rules: &[alcyon_config::Located<alcyon_config::TcpReqCont
         .iter()
         .map(|r| {
             let (expr, fmt) = match &r.action {
-                TcpReqContentAction::TrackSc0 { expr, .. }
-                | TcpReqContentAction::TrackSc1 { expr, .. }
-                | TcpReqContentAction::TrackSc2 { expr, .. }
+                TcpReqContentAction::TrackSc { expr, .. }
                 | TcpReqContentAction::SetVar { expr, .. }
                 | TcpReqContentAction::DoResolve(alcyon_config::ast::DoResolve { expr, .. })
                 | TcpReqContentAction::SetSrc { expr }

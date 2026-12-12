@@ -674,11 +674,7 @@ fn parse_http_req_rule_at(
         } else {
             None
         };
-        let action = match num {
-            1 => HttpReqAction::TrackSc1 { expr, table },
-            2 => HttpReqAction::TrackSc2 { expr, table },
-            _ => HttpReqAction::TrackSc0 { expr, table },
-        };
+        let action = HttpReqAction::TrackSc { slot: num as u8, expr, table };
         return Ok(HttpReqRule { action, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc0", act_token)? {
         let cond = expect_cond_at(tokens, 2, act_token)?;
@@ -1695,29 +1691,9 @@ fn parse_http_res_rule_at(
         // the action by prefix, so any number of digits is read; an out-of-range one is
         // refused by its message (`cfg_parse_track_sc_num`).
         let num = &act_str["track-sc".len()..];
-        let digits = num.bytes().take_while(u8::is_ascii_digit).count();
-        let sc: u8 = if digits < num.len() {
-            // `cfg_parse_track_sc_num`: a non-digit after the leading digits refuses the
-            // whole remainder, digits included.
-            return Err(ConfigError::new(
-                act_token.line,
-                act_token.col,
-                format!("Wrong track-sc number '{num}'."),
-            ));
-        } else if num.is_empty() {
-            0
-        } else {
-            // `read_uint64` saturates at u64 max, past which the number exceeds 2.
-            let n: u64 = num.parse().unwrap_or(u64::MAX);
-            if n > 2 {
-                return Err(ConfigError::new(
-                    act_token.line,
-                    act_token.col,
-                    format!("{n} track-sc number exceeding 2 (tune.stick-counters-1) value"),
-                ));
-            }
-            n as u8
-        };
+        let sc = super::rules_tcp::parse_track_sc_num(num).map_err(|m| {
+            ConfigError::new(act_token.line, act_token.col, format!("{m}."))
+        })? as u8;
         if tokens.len() < 3 {
             return Err(ConfigError::new(
                 kw.line,
@@ -1737,11 +1713,7 @@ fn parse_http_res_rule_at(
         } else {
             None
         };
-        let action = match sc {
-            1 => HttpResAction::TrackSc1 { expr, table },
-            2 => HttpResAction::TrackSc2 { expr, table },
-            _ => HttpResAction::TrackSc0 { expr, table },
-        };
+        let action = HttpResAction::TrackSc { slot: sc, expr, table };
         return Ok(HttpResRule { action, cond });
     } else if let Some(sc) = parse_sc_counter_action_oracle(act_str, "sc-inc-gpc0", act_token)? {
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
