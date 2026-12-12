@@ -684,6 +684,15 @@ pub(crate) fn parse_server(
         }
         i += 1;
     }
+    if agent.enabled && agent.port.or(check_port).is_none() {
+        // `server.c`: `if (srv->do_agent && !srv->agent.port)` — the agent check is
+        // disabled and the configuration is refused.
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("server {} does not have agent port. Agent check has been disabled.", tokens[1].text),
+        ));
+    }
     if let Some(prefix) = validate_server_ssl(&ssl, check_port, kw, who)? {
         // Whether this is an error waits for the global `ssl-server-verify` (`apply_ssl_server_verify`).
         extras.no_ca.push(crate::ast::NoCa {
