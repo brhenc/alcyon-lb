@@ -1093,6 +1093,14 @@ fn parse_http_req_rule_at(
             HttpReqAction::SetVar { var_name, expr }
         };
         return Ok(HttpReqRule { action, cond });
+    } else if act_str.starts_with("set-vars-from-map(") {
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act_token)?
+            .expect("set-vars-from-map action");
+        let cond = expect_cond_in("http-request", tokens, 2, act_token)?;
+        return Ok(HttpReqRule {
+            action: HttpReqAction::SetVarsFromMap { scope, file, type_ },
+            cond,
+        });
     } else if act_str.starts_with("unset-var(") {
         let var_name = act_token
             .text
@@ -1492,6 +1500,14 @@ fn parse_http_res_rule_at(
                 name: format!("\0{marker}:{var_name}"),
                 fmt: expr,
             },
+            cond,
+        });
+    } else if act_str.starts_with("set-vars-from-map(") {
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act_token)?
+            .expect("set-vars-from-map action");
+        let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
+        return Ok(HttpResRule {
+            action: HttpResAction::SetVarsFromMap { scope, file, type_ },
             cond,
         });
     } else if act_str.starts_with("unset-var(") {

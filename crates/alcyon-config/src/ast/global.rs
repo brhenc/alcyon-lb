@@ -143,7 +143,7 @@ impl StatusCodeSet {
 /// and its companions).
 /// `tune.vars.*-max-size` and `tune.vars.from-map.max`: `unsigned int` in `HAProxy` (src/vars.c),
 /// 0 for no limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VarsLimits {
     pub global: u32,
     pub proc_: u32,
@@ -151,8 +151,22 @@ pub struct VarsLimits {
     pub txn: u32,
     pub reqres: u32,
     pub check: u32,
-    /// `tune.vars.from-map.max`; `set-vars-from-map` is refused by the parser, so nothing reads it yet.
+    /// `tune.vars.from-map.max`; HAProxy's `svfm_max`, 100 when the config does not set it.
     pub from_map_max: u32,
+}
+
+impl Default for VarsLimits {
+    fn default() -> Self {
+        Self {
+            global: 0,
+            proc_: 0,
+            sess: 0,
+            txn: 0,
+            reqres: 0,
+            check: 0,
+            from_map_max: 100,
+        }
+    }
 }
 
 /// Where `alcyon.debug.panic` makes a stream's run panic (T447): when a request whose path

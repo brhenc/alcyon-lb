@@ -1007,6 +1007,81 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
         let at = Where { section: r.section, proxy: r.proxy.as_deref() };
         check_expr(config, registry, at, &r.expr, r.acl).map_err(in_line)?;
     }
+    check_set_vars_from_map(config)?;
+    Ok(())
+}
+
+/// The load-time check of `set-vars-from-map(<scope>,<file>[,<type>])`: the file must open
+/// (`HAProxy`'s `parse_set_vars_from_map` refuses a file it cannot open with
+/// `failed to open pattern file <path>`).
+fn check_set_vars_from_map(config: &Config) -> Result<(), String> {
+    let mut check = |line: u32, file: &str| -> Result<(), String> {
+        if alcyon_sample::patref::resolve_map(file, alcyon_sample::patref::MapKeys::Str, alcyon_sample::patref::MapVals::Str).is_none() {
+            return Err(format!("parsing [line {line}]: failed to open pattern file <{file}>"));
+        }
+        Ok(())
+    };
+    for fe in &config.frontends {
+        for r in &fe.http_req_rules {
+            if let alcyon_config::HttpReqAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &fe.http_res_rules {
+            if let alcyon_config::HttpResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &fe.tcp_req_session_rules {
+            if let alcyon_config::TcpReqSessionAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &fe.tcp_req_content_rules {
+            if let alcyon_config::TcpReqContentAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+    }
+    for be in &config.backends {
+        for r in &be.http_req_rules {
+            if let alcyon_config::HttpReqAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &be.http_res_rules {
+            if let alcyon_config::HttpResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &be.tcp_req_content_rules {
+            if let alcyon_config::TcpReqContentAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &be.tcp_res_content_rules {
+            if let alcyon_config::TcpResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+    }
+    for li in &config.listens {
+        for r in &li.http_req_rules {
+            if let alcyon_config::HttpReqAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &li.tcp_req_session_rules {
+            if let alcyon_config::TcpReqSessionAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &li.tcp_req_content_rules {
+            if let alcyon_config::TcpReqContentAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+    }
     Ok(())
 }
 

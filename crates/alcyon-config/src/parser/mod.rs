@@ -108,6 +108,7 @@ pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
 pub(crate) mod rules_tcp;
 pub(crate) use rules_tcp::*;
+pub(crate) mod set_vars_from_map;
 pub(crate) mod rules_http;
 pub(crate) use rules_http::*;
 pub(crate) mod stick;

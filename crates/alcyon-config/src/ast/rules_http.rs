@@ -240,6 +240,14 @@ pub enum HttpReqAction {
     UnsetVar {
         var_name: String,
     },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`: load the two-column map file and set one
+    /// variable per entry, in `<scope>`, with the value converted as `str` (default), `int`
+    /// or `bool`.
+    SetVarsFromMap {
+        scope: String,
+        file: String,
+        type_: String,
+    },
     NormalizeUri {
         normalizer: String,
         full: bool,
@@ -429,6 +437,12 @@ pub enum HttpResAction {
     SetTos { expr: String },
     /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
     SetMark { expr: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap {
+        scope: String,
+        file: String,
+        type_: String,
+    },
     /// `http-response set-timeout <timeout-type> <delay>`: as [`HttpReqAction::SetTimeout`],
     /// once the response head is in; a `server` one then governs reading the rest of the body.
     SetTimeout {

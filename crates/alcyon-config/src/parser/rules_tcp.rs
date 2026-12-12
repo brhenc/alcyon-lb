@@ -31,6 +31,13 @@ fn parse_tcp_req_connection_at(
             TcpVarAction::Set { var_name, expr } => TcpReqConnAction::SetVar { var_name, expr },
             TcpVarAction::SetFmt { var_name, fmt } => TcpReqConnAction::SetVarFmt { var_name, fmt },
             TcpVarAction::Unset { var_name } => TcpReqConnAction::UnsetVar { var_name },
+            TcpVarAction::SetVarsFromMap { .. } => {
+                return Err(ConfigError::new(
+                    act_tok.line,
+                    act_tok.col,
+                    "'tcp-request connection set-vars-from-map' is not supported",
+                ))
+            }
         };
         return Ok(TcpReqConnRule { action, cond });
     }
@@ -233,6 +240,9 @@ fn parse_tcp_req_session_at(
             TcpVarAction::Set { var_name, expr } => TcpReqSessionAction::SetVar { var_name, expr },
             TcpVarAction::SetFmt { var_name, fmt } => TcpReqSessionAction::SetVarFmt { var_name, fmt },
             TcpVarAction::Unset { var_name } => TcpReqSessionAction::UnsetVar { var_name },
+            TcpVarAction::SetVarsFromMap { scope, file, type_ } => {
+                TcpReqSessionAction::SetVarsFromMap { scope, file, type_ }
+            }
         };
         return Ok(TcpReqSessionRule { action, cond });
     } else if let Some(sc) = parse_sc_counter_action(act_str, "sc-inc-gpc0", act_tok)? {
@@ -394,6 +404,7 @@ pub(crate) enum TcpVarAction {
     Set { var_name: String, expr: String },
     SetFmt { var_name: String, fmt: String },
     Unset { var_name: String },
+    SetVarsFromMap { scope: String, file: String, type_: String },
 }
 
 pub(crate) fn parse_tcp_var(tokens: &[Token]) -> Result<Option<(TcpVarAction, Option<AclCondition>)>, ConfigError> {
@@ -411,6 +422,9 @@ pub(crate) fn parse_tcp_var(tokens: &[Token]) -> Result<Option<(TcpVarAction, Op
     } else if let Some(var_name) = spec("unset-var(") {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
         Ok(Some((TcpVarAction::Unset { var_name }, cond)))
+    } else if let Some((scope, file, type_)) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act)? {
+        let (_, cond) = parse_rule_condition(tokens, 3)?;
+        Ok(Some((TcpVarAction::SetVarsFromMap { scope, file, type_ }, cond)))
     } else {
         Ok(None)
     }
@@ -422,6 +436,9 @@ pub(crate) fn parse_tcp_content_var(tokens: &[Token]) -> Result<Option<TcpReqCon
             TcpVarAction::Set { var_name, expr } => TcpReqContentAction::SetVar { var_name, expr },
             TcpVarAction::SetFmt { var_name, fmt } => TcpReqContentAction::SetVarFmt { var_name, fmt },
             TcpVarAction::Unset { var_name } => TcpReqContentAction::UnsetVar { var_name },
+            TcpVarAction::SetVarsFromMap { scope, file, type_ } => {
+                TcpReqContentAction::SetVarsFromMap { scope, file, type_ }
+            }
         };
         TcpReqContentRule { action, cond }
     }))
@@ -468,7 +485,7 @@ fn parse_tcp_res_content_at(
     let name = act.split('(').next().unwrap_or(act);
     if matches!(
         name,
-        "send-spoe-group" | "set-nice" | "set-vars-from-map" | "set-bandwidth-limit"
+        "send-spoe-group" | "set-nice" | "set-bandwidth-limit"
     ) {
         return Err(ConfigError::new(at.line, at.col, format!("'tcp-response content {name}' is not implemented")));
     }
@@ -489,6 +506,9 @@ fn parse_tcp_res_content_at(
         TcpReqContentAction::SetVar { var_name, expr } => TcpResAction::SetVar { var_name, expr },
         TcpReqContentAction::SetVarFmt { var_name, fmt } => TcpResAction::SetVarFmt { var_name, fmt },
         TcpReqContentAction::UnsetVar { var_name } => TcpResAction::UnsetVar { var_name },
+        TcpReqContentAction::SetVarsFromMap { scope, file, type_ } => {
+            TcpResAction::SetVarsFromMap { scope, file, type_ }
+        }
         TcpReqContentAction::SetLogLevel(level) => TcpResAction::SetLogLevel(level),
         TcpReqContentAction::DoLog => TcpResAction::DoLog,
         TcpReqContentAction::SetFcTos { expr } => TcpResAction::SetFcTos { expr },
