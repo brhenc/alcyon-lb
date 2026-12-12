@@ -69,6 +69,7 @@ mod backup_servers;
 mod base32_sdbm;
 mod binary_var_bytes;
 mod bc_info;
+mod bs_id_fetch;
 mod bc_src;
 mod balance_roundrobin_changes;
 mod balance_roundrobin_weights;
