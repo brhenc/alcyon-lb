@@ -289,8 +289,21 @@ fn connect(server: &RingServer, connect_timeout: Duration, write_timeout: Durati
     if !server.ssl {
         return Ok(Box::new(sock));
     }
+    // The `sni` expression of the server line: a static `str(<name>)` is read once, here,
+    // and sent; anything else falls back to the address the connection was opened to.
+    let sni = server.sni.as_deref().and_then(static_sni).unwrap_or(sni);
     let name = alcyon_tls::parse_server_name(&sni).map_err(io::Error::other)?;
-    Ok(Box::new(client_tls(sock, name)?))
+    Ok(Box::new(client_tls(sock, name, server)?))
+}
+
+/// The static name of a `sni` expression (`str(logs.example)`), or `None` for anything else.
+fn static_sni(expr: &str) -> Option<String> {
+    let e = alcyon_sample::Expr::parse(expr).ok()?;
+    match e.constant(crate::engine::sample_registry()) {
+        Some(alcyon_sample::Sample::Str(s)) => Some(s.clone()),
+        Some(alcyon_sample::Sample::Bin(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+        _ => None,
+    }
 }
 
 /// A TLS client over `sock`, on rustls 0.24 and the active provider (T461). The only
@@ -298,8 +311,14 @@ fn connect(server: &RingServer, connect_timeout: Duration, write_timeout: Durati
 fn client_tls<S: io::Read + Write + Send + 'static>(
     sock: S,
     name: rustls24::pki_types::ServerName<'static>,
+    server: &RingServer,
 ) -> io::Result<alcyon_tls::blocking::BlockingTls<S>> {
-    let opts = alcyon_tls::BackendTlsOptions { verify_required: false, ..alcyon_tls::BackendTlsOptions::default() };
+    let opts = alcyon_tls::BackendTlsOptions {
+        verify_required: false,
+        min_ver: server.ssl_min_ver,
+        max_ver: server.ssl_max_ver,
+        ..alcyon_tls::BackendTlsOptions::default()
+    };
     let kind = alcyon_tls::provider::active();
     let cfg = alcyon_tls::tcp::build_backend_client_config_with(&opts, kind).map_err(io::Error::other)?;
     alcyon_tls::blocking::BlockingTls::connect(&cfg, kind, name, sock)
@@ -425,6 +444,15 @@ mod tests {
 
     fn put(r: &Ring, text: &[u8]) {
         r.write(16, 6, &Meta::default(), 1024, text);
+    }
+
+    #[test]
+    fn a_static_str_sni_is_extracted_and_anything_else_is_not() {
+        assert_eq!(static_sni("str(logs.example)").as_deref(), Some("logs.example"));
+        assert_eq!(static_sni("bin(logs.example)").as_deref(), Some("logs.example"));
+        assert_eq!(static_sni("int(7)"), None);
+        assert_eq!(static_sni("req.hdr(host)"), None);
+        assert_eq!(static_sni("not an expression"), None);
     }
 
     #[test]

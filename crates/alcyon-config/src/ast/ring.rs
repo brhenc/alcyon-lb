@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use super::{BindConfig, LogConfig};
+use super::{BindConfig, LogConfig, TlsVersion};
 
 /// The header a ring puts in front of each message (`log_formats` in `src/log.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +58,12 @@ pub struct RingServer {
     /// `log-proto octet-count`: each event is sent as `<len> <event>` (RFC 6587) instead of
     /// being terminated by a line feed.
     pub octet_count: bool,
+    /// `sni <expr>`: the name to send in the TLS handshake (`str(<name>)` is the static form).
+    pub sni: Option<String>,
+    /// `ssl-min-ver <v>`: the lowest TLS version the handshake may use.
+    pub ssl_min_ver: Option<TlsVersion>,
+    /// `ssl-max-ver <v>`: the highest TLS version the handshake may use.
+    pub ssl_max_ver: Option<TlsVersion>,
 }
 
 /// A `ring` section: an in-memory buffer of log events, readable with `show events` and
