@@ -162,6 +162,8 @@ pub struct Config {
     /// Warnings of the proxy sections' keywords (`stats show-desc` without text), printed
     /// by the caller as `HAProxy` prints them while it loads.
     pub proxy_warnings: Vec<crate::ast::global::LoadWarning>,
+    /// The `healthcheck <name>` sections, in the order written.
+    pub healthchecks: Vec<crate::ast::HealthcheckSection>,
 }
 
 /// A `.warning` or `.notice` directive that was in force.

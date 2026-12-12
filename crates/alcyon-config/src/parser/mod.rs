@@ -76,6 +76,8 @@ pub(crate) enum CurrentSection {
     /// profile's mask is updated by the section's directives; it is registered when the
     /// section is flushed.
     HttpHardening(crate::ast::HttpHardeningProfile),
+    /// `healthcheck <name>`.
+    Healthcheck(crate::ast::HealthcheckSection),
 }
 
 impl CurrentSection {
@@ -109,6 +111,7 @@ pub(crate) mod crt_store;
 pub(crate) mod mailers;
 pub(crate) mod http_hardening;
 pub(crate) use http_hardening::*;
+pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
 pub(crate) mod server_keywords;
@@ -208,6 +211,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut resolvers: Vec<crate::ast::ResolversSection> = Vec::new();
     let mut crt_stores: Vec<crate::ast::CrtStoreSection> = Vec::new();
     let mut mailers: Vec<MailersSection> = Vec::new();
+    let mut healthchecks: Vec<crate::ast::HealthcheckSection> = Vec::new();
     let mut cur_section: Option<CurrentSection> = None;
     let mut sample_refs = Vec::new();
     // The proxy sections in the order written, and the explicit `id` of each, for the
@@ -251,6 +255,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -274,6 +279,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -353,6 +359,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -383,6 +390,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -413,6 +421,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -448,6 +457,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -469,6 +479,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -490,6 +501,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -511,6 +523,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -532,6 +545,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -555,10 +569,34 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
                 cur_section = Some(CurrentSection::Mailers(mailers::parse_mailers_header(tokens, kw, &mailers)?));
+            }
+            "healthcheck" => {
+                flush_current_section(
+                    &mut cur_section,
+                    &mut global,
+                    &mut defaults,
+                    &mut named_defaults,
+                    &mut defaults_sections,
+                    &mut listens,
+                    &mut frontends,
+                    &mut backends,
+                    &mut rings,
+                    &mut log_forwards,
+                    &mut resolvers,
+                    &mut crt_stores,
+                    &mut log_profiles,
+                    &mut mailers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
+                );
+                let header = healthcheck::parse_healthcheck_header(tokens, kw, &healthchecks)?;
+                cur_section = Some(CurrentSection::Healthcheck(header));
             }
             "userlist" => {
                 flush_current_section(
@@ -576,6 +614,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -600,6 +639,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -631,6 +671,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
@@ -711,6 +752,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         &mut crt_stores,
         &mut log_profiles,
         &mut mailers,
+        &mut healthchecks,
         &current_email_alert,
         &mut named_email_alerts,
     );
@@ -775,6 +817,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     resolvers::check_resolvers(&resolvers);
     check_do_resolve(&mut listens, &mut frontends, &mut backends, &resolvers)?;
     check_server_resolvers(&listens, &backends, &resolvers)?;
+    check_server_healthchecks(&listens, &backends, &healthchecks)?;
     crate::server_state_file::read_names(global.as_ref(), &mut listens, &mut backends);
     let mut init_notices = resolve_server_addrs(&mut listens, &mut backends)?;
 
@@ -802,6 +845,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
             proxy_warnings.sort_by_key(|w| w.line);
             proxy_warnings
         },
+        healthchecks: healthchecks.clone(),
     };
     register_checks_from_config(&config);
 
@@ -835,6 +879,38 @@ fn check_do_resolve(listens: &mut [ListenSection], frontends: &mut [FrontendSect
 
 /// Every server's `resolvers` names a section (`resolvers_finalize_config`): `HAProxy`'s alert
 /// for each one that does not, then the load fails.
+/// Every server's `healthcheck` names a `healthcheck` section (`srv_parse_healthcheck`):
+/// one alert per server whose own or inherited (from `default-server`) healthcheck does
+/// not, then the load fails.
+fn check_server_healthchecks(listens: &[ListenSection], backends: &[BackendSection], sections: &[crate::ast::HealthcheckSection]) -> Result<(), ConfigError> {
+    let all = listens
+        .iter()
+        .filter(|l| !l.disabled)
+        .map(|l| ("listen", l.name.as_str(), &l.servers, &l.server_extras, l.default_server.as_ref()))
+        .chain(backends.iter().filter(|b| !b.disabled).map(|b| ("backend", b.name.as_str(), &b.servers, &b.server_extras, b.default_server.as_ref())));
+    let mut alerts = Vec::new();
+    for (_kind, _px, servers, extras, default_server) in all {
+        for (idx, name) in &extras.healthcheck {
+            if !sections.iter().any(|h| h.name == name.as_ref()) {
+                let srv = servers.get(*idx as usize).map_or("", |s| s.id.as_str());
+                alerts.push((0, format!("healthcheck section '*healthcheck-{name}' not found for server '{srv}'.")));
+            }
+        }
+        if let Some(ds) = default_server {
+            if let Some(name) = &ds.healthcheck {
+                if !sections.iter().any(|h| h.name == name.as_ref()) {
+                    // HAProxy reports the default-server's healthcheck against each server
+                    // that inherits it (`srv_parse_healthcheck`).
+                    for srv in servers {
+                        alerts.push((0, format!("healthcheck section '*healthcheck-{name}' not found for server '{}'.", srv.id)));
+                    }
+                }
+            }
+        }
+    }
+    if alerts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(alerts)) }
+}
+
 fn check_server_resolvers(listens: &[ListenSection], backends: &[BackendSection], sections: &[crate::ast::ResolversSection]) -> Result<(), ConfigError> {
     let all = listens
         .iter()
@@ -1646,6 +1722,7 @@ pub(crate) fn flush_current_section(
     crt_stores: &mut Vec<crate::ast::CrtStoreSection>,
     log_profiles: &mut Vec<LogProfileSection>,
     mailers: &mut Vec<MailersSection>,
+    healthchecks: &mut Vec<crate::ast::HealthcheckSection>,
     email_alert: &EmailAlert,
     named_email_alerts: &mut std::collections::HashMap<String, EmailAlert>,
 ) {
@@ -1681,6 +1758,7 @@ pub(crate) fn flush_current_section(
             CurrentSection::HttpHardening(p) => {
                 let _existing = register_http_hardening_profile(p);
             }
+            CurrentSection::Healthcheck(h) => healthchecks.push(h),
         }
     }
 }
@@ -1712,6 +1790,7 @@ pub(crate) fn parse_section_directive(
         CurrentSection::Mailers(m) => mailers::parse_mailers_directive(m, tokens, kw),
         // NEW-IN-3.5: `http-hardening` section directives toggle checks in the profile mask.
         CurrentSection::HttpHardening(p) => parse_http_hardening_directive(p, tokens, kw),
+        CurrentSection::Healthcheck(h) => healthcheck::parse_healthcheck_directive(h, tokens, kw),
         CurrentSection::HttpErrors(_, table) => match kw.text.as_str() {
             "errorfile" => parse_errorfile_directive(table, tokens, kw),
             other => Err(ConfigError::new(

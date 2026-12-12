@@ -201,6 +201,9 @@ pub struct DefaultServerConfig {
     /// the servers (HAProxy marks it as supported on `default-server` lines, so a
     /// `default-server` sets it for all of them unless a server overrides it).
     pub hash_key: Option<HashKey>,
+    /// `healthcheck <name>`: the named healthcheck section this line attaches to, inherited
+    /// by the servers (as `HAProxy`'s `srv_parse_healthcheck` on `default-server` lines).
+    pub healthcheck: Option<Box<str>>,
 }
 
 /// `resolve-prefer`, `resolve-net` and `resolve-opts` (`struct resolv_options`): how a server
@@ -653,6 +656,11 @@ pub struct ServerExtras {
     /// to a stick table, so the next one is load-balanced again. Sparse, as most servers are
     /// sticky: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
     pub non_stick: Vec<u32>,
+    /// The `healthcheck <name>` of each server that has one (its own, or inherited from
+    /// `default-server`): the name of the named `healthcheck` section to run. Sparse, as
+    /// most servers have none: kept here, not in `Server`, whose size is bounded in
+    /// `struct_sizes.rs`.
+    pub healthcheck: Vec<(u32, Box<str>)>,
 }
 
 impl ServerExtras {
@@ -884,6 +892,7 @@ impl Server {
             resolve: name.map(|n| n.resolve.clone()).unwrap_or_default(),
             agent: extras.agent_checks.iter().find(|(i, _)| at(*i)).map(|(_, a)| a.clone()).unwrap_or_default(),
             hash_key: extras.hash_key.iter().find(|(i, _)| at(*i)).map(|(_, h)| *h),
+            healthcheck: extras.healthcheck.iter().find(|(i, _)| at(*i)).map(|(_, h)| h.clone()),
         }
     }
 }

@@ -30,7 +30,7 @@
 
 use alcyon_config::{parse_str, Config, ConfigError};
 
-const DEFAULTS: &str = "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nresolvers r1\n  nameserver ns 127.0.0.1:53\n";
+const DEFAULTS: &str = "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nresolvers r1\n  nameserver ns 127.0.0.1:53\nhealthcheck hc1\n  type httpchk\n";
 
 fn server_line(rest: &str) -> Result<Config, ConfigError> {
     parse_str(&format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 {rest}\n"))
@@ -206,7 +206,9 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("tcp-md5sig secret", Accepts),
     ("tcp-ut 5s", Accepts),
     // src/tcpcheck.c
-    ("healthcheck hc1", Refuses),
+    // `healthcheck` is implemented (T281): it names a `healthcheck` section, so the
+    // test config defines one.
+    ("healthcheck hc1", Accepts),
 ];
 
 /// The keywords `HAProxy` warns about and skips on a `default-server` line.

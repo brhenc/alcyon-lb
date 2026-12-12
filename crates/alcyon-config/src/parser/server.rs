@@ -301,6 +301,7 @@ pub(crate) fn parse_server(
     let mut tfo = base.is_some_and(|d| d.tfo);
     let mut non_stick = base.is_some_and(|d| d.non_stick);
     let mut cc = base.and_then(|d| d.cc.clone());
+    let mut healthcheck = base.and_then(|d| d.healthcheck.clone());
     let mut cookie = base.and_then(|d| d.cookie.clone());
     let mut redir = base.and_then(|d| d.redir.clone());
     let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
@@ -623,6 +624,11 @@ pub(crate) fn parse_server(
                 track = Some(server_kw_arg(tokens, i, who, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
                 i += 1;
             }
+            "healthcheck" => {
+                let name = server_kw_arg(tokens, i, who, "expects a healthcheck section name.")?;
+                healthcheck = Some(name.text.as_str().into());
+                i += 1;
+            }
             "init-state" => {
                 init_state = parse_init_state(tokens, i, who)?;
                 i += 1;
@@ -735,6 +741,15 @@ pub(crate) fn parse_server(
     }
     if hash_key != crate::ast::HashKey::Id {
         extras.hash_key.push((index, hash_key));
+    }
+    // The `healthcheck <name>` of this server: kept only when it differs from the inherited
+    // one (the unnamed default-server's), so a section of servers that inherits one keeps
+    // one entry, not one per server.
+    if let Some(name) = &healthcheck {
+        let inherited = base.and_then(|d| d.healthcheck.as_deref());
+        if inherited != Some(name.as_ref()) {
+            extras.healthcheck.push((index, name.clone()));
+        }
     }
     if !ppv2_tlvs.is_empty() {
         extras.ppv2_tlvs.push((index, ppv2_tlvs));
@@ -1837,6 +1852,10 @@ fn parse_default_server_settings(
             // for all its servers; a server's own `hash-key` overrides it.
             "hash-key" => {
                 cfg.hash_key = Some(parse_hash_key(tokens, i, None)?);
+                i += 1;
+            }
+            "healthcheck" => {
+                cfg.healthcheck = Some(server_kw_arg(tokens, i, None, "expects a healthcheck section name.")?.text.as_str().into());
                 i += 1;
             }
             _ => i = unimplemented_server_keyword(tokens, i, None)?,

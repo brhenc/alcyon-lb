@@ -132,6 +132,7 @@ mod guid_prefix;
 mod source_addr;
 mod check_reply_buffer_bound;
 mod check_rules;
+mod healthcheck_section;
 mod tcp_check_send_lf;
 mod tcp_check_set_var;
 mod check_port;
