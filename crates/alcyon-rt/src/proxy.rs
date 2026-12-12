@@ -657,6 +657,9 @@ pub struct H2Child {
     pub rsp_head: Option<alcyon_proto::response_head::RspHead>,
     /// The client (or the mux) reset the stream.
     pub reset: bool,
+    /// The 32-bit H2 error code of the `RST_STREAM` that reset the stream (`fs.rst_code`):
+    /// `Some(code)` when the stream was reset with an error code, else `None`.
+    pub rst_code: Option<u32>,
     /// The transaction ended through `end_txn` and the connection goes on: the entry is
     /// freed, and a server connection it kept goes to the owner for the next stream.
     pub finished: bool,
@@ -1935,13 +1938,14 @@ impl TcpSession {
         c.is_first_req = owner.is_first_req;
         // A session that served a stream before has its role and its strings still.
         if let Some(H2Role::Child(ch)) = c.h2_role.as_deref_mut() {
-            let H2Child { owner: o, stream: st, late_trailers, rsp_head, reset, finished, conn_end, owner_tx_pending, rst, goaway, tls: _, quic_ack, req_abs, sess_vars_at_start, owner_fd } = ch;
+            let H2Child { owner: o, stream: st, late_trailers, rsp_head, reset, rst_code, finished, conn_end, owner_tx_pending, rst, goaway, tls: _, quic_ack, req_abs, sess_vars_at_start, owner_fd } = ch;
             *o = Some(owner_ref);
             *owner_fd = owner.cli_fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f));
             *st = stream;
             *late_trailers = None;
             *rsp_head = None;
             (*reset, *finished, *owner_tx_pending) = (false, false, false);
+            *rst_code = None;
             (*conn_end, *rst, *goaway, *quic_ack) = (None, None, None, None);
             req_abs.reset();
             sess_vars_at_start.copy_scope_from(&owner.strm.vars, alcyon_sample::VarScope::Sess);
@@ -1973,6 +1977,7 @@ impl TcpSession {
             late_trailers: None,
             rsp_head: None,
             reset: false,
+            rst_code: None,
             finished: false,
             conn_end: None,
             owner_tx_pending: false,
@@ -6333,6 +6338,7 @@ mod tests {
             late_trailers: None,
             rsp_head: None,
             reset: false,
+            rst_code: None,
             finished: false,
             conn_end: None,
             owner_tx_pending: false,

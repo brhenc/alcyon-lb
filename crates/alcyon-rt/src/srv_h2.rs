@@ -80,6 +80,22 @@ impl H2Layer {
         self.err == Some(SrvH2Error::BadResponse)
     }
 
+    /// The 32-bit H2 error code of the `RST_STREAM` that ended the stream (`bs.rst_code`):
+    /// `Some(code)` when the server reset the stream with an error code, else `None`.
+    #[must_use]
+    pub fn rst_code(&self) -> Option<u32> {
+        match self.err {
+            Some(SrvH2Error::Reset { code, .. }) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Whether the server reset the stream with an `RST_STREAM` (`bs.aborted`).
+    #[must_use]
+    pub fn aborted(&self) -> bool {
+        matches!(self.err, Some(SrvH2Error::Reset { .. }))
+    }
+
     /// X3b-2: the index the codec made of the final response head it wrote, once
     /// ([`H2SrvCodec::take_head_index`]): the engine reads it instead of parsing the head.
     pub fn take_head_index(&mut self) -> Option<alcyon_proto::response_head::RspHead> {
