@@ -97,6 +97,7 @@ fn print_size_map() {
             field!(SessionEntry, connect_log_due),
             field!(SessionEntry, rate_max_due),
             field!(SessionEntry, srv_served),
+            field!(SessionEntry, bs_id),
             field!(SessionEntry, log_line),
             field!(SessionEntry, log_err),
             field!(SessionEntry, log_sd),

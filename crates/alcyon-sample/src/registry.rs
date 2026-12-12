@@ -425,6 +425,9 @@ pub struct PhaseCtx<'a> {
     /// The stream's server connection was taken over from an earlier one (`SF_SRV_REUSED`);
     /// `None` where there is no stream. What `bc_reused` reads.
     pub bc_reused: Option<bool>,
+    /// The backend connection's request index (`bs.id`): the number of requests this
+    /// backend connection has already carried. `None` where there is no stream.
+    pub bs_id: Option<i64>,
     /// The stream's termination state as it stands: the cause and the phase (`%ts`), what
     /// `txn.sess_term_state` reads. `None` where there is no stream.
     pub term_state: Option<[u8; 2]>,
@@ -575,6 +578,7 @@ impl PhaseCtx<'_> {
         tcp_info: None,
         bc_err: None,
         bc_reused: None,
+        bs_id: None,
         term_state: None,
         bc_dst: None,
         bc_src: None,
@@ -2540,6 +2544,13 @@ impl Registry {
             name: "bc_reused",
             out_type: SampleType::Bool,
             func: |ctx, _args| ctx.bc_reused.map(Sample::Bool),
+        });
+        // `smp_fetch_sid` with the 'b' in the kw (`bs.id`): the backend connection's
+        // request index, `None` before the stream has a server connection.
+        self.register_fetch(FetchDesc {
+            name: "bs.id",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.bs_id.map(Sample::Sint),
         });
         self.register_fetch(FetchDesc {
             name: "bc_dst",

@@ -97,6 +97,9 @@ pub struct IdleConn {
     /// Its local address (`%bi`/`%bp`), read when it was opened: the stream that takes it
     /// again has it without a `getsockname` (T550 Q8).
     pub src: Option<SocketAddr>,
+    /// The number of requests this connection has already carried (`bs.id` of the next
+    /// request that takes it).
+    pub req_count: u32,
 }
 
 impl IdleConn {
@@ -1058,7 +1061,7 @@ mod shared_pool_tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().expect("pair");
         // Non-blocking, as every server socket is: an event's read must not wait.
         a.set_nonblocking(true).expect("nonblocking");
-        (IdleConn { fd: OwnedFd::from(a), xprt: crate::xprt::ServerXprt::Plain, src: None }, b)
+        (IdleConn { fd: OwnedFd::from(a), xprt: crate::xprt::ServerXprt::Plain, src: None, req_count: 0 }, b)
     }
 
     fn key() -> IdleKey {
@@ -1396,7 +1399,7 @@ mod pool_tests {
     use super::*;
 
     fn conn() -> IdleConn {
-        IdleConn { fd: OwnedFd::from(std::fs::File::open("/dev/null").expect("open")), xprt: crate::xprt::ServerXprt::Plain, src: None }
+        IdleConn { fd: OwnedFd::from(std::fs::File::open("/dev/null").expect("open")), xprt: crate::xprt::ServerXprt::Plain, src: None, req_count: 0 }
     }
 
     fn key() -> IdleKey {
@@ -1449,7 +1452,7 @@ mod pool_tests {
         let mut pool = WorkerPool::default();
         // A socket pair: the idle connection must look alive to be taken.
         let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
-        let c = IdleConn { fd: OwnedFd::from(a), xprt: crate::xprt::ServerXprt::Plain, src: None };
+        let c = IdleConn { fd: OwnedFd::from(a), xprt: crate::xprt::ServerXprt::Plain, src: None, req_count: 0 };
         assert!(pool.keep(key(), c, false, CFG, 3, t0).is_ok());
         assert!(pool.take(&key(), false, alcyon_config::HttpReuse::Safe).is_some());
         pool.purge(t0 + Duration::from_millis(500), |_| 0);
@@ -2692,6 +2695,9 @@ pub struct SessionEntry {
     /// Requests the server connection has carried (saturating at 2): from the second it is
     /// kept in the server's safe list (`http-reuse`).
     pub srv_served: u8,
+    /// The number of requests the server connection has carried (`bs.id`): 0 on a fresh
+    /// connection, incremented once per request, and handed to the pool on release.
+    pub bs_id: u32,
     /// A finished transaction's log line, waiting to be sent to its frontend's targets.
     pub log_line: Option<Vec<u8>>,
     /// `log_line` is a failed stream's: `option log-separate-errors` sends it at `err`.
@@ -8615,6 +8621,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     connect_log_due: false,
                     rate_max_due: false,
                     srv_served: 0,
+                    bs_id: 0,
                     log_line: None,
                     log_err: false,
                     log_level: LogLevel::Info,
@@ -9444,6 +9451,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 connect_log_due: false,
                 rate_max_due: false,
                 srv_served: 0,
+                bs_id: 0,
                 log_line: None,
                 log_err: false,
                 log_level: LogLevel::Info,
@@ -11954,6 +11962,7 @@ fn register_new_session(
         connect_log_due: proxy.log_format.is_none() && proxy.log_steps.is_none() && !proxy.log_target_idx.is_empty(),
         rate_max_due: true,
         srv_served: 0,
+        bs_id: 0,
         log_line: None,
         log_err: false,
         log_level: LogLevel::Info,
@@ -13020,7 +13029,7 @@ fn release_server(
             // 1 connection for 5 clients one after the other; T540).
             let safe = entry.srv_served >= 2 || xprt.is_h2();
             idle_pool.ensure_sized(proxies);
-            if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: entry.sess.bc_src }, safe, cfg, used, crate::txnlog::loop_now()) {
+            if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: entry.sess.bc_src, req_count: entry.bs_id }, safe, cfg, used, crate::txnlog::loop_now()) {
                 // Closing its only descriptor takes it out of the epoll set.
                 fdtab.remove(sfd);
                 if entry.sess.nolinger_srv() {
@@ -15257,6 +15266,9 @@ impl EngineDispatcher<'_> {
         // connects or takes it back): HAProxy leaves it where it is, parked or in the idle
         // lists, for the next request (T491).
         let untouched = txn.local && entry.sess.bc_idle() && entry.sess.srv.is_some();
+        // The connection carried this request: the next one that takes it (or the next
+        // request on this session) sees the count incremented.
+        entry.bs_id = entry.bs_id.saturating_add(1);
         if !untouched && !reusable {
             release_server(entry, proxies, fdtab, poller, idle_pool, false);
         } else if !untouched && entry.sess.req.is_empty() && !private {
@@ -16326,6 +16338,7 @@ impl EngineDispatcher<'_> {
             connect_log_due,
             rate_max_due,
             srv_served,
+            bs_id,
             log_line,
             log_err,
             log_level,
@@ -16344,6 +16357,7 @@ impl EngineDispatcher<'_> {
         be_counted.set(NO_BACKEND);
         (*connect_log_due, *rate_max_due) = (false, false);
         *srv_served = 0;
+        *bs_id = 0;
         *log_line = None;
         (*log_err, *log_level, *log_sd) = (false, LogLevel::Info, 0);
         *buf_wait = crate::buf_wait::WaitState::default();
@@ -17277,6 +17291,7 @@ impl EngineDispatcher<'_> {
             stream: Some(stream_facts::<false>(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream))),
             bc_err: entry.sess.bc_err.copied(),
             bc_reused: Some(entry.sess.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
+            bs_id: Some(i64::from(entry.bs_id)),
             term_state: Some(sess_term_state(&entry.sess)),
             bc_dst: entry.sess.bc_dst(|| {
                 let slot = entry.target_server_idx.or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1));
@@ -20296,6 +20311,7 @@ impl EngineDispatcher<'_> {
 
         let mut reused = None;
         entry.srv_served = 0;
+        entry.bs_id = 0;
         idle_pool.ensure_sized(proxies);
         if proxies[be_idx].http_reuse != alcyon_config::HttpReuse::Never && idle_pool.may_find() {
             let sni = server_sni(&entry.sess, proxies, entry.proxy_idx, be_idx, s_idx);
@@ -20312,6 +20328,7 @@ impl EngineDispatcher<'_> {
             let first_req = entry.sess.is_first_req && !entry.sess.is_h2_child() && entry.sess.client_proto != ClientProto::H3;
             if let Some((conn, safe, registered)) = key.and_then(|k| idle_pool.take(Some(proxies), &k, first_req, proxies[be_idx].http_reuse, steal)) {
                 entry.srv_served = if safe { 2 } else { 1 };
+                entry.bs_id = conn.req_count;
                 reused = Some((conn, registered));
             }
             // `connect_server`: past `pool_high_count` fds, one of the server's idle
@@ -20331,7 +20348,7 @@ impl EngineDispatcher<'_> {
 
         count_connect(proxies, be_idx, s_idx, reused.is_some());
         let be_srv = proxies[be_idx].srv_set();
-        if let Some((IdleConn { fd: srv_fd, xprt, src }, registered)) = reused {
+        if let Some((IdleConn { fd: srv_fd, xprt, src, req_count }, registered)) = reused {
             let sfd = srv_fd.as_raw_fd();
             entry.srv_raw_fd = Some(sfd);
             entry.sess.set_nolinger_srv(proxies[be_idx].nolinger);
@@ -24865,6 +24882,7 @@ mod arena_tests {
                 connect_log_due: false,
                 rate_max_due: false,
                 srv_served: 0,
+                bs_id: 0,
                 log_line: None,
                 log_err: false,
                 log_level: super::LogLevel::Info,
@@ -25926,6 +25944,7 @@ mod unpublished_tests {
             connect_log_due: false,
             rate_max_due: false,
             srv_served: 0,
+            bs_id: 0,
             log_line: None,
             log_err: false,
             log_level: LogLevel::Info,
@@ -25994,7 +26013,7 @@ mod unpublished_tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = l.local_addr().expect("addr");
         let stream = std::net::TcpStream::connect(addr).expect("connect");
-        let conn = IdleConn { fd: std::os::fd::OwnedFd::from(stream), xprt: crate::xprt::ServerXprt::Plain, src: None };
+        let conn = IdleConn { fd: std::os::fd::OwnedFd::from(stream), xprt: crate::xprt::ServerXprt::Plain, src: None, req_count: 0 };
         {
             let slot = engine.idle_backend_pool.slot();
             let mut pool = IdlePools::lock(slot);
