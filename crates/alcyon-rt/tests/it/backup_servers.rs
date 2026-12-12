@@ -30,7 +30,7 @@ impl Drop for Alcyon {
 }
 
 /// A server answering every request with `X-Server: <name>`.
-fn server(name: &'static str) -> SocketAddr {
+pub(crate) fn server(name: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     thread::spawn(move || {
@@ -78,7 +78,7 @@ fn start(cfg: &str) -> (Alcyon, SocketAddr) {
 }
 
 /// The `X-Server` of the answer to `GET <path>`.
-fn served_by(fe: SocketAddr, path: &str) -> String {
+pub(crate) fn served_by(fe: SocketAddr, path: &str) -> String {
     let mut c = TcpStream::connect(fe).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
     c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).expect("send");

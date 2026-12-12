@@ -1493,6 +1493,7 @@ mod tests {
             desc: None,
             balance: alcyon_config::BalanceAlgorithm::RoundRobin,
             balance_set: true,
+            allbackups: false,
             default_backend: None,
             use_backends: Vec::new(),
             use_servers: Vec::new(),
