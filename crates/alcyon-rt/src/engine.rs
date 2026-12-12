@@ -2027,6 +2027,10 @@ pub struct ProxyIdInfo {
     /// listener, and with one thread group (all Alcyon runs) that is one listener for all
     /// threads (`l->nbconn` against `bind_conf->maxconn`). Unlimited when not set.
     pub bind_maxconn: Vec<crate::srv_rt::ConnLimit>,
+    /// The listeners' live active connection counts, one per `bind` line (same order as
+    /// `listener_ids`): what `%[dst_conn]` reads. Always present (one `AtomicU32` per bind),
+    /// unlike `li_rows`, which is only built with `socket-stats`.
+    pub listener_act_conn: Vec<Arc<AtomicU32>>,
     /// `option socket-stats`: the per-listener counters, one row per `bind` line (same order
     /// as `listener_ids`), or `None` when the proxy does not set the option: no allocation and
     /// no cost to the rest of the frontend.
@@ -2489,6 +2493,17 @@ impl Proxy {
     #[must_use]
     pub fn counters(&self) -> &ProxyStats {
         &self.stats[0]
+    }
+
+    /// The listener's live active connection count (`l->nbconn`), as `%[dst_conn]` reads it.
+    /// `0` when the session came in on no listener (a QUIC stream) or the listener is not
+    /// one of this proxy's binds.
+    #[inline]
+    #[must_use]
+    pub fn listener_act_conn(&self, luid: Option<u32>) -> u32 {
+        let Some(luid) = luid else { return 0 };
+        let Some(idx) = self.ids.listener_ids.iter().position(|&id| id == luid) else { return 0 };
+        self.ids.listener_act_conn.get(idx).map(|c| c.load(Ordering::Relaxed)).unwrap_or(0)
     }
 
     /// `option socket-stats`: the counters of the listener a session came in on (`luid`), or
@@ -4306,6 +4321,7 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         // (`req.timer.tq`, `res.timer.data`, ...) read them, and they are `duration_since`
         // on instants the stream already holds, not clock reads.
         stream: Some(stream_facts::<true>(s, None, true)),
+        act_conn: fe.listener_act_conn(s.so_id_opt()),
         uniq_id: stream_has_strm(s).then_some(s.strm.log.uniq_id),
         waiting_entity: s.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| {
             let (rules, stage) = if w.backend { (&be.http_req_rules, true) } else { (&fe.http_req_rules, false) };
@@ -6382,6 +6398,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: alcyon_config::ast::listener_ids(&listen.binds),
+            listener_act_conn: (0..listen.binds.len()).map(|_| Arc::new(AtomicU32::new(0))).collect(),
             bind_maxconn: bind_conn_limits(&listen.binds),
             li_rows: socket_stats_rows(listen.socket_stats, &listen.binds),
             http_mode: listen.http_mode,
@@ -6618,6 +6635,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             next_decl: 0,
             forced_id: ids.forced,
             listener_ids: alcyon_config::ast::listener_ids(&frontend_binds(fe)),
+            listener_act_conn: (0..frontend_binds(fe).len()).map(|_| Arc::new(AtomicU32::new(0))).collect(),
             bind_maxconn: bind_conn_limits(&frontend_binds(fe)),
             li_rows: socket_stats_rows(fe.socket_stats, &frontend_binds(fe)),
             http_mode: fe.http_mode,
@@ -6802,6 +6820,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
             forced_id: ids.forced,
             srv: srv_ids,
             listener_ids: Vec::new(),
+            listener_act_conn: Vec::new(),
             bind_maxconn: Vec::new(),
             http_mode: be.http_mode,
             persist: be.persist,
@@ -9885,7 +9904,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 fc_dst: local_addr,
                 so_id: luid,
                 so_name,
-                act_conn: self.proxies[proxy_idx].counters().act_conn.load(Ordering::Relaxed),
+                act_conn: self.proxies[proxy_idx].listener_act_conn(luid),
                 ..Default::default()
             }, live: None };
 
@@ -10004,6 +10023,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     proxy.li_counters(luid).map(|li| {
                         li.act_conn.fetch_add(1, Ordering::Relaxed);
                     });
+                }
+                if let Some(idx) = luid.and_then(|id| proxy.ids.listener_ids.iter().position(|&i| i == id)) {
+                    if let Some(c) = proxy.ids.listener_act_conn.get(idx) {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
 
@@ -10609,7 +10633,7 @@ fn eval_tcp_req_conn_rules(
         // too (`s->conn_x`); the QUIC and UNIX admission paths have no TCP fd, so no sample there.
         fc_tcp_fd: client_fd,
         tcp_info: client_fd.is_some().then_some(crate::raw::tcp_info_val),
-        act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+        act_conn: proxy.listener_act_conn(so_id),
         ..Default::default()
     };
 
@@ -10790,7 +10814,7 @@ fn eval_tcp_req_session_rules(
         req_version: sess.client_version(),
         ssl_bc: sess.srv_xprt.ssl_facts(),
         ssl_s_leaf: sess.srv_xprt.peer_leaf(),
-        act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+        act_conn: proxy.listener_act_conn(sess.so_id_opt()),
         unique_id: sess.strm.log.unique_id.as_deref(),
         accept_date: Some(sess.strm.log.date()),
         captures_req_hdr: Some(&sess.strm.log.req_captures),
@@ -11056,7 +11080,7 @@ fn eval_tcp_req_content_rules(
         req_uri: sess.req_uri.as_deref(),
         req_method: sess.req_method.as_deref(),
         req_headers: sess.req_headers.as_deref(),
-        act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+        act_conn: proxy.listener_act_conn(sess.so_id_opt()),
         unique_id: sess.strm.log.unique_id.as_deref(),
         accept_date: Some(sess.strm.log.date()),
         last_rule: last_rule_at(sess.strm.log.last_rule),
@@ -11387,7 +11411,7 @@ fn eval_tcp_res_content_rules(
         fc_tcp_fd: sess.fc_tcp_fd(),
         bc_tcp_fd: sess.srv.as_ref().map(|f| f.as_raw_fd()),
         tcp_info: tcp_info_reader(sess),
-        act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+        act_conn: proxy.listener_act_conn(sess.so_id_opt()),
         unique_id: sess.strm.log.unique_id.as_deref(),
         accept_date: Some(sess.strm.log.date()),
         captures_req_hdr: Some(&sess.strm.log.req_captures),
@@ -12641,6 +12665,11 @@ pub fn shutdown_session_entry(
         // ... nor does an HTTP/3 request stream (T504): its connection does.
         if proxy_idx < proxies.len() && !entry.sess.is_h2_child() && entry.sess.client_proto != ClientProto::H3 {
             proxies[proxy_idx].counters().act_conn.fetch_sub(1, Ordering::Relaxed);
+            if let Some(idx) = entry.sess.so_id_opt().and_then(|id| proxies[proxy_idx].ids.listener_ids.iter().position(|&i| i == id)) {
+                if let Some(c) = proxies[proxy_idx].ids.listener_act_conn.get(idx) {
+                    c.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
             proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| {
                 li.act_conn.fetch_sub(1, Ordering::Relaxed);
             });
@@ -14012,6 +14041,11 @@ fn cleanup_done(
     proxies[proxy_idx].counters().bytes_out.fetch_add(entry.sess.bytes_out, Ordering::Relaxed);
     if !entry.actconn_reclaimed && entry.sess.client_proto != ClientProto::H3 {
         proxies[proxy_idx].counters().act_conn.fetch_sub(1, Ordering::Relaxed);
+        if let Some(idx) = entry.sess.so_id_opt().and_then(|id| proxies[proxy_idx].ids.listener_ids.iter().position(|&i| i == id)) {
+            if let Some(c) = proxies[proxy_idx].ids.listener_act_conn.get(idx) {
+                c.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| {
             li.act_conn.fetch_sub(1, Ordering::Relaxed);
         });
@@ -14140,7 +14174,7 @@ impl EngineDispatcher<'_> {
             req_uri: sess.req_uri.as_deref(),
             req_method: sess.req_method.as_deref(),
             req_headers: sess.req_headers.as_deref(),
-            act_conn: proxy.counters().act_conn.load(Ordering::Relaxed),
+            act_conn: proxy.listener_act_conn(sess.so_id_opt()),
             unique_id: sess.strm.log.unique_id.as_deref(),
             accept_date: Some(sess.strm.log.date()),
             captures_req_hdr: Some(&sess.strm.log.req_captures),
@@ -17310,6 +17344,7 @@ impl EngineDispatcher<'_> {
                 .target_server_idx
                 .and_then(|i| proxies.get(entry.srv_backend_idx)?.srv_set().name_at(i)),
             uniq_id: Some(entry.sess.strm.log.uniq_id),
+            act_conn: proxies[fe_idx].listener_act_conn(entry.sess.so_id_opt()),
             ..Default::default()
         };
         let rh = RepHead {
@@ -18614,7 +18649,7 @@ impl EngineDispatcher<'_> {
         let counted = std::cell::Cell::new([false; 3]);
 
         let stick = StickView::new(proxies, &entry.sess.tracked_sc);
-        let act_conn = proxies[proxy_idx].counters().act_conn.load(Ordering::Relaxed);
+        let act_conn = proxies[proxy_idx].listener_act_conn(entry.sess.so_id_opt());
         // The stream a `do-resolve` wakes (T489).
         let my_task = entry.task;
         let eval_http_rules_held = |rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], compiled: &[crate::rule_compiled::Rule], acls: &alcyon_sample::Acls, sess: &mut TcpSession, be_retries: u16, fe_name: Option<&str>, be_name: Option<&str>, pages_idx: usize, be_stage: bool, start: usize| -> Result<RuleFlow, u16> {
