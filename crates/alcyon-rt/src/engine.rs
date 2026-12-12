@@ -22568,7 +22568,8 @@ fn manage_client_cookies_scan(sess: &mut TcpSession, fe: &Proxy, be: &Proxy) -> 
         crate::cookie::SrvCookie {
             value: if gone { None } else { be.srv_set().cookie_at(i).map(str::as_bytes) },
             persistent: be.ids.persist,
-            usable: !gone && st.is_some_and(|s| s == ServerStatus::Up as u8 || s == ServerStatus::Drain as u8),
+            usable: !gone
+                && st.is_some_and(|s| s == ServerStatus::Up as u8 || s == ServerStatus::Drain as u8 || s == ServerStatus::Nolb as u8),
         }
     };
     let n_servers = be.srv_set().len();

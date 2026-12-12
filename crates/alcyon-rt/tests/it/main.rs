@@ -26,6 +26,7 @@ mod h1_glitches;
 mod h1_lowercase_headers;
 mod hash_balance_factor;
 mod hash_preserve_affinity_maxqueue;
+mod http_check_disable_on_404;
 mod http_check_expect_status_code;
 mod http_check_order;
 mod http_maxhdr;

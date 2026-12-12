@@ -1095,6 +1095,7 @@ pub(crate) fn write_server_row(
             ServerStatus::Down => Word(None, "DOWN", ""),
             ServerStatus::Drain if has_agent => Word(None, "DRAIN (agent)", ""),
             ServerStatus::Drain => Word(None, "DRAIN", ""),
+            ServerStatus::Nolb => Word(None, "NOLB", ""),
             // The maintenance of a tracker's target says where it comes from.
             ServerStatus::Maint if crate::track::inherited(proxy, s_idx) => Word(None, "", crate::track::tracked_label(proxy, s_idx)),
             ServerStatus::Maint => Word(None, "MAINT", ""),
@@ -1728,6 +1729,10 @@ mod tests {
             use_proxy_header: false,
         };
 
+        // A NOLB server with no active check renders `NOLB` from the raw status (the check
+        // normally carries it, but the raw-status fallback must agree).
+        proxy.srv_set().at(0).expect("srv1").store_status(ServerStatus::Nolb as u8);
+
         let csv = format_show_stat(&crate::table::Table::new(vec![proxy]), &[], 9999);
         let lines: Vec<&str> = csv.lines().collect();
         assert!(
@@ -1745,6 +1750,11 @@ mod tests {
                 "line {i} has {comma_count} commas (< 51): {line}"
             );
         }
+
+        assert!(
+            lines.iter().any(|l| l.contains("NOLB")),
+            "expected a server row showing NOLB: {lines:?}"
+        );
     }
 
     fn host_name_for_test() -> String {

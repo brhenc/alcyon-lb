@@ -37,6 +37,7 @@ fn http_check_rules_haproxy_accepts() {
         "http-check connect port 7\n  http-check send meth GET",
         "http-check connect port 7\n  http-check send meth GET\n  http-check expect status 200",
         "http-check comment hi\n  http-check connect addr 127.0.0.1:1234",
+        "http-check disable-on-404",
     ] {
         parse("http", "option httpchk", rule).unwrap_or_else(|e| panic!("HAProxy accepts `{rule}`: {e}"));
     }
@@ -219,7 +220,6 @@ fn unimplemented_rules_are_refused() {
         "http-check expect ! on-success x",
         "http-check expect status 200 on-success",
         "http-check expect status 200 on-error",
-        "http-check disable-on-404",
         "http-check set-var(txn.x) str(a)",
         "http-check connect ssl",
     ] {
