@@ -12,6 +12,16 @@
 use crate::config::{Der, OID_SUBJECT_ALT_NAME};
 use std::fmt::Write as _;
 
+/// The serial number's content octets, with the sign padding removed (as OpenSSL's
+/// `c2i_ASN1_INTEGER` does): a leading `0x00` that only guards the sign is not part of the
+/// value.
+fn strip_sign_padding(serial: &[u8]) -> &[u8] {
+    match serial {
+        [0x00, rest @ ..] if !rest.is_empty() && rest[0] & 0x80 != 0 => rest,
+        _ => serial,
+    }
+}
+
 /// The parts of a certificate the `ssl_*_` fetches read. Everything borrows from the DER.
 #[derive(Debug, Clone, Copy)]
 pub struct Cert<'a> {
@@ -42,9 +52,9 @@ impl<'a> Cert<'a> {
         let first = tbs.tlv()?;
         let (version, serial) = if first.tag == 0xA0 {
             let v = Der::new(first.value).tlv()?;
-            (*v.value.last()?, tbs.tlv()?.value)
+            (*v.value.last()?, strip_sign_padding(tbs.tlv()?.value))
         } else {
-            (0, first.value)
+            (0, strip_sign_padding(first.value))
         };
         let sig = tbs.tlv()?;
         let sig_oid = Der::new(sig.value).tlv()?.value;
