@@ -887,7 +887,7 @@ fn check_server_healthchecks(listens: &[ListenSection], backends: &[BackendSecti
         .iter()
         .filter(|l| !l.disabled)
         .map(|l| ("listen", l.name.as_str(), &l.servers, &l.server_extras, l.default_server.as_ref()))
-        .chain(backends.iter().filter(|b| !b.disabled).map(|b| ("backend", b.name.as_str(), &b.servers, &b.server_extras, b.default_server.as_ref())));
+        .chain(backends.iter().filter(|b| !b.disabled).map(|b| ("backend", b.name.as_str(), &b.servers, &b.server_extras, b.default_server.as_deref())));
     let mut alerts = Vec::new();
     for (_kind, _px, servers, extras, default_server) in all {
         for (idx, name) in &extras.healthcheck {
@@ -1149,7 +1149,7 @@ fn apply_ssl_bases(
             rebase_server_ssl(ssl, crt_base, ca_base);
         }
     }
-    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_mut()));
+    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_deref_mut()));
     for ds in defaults {
         rebase_server_ssl(&mut ds.ssl, crt_base, ca_base);
     }
@@ -1242,7 +1242,7 @@ fn resolve_ssl_paths(
             resolve_server_ssl(ssl);
         }
     }
-    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_mut()));
+    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_deref_mut()));
     for ds in defaults {
         resolve_server_ssl(&mut ds.ssl);
     }

@@ -56,7 +56,7 @@ impl<'a> FromScope<'a> {
         if let Some(b) = self.backends.iter().find(|b| b.name == name) {
             return Some(Origin {
                 name: &b.name,
-                default_server: b.default_server.as_ref(),
+                default_server: b.default_server.as_deref(),
                 named: &b.named_default_servers,
                 servers: &b.servers,
                 extras: &b.server_extras,

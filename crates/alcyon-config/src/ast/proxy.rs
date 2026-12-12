@@ -1511,7 +1511,7 @@ pub struct BackendSection {
     /// Default dispatch address to connect to.
     pub dispatch: Option<SocketAddr>,
     /// Default server options applied to all servers.
-    pub default_server: Option<DefaultServerConfig>,
+    pub default_server: Option<Box<DefaultServerConfig>>,
     /// Named default-servers (`default-server name <n>`), keyed by name. Configuration-time
     /// data only: nothing reads it at run time (an `add server` with `from` would, but that
     /// is not implemented yet).

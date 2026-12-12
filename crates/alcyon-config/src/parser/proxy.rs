@@ -438,7 +438,7 @@ fn backend_from_parts(
         redisp: defaults.map_or(false, |d| d.redisp),
         redisp_after: defaults.map_or(-1, |d| if d.redisp { d.redisp_after } else { -1 }),
         dispatch: None,
-        default_server: defaults.and_then(|d| d.default_server.clone()),
+        default_server: defaults.and_then(|d| d.default_server.clone().map(Box::new)),
         use_servers: Vec::new(),
         servers: Vec::new(),
         server_extras: ServerExtras { proxy_source: defaults.and_then(|d| d.source), ..ServerExtras::default() },
@@ -1070,28 +1070,35 @@ pub(crate) fn parse_backend_directive(
         "retry-on" => super::parse_retry_on(&mut be.retry_on, tokens, kw),
         "redisp" => parse_redisp(kw),
         "dispatch" => parse_dispatch(kw),
-        "default-server" => parse_default_server_in_section(
-            &be.name,
-            &mut be.default_server,
-            &mut be.named_default_servers,
-            &be.servers,
-            &mut be.server_extras,
-            others,
-            tokens,
-            kw,
-        ),
+        "default-server" => {
+            // The backend keeps its `default-server` boxed (most backends have none, and
+            // the section is paid for once per backend); the shared parser takes it unboxed.
+            let mut ds = be.default_server.take().map(|b| *b);
+            let r = parse_default_server_in_section(
+                &be.name,
+                &mut ds,
+                &mut be.named_default_servers,
+                &be.servers,
+                &mut be.server_extras,
+                others,
+                tokens,
+                kw,
+            );
+            be.default_server = ds.map(Box::new);
+            r
+        }
         "server" => {
             let scope = FromScope {
                 name: &be.name,
                 servers: &be.servers,
                 extras: &be.server_extras,
                 named: &be.named_default_servers,
-                default_server: be.default_server.as_ref(),
+                default_server: be.default_server.as_deref(),
                 backends: others.0,
                 listens: others.1,
             };
             let from = parse_server_from(&scope, tokens, kw)?;
-            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &from, &be.name, be.mode, tokens, kw)
+            parse_server(&mut be.servers, &mut be.server_extras, be.default_server.as_deref(), &from, &be.name, be.mode, tokens, kw)
         },
         // The backend's `source` applies to every server of the proxy and is inherited by
         // them; it is a single address/port (no range) on this line.
@@ -1099,7 +1106,7 @@ pub(crate) fn parse_backend_directive(
             be.server_extras.proxy_source = Some(server::parse_source_arg(&tokens[..], None, false)?);
             Ok(())
         }
-        "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_ref(), &be.named_default_servers, others.0, others.1, &be.name, be.mode, tokens, kw),
+        "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_deref(), &be.named_default_servers, others.0, others.1, &be.name, be.mode, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
         "http-request" => in_section(
             parse_http_req_rule(&mut be.http_req_rules, tokens, kw)
