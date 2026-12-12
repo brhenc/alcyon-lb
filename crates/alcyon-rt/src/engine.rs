@@ -7882,7 +7882,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// # Errors
     /// Returns an error if binding or setting non-blocking mode fails.
     pub fn bind_cli_socket<P: AsRef<Path>>(&mut self, path: P) -> io::Result<()> {
-        let (listener, path_buf) = bind_unix_listener(path.as_ref())?;
+        let (listener, path_buf) = bind_unix_listener(path.as_ref(), 128)?;
         self.adopt_cli_listener(listener, path_buf)
     }
 
@@ -7950,7 +7950,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         self.cli_maxconn = n.max(1);
     }
 
-    /// Arms (`on`) or disarms the CLI listeners in the poller.
+    /// Arms (`on`) or disarms the CLI listeners in the poller. The socket-specific
+    /// `stats socket ... maxconn` is accepted and stored but not enforced (the oracle does
+    /// not enforce it on the prompt connection); the global `stats maxconn` is.
     fn set_cli_listening(&mut self, on: bool) {
         for l in self.cli_listener.iter().chain(self.extra_cli.iter().filter_map(|x| x.listener.as_ref())) {
             let fd = l.as_raw_fd();
@@ -25210,10 +25212,19 @@ mod idle_poll_tests {
 ///
 /// # Errors
 /// Returns an error if binding or setting non-blocking mode fails.
-pub fn bind_unix_listener(path: &Path) -> io::Result<(UnixListener, PathBuf)> {
+pub fn bind_unix_listener(path: &Path, backlog: i32) -> io::Result<(UnixListener, PathBuf)> {
     let path_buf = path.to_path_buf();
     let _ = std::fs::remove_file(&path_buf);
-    let listener = UnixListener::bind(&path_buf)?;
+    let fd = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
+        None,
+    )?;
+    let addr = rustix::net::SocketAddrUnix::new(&path_buf)?;
+    rustix::net::bind_unix(&fd, &addr)?;
+    rustix::net::listen(&fd, backlog)?;
+    let listener = UnixListener::from(fd);
     listener.set_nonblocking(true)?;
     Ok((listener, path_buf))
 }

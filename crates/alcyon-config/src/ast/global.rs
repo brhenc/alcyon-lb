@@ -174,6 +174,10 @@ pub struct StatsSocket {
     pub mode: Option<u32>,
     pub level: Option<String>,
     pub expose_fd: bool,
+    /// `maxconn <n>`: the concurrent CLI connections the socket serves (`0` is unlimited).
+    pub maxconn: Option<u32>,
+    /// `backlog <n>`: the listen backlog for the socket's `listen` call.
+    pub backlog: Option<u32>,
     /// The line of the `stats socket` in the merged configuration text (0 for sockets
     /// created in code, such as the master's worker socket).
     pub line: usize,
@@ -363,6 +367,11 @@ pub struct GlobalSection {
     pub stats_socket_level: Option<String>,
     /// Global `unix-bind`: default ownership/permissions and path prefix for UNIX-socket binds.
     pub unix_bind: UnixBind,
+    /// `stats socket ... maxconn <n>`: the concurrent CLI connections the socket serves
+    /// (`0` is unlimited).
+    pub stats_socket_maxconn: Option<u32>,
+    /// `stats socket ... backlog <n>`: the listen backlog for the socket.
+    pub stats_socket_backlog: Option<u32>,
     /// `stats socket ... expose-fd listeners`: the socket may hand this process's listening
     /// sockets to a new process during a reload (`_getsocks`, `-x`).
     pub stats_socket_expose_fd: bool,
