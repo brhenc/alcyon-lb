@@ -489,6 +489,7 @@ mod response_aliases;
 mod rule_format_compile;
 mod rule_format_options;
 mod rule_format_render;
+mod bkend_fmt_avail;
 mod rule_error_prefix;
 mod logfmt_error_prefix;
 mod res_cook_cnt;

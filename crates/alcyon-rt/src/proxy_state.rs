@@ -985,10 +985,12 @@ pub fn check_sample_refs(
             _ if in_log => crate::rule_exprs::request_part(fetch, false)
                 .filter(|p| p.ends_with("headers"))
                 .or_else(|| crate::rule_exprs::response_part(fetch)),
-            // A frontend's request rules run before a backend is chosen (T455): `be_id` and
-            // `be_name` are `SMP_USE_BKEND`.
+            // A section without backend capability (a frontend) runs its request rules before a
+            // backend is chosen (T455): the `SMP_USE_BKEND` fetches (`be_id`, `be_name`, the
+            // `be_*_timeout`/`be_max_retries` and `cur_*_timeout`/`cur_max_retries` fetches) are
+            // refused there; a backend and a listen have the capability and accept them.
             _ => crate::rule_exprs::response_part(fetch).or_else(|| crate::rule_exprs::server_part(fetch)).or_else(|| {
-                (matches!(r.section, SectionKind::Frontend | SectionKind::Listen) && matches!(fetch, "be_id" | "be_name")).then_some("backend")
+                if r.section.has_backend() { None } else { crate::rule_exprs::backend_part(fetch) }
             }),
         };
         if let Some(part) = (!r.acl).then(|| part_missing(crate::rule_exprs::leading_fetch(&r.expr))).flatten() {
