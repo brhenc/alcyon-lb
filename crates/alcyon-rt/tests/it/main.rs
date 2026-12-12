@@ -212,6 +212,7 @@ mod config_message_directives;
 mod config_warnings_text;
 mod conn_counters;
 mod conn_fetches;
+mod fs_id_fetch;
 mod connect_retry_fd_release;
 mod connect_target_validation;
 mod connection_tokens;

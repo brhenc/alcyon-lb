@@ -514,6 +514,9 @@ pub struct PhaseCtx<'a> {
     /// Read-only view of the stream's front connection (`fc_nb_streams`,
     /// `fc_settings_streams_limit`, `fc_glitches`). `None` where no front connection is attached.
     pub fc: Option<&'a dyn FrontConnState>,
+    /// The frontend stream ID (`fs.id`): the H1 per-connection request counter (0, 1, ...)
+    /// or the H2 stream ID (1, 3, ...). `None` where the phase has no stream.
+    pub sid: Option<i64>,
     /// Counts the copies of the context ([`crate::work::Op::CtxClone`]).
     pub clones: crate::work::CloneCount,
     /// The stream's transaction id, the process stream counter as the stream took it (the
@@ -606,6 +609,7 @@ impl PhaseCtx<'_> {
         proxies: None,
         stick: None,
         fc: None,
+        sid: None,
         clones: crate::work::CloneCount,
         uniq_id: None,
         waiting_entity: None,
@@ -2503,6 +2507,14 @@ impl Registry {
                     .and_then(|fc| fc.glitches())
                     .map(|n| Sample::Sint(i64::try_from(n).unwrap_or(i64::MAX)))
             },
+        });
+        // `smp_fetch_sid` (src/stconn.c): the frontend stream ID -- the H1 per-connection
+        // request counter (0, 1, ...) or the H2 stream ID (1, 3, ...). `None` where the
+        // phase has no stream.
+        self.register_fetch(FetchDesc {
+            name: "fs.id",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.sid.map(Sample::Sint),
         });
         // T331: the backend connection (`SMP_USE_L4SRV`). Without one, none has a value;
         // `bc_reused` is 0 on any stream (`smp_fetch_reused`).

@@ -4251,6 +4251,7 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         proxies: Some(view),
         stick: Some(stick),
         fc: fc.map(|c| c as &dyn alcyon_sample::FrontConnState),
+        sid: s.h2_active().map(|a| i64::from(a.id)).or(Some(i64::from(s.req_index))),
         client_addr: s.client_addr,
         server_addr: s.server_addr,
         fc_src: s.fc_src(),
@@ -18607,6 +18608,7 @@ impl EngineDispatcher<'_> {
             let phase = alcyon_sample::PhaseCtx {
                 proxies: Some(&ProxiesView(proxies)),
                 fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
+                sid: sess.h2_active().map(|a| i64::from(a.id)).or(Some(i64::from(sess.req_index))),
                 fc_src: sess.fc_src(),
                 so_id: sess.so_id_opt(),
                 fc_dst: sess.fc_dst(),
