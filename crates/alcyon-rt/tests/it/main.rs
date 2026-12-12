@@ -338,6 +338,7 @@ mod h2_ws_workaround;
 mod hdr_cnt_values;
 mod latin1_header_rules;
 mod bytes_samples_oracle;
+mod worker_id_fetch;
 mod vars_bytes_oracle;
 mod hard_stop_websocket_fin;
 mod hatop_compat;
