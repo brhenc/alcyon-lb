@@ -1206,3 +1206,14 @@ row: `dreq`, `ereq`, `eresp`, `wretr`, `wredis`, `srv_abrt`, `comp_*`, `conn_tot
 
 Alcyon preloads `stot`, `bin`, `bout`, `hrsp_*`, `lbtot`, `econ` and `cli_abrt`. The other
 columns are skipped without a warning and start at 0. Case C0197-STATSFILE-COLS wires them.
+
+## `option allbackups` is implemented for `balance roundrobin` only (ALLBKRR)
+
+With `option allbackups` (in the backend, or inherited from `defaults`), HAProxy balances over
+all usable backups when no active server is usable, using the backend's algorithm and the
+backups' weights. Alcyon does this for `balance roundrobin` (a second weighted round-robin
+state for the backups, and `be_conn_free`, `nbsrv` and the weights counting every usable
+backup). For any other `balance` algorithm the configuration is refused at load with
+"'option allbackups' on proxy '<name>' is only implemented for 'balance roundrobin' in
+Alcyon", because the option would be accepted and traffic would still go to the first backup
+only. Later cases lift the refusal one algorithm at a time.

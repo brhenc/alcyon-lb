@@ -170,6 +170,8 @@ const IMPLEMENTED: &[&str] = &[
     "prefer-last-server",
     // A cacheable response that sets a cookie is answered 502 (T388).
     "checkcache",
+    // Balance across all usable backups when every active server is down.
+    "allbackups",
     "log-health-checks",
     // A connection that carried nothing is not logged (T128).
     "dontlognull",

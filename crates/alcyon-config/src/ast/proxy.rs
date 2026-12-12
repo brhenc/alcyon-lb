@@ -75,6 +75,9 @@ pub struct DefaultsSection {
     pub balance: Option<BalanceAlgorithm>,
     /// The options of a `balance uri` line (none after any other `balance`).
     pub balance_uri: UriHash,
+    /// `option allbackups`: when every active server is down, balance across all usable
+    /// backups instead of the first one.
+    pub allbackups: bool,
     /// The `cookie` line, inherited by the backends and listens that have none.
     pub cookie: Option<CookieConfig>,
     /// Default server options.
@@ -863,6 +866,9 @@ pub struct ListenSection {
     pub balance_uri: UriHash,
     /// A `balance` line (own or from `defaults`) was given: `show stat`'s `algo` is `unknown` without one.
     pub balance_set: bool,
+    /// `option allbackups`: when every active server is down, balance across all usable
+    /// backups instead of the first one.
+    pub allbackups: bool,
     /// Stick table configuration.
     pub stick_table: Option<StickTableConfigAst>,
     /// Stick rules.
@@ -1151,6 +1157,7 @@ impl Default for ListenSection {
             balance: BalanceAlgorithm::RoundRobin,
             balance_uri: UriHash::default(),
             balance_set: false,
+            allbackups: false,
             stick_table: None,
             stick_rules: Vec::new(),
             tcp_req_inspect_delay: None,
@@ -1511,6 +1518,9 @@ pub struct BackendSection {
     pub balance_uri: UriHash,
     /// A `balance` line (own or from `defaults`) was given: `show stat`'s `algo` is `unknown` without one.
     pub balance_set: bool,
+    /// `option allbackups`: when every active server is down, balance across all usable
+    /// backups instead of the first one.
+    pub allbackups: bool,
     /// The `cookie` line: HTTP session persistence.
     pub cookie: Option<CookieConfig>,
     /// `force-persist` / `ignore-persist` rules, in order.
@@ -1676,6 +1686,7 @@ impl Default for BackendSection {
             balance: BalanceAlgorithm::RoundRobin,
             balance_uri: UriHash::default(),
             balance_set: false,
+            allbackups: false,
             cookie: None,
             persist_rules: Vec::new(),
             contimeout: None,

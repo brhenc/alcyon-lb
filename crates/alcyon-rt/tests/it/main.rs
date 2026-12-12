@@ -737,6 +737,7 @@ mod cli_del_backend;
 mod cli_add_backend;
 mod cli_add_server;
 mod tcp_info_fetches;
+mod option_allbackups;
 mod t653_dolog_followups;
 mod tcp_response_first_eval;
 mod tcp_response_forward_first;
