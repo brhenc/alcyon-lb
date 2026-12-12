@@ -47,6 +47,7 @@ mod tcp_keepalive;
 mod access_log;
 mod access_log_states;
 mod h2_log_errors;
+mod acl_backslash_expr;
 mod acl_bin_patterns;
 mod acl_conditions;
 mod acl_match_type;

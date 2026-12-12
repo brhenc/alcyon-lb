@@ -216,11 +216,12 @@ pub(crate) fn args_end(tokens: &[Token], start: usize) -> Option<usize> {
 
 
 /// One config word, as the sample-expression parser will split it back out of the joined
-/// text: quoted, with `\\` and `\"` escaped, when it holds what that parser splits on or
-/// decodes (blanks, quotes, a backslash). The lexer has already applied `parse_line`'s
-/// escapes, so a pattern such as `"a b\r\n"` is these bytes and must stay one word.
+/// text: quoted, with `\\` and `\"` escaped, when it holds blanks. The lexer has already
+/// applied `parse_line`'s escapes, so a pattern such as `"a b\r\n"` is these bytes and
+/// must stay one word. A word holding a backslash (a converter argument such as
+/// `regsub(:\d+$,,)`) is left as it is: the parser reads it back verbatim.
 pub(super) fn expr_word(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+    if !text.is_empty() && !text.chars().any(|c| c.is_whitespace()) {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 2);
