@@ -57,6 +57,9 @@ struct Cell {
     status: AtomicU8,
     actconn: AtomicU32,
     rate: RateCtr,
+    /// Set by `purge server` on a server with active streams: it accepts no new requests and
+    /// is deleted once its active stream count drops to zero (`hk::PURGE`).
+    to_purge: std::sync::atomic::AtomicBool,
 }
 
 /// Shared runtime state of one server added after startup (`idx >= base.len()`).
@@ -1713,6 +1716,22 @@ impl<'a> ServerSet<'a> {
     pub fn actconn_dec(&self, i: usize) {
         if let Some(a) = self.actconn_cell(i) {
             a.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether slot `i` is flagged for purge (`purge server` on an active server).
+    #[inline]
+    #[must_use]
+    pub fn to_purge(&self, i: usize) -> bool {
+        self.cell(i).is_some_and(|c| c.to_purge.load(Ordering::Acquire))
+    }
+
+    /// Flags slot `i` for purge: it accepts no new requests and is deleted once its active
+    /// stream count drops to zero.
+    #[inline]
+    pub fn set_to_purge(&self, i: usize, on: bool) {
+        if let Some(c) = self.cell(i) {
+            c.to_purge.store(on, Ordering::Release);
         }
     }
 

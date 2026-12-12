@@ -42,6 +42,7 @@ const CMDLINE_TOO_BIG: &[u8] = b"The command line is too big for the buffer size
 
 /// Runtime context passed to CLI applet command handlers.
 /// Queued check/agent scheduler lifecycle changes requested during CLI execution on worker 0.
+#[derive(Debug)]
 pub enum PendingCheckOp {
     SpawnCheck(usize),
     SpawnAgent(usize),
@@ -208,6 +209,21 @@ enum Pending {
         published: Arc<Gather<u64>>,
         guard: RetireGuard,
         notice: String,
+    },
+    /// `purge all servers <bk>`: the same retire flow as `del server` for the first idle
+    /// server; the remaining idle servers are deleted by the housekeeping task once the first
+    /// is gone, and the counts are answered after the first is deleted.
+    PurgeAll {
+        counts: Arc<Gather<u64>>,
+        published: Option<Arc<Gather<u64>>>,
+        be: usize,
+        srv: usize,
+        prev: u8,
+        guard: RetireGuard,
+        removed: u64,
+        scheduled: u64,
+        skipped: u64,
+        remaining: Vec<usize>,
     },
     /// T637 S6a, `del backend`: every worker's count of the backend's streams and queued
     /// requests, asked after the backend went retiring; then, with none held, every worker's
@@ -1015,6 +1031,12 @@ impl CliApplet {
             self.handle_del_backend(cmd["del backend".len()..].trim(), ctx);
         } else if cmd == "del server" || cmd.starts_with("del server ") {
             self.handle_del_server(cmd["del server".len()..].trim(), ctx);
+        } else if cmd == "purge server" || cmd.starts_with("purge server ") {
+            self.handle_purge_server(cmd["purge server".len()..].trim(), ctx);
+        } else if cmd == "purge all servers" || cmd.starts_with("purge all servers ") {
+            self.handle_purge_all_servers(cmd["purge all servers".len()..].trim(), ctx);
+        } else if cmd == "purge backend" || cmd.starts_with("purge backend ") {
+            self.handle_purge_backend(cmd["purge backend".len()..].trim(), ctx);
         } else if let Some(target) = cmd.strip_prefix("unpublish backend") {
             self.handle_be_publish(target.trim(), false, ctx);
         } else if let Some(target) = cmd.strip_prefix("publish backend") {
@@ -1453,7 +1475,7 @@ impl CliApplet {
             return;
         };
         // `be_check_for_deletion`: the same refusals the `wait be-removable` condition runs.
-        if let Some(msg) = self.be_check_for_deletion(px) {
+        if let Some(msg) = self.be_check_for_deletion(px, false) {
             self.finish_msg(msg);
             return;
         }
@@ -1684,9 +1706,165 @@ impl CliApplet {
         None
     }
 
+    /// `purge server <bk>/<srv>` (`cli_parse_purge_server`, `src/server.c`): the same refusals
+    /// as `del server`, but the server is put into maintenance first (`SRV_ADMF_MAINT`) and,
+    /// when it still has active or queued streams, flagged for purge and answered with
+    /// `Server scheduled for purge.` instead of the delete.
+    fn handle_purge_server(&mut self, target: &str, ctx: &mut AppletContext) {
+        let target = target.split_whitespace().next().unwrap_or("");
+        let Some((be_name, sv_name)) = target.split_once('/').filter(|(_, s)| !s.is_empty()) else {
+            self.finish_err("Require 'backend/server'.");
+            return;
+        };
+        let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("purge server {target}")));
+            return;
+        };
+        let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        let Some(srv) = px.srv_set().find(sv_name) else {
+            self.finish_err("No such server.");
+            return;
+        };
+        if srv.name_refd() || srv.non_purgeable() {
+            self.finish_msg("This server cannot be removed at runtime due to other configuration elements pointing to it.");
+            return;
+        }
+        let raw = srv.raw_status().unwrap_or(0);
+        if !px.server_cmaint(srv.index()) && !srv.rmaint() && ServerStatus::from(raw) != ServerStatus::Maint {
+            // `srv_adm_set_maint`: the door is closed, the server goes maintenance.
+            crate::track::apply_admin(ctx.proxies, ctx.checks, be, srv.index(), ServerStatus::Maint, crate::srvlog::Cause::Cli);
+        }
+        let in_use = px.srv_set().actconn_at(srv.index()) > 0 || crate::proxy::queued_on(be, srv.index()) > 0;
+        if in_use {
+            // `srv_purge_task`: flagged for purge; the housekeeping task deletes it once the
+            // active stream count drops to zero.
+            let _ = px.srv_set().set_to_purge(srv.index(), true);
+            self.finish_msg("Server scheduled for purge.");
+            return;
+        }
+        // Idle: the same delete as `del server`.
+        let raw = srv.raw_status().unwrap_or(0);
+        let prev = srv.swap_status(crate::check::RETIRING).unwrap_or(raw);
+        guard.arm(ctx.proxies.arc(), be, Some(srv.index()), prev);
+        let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
+            be,
+            srv: Some(srv.index()),
+            gather: std::sync::Arc::clone(&counts),
+        });
+        self.pending = Some(Pending::Retire { counts, published: None, be, srv: srv.index(), prev, guard });
+    }
+
+    /// `purge all servers <bk>` (`cli_parse_purge_all_servers`, `src/server.c`): every purgeable
+    /// server in the backend is put into maintenance and either deleted now (idle) or flagged
+    /// for purge (in use); the answer is the counts.
+    fn handle_purge_all_servers(&mut self, args: &str, ctx: &mut AppletContext) {
+        let mut words = args.split_whitespace();
+        let be_name = words.next().unwrap_or("");
+        if words.next().is_some() {
+            self.finish_err("A backend name is expected.");
+            return;
+        }
+        if be_name.is_empty() {
+            self.finish_err("A backend name is expected.");
+            return;
+        }
+        let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("purge all servers {be_name}")));
+            return;
+        };
+        let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        let mut removed = 0u64;
+        let mut scheduled = 0u64;
+        let mut skipped = 0u64;
+        let mut idle_to_delete: Vec<usize> = Vec::new();
+        for srv in px.srv_set().live() {
+            if srv.name_refd() || srv.non_purgeable() {
+                skipped += 1;
+                continue;
+            }
+            let raw = srv.raw_status().unwrap_or(0);
+            if !px.server_cmaint(srv.index()) && !srv.rmaint() && ServerStatus::from(raw) != ServerStatus::Maint {
+                crate::track::apply_admin(ctx.proxies, ctx.checks, be, srv.index(), ServerStatus::Maint, crate::srvlog::Cause::Cli);
+            }
+            let in_use = px.srv_set().actconn_at(srv.index()) > 0 || crate::proxy::queued_on(be, srv.index()) > 0;
+            if in_use {
+                let _ = px.srv_set().set_to_purge(srv.index(), true);
+                scheduled += 1;
+            } else {
+                removed += 1;
+                idle_to_delete.push(srv.index());
+            }
+        }
+        // Delete the idle servers: the same retire flow as `del server`, one at a time.
+        if let Some(&first) = idle_to_delete.first() {
+            let srv = px.srv_set().at(first).expect("the idle server is still there");
+            let raw = srv.raw_status().unwrap_or(0);
+            let prev = srv.swap_status(crate::check::RETIRING).unwrap_or(raw);
+            guard.arm(ctx.proxies.arc(), be, Some(first), prev);
+            let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+            ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
+                be,
+                srv: Some(first),
+                gather: std::sync::Arc::clone(&counts),
+            });
+            // The remaining idle servers are deleted by the housekeeping task once the first
+            // is gone; the reply is sent once the first is deleted.
+            self.pending = Some(Pending::PurgeAll {
+                counts,
+                published: None,
+                be,
+                srv: first,
+                prev,
+                guard,
+                removed,
+                scheduled,
+                skipped,
+                remaining: idle_to_delete[1..].to_vec(),
+            });
+            return;
+        }
+        self.finish_msg(&format!("Servers backend iteration performed: {removed} removed, {scheduled} scheduled, {skipped} skipped."));
+    }
+
+    /// `purge backend <bk>` (`cli_parse_purge_backend`, `src/proxy.c`): the same checks as
+    /// `del backend`, plus the requirement that every server is flagged for purge.
+    fn handle_purge_backend(&mut self, args: &str, ctx: &mut AppletContext) {
+        let mut words = args.split_whitespace();
+        let name = words.next().unwrap_or("");
+        if words.next().is_some() {
+            self.finish_msg("Usage: purge backend <name>.");
+            return;
+        }
+        let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("purge backend {name}")));
+            return;
+        };
+        let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == name) else {
+            self.finish_err("No such backend.");
+            return;
+        };
+        if let Some(msg) = self.be_check_for_deletion(px, true) {
+            self.finish_msg(msg);
+            return;
+        }
+        // All servers are flagged for purge: the backend goes retiring.
+        px.unpublished.transition(crate::engine::SharedFlag::UNPUBLISHED, crate::engine::SharedFlag::RETIRING);
+        guard.arm(ctx.proxies.arc(), be, None, crate::engine::SharedFlag::UNPUBLISHED);
+        let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+        ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire { be, srv: None, gather: Arc::clone(&counts) });
+        self.pending = Some(Pending::DelBackend { counts, published: None, be, guard });
+    }
+
     /// `be_check_for_deletion` (`src/proxy.c`): the checks a backend must pass to be deleted,
     /// in order. Returns the refusal message, or `None` if the backend is removable.
-    fn be_check_for_deletion(&self, px: &crate::engine::Proxy) -> Option<&'static str> {
+    fn be_check_for_deletion(&self, px: &crate::engine::Proxy, purge: bool) -> Option<&'static str> {
         if px.has_frontend {
             Some("Cannot delete a listen section.")
         } else if px.stick_table.is_some() {
@@ -1696,7 +1874,16 @@ impl CliApplet {
         } else if px.unpublished.state() != crate::engine::SharedFlag::UNPUBLISHED {
             Some("Backend must be unpublished prior to its deletion.")
         } else if px.srv_set().live().next().is_some() {
-            Some("Only a backend without server can be deleted.")
+            if purge {
+                for srv in px.srv_set().live() {
+                    if !px.srv_set().to_purge(srv.index()) {
+                        return Some("At least one server not flagged for purge.");
+                    }
+                }
+                None
+            } else {
+                Some("Only a backend without server can be deleted.")
+            }
         } else {
             None
         }
@@ -1843,7 +2030,7 @@ impl CliApplet {
             WaitCondition::SrvUnknown { be, sv } => self.srv_unknown_check(ctx, be, sv),
             WaitCondition::BeRemovable { be } => match ctx.proxies.iter().find(|p| p.has_backend && p.name == *be) {
                 None => WaitResult::Fail("No such backend."),
-                Some(px) => match self.be_check_for_deletion(px) {
+                Some(px) => match self.be_check_for_deletion(px, false) {
                     Some(msg) => WaitResult::Fail(msg),
                     None => WaitResult::Done,
                 },
@@ -3270,6 +3457,94 @@ impl CliApplet {
                     self.out_buf.extend_from_slice(line.as_bytes());
                 }
                 self.finish_msg("");
+                true
+            }
+            Pending::PurgeAll { counts, published, be, srv, prev, mut guard, removed, scheduled, skipped, remaining } => {
+                if let Some(published) = published {
+                    if published.take().is_none() {
+                        self.pending = Some(Pending::PurgeAll { counts, published: Some(published), be, srv, prev, guard, removed, scheduled, skipped, remaining });
+                        return false;
+                    }
+                    guard.disarm();
+                    self.finish_msg(&format!("Servers backend iteration performed: {removed} removed, {scheduled} scheduled, {skipped} skipped."));
+                    return true;
+                }
+                let Some(held) = counts.take() else {
+                    self.pending = Some(Pending::PurgeAll { counts, published: None, be, srv, prev, guard, removed, scheduled, skipped, remaining });
+                    return false;
+                };
+                let held: u64 = held.iter().sum();
+                if held == 0 {
+                    if let Some(ci) = ctx.check_index.remove(be, srv, ctx.checks) {
+                        if let Some(c) = ctx.checks.get_mut(ci) {
+                            c.enabled = false;
+                            c.last_status_code = "RETIRED";
+                        }
+                        if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                            ops.push(PendingCheckOp::RetireCheck(ci));
+                        }
+                    } else {
+                        for (ci, c) in ctx.checks.iter_mut().enumerate() {
+                            if c.proxy() == be && c.server() == srv {
+                                c.enabled = false;
+                                c.last_status_code = "RETIRED";
+                                if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                                    ops.push(PendingCheckOp::RetireCheck(ci));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ai) = ctx.agent_index.remove(be, srv, ctx.agent_checks) {
+                        if let Some(a) = ctx.agent_checks.get_mut(ai) {
+                            a.enabled = false;
+                            a.last_status_code = "RETIRED";
+                        }
+                        if let Some(ops) = ctx.pending_check_ops.as_deref_mut() {
+                            ops.push(PendingCheckOp::RetireAgent(ai));
+                        }
+                    }
+                    let mut next_px = ctx.proxies[be].clone();
+                    if let Some(g) = next_px.ids.srv.server_guid(srv) {
+                        ctx.proxies
+                            .table()
+                            .guids()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(g);
+                    }
+                    next_px.srv_set_mut().remove(srv);
+                    let next = Arc::new(ctx.proxies.table().replace(be, next_px));
+                    // The context moves to the new table: the remaining servers are deleted
+                    // from it, and the test/worker sees the same state the workers will.
+                    *ctx.proxies = crate::engine::Proxies::from_table(Arc::clone(&next));
+                    let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+                    // The remaining idle servers are deleted one at a time, each with the same
+                    // retire flow; the reply is sent once the last one is gone.
+                    if remaining.is_empty() {
+                        self.pending = Some(Pending::PurgeAll { counts, published: Some(published), be, srv, prev, guard, removed, scheduled, skipped, remaining });
+                        return false;
+                    }
+                    let next_srv = remaining[0];
+                    let next_remaining = remaining[1..].to_vec();
+                    // The server is gone from the table; the remaining servers are in the same
+                    // backend, so their indices are still valid in the published table.
+                    let srv_now = ctx.proxies[be].srv_set().at(next_srv).expect("the remaining server is still there");
+                    let raw = srv_now.raw_status().unwrap_or(0);
+                    let prev = srv_now.swap_status(crate::check::RETIRING).unwrap_or(raw);
+                    guard.arm(ctx.proxies.arc(), be, Some(next_srv), prev);
+                    let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+                    ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
+                        be,
+                        srv: Some(next_srv),
+                        gather: std::sync::Arc::clone(&counts),
+                    });
+                    self.pending = Some(Pending::PurgeAll { counts, published: None, be, srv: next_srv, prev, guard, removed, scheduled, skipped, remaining: next_remaining });
+                    return false;
+                }
+                let s = ctx.proxies[be].srv_set().at(srv).expect("the server waited for is still there");
+                s.store_status(prev);
+                guard.disarm();
+                self.finish_msg("Server still has connections attached to it, cannot remove it.");
                 true
             }
             Pending::Retire { counts, published, be, srv, prev, mut guard } => {
@@ -5027,6 +5302,376 @@ mod rv_d_tests {
         assert!(matches!(applet.wait_check(&ctx, &WaitCondition::BeRemovable { be: "be".into() }), WaitResult::Fail(_)));
         ctx.proxies[1].unpublished.transition(crate::engine::SharedFlag::PUBLISHED, crate::engine::SharedFlag::UNPUBLISHED);
         assert_eq!(applet.wait_check(&ctx, &WaitCondition::BeRemovable { be: "empty".into() }), WaitResult::Done);
+    }
+
+    /// `purge server` on a server named by a sample fetch refuses it, like `del server`.
+    #[test]
+    fn purge_server_refuses_a_name_refd_server() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let mut vec = proxies.into_vec();
+        vec[0].srv_set_mut().mark_name_refd(0);
+        let mut proxies = crate::engine::Proxies::new(vec);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_server("be/s1", &mut ctx);
+        assert!(applet.pending.is_none(), "refused in place");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "This server cannot be removed at runtime due to other configuration elements pointing to it.\n\n");
+    }
+
+    /// `purge server` on a server with active streams answers `Server scheduled for purge.`
+    /// immediately and flags it for purge, without deleting it.
+    #[test]
+    fn purge_server_schedules_an_active_server() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        ctx.proxies[0].srv_set().actconn_inc(0);
+        applet.handle_purge_server("be/s1", &mut ctx);
+        assert!(applet.pending.is_none(), "answered in place");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Server scheduled for purge.\n\n");
+        assert!(ctx.proxies[0].srv_set().to_purge(0), "the server is flagged for purge");
+        assert_eq!(ctx.proxies[0].srv_set().at(0).expect("s1").raw_status(), Some(crate::check::ServerStatus::Maint as u8), "the door is closed");
+    }
+
+    /// `purge server` parks on the change guard, like `del server`.
+    #[test]
+    fn purge_server_waits_for_the_change_guard() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        let held = RetireGuard::try_acquire().expect("acquire");
+        applet.handle_purge_server("be/s1", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::Wait(c)) if c == "purge server be/s1"));
+        drop(held);
+    }
+
+    /// `purge all servers` answers the counts of the purge it performed.
+    #[test]
+    fn purge_all_servers_counts_and_parks_on_the_guard() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n  server s2 127.0.0.1:81\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        // s2 is in use: it is flagged for purge and counted as scheduled.
+        ctx.proxies[0].srv_set().actconn_inc(1);
+        // Extra words are refused.
+        applet.handle_purge_all_servers("be s1", &mut ctx);
+        assert!(applet.pending.is_none());
+        assert!(std::str::from_utf8(&applet.out_buf).expect("utf8").ends_with("A backend name is expected.\n\n"));
+        applet.out_buf.clear();
+        // Extra words are refused.
+        applet.handle_purge_all_servers("", &mut ctx);
+        assert!(std::str::from_utf8(&applet.out_buf).expect("utf8").ends_with("A backend name is expected.\n\n"));
+        applet.out_buf.clear();
+        // Guard held: the whole purge parks.
+        let held = RetireGuard::try_acquire().expect("acquire");
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::Wait(c)) if c == "purge all servers be"));
+        drop(held);
+        // No guard: the first idle server is retired and the reply is parked on the count.
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { removed, scheduled, skipped, .. }) if *removed == 1 && *scheduled == 1 && *skipped == 0));
+        assert!(ctx.proxies[0].srv_set().to_purge(1), "the in-use server is flagged for purge");
+        let mut gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table = Some((t, g)); }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 1 removed, 1 scheduled, 0 skipped.\n\n");
+        assert!(!change_state().busy);
+    }
+
+    /// `purge all servers` skips a name-refd server and counts it as skipped.
+    #[test]
+    fn purge_all_servers_skips_a_name_refd_server() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n  server s2 127.0.0.1:81\n").expect("parse");
+        let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let mut vec = proxies.into_vec();
+        vec[0].srv_set_mut().mark_name_refd(1);
+        let mut proxies = crate::engine::Proxies::new(vec);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { removed, scheduled, skipped, .. }) if *removed == 1 && *scheduled == 0 && *skipped == 1));
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table = Some((t, g)); }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 1 removed, 0 scheduled, 1 skipped.\n\n");
+        assert!(!change_state().busy);
+    }
+
+    /// `purge all servers` waits for the retire gather before it does anything.
+    #[test]
+    fn purge_all_servers_waits_for_the_gather() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the gather is not ready yet");
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { .. })), "still purge-all");
+    }
+
+    /// `purge all servers` deletes the remaining idle servers one at a time, and removes the
+    /// GUID of the first one from the tree.
+    #[test]
+    fn purge_all_servers_deletes_the_remaining_servers_one_at_a_time() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 guid g_s1\n  server s2 127.0.0.1:81\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        assert!(proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_s1"), "the GUID is registered");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { removed, scheduled, skipped, .. }) if *removed == 2 && *scheduled == 0 && *skipped == 0));
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the first server is deleted, the second is armed");
+        let mut table = None;
+        let mut second_gather = None;
+        for m in mailboxes.take(0) {
+            match m {
+                crate::mailbox::Msg::Retire { gather, .. } => second_gather = Some(gather),
+                crate::mailbox::Msg::Table(t, g) => table = Some((t, g)),
+                _ => {}
+            }
+        }
+        let second_gather = second_gather.expect("no Retire for the second server");
+        second_gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table2 = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table2 = Some((t, g)); }
+        }
+        let (t, g) = table2.or(table).expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 2 removed, 0 scheduled, 0 skipped.\n\n");
+        drop(ctx);
+        assert!(!proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_s1"), "the GUID is gone");
+        assert!(t[0].srv_set().live().next().is_none(), "both servers are gone");
+    }
+
+    /// `purge all servers` reports a remaining server that still has connections attached.
+    #[test]
+    fn purge_all_servers_reports_a_remaining_server_with_connections() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n  server s2 127.0.0.1:81\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the first server is deleted, the second is armed");
+        let mut second_gather = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather, .. } = m { second_gather = Some(gather); }
+        }
+        let second_gather = second_gather.expect("no Retire for the second server");
+        second_gather.reply(0, 1);
+        let p = applet.pending.take().expect("counting");
+        assert!(applet.resume_pending(p, &mut ctx), "the remaining server is still attached");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Server still has connections attached to it, cannot remove it.\n\n");
+        assert_eq!(proxies[0].srv_set().live().count(), 1, "the second server is still there");
+    }
+
+    /// `purge backend` with extra words is refused with a usage line.
+    #[test]
+    fn purge_backend_refuses_extra_words() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_backend("be x", &mut ctx);
+        assert!(applet.pending.is_none());
+        assert!(std::str::from_utf8(&applet.out_buf).expect("utf8").ends_with("Usage: purge backend <name>.\n\n"));
+    }
+
+    /// `purge backend` parks on the change guard when it is held.
+    #[test]
+    fn purge_backend_parks_on_the_change_guard() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        proxies[0].unpublished.set(true);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        let held = RetireGuard::try_acquire().expect("acquire");
+        applet.handle_purge_backend("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::Wait(c)) if c == "purge backend be"));
+        drop(held);
+        applet.handle_purge_backend("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::DelBackend { .. })));
+    }
+
+    /// `purge backend` refuses a backend with a server not flagged for purge.
+    #[test]
+    fn purge_backend_refuses_a_server_not_flagged_for_purge() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        proxies[0].unpublished.set(true);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        applet.handle_purge_backend("be", &mut ctx);
+        assert!(std::str::from_utf8(&applet.out_buf).expect("utf8").ends_with("At least one server not flagged for purge.\n\n"));
+        assert!(applet.pending.is_none());
+        // Flag the server: the purge goes through.
+        ctx.proxies[0].srv_set().set_to_purge(0, true);
+        applet.handle_purge_backend("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::DelBackend { .. })));
+    }
+
+    /// `purge all servers` retires the check of the first idle server, through the
+    /// `Pending::PurgeAll` resume arm.
+    #[test]
+    fn purge_all_servers_retires_the_check_of_the_first_idle_server() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 check inter 1s\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        // A check state for the first server, registered in the index.
+        let mut checks = Vec::new();
+        let mut check_index = crate::track::CheckIndex::default();
+        let check = crate::check::ServerCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), crate::check::ServerCheckConfig::default(), Tick::ETERNITY);
+        let idx = check_index.alloc_slot(&mut checks, check);
+        ctx.checks = &mut checks;
+        ctx.check_index = &mut check_index;
+        assert_eq!(idx, 0);
+        // An agent check for the same server, registered in the agent index.
+        let mut agent_checks = Vec::new();
+        let mut agent_index = crate::track::CheckIndex::default();
+        let agent = crate::agent_check::AgentCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), alcyon_config::ast::AgentCheckConfig { enabled: true, ..Default::default() }, Tick::ETERNITY);
+        let aidx = agent_index.alloc_slot(&mut agent_checks, agent);
+        ctx.agent_checks = &mut agent_checks;
+        ctx.agent_index = &mut agent_index;
+        assert_eq!(aidx, 0);
+        let mut ops = Vec::new();
+        ctx.pending_check_ops = Some(&mut ops);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        assert!(matches!(&applet.pending, Some(Pending::PurgeAll { removed, scheduled, skipped, .. }) if *removed == 1 && *scheduled == 0 && *skipped == 0));
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table = Some((t, g)); }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 1 removed, 0 scheduled, 0 skipped.\n\n");
+        assert!(!checks[0].enabled, "the check is retired");
+        assert_eq!(checks[0].last_status_code, "RETIRED");
+        assert!(!agent_checks[0].enabled, "the agent check is retired");
+        assert_eq!(agent_checks[0].last_status_code, "RETIRED");
+        assert!(agent_index.get(0, 0, &agent_checks).is_none(), "the agent check is out of the index");
+        assert!(matches!(&ops[..], [PendingCheckOp::RetireCheck(0), PendingCheckOp::RetireAgent(0)]), "the ops are RetireCheck and RetireAgent, got {ops:?}");
+    }
+
+    /// `purge all servers` retires a check the index misses, by scanning the checks.
+    #[test]
+    fn purge_all_servers_retires_a_check_the_index_misses() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 check inter 1s\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mailboxes = crate::mailbox::Mailboxes::new(1).expect("eventfd");
+        let mut applet = CliApplet::new(a, Tick::ETERNITY);
+        let mut ctx = test_ctx(&mut proxies, &mailboxes);
+        let mut checks = Vec::new();
+        checks.push(crate::check::ServerCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), crate::check::ServerCheckConfig::default(), Tick::ETERNITY));
+        ctx.checks = &mut checks;
+        let mut ops = Vec::new();
+        ctx.pending_check_ops = Some(&mut ops);
+        applet.handle_purge_all_servers("be", &mut ctx);
+        let Some(crate::mailbox::Msg::Retire { gather, .. }) = mailboxes.take(0).into_iter().next() else { panic!("no Retire") };
+        gather.reply(0, 0);
+        let p = applet.pending.take().expect("counting");
+        assert!(!applet.resume_pending(p, &mut ctx), "the table is out");
+        let mut table = None;
+        for m in mailboxes.take(0) {
+            if let crate::mailbox::Msg::Table(t, g) = m { table = Some((t, g)); }
+        }
+        let (t, g) = table.expect("no table publish");
+        let p = applet.pending.take().expect("publishing");
+        assert!(!applet.resume_pending(p, &mut ctx), "a worker still reads the old table");
+        g.reply(0, t.epoch());
+        let p = applet.pending.take().expect("publishing");
+        assert!(applet.resume_pending(p, &mut ctx));
+        assert!(!checks[0].enabled, "the check is retired");
+        assert!(matches!(&ops[..], [PendingCheckOp::RetireCheck(0)]), "the op is RetireCheck, got {ops:?}");
     }
 
     #[test]

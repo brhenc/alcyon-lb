@@ -47,6 +47,8 @@ get weight <bk>/<srv>                   : report a server's current weight
 set weight <bk>/<srv>  (DEPRECATED)     : change a server's weight (use 'set server' instead)
 add server <bk>/<srv>                   : create a new server
 del server <bk>/<srv>                   : remove a server
+purge server <bk>/<srv>                 : remove a server (or schedule it for purge)
+purge all servers <bk>                  : remove all servers of a backend
 show sess [help|<id>|all] [opts...]     : report the list of current streams or dump this exact stream
 shutdown session [id]                   : kill a specific session
 shutdown sessions server <bk>/<srv>     : kill sessions on a server
@@ -78,6 +80,7 @@ wait {-h|<delay_ms>} cond [args...]     : wait the specified delay or condition 
 show resolvers [id]                     : dumps counters from all resolvers section and associated name servers
 add backend <backend>                   : add a new backend
 del backend <backend>                   : delete a backend
+purge backend <backend>                 : delete a backend once its servers are all flagged for purge
 disable frontend <frontend>             : temporarily disable specific frontend
 enable frontend <frontend>              : re-enable specific frontend
 publish backend <backend>               : mark backend as ready for traffic
