@@ -2608,7 +2608,13 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     let addr_tok = tok(args[1]);
     // `add server` does not enforce the address family (HAProxy resolves it lazily); the udp
     // transport is rejected by the CLI handler, which knows the backend's mode.
-    let (addr, is_quic, fqdn, port_ofst, _family, _is_udp, _unix) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    let (addr, is_quic, fqdn, port_ofst, _family, _is_udp, unix) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    // A UNIX socket path reaches the connect side only through the configuration load (the
+    // set's `server_unix`); refuse it here rather than register a server that would connect
+    // to its placeholder address.
+    if unix.is_some() {
+        return Err("UNIX socket address is not supported on a dynamic server in Alcyon.".to_string());
+    }
     if is_quic {
         return Err("QUIC not supported for backend servers".to_string());
     }
