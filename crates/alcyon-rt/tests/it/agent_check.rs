@@ -325,10 +325,7 @@ backend be1
 #[test]
 fn agent_check_error_and_timeout() {
     // 1. Closed agent port -> L4CON, server remains UP (op_state = 2).
-    let closed_port = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let closed_port = common::reserve_addr().port();
     let srv_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let srv_port = srv_listener.local_addr().unwrap().port();
 
@@ -394,11 +391,9 @@ fn agent_up_does_not_override_a_failing_health_check() {
             let _ = s.write_all(b"up\n");
         }
     });
-    // The server port is closed: the regular `check` fails (L4CON).
-    let srv_port = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // The server port is closed: the regular `check` fails (L4CON). A reserved port nobody
+    // listens on, not one bound and dropped, which another test could be handed meanwhile.
+    let srv_port = common::reserve_addr().port();
     let cfg = format!(
         "global
     stats socket @SOCK@ level admin

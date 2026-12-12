@@ -86,12 +86,10 @@ fn handle_origin(mut c: TcpStream, name: &'static str) {
     let _ = c.shutdown(std::net::Shutdown::Both);
 }
 
-/// A port nothing listens on (bind, capture, close): the health check's connect fails.
+/// A port nothing listens on: the health check's connect fails. Reserved, not bound and
+/// dropped, which would put it back in the ephemeral range for other tests to be given.
 fn closed_port() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = l.local_addr().expect("addr");
-    drop(l);
-    format!("127.0.0.1:{}", addr.port())
+    common::reserve_addr().to_string()
 }
 
 /// Starts the proxy (the oracle when `T281_ORACLE` is set) with `cfg`, `{fe}` replaced by the
