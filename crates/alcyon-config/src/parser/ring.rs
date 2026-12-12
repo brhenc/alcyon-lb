@@ -192,20 +192,15 @@ pub(crate) fn parse_log_forward_directive(
             let Some(addr) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
                 return Err(err(kw, "<bind> expects <addr:port> as argument."));
             };
-            // A comma list or a `<port>-<end>` range makes several listeners; a
-            // `log-forward` takes one address (Alcyon keeps the single one). A unix path
-            // may carry `:` or `-` in its name and stays a single address.
+            // A UNIX path may carry `:` or `-` in its name and stays a single address,
+            // handled here with its `mode`; every other address goes through the standard
+            // bind parser, which expands a comma list and a `<port>-<end>` range into one
+            // listener per address and per port.
             let expanded = expand_vars(addr.text.as_str());
             let is_unix = expanded.starts_with("unix@") || expanded.starts_with('/');
-            let ranged = !is_unix && expanded.rsplit_once(':').is_some_and(|(_, p)| p.contains('-'));
-            if expanded.contains(',') || ranged {
-                return Err(err(addr, format!(
-                    "'bind {}' in section 'log-forward' : address lists and port ranges are not implemented in Alcyon here.",
-                    addr.text
-                )));
-            }
             let unix = addr.text.strip_prefix("unix@").or_else(|| addr.text.starts_with('/').then_some(addr.text.as_str()));
-            if let Some(path) = unix {
+            if is_unix && unix.is_some() {
+                let path = unix.expect("is_unix");
                 let mut mode = None;
                 let mut i = 2;
                 while i < tokens.len() {
@@ -220,12 +215,19 @@ pub(crate) fn parse_log_forward_directive(
                 lf.binds.push(LogForwardBind::Unix { path: path.to_string(), mode });
             } else {
                 let binds = super::proxy::parse_bind(tokens, kw, "log-forward", "")?;
-                // Refused above: no comma, no range, so the line is one listener.
-                let bind = binds.into_iter().next().expect("one listener: lists and ranges are refused");
-                if bind.quic {
-                    return Err(err(addr, "QUIC is not supported in a log-forward section"));
+                for bind in binds {
+                    if bind.quic {
+                        return Err(err(addr, "QUIC is not supported in a log-forward section"));
+                    }
+                    if bind.unix.is_some() {
+                        // UNIX address lists are not implemented in Alcyon here.
+                        return Err(err(addr, format!(
+                            "'bind {}' in section 'log-forward' : UNIX address lists are not implemented in Alcyon here.",
+                            addr.text
+                        )));
+                    }
+                    lf.binds.push(LogForwardBind::Tcp(bind));
                 }
-                lf.binds.push(LogForwardBind::Tcp(bind));
             }
         }
         "dgram-bind" => {
