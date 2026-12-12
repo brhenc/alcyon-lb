@@ -1234,6 +1234,7 @@ fn server_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x50
 }
 
 /// The certificate the client presented, as DER and parsed (`ssl_c_*`).
+/// The certificate the peer (the client) presented, as DER and parsed (`ssl_c_*`).
 fn client_cert<'a>(ctx: &SampleContext<'a>) -> Option<(&'a [u8], alcyon_tls::x509::Cert<'a>)> {
     let der = ctx.ssl_fc().client_cert?;
     Some((der, alcyon_tls::x509::Cert::parse(der)?))
@@ -4601,6 +4602,55 @@ impl Registry {
             name: "ssl_f_key_alg",
             out_type: SampleType::Str,
             func: |ctx, _args| local_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::key_alg_name(c.key_oid).to_string())),
+        });
+        // T398: `ssl_c_*`, the certificate the client presented (`SSL_get_peer_certificate`):
+        // `SslFacts::client_cert`, derived zero-copy from the resolver's answer to the
+        // ClientHello. No sample when the client presented no certificate.
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_der",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| client_cert(ctx).map(|(der, _)| Sample::Bin(der.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_sha1",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| client_cert(ctx).map(|(der, _)| Sample::Bin(sha1_digest(der).to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_serial",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| client_cert(ctx).map(|(_, c)| Sample::Bin(c.serial.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_version",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| client_cert(ctx).map(|(_, c)| Sample::Sint(i64::from(c.version) + 1)),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_notafter",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let (_, c) = client_cert(ctx)?;
+                alcyon_tls::x509::time_text(c.not_after).map(|t| Sample::Str(String::from_utf8_lossy(t).into_owned()))
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_notbefore",
+            out_type: SampleType::Str,
+            func: |ctx, _args| {
+                let (_, c) = client_cert(ctx)?;
+                alcyon_tls::x509::time_text(c.not_before).map(|t| Sample::Str(String::from_utf8_lossy(t).into_owned()))
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_sig_alg",
+            out_type: SampleType::Str,
+            func: |ctx, _args| client_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::sig_alg_name(c.sig_oid).to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_key_alg",
+            out_type: SampleType::Str,
+            func: |ctx, _args| client_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::key_alg_name(c.key_oid).to_string())),
         });
         self.register_fetch(FetchDesc {
             name: "ssl_f_s_dn",
