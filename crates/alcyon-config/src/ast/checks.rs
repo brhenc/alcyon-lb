@@ -75,6 +75,10 @@ pub enum HttpCheckAction {
     UnsetVar {
         var_name: String,
     },
+    SetVarFmt {
+        var_name: String,
+        fmt: String,
+    },
 }
 
 /// A header name or value pattern of `http-check expect hdr` / `fhdr`.
@@ -309,6 +313,10 @@ pub enum ResolvedHttpStep {
     },
     UnsetVar {
         var_name: String,
+    },
+    SetVarFmt {
+        var_name: String,
+        fmt: String,
     },
 }
 

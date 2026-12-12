@@ -137,6 +137,7 @@ fn verdict(backend_lines: &str, port: u16) -> (String, String, Vec<String>) {
     s.write_all(b"show stat\n").expect("write");
     let mut out = String::new();
     s.read_to_string(&mut out).expect("read");
+    drop(s);
     let mut lines = out.lines();
     let header: Vec<&str> = lines.next().expect("header").trim_start_matches("# ").split(',').collect();
     let row: Vec<&str> = lines

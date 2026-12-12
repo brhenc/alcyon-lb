@@ -916,6 +916,29 @@ impl HttpSendFormats {
     }
 }
 
+/// The compiled `set-var-fmt` log-formats of one resolved HTTP check, indexed by step
+/// index in `ResolvedHttpCheck::steps` (`None` for a step without one).
+#[derive(Debug, Clone)]
+pub struct SetVarFmtFormats {
+    steps: Vec<Option<LogFormat>>,
+}
+
+impl SetVarFmtFormats {
+    fn for_config(chk: &ResolvedHttpCheck) -> Self {
+        let reg = crate::engine::sample_registry();
+        let compile = |f: &str| LogFormat::compile(f, reg).ok();
+        let steps = chk
+            .steps
+            .iter()
+            .map(|step| match step {
+                ResolvedHttpStep::SetVarFmt { fmt, .. } => compile(fmt),
+                _ => None,
+            })
+            .collect();
+        SetVarFmtFormats { steps }
+    }
+}
+
 /// The compiled `on-success` / `on-error` log-formats of one `tcp-check expect` step.
 #[derive(Debug, Clone)]
 pub struct TcpExpectStepFormats {
@@ -958,6 +981,7 @@ impl TcpExpectMsgFormats {
 pub struct CheckFormats {
     pub http_send: Option<HttpSendFormats>,
     pub tcp_expect: Option<TcpExpectMsgFormats>,
+    pub set_var_fmt: Option<SetVarFmtFormats>,
 }
 
 impl CheckFormats {
@@ -985,10 +1009,12 @@ impl CheckFormats {
             ResolvedCheckConfig::Http(chk) => CheckFormats {
                 http_send: Some(HttpSendFormats::for_config(chk)),
                 tcp_expect: None,
+                set_var_fmt: Some(SetVarFmtFormats::for_config(chk)),
             },
             ResolvedCheckConfig::TcpSteps(steps) => CheckFormats {
                 http_send: None,
                 tcp_expect: Some(TcpExpectMsgFormats::for_config(steps)),
+                set_var_fmt: None,
             },
             _ => return None,
         })
@@ -1147,11 +1173,13 @@ fn render_tcp_check_format<'a>(
     Some(scratch.as_str())
 }
 
-/// Evaluates one `set-var` / `unset-var` step on `vars`; a `set-var` sees `resp` when there is one.
+/// Evaluates one `set-var` / `unset-var` / `set-var-fmt` step on `vars`; a `set-var` /
+/// `set-var-fmt` sees `resp` when there is one.
 fn run_var_step(
     check: &ServerCheckState,
     proxies: &crate::table::Table,
     step: &ResolvedHttpStep,
+    step_idx: usize,
     vars: &mut alcyon_sample::VarStore,
     resp: Option<&HttpResp>,
 ) {
@@ -1166,6 +1194,20 @@ fn run_var_step(
         // An expression that gives no sample leaves the variable as it was.
         if let Some(v) = val {
             alcyon_sample::vars::set_in(vars, var_name, alcyon_sample::vars::In::Owned(v));
+        }
+    } else if let ResolvedHttpStep::SetVarFmt { var_name, .. } = step {
+        let fmt = check
+            .formats
+            .as_ref()
+            .and_then(|f| f.set_var_fmt.as_ref())
+            .and_then(|f| f.steps.get(step_idx))
+            .and_then(|s| s.as_ref());
+        if let Some(fmt) = fmt {
+            let mut scratch = String::new();
+            with_check_ctx(check, px, proxies, vars, resp, |data, ctx| {
+                fmt.render_value_into(&mut scratch, data, reg, ctx);
+            });
+            alcyon_sample::vars::set_in(vars, var_name, alcyon_sample::vars::In::Owned(alcyon_sample::Sample::Str(scratch)));
         }
     } else if let ResolvedHttpStep::UnsetVar { var_name } = step {
         vars.remove(var_name);
@@ -1924,17 +1966,17 @@ fn http_verdict_slice(
         return (verdict, 0, None);
     }
 
-    let group_len = steps.iter().take_while(|s| matches!(s, ResolvedHttpStep::Expect(_) | ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. })).count();
+    let group_len = steps.iter().take_while(|s| matches!(s, ResolvedHttpStep::Expect(_) | ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. } | ResolvedHttpStep::SetVarFmt { .. })).count();
     let group = &steps[..group_len];
     let has_vars = group
         .iter()
-        .any(|s| matches!(s, ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. }));
+        .any(|s| matches!(s, ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. } | ResolvedHttpStep::SetVarFmt { .. }));
 
     let px = &proxies[check.proxy()];
     let reg = crate::engine::sample_registry();
     let mut local_vars = has_vars.then(|| check.run.vars.clone());
 
-    for step in group {
+    for (i, step) in group.iter().enumerate() {
         if let ResolvedHttpStep::Expect(e) = step {
             let vars_ref = local_vars.as_ref().unwrap_or(&check.run.vars);
             let render = |fmt: &str| {
@@ -1962,7 +2004,7 @@ fn http_verdict_slice(
                 }
             }
         } else if let Some(ref mut vars) = local_vars {
-            run_var_step(check, proxies, step, vars, Some(&resp));
+            run_var_step(check, proxies, step, i, vars, Some(&resp));
         }
     }
     // `HAProxy` reports a passed check through `tcpcheck_expect_onsuccess_message` on
@@ -2589,9 +2631,9 @@ fn progress_http_check(
                     }
                 }
             }
-            step @ (ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. }) => {
+            step @ (ResolvedHttpStep::SetVar { .. } | ResolvedHttpStep::UnsetVar { .. } | ResolvedHttpStep::SetVarFmt { .. }) => {
                 let mut vars = std::mem::take(&mut check.run.vars);
-                run_var_step(check, proxies, step, &mut vars, None);
+                run_var_step(check, proxies, step, step_idx, &mut vars, None);
                 check.run.vars = vars;
                 step_idx += 1;
             }

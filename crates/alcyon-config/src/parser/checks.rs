@@ -326,7 +326,8 @@ fn http_check_rule_kind(rule: &HttpCheckAction) -> Option<HttpCheckRuleKind> {
         HttpCheckAction::Comment(_)
         | HttpCheckAction::SendState
         | HttpCheckAction::SetVar { .. }
-        | HttpCheckAction::UnsetVar { .. } => None,
+        | HttpCheckAction::UnsetVar { .. }
+        | HttpCheckAction::SetVarFmt { .. } => None,
     }
 }
 
@@ -801,25 +802,42 @@ pub(crate) fn parse_http_check_directive(
             kw,
             "'http-check disable-on-404' is not supported: Alcyon does not implement it, and a 404 would fail the check",
         )),
-        other if other.starts_with("set-var(") || other.starts_with("unset-var(") => {
-            let set = other.starts_with("set-var(");
+        other if other.starts_with("set-var(") || other.starts_with("unset-var(") || other.starts_with("set-var-fmt(") => {
+            let set = other.starts_with("set-var(") || other.starts_with("set-var-fmt(");
+            let fmt_mode = other.starts_with("set-var-fmt(");
             let Some(var_name) = other
-                .strip_prefix(if set { "set-var(" } else { "unset-var(" })
+                .strip_prefix(if fmt_mode { "set-var-fmt(" } else if set { "set-var(" } else { "unset-var(" })
                 .and_then(|n| n.strip_suffix(')'))
             else {
                 return Err(check_err(kw, format!("'{other}' : missing closing parenthesis")));
             };
-            if !var_name.starts_with("check.") || var_name.contains(',') || var_name.len() == "check.".len() {
+            // `set-var-fmt` accepts any scope, like the oracle; `set-var` / `unset-var`
+            // are restricted to `check.`.
+            if !fmt_mode && (!var_name.starts_with("check.") || var_name.contains(',') || var_name.len() == "check.".len()) {
                 return Err(check_err(
                     kw,
                     format!("'{other}' : only variables of the 'check' scope are supported (check.<name>)"),
                 ));
             }
+            if fmt_mode && (var_name.contains(',') || var_name.is_empty()) {
+                return Err(check_err(
+                    kw,
+                    format!("'{other}' : invalid variable name '{var_name}'"),
+                ));
+            }
             if set {
-                let Some(expr) = tokens.get(2) else {
-                    return Err(check_err(kw, format!("'{other}' expects an expression")));
-                };
-                rules.push(HttpCheckAction::SetVar { var_name: var_name.to_string(), expr: expr.text.clone() });
+                if fmt_mode {
+                    let fmt = tokens.get(2).map(|t| t.text.as_str()).unwrap_or("");
+                    rules.push(HttpCheckAction::SetVarFmt {
+                        var_name: var_name.to_string(),
+                        fmt: fmt.to_string(),
+                    });
+                } else {
+                    let Some(expr) = tokens.get(2) else {
+                        return Err(check_err(kw, format!("'{other}' expects an expression")));
+                    };
+                    rules.push(HttpCheckAction::SetVar { var_name: var_name.to_string(), expr: expr.text.clone() });
+                }
             } else {
                 rules.push(HttpCheckAction::UnsetVar { var_name: var_name.to_string() });
             }
@@ -1219,6 +1237,7 @@ pub(crate) fn build_resolved_http_check(
                     | HttpCheckAction::SendState
                     | HttpCheckAction::SetVar { .. }
                     | HttpCheckAction::UnsetVar { .. }
+                    | HttpCheckAction::SetVarFmt { .. }
             )
         })
         .is_some_and(|a| matches!(a, HttpCheckAction::Connect { .. }));
@@ -1327,6 +1346,12 @@ pub(crate) fn build_resolved_http_check(
             HttpCheckAction::UnsetVar { var_name } => {
                 steps.push(ResolvedHttpStep::UnsetVar {
                     var_name: var_name.clone(),
+                });
+            }
+            HttpCheckAction::SetVarFmt { var_name, fmt } => {
+                steps.push(ResolvedHttpStep::SetVarFmt {
+                    var_name: var_name.clone(),
+                    fmt: fmt.clone(),
                 });
             }
             HttpCheckAction::Connect { addr, port, send_proxy: sp } => {
