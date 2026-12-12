@@ -76,6 +76,34 @@ pub use crate::vars::{
 };
 pub use crate::vars::conds_hold as var_conds_hold;
 
+/// An RFC 9562 version 7 UUID (time-ordered), the same shape `HAProxy`'s
+/// `ha_generate_uuid_v7` (src/tools.c) writes: the millisecond timestamp in the first
+/// 48 bits, 12 random bits in the version group, and 62 random bits in the rest.
+fn generate_uuid_v7() -> String {
+    let time_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0) as u64;
+    let mut b = [0u8; 16];
+    let _ = getrandom::getrandom(&mut b);
+    let l = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let h = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let time_hi = (time_ms >> 16) as u32;
+    let time_lo = (time_ms & 0xFFFF) as u32;
+    let ver = ((l >> 16) & 0xFFF) as u32 | 0x7000;
+    let variant = (h & 0x3FFF) as u32 | 0x8000;
+    let low = h.rotate_left(50) & 0xFFFF_FFFF_FFFF;
+    format!("{time_hi:08x}-{time_lo:04x}-{ver:04x}-{variant:04x}-{low:012x}")
+}
+
+/// The process's `worker_id`: a UUIDv7 generated once when the process starts, identical
+/// across all requests handled by it.
+static WORKER_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn worker_id() -> &'static str {
+    WORKER_ID.get_or_init(generate_uuid_v7)
+}
+
 pub static SAMPLE_REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 
 #[must_use]
@@ -4583,6 +4611,12 @@ impl Registry {
                 );
                 Some(Sample::Str(s))
             },
+        });
+        // `smp_fetch_worker_id`: `global.worker_id`, generated once per worker.
+        self.register_fetch(FetchDesc {
+            name: "worker_id",
+            out_type: SampleType::Str,
+            func: |_ctx, _args| Some(Sample::Str(worker_id().to_string())),
         });
         // `smp_fetch_fc_pp_unique_id`: `fc_pp_tlv(PP2_TYPE_UNIQUE_ID)`, first occurrence only.
         self.register_fetch(FetchDesc {
