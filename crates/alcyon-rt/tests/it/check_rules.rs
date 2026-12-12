@@ -561,7 +561,6 @@ fn http_check_expect_on_success_on_error_messages() {
 #[test]
 fn unimplemented_check_rules_are_refused_at_load() {
     let refused = [
-        "http-check disable-on-404",
         "http-check connect ssl",
         "http-check send meth GET hdr-lf a b",
         "http-check set-var(txn.x) str(a)",

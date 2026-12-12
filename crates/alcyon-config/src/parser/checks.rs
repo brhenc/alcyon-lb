@@ -325,6 +325,7 @@ fn http_check_rule_kind(rule: &HttpCheckAction) -> Option<HttpCheckRuleKind> {
         HttpCheckAction::Expect { .. } => Some(HttpCheckRuleKind::Expect),
         HttpCheckAction::Comment(_)
         | HttpCheckAction::SendState
+        | HttpCheckAction::DisableOn404
         | HttpCheckAction::SetVar { .. }
         | HttpCheckAction::UnsetVar { .. } => None,
     }
@@ -345,7 +346,7 @@ fn http_check_next_step(rules: &[HttpCheckAction], implicit_send: bool) -> usize
     let mut last: Option<usize> = None;
     for rule in rules {
         match http_check_rule_kind(rule) {
-            None if matches!(rule, HttpCheckAction::SendState) => {}
+            None if matches!(rule, HttpCheckAction::SendState | HttpCheckAction::DisableOn404) => {}
             Some(HttpCheckRuleKind::Send) if implicit => {
                 implicit = false;
                 last = Some(0);
@@ -797,10 +798,10 @@ pub(crate) fn parse_http_check_directive(
             rules.push(HttpCheckAction::SendState);
             Ok(())
         }
-        "disable-on-404" => Err(check_err(
-            kw,
-            "'http-check disable-on-404' is not supported: Alcyon does not implement it, and a 404 would fail the check",
-        )),
+        "disable-on-404" => {
+            rules.push(HttpCheckAction::DisableOn404);
+            Ok(())
+        }
         other if other.starts_with("set-var(") || other.starts_with("unset-var(") => {
             let set = other.starts_with("set-var(");
             let Some(var_name) = other
@@ -1205,6 +1206,9 @@ pub(crate) fn build_resolved_http_check(
 ) -> ResolvedHttpCheck {
     let mut steps = Vec::new();
     let mut send_state = false;
+    // `http-check disable-on-404` is a flag: a `404` health-check response passes the check
+    // conditionally (`L7OKC`) and puts the server in `NOLB` instead of `DOWN`.
+    let mut disable_on_404 = false;
     let mut pending_comment: Option<&String> = None;
     let server_send_proxy = server.send_proxy || server.send_proxy_v2;
 
@@ -1217,6 +1221,7 @@ pub(crate) fn build_resolved_http_check(
                 a,
                 HttpCheckAction::Comment(_)
                     | HttpCheckAction::SendState
+                    | HttpCheckAction::DisableOn404
                     | HttpCheckAction::SetVar { .. }
                     | HttpCheckAction::UnsetVar { .. }
             )
@@ -1259,7 +1264,7 @@ pub(crate) fn build_resolved_http_check(
 
     for act in http_checks {
         let index = rule_index;
-        if !matches!(act, HttpCheckAction::SendState) {
+        if !matches!(act, HttpCheckAction::SendState | HttpCheckAction::DisableOn404) {
             rule_index += 1;
         }
         match act {
@@ -1347,6 +1352,9 @@ pub(crate) fn build_resolved_http_check(
             HttpCheckAction::SendState => {
                 send_state = true;
             }
+            HttpCheckAction::DisableOn404 => {
+                disable_on_404 = true;
+            }
         }
         pending_comment = None;
     }
@@ -1387,7 +1395,12 @@ pub(crate) fn build_resolved_http_check(
             _ => None,
         });
 
-    ResolvedHttpCheck { send_state, steps, ok_status }
+    ResolvedHttpCheck {
+        send_state,
+        steps,
+        ok_status,
+        disable_on_404,
+    }
 }
 
 pub(crate) fn build_resolved_tcp_steps(

@@ -68,6 +68,9 @@ pub enum HttpCheckAction {
     },
     Comment(String),
     SendState,
+    /// `http-check disable-on-404`: a ruleset flag (not a rule); a `404` health-check
+    /// response passes the check conditionally (`L7OKC`) and puts the server in `NOLB`.
+    DisableOn404,
     SetVar {
         var_name: String,
         expr: String,
@@ -291,6 +294,9 @@ pub struct ResolvedHttpCheck {
     /// The `ok-status` of the last rule the check completes on (`HAProxy` reports the
     /// success through its `ok_status`, or `L7OKD` for a default); `None` without it.
     pub ok_status: Option<&'static str>,
+    /// `http-check disable-on-404`: a `404` health-check response passes the check
+    /// conditionally (`L7OKC`) and puts the server in `NOLB`, instead of failing it.
+    pub disable_on_404: bool,
 }
 
 /// Single step in an HTTP health check sequence.
