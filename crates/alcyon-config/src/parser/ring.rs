@@ -9,7 +9,8 @@
 //! `HAProxy` has and Alcyon does not is refused rather than read and dropped.
 
 use super::*;
-use crate::ast::{LogForwardBind, LogForwardHost, RingFormat, RingServer, RingServerAddr};
+use crate::ast::{LogForwardBind, LogForwardHost, RingFormat, RingServer, RingServerAddr, TlsRange};
+use crate::parser::tls_versions::version_keyword;
 
 /// The sinks `HAProxy` always has: a ring cannot take their names.
 const BUILTIN_SINKS: &[&str] = &["stdout", "stderr", "buf0", "dpapi"];
@@ -122,11 +123,27 @@ fn parse_ring_server(tokens: &[Token], kw: &Token) -> Result<RingServer, ConfigE
         }
         RingServerAddr::Tcp(sa)
     };
-    let mut server = RingServer { name: name.text.clone(), line: kw.line, addr: target, ssl: false, verify_required: false, verify_explicit: false, ca_file: None, octet_count: false };
+    let mut server = RingServer { name: name.text.clone(), line: kw.line, addr: target, ssl: false, verify_required: false, verify_explicit: false, ca_file: None, octet_count: false, sni: None, ssl_min_ver: None, ssl_max_ver: None };
     let mut i = 3;
     while i < tokens.len() {
+        // The TLS version keywords (`ssl-min-ver`, `ssl-max-ver`, `force-tlsv12`, ...):
+        // the same parser the backend server lines use.
+        let mut range = TlsRange { min: server.ssl_min_ver, max: server.ssl_max_ver };
+        if let Some(last) = version_keyword(&mut range, tokens, i, "'server'")? {
+            server.ssl_min_ver = range.min;
+            server.ssl_max_ver = range.max;
+            i = last + 1;
+            continue;
+        }
         match tokens[i].text.as_str() {
             "ssl" => server.ssl = true,
+            "sni" => {
+                let Some(a) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) else {
+                    return Err(err(&tokens[i], "'sni' expects an expression as argument."));
+                };
+                server.sni = Some(a.text.clone());
+                i += 1;
+            }
             "verify" => {
                 let v = tokens.get(i + 1).map(|t| t.text.as_str());
                 match v {

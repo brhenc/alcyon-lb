@@ -393,6 +393,7 @@ mod log_encodings;
 mod log_filtering;
 mod log_forward;
 mod logfwd_unix_own;
+mod ring_server_tls;
 mod log_format_sd;
 mod log_format_trailing_blank;
 mod log_parity;
