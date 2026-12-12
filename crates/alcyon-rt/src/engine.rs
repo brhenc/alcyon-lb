@@ -6377,8 +6377,10 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             sc.raw_timeouts = Box::new(listen.timeouts);
             sc.forwardfor.clone_from(&listen.forwardfor);
             sc.forwardfor_if_none = listen.forwardfor_if_none;
+            sc.forwardfor_header_name.clone_from(&listen.forwardfor_header_name);
             sc.forwarded.clone_from(&listen.forwarded);
             sc.originalto.clone_from(&listen.originalto);
+            sc.originalto_header_name.clone_from(&listen.originalto_header_name);
             sc
         },
         calculate_max_counters: true,
@@ -6602,7 +6604,9 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             sc.raw_timeouts = Box::new(fe.timeouts);
             sc.forwardfor.clone_from(&fe.forwardfor);
             sc.forwardfor_if_none = fe.forwardfor_if_none;
+            sc.forwardfor_header_name.clone_from(&fe.forwardfor_header_name);
             sc.originalto.clone_from(&fe.originalto);
+            sc.originalto_header_name.clone_from(&fe.originalto_header_name);
             sc
         },
         calculate_max_counters: true,
@@ -6791,8 +6795,10 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
             sc.raw_timeouts = Box::new(be.timeouts);
             sc.forwardfor.clone_from(&be.forwardfor);
             sc.forwardfor_if_none = be.forwardfor_if_none;
+            sc.forwardfor_header_name.clone_from(&be.forwardfor_header_name);
             sc.forwarded.clone_from(&be.forwarded);
             sc.originalto.clone_from(&be.originalto);
+            sc.originalto_header_name.clone_from(&be.originalto_header_name);
             sc
         },
         calculate_max_counters: true,
@@ -19801,14 +19807,21 @@ impl EngineDispatcher<'_> {
                 let sc = &proxies[i].stats_config;
                 sc.forwardfor.is_some() && !sc.forwardfor_if_none
             });
-            let has_own = entry.sess.htx_slice().is_some_and(|s| s.get_header("x-forwarded-for").is_some());
+            // The header name to write: the backend's when it sets the option, else the
+            // frontend's, falling back to the standard name (`http_handle_xff_header`).
+            let hdr = if proxies[be_idx].stats_config.forwardfor.is_some() {
+                proxies[be_idx].stats_config.forwardfor_header_name.as_deref().unwrap_or("X-Forwarded-For")
+            } else {
+                proxies[proxy_idx].stats_config.forwardfor_header_name.as_deref().unwrap_or("X-Forwarded-For")
+            };
+            let has_own = entry.sess.htx_slice().is_some_and(|s| s.get_header(hdr).is_some());
             let client_ip = entry.sess.client_addr.map(|a| a.ip());
             if let Some(ip) = client_ip.filter(|_| always || !has_own) {
                 let in_except = xff_excepts.iter().any(|e| !e.is_empty() && ip_in_cidr(ip, e));
                 if !in_except {
                     let ip_str = ip.to_string();
                     // A new line after the client's own, as `HAProxy` writes it.
-                    if !add_req_header_fit(&mut entry.sess, "X-Forwarded-For", &ip_str) {
+                    if !add_req_header_fit(&mut entry.sess, hdr, &ip_str) {
                         return Self::request_no_room(entry, proxies, step_emit);
                     }
                 }
@@ -19817,6 +19830,13 @@ impl EngineDispatcher<'_> {
 
         let xot_excepts: Vec<&str> = fe_be.iter().filter_map(|&i| proxies[i].stats_config.originalto.as_deref()).collect();
         if !xot_excepts.is_empty() {
+            // The header name to write: the backend's when it sets the option, else the
+            // frontend's, falling back to the standard name (`http_handle_xot_header`).
+            let hdr = if proxies[be_idx].stats_config.originalto.is_some() {
+                proxies[be_idx].stats_config.originalto_header_name.as_deref().unwrap_or("X-Original-To")
+            } else {
+                proxies[proxy_idx].stats_config.originalto_header_name.as_deref().unwrap_or("X-Original-To")
+            };
             let dst_ip = entry
                 .sess
                 .server_addr
@@ -19826,7 +19846,7 @@ impl EngineDispatcher<'_> {
                 let in_except = xot_excepts.iter().any(|e| !e.is_empty() && ip_in_cidr(ip, e));
                 if !in_except {
                     let ip_str = ip.to_string();
-                    if !add_req_header_fit(&mut entry.sess, "X-Original-To", &ip_str) {
+                    if !add_req_header_fit(&mut entry.sess, hdr, &ip_str) {
                         return Self::request_no_room(entry, proxies, step_emit);
                     }
                 }

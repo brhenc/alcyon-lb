@@ -182,21 +182,29 @@ fn every_haproxy_option_negated_in_every_section() {
 /// `option forwardfor` and `option originalto` arguments. `HAProxy` 3.5-dev8 accepts
 /// `except <net>`, `header <name>` and (forwardfor only) `if-none`, and refuses anything
 /// else: "'option forwardfor' only supports optional values: 'except', 'header' and
-/// 'if-none'.", "'option forwardfor except' expects <address>[/mask] as argument.".
-/// Alcyon sends the client address in `X-Forwarded-For` / `X-Original-To`, so a
-/// different header name (the server would read a header only the client wrote) is
-/// refused; `if-none` is implemented (T124).
+/// 'if-none'.", "'option forwardfor except' expects <address>[/mask] as argument.",
+/// "'option forwardfor header' expects <header_name> as argument.". `header <name>` picks
+/// the header name (defaulting to `X-Forwarded-For` / `X-Original-To`); `if-none` is
+/// implemented (T124).
 #[test]
 fn forwardfor_and_originalto_arguments() {
-    for line in ["option forwardfor", "option forwardfor except 10.0.0.0/8", "option forwardfor if-none", "option originalto except 10.0.0.1"] {
+    for line in [
+        "option forwardfor",
+        "option forwardfor except 10.0.0.0/8",
+        "option forwardfor if-none",
+        "option forwardfor header X-Real-IP",
+        "option forwardfor header X-Real-IP if-none except 10.0.0.0/8",
+        "option originalto except 10.0.0.1",
+        "option originalto header X-Orig",
+    ] {
         assert!(config('b', line).is_ok(), "{line}");
     }
     for line in [
         "option forwardfor bogus",
         "option forwardfor except",
         "option originalto bogus",
-        "option forwardfor header X-Real-IP",
-        "option originalto header X-Orig",
+        "option forwardfor header",
+        "option originalto header",
     ] {
         let err = config('b', line).expect_err(line);
         assert!(err.message.contains("forwardfor") || err.message.contains("originalto"), "{line}: {}", err.message);

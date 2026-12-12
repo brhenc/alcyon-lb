@@ -196,8 +196,10 @@ pub(crate) fn parse_listen_header(
         hash_balance_factor: defaults.map_or(0, |d| d.hash_balance_factor),
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
         forwardfor_if_none: defaults.is_some_and(|d| d.forwardfor_if_none),
+        forwardfor_header_name: defaults.and_then(|d| d.forwardfor_header_name.clone()),
         forwarded: defaults.and_then(|d| d.forwarded.clone()),
         originalto: defaults.and_then(|d| d.originalto.clone()),
+        originalto_header_name: defaults.and_then(|d| d.originalto_header_name.clone()),
         stats: defaults.map_or_else(StatsConfig::default, |d| d.stats.inherited()),
         error_files: defaults.map_or_else(HashMap::new, |d| d.error_files.clone()),
         error_replies: defaults.map_or_else(HashMap::new, |d| d.error_replies.clone()),
@@ -306,7 +308,9 @@ pub(crate) fn parse_frontend_header(
         accept_proxy_v2: false,
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
         forwardfor_if_none: defaults.is_some_and(|d| d.forwardfor_if_none),
+        forwardfor_header_name: defaults.and_then(|d| d.forwardfor_header_name.clone()),
         originalto: defaults.and_then(|d| d.originalto.clone()),
+        originalto_header_name: defaults.and_then(|d| d.originalto_header_name.clone()),
         stats: defaults.map_or_else(StatsConfig::default, |d| d.stats.inherited()),
         error_files: defaults.map_or_else(HashMap::new, |d| d.error_files.clone()),
         error_replies: defaults.map_or_else(HashMap::new, |d| d.error_replies.clone()),
@@ -460,8 +464,10 @@ fn backend_from_parts(
         hash_balance_factor: defaults.map_or(0, |d| d.hash_balance_factor),
         forwardfor: defaults.and_then(|d| d.forwardfor.clone()),
         forwardfor_if_none: defaults.is_some_and(|d| d.forwardfor_if_none),
+        forwardfor_header_name: defaults.and_then(|d| d.forwardfor_header_name.clone()),
         forwarded: defaults.and_then(|d| d.forwarded.clone()),
         originalto: defaults.and_then(|d| d.originalto.clone()),
+        originalto_header_name: defaults.and_then(|d| d.originalto_header_name.clone()),
         stats: defaults.map_or_else(StatsConfig::default, |d| d.stats.inherited()),
         error_files: defaults.map_or_else(HashMap::new, |d| d.error_files.clone()),
         error_replies: defaults.map_or_else(HashMap::new, |d| d.error_replies.clone()),
@@ -1834,11 +1840,16 @@ pub(crate) fn parse_option_listen(
     }
     match tokens[1].text.as_str() {
         "forwardfor" => {
-            let (except, if_none) = parse_forward_option(tokens, kw)?;
+            let (except, if_none, header) = parse_forward_option(tokens, kw)?;
             proxy.forwardfor = Some(except);
             proxy.forwardfor_if_none = if_none;
+            proxy.forwardfor_header_name = header;
         }
-        "originalto" => proxy.originalto = Some(parse_forward_option(tokens, kw)?.0),
+        "originalto" => {
+            let (except, _, header) = parse_forward_option(tokens, kw)?;
+            proxy.originalto = Some(except);
+            proxy.originalto_header_name = header;
+        }
         "forwarded" => proxy.forwarded = Some(Box::new(parse_forwarded_option(tokens)?)),
         "redispatch" => set_redispatch(&mut proxy.redisp, &mut proxy.redisp_after, tokens),
         "http-buffer-request" => proxy.buffer_request = true,
@@ -1970,12 +1981,14 @@ pub(crate) fn parse_option_frontend(
         fe.log_opts |= crate::ast::log_opt_bit(&tokens[1].text);
         return Ok(());
     }
-    let (except, if_none) = parse_forward_option(tokens, kw)?;
+    let (except, if_none, header) = parse_forward_option(tokens, kw)?;
     if tokens[1].text == "forwardfor" {
         fe.forwardfor = Some(except);
         fe.forwardfor_if_none = if_none;
+        fe.forwardfor_header_name = header;
     } else {
         fe.originalto = Some(except);
+        fe.originalto_header_name = header;
     }
     Ok(())
 }
@@ -1999,11 +2012,16 @@ pub(crate) fn parse_option_backend(
     }
     match tokens[1].text.as_str() {
         "forwardfor" => {
-            let (except, if_none) = parse_forward_option(tokens, kw)?;
+            let (except, if_none, header) = parse_forward_option(tokens, kw)?;
             be.forwardfor = Some(except);
             be.forwardfor_if_none = if_none;
+            be.forwardfor_header_name = header;
         }
-        "originalto" => be.originalto = Some(parse_forward_option(tokens, kw)?.0),
+        "originalto" => {
+            let (except, _, header) = parse_forward_option(tokens, kw)?;
+            be.originalto = Some(except);
+            be.originalto_header_name = header;
+        }
         "forwarded" => be.forwarded = Some(Box::new(parse_forwarded_option(tokens)?)),
         "redispatch" => set_redispatch(&mut be.redisp, &mut be.redisp_after, tokens),
         "http-buffer-request" => be.buffer_request = true,

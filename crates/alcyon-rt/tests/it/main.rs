@@ -250,6 +250,7 @@ mod fetch_be_conn;
 mod fetch_scope;
 mod fetch_counters;
 mod fetch_edge_cases;
+mod forwardfor_header;
 mod forwardfor_no_room;
 mod maxrewrite_clamp;
 mod getsocks_blocking;

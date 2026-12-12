@@ -284,11 +284,16 @@ pub(crate) fn parse_option_defaults(
     }
     match tokens[1].text.as_str() {
         "forwardfor" => {
-            let (except, if_none) = parse_forward_option(tokens, kw)?;
+            let (except, if_none, header) = parse_forward_option(tokens, kw)?;
             defaults.forwardfor = Some(except);
             defaults.forwardfor_if_none = if_none;
+            defaults.forwardfor_header_name = header;
         }
-        "originalto" => defaults.originalto = Some(parse_forward_option(tokens, kw)?.0),
+        "originalto" => {
+            let (except, _, header) = parse_forward_option(tokens, kw)?;
+            defaults.originalto = Some(except);
+            defaults.originalto_header_name = header;
+        }
         "forwarded" => defaults.forwarded = Some(Box::new(parse_forwarded_option(tokens)?)),
         "redispatch" => set_redispatch(&mut defaults.redisp, &mut defaults.redisp_after, tokens),
         "http-buffer-request" => defaults.buffer_request = true,

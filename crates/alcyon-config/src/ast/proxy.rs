@@ -144,10 +144,16 @@ pub struct DefaultsSection {
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).
     pub forwardfor_if_none: bool,
+    /// `option forwardfor header <name>` in `defaults`: the header to write the address in;
+    /// `None` when the standard `X-Forwarded-For` is used.
+    pub forwardfor_header_name: Option<String>,
     /// `option forwarded`: the RFC 7239 header parameters to add; `None` when it is off.
     pub forwarded: Option<Box<Forwarded>>,
     /// `option originalto` in `defaults`: the `except` network, empty for none.
     pub originalto: Option<String>,
+    /// `option originalto header <name>` in `defaults`: the header to write the address in;
+    /// `None` when the standard `X-Original-To` is used.
+    pub originalto_header_name: Option<String>,
     /// Default TCP request inspection delay.
     pub tcp_req_inspect_delay: Option<Duration>,
     /// Default HTTP connection reuse strategy (`http-reuse`).
@@ -858,10 +864,16 @@ pub struct ListenSection {
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).
     pub forwardfor_if_none: bool,
+    /// `option forwardfor header <name>`: the header to write the address in; `None` when the
+    /// standard `X-Forwarded-For` is used.
+    pub forwardfor_header_name: Option<String>,
     /// `option forwarded`: the RFC 7239 header parameters to add; `None` when it is off.
     pub forwarded: Option<Box<Forwarded>>,
     /// Originalto header options.
     pub originalto: Option<String>,
+    /// `option originalto header <name>`: the header to write the address in; `None` when the
+    /// standard `X-Original-To` is used.
+    pub originalto_header_name: Option<String>,
     /// Default server options applied to all servers in this listen section.
     pub default_server: Option<DefaultServerConfig>,
     /// Named `default-server` settings (`default-server name <n>`), used only by `server ... from`.
@@ -947,9 +959,15 @@ pub struct StatsConfig {
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).
     pub forwardfor_if_none: bool,
+    /// `option forwardfor header <name>`: the header to write the address in; `None` when the
+    /// standard `X-Forwarded-For` is used.
+    pub forwardfor_header_name: Option<String>,
     /// `option forwarded`: the RFC 7239 header parameters to add; `None` when it is off.
     pub forwarded: Option<Box<Forwarded>>,
     pub originalto: Option<String>,
+    /// `option originalto header <name>`: the header to write the address in; `None` when the
+    /// standard `X-Original-To` is used.
+    pub originalto_header_name: Option<String>,
     pub maxrewrite: Option<usize>,
     /// `option accept-unsafe-violations-in-http-request`: a `#` in the request target (and a
     /// forbidden character in an absolute-form authority) is let through, not refused.
@@ -1123,8 +1141,10 @@ impl Default for ListenSection {
             hash_balance_factor: 0,
             forwardfor: None,
             forwardfor_if_none: false,
+            forwardfor_header_name: None,
             forwarded: None,
             originalto: None,
+            originalto_header_name: None,
             stats: StatsConfig::default(),
             httpchk: None,
             proto_check: None,
@@ -1284,8 +1304,14 @@ pub struct FrontendSection {
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).
     pub forwardfor_if_none: bool,
+    /// `option forwardfor header <name>`: the header to write the address in; `None` when the
+    /// standard `X-Forwarded-For` is used.
+    pub forwardfor_header_name: Option<String>,
     /// Originalto header options.
     pub originalto: Option<String>,
+    /// `option originalto header <name>`: the header to write the address in; `None` when the
+    /// standard `X-Original-To` is used.
+    pub originalto_header_name: Option<String>,
     /// Stats applet and dashboard configuration.
     pub stats: StatsConfig,
     /// Custom error pages (`errorfile`/`errorfiles`), keyed by status code.
@@ -1369,7 +1395,9 @@ impl Default for FrontendSection {
             accept_proxy_v2: false,
             forwardfor: None,
             forwardfor_if_none: false,
+            forwardfor_header_name: None,
             originalto: None,
+            originalto_header_name: None,
             stats: StatsConfig::default(),
             error_files: HashMap::new(),
             error_replies: HashMap::new(),
@@ -1520,10 +1548,16 @@ pub struct BackendSection {
     pub forwardfor: Option<String>,
     /// `option forwardfor ... if-none` (without it, `HAProxy` adds the header always).
     pub forwardfor_if_none: bool,
+    /// `option forwardfor header <name>`: the header to write the address in; `None` when the
+    /// standard `X-Forwarded-For` is used.
+    pub forwardfor_header_name: Option<String>,
     /// `option forwarded`: the RFC 7239 header parameters to add; `None` when it is off.
     pub forwarded: Option<Box<Forwarded>>,
     /// Originalto header options.
     pub originalto: Option<String>,
+    /// `option originalto header <name>`: the header to write the address in; `None` when the
+    /// standard `X-Original-To` is used.
+    pub originalto_header_name: Option<String>,
     /// HTTP connection reuse strategy (`http-reuse`).
     pub http_reuse: Option<HttpReuse>,
     /// `option prefer-last-server`: a request may go to the server the client's session
@@ -1644,8 +1678,10 @@ impl Default for BackendSection {
             http_after_res_rules: Vec::new(),
             forwardfor: None,
             forwardfor_if_none: false,
+            forwardfor_header_name: None,
             forwarded: None,
             originalto: None,
+            originalto_header_name: None,
             http_reuse: None,
             prefer_last_server: false,
             max_keep_alive_queue: None,
