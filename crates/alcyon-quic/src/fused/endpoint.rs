@@ -2077,8 +2077,25 @@ mod tests {
         assert!(s2.conn_ref(handle).expect("c").closing.is_some());
         s2.conn_mut(handle).expect("c").closing = None;
         // STOP_SENDING on a never-opened client bidi stream (id 12) opens and stops it.
+        s2.event_queue.clear();
         let n_new_ss = encode_frame(&Frame::StopSending { stream_id: 12, error_code: 0x05 }, &mut fbuf).expect("ss12");
         s2.process_frames(handle, 2, &fbuf[..n_new_ss], now);
+        assert!(
+            matches!(
+                s2.event_queue.pop_front(),
+                Some(TransportEvent::StreamOpened { conn, stream_id, dir })
+                    if conn == handle && stream_id == StreamId(12) && dir == StreamDirection::Bidirectional
+            ),
+            "expected StreamOpened for stream 12"
+        );
+        assert!(
+            matches!(
+                s2.event_queue.pop_front(),
+                Some(TransportEvent::StreamStopped { conn, stream_id, error_code })
+                    if conn == handle && stream_id == StreamId(12) && error_code == 0x05
+            ),
+            "expected StreamStopped(12, 0x05)"
+        );
         // Invalid STOP_SENDING on client uni stream 2 -> sets closing
         let n_bad_ss = encode_frame(&Frame::StopSending { stream_id: 2, error_code: 1 }, &mut fbuf).expect("ss");
         s2.process_frames(handle, 2, &fbuf[..n_bad_ss], now);
