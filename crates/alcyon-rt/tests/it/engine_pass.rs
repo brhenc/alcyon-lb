@@ -496,8 +496,8 @@ fn an_h3_owner_queues_itself_again_only_when_output_is_left() {
     const N: u64 = 40;
     let c = h3_counts(N);
     #[allow(clippy::cast_precision_loss)]
-    let (steps, requeues) = (c.steps as f64 / N as f64, c.requeues as f64 / N as f64);
-    println!("h3: {steps:.2} owner steps a request, {requeues:.2} self-queued, {:.2} passes", c.passes as f64 / N as f64);
+    let (steps, requeues, passes) = (c.steps as f64 / N as f64, c.requeues as f64 / N as f64, c.passes as f64 / N as f64);
+    println!("h3: {steps:.2} owner steps a request, {requeues:.2} self-queued, {passes:.2} passes");
     assert!(c.requeues < N / 4, "{requeues:.2} self-queued owner passes a request: the owner queues an empty pass after each response");
 }
 
