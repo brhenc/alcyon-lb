@@ -10,6 +10,9 @@ use super::WireError;
 /// Maximum value allowed in a `MAX_STREAMS` frame (`2^60`, RFC 9000 §19.11).
 pub const MAX_STREAMS_LIMIT: u64 = 1u64 << 60;
 
+/// Frame type code for `IMMEDIATE_ACK` (draft-ietf-quic-ack-frequency).
+pub const FRAME_TYPE_IMMEDIATE_ACK: u64 = 0x1f;
+
 /// Frame type code for `ACK_FREQUENCY` (draft-ietf-quic-ack-frequency).
 pub const FRAME_TYPE_ACK_FREQUENCY: u64 = 0xaf;
 
@@ -149,6 +152,8 @@ pub enum Frame<'a> {
     ConnectionClose(ConnectionCloseFrame<'a>),
     /// `HANDSHAKE_DONE` (`0x1e`).
     HandshakeDone,
+    /// `IMMEDIATE_ACK` (`0x1f`, draft-ietf-quic-ack-frequency).
+    ImmediateAck,
     /// `ACK_FREQUENCY` (`0xaf`, draft-ietf-quic-ack-frequency).
     AckFrequency {
         sequence: u64,
@@ -304,6 +309,7 @@ impl<'a> FrameIter<'a> {
                 }))
             }
             0x1e => Ok(Frame::HandshakeDone),
+            FRAME_TYPE_IMMEDIATE_ACK => Ok(Frame::ImmediateAck),
             FRAME_TYPE_ACK_FREQUENCY => {
                 let sequence = self.take_varint()?;
                 let ack_eliciting_threshold = self.take_varint()?;
@@ -548,6 +554,9 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, WireErro
         }
         Frame::HandshakeDone => {
             w.put_u8(0x1e)?;
+        }
+        Frame::ImmediateAck => {
+            w.put_u8(0x1f)?;
         }
         Frame::AckFrequency {
             sequence,

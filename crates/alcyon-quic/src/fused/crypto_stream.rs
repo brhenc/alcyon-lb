@@ -98,8 +98,10 @@ impl Drop for CryptoRecvBuf {
 pub struct CryptoSendBuf {
     data: Vec<u8>,
     cursor: usize,
-    /// True once every byte written so far has been sent and acknowledged (or space discarded).
-    acked: bool,
+    /// Sorted, merged half-open byte ranges `[start, end)` acknowledged by the peer.
+    acked_ranges: Vec<(usize, usize)>,
+    /// Half-open byte ranges `[start, end)` queued for retransmission on loss/PTO.
+    retransmit: Vec<(usize, usize)>,
 }
 
 impl CryptoSendBuf {
@@ -107,25 +109,44 @@ impl CryptoSendBuf {
     pub fn push(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
             self.data.extend_from_slice(bytes);
-            self.acked = false;
         }
     }
 
-    /// Whether there are unsent bytes remaining.
+    /// Whether there are unsent or retransmit-queued bytes remaining.
     #[must_use]
-    pub const fn has_unsent(&self) -> bool {
-        self.cursor < self.data.len()
+    pub fn has_unsent(&self) -> bool {
+        !self.retransmit.is_empty() || self.cursor < self.data.len()
     }
 
     /// Whether any data has been written and not yet acknowledged.
     #[must_use]
-    pub const fn has_unacked(&self) -> bool {
-        !self.data.is_empty() && !self.acked
+    pub fn has_unacked(&self) -> bool {
+        if self.data.is_empty() {
+            return false;
+        }
+        !(self.acked_ranges.len() == 1
+            && self.acked_ranges[0].0 == 0
+            && self.acked_ranges[0].1 >= self.data.len())
     }
 
-    /// Returns `(offset, slice)` of up to `max_len` unsent bytes, advancing the cursor.
+    /// Returns `(offset, slice)` of up to `max_len` bytes to send (retransmits first),
+    /// advancing the cursor or retransmit queue.
     pub fn next_chunk(&mut self, max_len: usize) -> Option<(u64, &[u8])> {
-        if self.cursor >= self.data.len() || max_len == 0 {
+        if max_len == 0 {
+            return None;
+        }
+        if let Some((start, end)) = self.retransmit.pop() {
+            let start = start.min(self.data.len());
+            let end = end.min(self.data.len());
+            if start < end {
+                let take_end = (start + max_len).min(end);
+                if take_end < end {
+                    self.retransmit.push((take_end, end));
+                }
+                return Some((start as u64, &self.data[start..take_end]));
+            }
+        }
+        if self.cursor >= self.data.len() {
             return None;
         }
         let off = self.cursor;
@@ -134,17 +155,69 @@ impl CryptoSendBuf {
         Some((off as u64, &self.data[off..end]))
     }
 
-    /// Marks the entire buffer for retransmission on PTO.
-    pub fn mark_retransmit(&mut self) {
-        if !self.data.is_empty() && !self.acked {
-            self.cursor = 0;
+    /// Queues a specific lost `[offset, offset + len)` range for retransmission.
+    pub fn queue_retransmit(&mut self, offset: u32, len: u32) {
+        let start = (offset as usize).min(self.data.len());
+        let end = start.saturating_add(len as usize).min(self.data.len());
+        if start < end && !self.is_range_acked(start, end) {
+            self.retransmit.push((start, end));
         }
     }
 
-    /// Marks all currently queued bytes as acknowledged.
+    /// Marks all unacked bytes in `0..cursor` for retransmission on PTO.
+    pub fn mark_retransmit(&mut self) {
+        if self.data.is_empty() || !self.has_unacked() {
+            return;
+        }
+        let limit = self.cursor.min(self.data.len());
+        let mut pos = 0usize;
+        for &(a_start, a_end) in &self.acked_ranges {
+            if a_start > pos && pos < limit {
+                self.retransmit.push((pos, a_start.min(limit)));
+            }
+            pos = pos.max(a_end);
+        }
+        if pos < limit {
+            self.retransmit.push((pos, limit));
+        }
+    }
+
+    /// Marks `[offset, offset + len)` as acknowledged (per-range, fixes N3).
+    pub fn mark_range_acked(&mut self, offset: u32, len: u32) {
+        let start = (offset as usize).min(self.data.len());
+        let end = start.saturating_add(len as usize).min(self.data.len());
+        if start >= end {
+            return;
+        }
+        self.acked_ranges.push((start, end));
+        self.acked_ranges.sort_unstable_by_key(|r| r.0);
+        let mut write = 0usize;
+        for i in 0..self.acked_ranges.len() {
+            let (s, e) = self.acked_ranges[i];
+            if write > 0 && s <= self.acked_ranges[write - 1].1 {
+                self.acked_ranges[write - 1].1 = self.acked_ranges[write - 1].1.max(e);
+            } else {
+                self.acked_ranges[write] = (s, e);
+                write += 1;
+            }
+        }
+        self.acked_ranges.truncate(write);
+        let acked = &self.acked_ranges;
+        self.retransmit
+            .retain(|&(rs, re)| !acked.iter().any(|&(s, e)| s <= rs && e >= re));
+    }
+
+    fn is_range_acked(&self, start: usize, end: usize) -> bool {
+        self.acked_ranges.iter().any(|&(s, e)| s <= start && e >= end)
+    }
+
+    /// Marks all currently queued bytes as acknowledged (used in tests / discard).
+    #[cfg(test)]
     pub fn mark_acked(&mut self) {
-        if self.cursor >= self.data.len() {
-            self.acked = true;
+        if self.cursor >= self.data.len() && !self.data.is_empty() {
+            self.acked_ranges.clear();
+            self.acked_ranges.push((0, self.data.len()));
+            self.retransmit.clear();
         }
     }
 }
@@ -251,6 +324,11 @@ impl FusedTls {
     #[must_use]
     pub fn new(bind: &Arc<BindTls>, local_params: Vec<u8>) -> Self {
         let cur = Arc::clone(bind).into_current();
+        // N4: 0-RTT is explicitly disabled by design in FusedEndpoint.
+        assert_eq!(
+            cur.config.max_early_data_size, 0,
+            "0-RTT early data must remain disabled on FusedEndpoint"
+        );
         Self {
             state: HsState::Hs(ServerHandshake::start(Version::V1)),
             config: Arc::clone(&cur.config),

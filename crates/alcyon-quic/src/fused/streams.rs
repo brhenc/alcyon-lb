@@ -14,6 +14,10 @@ use crate::connection::{StreamDirection, StreamId};
 use crate::error::{QuicError, Result};
 use crate::fused::frame::{encode_frame, Frame, StreamFrame};
 use crate::fused::params::TransportParams;
+use crate::fused::recovery::{
+    SentPacket, SentStreamFrame, CTRL_MAX_DATA, CTRL_MAX_STREAMS_BIDI, CTRL_MAX_STREAMS_UNI,
+    MAX_STREAM_FRAMES_PER_PKT,
+};
 use crate::fused::varint;
 
 /// Power-of-two capacity of the dense ring-indexed client bidi stream table.
@@ -75,8 +79,16 @@ pub struct StreamState {
     rx_notified: bool,
     // --- Transmit side ---
     tx_buf: Vec<u8>,
-    tx_head: usize,
+    /// Stream offset of `tx_buf[0]`.
+    tx_base_off: u64,
+    /// Highest contiguous acknowledged stream offset (`>= tx_base_off`).
+    tx_acked_off: u64,
+    /// Highest stream offset transmitted so far (`>= tx_acked_off`).
     tx_sent_off: u64,
+    /// Out-of-order acknowledged half-open ranges `[start, end)` above `tx_acked_off`.
+    tx_acked_ooo: Vec<(u64, u64)>,
+    /// Lost `(offset, len, fin)` slices queued for retransmission.
+    tx_retransmit: Vec<(u64, u32, bool)>,
     tx_fin: bool,
     tx_fin_sent: bool,
     tx_fin_acked: bool,
@@ -105,8 +117,11 @@ impl StreamState {
             rx_window,
             rx_notified: false,
             tx_buf: Vec::new(),
-            tx_head: 0,
+            tx_base_off: 0,
+            tx_acked_off: 0,
             tx_sent_off: 0,
+            tx_acked_ooo: Vec::new(),
+            tx_retransmit: Vec::new(),
             tx_fin: tx_done,
             tx_fin_sent: tx_done,
             tx_fin_acked: tx_done,
@@ -123,8 +138,91 @@ impl StreamState {
     }
 
     #[inline]
-    fn tx_pending(&self) -> &[u8] {
-        &self.tx_buf[self.tx_head..]
+    fn tx_unsent_len(&self) -> usize {
+        let sent_idx = usize::try_from(self.tx_sent_off.saturating_sub(self.tx_base_off)).unwrap_or(self.tx_buf.len());
+        self.tx_buf.len().saturating_sub(sent_idx)
+    }
+
+    #[inline]
+    fn tx_compact(&mut self) {
+        let acked_idx = usize::try_from(self.tx_acked_off.saturating_sub(self.tx_base_off))
+            .unwrap_or(self.tx_buf.len())
+            .min(self.tx_buf.len());
+        if acked_idx == self.tx_buf.len() {
+            self.tx_buf.clear();
+            self.tx_base_off = self.tx_acked_off;
+        } else if acked_idx >= self.tx_buf.len() / 2 {
+            let rem = self.tx_buf.len() - acked_idx;
+            self.tx_buf.copy_within(acked_idx.., 0);
+            self.tx_buf.truncate(rem);
+            self.tx_base_off = self.tx_acked_off;
+        }
+    }
+
+    fn mark_tx_acked(&mut self, offset: u64, len: u64) -> u64 {
+        let end = offset.saturating_add(len);
+        if end <= self.tx_acked_off {
+            return 0;
+        }
+        let prev_acked = self.tx_acked_off;
+        if offset <= self.tx_acked_off {
+            // In-order ACK fast path: zero allocation!
+            self.tx_acked_off = end;
+            if !self.tx_acked_ooo.is_empty() {
+                let mut i = 0;
+                while i < self.tx_acked_ooo.len() {
+                    let (s, e) = self.tx_acked_ooo[i];
+                    if s <= self.tx_acked_off {
+                        self.tx_acked_off = self.tx_acked_off.max(e);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if i > 0 {
+                    self.tx_acked_ooo.drain(..i);
+                }
+            }
+            self.tx_compact();
+            self.tx_acked_off.saturating_sub(prev_acked)
+        } else {
+            // Out-of-order ACK: insert and merge into `tx_acked_ooo`.
+            self.tx_acked_ooo.push((offset, end));
+            self.tx_acked_ooo.sort_unstable_by_key(|r| r.0);
+            let mut w = 0usize;
+            for i in 0..self.tx_acked_ooo.len() {
+                let (s, e) = self.tx_acked_ooo[i];
+                if w > 0 && s <= self.tx_acked_ooo[w - 1].1 {
+                    self.tx_acked_ooo[w - 1].1 = self.tx_acked_ooo[w - 1].1.max(e);
+                } else {
+                    self.tx_acked_ooo[w] = (s, e);
+                    w += 1;
+                }
+            }
+            self.tx_acked_ooo.truncate(w);
+            0
+        }
+    }
+
+    #[inline]
+    fn tx_unacked_len(&self) -> u64 {
+        let acked_idx = usize::try_from(self.tx_acked_off.saturating_sub(self.tx_base_off))
+            .unwrap_or(self.tx_buf.len())
+            .min(self.tx_buf.len());
+        (self.tx_buf.len() - acked_idx) as u64
+    }
+
+    fn queue_retransmit(&mut self, offset: u64, len: u32, fin: bool) {
+        if self.tx_reset {
+            return;
+        }
+        let end = offset.saturating_add(u64::from(len));
+        let start = offset.max(self.tx_acked_off);
+        let eff_len = u32::try_from(end.saturating_sub(start)).unwrap_or(0);
+        let eff_fin = fin && !self.tx_fin_acked;
+        if eff_len > 0 || eff_fin {
+            self.tx_retransmit.push((start, eff_len, eff_fin));
+        }
     }
 
     #[inline]
@@ -144,7 +242,10 @@ impl StreamState {
 
     #[inline]
     fn has_tx_work(&self) -> bool {
-        !self.tx_reset && (!self.tx_pending().is_empty() || (self.tx_fin && !self.tx_fin_sent))
+        !self.tx_reset
+            && (!self.tx_retransmit.is_empty()
+                || self.tx_unsent_len() > 0
+                || (self.tx_fin && !self.tx_fin_sent))
     }
 
     /// Pushes an incoming `STREAM` frame into this stream.
@@ -305,6 +406,18 @@ impl ClosedSeqSet {
     }
 }
 
+/// Result of encoding 1-RTT stream & flow-control frames into a packet payload.
+#[derive(Debug, Default)]
+pub struct EncodedStreamMeta {
+    pub bytes_written: usize,
+    pub ctrl_flags: u16,
+    pub max_stream_data_id: Option<u64>,
+    pub reset_stream: Option<(u64, u64, u64)>,
+    pub stop_sending: Option<(u64, u64)>,
+    pub stream_frames: [SentStreamFrame; MAX_STREAM_FRAMES_PER_PKT],
+    pub stream_frame_count: u8,
+}
+
 /// Actions produced by incoming stream / flow-control frames.
 #[derive(Default)]
 pub struct RxStreamOutcome {
@@ -362,8 +475,6 @@ pub struct StreamTable {
     pending_max_stream_data: Vec<u64>,
     pending_resets: Vec<(u64, u64, u64)>,
     pending_stop_sending: Vec<(u64, u64)>,
-    /// `(packet_number, stream_id)` for 1-RTT packets that carried a stream FIN.
-    pending_fin_acks: Vec<(u64, u64)>,
 }
 
 impl StreamTable {
@@ -409,7 +520,6 @@ impl StreamTable {
             pending_max_stream_data: Vec::new(),
             pending_resets: Vec::new(),
             pending_stop_sending: Vec::new(),
-            pending_fin_acks: Vec::new(),
         }
     }
 
@@ -675,10 +785,12 @@ impl StreamTable {
         if let Some(st) = self.get_mut(stream_id) {
             if !st.tx_reset && !st.tx_fin_sent {
                 let final_size = st.tx_sent_off;
-                dropped = (st.tx_buf.len() - st.tx_head) as u64;
+                dropped = st.tx_unacked_len();
                 st.tx_reset = true;
                 st.tx_buf.clear();
-                st.tx_head = 0;
+                st.tx_base_off = st.tx_sent_off;
+                st.tx_acked_off = st.tx_sent_off;
+                st.tx_retransmit.clear();
                 self.pending_resets.push((stream_id, error_code, final_size));
             }
             out.stopped = Some((StreamId(stream_id), error_code));
@@ -823,7 +935,7 @@ impl StreamTable {
             if st.tx_reset || st.tx_fin {
                 return Err(QuicError::StreamClosed);
             }
-            let queued_len = (st.tx_buf.len() - st.tx_head) as u64;
+            let queued_len = st.tx_unsent_len() as u64;
             let stream_avail = st.tx_max_data.saturating_sub(st.tx_sent_off.saturating_add(queued_len));
             // Bound buffered bytes per stream to the stream's flow-control window (plus at least 16 KiB
             // headroom only if peer already granted it) and the connection's `send_window` so
@@ -832,7 +944,7 @@ impl StreamTable {
                 .unwrap_or(usize::MAX);
             let take = data.len().min(max_accept);
             if take > 0 {
-                compact_buf(&mut st.tx_buf, &mut st.tx_head);
+                st.tx_compact();
                 st.tx_buf.extend_from_slice(&data[..take]);
             }
             if take < data.len() {
@@ -880,10 +992,12 @@ impl StreamTable {
             if st.tx_reset {
                 return Ok(());
             }
-            let dropped = (st.tx_buf.len() - st.tx_head) as u64;
+            let dropped = st.tx_unacked_len();
             st.tx_reset = true;
             st.tx_buf.clear();
-            st.tx_head = 0;
+            st.tx_base_off = st.tx_sent_off;
+            st.tx_acked_off = st.tx_sent_off;
+            st.tx_retransmit.clear();
             (st.tx_sent_off, dropped)
         };
         self.tx_buffered = self.tx_buffered.saturating_sub(dropped);
@@ -925,10 +1039,13 @@ impl StreamTable {
                 if s.tx_reset {
                     continue;
                 }
-                if s.tx_pending().is_empty() && s.tx_fin && !s.tx_fin_sent {
+                if !s.tx_retransmit.is_empty() {
                     return true;
                 }
-                if !s.tx_pending().is_empty()
+                if s.tx_unsent_len() == 0 && s.tx_fin && !s.tx_fin_sent {
+                    return true;
+                }
+                if s.tx_unsent_len() > 0
                     && conn_room > 0
                     && s.tx_max_data > s.tx_sent_off
                 {
@@ -939,36 +1056,45 @@ impl StreamTable {
         false
     }
 
-    /// Encodes pending flow-control, reset, stop-sending, and `STREAM` frames directly
-    /// into `out`, returning the number of bytes written.
-    pub fn encode_frames(&mut self, pn: u64, out: &mut [u8]) -> usize {
+    /// Encodes pending flow-control, reset, stop-sending, and `STREAM` frames (retransmits first)
+    /// directly into `out`, returning exact metadata for RFC 9002 loss/ACK tracking with zero
+    /// heap allocation.
+    pub fn encode_frames_tracked(&mut self, out: &mut [u8]) -> EncodedStreamMeta {
+        let mut meta = EncodedStreamMeta::default();
         let mut pos = 0usize;
 
         if let Some(limit) = self.max_data_to_send {
             if let Ok(n) = encode_frame(&Frame::MaxData(limit), &mut out[pos..]) {
                 pos += n;
                 self.max_data_to_send = None;
+                meta.ctrl_flags |= CTRL_MAX_DATA;
             }
         }
         if let Some(limit) = self.max_streams_bidi_to_send {
             if let Ok(n) = encode_frame(&Frame::MaxStreams { bidi: true, max_streams: limit }, &mut out[pos..]) {
                 pos += n;
                 self.max_streams_bidi_to_send = None;
+                meta.ctrl_flags |= CTRL_MAX_STREAMS_BIDI;
             }
         }
         if let Some(limit) = self.max_streams_uni_to_send {
             if let Ok(n) = encode_frame(&Frame::MaxStreams { bidi: false, max_streams: limit }, &mut out[pos..]) {
                 pos += n;
                 self.max_streams_uni_to_send = None;
+                meta.ctrl_flags |= CTRL_MAX_STREAMS_UNI;
             }
         }
 
-        while let Some(id) = self.pending_max_stream_data.last().copied() {
+        while meta.max_stream_data_id.is_none() {
+            let Some(id) = self.pending_max_stream_data.last().copied() else {
+                break;
+            };
             let limit = self.get_mut(id).map(|s| s.rx_max_data);
             if let Some(max_data) = limit {
                 if let Ok(n) = encode_frame(&Frame::MaxStreamData { stream_id: id, max_data }, &mut out[pos..]) {
                     pos += n;
                     self.pending_max_stream_data.pop();
+                    meta.max_stream_data_id = Some(id);
                 } else {
                     break;
                 }
@@ -977,129 +1103,220 @@ impl StreamTable {
             }
         }
 
-        while let Some(&(stream_id, error_code, final_size)) = self.pending_resets.last() {
+        if let Some(&(stream_id, error_code, final_size)) = self.pending_resets.last() {
             if let Ok(n) = encode_frame(
                 &Frame::ResetStream { stream_id, error_code, final_size },
                 &mut out[pos..],
             ) {
                 pos += n;
                 self.pending_resets.pop();
-            } else {
-                break;
+                meta.reset_stream = Some((stream_id, error_code, final_size));
             }
         }
 
-        while let Some(&(stream_id, error_code)) = self.pending_stop_sending.last() {
+        if let Some(&(stream_id, error_code)) = self.pending_stop_sending.last() {
             if let Ok(n) = encode_frame(&Frame::StopSending { stream_id, error_code }, &mut out[pos..]) {
                 pos += n;
                 self.pending_stop_sending.pop();
-            } else {
-                break;
+                meta.stop_sending = Some((stream_id, error_code));
             }
         }
 
-        // Round-robin STREAM framing directly into `out[pos..]`.
+        // Round-robin STREAM framing directly into `out[pos..]` (retransmits first, then new data).
         let mut remaining_rounds = self.tx_queue.len();
-        while remaining_rounds > 0 && out.len().saturating_sub(pos) >= 12 {
+        while remaining_rounds > 0
+            && usize::from(meta.stream_frame_count) < MAX_STREAM_FRAMES_PER_PKT
+            && out.len().saturating_sub(pos) >= 12
+        {
             remaining_rounds -= 1;
             if let Some(id) = self.tx_queue.pop_front() {
-            let rem = out.len().saturating_sub(pos);
-            let conn_room = self.tx_max_data.saturating_sub(self.tx_data_sent);
-            let mut keep_in_queue = false;
-            let mut fin_sent_now = false;
-            let mut bytes_sent = 0usize;
+                let rem = out.len().saturating_sub(pos);
+                let conn_room = self.tx_max_data.saturating_sub(self.tx_data_sent);
+                let mut keep_in_queue = false;
+                let mut bytes_sent = 0usize;
+                let mut recorded: Option<SentStreamFrame> = None;
 
-            if let Some(st) = self.get_mut(id) {
-                st.tx_queued = false;
-                if !st.tx_reset {
-                    let pending_len = st.tx_buf.len() - st.tx_head;
-                    let stream_room = st.tx_max_data.saturating_sub(st.tx_sent_off);
-                    let fc_room = usize::try_from(conn_room.min(stream_room)).unwrap_or(usize::MAX);
+                if let Some(st) = self.get_mut(id) {
+                    st.tx_queued = false;
+                    if !st.tx_reset {
+                        if let Some((r_off, r_len, r_fin)) = st.tx_retransmit.pop() {
+                            // Retransmit lost slice from `tx_buf`.
+                            let hdr_base = 1
+                                + varint::encoded_len(id).unwrap_or(8)
+                                + if r_off > 0 { varint::encoded_len(r_off).unwrap_or(8) } else { 0 };
+                            let payload_cap = rem.saturating_sub(hdr_base + 2);
+                            let avail_start = usize::try_from(r_off.saturating_sub(st.tx_base_off))
+                                .unwrap_or(st.tx_buf.len())
+                                .min(st.tx_buf.len());
+                            let avail_len = (r_len as usize).min(st.tx_buf.len().saturating_sub(avail_start));
+                            let take = avail_len.min(payload_cap);
+                            let fin_now = r_fin && take == avail_len;
+                            if take > 0 || fin_now {
+                                let data = &st.tx_buf[avail_start..avail_start + take];
+                                let frame = Frame::Stream(StreamFrame {
+                                    stream_id: id,
+                                    offset: r_off,
+                                    fin: fin_now,
+                                    has_len: true,
+                                    data,
+                                });
+                                if let Ok(n) = encode_frame(&frame, &mut out[pos..]) {
+                                    pos += n;
+                                    recorded = Some(SentStreamFrame {
+                                        stream_id: id,
+                                        offset: r_off,
+                                        len: take as u32,
+                                        fin: fin_now,
+                                    });
+                                    let left = avail_len - take;
+                                    if left > 0 || (r_fin && !fin_now) {
+                                        st.tx_retransmit.push((r_off + take as u64, left as u32, r_fin));
+                                    }
+                                } else {
+                                    st.tx_retransmit.push((r_off, r_len, r_fin));
+                                }
+                            } else {
+                                st.tx_retransmit.push((r_off, r_len, r_fin));
+                            }
+                        } else {
+                            // Transmit new bytes from `tx_sent_off`.
+                            let sent_idx = usize::try_from(st.tx_sent_off.saturating_sub(st.tx_base_off))
+                                .unwrap_or(st.tx_buf.len())
+                                .min(st.tx_buf.len());
+                            let pending_len = st.tx_buf.len().saturating_sub(sent_idx);
+                            let stream_room = st.tx_max_data.saturating_sub(st.tx_sent_off);
+                            let fc_room = usize::try_from(conn_room.min(stream_room)).unwrap_or(usize::MAX);
 
-                    // Compute exact STREAM header size (type + stream_id + optional offset + len varint).
-                    let hdr_base = 1
-                        + varint::encoded_len(id).unwrap_or(8)
-                        + if st.tx_sent_off > 0 { varint::encoded_len(st.tx_sent_off).unwrap_or(8) } else { 0 };
-                    // Reserve 2 bytes for the length varint (always enough for <= 16383-byte UDP payload).
-                    let payload_cap = rem.saturating_sub(hdr_base + 2);
-                    let take = pending_len.min(fc_room).min(payload_cap);
-                    let fin = st.tx_fin && !st.tx_fin_sent && take == pending_len;
+                            let hdr_base = 1
+                                + varint::encoded_len(id).unwrap_or(8)
+                                + if st.tx_sent_off > 0 { varint::encoded_len(st.tx_sent_off).unwrap_or(8) } else { 0 };
+                            let payload_cap = rem.saturating_sub(hdr_base + 2);
+                            let take = pending_len.min(fc_room).min(payload_cap);
+                            let fin = st.tx_fin && !st.tx_fin_sent && take == pending_len;
 
-                    if take > 0 || fin {
-                        let data = &st.tx_buf[st.tx_head..st.tx_head + take];
-                        let frame = Frame::Stream(StreamFrame {
-                            stream_id: id,
-                            offset: st.tx_sent_off,
-                            fin,
-                            has_len: true,
-                            data,
-                        });
-                        if let Ok(n) = encode_frame(&frame, &mut out[pos..]) {
-                            pos += n;
-                            st.tx_head += take;
-                            st.tx_sent_off += take as u64;
-                            bytes_sent = take;
-                            compact_buf(&mut st.tx_buf, &mut st.tx_head);
-                            if fin {
-                                st.tx_fin_sent = true;
-                                fin_sent_now = true;
+                            if take > 0 || fin {
+                                let off = st.tx_sent_off;
+                                let data = &st.tx_buf[sent_idx..sent_idx + take];
+                                let frame = Frame::Stream(StreamFrame {
+                                    stream_id: id,
+                                    offset: off,
+                                    fin,
+                                    has_len: true,
+                                    data,
+                                });
+                                if let Ok(n) = encode_frame(&frame, &mut out[pos..]) {
+                                    pos += n;
+                                    st.tx_sent_off += take as u64;
+                                    bytes_sent = take;
+                                    if fin {
+                                        st.tx_fin_sent = true;
+                                    }
+                                    recorded = Some(SentStreamFrame {
+                                        stream_id: id,
+                                        offset: off,
+                                        len: take as u32,
+                                        fin,
+                                    });
+                                }
+                            } else if pending_len > 0 && fc_room == 0 {
+                                st.tx_blocked = true;
                             }
                         }
-                    } else if pending_len > 0 && fc_room == 0 {
-                        st.tx_blocked = true;
-                    }
 
-                    if st.has_tx_work() {
-                        st.tx_queued = true;
-                        keep_in_queue = true;
+                        if st.has_tx_work() {
+                            st.tx_queued = true;
+                            keep_in_queue = true;
+                        }
                     }
                 }
-            }
 
-            if bytes_sent > 0 {
-                self.tx_data_sent = self.tx_data_sent.saturating_add(bytes_sent as u64);
-                self.tx_buffered = self.tx_buffered.saturating_sub(bytes_sent as u64);
-            }
-            if fin_sent_now {
-                self.pending_fin_acks.push((pn, id));
-            }
-            if keep_in_queue {
-                self.tx_queue.push_back(id);
-            }
+                if let Some(sf) = recorded {
+                    meta.stream_frames[usize::from(meta.stream_frame_count)] = sf;
+                    meta.stream_frame_count += 1;
+                }
+                if bytes_sent > 0 {
+                    self.tx_data_sent = self.tx_data_sent.saturating_add(bytes_sent as u64);
+                }
+                if keep_in_queue {
+                    self.tx_queue.push_back(id);
+                }
             }
         }
 
-        pos
+        meta.bytes_written = pos;
+        meta
     }
 
-    /// Processes a received 1-RTT `ACK` frame, returning stream IDs whose FIN was just acknowledged.
-    pub fn on_app_ack(&mut self, ack: &crate::fused::frame::AckFrame<'_>) -> Vec<StreamId> {
-        if self.pending_fin_acks.is_empty() {
-            return Vec::new();
-        }
-        let mut finished = Vec::new();
-        let mut i = 0;
-        while i < self.pending_fin_acks.len() {
-            let (pn, sid) = self.pending_fin_acks[i];
-            if ack.ranges().any(|(s, e)| pn >= s && pn <= e) {
-                self.pending_fin_acks.swap_remove(i);
-                if let Some(st) = self.get_mut(sid) {
-                    st.tx_fin_acked = true;
-                }
-                self.remove_if_reapable(sid);
-                finished.push(StreamId(sid));
-            } else {
-                i += 1;
+    /// Processes an acknowledged `STREAM` frame from a 1-RTT packet (zero allocation).
+    ///
+    /// Releases `send_window` credit (`tx_buffered`) as bytes are acknowledged (N5).
+    pub fn on_stream_frame_acked(&mut self, sf: SentStreamFrame, fin_acked_out: &mut Vec<StreamId>) {
+        let mut finished_now = false;
+        let mut released = 0u64;
+        if let Some(st) = self.get_mut(sf.stream_id) {
+            released = st.mark_tx_acked(sf.offset, u64::from(sf.len));
+            if sf.fin && !st.tx_fin_acked {
+                st.tx_fin_acked = true;
+                finished_now = true;
             }
         }
-        finished
+        if released > 0 {
+            self.tx_buffered = self.tx_buffered.saturating_sub(released);
+        }
+        if finished_now {
+            self.remove_if_reapable(sf.stream_id);
+            fin_acked_out.push(StreamId(sf.stream_id));
+        }
+    }
+
+    /// Re-queues a lost `STREAM` frame for retransmission.
+    pub fn on_stream_frame_lost(&mut self, sf: SentStreamFrame) {
+        let mut should_enqueue = false;
+        if let Some(st) = self.get_mut(sf.stream_id) {
+            st.queue_retransmit(sf.offset, sf.len, sf.fin);
+            if st.has_tx_work() && !st.tx_queued {
+                st.tx_queued = true;
+                should_enqueue = true;
+            }
+        }
+        if should_enqueue {
+            self.tx_queue.push_back(sf.stream_id);
+        }
+    }
+
+    /// Re-queues any stream or flow-control control frames carried in a lost 1-RTT packet.
+    pub fn on_control_lost(&mut self, pkt: &SentPacket) {
+        if (pkt.ctrl_flags & CTRL_MAX_DATA) != 0 {
+            self.max_data_to_send = Some(self.rx_max_data);
+        }
+        if (pkt.ctrl_flags & CTRL_MAX_STREAMS_BIDI) != 0 {
+            self.max_streams_bidi_to_send = Some(self.local_max_streams_bidi);
+        }
+        if (pkt.ctrl_flags & CTRL_MAX_STREAMS_UNI) != 0 {
+            self.max_streams_uni_to_send = Some(self.local_max_streams_uni);
+        }
+        if let Some(sid) = pkt.max_stream_data_id {
+            if self.get_mut(sid).is_some() && !self.pending_max_stream_data.contains(&sid) {
+                self.pending_max_stream_data.push(sid);
+            }
+        }
+        if let Some(r) = pkt.reset_stream {
+            self.pending_resets.push(r);
+        }
+        if let Some(ss) = pkt.stop_sending {
+            self.pending_stop_sending.push(ss);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn encode_frames(&mut self, _pn: u64, out: &mut [u8]) -> usize {
+        self.encode_frames_tracked(out).bytes_written
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fused::frame::AckFrame;
 
     fn test_params() -> TransportParams {
         TransportParams {
@@ -1162,19 +1379,13 @@ mod tests {
         assert!(tbl.has_pending_tx());
 
         let mut wire = [0u8; 256];
-        let written = tbl.encode_frames(7, &mut wire);
-        assert!(written > 0);
+        let meta = tbl.encode_frames_tracked(&mut wire);
+        assert!(meta.bytes_written > 0);
+        assert_eq!(meta.stream_frame_count, 1);
         assert!(!tbl.has_pending_tx());
 
-        let ack = AckFrame {
-            largest_acked: 7,
-            ack_delay: 0,
-            first_ack_range: 0,
-            range_count: 0,
-            ranges_bytes: &[],
-            ecn: None,
-        };
-        let finished = tbl.on_app_ack(&ack);
+        let mut finished = Vec::new();
+        tbl.on_stream_frame_acked(meta.stream_frames[0], &mut finished);
         assert_eq!(finished, vec![StreamId(0)]);
         // Slot should be reaped now.
         assert!(tbl.client_bidi[0].is_none());
@@ -1320,13 +1531,18 @@ mod tests {
         assert_eq!(tbl.on_max_data(1024), vec![StreamId(9)]);
         assert!(tbl.has_pending_tx());
 
-        // finish_stream + FIN-only has_pending_tx + non-matching ACK
+        // finish_stream + FIN-only has_pending_tx + non-fin ACK
         let _ = tbl.encode_frames(3, &mut pkt);
         assert_eq!(tbl.finish_stream(StreamId(9)), Ok(()));
         assert!(tbl.has_pending_tx());
-        let _ = tbl.encode_frames(4, &mut pkt);
-        let miss_ack = AckFrame { largest_acked: 2, ack_delay: 0, first_ack_range: 0, range_count: 0, ranges_bytes: &[], ecn: None };
-        assert!(tbl.on_app_ack(&miss_ack).is_empty());
+        let meta4 = tbl.encode_frames_tracked(&mut pkt);
+        assert!(meta4.bytes_written > 0);
+        let mut fin_out = Vec::new();
+        tbl.on_stream_frame_acked(
+            SentStreamFrame { stream_id: 9, offset: 0, len: 0, fin: false },
+            &mut fin_out,
+        );
+        assert!(fin_out.is_empty());
 
         // reset_stream (twice = idempotent) + finish_stream/write_stream after reset -> StreamClosed
         assert_eq!(tbl.reset_stream(StreamId(5), 0x11), Ok(()));
@@ -1457,13 +1673,15 @@ mod tests {
         let tx_seed = [0xCDu8; 2048];
         assert_eq!(tbl.write_stream(StreamId(0), &tx_seed, false), Ok(2048));
         let mut tx_written = 2048usize;
-        let mut pn = 1u64;
         let mut pkt = [0u8; 1024];
+        let mut fin_scratch = Vec::new();
         while tx_written < total {
-            // Encode ~1000 bytes (leaves >= 1000 bytes live in tx_buf).
-            let n = tbl.encode_frames(pn, &mut pkt);
-            pn += 1;
-            assert!(n > 0);
+            // Encode ~1000 bytes (leaves >= 1000 bytes live in tx_buf), then ACK it so tx_buf compacts.
+            let meta = tbl.encode_frames_tracked(&mut pkt);
+            assert!(meta.bytes_written > 0);
+            for sf in &meta.stream_frames[..usize::from(meta.stream_frame_count)] {
+                tbl.on_stream_frame_acked(*sf, &mut fin_scratch);
+            }
             // Keep flow control open well ahead of sent bytes.
             let _ = tbl.on_max_data((tx_written as u64) + (window as u64) * 4);
             let _ = tbl.on_max_stream_data(0, (tx_written as u64) + (window as u64) * 2);
@@ -1501,16 +1719,12 @@ mod tests {
         let _ = tbl.drain_stream_direct(StreamId(0), 16, |_, _| {}).expect("drain 0");
         assert_eq!(tbl.write_stream(StreamId(0), b"rsp", true), Ok(3));
         let mut wire = [0u8; 256];
-        assert!(tbl.encode_frames(1, &mut wire) > 0);
-        let ack = AckFrame {
-            largest_acked: 1,
-            ack_delay: 0,
-            first_ack_range: 0,
-            range_count: 0,
-            ranges_bytes: &[],
-            ecn: None,
-        };
-        assert_eq!(tbl.on_app_ack(&ack), vec![StreamId(0)]);
+        let meta = tbl.encode_frames_tracked(&mut wire);
+        assert!(meta.bytes_written > 0);
+        assert_eq!(meta.stream_frame_count, 1);
+        let mut fin_acked = Vec::new();
+        tbl.on_stream_frame_acked(meta.stream_frames[0], &mut fin_acked);
+        assert_eq!(fin_acked, vec![StreamId(0)]);
         assert!(!tbl.contains(0), "stream 0 must be reaped");
         let rx_before = tbl.rx_data_highest;
 
@@ -1690,15 +1904,11 @@ mod tests {
             assert!(fin);
             tbl.finish_stream(StreamId(id)).expect("finish hi");
             let mut out_buf = [0u8; 64];
-            let _ = tbl.encode_frames(seq, &mut out_buf);
-            let _ = tbl.on_app_ack(&crate::fused::frame::AckFrame {
-                largest_acked: seq,
-                ack_delay: 0,
-                first_ack_range: 0,
-                range_count: 0,
-                ranges_bytes: &[],
-                ecn: None,
-            });
+            let meta = tbl.encode_frames_tracked(&mut out_buf);
+            let mut fin_acked = Vec::new();
+            for sf in &meta.stream_frames[..usize::from(meta.stream_frame_count)] {
+                tbl.on_stream_frame_acked(*sf, &mut fin_acked);
+            }
             assert!(tbl.get_mut(id).is_none(), "stream {id} must be reaped");
         }
 

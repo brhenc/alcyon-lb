@@ -25,6 +25,7 @@ const TP_PREFERRED_ADDRESS: u64 = 0x0d;
 const TP_ACTIVE_CONNECTION_ID_LIMIT: u64 = 0x0e;
 const TP_INITIAL_SCID: u64 = 0x0f;
 const TP_RETRY_SCID: u64 = 0x10;
+const TP_MIN_ACK_DELAY: u64 = 0xff04_de1b;
 
 /// Default RFC 9000 §18.2 values.
 pub const DEFAULT_MAX_UDP_PAYLOAD_SIZE: u64 = 65527;
@@ -67,6 +68,8 @@ pub struct TransportParams {
     pub active_connection_id_limit: u64,
     pub initial_source_connection_id: Option<ConnectionId>,
     pub retry_source_connection_id: Option<ConnectionId>,
+    /// `min_ack_delay` in microseconds (draft-ietf-quic-ack-frequency-07, ID `0xff04de1b`).
+    pub min_ack_delay_us: Option<u64>,
 }
 
 impl Default for TransportParams {
@@ -88,6 +91,7 @@ impl Default for TransportParams {
             active_connection_id_limit: DEFAULT_ACTIVE_CID_LIMIT,
             initial_source_connection_id: None,
             retry_source_connection_id: None,
+            min_ack_delay_us: None,
         }
     }
 }
@@ -123,6 +127,7 @@ impl TransportParams {
             active_connection_id_limit: DEFAULT_ACTIVE_CID_LIMIT,
             initial_source_connection_id: Some(scid),
             retry_source_connection_id: rscid,
+            min_ack_delay_us: config.ack_frequency.map(|_| 1_000),
         }
     }
 
@@ -177,6 +182,9 @@ impl TransportParams {
         }
         if let Some(cid) = self.retry_source_connection_id {
             put_bytes(&mut out, TP_RETRY_SCID, cid.as_bytes());
+        }
+        if let Some(us) = self.min_ack_delay_us {
+            put_varint(&mut out, TP_MIN_ACK_DELAY, us);
         }
         out
     }
@@ -280,9 +288,20 @@ impl TransportParams {
                     }
                     tp.initial_source_connection_id = Some(ConnectionId::new(val));
                 }
+                TP_MIN_ACK_DELAY => {
+                    if tp.min_ack_delay_us.is_some() {
+                        return Err(ParamError::Duplicate(id));
+                    }
+                    tp.min_ack_delay_us = Some(decode_exact_varint(val, id)?);
+                }
                 _ => {
                     // RFC 9000 §18.1: unknown transport parameters MUST be ignored.
                 }
+            }
+        }
+        if let Some(min_us) = tp.min_ack_delay_us {
+            if min_us > tp.max_ack_delay_ms.saturating_mul(1_000) {
+                return Err(ParamError::InvalidValue(TP_MIN_ACK_DELAY));
             }
         }
         Ok(tp)

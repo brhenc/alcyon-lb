@@ -9,14 +9,13 @@
 //!
 //! # `QuicConfig` field coverage (tracked for Q-4 / Q-5 closure)
 //!
-//! - Honoured in Q-2 / Q-3: `max_idle_timeout`, `max_concurrent_bidi_streams`,
+//! - Honoured in Q-2 / Q-3 / Q-4: `max_idle_timeout`, `max_concurrent_bidi_streams`,
 //!   `max_concurrent_uni_streams`, `stream_receive_window`, `receive_window`,
 //!   `send_window`, `initial_rtt`, `initial_mtu`, `min_mtu`, `require_retry`,
-//!   `retry_threshold`, `anti_amplification_factor`.
+//!   `retry_threshold`, `anti_amplification_factor`, `packet_threshold`, `ack_frequency`.
 //! - `alpn_protocols`: harmless — the config parser already defaults `quic` binds to
 //!   `alpn h3` and `BindTls` carries the negotiated ALPN list directly into `rustls`.
 //! - `enable_gso`: out of scope by decision (single-datagram UDP send path).
-//! - `packet_threshold`, `ack_frequency`: deferred to Q-4 (loss recovery & ACK frequency).
 
 pub mod crypto_stream;
 pub mod endpoint;
@@ -24,6 +23,7 @@ pub mod frame;
 pub mod header;
 pub mod params;
 pub mod protect;
+pub mod recovery;
 pub mod retry;
 pub mod streams;
 pub mod varint;

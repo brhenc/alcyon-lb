@@ -27,7 +27,7 @@ use crate::crypto::{ResetKey, TokenKey};
 use crate::endpoint::{AckTotals, ConnInfo, ConnPhase};
 use crate::error::{QuicError, Result};
 use crate::fused::crypto_stream::{CryptoRecvBuf, CryptoSendBuf, FusedTls};
-use crate::fused::frame::{encode_ack, encode_frame, Frame, FrameIter};
+use crate::fused::frame::{encode_frame, AckFrame, Frame, FrameIter};
 use crate::fused::header::{
     encode_long_header, encode_short_header, parse_header, LongPacketType, PacketHeader,
     QUIC_VERSION_1,
@@ -36,6 +36,9 @@ use crate::fused::params::TransportParams;
 use crate::fused::protect::{
     decrypt_after_hp, encode_pn_len, initial_keys_v1, open_in_place, remove_header_protection,
     seal_in_place,
+};
+use crate::fused::recovery::{
+    AckTracker, RecoveryState, SentPacket, CTRL_ACK_FREQUENCY, CTRL_HANDSHAKE_DONE, CTRL_PING,
 };
 use crate::fused::retry::build_retry_packet;
 use crate::fused::streams::StreamTable;
@@ -50,70 +53,11 @@ const MIN_INITIAL_DGRAM_LEN: usize = 1200;
 /// AEAD tag length for QUIC v1 ciphersuites (AES-GCM / ChaCha20-Poly1305).
 const AEAD_TAG_LEN: usize = 16;
 
-/// Maximum PTO backoff exponent before giving up to idle timeout.
-const MAX_PTO_COUNT: u32 = 6;
-
 /// QUIC transport error codes (RFC 9000 §20.1).
 const ERR_NO_ERROR: u64 = 0x00;
 const ERR_PROTOCOL_VIOLATION: u64 = 0x0a;
 const ERR_TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
 const ERR_CRYPTO_BUFFER_EXCEEDED: u64 = 0x0d;
-
-/// Compact set of received packet numbers for generating ACK frames.
-#[derive(Default)]
-struct AckTracker {
-    /// Sorted, non-overlapping inclusive ranges `(start, end)` in ascending order.
-    ranges: Vec<(u64, u64)>,
-    largest: Option<u64>,
-    ack_needed: bool,
-}
-
-impl AckTracker {
-    /// Records `pn`. Returns `true` if `pn` is new, `false` if duplicate.
-    fn record(&mut self, pn: u64) -> bool {
-        for &(s, e) in &self.ranges {
-            if pn >= s && pn <= e {
-                return false;
-            }
-        }
-        self.largest = Some(self.largest.map_or(pn, |l| l.max(pn)));
-        self.ranges.push((pn, pn));
-        self.ranges.sort_unstable_by_key(|r| r.0);
-        // Merge adjacent/overlapping ranges.
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len());
-        for (s, e) in self.ranges.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1.saturating_add(1) {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
-            }
-            merged.push((s, e));
-        }
-        // Keep the highest 32 ranges (plenty for handshake/ACK frames).
-        if merged.len() > 32 {
-            let excess = merged.len() - 32;
-            merged.drain(..excess);
-        }
-        self.ranges = merged;
-        true
-    }
-
-    /// Encodes an ACK frame into `out`, returning bytes written.
-    fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        let &(hi_start, hi_end) = self.ranges.last()?;
-        let first_range = hi_end - hi_start;
-        let mut additional = Vec::with_capacity(self.ranges.len().saturating_sub(1));
-        let mut prev_start = hi_start;
-        for &(s, e) in self.ranges[..self.ranges.len() - 1].iter().rev() {
-            let gap = prev_start.checked_sub(e)?.checked_sub(2)?;
-            let range_len = e - s;
-            additional.push((gap, range_len));
-            prev_start = s;
-        }
-        encode_ack(hi_end, 0, first_range, &additional, None, out).ok()
-    }
-}
 
 /// One QUIC packet number space (Initial, Handshake, or 1-RTT Application Data).
 struct PacketSpace {
@@ -173,9 +117,17 @@ struct FusedConn {
     /// Negotiated idle timeout.
     idle_timeout: Option<Duration>,
     idle_deadline: Option<Instant>,
-    /// PTO retransmission timer for handshake / `HANDSHAKE_DONE`.
-    pto_deadline: Option<Instant>,
-    pto_count: u32,
+    /// RFC 9002 loss detection, PTO, RTT, Cubic CC, and ACK compliance (Q-4).
+    recovery: RecoveryState,
+    /// Peer ACK delay parameters (from client transport parameters).
+    peer_max_ack_delay: Duration,
+    peer_ack_delay_exp: u8,
+    /// Local delayed-ACK policy (updated if peer sends `ACK_FREQUENCY`).
+    local_ack_threshold: u32,
+    local_max_ack_delay: Duration,
+    /// Pending `ACK_FREQUENCY` frame `(threshold, max_delay_us, reorder_threshold)` to send in 1-RTT.
+    ack_freq_to_send: Option<(u64, u64, u64)>,
+    ack_freq_seq: u64,
     /// Packet spaces.
     initial: PacketSpace,
     handshake: PacketSpace,
@@ -218,46 +170,45 @@ impl FusedConn {
         }
         if !self.initial.discarded
             && self.initial.keys.is_some()
-            && (self.initial.crypto_tx.has_unsent() || self.initial.rx_acks.ack_needed)
+            && (self.initial.crypto_tx.has_unsent()
+                || self.initial.rx_acks.ack_needed
+                || self.recovery.loss_probes[0] > 0)
         {
             return true;
         }
         if !self.handshake.discarded
             && self.handshake.keys.is_some()
-            && (self.handshake.crypto_tx.has_unsent() || self.handshake.rx_acks.ack_needed)
+            && (self.handshake.crypto_tx.has_unsent()
+                || self.handshake.rx_acks.ack_needed
+                || self.recovery.loss_probes[1] > 0)
         {
             return true;
         }
-        if self.app.keys.is_some()
-            && (self.handshake_done_queued
-                || self.app.crypto_tx.has_unsent()
-                || self.app.rx_acks.ack_needed
-                || self.streams.has_pending_tx())
-        {
-            return true;
+        if self.app.keys.is_some() {
+            if self.app.rx_acks.ack_needed || self.recovery.loss_probes[2] > 0 {
+                return true;
+            }
+            if self.recovery.cc.available_window() >= 64
+                && (self.handshake_done_queued
+                    || self.ack_freq_to_send.is_some()
+                    || self.app.crypto_tx.has_unsent()
+                    || self.streams.has_pending_tx())
+            {
+                return true;
+            }
         }
         false
     }
 
-    fn needs_pto(&self) -> bool {
-        (!self.initial.discarded && self.initial.crypto_tx.has_unacked())
-            || (!self.handshake.discarded && self.handshake.crypto_tx.has_unacked())
-            || (self.handshake_done_pn.is_some() && !self.handshake_done_acked)
-    }
-
-    fn arm_pto(&mut self, now: Instant, initial_rtt: Duration) {
-        if self.needs_pto() {
-            let shift = self.pto_count.min(MAX_PTO_COUNT);
-            let pto = initial_rtt.saturating_mul(3).saturating_mul(1u32 << shift);
-            self.pto_deadline = Some(now + pto);
-        } else {
-            self.pto_deadline = None;
-            self.pto_count = 0;
-        }
-    }
-
     fn next_timeout(&self) -> Option<Instant> {
-        self.pto_deadline.into_iter().chain(self.idle_deadline).min()
+        let loss_pto = self
+            .recovery
+            .loss_detection_timeout(self.handshake_complete, self.peer_max_ack_delay);
+        loss_pto
+            .into_iter()
+            .chain(self.app.rx_acks.ack_deadline)
+            .chain(self.idle_deadline)
+            .min()
     }
 }
 
@@ -299,8 +250,17 @@ pub struct FusedEndpoint {
     accepting: bool,
     /// Cached earliest timeout across active connections.
     next_timeout: Option<Instant>,
+    timeout_dirty: bool,
     /// Diagnostic counter matching `QuicEndpoint::transmit_polls`.
     transmit_polls: u64,
+    /// Process-wide ACK compliance sink (Q-4).
+    ack_sink: Option<Arc<AckTotals>>,
+    /// Endpoint-owned scratch buffers for zero-alloc ACK / loss / timeout paths (N1).
+    scratch_acked: Vec<SentPacket>,
+    scratch_lost: Vec<SentPacket>,
+    scratch_fin_acked: Vec<StreamId>,
+    scratch_handles: Vec<ConnHandle>,
+    scratch_expired: Vec<ConnHandle>,
 }
 
 impl FusedEndpoint {
@@ -335,7 +295,14 @@ impl FusedEndpoint {
             rx_scratch: Vec::with_capacity(2048),
             accepting: true,
             next_timeout: None,
+            timeout_dirty: false,
             transmit_polls: 0,
+            ack_sink: None,
+            scratch_acked: Vec::with_capacity(16),
+            scratch_lost: Vec::with_capacity(16),
+            scratch_fin_acked: Vec::with_capacity(8),
+            scratch_handles: Vec::with_capacity(32),
+            scratch_expired: Vec::with_capacity(8),
         })
     }
 
@@ -451,6 +418,12 @@ impl FusedEndpoint {
         initial.keys = Some(initial_keys);
 
         let idle_timeout = self.config.max_idle_timeout;
+        let max_udp_payload = usize::from(self.config.initial_mtu.max(self.config.min_mtu).max(1200));
+        let recovery = RecoveryState::new(
+            self.config.initial_rtt,
+            max_udp_payload,
+            self.config.packet_threshold,
+        );
         let conn = FusedConn {
             handle,
             remote,
@@ -461,11 +434,16 @@ impl FusedEndpoint {
             address_validated,
             bytes_received: 0,
             bytes_sent: 0,
-            max_udp_payload: usize::from(self.config.initial_mtu.max(self.config.min_mtu).max(1200)),
+            max_udp_payload,
             idle_timeout,
             idle_deadline: idle_timeout.map(|d| now + d),
-            pto_deadline: None,
-            pto_count: 0,
+            recovery,
+            peer_max_ack_delay: Duration::from_millis(25),
+            peer_ack_delay_exp: 3,
+            local_ack_threshold: 2,
+            local_max_ack_delay: Duration::from_millis(25),
+            ack_freq_to_send: None,
+            ack_freq_seq: 0,
             initial,
             handshake: PacketSpace::default(),
             app: PacketSpace::default(),
@@ -569,6 +547,7 @@ impl FusedEndpoint {
         let mut crypto_pushed = false;
         let mut peer_closed: Option<(u64, Vec<u8>)> = None;
         let mut protocol_err: Option<(u64, &'static str)> = None;
+        let mut deferred_ack: Option<AckFrame<'_>> = None;
 
         let iter = FrameIter::new(payload);
         for item in iter {
@@ -582,32 +561,29 @@ impl FusedEndpoint {
                     ack_eliciting = true;
                 }
                 Frame::Ack(ack) => {
-                    let initial_rtt = self.config.initial_rtt;
-                    let mut fin_acked = Vec::new();
-                    if let Some(conn) = self.conn_mut(handle) {
-                        let sp = match level {
-                            0 => &mut conn.initial,
-                            1 => &mut conn.handshake,
-                            _ => &mut conn.app,
-                        };
-                        sp.largest_acked = Some(
-                            sp.largest_acked
-                                .map_or(ack.largest_acked, |l| l.max(ack.largest_acked)),
-                        );
-                        if level == 0 || level == 1 {
-                            sp.crypto_tx.mark_acked();
-                        } else {
-                            if let Some(done_pn) = conn.handshake_done_pn {
-                                if ack.largest_acked >= done_pn {
-                                    conn.handshake_done_acked = true;
-                                }
-                            }
-                            fin_acked = conn.streams.on_app_ack(&ack);
-                        }
-                        conn.arm_pto(now, initial_rtt);
+                    if let Some(prev) = deferred_ack.replace(ack) {
+                        self.apply_ack_frame(handle, level, &prev, now, false);
                     }
-                    for stream_id in fin_acked {
-                        self.event_queue.push_back(TransportEvent::StreamFinished { conn: handle, stream_id });
+                }
+                Frame::ImmediateAck if level == 2 => {
+                    ack_eliciting = true;
+                    if let Some(conn) = self.conn_mut(handle) {
+                        conn.app.rx_acks.ack_needed = true;
+                        conn.app.rx_acks.ack_deadline = None;
+                    }
+                }
+                Frame::AckFrequency {
+                    ack_eliciting_threshold,
+                    request_max_ack_delay,
+                    ..
+                } if level == 2 => {
+                    ack_eliciting = true;
+                    if let Some(conn) = self.conn_mut(handle) {
+                        let thresh = u32::try_from(ack_eliciting_threshold.saturating_add(1))
+                            .unwrap_or(u32::MAX)
+                            .max(1);
+                        conn.local_ack_threshold = thresh;
+                        conn.local_max_ack_delay = Duration::from_micros(request_max_ack_delay);
                     }
                 }
                 Frame::Crypto { offset, data } => {
@@ -760,19 +736,115 @@ impl FusedEndpoint {
             return;
         }
 
+        if let Some(ack) = deferred_ack {
+            self.apply_ack_frame(handle, level, &ack, now, !ack_eliciting);
+        }
+
         if ack_eliciting {
             if let Some(conn) = self.conn_mut(handle) {
                 match level {
-                    0 => conn.initial.rx_acks.ack_needed = true,
-                    1 => conn.handshake.rx_acks.ack_needed = true,
-                    _ => conn.app.rx_acks.ack_needed = true,
+                    0 => conn.initial.rx_acks.on_ack_eliciting(true, now, 1, Duration::ZERO),
+                    1 => conn.handshake.rx_acks.on_ack_eliciting(true, now, 1, Duration::ZERO),
+                    _ => conn.app.rx_acks.on_ack_eliciting(
+                        false,
+                        now,
+                        conn.local_ack_threshold,
+                        conn.local_max_ack_delay,
+                    ),
                 }
             }
+            self.timeout_dirty = true;
         }
 
         if crypto_pushed {
             self.drive_tls(handle, level, now);
         }
+    }
+
+    fn apply_ack_frame(
+        &mut self,
+        handle: ConnHandle,
+        level: u8,
+        ack: &AckFrame<'_>,
+        now: Instant,
+        is_ack_only: bool,
+    ) {
+        let mut acked = std::mem::take(&mut self.scratch_acked);
+        let mut lost = std::mem::take(&mut self.scratch_lost);
+        let mut fin_acked = std::mem::take(&mut self.scratch_fin_acked);
+        fin_acked.clear();
+
+        let mut outcome = crate::fused::recovery::AckOutcome::default();
+        let cfg_af = self.config.ack_frequency;
+        let pkt_thresh = u64::from(self.config.packet_threshold.max(1));
+
+        if let Some(conn) = self.conn_mut(handle) {
+            let lvl = usize::from(level.min(2));
+            let sp = match lvl {
+                0 => &mut conn.initial,
+                1 => &mut conn.handshake,
+                _ => &mut conn.app,
+            };
+            sp.largest_acked = Some(
+                sp.largest_acked
+                    .map_or(ack.largest_acked, |l| l.max(ack.largest_acked)),
+            );
+
+            outcome = conn.recovery.on_ack_received(
+                lvl,
+                ack,
+                now,
+                conn.handshake_complete,
+                conn.peer_max_ack_delay,
+                conn.peer_ack_delay_exp,
+                is_ack_only,
+                &mut acked,
+                &mut lost,
+            );
+
+            for pkt in &acked {
+                if let Some((off, len)) = pkt.crypto_range {
+                    match lvl {
+                        0 => conn.initial.crypto_tx.mark_range_acked(off, len),
+                        1 => conn.handshake.crypto_tx.mark_range_acked(off, len),
+                        _ => conn.app.crypto_tx.mark_range_acked(off, len),
+                    }
+                }
+                if lvl == 2 {
+                    if (pkt.ctrl_flags & CTRL_HANDSHAKE_DONE) != 0 {
+                        conn.handshake_done_acked = true;
+                        if !conn.handshake.discarded {
+                            conn.handshake.discarded = true;
+                            conn.handshake.keys = None;
+                            conn.recovery.discard_space(1);
+                        }
+                    }
+                    for &sf in pkt.stream_slice() {
+                        conn.streams.on_stream_frame_acked(sf, &mut fin_acked);
+                    }
+                }
+            }
+
+            requeue_lost_packets(conn, lvl, &lost, cfg_af, pkt_thresh);
+        }
+
+        if level == 2 && is_ack_only {
+            if let Some(sink) = self.ack_sink.as_ref() {
+                sink.ack_only_rcvd.fetch_add(1, Ordering::Relaxed);
+                if outcome.ack_frequency_excess {
+                    sink.excess.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        for stream_id in fin_acked.drain(..) {
+            self.event_queue.push_back(TransportEvent::StreamFinished { conn: handle, stream_id });
+        }
+
+        self.scratch_acked = acked;
+        self.scratch_lost = lost;
+        self.scratch_fin_acked = fin_acked;
+        self.timeout_dirty = true;
     }
 
     fn drive_tls(&mut self, handle: ConnHandle, level: u8, now: Instant) {
@@ -790,7 +862,8 @@ impl FusedEndpoint {
             return;
         }
 
-        let initial_rtt = self.config.initial_rtt;
+        let cfg_af = self.config.ack_frequency;
+        let pkt_thresh = u64::from(self.config.packet_threshold.max(1));
         let mut completed_event: Option<TransportEvent> = None;
         let mut discard_initial_cid = false;
 
@@ -814,7 +887,7 @@ impl FusedEndpoint {
                     let mut params_ok = true;
                     if !conn.peer_params_validated {
                         if let Some(raw_tp) = conn.tls.peer_transport_params().map(<[u8]>::to_vec) {
-                            params_ok = validate_peer_params(conn, &raw_tp, now);
+                            params_ok = validate_peer_params(conn, &raw_tp, now, cfg_af, pkt_thresh);
                         }
                     }
 
@@ -823,6 +896,7 @@ impl FusedEndpoint {
                         conn.handshake_done_queued = true;
                         conn.initial.discarded = true;
                         conn.initial.keys = None;
+                        conn.recovery.discard_space(0);
                         discard_initial_cid = true;
                         completed_event = Some(TransportEvent::HandshakeComplete {
                             conn: handle,
@@ -830,7 +904,6 @@ impl FusedEndpoint {
                             server_name: conn.tls.server_name(),
                         });
                     }
-                    conn.arm_pto(now, initial_rtt);
                 }
                 Err(fail) => {
                     conn.closing = Some(PendingClose {
@@ -841,6 +914,7 @@ impl FusedEndpoint {
                 }
             }
         }
+        self.timeout_dirty = true;
 
         if discard_initial_cid {
             self.initial_dcids.retain(|_, h| *h != handle);
@@ -852,7 +926,7 @@ impl FusedEndpoint {
 
     fn build_conn_datagram(&mut self, handle: ConnHandle, now: Instant, buf: &mut [u8]) -> Option<Transmit> {
         let factor = self.config.anti_amplification_factor;
-        let initial_rtt = self.config.initial_rtt;
+        let ack_sink = self.ack_sink.clone();
         let conn = self.conn_mut(handle)?;
         if !conn.has_pending_tx() {
             return None;
@@ -886,59 +960,106 @@ impl FusedEndpoint {
             return None;
         }
 
-        // 1. Initial packet (ACK + CRYPTO).
+        // 1. Initial packet (ACK + CRYPTO + optional PTO PING).
+        let init_probe = conn.recovery.loss_probes[0] > 0;
         if !conn.initial.discarded
             && conn.initial.keys.is_some()
-            && (conn.initial.crypto_tx.has_unsent() || conn.initial.rx_acks.ack_needed)
+            && (conn.initial.crypto_tx.has_unsent() || conn.initial.rx_acks.ack_needed || init_probe)
         {
-            if let Some(n) = encode_long_packet(
+            if let Some((n, pkt)) = encode_long_packet(
                 LongPacketType::Initial,
                 conn.dcid.as_bytes(),
                 conn.scid.as_bytes(),
                 &mut conn.initial,
+                now,
+                init_probe,
                 &mut buf[pos..max_dgram],
             ) {
                 pos += n;
+                conn.recovery.on_packet_sent(0, pkt);
+                if init_probe {
+                    conn.recovery.loss_probes[0] -= 1;
+                }
             }
         }
 
-        // 2. Handshake packet (ACK + CRYPTO), coalesced if room remains.
+        // 2. Handshake packet (ACK + CRYPTO + optional PTO PING), coalesced if room remains.
+        let hs_probe = conn.recovery.loss_probes[1] > 0;
         if !conn.handshake.discarded
             && conn.handshake.keys.is_some()
-            && (conn.handshake.crypto_tx.has_unsent() || conn.handshake.rx_acks.ack_needed)
+            && (conn.handshake.crypto_tx.has_unsent() || conn.handshake.rx_acks.ack_needed || hs_probe)
             && max_dgram.saturating_sub(pos) >= 64
         {
-            if let Some(n) = encode_long_packet(
+            if let Some((n, pkt)) = encode_long_packet(
                 LongPacketType::Handshake,
                 conn.dcid.as_bytes(),
                 conn.scid.as_bytes(),
                 &mut conn.handshake,
+                now,
+                hs_probe,
                 &mut buf[pos..max_dgram],
             ) {
                 pos += n;
+                conn.recovery.on_packet_sent(1, pkt);
+                if hs_probe {
+                    conn.recovery.loss_probes[1] -= 1;
+                }
             }
         }
 
-        // 3. 1-RTT packet (HANDSHAKE_DONE + ACK + control + STREAM), coalesced if room remains.
-        if conn.app.keys.is_some()
+        // 3. 1-RTT packet (HANDSHAKE_DONE + ACK + ACK_FREQUENCY + control + STREAM), coalesced if room remains.
+        let app_probe = conn.recovery.loss_probes[2] > 0;
+        let cc_allow = conn.recovery.cc.available_window() >= 64 || app_probe;
+        let app_want_data = cc_allow
             && (conn.handshake_done_queued
+                || conn.ack_freq_to_send.is_some()
                 || conn.app.crypto_tx.has_unsent()
-                || conn.app.rx_acks.ack_needed
-                || conn.streams.has_pending_tx())
+                || conn.streams.has_pending_tx()
+                || app_probe);
+        if conn.app.keys.is_some()
+            && (conn.app.rx_acks.ack_needed || app_want_data)
             && max_dgram.saturating_sub(pos) >= 48
         {
-            if let Some((n, sent_done_pn)) = encode_short_packet(
+            let af_spec = if cc_allow {
+                conn.ack_freq_to_send.map(|(t, d, r)| (conn.ack_freq_seq, t, d, r))
+            } else {
+                None
+            };
+            let room = if cc_allow && !app_probe {
+                max_dgram.min(pos + conn.recovery.cc.available_window().max(64))
+            } else {
+                max_dgram
+            };
+            if let Some((n, pkt)) = encode_short_packet(
                 conn.dcid.as_bytes(),
                 &mut conn.app,
                 &mut conn.streams,
                 conn.app_key_phase,
-                conn.handshake_done_queued,
-                &mut buf[pos..max_dgram],
+                cc_allow && conn.handshake_done_queued,
+                af_spec,
+                cc_allow,
+                app_probe,
+                now,
+                &mut buf[pos..room],
             ) {
                 pos += n;
-                if let Some(pn) = sent_done_pn {
+                if (pkt.ctrl_flags & CTRL_HANDSHAKE_DONE) != 0 {
                     conn.handshake_done_queued = false;
-                    conn.handshake_done_pn = Some(pn);
+                    conn.handshake_done_pn = Some(pkt.pn);
+                }
+                if (pkt.ctrl_flags & CTRL_ACK_FREQUENCY) != 0 {
+                    conn.ack_freq_to_send = None;
+                    conn.ack_freq_seq = conn.ack_freq_seq.saturating_add(1);
+                    conn.recovery.ack_freq_sent_pn = Some(pkt.pn);
+                }
+                if pkt.ack_eliciting {
+                    if let Some(sink) = ack_sink.as_ref() {
+                        sink.ack_eliciting_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                conn.recovery.on_packet_sent(2, pkt);
+                if app_probe {
+                    conn.recovery.loss_probes[2] -= 1;
                 }
             }
         }
@@ -948,10 +1069,12 @@ impl FusedEndpoint {
         }
 
         conn.bytes_sent = conn.bytes_sent.saturating_add(pos as u64);
-        conn.arm_pto(now, initial_rtt);
+        let destination = conn.remote;
+        let src_ip = conn.local_ip;
+        self.timeout_dirty = true;
         Some(Transmit {
-            destination: conn.remote,
-            src_ip: conn.local_ip,
+            destination,
+            src_ip,
             size: pos,
             segment_size: None,
             ecn: None,
@@ -1016,21 +1139,23 @@ impl FusedEndpoint {
                     remote: c.remote,
                     local_ip: c.local_ip,
                     state,
-                    lost_packets: 0,
-                    acks: quinn_proto::AckStats::default(),
+                    lost_packets: c.recovery.lost_packets,
+                    acks: c.recovery.ack_stats,
                 });
             }
         }
         out
     }
 
-    /// ACK stats sink (Q-3).
-    pub fn set_ack_sink(&mut self, _sink: Arc<AckTotals>) {}
+    /// Installs the process-wide ACK compliance sink (Q-4).
+    pub fn set_ack_sink(&mut self, sink: Arc<AckTotals>) {
+        self.ack_sink = Some(sink);
+    }
 
-    /// Per-connection ACK stats (Q-3).
+    /// Per-connection ACK compliance stats (Q-4).
     #[must_use]
-    pub const fn ack_stats(&self, _conn: ConnHandle) -> Option<quinn_proto::AckStats> {
-        None
+    pub fn ack_stats(&self, conn: ConnHandle) -> Option<quinn_proto::AckStats> {
+        self.conn_ref(conn).map(|c| c.recovery.ack_stats)
     }
 
     /// Diagnostic counter matching `QuicEndpoint::transmit_polls`.
@@ -1064,7 +1189,48 @@ impl FusedEndpoint {
     }
 }
 
-fn validate_peer_params(conn: &mut FusedConn, raw_tp: &[u8], now: Instant) -> bool {
+fn requeue_lost_packets(
+    conn: &mut FusedConn,
+    level: usize,
+    lost: &[SentPacket],
+    cfg_af: Option<(u32, Duration)>,
+    pkt_thresh: u64,
+) {
+    for pkt in lost {
+        if let Some((off, len)) = pkt.crypto_range {
+            match level {
+                0 => conn.initial.crypto_tx.queue_retransmit(off, len),
+                1 => conn.handshake.crypto_tx.queue_retransmit(off, len),
+                _ => conn.app.crypto_tx.queue_retransmit(off, len),
+            }
+        }
+        if level == 2 {
+            if (pkt.ctrl_flags & CTRL_HANDSHAKE_DONE) != 0 && !conn.handshake_done_acked {
+                conn.handshake_done_queued = true;
+            }
+            if (pkt.ctrl_flags & CTRL_ACK_FREQUENCY) != 0
+                && conn.recovery.ack_stats.ack_frequency_threshold.is_none()
+            {
+                if let Some((thresh, delay)) = cfg_af {
+                    let delay_us = u64::try_from(delay.as_micros()).unwrap_or(25_000);
+                    conn.ack_freq_to_send = Some((u64::from(thresh), delay_us, pkt_thresh));
+                }
+            }
+            conn.streams.on_control_lost(pkt);
+            for &sf in pkt.stream_slice() {
+                conn.streams.on_stream_frame_lost(sf);
+            }
+        }
+    }
+}
+
+fn validate_peer_params(
+    conn: &mut FusedConn,
+    raw_tp: &[u8],
+    now: Instant,
+    cfg_af: Option<(u32, Duration)>,
+    pkt_thresh: u64,
+) -> bool {
     match TransportParams::decode_client(raw_tp) {
         Ok(tp) => {
             if tp.initial_source_connection_id != Some(conn.dcid) {
@@ -1081,6 +1247,15 @@ fn validate_peer_params(conn: &mut FusedConn, raw_tp: &[u8], now: Instant) -> bo
                 .unwrap_or(1200)
                 .clamp(1200, 65527);
             conn.max_udp_payload = conn.max_udp_payload.min(peer_mtu);
+            conn.recovery.cc.set_max_datagram_size(conn.max_udp_payload);
+            conn.peer_max_ack_delay = Duration::from_millis(tp.max_ack_delay_ms);
+            conn.peer_ack_delay_exp = u8::try_from(tp.ack_delay_exponent).unwrap_or(3).min(20);
+            if let (Some((thresh, delay)), Some(min_us)) = (cfg_af, tp.min_ack_delay_us) {
+                let req_us = u64::try_from(delay.as_micros()).unwrap_or(25_000).max(min_us);
+                conn.ack_freq_to_send = Some((u64::from(thresh), req_us, pkt_thresh));
+                conn.recovery.ack_freq_requested_threshold = Some(u64::from(thresh));
+                conn.recovery.ack_freq_requested_delay = Duration::from_micros(req_us);
+            }
             if tp.max_idle_timeout_ms > 0 {
                 let peer_idle = Duration::from_millis(tp.max_idle_timeout_ms);
                 conn.idle_timeout = Some(match conn.idle_timeout {
@@ -1107,8 +1282,10 @@ fn encode_long_packet(
     dcid: &[u8],
     scid: &[u8],
     space: &mut PacketSpace,
+    now: Instant,
+    force_probe: bool,
     out: &mut [u8],
-) -> Option<usize> {
+) -> Option<(usize, SentPacket)> {
     let keys = space.keys.as_ref()?;
     let pn = space.next_tx_pn;
     let pn_len = encode_pn_len(pn, space.largest_acked);
@@ -1122,11 +1299,14 @@ fn encode_long_packet(
     let mut payload = [0u8; 2048];
     let cap = max_payload.min(payload.len());
     let mut p_len = 0usize;
+    let mut ack_eliciting = false;
+    let mut crypto_range: Option<(u32, u32)> = None;
+    let mut ctrl_flags = 0u16;
 
     if space.rx_acks.ack_needed {
-        if let Some(n) = space.rx_acks.encode(&mut payload[p_len..cap]) {
+        if let Some(n) = space.rx_acks.encode(now, 3, false, &mut payload[p_len..cap]) {
             p_len += n;
-            space.rx_acks.ack_needed = false;
+            space.rx_acks.on_ack_sent();
         }
     }
 
@@ -1135,20 +1315,32 @@ fn encode_long_packet(
         let room = cap.saturating_sub(p_len).saturating_sub(17);
         if room > 0 {
             if let Some((offset, data)) = space.crypto_tx.next_chunk(room) {
+                let dlen = data.len();
                 let frame = Frame::Crypto { offset, data };
                 if let Ok(n) = encode_frame(&frame, &mut payload[p_len..cap]) {
                     p_len += n;
+                    ack_eliciting = true;
+                    crypto_range = Some((offset as u32, dlen as u32));
                 }
             }
         }
+    }
+
+    if force_probe && !ack_eliciting && p_len < cap {
+        payload[p_len] = 0x01; // PING
+        p_len += 1;
+        ack_eliciting = true;
+        ctrl_flags |= CTRL_PING;
     }
 
     if p_len == 0 {
         return None;
     }
 
-    // Long packets only carry ACK (>= 5 bytes) or CRYPTO (>= 4 bytes), so `pn_len + p_len >= 4`.
-    debug_assert!(pn_len + p_len >= 4);
+    while pn_len + p_len < 4 {
+        payload[p_len] = 0;
+        p_len += 1;
+    }
 
     let (hdr_len, pn_off) = encode_long_header(
         pkt_type,
@@ -1174,17 +1366,25 @@ fn encode_long_packet(
     )
     .ok()?;
     space.next_tx_pn = pn.saturating_add(1);
-    Some(total)
+    let mut pkt = SentPacket::new(pn, now, total as u16, ack_eliciting, ack_eliciting);
+    pkt.crypto_range = crypto_range;
+    pkt.ctrl_flags = ctrl_flags;
+    Some((total, pkt))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_short_packet(
     dcid: &[u8],
     space: &mut PacketSpace,
     streams: &mut StreamTable,
     key_phase: bool,
     send_handshake_done: bool,
+    ack_freq: Option<(u64, u64, u64, u64)>,
+    cc_allow: bool,
+    force_probe: bool,
+    now: Instant,
     out: &mut [u8],
-) -> Option<(usize, Option<u64>)> {
+) -> Option<(usize, SentPacket)> {
     let pn = space.next_tx_pn;
     let pn_len = encode_pn_len(pn, space.largest_acked);
     let hdr_est = 1 + dcid.len() + pn_len;
@@ -1195,36 +1395,72 @@ fn encode_short_packet(
     let payload_end = out.len().checked_sub(AEAD_TAG_LEN)?;
 
     let mut p_len = 0usize;
-    let mut sent_done_pn = None;
+    let mut ack_eliciting = false;
+    let mut ctrl_flags = 0u16;
+    let mut crypto_range: Option<(u32, u32)> = None;
 
     if send_handshake_done {
         if let Ok(n) = encode_frame(&Frame::HandshakeDone, &mut out[hdr_len + p_len..payload_end]) {
             p_len += n;
-            sent_done_pn = Some(pn);
+            ack_eliciting = true;
+            ctrl_flags |= CTRL_HANDSHAKE_DONE;
         }
     }
 
     if space.rx_acks.ack_needed {
-        if let Some(n) = space.rx_acks.encode(&mut out[hdr_len + p_len..payload_end]) {
+        if let Some(n) = space.rx_acks.encode(now, 3, true, &mut out[hdr_len + p_len..payload_end]) {
             p_len += n;
-            space.rx_acks.ack_needed = false;
+            space.rx_acks.on_ack_sent();
         }
     }
 
-    if space.crypto_tx.has_unsent() {
+    if let Some((seq, thresh, max_delay_us, reorder_thresh)) = ack_freq {
+        let frame = Frame::AckFrequency {
+            sequence: seq,
+            ack_eliciting_threshold: thresh,
+            request_max_ack_delay: max_delay_us,
+            reorder_threshold: reorder_thresh,
+        };
+        if let Ok(n) = encode_frame(&frame, &mut out[hdr_len + p_len..payload_end]) {
+            p_len += n;
+            ack_eliciting = true;
+            ctrl_flags |= CTRL_ACK_FREQUENCY;
+        }
+    }
+
+    if cc_allow && space.crypto_tx.has_unsent() {
         let room = (payload_end - hdr_len - p_len).saturating_sub(17);
         if room > 0 {
             if let Some((offset, data)) = space.crypto_tx.next_chunk(room) {
+                let dlen = data.len();
                 if let Ok(n) =
                     encode_frame(&Frame::Crypto { offset, data }, &mut out[hdr_len + p_len..payload_end])
                 {
                     p_len += n;
+                    ack_eliciting = true;
+                    crypto_range = Some((offset as u32, dlen as u32));
                 }
             }
         }
     }
 
-    p_len += streams.encode_frames(pn, &mut out[hdr_len + p_len..payload_end]);
+    let smeta = if cc_allow {
+        streams.encode_frames_tracked(&mut out[hdr_len + p_len..payload_end])
+    } else {
+        crate::fused::streams::EncodedStreamMeta::default()
+    };
+    if smeta.bytes_written > 0 {
+        p_len += smeta.bytes_written;
+        ack_eliciting = true;
+        ctrl_flags |= smeta.ctrl_flags;
+    }
+
+    if force_probe && !ack_eliciting && hdr_len + p_len < payload_end {
+        out[hdr_len + p_len] = 0x01; // PING
+        p_len += 1;
+        ack_eliciting = true;
+        ctrl_flags |= CTRL_PING;
+    }
 
     if p_len == 0 {
         return None;
@@ -1247,7 +1483,15 @@ fn encode_short_packet(
     )
     .ok()?;
     space.next_tx_pn = pn.saturating_add(1);
-    Some((total, sent_done_pn))
+    let mut pkt = SentPacket::new(pn, now, total as u16, ack_eliciting, ack_eliciting);
+    pkt.crypto_range = crypto_range;
+    pkt.ctrl_flags = ctrl_flags;
+    pkt.stream_frames = smeta.stream_frames;
+    pkt.stream_frame_count = smeta.stream_frame_count;
+    pkt.max_stream_data_id = smeta.max_stream_data_id;
+    pkt.reset_stream = smeta.reset_stream;
+    pkt.stop_sending = smeta.stop_sending;
+    Some((total, pkt))
 }
 
 fn encode_close_packet(conn: &mut FusedConn, close: &PendingClose, out: &mut [u8]) -> Option<usize> {
@@ -1419,7 +1663,7 @@ impl QuicTransport for FusedEndpoint {
                                     conn.bytes_received =
                                         conn.bytes_received.saturating_add((pkt_end - offset) as u64);
                                     conn.idle_deadline = conn.idle_timeout.map(|d| now + d);
-                                    is_new = conn.initial.rx_acks.record(op.pn);
+                                    is_new = conn.initial.rx_acks.record(op.pn, now);
                                 }
                                 if is_new {
                                     let p_start = offset + op.header_len;
@@ -1475,8 +1719,9 @@ impl QuicTransport for FusedEndpoint {
                                     if !conn.initial.discarded {
                                         conn.initial.discarded = true;
                                         conn.initial.keys = None;
+                                        conn.recovery.discard_space(0);
                                     }
-                                    is_new = conn.handshake.rx_acks.record(op.pn);
+                                    is_new = conn.handshake.rx_acks.record(op.pn, now);
                                 }
                                 if became_validated {
                                     self.dec_half_open();
@@ -1574,7 +1819,7 @@ impl QuicTransport for FusedEndpoint {
                                 conn.bytes_received =
                                     conn.bytes_received.saturating_add((pkt_end - offset) as u64);
                                 conn.idle_deadline = conn.idle_timeout.map(|d| now + d);
-                                is_new = conn.app.rx_acks.record(op.pn);
+                                is_new = conn.app.rx_acks.record(op.pn, now);
                             }
                             if is_new {
                                 let p_start = offset + op.header_len;
@@ -1628,22 +1873,30 @@ impl QuicTransport for FusedEndpoint {
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
+        if self.timeout_dirty {
+            self.update_next_timeout();
+            self.timeout_dirty = false;
+        }
         self.next_timeout
     }
 
     fn handle_timeout(&mut self, now: Instant) {
-        let initial_rtt = self.config.initial_rtt;
-        let handles: Vec<ConnHandle> = self
-            .active_handles
-            .iter()
-            .filter_map(|&idx| {
-                let s = self.slots.get(idx as usize)?;
-                s.live.as_ref().map(|c| c.handle)
-            })
-            .collect();
+        let mut handles = std::mem::take(&mut self.scratch_handles);
+        let mut expired = std::mem::take(&mut self.scratch_expired);
+        let mut lost = std::mem::take(&mut self.scratch_lost);
+        handles.clear();
+        expired.clear();
 
-        let mut expired = Vec::new();
-        for handle in handles {
+        for &idx in &self.active_handles {
+            if let Some(c) = self.slots.get(idx as usize).and_then(|s| s.live.as_ref()) {
+                handles.push(c.handle);
+            }
+        }
+
+        let cfg_af = self.config.ack_frequency;
+        let pkt_thresh = u64::from(self.config.packet_threshold.max(1));
+
+        for &handle in &handles {
             if let Some(conn) = self.conn_mut(handle) {
                 if let Some(idle) = conn.idle_deadline {
                     if now >= idle {
@@ -1651,28 +1904,50 @@ impl QuicTransport for FusedEndpoint {
                         continue;
                     }
                 }
-                if let Some(pto) = conn.pto_deadline {
-                    if now >= pto {
-                        if !conn.initial.discarded {
-                            conn.initial.crypto_tx.mark_retransmit();
+                // Delayed ACK timer (1-RTT).
+                conn.app.rx_acks.on_timeout(now);
+
+                // RFC 9002 loss-time / PTO timer.
+                let probe_level = conn.recovery.on_timeout(
+                    now,
+                    conn.handshake_complete,
+                    conn.peer_max_ack_delay,
+                    &mut lost,
+                );
+                if !lost.is_empty() {
+                    // Determine which space had time-threshold losses by re-checking spaces;
+                    // `on_timeout` only populates `lost` from one space, so re-queue across spaces safely.
+                    for lvl in 0..3 {
+                        if !conn.recovery.spaces[lvl].discarded {
+                            requeue_lost_packets(conn, lvl, &lost, cfg_af, pkt_thresh);
                         }
-                        if !conn.handshake.discarded {
-                            conn.handshake.crypto_tx.mark_retransmit();
+                    }
+                }
+                if let Some(lvl) = probe_level {
+                    match lvl {
+                        0 if !conn.initial.discarded => conn.initial.crypto_tx.mark_retransmit(),
+                        1 if !conn.handshake.discarded => conn.handshake.crypto_tx.mark_retransmit(),
+                        2 => {
+                            if conn.handshake_done_pn.is_some() && !conn.handshake_done_acked {
+                                conn.handshake_done_queued = true;
+                            }
+                            conn.recovery.unacked_packets(2, &mut lost);
+                            requeue_lost_packets(conn, 2, &lost, cfg_af, pkt_thresh);
                         }
-                        if conn.handshake_done_pn.is_some() && !conn.handshake_done_acked {
-                            conn.handshake_done_queued = true;
-                        }
-                        conn.pto_count = conn.pto_count.saturating_add(1);
-                        conn.arm_pto(now, initial_rtt);
+                        _ => {}
                     }
                 }
             }
         }
 
-        for handle in expired {
+        for handle in expired.drain(..) {
             self.remove_connection(handle, ERR_NO_ERROR, b"idle timeout".to_vec());
         }
+        self.scratch_handles = handles;
+        self.scratch_expired = expired;
+        self.scratch_lost = lost;
         self.update_next_timeout();
+        self.timeout_dirty = false;
     }
 
     fn poll_event(&mut self) -> Option<TransportEvent> {
@@ -1825,15 +2100,16 @@ mod tests {
 
     #[test]
     fn ack_tracker_dedup_and_32_range_cap() {
+        let now = Instant::now();
         let mut at = AckTracker::default();
-        assert!(at.record(0));
-        assert!(!at.record(0));
+        assert!(at.record(0, now));
+        assert!(!at.record(0, now));
         for i in 1..40u64 {
-            assert!(at.record(i * 2));
+            assert!(at.record(i * 2, now));
         }
-        assert!(at.ranges.len() <= 32);
+        assert!(at.range_count() <= 32);
         let mut buf = [0u8; 256];
-        assert!(at.encode(&mut buf).is_some());
+        assert!(at.encode(now, 3, true, &mut buf).is_some());
     }
 
     #[test]
@@ -2164,22 +2440,22 @@ mod tests {
             // validate_peer_params mismatch and invalid bytes
             let mut bad_tp = TransportParams::default();
             bad_tp.initial_source_connection_id = Some(ConnectionId::new(b"wrongcid"));
-            assert!(!validate_peer_params(c, &bad_tp.encode(), now));
+            assert!(!validate_peer_params(c, &bad_tp.encode(), now, None, 3));
             assert_eq!(c.closing.as_ref().map(|cl| cl.error_code), Some(ERR_TRANSPORT_PARAMETER_ERROR));
             c.closing = None;
-            assert!(!validate_peer_params(c, &[0x01, 0x05, 0x00], now));
+            assert!(!validate_peer_params(c, &[0x01, 0x05, 0x00], now, None, 3));
             assert_eq!(c.closing.as_ref().map(|cl| cl.error_code), Some(ERR_TRANSPORT_PARAMETER_ERROR));
             c.closing = None;
 
             let mut tiny = [0u8; 8];
-            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, false, &mut tiny).is_none());
+            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, false, None, true, false, now, &mut tiny).is_none());
             // Empty streams + 1-byte HANDSHAKE_DONE with pn_len=1 pads to 4 bytes.
             c.streams = StreamTable::new(&TransportParams::default());
             let mut big = [0u8; 256];
             c.app.rx_acks.ack_needed = false;
-            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, true, &mut big).is_some());
+            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, true, None, true, false, now, &mut big).is_some());
             // Empty short packet returns None.
-            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, false, &mut big).is_none());
+            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, false, None, true, false, now, &mut big).is_none());
             // Short close with 0-byte reason.
             let pc = PendingClose { error_code: 0, application: true, reason: Vec::new() };
             assert!(encode_close_packet(c, &pc, &mut big).is_some());
@@ -2190,16 +2466,18 @@ mod tests {
             // Long packet tiny buffer & empty payload.
             c.handshake.rx_acks.ack_needed = false;
             c.handshake.crypto_tx.mark_acked();
-            assert!(encode_long_packet(LongPacketType::Handshake, c.dcid.as_bytes(), c.scid.as_bytes(), &mut c.handshake, &mut tiny).is_none());
-            assert!(encode_long_packet(LongPacketType::Handshake, c.dcid.as_bytes(), c.scid.as_bytes(), &mut c.handshake, &mut big).is_none());
+            assert!(encode_long_packet(LongPacketType::Handshake, c.dcid.as_bytes(), c.scid.as_bytes(), &mut c.handshake, now, false, &mut tiny).is_none());
+            assert!(encode_long_packet(LongPacketType::Handshake, c.dcid.as_bytes(), c.scid.as_bytes(), &mut c.handshake, now, false, &mut big).is_none());
             c.handshake.discarded = true;
             c.initial.discarded = true;
             assert!(encode_close_packet(c, &pc, &mut big).is_none());
             // PTO re-queuing HANDSHAKE_DONE when unacked.
+            c.handshake_complete = true;
             c.handshake_done_pn = Some(1);
             c.handshake_done_acked = false;
             c.handshake_done_queued = false;
-            c.pto_deadline = Some(now);
+            c.recovery.spaces[2].in_flight_ack_eliciting = 1;
+            c.recovery.spaces[2].time_of_last_ack_eliciting = Some(now);
             c.idle_deadline = None;
         }
         s2.handle_timeout(now + Duration::from_secs(1));
@@ -2307,7 +2585,7 @@ mod tests {
         let c3 = s3.conn_mut(h3).expect("c");
         c3.initial.discarded = true;
         c3.handshake.discarded = true;
-        c3.app.rx_acks.ranges.clear();
+        c3.app.rx_acks.clear();
         c3.app.rx_acks.ack_needed = true;
         c3.app.keys = Some(initial_keys_v1(&suite, dcid, rq::Side::Server));
         assert!(s3.build_conn_datagram(h3, now, &mut out).is_none());
@@ -2347,11 +2625,255 @@ mod tests {
         let written = server.write_stream(h, sid, &payload, false).expect("write");
         assert_eq!(written, 2048, "send_window (2048) must cap buffered TX bytes");
 
-        // Flushing a packet frees send_window room so more bytes can be written.
+        // Transmitting without an ACK does NOT free send_window (N5: unacked bytes count).
         let mut out = vec![0u8; 2048];
         let tx = server.poll_transmit(now, &mut out).expect("flush");
         assert!(tx.size > 0);
+        assert_eq!(
+            server.write_stream(h, sid, &payload[written..], false).expect("still capped"),
+            0,
+            "send_window must remain held until peer acknowledges sent bytes"
+        );
+
+        // Delivering the packet and pumping the peer's ACK frees send_window room.
+        let mut resp = Vec::new();
+        if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) =
+            cep.handle(now, server_addr, None, None, out[..tx.size].into(), &mut resp)
+        {
+            cconn.handle_event(ev);
+        }
+        pump(now + Duration::from_millis(30), &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        if let Some(t) = cconn.poll_timeout() {
+            cconn.handle_timeout(t);
+            pump(t, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        }
         let more = server.write_stream(h, sid, &payload[written..], false).expect("write more");
-        assert!(more > 0, "expected send_window room after transmitting");
+        assert!(more > 0, "expected send_window room after peer ACK");
+    }
+
+    #[test]
+    fn q4_loss_recovery_retransmits_dropped_1rtt_data_and_fin() {
+        let mut now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55570));
+        let mut server = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("server");
+        let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+
+        let mut h = None;
+        while let Some(ev) = server.poll_event() {
+            if let TransportEvent::HandshakeComplete { conn, .. } = ev {
+                h = Some(conn);
+            }
+        }
+        let h = h.expect("connected");
+
+        // Open a client bidi stream and send a request.
+        let s = cconn.streams().open(quinn_proto::Dir::Bi).expect("open bidi");
+        let _ = cconn.send_stream(s).write(b"GET /loss-test");
+        let _ = cconn.send_stream(s).finish();
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        let sid = StreamId(s.into());
+
+        // Write an 8 KiB response + FIN (spans ~7 1-RTT packets).
+        let expected: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let mut sent_off = 0usize;
+        let mut server_pkt_idx = 0usize;
+        let mut received = Vec::new();
+        let mut got_fin = false;
+        let mut out = vec![0u8; 2048];
+        let mut cbuf = Vec::new();
+        let mut resp = Vec::new();
+
+        for round in 0..80 {
+            if sent_off < expected.len() {
+                let n = server
+                    .write_stream(h, sid, &expected[sent_off..], true)
+                    .expect("write");
+                sent_off += n;
+            }
+
+            // Server -> client: drop 1-RTT packets #0 (first), #2 (middle), and #6 (FIN).
+            while let Some(tx) = server.poll_transmit(now, &mut out) {
+                let idx = server_pkt_idx;
+                server_pkt_idx += 1;
+                if idx == 0 || idx == 2 || idx == 6 {
+                    continue;
+                }
+                resp.clear();
+                if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) =
+                    cep.handle(now, server_addr, None, None, out[..tx.size].into(), &mut resp)
+                {
+                    cconn.handle_event(ev);
+                }
+            }
+
+            // Client -> server.
+            cbuf.clear();
+            while let Some(t) = cconn.poll_transmit(now, 1, &mut cbuf) {
+                let _ = server.handle_datagram(now, client_addr, None, &cbuf[..t.size]);
+                cbuf.clear();
+            }
+
+            // Drain client stream.
+            if !got_fin {
+                let mut rs = cconn.recv_stream(s);
+                if let Ok(mut chunks) = rs.read(true) {
+                    loop {
+                        match chunks.next(usize::MAX) {
+                            Ok(Some(c)) => received.extend_from_slice(&c.bytes),
+                            Ok(None) => {
+                                got_fin = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                };
+            }
+            if got_fin {
+                break;
+            }
+
+            // Advance virtual time to drive loss/PTO timers on both sides.
+            now += Duration::from_millis(25);
+            if server.poll_timeout().is_some_and(|t| t <= now) {
+                server.handle_timeout(now);
+            }
+            if cconn.poll_timeout().is_some_and(|t| t <= now) {
+                cconn.handle_timeout(now);
+            }
+            while let Some(e) = cconn.poll_endpoint_events() {
+                if let Some(ce) = cep.handle_event(ch, e) {
+                    cconn.handle_event(ce);
+                }
+            }
+            while cconn.poll().is_some() {}
+            let _ = round;
+        }
+
+        assert!(got_fin, "client must receive FIN after packet drops (got {} bytes)", received.len());
+        assert_eq!(received, expected, "retransmitted payload must match byte-for-byte");
+    }
+
+    #[test]
+    fn q4_ack_frequency_sent_and_stats_tracked() {
+        let mut now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55571));
+        let mut qcfg = QuicConfig::default();
+        qcfg.ack_frequency = Some((2, Duration::from_millis(25)));
+        let sink = Arc::new(AckTotals::new());
+        let mut server = FusedEndpoint::new(qcfg, test_bind(), None).expect("server");
+        server.set_ack_sink(Arc::clone(&sink));
+
+        // Client advertising min_ack_delay (via quinn-proto AckFrequencyConfig).
+        let mut ccfg = quinn_proto::ClientConfig::new(Arc::new(
+            crate::crypto::QuicClientConfig::without_verification(&[b"h3"], provider::active())
+                .expect("client config"),
+        ));
+        let mut tc = quinn_proto::TransportConfig::default();
+        tc.ack_frequency_config(Some(quinn_proto::AckFrequencyConfig::default()));
+        ccfg.transport_config(Arc::new(tc));
+        let mut cep = quinn_proto::Endpoint::new(
+            Arc::new(quinn_proto::EndpointConfig::default()),
+            None,
+            true,
+            None,
+        );
+        let (ch, mut cconn) = cep.connect(now, ccfg, server_addr, "localhost").expect("connect");
+
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        let mut h = None;
+        while let Some(ev) = server.poll_event() {
+            if let TransportEvent::HandshakeComplete { conn, .. } = ev {
+                h = Some(conn);
+            } else if let TransportEvent::ConnectionClosed { error_code, reason, .. } = ev {
+                panic!("server closed: code={error_code:#x} reason={}", String::from_utf8_lossy(&reason));
+            }
+        }
+        let h = h.expect("connected");
+
+        let s = cconn.streams().open(quinn_proto::Dir::Bi).expect("open bidi");
+        let _ = cconn.send_stream(s).write(b"ping");
+        let _ = cconn.send_stream(s).finish();
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+
+        let sid = StreamId(s.into());
+        let body = vec![b'a'; 12_000];
+        let mut off = 0;
+        while off < body.len() {
+            let n = server.write_stream(h, sid, &body[off..], true).expect("write");
+            off += n;
+            now += Duration::from_millis(5);
+            pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        }
+        now += Duration::from_millis(30);
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+
+        let stats = server.ack_stats(h).expect("ack_stats must be Some on FusedEndpoint");
+        assert_eq!(stats.ack_frequency_threshold, Some(2));
+        assert!(stats.ack_eliciting_sent >= 5, "expected >= 5 ack-eliciting packets, got {}", stats.ack_eliciting_sent);
+        assert!(sink.ack_eliciting_sent.load(Ordering::Relaxed) >= 5);
+    }
+
+    #[test]
+    fn q4_handshake_crypto_drop_retransmits_and_completes() {
+        let mut now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55572));
+        let mut server = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("server");
+        let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+
+        let mut server_tx_idx = 0usize;
+        let mut out = vec![0u8; 2048];
+        let mut cbuf = Vec::new();
+        let mut resp = Vec::new();
+        let mut completed = false;
+
+        for _ in 0..80 {
+            cbuf.clear();
+            while let Some(t) = cconn.poll_transmit(now, 1, &mut cbuf) {
+                let _ = server.handle_datagram(now, client_addr, None, &cbuf[..t.size]);
+                cbuf.clear();
+            }
+            while let Some(tx) = server.poll_transmit(now, &mut out) {
+                let idx = server_tx_idx;
+                server_tx_idx += 1;
+                // Drop the server's very first Initial+Handshake flight datagram!
+                if idx == 0 {
+                    continue;
+                }
+                resp.clear();
+                if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) =
+                    cep.handle(now, server_addr, None, None, out[..tx.size].into(), &mut resp)
+                {
+                    cconn.handle_event(ev);
+                }
+            }
+            while let Some(ev) = server.poll_event() {
+                if matches!(ev, TransportEvent::HandshakeComplete { .. }) {
+                    completed = true;
+                }
+            }
+            while let Some(e) = cconn.poll_endpoint_events() {
+                if let Some(ce) = cep.handle_event(ch, e) {
+                    cconn.handle_event(ce);
+                }
+            }
+            while cconn.poll().is_some() {}
+            if completed && !cconn.is_handshaking() {
+                break;
+            }
+            now += Duration::from_millis(50);
+            if server.poll_timeout().is_some_and(|t| t <= now) {
+                server.handle_timeout(now);
+            }
+            if cconn.poll_timeout().is_some_and(|t| t <= now) {
+                cconn.handle_timeout(now);
+            }
+        }
+        assert!(completed, "server handshake must complete after Initial/Handshake flight drop");
+        assert!(!cconn.is_handshaking(), "client handshake must complete");
     }
 }
