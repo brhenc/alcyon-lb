@@ -620,8 +620,7 @@ impl QuicListener {
             }
             alcyon_config::QuicTransportMode::Fused => {
                 let half_open = worker.map(|_| shared_half_open(addr));
-                let endpoint = FusedEndpoint::new(config, Arc::clone(tls), half_open)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let endpoint = FusedEndpoint::new(config, Arc::clone(tls), half_open).map_err(|e| io::Error::other(e.to_string()))?;
                 QuicBackend::Fused(endpoint)
             }
         };
@@ -847,12 +846,10 @@ impl QuicListener {
             let bytes = mux.tx_bytes(id);
             if let QuicBackend::Fused(ep) = &mut self.endpoint {
                 let want_fin = mux.tx_fin_pending(id);
-                let n = if bytes.is_empty() && !want_fin {
-                    0
-                } else {
-                    ep.write_stream(conn_id, StreamId(id), bytes, want_fin).unwrap_or(0)
-                };
-                let fused_fin = want_fin && n == bytes.len();
+                let res = ep.write_stream(conn_id, StreamId(id), bytes, want_fin);
+                let ok = res.is_ok();
+                let n = res.unwrap_or(0);
+                let fused_fin = want_fin && ok && n == bytes.len();
                 mux.tx_written(id, n);
                 if fused_fin {
                     if let Some(oc) = owned_of(&mut self.conns, conn_id) {
@@ -2033,4 +2030,172 @@ impl Relay {
 pub struct QuicConnection {
     pub conn_id: alcyon_quic::ConnectionId,
     pub state: alcyon_quic::QuicConnectionState,
+}
+
+#[cfg(test)]
+mod fused_backend_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn quic_backend_fused_forwarding_surface() {
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = alcyon_config::parse_config(&format!(
+            "frontend f\n  mode http\n  bind quic4@127.0.0.1:0 ssl crt {crt} alpn h3\n"
+        ))
+        .expect("parse bind");
+        let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
+        let ep = alcyon_quic::fused::FusedEndpoint::new(QuicConfig::default(), Arc::clone(&bind), None).expect("fused");
+        let mut backend = QuicBackend::Fused(ep);
+        let now = Instant::now();
+        let h = ConnHandle::new(0, 1);
+
+        assert!(!backend.has_deferred());
+        assert!(!backend.accept_deferred(now));
+        backend.serve_pinned_peer(true);
+        backend.update_next_timeout();
+        assert!(backend.connection_infos().is_empty());
+        assert!(backend.ack_stats(h).is_none());
+        assert_eq!(backend.transmit_polls(), 0);
+        backend.stop_sending(h, StreamId(0), 0);
+        backend.handle_timeout(now);
+        assert!(backend.read_stream(h, StreamId(0), &mut [0u8; 8]).is_err());
+        assert!(backend.write_stream(h, StreamId(0), b"x", false).is_err());
+        assert!(backend.finish_stream(h, StreamId(0)).is_err());
+        assert!(backend.reset_stream(h, StreamId(0), 1).is_err());
+        backend.close_connection(h, 0, b"");
+        assert_eq!(backend.alpn(h), None);
+        assert_eq!(backend.server_name(h), None);
+        backend.stop_accepting();
+        assert_eq!(
+            backend
+                .handle_datagram(
+                    now,
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345)),
+                    None,
+                    &[0x00, 0x01]
+                )
+                .expect("ign"),
+            alcyon_quic::DatagramOutcome::Ignored
+        );
+
+        // Exercise owner_recv & owner_send (n == 0 -> break) on Fused.
+        let sock = DgramSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).expect("sock");
+        let addr = sock.local_addr().expect("local");
+        let mut ql = QuicListener::from_socket(addr, sock, backend);
+        ql.conns.push(Some(ConnSlot {
+            conn: h,
+            peer: None,
+            admitted: true,
+            pending: false,
+            held: Vec::new(),
+            h3: None,
+            owned: Some(OwnedConn {
+                owner: None,
+                control: true,
+                read: vec![0, 4],
+                stopped: Vec::new(),
+                unacked: Vec::new(),
+                closed: false,
+            }),
+            streams_done: 0,
+        }));
+        let mut mux = mux_h3::H3MuxContext::new();
+        // Send valid H3 HEADERS (:method POST, :scheme https, :authority localhost, :path /) + DATA to fill rx_room(0) to 0.
+        let mut hdr = vec![0x00, 0x00, 0xc0 | 20, 0xc0 | 23, 0x50, 9];
+        hdr.extend_from_slice(b"localhost");
+        hdr.push(0xc0 | 1);
+        let mut req_frame = vec![0x01, hdr.len() as u8];
+        req_frame.extend_from_slice(&hdr);
+        let _ = mux.recv(0, &req_frame, false, 0);
+        let big = vec![b'a'; 65536];
+        let mut data_frame = vec![0x00, 0x80, 0x01, 0x00, 0x00]; // DATA len=65536
+        data_frame.extend_from_slice(&big);
+        for _ in 0..16 {
+            if mux.rx_room(0) == 0 || mux.error.is_some() {
+                break;
+            }
+            let _ = mux.recv(0, &data_frame, false, 0);
+        }
+        let _ = ql.owner_recv(h, &mut mux, 0);
+        // Open control stream 3 so mux.next_tx() yields 3 and owner_send hits n == 0 (closed conn) -> break.
+        mux.open_control(3);
+        ql.owner_send(h, &mut mux, |_| true);
+
+        // In-process FusedEndpoint handshake to exercise owner_send fused FIN + done(id) -> mux.release(id).
+        let ep2 = alcyon_quic::fused::FusedEndpoint::new(QuicConfig::default(), bind, None).expect("fused2");
+        let sock2 = DgramSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).expect("sock2");
+        let addr2 = sock2.local_addr().expect("local2");
+        let mut ql2 = QuicListener::from_socket(addr2, sock2, QuicBackend::Fused(ep2));
+        let ccfg = alcyon_quic::quinn_proto::ClientConfig::new(Arc::new(
+            alcyon_quic::crypto::QuicClientConfig::without_verification(&[b"h3"], alcyon_tls::provider::active())
+                .expect("ccfg"),
+        ));
+        let mut cep = alcyon_quic::quinn_proto::Endpoint::new(
+            Arc::new(alcyon_quic::quinn_proto::EndpointConfig::default()),
+            None,
+            true,
+            None,
+        );
+        let (ch, mut cconn) = cep.connect(now, ccfg, addr2, "localhost").expect("connect");
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54321));
+        let mut out = Vec::new();
+        let mut sbuf = vec![0u8; 2048];
+        for _ in 0..8 {
+            while let Some(t) = cconn.poll_transmit(now, 1, &mut out) {
+                let _ = ql2.endpoint.handle_datagram(now, peer, Some(addr2.ip()), &out[..t.size]);
+                out.clear();
+            }
+            while let Some(tx) = ql2.endpoint.poll_transmit(now, &mut sbuf) {
+                let mut resp = Vec::new();
+                if let Some(alcyon_quic::quinn_proto::DatagramEvent::ConnectionEvent(_, e)) =
+                    cep.handle(now, addr2, None, None, sbuf[..tx.size].into(), &mut resp)
+                {
+                    cconn.handle_event(e);
+                }
+            }
+            while let Some(ev) = cconn.poll_endpoint_events() {
+                if let Some(ce) = cep.handle_event(ch, ev) {
+                    cconn.handle_event(ce);
+                }
+            }
+        }
+        let s0 = cconn.streams().open(alcyon_quic::quinn_proto::Dir::Bi).expect("s0");
+        let _ = cconn.send_stream(s0).write(&req_frame);
+        let _ = cconn.send_stream(s0).finish();
+        while let Some(t) = cconn.poll_transmit(now, 1, &mut out) {
+            let _ = ql2.endpoint.handle_datagram(now, peer, Some(addr2.ip()), &out[..t.size]);
+            out.clear();
+        }
+        let mut h2 = None;
+        while let Some(ev) = ql2.endpoint.poll_event() {
+            if let TransportEvent::HandshakeComplete { conn, .. } = ev {
+                h2 = Some(conn);
+            }
+        }
+        let h2 = h2.expect("hs");
+        ql2.conns.resize_with(h2.index() + 1, || None);
+        ql2.conns[h2.index()] = Some(ConnSlot {
+            conn: h2,
+            peer: Some(peer),
+            admitted: true,
+            pending: false,
+            held: Vec::new(),
+            h3: None,
+            owned: Some(OwnedConn {
+                owner: None,
+                control: true,
+                read: vec![0],
+                stopped: Vec::new(),
+                unacked: Vec::new(),
+                closed: false,
+            }),
+            streams_done: 0,
+        });
+        let mut mux2 = mux_h3::H3MuxContext::new();
+        let _ = ql2.owner_recv(h2, &mut mux2, 0);
+        use alcyon_proto::htx_mux::HtxMux as _;
+        assert!(mux2.send_head(0, b"HTTP/1.1 200 OK\r\n\r\n", true));
+        ql2.owner_send(h2, &mut mux2, |_| true);
+    }
 }
