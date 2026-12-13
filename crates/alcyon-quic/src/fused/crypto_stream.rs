@@ -410,13 +410,23 @@ impl FusedTls {
                         self.server_name = n.side().server_name().map(|d| d.as_ref().to_owned());
                     }
                     self.state = HsState::Hs(n);
+                    Ok(())
                 } else if let ServerHandshake::Complete(mut c) = next {
                     events.extend(c.events());
                     provider::count_handshake(self.provider);
                     self.state = HsState::Done(c);
                     step.completed = true;
+                    Ok(())
+                } else {
+                    // Uncoverable against current rustls24: `ServerHandshake` is
+                    // `#[non_exhaustive]` and all currently defined variants
+                    // (`Accepted`, `NeedsInput`, `Complete`) are handled above.
+                    self.state = HsState::Failed;
+                    Err(TlsFailure {
+                        code: 0x0100 + u64::from(u8::from(AlertDescription::InternalError)),
+                        reason: "unexpected ServerHandshake variant".into(),
+                    })
                 }
-                Ok(())
             }
             HsState::Done(mut c) => {
                 let r = c.read_hs(&mut self.input).map_err(tls_failure);
