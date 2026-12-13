@@ -2792,6 +2792,10 @@ static GRACE_SCHEDULED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// worker, as in HAProxy's `grace_expired`).
 static GRACE_EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How often a loop pass publishes the arenas' counts at most, as `alcyon_alloc::pool::pass` does
+/// the pools' (its `PUBLISH_EVERY`).
+const ARENA_PUBLISH_EVERY: Duration = Duration::from_millis(10);
+
 /// Slots of every worker's [`SessionArena`], for `show pools` (pool `session`).
 pub static SESSION_POOL: alcyon_alloc::ArenaStats = alcyon_alloc::ArenaStats::new(
     "session",
@@ -3205,6 +3209,8 @@ pub struct Engine {
     /// The dispatcher's `links` between passes (CP3), empty.
     links_scratch: Vec<crate::proxy::H2ChildLink>,
     h2_spawn_scratch: Vec<(u32, TaskRef)>,
+    /// When the arenas' counts may next be published (`step_at`, T-Loop).
+    arena_publish_at: Instant,
     /// Every syslog target the config declared, global and per-proxy. Proxies reference
     /// these by index through `Proxy::log_target_idx`.
     log_targets: Vec<SyslogTarget>,
@@ -8004,6 +8010,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             wake_now_scratch: Vec::new(),
             links_scratch: Vec::new(),
             h2_spawn_scratch: Vec::new(),
+            arena_publish_at: Instant::now(),
             log_targets,
             defaults_sections: if worker_id == 0 {
                 Arc::from(config.defaults_sections.as_slice())
@@ -9092,6 +9099,15 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
     }
 
+    /// Adds the arenas' change since their last publish to `show pools` and `show info`.
+    #[inline]
+    fn publish_arenas(&mut self) {
+        self.sessions.publish();
+        self.applets.publish();
+        self.scheduler.tasks.publish();
+        self.lb_snap.publish();
+    }
+
     pub fn step(&mut self, now: Tick) -> io::Result<usize> {
         self.step_at(now, Instant::now(), false)
     }
@@ -9112,7 +9128,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
 
         // 1. Expire scheduler timers
         self.scheduler.set_now(now);
-        let _ = self.scheduler.wake_expired_tasks();
+        // A pass with work queued polls without waiting (below), and the scan after the poll, at
+        // its fresher clock, wakes everything due by then in this same pass: a scan here would
+        // only walk the timer tree once more (T-Loop).
+        let busy = self.scheduler.run_queue_len() > 0;
+        if !busy {
+            let _ = self.scheduler.wake_expired_tasks();
+        }
 
         // 2. Determine epoll wait timeout based on scheduler. Queued tasklets count: a
         // session woken without a socket event -- the next pipelined request already in
@@ -9181,12 +9203,20 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // the idle purge, the buffer trim and the stick-table expiry are the housekeeping
         // tasks (L1). Published from a timer, a burst's counts lagged the scrape that followed.
         alcyon_alloc::pool::pass(now_inst);
-        // The arenas' counts stay per pass: a compare each, and `show pools` and the scrape read
-        // a stream's slot as soon as its pass made it.
-        self.sessions.publish();
-        self.applets.publish();
-        self.scheduler.tasks.publish();
-        self.lb_snap.publish();
+        // The arenas' counts, at most every `ARENA_PUBLISH_EVERY` as the pools' (T-Loop: published
+        // every pass, ~170 instructions per request at h2s1). A pass that may not publish yet
+        // sleeps no longer than one such delay, so what the thread did is published within two
+        // even when it then goes idle. Not the exact remainder: the poller rounds it down to the
+        // millisecond and the passes before the instant would spin at a zero timeout. A CLI
+        // connection publishes its thread's counts at its accept (`accept_from_cli_listener`):
+        // `show pools` sees what came just before it.
+        let poll_timeout = if now_inst >= self.arena_publish_at {
+            self.publish_arenas();
+            self.arena_publish_at = now_inst + ARENA_PUBLISH_EVERY;
+            poll_timeout
+        } else {
+            Some(poll_timeout.map_or(ARENA_PUBLISH_EVERY, |t| t.min(ARENA_PUBLISH_EVERY)))
+        };
         // The accept limits: one test when none is in force.
         let mut poll_timeout = if self.accept_limited.is_some() || self.global_paused || self.fe_paused || self.rate_paused || self.cli_accept_retry.is_some() {
             Some(self.limits_pass(now_inst, poll_timeout.unwrap_or(Duration::from_millis(100))))
@@ -9200,6 +9230,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             poll_timeout = Some(poll_timeout.map_or(remain, |t| t.min(remain)));
         }
         self.housekeeping.worked = false;
+        debug_assert!(!busy || poll_timeout == Some(Duration::ZERO), "a pass with work queued skipped the timer scan and would sleep");
 
         // 3. Poll readiness events
         let mut events = std::mem::take(&mut self.events);
@@ -9343,8 +9374,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let run_queue_len = self.scheduler.run_queue_len();
         crate::stats::note_sched(total_tasks, run_queue_len);
 
-        let mut timer_updates = std::mem::take(&mut self.timer_updates);
-        timer_updates.clear();
+        // The dispatcher's lists are the engine's, borrowed for the pass (T-Loop: six takes and
+        // restores a pass before): each is empty between passes but `timer_updates`, cleared here.
+        self.timer_updates.clear();
         let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
         let step_emit = self.any_step_log.then_some(&emit_val);
 
@@ -9360,7 +9392,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             max_checks_per_thread: self.max_checks_per_thread,
             running_checks: &mut self.running_checks,
             queued_checks: &mut self.queued_checks,
-            pending_check_ops: std::mem::take(&mut self.pending_check_ops_scratch),
+            pending_check_ops: &mut self.pending_check_ops_scratch,
             resolvers: &mut self.resolvers,
             fdtab: &mut self.fdtab,
             poller: &mut self.poller,
@@ -9370,11 +9402,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             total_tasks,
             run_queue_len,
             now,
-            timer_updates,
+            timer_updates: &mut self.timer_updates,
             nice_updates: &mut self.nice_updates,
-            wake_queue: std::mem::take(&mut self.wake_scratch),
+            wake_queue: &mut self.wake_scratch,
             heavy: Vec::new(),
-            h2_spawn: std::mem::take(&mut self.h2_spawn_scratch),
+            h2_spawn: &mut self.h2_spawn_scratch,
             log_targets: &self.log_targets,
             defaults_sections: &self.defaults_sections,
             log_tag: &self.log_tag,
@@ -9389,14 +9421,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             has_observe: self.has_observe,
             any_set_nice: self.any_set_nice,
             hk_due: 0,
-            wake_now: std::mem::take(&mut self.wake_now_scratch),
-            links: std::mem::take(&mut self.links_scratch),
+            wake_now: &mut self.wake_now_scratch,
+            links: &mut self.links_scratch,
         };
 
         let tasks_run = self.scheduler.process_runnable_tasks(&mut dispatcher);
         let hk_due = dispatcher.hk_due;
-        self.wake_now_scratch = std::mem::take(&mut dispatcher.wake_now);
-        self.links_scratch = std::mem::take(&mut dispatcher.links);
         // What the other workers changed on the servers whose checks run here (T593).
         crate::track::adopt_pending(dispatcher.proxies, dispatcher.checks);
         // The server state changes the pass made (a check, the CLI, the stats page).
@@ -9404,7 +9434,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let proxies = dispatcher.proxies.clone();
             crate::srvlog::drain(&proxies, |proxy, level, msg| dispatcher.send_log(proxy, level, b"", msg.as_bytes()));
         }
-        for op in std::mem::take(&mut dispatcher.pending_check_ops) {
+        // What a check op pushes while they run waits for the next pass.
+        for op in std::mem::take(&mut *dispatcher.pending_check_ops) {
             match op {
                 crate::applet::PendingCheckOp::SpawnCheck(idx) => {
                     if let Some(check) = dispatcher.checks.get_mut(idx) {
@@ -9459,13 +9490,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
             }
         }
-        self.pending_check_ops_scratch = std::mem::take(&mut dispatcher.pending_check_ops);
         // A task recorded here may have ended later in the same pass (a session shut down
         // by the CLI, then run to `Outcome::Done`), and the scheduler has freed it. Its
         // slot must not be queued: it is handed to the next connection, and the stale
         // membership corrupted the tasklet lists (T100). No task is allocated during the
         // pass, so a live reference here still names the task it was recorded for.
-        for &(task_ref, expiry) in &dispatcher.timer_updates {
+        for &(task_ref, expiry) in dispatcher.timer_updates.iter() {
             if self.scheduler.is_live(task_ref) {
                 self.scheduler.queue_timer(task_ref, expiry);
             }
@@ -9477,14 +9507,18 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 self.scheduler.set_heavy(task_ref, true);
             }
         }
-        let mut h2_spawn = std::mem::take(&mut dispatcher.h2_spawn);
-        let mut wake_queue = std::mem::take(&mut dispatcher.wake_queue);
-        self.timer_updates = dispatcher.timer_updates;
         if self.any_set_nice && !self.nice_updates.is_empty() {
             self.apply_nice_updates();
         }
-        for (owner_idx, owner_task) in h2_spawn.drain(..) {
-            self.spawn_h2_children(owner_idx, owner_task, &mut wake_queue);
+        // `spawn_h2_children` takes the whole engine: the two lists leave it while it runs.
+        if !self.h2_spawn_scratch.is_empty() {
+            let mut h2_spawn = std::mem::take(&mut self.h2_spawn_scratch);
+            let mut wake_queue = std::mem::take(&mut self.wake_scratch);
+            for (owner_idx, owner_task) in h2_spawn.drain(..) {
+                self.spawn_h2_children(owner_idx, owner_task, &mut wake_queue);
+            }
+            self.h2_spawn_scratch = h2_spawn;
+            self.wake_scratch = wake_queue;
         }
         // What the owners of HTTP/3 connections wrote goes out now (T509), with what the
         // listener's own pass (`serve`) left to send: one send a pass (Q1). The clock is read
@@ -9493,16 +9527,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             if ql.take_dirty() {
                 let _ = ql.send_batch(Instant::now());
             }
-            ql.take_wake(&mut wake_queue);
+            ql.take_wake(&mut self.wake_scratch);
         }
-        for task_ref in wake_queue.drain(..) {
+        for task_ref in self.wake_scratch.drain(..) {
             if self.scheduler.is_live(task_ref) {
                 self.scheduler
                     .tasklet_wakeup(task_ref, Class::Urgent, state::WOKEN_IO);
             }
         }
-        self.h2_spawn_scratch = h2_spawn;
-        self.wake_scratch = wake_queue;
         self.housekeeping.worked |= tasks_run > hk_due.count_ones() as _;
         if hk_due != 0 || (tasks_run > 0 && self.housekeeping_rearm_wanted()) {
             self.run_housekeeping(hk_due, inst);
@@ -9599,6 +9631,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
 
     /// Accepts on the first CLI socket (`which` is `None`) or on the `which`th further one.
     fn accept_from_cli_listener(&mut self, which: Option<usize>) {
+        // What the thread did since its last publish, for a `show pools` or `show info` on this
+        // connection: the loop publishes the arenas at most every `ARENA_PUBLISH_EVERY`.
+        self.publish_arenas();
         // `tune.maxaccept` applies to a stats socket as to any listener (`bind_conf->maxaccept`).
         let mut left = self.maxaccept;
         loop {
@@ -9696,6 +9731,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// unix branch at compile time and executes the exact inet `Listener::accept()` path.
     #[allow(clippy::too_many_lines)]
     fn accept_from_listener_impl<const UNIX: bool>(&mut self, l_idx: usize) {
+        // What the thread did since its last publish, for a stats page or a scrape on a new
+        // connection: the loop publishes the arenas at most every `ARENA_PUBLISH_EVERY`.
+        self.publish_arenas();
         let proxy_idx = self.listeners[l_idx].proxy as usize;
         if proxy_idx >= self.proxies.len() {
             return;
@@ -12893,7 +12931,7 @@ struct EngineDispatcher<'a> {
     max_checks_per_thread: u32,
     running_checks: &'a mut usize,
     queued_checks: &'a mut VecDeque<usize>,
-    pending_check_ops: Vec<crate::applet::PendingCheckOp>,
+    pending_check_ops: &'a mut Vec<crate::applet::PendingCheckOp>,
     resolvers: &'a mut [crate::resolvers::Section],
     fdtab: &'a mut FdTab,
     poller: &'a mut Poller,
@@ -12903,25 +12941,25 @@ struct EngineDispatcher<'a> {
     total_tasks: usize,
     run_queue_len: usize,
     now: Tick,
-    timer_updates: Vec<(TaskRef, Tick)>,
+    timer_updates: &'a mut Vec<(TaskRef, Tick)>,
     nice_updates: &'a mut Vec<(TaskRef, i16)>,
-    wake_queue: Vec<TaskRef>,
+    wake_queue: &'a mut Vec<TaskRef>,
     /// The housekeeping concerns whose timers fired this pass (bit per `hk::*`), run by the
     /// engine after the pass.
     hk_due: u8,
     /// Tasks the current run woke for this pass (L2): the owner of an h2/h3 connection and
     /// its streams, a stream that wants another run. The scheduler takes them after the run
     /// (`Dispatch::pop_wake_now`); `wake_queue` is for what waits for the next pass.
-    wake_now: Vec<TaskRef>,
+    wake_now: &'a mut Vec<TaskRef>,
     /// The links of the HTTP/3 owner being run (CP3), in memory kept between passes.
-    links: Vec<crate::proxy::H2ChildLink>,
+    links: &'a mut Vec<crate::proxy::H2ChildLink>,
     /// Streams whose server connection is in its TLS handshake after this pass: marked
     /// heavy after it, one per pass from then on, as the client side is at admission
     /// (T283; `ssl_sock_init` sets `TASK_HEAVY` for a server connection too). T295.
     heavy: Vec<TaskRef>,
     /// HTTP/2 connections (owner entry, task) with a stream to dispatch to an entry of its
     /// own: tasks are made after the pass, not during it (T280).
-    h2_spawn: Vec<(u32, TaskRef)>,
+    h2_spawn: &'a mut Vec<(u32, TaskRef)>,
     /// Shared read-only: the sockets live on the `Engine`, proxies index into this.
     log_targets: &'a [SyslogTarget],
     defaults_sections: &'a [alcyon_config::DefaultsSection],
@@ -15453,10 +15491,10 @@ impl EngineDispatcher<'_> {
     fn step_h3_owner(&mut self, owner_idx: u32, now: Tick) -> Outcome {
         // The pass's list of links, in memory kept from one pass to the next (a pass that
         // returns early gives it back too).
-        let mut links = std::mem::take(&mut self.links);
+        let mut links = std::mem::take(&mut *self.links);
         links.clear();
         let out = self.step_h3_owner_links(owner_idx, now, &mut links);
-        self.links = links;
+        *self.links = links;
         out
     }
 
@@ -21010,10 +21048,10 @@ impl EngineDispatcher<'_> {
             agent_checks: self.agent_checks,
             check_index: self.check_index,
             agent_index: self.agent_index,
-            timer_updates: Some(&mut self.timer_updates),
-            pending_check_ops: Some(&mut self.pending_check_ops),
+            timer_updates: Some(&mut *self.timer_updates),
+            pending_check_ops: Some(&mut *self.pending_check_ops),
             sessions: Some(self.sessions),
-            wake_queue: Some(&mut self.wake_queue),
+            wake_queue: Some(&mut *self.wake_queue),
             start_time: self.start_time,
             pid: self.pid,
             total_tasks: self.total_tasks,
@@ -26143,6 +26181,43 @@ mod unpublished_tests {
 }
 
 #[cfg(test)]
+mod arena_publish_tests {
+    use super::*;
+
+    /// T-Loop: the loop publishes the arenas at most every 10 ms; a listener's accept publishes
+    /// them at once, so a stats page or a scrape on a new connection counts the sessions that
+    /// came before it even when the loop has not published them yet.
+    #[test]
+    fn an_accept_publishes_the_sessions_the_loop_has_not() {
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:0\n  http-request return status 200\n",
+        )
+        .expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let addr = engine.listeners[0].addr();
+        // The loop's own publish never comes due in this test.
+        engine.arena_publish_at = Instant::now() + Duration::from_secs(3600);
+        let mut tick = engine.tick_at(Instant::now()).0;
+        let mut step_until = |engine: &mut Engine, cond: &dyn Fn(&Engine) -> bool| {
+            let met = (0..200).any(|_| {
+                tick += 1;
+                let _ = engine.step(Tick(tick));
+                cond(engine)
+            });
+            assert!(met, "condition never met");
+        };
+        let c1 = std::net::TcpStream::connect(addr).expect("connect c1");
+        step_until(&mut engine, &|e| e.sessions.live() == 1);
+        let in_use = alcyon_alloc::Arena::live(&engine.sessions);
+        assert!(engine.sessions.published.live() < in_use, "the loop published the first session: the test proves nothing");
+        let c2 = std::net::TcpStream::connect(addr).expect("connect c2");
+        step_until(&mut engine, &|e| e.sessions.live() == 2);
+        assert!(engine.sessions.published.live() >= in_use, "the accept of c2 did not publish c1's session");
+        drop((c1, c2));
+    }
+}
+
+#[cfg(test)]
 mod nice_updates_tests {
     use super::*;
     use std::io::{Read, Write};
@@ -26234,6 +26309,32 @@ mod nice_updates_tests {
             0,
             "stale nice_updates must not overwrite reused Task.nice"
         );
+    }
+}
+
+#[cfg(test)]
+mod step_timer_tests {
+    use super::*;
+
+    /// T-Loop: a pass that starts with work queued polls without waiting and skips the timer scan
+    /// before the poll (`step_at`); the scan after the poll wakes a timer due by then, so the timer
+    /// runs in that same pass, not one pass late.
+    #[test]
+    fn timer_due_in_a_busy_pass_runs_in_that_pass() {
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:0\n  http-request return status 200\n",
+        )
+        .expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let busy = engine.scheduler.create(WorkKind::new(Kind::Synthetic, 0)).expect("busy task");
+        let timer = engine.scheduler.create(WorkKind::new(Kind::Synthetic, 1)).expect("timer task");
+        let now = engine.tick_at(Instant::now());
+        engine.scheduler.queue_timer(timer, now);
+        engine.scheduler.tasklet_wakeup(busy, Class::Urgent, state::WOKEN_IO);
+        assert!(engine.scheduler.run_queue_len() > 0, "the pass must start with work queued");
+        let _ = engine.step(now);
+        assert!(!engine.scheduler.is_live(busy), "the queued task did not run");
+        assert!(!engine.scheduler.is_live(timer), "the timer due during a busy pass did not run in it");
     }
 }
 
