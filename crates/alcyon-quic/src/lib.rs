@@ -21,6 +21,7 @@ pub mod connection;
 pub mod crypto;
 pub mod endpoint;
 pub mod error;
+pub mod fused;
 pub mod listener;
 pub mod table;
 pub mod transport;
