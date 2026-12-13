@@ -315,8 +315,11 @@ const MESSAGE_ERROR: u64 = H3Error::MessageError as u64;
 const REQUEST_REJECTED: u64 = H3Error::RequestRejected as u64;
 
 /// Connection-specific fields: never in an HTTP/3 message (RFC 9114 section 4.2), dropped
-/// from a response head.
-const HOP_BY_HOP: [&[u8]; 5] = [b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade"];
+/// from a response head. A `matches!`, as the h2 path: a test of the length first, then one
+/// comparison of constant length, where `[..].contains` called `bcmp` per entry (H3-D1).
+fn is_hop_by_hop(name: &[u8]) -> bool {
+    matches!(name, b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade")
+}
 
 alcyon_alloc::declare_pool!(
     /// `show pools` `qcs`: request streams (HAProxy's `qcs` + `h3s`), with their buffers.
@@ -894,7 +897,7 @@ impl H3MuxContext {
                 lower.make_ascii_lowercase();
                 lower.as_slice()
             };
-            if HOP_BY_HOP.contains(&name) || name.starts_with(b":") {
+            if is_hop_by_hop(name) || name.starts_with(b":") {
                 continue;
             }
             put_field(scratch, name, value);
