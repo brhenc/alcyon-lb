@@ -2792,6 +2792,10 @@ static GRACE_SCHEDULED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// worker, as in HAProxy's `grace_expired`).
 static GRACE_EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How often a loop pass publishes the arenas' counts at most, as `alcyon_alloc::pool::pass` does
+/// the pools' (its `PUBLISH_EVERY`).
+const ARENA_PUBLISH_EVERY: Duration = Duration::from_millis(10);
+
 /// Slots of every worker's [`SessionArena`], for `show pools` (pool `session`).
 pub static SESSION_POOL: alcyon_alloc::ArenaStats = alcyon_alloc::ArenaStats::new(
     "session",
@@ -3205,6 +3209,8 @@ pub struct Engine {
     /// The dispatcher's `links` between passes (CP3), empty.
     links_scratch: Vec<crate::proxy::H2ChildLink>,
     h2_spawn_scratch: Vec<(u32, TaskRef)>,
+    /// When the arenas' counts may next be published (`step_at`, T-Loop).
+    arena_publish_at: Instant,
     /// Every syslog target the config declared, global and per-proxy. Proxies reference
     /// these by index through `Proxy::log_target_idx`.
     log_targets: Vec<SyslogTarget>,
@@ -7968,6 +7974,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             wake_now_scratch: Vec::new(),
             links_scratch: Vec::new(),
             h2_spawn_scratch: Vec::new(),
+            arena_publish_at: Instant::now(),
             log_targets,
             defaults_sections: if worker_id == 0 {
                 Arc::from(config.defaults_sections.as_slice())
@@ -9056,6 +9063,15 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
     }
 
+    /// Adds the arenas' change since their last publish to `show pools` and `show info`.
+    #[inline]
+    fn publish_arenas(&mut self) {
+        self.sessions.publish();
+        self.applets.publish();
+        self.scheduler.tasks.publish();
+        self.lb_snap.publish();
+    }
+
     pub fn step(&mut self, now: Tick) -> io::Result<usize> {
         self.step_at(now, Instant::now(), false)
     }
@@ -9145,12 +9161,20 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // the idle purge, the buffer trim and the stick-table expiry are the housekeeping
         // tasks (L1). Published from a timer, a burst's counts lagged the scrape that followed.
         alcyon_alloc::pool::pass(now_inst);
-        // The arenas' counts stay per pass: a compare each, and `show pools` and the scrape read
-        // a stream's slot as soon as its pass made it.
-        self.sessions.publish();
-        self.applets.publish();
-        self.scheduler.tasks.publish();
-        self.lb_snap.publish();
+        // The arenas' counts, at most every `ARENA_PUBLISH_EVERY` as the pools' (T-Loop: published
+        // every pass, ~170 instructions per request at h2s1). A pass that may not publish yet
+        // sleeps no longer than one such delay, so what the thread did is published within two
+        // even when it then goes idle. Not the exact remainder: the poller rounds it down to the
+        // millisecond and the passes before the instant would spin at a zero timeout. A CLI
+        // connection publishes its thread's counts at its accept (`accept_from_cli_listener`):
+        // `show pools` sees what came just before it.
+        let poll_timeout = if now_inst >= self.arena_publish_at {
+            self.publish_arenas();
+            self.arena_publish_at = now_inst + ARENA_PUBLISH_EVERY;
+            poll_timeout
+        } else {
+            Some(poll_timeout.map_or(ARENA_PUBLISH_EVERY, |t| t.min(ARENA_PUBLISH_EVERY)))
+        };
         // The accept limits: one test when none is in force.
         let mut poll_timeout = if self.accept_limited.is_some() || self.global_paused || self.fe_paused || self.rate_paused || self.cli_accept_retry.is_some() {
             Some(self.limits_pass(now_inst, poll_timeout.unwrap_or(Duration::from_millis(100))))
@@ -9563,6 +9587,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
 
     /// Accepts on the first CLI socket (`which` is `None`) or on the `which`th further one.
     fn accept_from_cli_listener(&mut self, which: Option<usize>) {
+        // What the thread did since its last publish, for a `show pools` or `show info` on this
+        // connection: the loop publishes the arenas at most every `ARENA_PUBLISH_EVERY`.
+        self.publish_arenas();
         // `tune.maxaccept` applies to a stats socket as to any listener (`bind_conf->maxaccept`).
         let mut left = self.maxaccept;
         loop {
@@ -9660,6 +9687,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// unix branch at compile time and executes the exact inet `Listener::accept()` path.
     #[allow(clippy::too_many_lines)]
     fn accept_from_listener_impl<const UNIX: bool>(&mut self, l_idx: usize) {
+        // What the thread did since its last publish, for a stats page or a scrape on a new
+        // connection: the loop publishes the arenas at most every `ARENA_PUBLISH_EVERY`.
+        self.publish_arenas();
         let proxy_idx = self.listeners[l_idx].proxy as usize;
         if proxy_idx >= self.proxies.len() {
             return;
@@ -26091,6 +26121,45 @@ mod unpublished_tests {
         let slot = engine.idle_backend_pool.slot();
         let mut pool = IdlePools::lock(slot);
         assert!(pool.srv_mut((0, 0)).is_none_or(|si| si.conns.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod arena_publish_tests {
+    use super::*;
+
+    /// T-Loop: the loop publishes the arenas at most every 10 ms; a listener's accept publishes
+    /// them at once, so a stats page or a scrape on a new connection counts the sessions that
+    /// came before it even when the loop has not published them yet.
+    #[test]
+    fn an_accept_publishes_the_sessions_the_loop_has_not() {
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:0\n  http-request return status 200\n",
+        )
+        .expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let addr = engine.listeners[0].addr();
+        // The loop's own publish never comes due in this test.
+        engine.arena_publish_at = Instant::now() + Duration::from_secs(3600);
+        let mut tick = engine.tick_at(Instant::now()).0;
+        let mut step_until = |engine: &mut Engine, cond: &dyn Fn(&Engine) -> bool| {
+            for _ in 0..200 {
+                tick += 1;
+                let _ = engine.step(Tick(tick));
+                if cond(engine) {
+                    return;
+                }
+            }
+            panic!("condition never met");
+        };
+        let c1 = std::net::TcpStream::connect(addr).expect("connect c1");
+        step_until(&mut engine, &|e| e.sessions.live() == 1);
+        let in_use = alcyon_alloc::Arena::live(&engine.sessions);
+        assert!(engine.sessions.published.live() < in_use, "the loop published the first session: the test proves nothing");
+        let c2 = std::net::TcpStream::connect(addr).expect("connect c2");
+        step_until(&mut engine, &|e| e.sessions.live() == 2);
+        assert!(engine.sessions.published.live() >= in_use, "the accept of c2 did not publish c1's session");
+        drop((c1, c2));
     }
 }
 
