@@ -176,7 +176,9 @@ pub(crate) enum HeadOut {
 pub(crate) fn write_head(fields: &DecodedFields, hooks: HeadHooks, relaxed: bool) -> HeadOut {
     let mut need = rx_head_need(fields);
     // Only an extended CONNECT to a websocket without a key of its own gets one (`ReqWs::of`).
-    let ws = fields.iter().any(|(n, v)| n == b":protocol" && v.split(|&b| b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(b"websocket")));
+    // A `:protocol` after a regular field is refused by the writer (`scan_request`), so only the
+    // pseudo-headers in front are read (H3-C).
+    let ws = fields.iter().take_while(|(n, _)| n.starts_with(b":")).any(|(n, v)| n == b":protocol" && v.split(|&b| b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(b"websocket")));
     let key = (ws && !fields.iter().any(|(n, _)| n.eq_ignore_ascii_case(b"sec-websocket-key"))).then(hooks.ws_key);
     let extra = key.as_deref().map(|k| ("sec-websocket-key", k));
     for _ in 0..2 {

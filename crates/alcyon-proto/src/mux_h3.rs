@@ -1038,13 +1038,20 @@ fn on_headers(st: &mut H3StreamCtx, payload: &[u8], rest: &[u8], last: bool, sh:
     // The pseudo-headers first, as HAProxy's loop: one it does not know (`:protocol`
     // included: no extended CONNECT, RFC 9220 is out) is a message error; then CONNECT is
     // rejected (h3.c:938; measured: RESET_STREAM 0x10b, 0x10e with `:protocol`).
+    // One walk (H3-C): the `content-length` fields are read with the others, and judged after
+    // the CONNECT and missing pseudo-header verdicts, as two walks judged them.
     let (mut method, mut scheme, mut path, mut authority) = (None, false, false, false);
+    let (mut cl, mut cl_bad) = (None, false);
     for (n, v) in f.iter() {
         match n {
             b":method" => method = Some(v),
             b":scheme" => scheme = true,
             b":path" => path = true,
             b":authority" | b"host" => authority = true,
+            b"content-length" => match std::str::from_utf8(v).ok().and_then(crate::h2::content_length_value) {
+                Some(x) if cl.is_none_or(|c| c == x) => cl = Some(x),
+                _ => cl_bad = true,
+            },
             _ if n.starts_with(b":") => return Ok(Some(MESSAGE_ERROR)),
             _ => {}
         }
@@ -1057,12 +1064,8 @@ fn on_headers(st: &mut H3StreamCtx, payload: &[u8], rest: &[u8], last: bool, sh:
     if method.is_none() || !scheme || !path || !authority {
         return Ok(Some(MESSAGE_ERROR));
     }
-    let mut cl = None;
-    for (_, v) in f.iter().filter(|(n, _)| *n == b"content-length") {
-        match std::str::from_utf8(v).ok().and_then(crate::h2::content_length_value) {
-            Some(x) if cl.is_none_or(|c| c == x) => cl = Some(x),
-            _ => return Ok(Some(MESSAGE_ERROR)),
-        }
+    if cl_bad {
+        return Ok(Some(MESSAGE_ERROR));
     }
     // A length the stream cannot have: it ends here (h3.c:1099).
     if last && cl.is_some_and(|c| c != 0) {
