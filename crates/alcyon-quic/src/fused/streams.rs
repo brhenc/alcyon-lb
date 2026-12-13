@@ -395,18 +395,11 @@ impl StreamTable {
     }
 
     fn enqueue_tx(&mut self, id: u64) {
-        let needs_push = if let Some(st) = self.get_mut(id) {
+        if let Some(st) = self.get_mut(id) {
             if !st.tx_queued {
                 st.tx_queued = true;
-                true
-            } else {
-                false
+                self.tx_queue.push_back(id);
             }
-        } else {
-            false
-        };
-        if needs_push {
-            self.tx_queue.push_back(id);
         }
     }
 
@@ -478,10 +471,10 @@ impl StreamTable {
             return Err(ERR_STREAM_STATE);
         }
         let is_new = self.ensure_peer_stream(sf.stream_id)?;
-        let Some(st) = self.get_mut(sf.stream_id) else {
-            return Err(ERR_STREAM_STATE);
-        };
-        let (new_bytes, notify) = st.on_stream_frame(sf.offset, sf.data, sf.fin)?;
+        let (mut new_bytes, mut notify) = (0u64, false);
+        if let Some(st) = self.get_mut(sf.stream_id) {
+            (new_bytes, notify) = st.on_stream_frame(sf.offset, sf.data, sf.fin)?;
+        }
         let new_total = self.rx_data_highest.saturating_add(new_bytes);
         if new_total > self.rx_max_data {
             return Err(ERR_FLOW_CONTROL);
@@ -514,25 +507,25 @@ impl StreamTable {
             return Err(ERR_STREAM_STATE);
         }
         let is_new = self.ensure_peer_stream(stream_id)?;
-        let Some(st) = self.get_mut(stream_id) else {
-            return Err(ERR_STREAM_STATE);
-        };
-        if final_size < st.rx_highest_off {
-            return Err(ERR_FINAL_SIZE);
-        }
-        if let Some(known) = st.rx_fin_off {
-            if final_size != known {
+        let (mut new_bytes, mut notify) = (0u64, false);
+        if let Some(st) = self.get_mut(stream_id) {
+            if final_size < st.rx_highest_off {
                 return Err(ERR_FINAL_SIZE);
             }
+            if let Some(known) = st.rx_fin_off {
+                if final_size != known {
+                    return Err(ERR_FINAL_SIZE);
+                }
+            }
+            new_bytes = final_size.saturating_sub(st.rx_highest_off);
+            st.rx_highest_off = final_size;
+            st.rx_reset = Some(error_code);
+            st.rx_buf.clear();
+            st.rx_head = 0;
+            st.rx_ooo.clear();
+            notify = !st.rx_notified;
+            st.rx_notified = true;
         }
-        let new_bytes = final_size.saturating_sub(st.rx_highest_off);
-        st.rx_highest_off = final_size;
-        st.rx_reset = Some(error_code);
-        st.rx_buf.clear();
-        st.rx_head = 0;
-        st.rx_ooo.clear();
-        let notify = !st.rx_notified;
-        st.rx_notified = true;
 
         let new_total = self.rx_data_highest.saturating_add(new_bytes);
         if new_total > self.rx_max_data {
@@ -890,15 +883,11 @@ impl StreamTable {
         }
 
         // Round-robin STREAM framing directly into `out[pos..]`.
-        let rounds = self.tx_queue.len();
-        for _ in 0..rounds {
+        let mut remaining_rounds = self.tx_queue.len();
+        while remaining_rounds > 0 && out.len().saturating_sub(pos) >= 12 {
+            remaining_rounds -= 1;
+            if let Some(id) = self.tx_queue.pop_front() {
             let rem = out.len().saturating_sub(pos);
-            if rem < 12 {
-                break;
-            }
-            let Some(id) = self.tx_queue.pop_front() else {
-                break;
-            };
             let conn_room = self.tx_max_data.saturating_sub(self.tx_data_sent);
             let mut keep_in_queue = false;
             let mut fin_sent_now = false;
@@ -962,6 +951,7 @@ impl StreamTable {
             }
             if keep_in_queue {
                 self.tx_queue.push_back(id);
+            }
             }
         }
 
