@@ -272,6 +272,8 @@ pub struct StreamTable {
     rx_data_consumed: u64,
     tx_max_data: u64,
     tx_data_sent: u64,
+    tx_send_window: u64,
+    tx_buffered: u64,
     /// Pending control frames to emit on the next 1-RTT packet.
     max_data_to_send: Option<u64>,
     max_streams_bidi_to_send: Option<u64>,
@@ -316,6 +318,8 @@ impl StreamTable {
             rx_data_consumed: 0,
             tx_max_data: 0,
             tx_data_sent: 0,
+            tx_send_window: u64::MAX,
+            tx_buffered: 0,
             max_data_to_send: None,
             max_streams_bidi_to_send: None,
             max_streams_uni_to_send: None,
@@ -324,6 +328,11 @@ impl StreamTable {
             pending_stop_sending: Vec::new(),
             pending_fin_acks: Vec::new(),
         }
+    }
+
+    /// Configures the connection-wide TX buffering cap (`QuicConfig::send_window`).
+    pub fn set_send_window(&mut self, send_window: u64) {
+        self.tx_send_window = send_window;
     }
 
     /// Applies the peer (client) transport parameters once validated during handshake.
@@ -568,9 +577,11 @@ impl StreamTable {
             return Err(ERR_STREAM_STATE);
         }
         let mut out = RxStreamOutcome::default();
+        let mut dropped = 0u64;
         if let Some(st) = self.get_mut(stream_id) {
             if !st.tx_reset && !st.tx_fin_sent {
                 let final_size = st.tx_sent_off;
+                dropped = (st.tx_buf.len() - st.tx_head) as u64;
                 st.tx_reset = true;
                 st.tx_buf.clear();
                 st.tx_head = 0;
@@ -578,6 +589,7 @@ impl StreamTable {
             }
             out.stopped = Some((StreamId(stream_id), error_code));
         }
+        self.tx_buffered = self.tx_buffered.saturating_sub(dropped);
         self.remove_if_reapable(stream_id);
         Ok(out)
     }
@@ -709,6 +721,7 @@ impl StreamTable {
     pub fn write_stream(&mut self, stream_id: StreamId, data: &[u8], fin: bool) -> Result<usize> {
         let id = stream_id.0;
         let conn_avail = self.tx_max_data.saturating_sub(self.tx_data_sent);
+        let send_win_avail = self.tx_send_window.saturating_sub(self.tx_buffered);
         let (written, should_enqueue) = {
             let Some(st) = self.get_mut(id) else {
                 return Err(QuicError::StreamClosed);
@@ -719,8 +732,10 @@ impl StreamTable {
             let queued_len = (st.tx_buf.len() - st.tx_head) as u64;
             let stream_avail = st.tx_max_data.saturating_sub(st.tx_sent_off.saturating_add(queued_len));
             // Bound buffered bytes per stream to the stream's flow-control window (plus at least 16 KiB
-            // headroom only if peer already granted it) so backpressure propagates cleanly to H3MuxContext.
-            let max_accept = usize::try_from(stream_avail.min(conn_avail.max(16384))).unwrap_or(usize::MAX);
+            // headroom only if peer already granted it) and the connection's `send_window` so
+            // backpressure propagates cleanly to H3MuxContext.
+            let max_accept = usize::try_from(stream_avail.min(conn_avail.max(16384)).min(send_win_avail))
+                .unwrap_or(usize::MAX);
             let take = data.len().min(max_accept);
             if take > 0 {
                 compact_buf(&mut st.tx_buf, &mut st.tx_head);
@@ -735,6 +750,7 @@ impl StreamTable {
             let enq = st.has_tx_work() && !st.tx_queued;
             (take, enq)
         };
+        self.tx_buffered = self.tx_buffered.saturating_add(written as u64);
         if should_enqueue {
             self.enqueue_tx(id);
         }
@@ -763,18 +779,20 @@ impl StreamTable {
     /// Resets the send side of `stream_id` with `error_code` (`RESET_STREAM`).
     pub fn reset_stream(&mut self, stream_id: StreamId, error_code: u64) -> Result<()> {
         let id = stream_id.0;
-        let final_size = {
+        let (final_size, dropped) = {
             let Some(st) = self.get_mut(id) else {
                 return Err(QuicError::StreamClosed);
             };
             if st.tx_reset {
                 return Ok(());
             }
+            let dropped = (st.tx_buf.len() - st.tx_head) as u64;
             st.tx_reset = true;
             st.tx_buf.clear();
             st.tx_head = 0;
-            st.tx_sent_off
+            (st.tx_sent_off, dropped)
         };
+        self.tx_buffered = self.tx_buffered.saturating_sub(dropped);
         self.pending_resets.push((id, error_code, final_size));
         self.remove_if_reapable(id);
         Ok(())
@@ -946,6 +964,7 @@ impl StreamTable {
 
             if bytes_sent > 0 {
                 self.tx_data_sent = self.tx_data_sent.saturating_add(bytes_sent as u64);
+                self.tx_buffered = self.tx_buffered.saturating_sub(bytes_sent as u64);
             }
             if fin_sent_now {
                 self.pending_fin_acks.push((pn, id));

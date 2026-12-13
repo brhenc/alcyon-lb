@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! Zero-allocation QUIC v1 wire codec and in-place packet protection (Q-Own slice Q-1).
+//! Zero-allocation QUIC v1 wire codec and in-place packet protection (Q-Own).
 //!
-//! Purely additive module implementing RFC 9000 wire framing/headers/varints and RFC 9001
-//! in-place header protection + AEAD open/seal directly over `rustls24::quic` keys.
+//! Purely additive module implementing RFC 9000 wire framing/headers/varints, RFC 9001
+//! in-place header protection + AEAD open/seal directly over `rustls24::quic` keys, and
+//! a fused server endpoint (`FusedEndpoint`).
+//!
+//! # `QuicConfig` field coverage (tracked for Q-4 / Q-5 closure)
+//!
+//! - Honoured in Q-2 / Q-3: `max_idle_timeout`, `max_concurrent_bidi_streams`,
+//!   `max_concurrent_uni_streams`, `stream_receive_window`, `receive_window`,
+//!   `send_window`, `initial_rtt`, `initial_mtu`, `min_mtu`, `require_retry`,
+//!   `retry_threshold`, `anti_amplification_factor`.
+//! - `alpn_protocols`: harmless — the config parser already defaults `quic` binds to
+//!   `alpn h3` and `BindTls` carries the negotiated ALPN list directly into `rustls`.
+//! - `enable_gso`: out of scope by decision (single-datagram UDP send path).
+//! - `packet_threshold`, `ack_frequency`: deferred to Q-4 (loss recovery & ACK frequency).
 
 pub mod crypto_stream;
 pub mod endpoint;

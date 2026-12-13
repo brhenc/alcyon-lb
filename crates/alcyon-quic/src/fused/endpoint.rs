@@ -441,7 +441,8 @@ impl FusedEndpoint {
 
         let reset_token = self.reset_key.reset_token(scid.as_bytes());
         let tp = TransportParams::for_server(&self.config, odcid, scid, rscid, reset_token);
-        let streams = StreamTable::new(&tp);
+        let mut streams = StreamTable::new(&tp);
+        streams.set_send_window(self.config.send_window);
         let tls = FusedTls::new(&self.bind, tp.encode());
 
         let suite = Self::initial_suite();
@@ -460,7 +461,7 @@ impl FusedEndpoint {
             address_validated,
             bytes_received: 0,
             bytes_sent: 0,
-            max_udp_payload: usize::from(self.config.initial_mtu.max(1200)),
+            max_udp_payload: usize::from(self.config.initial_mtu.max(self.config.min_mtu).max(1200)),
             idle_timeout,
             idle_deadline: idle_timeout.map(|d| now + d),
             pto_deadline: None,
@@ -2283,5 +2284,47 @@ mod tests {
         c3.app.rx_acks.ack_needed = true;
         c3.app.keys = Some(initial_keys_v1(&suite, dcid, rq::Side::Server));
         assert!(s3.build_conn_datagram(h3, now, &mut out).is_none());
+    }
+
+    #[test]
+    fn fused_honours_min_mtu_and_send_window() {
+        let now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55566));
+        let mut qcfg = QuicConfig::default();
+        qcfg.initial_mtu = 1200;
+        qcfg.min_mtu = 1350;
+        qcfg.send_window = 2048;
+        let mut server = FusedEndpoint::new(qcfg, test_bind(), None).expect("server");
+        let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+
+        let mut h = None;
+        while let Some(ev) = server.poll_event() {
+            if let TransportEvent::HandshakeComplete { conn, .. } = ev {
+                h = Some(conn);
+            }
+        }
+        let h = h.expect("connected");
+
+        // 1. min_mtu raises max_udp_payload above initial_mtu (1200 -> 1350).
+        let mtu = server.conn_ref(h).expect("conn").max_udp_payload;
+        assert!(mtu >= 1350, "expected max_udp_payload >= min_mtu (1350), got {mtu}");
+
+        // 2. send_window (2048) caps buffered TX bytes even though peer receive_window is 65536.
+        let s = cconn.streams().open(quinn_proto::Dir::Bi).expect("open bidi");
+        let _ = cconn.send_stream(s).write(b"ping");
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        let sid = StreamId(s.into());
+        let payload = vec![0x55u8; 4096];
+        let written = server.write_stream(h, sid, &payload, false).expect("write");
+        assert_eq!(written, 2048, "send_window (2048) must cap buffered TX bytes");
+
+        // Flushing a packet frees send_window room so more bytes can be written.
+        let mut out = vec![0u8; 2048];
+        let tx = server.poll_transmit(now, &mut out).expect("flush");
+        assert!(tx.size > 0);
+        let more = server.write_stream(h, sid, &payload[written..], false).expect("write more");
+        assert!(more > 0, "expected send_window room after transmitting");
     }
 }
