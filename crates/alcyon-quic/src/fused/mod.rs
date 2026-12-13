@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+//! Zero-allocation QUIC v1 wire codec and in-place packet protection (Q-Own slice Q-1).
+//!
+//! Purely additive module implementing RFC 9000 wire framing/headers/varints and RFC 9001
+//! in-place header protection + AEAD open/seal directly over `rustls24::quic` keys.
+
+pub mod frame;
+pub mod header;
+pub mod protect;
+pub mod varint;
+
+#[cfg(test)]
+mod tests;
+
+/// Wire decoding, encoding, and packet-protection errors (RFC 9000 / RFC 9001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireError {
+    /// Input ended before the expected field completed.
+    Truncated,
+    /// Output buffer is too small for the encoded representation.
+    BufferTooShort,
+    /// Integer exceeds the 62-bit QUIC varint maximum (`(1 << 62) - 1`).
+    VarIntOverflow,
+    /// Fixed bit (`0x40`) is not set on a non-Version-Negotiation packet.
+    InvalidFixedBit,
+    /// Reserved bits in an unprotected header are non-zero (RFC 9000 §17.2 / §17.3.1).
+    ReservedBitsNonZero,
+    /// Connection ID length exceeds 20 bytes (RFC 9000 §17.2).
+    InvalidCidLen,
+    /// Packet number length is not in `1..=4`.
+    InvalidPacketNumberLen,
+    /// Header protection removal/application or AEAD open/seal failed.
+    CryptoFailed,
+    /// Malformed or unknown frame encoding (`FRAME_ENCODING_ERROR`, 0x07).
+    FrameEncodingError,
+    /// Protocol-level framing violation (`PROTOCOL_VIOLATION`, 0x0a).
+    ProtocolViolation,
+}
+
+impl WireError {
+    /// QUIC transport error code (RFC 9000 §20.1) if this error maps directly to one.
+    #[must_use]
+    pub const fn transport_error_code(self) -> Option<u64> {
+        match self {
+            Self::FrameEncodingError => Some(0x07),
+            Self::ProtocolViolation | Self::ReservedBitsNonZero => Some(0x0a),
+            _ => None,
+        }
+    }
+}
