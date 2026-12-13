@@ -55,7 +55,8 @@ How the code came in:
 | Inkling-2-Mini-Prime v1.1 | 54 | 23499 | 22712 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 | 835 | 678 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 | 3608 | 3576 |
-| gemini-4-neon-medium | 1 | 550 | 550 |
+| gemini-4-neon-medium | 2 | 627 | 627 |
+| gemini-4-carbon-medium | 1 | 101 | 101 |
 
 ## Commits
 
@@ -410,3 +411,5 @@ Each file is shown as `path +added/still-on-HEAD`.
 | 2026-12-12 | C0336-DYNCOOKIEADDR | Inkling-2-Mini-Prime v1.1 IQ3_M | `31e280cc0a` | 417 | 417 | not recorded | `crates/alcyon-rt/src/srv_set.rs` +12/12<br>`crates/alcyon-rt/tests/it/dynamic_cookie_addr.rs` +404/404<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
 | 2026-12-12 | OPTALLBACKUPS | Ternary-Bonsai-2.5-27B | `4cc9f93384` | 382 | 363 | not recorded | `crates/alcyon-config/src/ast/proxy.rs` +11/11<br>`crates/alcyon-config/src/parser/defaults.rs` +2/2<br>`crates/alcyon-config/src/parser/mod.rs` +0/0<br>`crates/alcyon-config/src/parser/proxy.rs` +6/6<br>`crates/alcyon-config/src/parser/proxy_options.rs` +2/2<br>`crates/alcyon-rt/src/engine.rs` +7/7<br>`crates/alcyon-rt/src/stats.rs` +1/1<br>`crates/alcyon-rt/tests/it/backup_servers.rs` +2/2<br>`crates/alcyon-rt/tests/it/balance_uri_map.rs` +1/1<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/option_allbackups.rs` +349/330 | unmodified model output |
 | 2026-12-13 | H3-B | gemini-4-neon-medium | `51c8df5478` | 550 | 550 | not recorded | `vendor/quinn-proto/src/connection/mod.rs` +317/317<br>`vendor/quinn-proto/src/connection/send_buffer.rs` +100/100<br>`vendor/quinn-proto/src/connection/spaces.rs` +72/72<br>`vendor/quinn-proto/src/connection/stats.rs` +1/1<br>`vendor/quinn-proto/src/range_set/array_range_set.rs` +26/26<br>`vendor/quinn-proto/src/range_set/tests.rs` +34/34 | unmodified model output |
+| 2026-12-13 | H3-D2 | gemini-4-carbon-medium | `0a7e0c6b26` | 101 | 101 | not recorded | `crates/alcyon-proto/src/mux_h3.rs` +101/101 | unmodified model output |
+| 2026-12-13 | H3-D2 | gemini-4-neon-medium | `a85d951a86` | 77 | 77 | not recorded | `crates/alcyon-proto/src/mux_h3.rs` +77/77 | unmodified model output |
