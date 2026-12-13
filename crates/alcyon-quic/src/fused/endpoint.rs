@@ -33,8 +33,12 @@ use crate::fused::header::{
     QUIC_VERSION_1,
 };
 use crate::fused::params::TransportParams;
-use crate::fused::protect::{encode_pn_len, initial_keys_v1, open_in_place, seal_in_place};
+use crate::fused::protect::{
+    decrypt_after_hp, encode_pn_len, initial_keys_v1, open_in_place, remove_header_protection,
+    seal_in_place,
+};
 use crate::fused::retry::build_retry_packet;
+use crate::fused::streams::StreamTable;
 use crate::transport::{DatagramOutcome, QuicTransport, TransportEvent, Transmit};
 
 /// Fixed length of server-generated Connection IDs encoding `(slot_idx, gen)`.
@@ -190,6 +194,13 @@ struct FusedConn {
     closing: Option<PendingClose>,
     /// Whether `ConnectionClosed` has been emitted.
     reported_closed: bool,
+    /// 1-RTT stream state and flow-control coordinator (Q-3).
+    streams: StreamTable,
+    /// RFC 9001 §6 1-RTT key-update state.
+    app_secrets: Option<rq::Secrets>,
+    app_key_phase: bool,
+    app_prev_remote: Option<Box<dyn rq::PacketKey>>,
+    app_next_keys: Option<rq::PacketKeySet>,
 }
 
 impl FusedConn {
@@ -220,7 +231,8 @@ impl FusedConn {
         if self.app.keys.is_some()
             && (self.handshake_done_queued
                 || self.app.crypto_tx.has_unsent()
-                || self.app.rx_acks.ack_needed)
+                || self.app.rx_acks.ack_needed
+                || self.streams.has_pending_tx())
         {
             return true;
         }
@@ -436,6 +448,7 @@ impl FusedEndpoint {
 
         let reset_token = self.reset_key.reset_token(scid.as_bytes());
         let tp = TransportParams::for_server(&self.config, odcid, scid, rscid, reset_token);
+        let streams = StreamTable::new(&tp);
         let tls = FusedTls::new(&self.bind, tp.encode());
 
         let suite = Self::initial_suite();
@@ -470,6 +483,11 @@ impl FusedEndpoint {
             handshake_done_acked: false,
             closing: None,
             reported_closed: false,
+            streams,
+            app_secrets: None,
+            app_key_phase: false,
+            app_prev_remote: None,
+            app_next_keys: None,
         };
 
         self.slots[idx as usize].live = Some(conn);
@@ -573,6 +591,7 @@ impl FusedEndpoint {
                 }
                 Frame::Ack(ack) => {
                     let initial_rtt = self.config.initial_rtt;
+                    let mut fin_acked = Vec::new();
                     if let Some(conn) = self.conn_mut(handle) {
                         let sp = match level {
                             0 => &mut conn.initial,
@@ -585,12 +604,18 @@ impl FusedEndpoint {
                         );
                         if level == 0 || level == 1 {
                             sp.crypto_tx.mark_acked();
-                        } else if let Some(done_pn) = conn.handshake_done_pn {
-                            if ack.largest_acked >= done_pn {
-                                conn.handshake_done_acked = true;
+                        } else {
+                            if let Some(done_pn) = conn.handshake_done_pn {
+                                if ack.largest_acked >= done_pn {
+                                    conn.handshake_done_acked = true;
+                                }
                             }
+                            fin_acked = conn.streams.on_app_ack(&ack);
                         }
                         conn.arm_pto(now, initial_rtt);
+                    }
+                    for stream_id in fin_acked {
+                        self.event_queue.push_back(TransportEvent::StreamFinished { conn: handle, stream_id });
                     }
                 }
                 Frame::Crypto { offset, data } => {
@@ -608,12 +633,112 @@ impl FusedEndpoint {
                         crypto_pushed = true;
                     }
                 }
+                Frame::Stream(sf) if level == 2 => {
+                    ack_eliciting = true;
+                    let res = self.conn_mut(handle).map(|c| c.streams.on_stream(sf));
+                    match res {
+                        Some(Ok(out)) => {
+                            if let Some((stream_id, dir)) = out.opened {
+                                self.event_queue.push_back(TransportEvent::StreamOpened {
+                                    conn: handle,
+                                    stream_id,
+                                    dir,
+                                });
+                            }
+                            if let Some(stream_id) = out.readable {
+                                self.event_queue.push_back(TransportEvent::StreamReadable {
+                                    conn: handle,
+                                    stream_id,
+                                });
+                            }
+                        }
+                        Some(Err(code)) => {
+                            protocol_err = Some((code, "stream error"));
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                Frame::ResetStream { stream_id, error_code, final_size } if level == 2 => {
+                    ack_eliciting = true;
+                    let res = self
+                        .conn_mut(handle)
+                        .map(|c| c.streams.on_reset_stream(stream_id, error_code, final_size));
+                    match res {
+                        Some(Ok(out)) => {
+                            if let Some((sid, dir)) = out.opened {
+                                self.event_queue.push_back(TransportEvent::StreamOpened {
+                                    conn: handle,
+                                    stream_id: sid,
+                                    dir,
+                                });
+                            }
+                            if let Some(sid) = out.readable {
+                                self.event_queue.push_back(TransportEvent::StreamReadable {
+                                    conn: handle,
+                                    stream_id: sid,
+                                });
+                            }
+                        }
+                        Some(Err(code)) => {
+                            protocol_err = Some((code, "reset_stream error"));
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                Frame::StopSending { stream_id, error_code } if level == 2 => {
+                    ack_eliciting = true;
+                    let res = self
+                        .conn_mut(handle)
+                        .map(|c| c.streams.on_stop_sending(stream_id, error_code));
+                    match res {
+                        Some(Ok(out)) => {
+                            if let Some((sid, code)) = out.stopped {
+                                self.event_queue.push_back(TransportEvent::StreamStopped {
+                                    conn: handle,
+                                    stream_id: sid,
+                                    error_code: code,
+                                });
+                            }
+                        }
+                        Some(Err(code)) => {
+                            protocol_err = Some((code, "stop_sending error"));
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                Frame::MaxData(limit) if level == 2 => {
+                    ack_eliciting = true;
+                    let wake = self
+                        .conn_mut(handle)
+                        .map(|c| c.streams.on_max_data(limit))
+                        .unwrap_or_default();
+                    for stream_id in wake {
+                        self.event_queue.push_back(TransportEvent::StreamWritable { conn: handle, stream_id });
+                    }
+                }
+                Frame::MaxStreamData { stream_id, max_data } if level == 2 => {
+                    ack_eliciting = true;
+                    let wake = self
+                        .conn_mut(handle)
+                        .and_then(|c| c.streams.on_max_stream_data(stream_id, max_data));
+                    if let Some(sid) = wake {
+                        self.event_queue.push_back(TransportEvent::StreamWritable { conn: handle, stream_id: sid });
+                    }
+                }
+                Frame::MaxStreams { bidi, max_streams } if level == 2 => {
+                    ack_eliciting = true;
+                    if let Some(conn) = self.conn_mut(handle) {
+                        conn.streams.on_max_streams(bidi, max_streams);
+                    }
+                }
                 Frame::ConnectionClose(cc) => {
                     peer_closed = Some((cc.error_code, cc.reason.to_vec()));
                     break;
                 }
                 _ => {
-                    // Other frames (e.g. STREAM/MAX_DATA in 1-RTT): ack-eliciting, ignored in Q-2.
                     ack_eliciting = true;
                 }
             }
@@ -681,6 +806,9 @@ impl FusedEndpoint {
                     if let Some(keys) = step.one_rtt_keys {
                         conn.app.keys = Some(keys);
                     }
+                    if let Some(secrets) = step.one_rtt_next {
+                        conn.app_secrets = Some(secrets);
+                    }
 
                     if !conn.peer_params_validated {
                         if let Some(raw_tp) = conn.tls.peer_transport_params() {
@@ -695,6 +823,7 @@ impl FusedEndpoint {
                                         return;
                                     }
                                     conn.peer_params_validated = true;
+                                    conn.streams.apply_peer_params(&tp);
                                     let peer_mtu = usize::try_from(tp.max_udp_payload_size)
                                         .unwrap_or(1200)
                                         .clamp(1200, 65527);
@@ -821,16 +950,19 @@ impl FusedEndpoint {
             }
         }
 
-        // 3. 1-RTT packet (HANDSHAKE_DONE + ACK), coalesced if room remains.
+        // 3. 1-RTT packet (HANDSHAKE_DONE + ACK + control + STREAM), coalesced if room remains.
         if conn.app.keys.is_some()
             && (conn.handshake_done_queued
                 || conn.app.crypto_tx.has_unsent()
-                || conn.app.rx_acks.ack_needed)
+                || conn.app.rx_acks.ack_needed
+                || conn.streams.has_pending_tx())
             && max_dgram.saturating_sub(pos) >= 48
         {
             if let Some((n, sent_done_pn)) = encode_short_packet(
                 conn.dcid.as_bytes(),
                 &mut conn.app,
+                &mut conn.streams,
+                conn.app_key_phase,
                 conn.handshake_done_queued,
                 &mut buf[pos..max_dgram],
             ) {
@@ -938,8 +1070,29 @@ impl FusedEndpoint {
         self.transmit_polls
     }
 
-    /// `STOP_SENDING` (no-op in Q-2).
-    pub const fn stop_sending(&mut self, _conn_id: ConnHandle, _stream_id: StreamId, _error_code: u64) {}
+    /// Zero-copy direct RX delivery for `QuicListener::owner_recv` (Q-3).
+    ///
+    /// Borrows contiguous stream bytes directly into `deliver(slice, fin)` without
+    /// copying through an intermediate scratch buffer.
+    pub fn drain_stream_direct(
+        &mut self,
+        conn_id: ConnHandle,
+        stream_id: StreamId,
+        max_bytes: usize,
+        deliver: impl FnMut(&[u8], bool),
+    ) -> Result<(usize, bool)> {
+        let Some(conn) = self.conn_mut(conn_id) else {
+            return Err(QuicError::ConnectionClosed(String::new()));
+        };
+        conn.streams.drain_stream_direct(stream_id, max_bytes, deliver)
+    }
+
+    /// Sends a `STOP_SENDING` frame for `stream_id` (Q-3).
+    pub fn stop_sending(&mut self, conn_id: ConnHandle, stream_id: StreamId, error_code: u64) {
+        if let Some(conn) = self.conn_mut(conn_id) {
+            conn.streams.stop_sending(stream_id, error_code);
+        }
+    }
 }
 
 fn encode_long_packet(
@@ -1026,60 +1179,68 @@ fn encode_long_packet(
 fn encode_short_packet(
     dcid: &[u8],
     space: &mut PacketSpace,
+    streams: &mut StreamTable,
+    key_phase: bool,
     send_handshake_done: bool,
     out: &mut [u8],
 ) -> Option<(usize, Option<u64>)> {
-    let keys = space.keys.as_ref()?;
     let pn = space.next_tx_pn;
     let pn_len = encode_pn_len(pn, space.largest_acked);
     let hdr_est = 1 + dcid.len() + pn_len;
     if out.len() <= hdr_est + AEAD_TAG_LEN + 4 {
         return None;
     }
-    let cap = (out.len() - hdr_est - AEAD_TAG_LEN).min(2048);
-    let mut payload = [0u8; 2048];
+    let (hdr_len, pn_off) = encode_short_header(false, key_phase, dcid, pn, pn_len, out).ok()?;
+    let payload_end = out.len().checked_sub(AEAD_TAG_LEN)?;
+    if payload_end <= hdr_len {
+        return None;
+    }
+
     let mut p_len = 0usize;
     let mut sent_done_pn = None;
 
     if send_handshake_done {
-        if let Ok(n) = encode_frame(&Frame::HandshakeDone, &mut payload[p_len..cap]) {
+        if let Ok(n) = encode_frame(&Frame::HandshakeDone, &mut out[hdr_len + p_len..payload_end]) {
             p_len += n;
             sent_done_pn = Some(pn);
         }
     }
 
     if space.rx_acks.ack_needed {
-        if let Some(n) = space.rx_acks.encode(&mut payload[p_len..cap]) {
+        if let Some(n) = space.rx_acks.encode(&mut out[hdr_len + p_len..payload_end]) {
             p_len += n;
             space.rx_acks.ack_needed = false;
         }
     }
 
     if space.crypto_tx.has_unsent() {
-        let room = cap.saturating_sub(p_len).saturating_sub(17);
+        let room = (payload_end - hdr_len - p_len).saturating_sub(17);
         if room > 0 {
             if let Some((offset, data)) = space.crypto_tx.next_chunk(room) {
-                if let Ok(n) = encode_frame(&Frame::Crypto { offset, data }, &mut payload[p_len..cap]) {
+                if let Ok(n) =
+                    encode_frame(&Frame::Crypto { offset, data }, &mut out[hdr_len + p_len..payload_end])
+                {
                     p_len += n;
                 }
             }
         }
     }
 
+    p_len += streams.encode_frames(pn, &mut out[hdr_len + p_len..payload_end]);
+
     if p_len == 0 {
         return None;
     }
 
     while pn_len + p_len < 4 {
-        payload[p_len] = 0;
+        if hdr_len + p_len >= payload_end {
+            return None;
+        }
+        out[hdr_len + p_len] = 0;
         p_len += 1;
     }
 
-    let (hdr_len, pn_off) = encode_short_header(false, false, dcid, pn, pn_len, out).ok()?;
-    if out.len() < hdr_len + p_len + AEAD_TAG_LEN {
-        return None;
-    }
-    out[hdr_len..hdr_len + p_len].copy_from_slice(&payload[..p_len]);
+    let keys = space.keys.as_ref()?;
     let total = seal_in_place(
         keys.local.header.as_ref(),
         keys.local.packet.as_ref(),
@@ -1110,7 +1271,8 @@ fn encode_close_packet(conn: &mut FusedConn, close: &PendingClose, out: &mut [u8
             payload[p_len] = 0;
             p_len += 1;
         }
-        let (hdr_len, pn_off) = encode_short_header(false, false, conn.dcid.as_bytes(), pn, pn_len, out).ok()?;
+        let (hdr_len, pn_off) =
+            encode_short_header(false, conn.app_key_phase, conn.dcid.as_bytes(), pn, pn_len, out).ok()?;
         if out.len() < hdr_len + p_len + AEAD_TAG_LEN {
             return None;
         }
@@ -1364,23 +1526,71 @@ impl QuicTransport for FusedEndpoint {
                         let opened = {
                             let Some(conn) = self
                                 .slots
-                                .get(handle.index())
+                                .get_mut(handle.index())
                                 .filter(|s| s.gen == handle.generation())
-                                .and_then(|s| s.live.as_ref())
+                                .and_then(|s| s.live.as_mut())
                             else {
                                 break;
                             };
-                            let Some(keys) = conn.app.keys.as_ref() else {
+                            let Some(keys) = conn.app.keys.as_mut() else {
                                 break;
                             };
-                            let largest = conn.app.rx_acks.largest;
-                            open_in_place(
+                            let pkt = &mut self.rx_scratch[offset..pkt_end];
+                            let Ok(pn_len) = remove_header_protection(
                                 keys.remote.header.as_ref(),
-                                keys.remote.packet.as_ref(),
-                                &mut self.rx_scratch[offset..pkt_end],
+                                pkt,
                                 pn_offset,
-                                largest,
-                            )
+                            ) else {
+                                break;
+                            };
+                            let pkt_phase = (pkt[0] & 0x04) != 0;
+                            let largest = conn.app.rx_acks.largest;
+                            if pkt_phase == conn.app_key_phase {
+                                decrypt_after_hp(
+                                    keys.remote.packet.as_ref(),
+                                    pkt,
+                                    pn_offset,
+                                    pn_len,
+                                    largest,
+                                )
+                            } else {
+                                // Try previous-phase key first (reordered packet), else peer-initiated key update.
+                                let prev_try = conn.app_prev_remote.as_ref().and_then(|prev| {
+                                    decrypt_after_hp(prev.as_ref(), pkt, pn_offset, pn_len, largest).ok()
+                                });
+                                if let Some(op) = prev_try {
+                                    Ok(op)
+                                } else {
+                                    if conn.app_next_keys.is_none() {
+                                        if let Some(secrets) = conn.app_secrets.as_mut() {
+                                            conn.app_next_keys = Some(secrets.next_packet_keys());
+                                        }
+                                    }
+                                    if let Some(next_ref) = conn.app_next_keys.as_ref() {
+                                        match decrypt_after_hp(
+                                            next_ref.remote.as_ref(),
+                                            pkt,
+                                            pn_offset,
+                                            pn_len,
+                                            largest,
+                                        ) {
+                                            Ok(op) => {
+                                                if let Some(next) = conn.app_next_keys.take() {
+                                                    let old_remote =
+                                                        std::mem::replace(&mut keys.remote.packet, next.remote);
+                                                    keys.local.packet = next.local;
+                                                    conn.app_prev_remote = Some(old_remote);
+                                                    conn.app_key_phase = !conn.app_key_phase;
+                                                }
+                                                Ok(op)
+                                            }
+                                            Err(e) => Err(e),
+                                        }
+                                    } else {
+                                        Err(crate::fused::WireError::CryptoFailed)
+                                    }
+                                }
+                            }
                         };
                         if let Ok(op) = opened {
                             any_accepted = true;
@@ -1395,8 +1605,9 @@ impl QuicTransport for FusedEndpoint {
                             if is_new {
                                 let p_start = offset + op.header_len;
                                 let p_end = p_start + op.payload_len;
-                                let payload = self.rx_scratch[p_start..p_end].to_vec();
-                                self.process_frames(handle, 2, &payload, now);
+                                let rx_buf = std::mem::take(&mut self.rx_scratch);
+                                self.process_frames(handle, 2, &rx_buf[p_start..p_end], now);
+                                self.rx_scratch = rx_buf;
                             }
                         }
                     }
@@ -1428,19 +1639,16 @@ impl QuicTransport for FusedEndpoint {
             }
         }
 
-        let handles: Vec<ConnHandle> = self
-            .active_handles
-            .iter()
-            .filter_map(|&idx| {
-                let s = self.slots.get(idx as usize)?;
-                s.live.as_ref().map(|c| c.handle)
-            })
-            .collect();
-
-        for handle in handles {
-            if let Some(tx) = self.build_conn_datagram(handle, now, buf) {
-                return Some(tx);
+        let mut i = 0;
+        while i < self.active_handles.len() {
+            let idx = self.active_handles[i] as usize;
+            let handle = self.slots.get(idx).and_then(|s| s.live.as_ref()).map(|c| c.handle);
+            if let Some(handle) = handle {
+                if let Some(tx) = self.build_conn_datagram(handle, now, buf) {
+                    return Some(tx);
+                }
             }
+            i += 1;
         }
         None
     }
@@ -1499,38 +1707,53 @@ impl QuicTransport for FusedEndpoint {
 
     fn write_stream(
         &mut self,
-        _conn_id: ConnHandle,
-        _stream_id: StreamId,
-        _data: &[u8],
-        _fin: bool,
+        conn_id: ConnHandle,
+        stream_id: StreamId,
+        data: &[u8],
+        fin: bool,
     ) -> Result<usize> {
-        Err(QuicError::StreamClosed)
+        let Some(conn) = self.conn_mut(conn_id) else {
+            return Err(QuicError::ConnectionClosed(String::new()));
+        };
+        conn.streams.write_stream(stream_id, data, fin)
     }
 
     fn read_stream(
         &mut self,
-        _conn_id: ConnHandle,
-        _stream_id: StreamId,
-        _buf: &mut [u8],
+        conn_id: ConnHandle,
+        stream_id: StreamId,
+        buf: &mut [u8],
     ) -> Result<ReadStreamResult> {
-        Err(QuicError::StreamClosed)
+        let (bytes_read, fin) = self.drain_stream_direct(conn_id, stream_id, buf.len(), |chunk, _| {
+            buf[..chunk.len()].copy_from_slice(chunk);
+        })?;
+        Ok(ReadStreamResult { bytes_read, fin })
     }
 
-    fn open_stream(&mut self, _conn_id: ConnHandle, _dir: StreamDirection) -> Result<StreamId> {
-        Err(QuicError::StreamClosed)
+    fn open_stream(&mut self, conn_id: ConnHandle, dir: StreamDirection) -> Result<StreamId> {
+        let Some(conn) = self.conn_mut(conn_id) else {
+            return Err(QuicError::ConnectionClosed(String::new()));
+        };
+        conn.streams.open_server_stream(dir)
     }
 
-    fn finish_stream(&mut self, _conn_id: ConnHandle, _stream_id: StreamId) -> Result<()> {
-        Err(QuicError::StreamClosed)
+    fn finish_stream(&mut self, conn_id: ConnHandle, stream_id: StreamId) -> Result<()> {
+        let Some(conn) = self.conn_mut(conn_id) else {
+            return Err(QuicError::ConnectionClosed(String::new()));
+        };
+        conn.streams.finish_stream(stream_id)
     }
 
     fn reset_stream(
         &mut self,
-        _conn_id: ConnHandle,
-        _stream_id: StreamId,
-        _error_code: u64,
+        conn_id: ConnHandle,
+        stream_id: StreamId,
+        error_code: u64,
     ) -> Result<()> {
-        Err(QuicError::StreamClosed)
+        let Some(conn) = self.conn_mut(conn_id) else {
+            return Err(QuicError::ConnectionClosed(String::new()));
+        };
+        conn.streams.reset_stream(stream_id, error_code)
     }
 
     fn close_connection(&mut self, conn_id: ConnHandle, error_code: u64, reason: &[u8]) {

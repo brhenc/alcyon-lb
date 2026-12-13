@@ -758,31 +758,58 @@ impl QuicListener {
         for (id, code) in oc.stopped.drain(..) {
             let _ = mux.on_stop_sending(id, code);
         }
-        let scratch = self.scratch.as_mut_slice();
         let mut i = 0;
         while i < oc.read.len() {
             let id = oc.read[i];
             let mut keep = false;
-            while mux.error.is_none() {
-                let room = mux.rx_room(id).min(scratch.len());
-                if room == 0 {
-                    keep = true;
-                    break;
-                }
-                match self.endpoint.read_stream(conn_id, StreamId(id), &mut scratch[..room]) {
-                    Ok(r) => {
-                        if r.bytes_read > 0 || r.fin {
-                            let _ = mux.recv(id, &scratch[..r.bytes_read], r.fin, now);
-                        }
-                        if r.fin || r.bytes_read == 0 {
+            match &mut self.endpoint {
+                QuicBackend::Fused(ep) => {
+                    while mux.error.is_none() {
+                        let room = mux.rx_room(id);
+                        if room == 0 {
+                            keep = true;
                             break;
                         }
+                        match ep.drain_stream_direct(conn_id, StreamId(id), room, |chunk, fin| {
+                            let _ = mux.recv(id, chunk, fin, now);
+                        }) {
+                            Ok((bytes_read, fin)) => {
+                                if fin || bytes_read == 0 {
+                                    break;
+                                }
+                            }
+                            Err(alcyon_quic::error::QuicError::StreamReset(code)) => {
+                                let _ = mux.on_reset(id, code);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    Err(alcyon_quic::error::QuicError::StreamReset(code)) => {
-                        let _ = mux.on_reset(id, code);
-                        break;
+                }
+                QuicBackend::Quinn(ep) => {
+                    let scratch = self.scratch.as_mut_slice();
+                    while mux.error.is_none() {
+                        let room = mux.rx_room(id).min(scratch.len());
+                        if room == 0 {
+                            keep = true;
+                            break;
+                        }
+                        match ep.read_stream(conn_id, StreamId(id), &mut scratch[..room]) {
+                            Ok(r) => {
+                                if r.bytes_read > 0 || r.fin {
+                                    let _ = mux.recv(id, &scratch[..r.bytes_read], r.fin, now);
+                                }
+                                if r.fin || r.bytes_read == 0 {
+                                    break;
+                                }
+                            }
+                            Err(alcyon_quic::error::QuicError::StreamReset(code)) => {
+                                let _ = mux.on_reset(id, code);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    Err(_) => break,
                 }
             }
             if keep {
@@ -818,6 +845,28 @@ impl QuicListener {
         for _ in 0..256 {
             let Some(id) = mux.next_tx() else { break };
             let bytes = mux.tx_bytes(id);
+            if let QuicBackend::Fused(ep) = &mut self.endpoint {
+                let want_fin = mux.tx_fin_pending(id);
+                let n = if bytes.is_empty() && !want_fin {
+                    0
+                } else {
+                    ep.write_stream(conn_id, StreamId(id), bytes, want_fin).unwrap_or(0)
+                };
+                let fused_fin = want_fin && n == bytes.len();
+                mux.tx_written(id, n);
+                if fused_fin {
+                    if let Some(oc) = owned_of(&mut self.conns, conn_id) {
+                        oc.unacked.push(id);
+                    }
+                    mux.fin_written(id);
+                    if done(id) {
+                        mux.release(id);
+                    }
+                } else if n == 0 {
+                    break;
+                }
+                continue;
+            }
             let n = if bytes.is_empty() { 0 } else { self.endpoint.write_stream(conn_id, StreamId(id), bytes, false).unwrap_or(0) };
             mux.tx_written(id, n);
             if mux.fin_due(id) {

@@ -13,6 +13,7 @@ pub mod header;
 pub mod params;
 pub mod protect;
 pub mod retry;
+pub mod streams;
 pub mod varint;
 
 pub use endpoint::FusedEndpoint;

@@ -130,6 +130,12 @@ pub enum Frame<'a> {
     MaxStreamData { stream_id: u64, max_data: u64 },
     /// `MAX_STREAMS` (`0x12` bidi / `0x13` uni).
     MaxStreams { bidi: bool, max_streams: u64 },
+    /// `DATA_BLOCKED` (`0x14`).
+    DataBlocked(u64),
+    /// `STREAM_DATA_BLOCKED` (`0x15`).
+    StreamDataBlocked { stream_id: u64, limit: u64 },
+    /// `STREAMS_BLOCKED` (`0x16` bidi / `0x17` uni).
+    StreamsBlocked { bidi: bool, limit: u64 },
     /// `NEW_CONNECTION_ID` (`0x18`).
     NewConnectionId {
         sequence: u64,
@@ -137,6 +143,8 @@ pub enum Frame<'a> {
         cid: &'a [u8],
         reset_token: [u8; 16],
     },
+    /// `RETIRE_CONNECTION_ID` (`0x19`).
+    RetireConnectionId(u64),
     /// `CONNECTION_CLOSE` (`0x1c` / `0x1d`).
     ConnectionClose(ConnectionCloseFrame<'a>),
     /// `HANDSHAKE_DONE` (`0x1e`).
@@ -247,6 +255,19 @@ impl<'a> FrameIter<'a> {
                 }
                 Ok(Frame::MaxStreams { bidi: frame_type == 0x12, max_streams })
             }
+            0x14 => Ok(Frame::DataBlocked(self.take_varint()?)),
+            0x15 => {
+                let stream_id = self.take_varint()?;
+                let limit = self.take_varint()?;
+                Ok(Frame::StreamDataBlocked { stream_id, limit })
+            }
+            0x16 | 0x17 => {
+                let limit = self.take_varint()?;
+                if limit > MAX_STREAMS_LIMIT {
+                    return Err(WireError::FrameEncodingError);
+                }
+                Ok(Frame::StreamsBlocked { bidi: frame_type == 0x16, limit })
+            }
             0x18 => {
                 let sequence = self.take_varint()?;
                 let retire_prior_to = self.take_varint()?;
@@ -265,6 +286,7 @@ impl<'a> FrameIter<'a> {
                 reset_token.copy_from_slice(token_slice);
                 Ok(Frame::NewConnectionId { sequence, retire_prior_to, cid, reset_token })
             }
+            0x19 => Ok(Frame::RetireConnectionId(self.take_varint()?)),
             0x1c | 0x1d => {
                 let error_code = self.take_varint()?;
                 let trigger_frame_type = if frame_type == 0x1c {
@@ -486,6 +508,19 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, WireErro
             w.put_u8(if bidi { 0x12 } else { 0x13 })?;
             w.put_varint(max_streams)?;
         }
+        Frame::DataBlocked(limit) => {
+            w.put_u8(0x14)?;
+            w.put_varint(limit)?;
+        }
+        Frame::StreamDataBlocked { stream_id, limit } => {
+            w.put_u8(0x15)?;
+            w.put_varint(stream_id)?;
+            w.put_varint(limit)?;
+        }
+        Frame::StreamsBlocked { bidi, limit } => {
+            w.put_u8(if bidi { 0x16 } else { 0x17 })?;
+            w.put_varint(limit)?;
+        }
         Frame::NewConnectionId { sequence, retire_prior_to, cid, reset_token } => {
             if retire_prior_to > sequence || cid.is_empty() || cid.len() > MAX_CID_LEN {
                 return Err(WireError::FrameEncodingError);
@@ -497,6 +532,10 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, WireErro
             w.put_u8(cid_len_u8)?;
             w.put_bytes(cid)?;
             w.put_bytes(&reset_token)?;
+        }
+        Frame::RetireConnectionId(seq) => {
+            w.put_u8(0x19)?;
+            w.put_varint(seq)?;
         }
         Frame::ConnectionClose(cc) => {
             w.put_u8(if cc.frame_type.is_some() { 0x1c } else { 0x1d })?;

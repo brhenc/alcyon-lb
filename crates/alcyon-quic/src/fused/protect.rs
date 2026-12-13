@@ -186,6 +186,43 @@ pub fn open_in_place(
     })
 }
 
+/// Decrypts a 1-RTT packet payload in place after header protection has already been removed.
+///
+/// Used for RFC 9001 §6 key-phase updates where the caller inspects the unprotected key phase bit
+/// to select the current, previous, or next [`rq::PacketKey`].
+///
+/// # Errors
+/// Returns [`WireError`] on truncation, reserved-bit violation, or AEAD authentication failure.
+pub fn decrypt_after_hp(
+    pkt_key: &dyn rq::PacketKey,
+    packet: &mut [u8],
+    pn_offset: usize,
+    pn_len: usize,
+    largest_pn: Option<u64>,
+) -> Result<OpenedPacket, WireError> {
+    let first = *packet.first().ok_or(WireError::Truncated)?;
+    let key_phase = (first & 0x80 == 0) && (first & 0x04 != 0);
+    let header_len = pn_offset.checked_add(pn_len).ok_or(WireError::Truncated)?;
+    if packet.len() < header_len.saturating_add(pkt_key.tag_len()) {
+        return Err(WireError::Truncated);
+    }
+    let mut truncated_pn = 0u32;
+    for &b in &packet[pn_offset..header_len] {
+        truncated_pn = (truncated_pn << 8) | u32::from(b);
+    }
+    let pn = decode_pn(largest_pn, truncated_pn, pn_len);
+    let (header, payload_and_tag) = packet.split_at_mut(header_len);
+    let plain = pkt_key
+        .decrypt_in_place(pn, header, payload_and_tag, None)
+        .map_err(|_| WireError::CryptoFailed)?;
+    let payload_len = plain.len();
+    let reserved_mask = if first & 0x80 != 0 { 0x0c } else { 0x18 };
+    if first & reserved_mask != 0 {
+        return Err(WireError::ReservedBitsNonZero);
+    }
+    Ok(OpenedPacket { pn, pn_len, header_len, payload_len, key_phase })
+}
+
 /// Encrypts the payload in place, appends the AEAD tag, and applies header protection.
 ///
 /// `packet` must contain the unprotected header in `..pn_offset + pn_len` and plaintext payload
