@@ -61,6 +61,16 @@ r=$(ALCYON_MEASURE_SLOT_D=1 slot -- bash -c 'echo $ALCYON_MEASURE_SLOT $ALCYON_M
 kill "$(cat "$W/hb.pid")"; sleep 0.3
 r=$(slot --wait -- bash -c 'echo $ALCYON_MEASURE_SLOT')
 [ "$r" = B ] && ok "--wait gets B once it is released" || bad "--wait '$r'"
+# E2 (12-13): slot A, the timing slot (alcyon-load.lock, CPUs 4-6), only when named.
+r=$(slot A -- bash -c 'echo $ALCYON_MEASURE_SLOT $ALCYON_MEASURE_CPUS')
+[ "$r" = "A 4,5,6" ] && ok "slot A when named" || bad "slot A '$r'"
+(exec 9>>"$W/alcyon-load.lock"; flock 9; sleep 30) & echo $! > "$W/ha.pid"
+sleep 0.3
+slot A -- true; rc=$?
+[ "$rc" = 75 ] && ok "A held: slot A refused (75), no fallback to B-D" || bad "rc $rc with A held"
+kill "$(cat "$W/ha.pid")"; sleep 0.3
+r=$(slot --wait A -- bash -c 'echo $ALCYON_MEASURE_SLOT')
+[ "$r" = A ] && ok "--wait A gets A once it is released" || bad "--wait A '$r'"
 
 # kernel n/a (perf_event_paranoid > 1): perfbase.sh prints n/a instead of crashing, and
 # perfbase_measure.sh's parser accepts both `min total of` and `min of ... kernel n/a`.
