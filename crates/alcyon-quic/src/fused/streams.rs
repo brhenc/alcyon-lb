@@ -229,6 +229,7 @@ impl StreamState {
 
 /// Number of 64-bit words in [`ClosedSeqSet`] (1024 concurrent stream window).
 const CLOSED_SEQ_WORDS: usize = 16;
+const CLOSED_SEQ_BITS: u64 = (CLOSED_SEQ_WORDS * 64) as u64;
 
 /// Allocation-free sliding bitset tracking closed/reaped peer-initiated stream sequences.
 ///
@@ -236,6 +237,12 @@ const CLOSED_SEQ_WORDS: usize = 16;
 /// has been closed. This lets out-of-order lower-numbered peer streams (implicitly
 /// opened per RFC 9000 §2.1) open lazily while preventing closed streams from ever
 /// being resurrected by late frames.
+///
+/// Bound: when a closed sequence exceeds `base + 1023` (for example while one long-lived
+/// stream pins `base`), `base` slides forward so the new sequence fits. Still-open streams
+/// below the new `base` remain in the stream table and continue delivering data normally
+/// (their eventual `mark_closed` becomes a no-op); any *never-opened* sequence more than
+/// 1024 behind the newest closed sequence is treated as closed.
 #[derive(Default)]
 struct ClosedSeqSet {
     base: u64,
@@ -252,19 +259,48 @@ impl ClosedSeqSet {
         word < CLOSED_SEQ_WORDS && (self.bits[word] & (1u64 << (off % 64))) != 0
     }
 
-    fn mark_closed(&mut self, seq: u64) {
-        if let Some(off) = seq.checked_sub(self.base) {
-            let word = (off / 64) as usize;
-            if word < CLOSED_SEQ_WORDS {
-                self.bits[word] |= 1u64 << (off % 64);
-                while (self.bits[0] & 1) != 0 {
-                    self.base += 1;
-                    for i in 0..CLOSED_SEQ_WORDS - 1 {
-                        self.bits[i] = (self.bits[i] >> 1) | (self.bits[i + 1] << 63);
-                    }
-                    self.bits[CLOSED_SEQ_WORDS - 1] >>= 1;
-                }
+    fn shift_right(&mut self, shift: u64) {
+        self.base = self.base.saturating_add(shift);
+        let word_shift = (shift / 64) as usize;
+        if word_shift >= CLOSED_SEQ_WORDS {
+            self.bits = [0; CLOSED_SEQ_WORDS];
+            return;
+        }
+        let bit_shift = (shift % 64) as u32;
+        if word_shift > 0 {
+            let keep = CLOSED_SEQ_WORDS - word_shift;
+            for i in 0..keep {
+                self.bits[i] = self.bits[i + word_shift];
             }
+            for i in keep..CLOSED_SEQ_WORDS {
+                self.bits[i] = 0;
+            }
+        }
+        if bit_shift > 0 {
+            let inv = 64 - bit_shift;
+            for i in 0..CLOSED_SEQ_WORDS - 1 {
+                self.bits[i] = (self.bits[i] >> bit_shift) | (self.bits[i + 1] << inv);
+            }
+            self.bits[CLOSED_SEQ_WORDS - 1] >>= bit_shift;
+        }
+    }
+
+    fn mark_closed(&mut self, seq: u64) {
+        let Some(mut off) = seq.checked_sub(self.base) else {
+            return;
+        };
+        if off >= CLOSED_SEQ_BITS {
+            self.shift_right(off - (CLOSED_SEQ_BITS - 1));
+            off = CLOSED_SEQ_BITS - 1;
+        }
+        let word = (off / 64) as usize;
+        self.bits[word] |= 1u64 << (off % 64);
+        while self.bits[0] == u64::MAX {
+            self.shift_right(64);
+        }
+        let tz = u64::from((!self.bits[0]).trailing_zeros());
+        if tz > 0 {
+            self.shift_right(tz);
         }
     }
 }
@@ -1610,5 +1646,113 @@ mod tests {
         let ss16 = tbl.on_stop_sending(16, 0x09).expect("stop_sending 16");
         assert_eq!(ss16.opened, Some((StreamId(16), StreamDirection::Bidirectional)));
         assert_eq!(ss16.stopped, Some((StreamId(16), 0x09)));
+    }
+
+    #[test]
+    fn closed_seq_set_window_overflow_does_not_resurrect_closed_streams() {
+        let mut local = TransportParams::default();
+        local.initial_max_data = 1 << 20;
+        local.initial_max_stream_data_bidi_remote = 65536;
+        local.initial_max_streams_bidi = 1200;
+        let mut tbl = StreamTable::new(&local);
+        tbl.apply_peer_params(&local);
+
+        // Keep bidi stream 0 open so it pins ClosedSeqSet::base at 0.
+        let s0 = tbl
+            .on_stream(StreamFrame {
+                stream_id: 0,
+                offset: 0,
+                fin: false,
+                has_len: true,
+                data: b"part1",
+            })
+            .expect("open 0");
+        assert_eq!(s0.opened, Some((StreamId(0), StreamDirection::Bidirectional)));
+
+        // Open, fin, drain, and reap 1100 higher bidi streams (past the 1024-bit window).
+        for seq in 1u64..=1100 {
+            let id = seq * 4;
+            let out = tbl
+                .on_stream(StreamFrame {
+                    stream_id: id,
+                    offset: 0,
+                    fin: true,
+                    has_len: true,
+                    data: b"ok",
+                })
+                .expect("open hi");
+            assert_eq!(out.opened, Some((StreamId(id), StreamDirection::Bidirectional)));
+            let mut got = Vec::new();
+            let (n, fin) = tbl
+                .drain_stream_direct(StreamId(id), 16, |s, _| got.extend_from_slice(s))
+                .expect("drain hi");
+            assert_eq!(n, 2);
+            assert!(fin);
+            tbl.finish_stream(StreamId(id)).expect("finish hi");
+            let mut out_buf = [0u8; 64];
+            let _ = tbl.encode_frames(seq, &mut out_buf);
+            let _ = tbl.on_app_ack(&crate::fused::frame::AckFrame {
+                largest_acked: seq,
+                ack_delay: 0,
+                first_ack_range: 0,
+                range_count: 0,
+                ranges_bytes: &[],
+                ecn: None,
+            });
+            assert!(tbl.get_mut(id).is_none(), "stream {id} must be reaped");
+        }
+
+        // Late retransmitted STREAM frame for the 1090th closed stream must not resurrect it.
+        let late_id = 1090 * 4;
+        let late = tbl
+            .on_stream(StreamFrame {
+                stream_id: late_id,
+                offset: 0,
+                fin: true,
+                has_len: true,
+                data: b"dup",
+            })
+            .expect("late frame ignored");
+        assert_eq!(late.opened, None, "late frame must not reopen closed stream {late_id}");
+        assert_eq!(late.readable, None, "late frame must not be readable");
+        assert!(tbl.get_mut(late_id).is_none(), "late frame must not allocate a table entry");
+
+        // Long-lived stream 0 still delivers data after base slid past 0.
+        let mut got0 = Vec::new();
+        let (n0_a, fin0_a) = tbl
+            .drain_stream_direct(StreamId(0), 32, |s, _| got0.extend_from_slice(s))
+            .expect("drain 0 part1");
+        assert_eq!(n0_a, 5);
+        assert!(!fin0_a);
+        let s0_more = tbl
+            .on_stream(StreamFrame {
+                stream_id: 0,
+                offset: 5,
+                fin: true,
+                has_len: true,
+                data: b"part2",
+            })
+            .expect("stream 0 continuation");
+        assert_eq!(s0_more.opened, None);
+        assert_eq!(s0_more.readable, Some(StreamId(0)));
+        let (n0_b, fin0_b) = tbl
+            .drain_stream_direct(StreamId(0), 32, |s, _| got0.extend_from_slice(s))
+            .expect("drain 0 part2");
+        assert_eq!(n0_b, 5);
+        assert!(fin0_b);
+        assert_eq!(got0, b"part1part2");
+
+        // Cover large whole-word (>1024) slide and whole-word leading-ones compaction.
+        let mut set = ClosedSeqSet::default();
+        for s in 1..65 {
+            set.mark_closed(s);
+        }
+        set.mark_closed(0); // triggers 64-bit whole-word compaction + bit shift
+        assert!(set.is_closed(64));
+        assert!(!set.is_closed(65));
+        set.mark_closed(5000); // triggers word_shift >= CLOSED_SEQ_WORDS
+        assert!(set.is_closed(5000));
+        assert!(set.is_closed(0));
+        assert!(!set.is_closed(5001));
     }
 }
