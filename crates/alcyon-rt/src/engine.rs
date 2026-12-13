@@ -9338,8 +9338,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let run_queue_len = self.scheduler.run_queue_len();
         crate::stats::note_sched(total_tasks, run_queue_len);
 
-        let mut timer_updates = std::mem::take(&mut self.timer_updates);
-        timer_updates.clear();
+        // The dispatcher's lists are the engine's, borrowed for the pass (T-Loop: six takes and
+        // restores a pass before): each is empty between passes but `timer_updates`, cleared here.
+        self.timer_updates.clear();
         let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
         let step_emit = self.any_step_log.then_some(&emit_val);
 
@@ -9355,7 +9356,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             max_checks_per_thread: self.max_checks_per_thread,
             running_checks: &mut self.running_checks,
             queued_checks: &mut self.queued_checks,
-            pending_check_ops: std::mem::take(&mut self.pending_check_ops_scratch),
+            pending_check_ops: &mut self.pending_check_ops_scratch,
             resolvers: &mut self.resolvers,
             fdtab: &mut self.fdtab,
             poller: &mut self.poller,
@@ -9365,11 +9366,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             total_tasks,
             run_queue_len,
             now,
-            timer_updates,
+            timer_updates: &mut self.timer_updates,
             nice_updates: &mut self.nice_updates,
-            wake_queue: std::mem::take(&mut self.wake_scratch),
+            wake_queue: &mut self.wake_scratch,
             heavy: Vec::new(),
-            h2_spawn: std::mem::take(&mut self.h2_spawn_scratch),
+            h2_spawn: &mut self.h2_spawn_scratch,
             log_targets: &self.log_targets,
             defaults_sections: &self.defaults_sections,
             log_tag: &self.log_tag,
@@ -9384,14 +9385,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             has_observe: self.has_observe,
             any_set_nice: self.any_set_nice,
             hk_due: 0,
-            wake_now: std::mem::take(&mut self.wake_now_scratch),
-            links: std::mem::take(&mut self.links_scratch),
+            wake_now: &mut self.wake_now_scratch,
+            links: &mut self.links_scratch,
         };
 
         let tasks_run = self.scheduler.process_runnable_tasks(&mut dispatcher);
         let hk_due = dispatcher.hk_due;
-        self.wake_now_scratch = std::mem::take(&mut dispatcher.wake_now);
-        self.links_scratch = std::mem::take(&mut dispatcher.links);
         // What the other workers changed on the servers whose checks run here (T593).
         crate::track::adopt_pending(dispatcher.proxies, dispatcher.checks);
         // The server state changes the pass made (a check, the CLI, the stats page).
@@ -9399,7 +9398,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let proxies = dispatcher.proxies.clone();
             crate::srvlog::drain(&proxies, |proxy, level, msg| dispatcher.send_log(proxy, level, b"", msg.as_bytes()));
         }
-        for op in std::mem::take(&mut dispatcher.pending_check_ops) {
+        // What a check op pushes while they run waits for the next pass.
+        for op in std::mem::take(&mut *dispatcher.pending_check_ops) {
             match op {
                 crate::applet::PendingCheckOp::SpawnCheck(idx) => {
                     if let Some(check) = dispatcher.checks.get_mut(idx) {
@@ -9454,13 +9454,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
             }
         }
-        self.pending_check_ops_scratch = std::mem::take(&mut dispatcher.pending_check_ops);
         // A task recorded here may have ended later in the same pass (a session shut down
         // by the CLI, then run to `Outcome::Done`), and the scheduler has freed it. Its
         // slot must not be queued: it is handed to the next connection, and the stale
         // membership corrupted the tasklet lists (T100). No task is allocated during the
         // pass, so a live reference here still names the task it was recorded for.
-        for &(task_ref, expiry) in &dispatcher.timer_updates {
+        for &(task_ref, expiry) in dispatcher.timer_updates.iter() {
             if self.scheduler.is_live(task_ref) {
                 self.scheduler.queue_timer(task_ref, expiry);
             }
@@ -9472,14 +9471,18 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 self.scheduler.set_heavy(task_ref, true);
             }
         }
-        let mut h2_spawn = std::mem::take(&mut dispatcher.h2_spawn);
-        let mut wake_queue = std::mem::take(&mut dispatcher.wake_queue);
-        self.timer_updates = dispatcher.timer_updates;
         if self.any_set_nice && !self.nice_updates.is_empty() {
             self.apply_nice_updates();
         }
-        for (owner_idx, owner_task) in h2_spawn.drain(..) {
-            self.spawn_h2_children(owner_idx, owner_task, &mut wake_queue);
+        // `spawn_h2_children` takes the whole engine: the two lists leave it while it runs.
+        if !self.h2_spawn_scratch.is_empty() {
+            let mut h2_spawn = std::mem::take(&mut self.h2_spawn_scratch);
+            let mut wake_queue = std::mem::take(&mut self.wake_scratch);
+            for (owner_idx, owner_task) in h2_spawn.drain(..) {
+                self.spawn_h2_children(owner_idx, owner_task, &mut wake_queue);
+            }
+            self.h2_spawn_scratch = h2_spawn;
+            self.wake_scratch = wake_queue;
         }
         // What the owners of HTTP/3 connections wrote goes out now (T509), with what the
         // listener's own pass (`serve`) left to send: one send a pass (Q1). The clock is read
@@ -9488,16 +9491,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             if ql.take_dirty() {
                 let _ = ql.send_batch(Instant::now());
             }
-            ql.take_wake(&mut wake_queue);
+            ql.take_wake(&mut self.wake_scratch);
         }
-        for task_ref in wake_queue.drain(..) {
+        for task_ref in self.wake_scratch.drain(..) {
             if self.scheduler.is_live(task_ref) {
                 self.scheduler
                     .tasklet_wakeup(task_ref, Class::Urgent, state::WOKEN_IO);
             }
         }
-        self.h2_spawn_scratch = h2_spawn;
-        self.wake_scratch = wake_queue;
         self.housekeeping.worked |= tasks_run > hk_due.count_ones() as _;
         if hk_due != 0 || (tasks_run > 0 && self.housekeeping_rearm_wanted()) {
             self.run_housekeeping(hk_due, inst);
@@ -12894,7 +12895,7 @@ struct EngineDispatcher<'a> {
     max_checks_per_thread: u32,
     running_checks: &'a mut usize,
     queued_checks: &'a mut VecDeque<usize>,
-    pending_check_ops: Vec<crate::applet::PendingCheckOp>,
+    pending_check_ops: &'a mut Vec<crate::applet::PendingCheckOp>,
     resolvers: &'a mut [crate::resolvers::Section],
     fdtab: &'a mut FdTab,
     poller: &'a mut Poller,
@@ -12904,25 +12905,25 @@ struct EngineDispatcher<'a> {
     total_tasks: usize,
     run_queue_len: usize,
     now: Tick,
-    timer_updates: Vec<(TaskRef, Tick)>,
+    timer_updates: &'a mut Vec<(TaskRef, Tick)>,
     nice_updates: &'a mut Vec<(TaskRef, i16)>,
-    wake_queue: Vec<TaskRef>,
+    wake_queue: &'a mut Vec<TaskRef>,
     /// The housekeeping concerns whose timers fired this pass (bit per `hk::*`), run by the
     /// engine after the pass.
     hk_due: u8,
     /// Tasks the current run woke for this pass (L2): the owner of an h2/h3 connection and
     /// its streams, a stream that wants another run. The scheduler takes them after the run
     /// (`Dispatch::pop_wake_now`); `wake_queue` is for what waits for the next pass.
-    wake_now: Vec<TaskRef>,
+    wake_now: &'a mut Vec<TaskRef>,
     /// The links of the HTTP/3 owner being run (CP3), in memory kept between passes.
-    links: Vec<crate::proxy::H2ChildLink>,
+    links: &'a mut Vec<crate::proxy::H2ChildLink>,
     /// Streams whose server connection is in its TLS handshake after this pass: marked
     /// heavy after it, one per pass from then on, as the client side is at admission
     /// (T283; `ssl_sock_init` sets `TASK_HEAVY` for a server connection too). T295.
     heavy: Vec<TaskRef>,
     /// HTTP/2 connections (owner entry, task) with a stream to dispatch to an entry of its
     /// own: tasks are made after the pass, not during it (T280).
-    h2_spawn: Vec<(u32, TaskRef)>,
+    h2_spawn: &'a mut Vec<(u32, TaskRef)>,
     /// Shared read-only: the sockets live on the `Engine`, proxies index into this.
     log_targets: &'a [SyslogTarget],
     defaults_sections: &'a [alcyon_config::DefaultsSection],
@@ -15452,10 +15453,10 @@ impl EngineDispatcher<'_> {
     fn step_h3_owner(&mut self, owner_idx: u32, now: Tick) -> Outcome {
         // The pass's list of links, in memory kept from one pass to the next (a pass that
         // returns early gives it back too).
-        let mut links = std::mem::take(&mut self.links);
+        let mut links = std::mem::take(&mut *self.links);
         links.clear();
         let out = self.step_h3_owner_links(owner_idx, now, &mut links);
-        self.links = links;
+        *self.links = links;
         out
     }
 
@@ -20999,10 +21000,10 @@ impl EngineDispatcher<'_> {
             agent_checks: self.agent_checks,
             check_index: self.check_index,
             agent_index: self.agent_index,
-            timer_updates: Some(&mut self.timer_updates),
-            pending_check_ops: Some(&mut self.pending_check_ops),
+            timer_updates: Some(&mut *self.timer_updates),
+            pending_check_ops: Some(&mut *self.pending_check_ops),
             sessions: Some(self.sessions),
-            wake_queue: Some(&mut self.wake_queue),
+            wake_queue: Some(&mut *self.wake_queue),
             start_time: self.start_time,
             pid: self.pid,
             total_tasks: self.total_tasks,
