@@ -319,8 +319,10 @@ const REQUEST_REJECTED: u64 = H3Error::RequestRejected as u64;
 const HOP_BY_HOP: [&[u8]; 5] = [b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade"];
 
 alcyon_alloc::declare_pool!(
-    /// `show pools` `qcs`: request streams (HAProxy's `qcs` + `h3s`), with their buffers.
-    static QCS: Pool<H3StreamCtx> = alcyon_alloc::PoolSpec::new("qcs");
+    /// `show pools` `qcs`: request streams (HAProxy's `qcs` + `h3s`), boxed so the 304-byte
+    /// struct stays in place across take, StreamMap, and drop (H3-D2).
+    static QCS: Pool<Box<H3StreamCtx>> =
+        alcyon_alloc::PoolSpec::new("qcs").size(std::mem::size_of::<H3StreamCtx>());
 );
 alcyon_alloc::declare_pool!(
     /// `show pools` `qcc`: HTTP/3 connections (HAProxy's `qcc` + `h3c`).
@@ -434,28 +436,80 @@ impl H3StreamCtx {
     fn is_live(&self) -> bool {
         !matches!(self.state, H3StreamState::Reset(_))
     }
-}
-
-impl Poolable for H3StreamCtx {
-    fn footprint(&self) -> usize {
-        std::mem::size_of::<Self>() + self.rx.capacity() + self.tx.capacity() + self.text_head.as_ref().map_or(0, |h| h.wire.capacity()) + self.rx_head.as_ref().map_or(0, RxHead::len)
-    }
-
-    fn reset(&mut self, wipe: bool) {
-        let (mut rx, mut tx, mut htx, mut head) =
-            (std::mem::take(&mut self.rx), std::mem::take(&mut self.tx), std::mem::take(&mut self.rx_htx), self.text_head.take());
+    fn reset_in_place(&mut self, wipe: bool) {
+        let Self {
+            id,
+            state,
+            rx,
+            rx_htx,
+            rx_buffered,
+            dispatched,
+            tx,
+            tx_head,
+            tx_fin,
+            fin_sent,
+            head_start,
+            interim_sent,
+            bad_request,
+            text_head,
+            rx_head,
+            head_facts,
+            abs_len,
+            no_memory,
+            content_length,
+            known_body,
+            data_len,
+            phase,
+            data_left,
+            fin,
+            eom,
+        } = self;
         if wipe {
-            alcyon_alloc::wipe_bytes(&mut rx);
-            alcyon_alloc::wipe_bytes(&mut tx);
-            if let Some(h) = head.as_mut() {
+            alcyon_alloc::wipe_bytes(rx);
+            alcyon_alloc::wipe_bytes(tx);
+            if let Some(h) = text_head.as_mut() {
                 alcyon_alloc::wipe_bytes(&mut h.wire);
             }
         }
         rx.clear();
         tx.clear();
-        htx.clear();
-        drop(head);
-        *self = Self { rx, tx, rx_htx: htx, ..Self::default() };
+        rx_htx.clear();
+        *text_head = None;
+        *rx_head = None;
+        *id = 0;
+        *state = H3StreamState::Open;
+        *rx_buffered = 0;
+        *dispatched = false;
+        *tx_head = 0;
+        *tx_fin = false;
+        *fin_sent = false;
+        *head_start = 0;
+        *interim_sent = false;
+        *bad_request = false;
+        *head_facts = HeadFacts::default();
+        *abs_len = 0;
+        *no_memory = false;
+        *content_length = None;
+        *known_body = None;
+        *data_len = 0;
+        *phase = ReqPhase::Before;
+        *data_left = 0;
+        *fin = false;
+        *eom = false;
+    }
+}
+
+impl Poolable for Box<H3StreamCtx> {
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<H3StreamCtx>()
+            + self.rx.capacity()
+            + self.tx.capacity()
+            + self.text_head.as_ref().map_or(0, |h| h.wire.capacity())
+            + self.rx_head.as_ref().map_or(0, RxHead::len)
+    }
+
+    fn reset(&mut self, wipe: bool) {
+        (**self).reset_in_place(wipe);
     }
 
     fn try_new() -> Option<Self> {
@@ -474,7 +528,7 @@ struct UniStream {
 /// An HTTP/3 connection (`docs/design/h3-engine-2026-10-26.md` §2.1). From the `qcc` pool.
 #[derive(Debug)]
 pub struct H3MuxContext {
-    pub streams: StreamMap<PoolBox<H3StreamCtx>, u64>,
+    pub streams: StreamMap<PoolBox<Box<H3StreamCtx>>, u64>,
     uni: StreamMap<UniStream, u64>,
     /// Our control stream, once the owner has opened it ([`Self::open_control`]).
     pub control_out: Option<u64>,
@@ -804,7 +858,7 @@ impl H3MuxContext {
         if self.control_head < self.control_tx.len() {
             return self.control_out;
         }
-        let wants = |st: &&PoolBox<H3StreamCtx>| !st.tx_pending().is_empty() || st.tx_fin && !st.fin_sent;
+        let wants = |st: &&PoolBox<Box<H3StreamCtx>>| !st.tx_pending().is_empty() || st.tx_fin && !st.fin_sent;
         let after = self.tx_last.map_or(0, |l| l + 1);
         let pick = self.streams.values().filter(wants).find(|st| st.id >= after).or_else(|| self.streams.values().find(wants)).map(|st| st.id);
         self.tx_last = pick.or(self.tx_last);
@@ -1265,11 +1319,11 @@ impl HtxMux for H3MuxContext {
     const GIVE_DATA: fn(Vec<u8>) = give_h3_data;
 
     fn stream(&self, id: u64) -> Option<&H3StreamCtx> {
-        self.streams.get(&id).map(|b| &**b)
+        self.streams.get(&id).map(|b| &***b)
     }
 
     fn stream_mut(&mut self, id: u64) -> Option<&mut H3StreamCtx> {
-        self.streams.get_mut(&id).map(|b| &mut **b)
+        self.streams.get_mut(&id).map(|b| &mut ***b)
     }
 
     fn next_dispatch(&self) -> Option<u64> {
@@ -1398,7 +1452,7 @@ mod tests {
 
     #[test]
     fn a_stream_given_back_wiped_keeps_its_memory_and_nothing_else() {
-        let mut st = H3StreamCtx { id: 8, rx: b"secret".to_vec(), tx: b"reply".to_vec(), dispatched: true, ..H3StreamCtx::default() };
+        let mut st = Box::new(H3StreamCtx { id: 8, rx: b"secret".to_vec(), tx: b"reply".to_vec(), dispatched: true, ..H3StreamCtx::default() });
         st.text_head = Some(Box::new(TextHead { wire: b"GET /secret HTTP/1.1\r\nx-secret: 1\r\n\r\n".to_vec(), facts: crate::h2::HeadFacts::default(), abs: String::new(), uri: "/secret".into(), add_len: None }));
         st.rx_htx.push(HtxBlock::Eoh);
         let cap = st.rx.capacity();
