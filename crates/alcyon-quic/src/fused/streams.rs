@@ -44,6 +44,19 @@ pub const fn is_uni(id: u64) -> bool {
     (id & 2) != 0
 }
 
+#[inline]
+fn compact_buf(buf: &mut Vec<u8>, head: &mut usize) {
+    if *head == buf.len() {
+        buf.clear();
+        *head = 0;
+    } else if *head >= buf.len() / 2 {
+        let rem = buf.len() - *head;
+        buf.copy_within(*head.., 0);
+        buf.truncate(rem);
+        *head = 0;
+    }
+}
+
 /// Per-stream receive and transmit state.
 pub struct StreamState {
     pub id: u64,
@@ -174,10 +187,7 @@ impl StreamState {
             // Fast path: in-order contiguous append.
             let skip = usize::try_from(self.rx_contig_end - offset).unwrap_or(data.len());
             let slice = &data[skip..];
-            if self.rx_head == self.rx_buf.len() {
-                self.rx_buf.clear();
-                self.rx_head = 0;
-            }
+            compact_buf(&mut self.rx_buf, &mut self.rx_head);
             self.rx_buf.extend_from_slice(slice);
             self.rx_contig_end += slice.len() as u64;
             if !self.rx_ooo.is_empty() {
@@ -657,10 +667,7 @@ impl StreamTable {
                 deliver(slice, fin);
                 st.rx_head += take;
                 st.rx_read_off += take as u64;
-                if st.rx_head == st.rx_buf.len() {
-                    st.rx_buf.clear();
-                    st.rx_head = 0;
-                }
+                compact_buf(&mut st.rx_buf, &mut st.rx_head);
                 if fin {
                     st.rx_fin_delivered = true;
                 }
@@ -716,10 +723,7 @@ impl StreamTable {
             let max_accept = usize::try_from(stream_avail.min(conn_avail.max(16384))).unwrap_or(usize::MAX);
             let take = data.len().min(max_accept);
             if take > 0 {
-                if st.tx_head == st.tx_buf.len() {
-                    st.tx_buf.clear();
-                    st.tx_head = 0;
-                }
+                compact_buf(&mut st.tx_buf, &mut st.tx_head);
                 st.tx_buf.extend_from_slice(&data[..take]);
             }
             if take < data.len() {
@@ -923,10 +927,7 @@ impl StreamTable {
                             st.tx_head += take;
                             st.tx_sent_off += take as u64;
                             bytes_sent = take;
-                            if st.tx_head == st.tx_buf.len() {
-                                st.tx_buf.clear();
-                                st.tx_head = 0;
-                            }
+                            compact_buf(&mut st.tx_buf, &mut st.tx_head);
                             if fin {
                                 st.tx_fin_sent = true;
                                 fin_sent_now = true;
@@ -1280,5 +1281,90 @@ mod tests {
         s0.tx_queued = false;
         s0.tx_blocked = true;
         assert_eq!(tbl3.on_max_data(64), vec![StreamId(0)]);
+    }
+
+    #[test]
+    fn stream_buffers_compact_without_draining() {
+        let window: usize = 4096;
+        let total: usize = 64 * window;
+        let mut tp = test_params();
+        tp.initial_max_data = (window as u64) * 4;
+        tp.initial_max_stream_data_bidi_local = window as u64;
+        tp.initial_max_stream_data_bidi_remote = window as u64;
+        let mut tbl = StreamTable::new(&tp);
+        tbl.apply_peer_params(&tp);
+
+        // Open client bidi stream 0 with a seed chunk so rx_buf stays non-empty.
+        let chunk = [0xABu8; 1024];
+        let mut rx_off = 0u64;
+        let mut rx_read = 0usize;
+        let _ = tbl
+            .on_stream(StreamFrame {
+                stream_id: 0,
+                offset: rx_off,
+                fin: false,
+                has_len: true,
+                data: &chunk,
+            })
+            .expect("seed rx");
+        rx_off += chunk.len() as u64;
+
+        // RX loop: continuously append and partially drain so rx_buf never empties completely.
+        while rx_read < total {
+            // Drain 700 bytes (leaves >= 324 bytes live so rx_head != rx_buf.len()).
+            let (n, fin) = tbl
+                .drain_stream_direct(StreamId(0), 700, |slice, _| {
+                    assert!(slice.iter().all(|&b| b == 0xAB));
+                })
+                .expect("drain rx");
+            assert!(!fin);
+            assert!(n > 0);
+            rx_read += n;
+
+            // Top up by 700 bytes without ever letting rx_buf drain to 0.
+            let _ = tbl
+                .on_stream(StreamFrame {
+                    stream_id: 0,
+                    offset: rx_off,
+                    fin: false,
+                    has_len: true,
+                    data: &chunk[..700],
+                })
+                .expect("top up rx");
+            rx_off += 700;
+        }
+        let rx_cap = tbl.get_mut(0).expect("stream 0").rx_buf.capacity();
+        assert!(
+            rx_cap <= 2 * window,
+            "rx_buf capacity grew unbounded: {rx_cap} > {}",
+            2 * window
+        );
+
+        // TX loop: continuously write and partially encode so tx_buf never empties completely.
+        let tx_seed = [0xCDu8; 2048];
+        assert_eq!(tbl.write_stream(StreamId(0), &tx_seed, false), Ok(2048));
+        let mut tx_written = 2048usize;
+        let mut pn = 1u64;
+        let mut pkt = [0u8; 1024];
+        while tx_written < total {
+            // Encode ~1000 bytes (leaves >= 1000 bytes live in tx_buf).
+            let n = tbl.encode_frames(pn, &mut pkt);
+            pn += 1;
+            assert!(n > 0);
+            // Keep flow control open well ahead of sent bytes.
+            let _ = tbl.on_max_data((tx_written as u64) + (window as u64) * 4);
+            let _ = tbl.on_max_stream_data(0, (tx_written as u64) + (window as u64) * 2);
+            let w = tbl
+                .write_stream(StreamId(0), &tx_seed[..700], false)
+                .expect("top up tx");
+            assert_eq!(w, 700);
+            tx_written += w;
+        }
+        let tx_cap = tbl.get_mut(0).expect("stream 0").tx_buf.capacity();
+        assert!(
+            tx_cap <= 2 * window,
+            "tx_buf capacity grew unbounded: {tx_cap} > {}",
+            2 * window
+        );
     }
 }
