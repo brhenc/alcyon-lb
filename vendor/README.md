@@ -120,6 +120,29 @@ The first vendor commit is the pristine 0.11.18; each change below is its own co
    (`mux_quic.c`, `cl_bidi_r > ms_bidi_rel / 2`), not 1/8. With 100 streams quinn sent an
    ACK + MAX_STREAMS-only datagram every 13 requests (152 per 2000 at `-c1 -m1`, HAProxy 39):
    0.057 server datagrams per request. Test: `streams::state::tests::max_streams_waits_for_half_the_window`.
+10. H3-B (upstreamable: yes): `src/connection/{mod,spaces,send_buffer,stats}.rs`, `src/frame.rs`,
+    `src/range_set/{array_range_set,tests}.rs`:
+    - `PacketSpace.sent_packets` is a packet-number-ordered `SentPackets` deque instead of a
+      `BTreeMap<u64, SentPacket>`, with O(1) `pop_front` (`take_first_in_range` / `remove`),
+      front/back hole trimming, and compaction when holes outnumber packets.
+    - `on_ack_received` walks single-range ACKs (`frame::Ack::single_range`) directly via
+      `PacketSpace::take_first_in_range` without building an `ArrayRangeSet` of newly acked
+      numbers or doing a second `lower_bound` lookup.
+    - `detect_lost_packets` returns early after clearing `loss_time` when
+      `!sent_packets.has_below(largest_acked_packet)`, skipping RTT/PTO/range-scan work on
+      in-order ACKs.
+    - `SendBuffer::ack` advances `unacked_segments` directly when `self.acks` is empty and
+      `range.start <= base_offset`, avoiding inserting into and immediately popping `self.acks`.
+    - `ArrayRangeSet::insert` contiguous-append fast path and `ArrayRangeSet::remove` single-range
+      `0..end` prefix fast path (`PendingAcks::subtract_below`).
+    - `poll_transmit` reuses `can_send.other` instead of recomputing `pending.is_empty` and
+      `can_send_1rtt`; `FrameStats::record` marked `#[inline]`.
+    Tests: `range_set::tests::array_range_set_appends_at_the_end_without_a_search`,
+    `range_set::tests::array_range_set_removes_prefix_fast`,
+    `connection::send_buffer::tests::in_order_ack_bypasses_acks_range_set`,
+    `connection::tests::an_in_order_ack_takes_the_fast_path`.
+    `h3fit` (release-perf, slot B, 5 interleaved runs): base `de7625e8` median 84,789 -> 83,581
+    (-1,208 ins/req, -1.42%, zero overlap); `h2s1` 52,265 -> 52,277 (+0.02%).
 
 ### Running quinn-proto's own tests
 
