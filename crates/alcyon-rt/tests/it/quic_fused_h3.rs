@@ -528,3 +528,39 @@ fn fused_h3_reset_stream_and_stop_sending_keep_connection_alive() {
     drop(alcyon);
     stop.store(true, Ordering::Relaxed);
 }
+
+#[test]
+fn fused_transport_warns_when_h3_path_is_relay() {
+    let tcp = common::reserve_addr();
+    let quic = common::reserve_addr();
+    let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = NamedTempFile::new().expect("cfg");
+    write!(
+        cfg,
+        "global\n    nbthread 1\n    hard-stop-after 300ms\n    \
+         tune.alcyon.h3-path relay\n    \
+         tune.alcyon.quic-transport fused\n\
+         defaults\n    mode http\n    timeout client 10s\n    timeout server 10s\n    timeout connect 2s\n\
+         frontend f\n    bind {tcp}\n    bind quic4@{quic} ssl crt {crt} alpn h3\n    \
+         http-request return status 200 content-type text/plain string \"OK\"\n"
+    )
+    .expect("write cfg");
+    let bin = std::env::var("ALCYON_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let mut child = Command::new(&bin)
+        .arg("-f")
+        .arg(cfg.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn alcyon");
+    assert!(common::wait_listening(tcp), "alcyon never listened on {tcp}");
+    let mut stderr_pipe = child.stderr.take().expect("stderr");
+    common::stop(&mut child);
+    let mut stderr = String::new();
+    let _ = stderr_pipe.read_to_string(&mut stderr);
+    assert!(
+        stderr.contains("tune.alcyon.quic-transport fused") && stderr.contains("quinn"),
+        "expected startup warning naming tune.alcyon.quic-transport fused and quinn fallback, got stderr:\n{stderr}"
+    );
+}
