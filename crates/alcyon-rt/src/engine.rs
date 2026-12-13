@@ -15463,6 +15463,8 @@ impl EngineDispatcher<'_> {
     /// [`Self::step_h3_owner`], the owner's children copied into `links` once, for both loops
     /// over them (nothing in the pass adds or removes one): each child is then one `get2_mut`.
     fn step_h3_owner_links(&mut self, owner_idx: u32, now: Tick, links: &mut Vec<crate::proxy::H2ChildLink>) -> Outcome {
+        #[cfg(debug_assertions)]
+        alcyon_sample::work::note(alcyon_sample::work::Op::H3OwnerStep, 1);
         let Some(e) = self.sessions.get_mut(owner_idx) else { return Outcome::Done };
         let task = e.task;
         // `HAProxy`'s `conn_complete_session`, for a QUIC connection: the owner's session is
@@ -15563,6 +15565,8 @@ impl EngineDispatcher<'_> {
         }
         // More of a response may be framed now that quinn took the last.
         if moved {
+            #[cfg(debug_assertions)]
+            alcyon_sample::work::note(alcyon_sample::work::Op::H3OwnerRequeue, 1);
             self.wake_queue.push(task);
         }
         let exp = h3_owner_deadline(&e.sess, now);
