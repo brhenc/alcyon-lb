@@ -27,12 +27,19 @@ const ARRAY_RANGE_SET_INLINE_CAPACITY: usize = 2;
 #[cfg(test)]
 thread_local! {
     static CONTIGUOUS_APPENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PREFIX_REMOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Ranges this thread inserted by the contiguous-append path of [`ArrayRangeSet::insert`]
 #[cfg(test)]
 pub(super) fn contiguous_appends() -> u64 {
     CONTIGUOUS_APPENDS.with(|c| c.get())
+}
+
+/// Prefix removals this thread handled by the single-range fast path of [`ArrayRangeSet::remove`]
+#[cfg(test)]
+pub(super) fn prefix_removes() -> u64 {
+    PREFIX_REMOVES.with(|c| c.get())
 }
 
 impl Clone for ArrayRangeSet {
@@ -168,12 +175,29 @@ impl ArrayRangeSet {
     }
 
     pub fn remove(&mut self, x: Range<u64>) -> bool {
-        let mut result = false;
-
         if x.is_empty() {
             // Don't try to deal with ranges where x.end <= x.start
             return false;
         }
+
+        // Common case (`PendingAcks::subtract_below`): removing a `0..end` prefix from a
+        // single-range set.
+        if x.start == 0 && self.0.len() == 1 {
+            #[cfg(test)]
+            PREFIX_REMOVES.with(|c| c.set(c.get() + 1));
+            let range = &mut self.0[0];
+            if x.end <= range.start {
+                return false;
+            }
+            if x.end >= range.end {
+                self.0.clear();
+            } else {
+                range.start = x.end;
+            }
+            return true;
+        }
+
+        let mut result = false;
 
         let mut idx = 0;
         while idx != self.0.len() && x.start != x.end {

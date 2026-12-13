@@ -211,6 +211,40 @@ fn array_range_set_appends_at_the_end_without_a_search() {
     }
 }
 
+#[test]
+fn array_range_set_removes_prefix_fast() {
+    // Single-range set: prefix removals (0..end) take the fast path
+    let mut set = ArrayRangeSet::new();
+    set.insert(10..20);
+
+    let before = super::array_range_set::prefix_removes();
+    assert!(!set.remove(0..5));
+    assert_eq!(super::array_range_set::prefix_removes() - before, 1);
+    assert_eq!(set.iter().collect::<Vec<_>>(), &[10..20]);
+
+    let before = super::array_range_set::prefix_removes();
+    assert!(set.remove(0..15));
+    assert_eq!(super::array_range_set::prefix_removes() - before, 1);
+    assert_eq!(set.iter().collect::<Vec<_>>(), &[15..20]);
+
+    let before = super::array_range_set::prefix_removes();
+    assert!(set.remove(0..20));
+    assert_eq!(super::array_range_set::prefix_removes() - before, 1);
+    assert!(set.is_empty());
+
+    // Non-prefix or multi-range removals use the general path
+    set.insert(10..20);
+    let before = super::array_range_set::prefix_removes();
+    assert!(set.remove(12..15));
+    assert_eq!(super::array_range_set::prefix_removes() - before, 0);
+    assert_eq!(set.iter().collect::<Vec<_>>(), &[10..12, 15..20]);
+
+    let before = super::array_range_set::prefix_removes();
+    assert!(set.remove(0..16));
+    assert_eq!(super::array_range_set::prefix_removes() - before, 0);
+    assert_eq!(set.iter().collect::<Vec<_>>(), &[16..20]);
+}
+
 /// A very simple reference implementation of a RangeSet
 struct RefRangeSet {
     data: Vec<bool>,

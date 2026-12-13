@@ -204,14 +204,25 @@ impl PacketSpace {
         Ok(ce_increase != 0)
     }
 
-    /// Stop tracking sent packet `number`, and return what we knew about it
-    pub(super) fn take(&mut self, number: u64) -> Option<SentPacket> {
-        let packet = self.sent_packets.remove(&number)?;
+    fn on_taken(&mut self, number: u64, packet: &SentPacket) {
         if !packet.ack_eliciting && number > self.largest_ack_eliciting_sent {
             self.unacked_non_ack_eliciting_tail =
                 self.unacked_non_ack_eliciting_tail.checked_sub(1).unwrap();
         }
+    }
+
+    /// Stop tracking sent packet `number`, and return what we knew about it
+    pub(super) fn take(&mut self, number: u64) -> Option<SentPacket> {
+        let packet = self.sent_packets.remove(&number)?;
+        self.on_taken(number, &packet);
         Some(packet)
+    }
+
+    /// Stop tracking the first sent packet numbered in `from..=end`, and return its number and info
+    pub(super) fn take_first_in_range(&mut self, from: u64, end: u64) -> Option<(u64, SentPacket)> {
+        let (number, packet) = self.sent_packets.take_first_in_range(from, end)?;
+        self.on_taken(number, &packet);
+        Some((number, packet))
     }
 
     /// May return a packet that should be forgotten
@@ -314,6 +325,9 @@ impl SentPackets {
         if number > last {
             return self.slots.len();
         }
+        if number == last {
+            return self.slots.len() - 1;
+        }
         // Dense case: no number skipped since the first slot
         if let Some(&(n, _)) = self.slots.get((number - first) as usize) {
             if n == number {
@@ -335,13 +349,14 @@ impl SentPackets {
         self.find(*number).and_then(|i| self.slots[i].1.as_ref())
     }
 
-    pub(super) fn remove(&mut self, number: &u64) -> Option<SentPacket> {
-        let i = self.find(*number)?;
-        let packet = self.slots[i].1.take();
-        self.len -= 1;
+    fn trim_front(&mut self) {
         while let Some((_, None)) = self.slots.front() {
             self.slots.pop_front();
         }
+    }
+
+    fn cleanup_holes(&mut self) {
+        self.trim_front();
         while let Some((_, None)) = self.slots.back() {
             self.slots.pop_back();
         }
@@ -349,7 +364,57 @@ impl SentPackets {
         if holes > Self::MAX_HOLES && holes > self.len {
             self.slots.retain(|(_, p)| p.is_some());
         }
+    }
+
+    pub(super) fn remove(&mut self, number: &u64) -> Option<SentPacket> {
+        if self.slots.front().is_some_and(|&(first, _)| first == *number) {
+            let (_, packet) = self.slots.pop_front()?;
+            self.len -= 1;
+            if self.slots.len() != self.len {
+                self.trim_front();
+            }
+            return packet;
+        }
+        let i = self.find(*number)?;
+        let packet = self.slots[i].1.take();
+        self.len -= 1;
+        self.cleanup_holes();
         packet
+    }
+
+    /// Take the first tracked packet numbered in `from..=end`
+    pub(super) fn take_first_in_range(&mut self, from: u64, end: u64) -> Option<(u64, SentPacket)> {
+        let &(first, _) = self.slots.front()?;
+        if first > end {
+            return None;
+        }
+        if first >= from {
+            let (n, packet) = self.slots.pop_front()?;
+            self.len -= 1;
+            if self.slots.len() != self.len {
+                self.trim_front();
+            }
+            return Some((n, packet.expect("front slot is never empty")));
+        }
+        let mut i = self.lower_bound(from);
+        while i < self.slots.len() {
+            let (n, ref mut slot) = self.slots[i];
+            if n > end {
+                return None;
+            }
+            if let Some(packet) = slot.take() {
+                self.len -= 1;
+                self.cleanup_holes();
+                return Some((n, packet));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Whether any tracked packet is numbered strictly below `limit`
+    pub(super) fn has_below(&self, limit: u64) -> bool {
+        self.slots.front().is_some_and(|&(first, _)| first < limit)
     }
 
     /// The packets numbered in `range`, in order
@@ -376,11 +441,6 @@ impl SentPackets {
         self.slots
             .range(start..end.max(start))
             .filter_map(|(n, p)| Some((n, p.as_ref()?)))
-    }
-
-    /// The number of the first packet numbered `number` or above, if any
-    pub(super) fn first_from(&self, number: u64) -> Option<u64> {
-        self.range(number..).next().map(|(&n, _)| n)
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &SentPacket> {
