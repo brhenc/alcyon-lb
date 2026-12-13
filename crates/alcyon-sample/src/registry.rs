@@ -5175,7 +5175,7 @@ impl Registry {
                 let prefix = args.get(1).map_or("", String::as_str);
                 let delimiter = args.get(2).map_or(", ", String::as_str);
                 let mut stream: Vec<(String, Sample)> = ctx.vars.map(VarStore::entries).unwrap_or_default();
-                for (k, val) in crate::vars::with_current(VarStore::entries).unwrap_or_default() {
+                for (k, val) in crate::vars::running_entries() {
                     if !stream.iter().any(|(n, _)| *n == k) {
                         stream.push((k, val));
                     }

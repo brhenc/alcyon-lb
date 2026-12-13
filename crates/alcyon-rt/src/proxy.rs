@@ -685,9 +685,6 @@ pub struct H2Child {
     /// (`req_uri` keeps only `:path`; `balance uri` hashes them together unless `path-only`
     /// is set). Kept here so `SessionEntry` does not grow.
     pub req_abs: ReqText,
-    /// The connection's session variables as the stream got them: what it changed of them
-    /// goes back to the connection, and only that, as other streams may have set others.
-    pub sess_vars_at_start: alcyon_sample::VarStore,
     /// The owner's client socket, as a raw fd: what the `fc_*` TCP_INFO fetches read in
     /// this stream ([`TcpSession::fc_tcp_fd`]), as `HAProxy` reads `smp->sess->origin`,
     /// the client connection, whatever the mux. Read only while [`Self::owner`] is
@@ -2146,7 +2143,8 @@ impl TcpSession {
         // rules: the content inspection it takes over is its only rare check (T599).
         c.flags.set_to(sess_flags::RARE_ARMED, !tcp_done);
         c.inspect_exp = std::mem::replace(&mut owner.inspect_exp, Tick::ETERNITY);
-        c.strm.vars.copy_scope_from(&owner.strm.vars, alcyon_sample::VarScope::Sess);
+        // (The connection's `sess.` variables are not copied: each run of the stream binds
+        // the connection's store, `engine::conn_vars_enter`, E3-1.)
         // The log the connection started for its next stream; a session that served a
         // stream before keeps its request line's memory.
         c.strm.log.clone_from(&owner.strm.log);
@@ -2157,7 +2155,7 @@ impl TcpSession {
         c.is_first_req = owner.is_first_req;
         // A session that served a stream before has its role and its strings still.
         if let Some(H2Role::Child(ch)) = c.h2_role.as_deref_mut() {
-            let H2Child { owner: o, stream: st, late_trailers, rsp_head, reset, rst_code, finished, conn_end, owner_tx_pending, rst, goaway, tls: _, quic_ack, req_abs, sess_vars_at_start, owner_fd } = ch;
+            let H2Child { owner: o, stream: st, late_trailers, rsp_head, reset, rst_code, finished, conn_end, owner_tx_pending, rst, goaway, tls: _, quic_ack, req_abs, owner_fd } = ch;
             *o = Some(owner_ref);
             *owner_fd = owner.cli_fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f));
             *st = stream;
@@ -2167,7 +2165,6 @@ impl TcpSession {
             *rst_code = None;
             (*conn_end, *rst, *goaway, *quic_ack) = (None, None, None, None);
             req_abs.reset();
-            sess_vars_at_start.copy_scope_from(&owner.strm.vars, alcyon_sample::VarScope::Sess);
             return;
         }
         let tls = owner.h2_owner_mut().and_then(|o| o.tls.clone());
@@ -2206,11 +2203,6 @@ impl TcpSession {
             quic_ack: None,
             req_abs: ReqText::default(),
             owner_fd: owner.cli_fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
-            sess_vars_at_start: {
-                let mut v = alcyon_sample::VarStore::new();
-                v.copy_scope_from(&owner.strm.vars, alcyon_sample::VarScope::Sess);
-                v
-            },
         });
         c.h2_role = Some(match spare_role {
             Some(mut b) => {
@@ -2390,8 +2382,9 @@ impl TcpSession {
         // next stream starts (`h2_child_init`), and the timeouts, the connection's then.
         let crate::stream::Stream { txn, log: _, vars, stick_stores, timeouts_set, .. } = strm;
         *txn = None;
-        vars.clear_txn();
-        vars.clear_scope(alcyon_sample::VarScope::Sess);
+        // Its `sess.` ones too: a stream whose connection went first kept a copy
+        // (`h2_owner_released`).
+        vars.clear();
         stick_stores.clear();
         *timeouts_set = None;
         tracked_sc.clear();
@@ -2403,12 +2396,8 @@ impl TcpSession {
     /// (`reset_for_next_request`). `inspect`: the frontend's `tcp-request content` rules
     /// are armed again for the next request, with this deadline.
     pub fn h2_child_done(&mut self, child: &mut TcpSession, inspect: Option<Tick>, keep: bool) {
-        // Other streams may be served beside this one: what it changed is merged in, the
-        // rest of the connection's state is left as they made it.
-        if let Some(H2Role::Child(ch)) = child.h2_role.as_deref() {
-            self.strm.vars.merge_sess_from(&child.strm.vars, &ch.sess_vars_at_start);
-        }
-        child.strm.vars.clear_scope(alcyon_sample::VarScope::Sess);
+        // Other streams may be served beside this one: the rest of the connection's state is
+        // left as they made it. (Its `sess.` variables are the connection's, live: E3-1.)
         // The child's slots that this session does not track yet are handed over.
         if !child.tracked_sc.is_empty() {
             let top = if child.tracked_sc.has_high() { 100 } else { 2 };
@@ -6679,7 +6668,6 @@ mod tests {
             tls: None,
             quic_ack: None,
             req_abs: Default::default(),
-            sess_vars_at_start: Default::default(),
             owner_fd: None,
         })));
         assert!(ConnView::from_conn(&s).is_none());

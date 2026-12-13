@@ -260,7 +260,6 @@ fn print_size_map() {
             field!(H2Child, tls),
             field!(H2Child, quic_ack),
             field!(H2Child, req_abs),
-            field!(H2Child, sess_vars_at_start),
         ],
     );
 
