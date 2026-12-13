@@ -322,8 +322,10 @@ fn is_hop_by_hop(name: &[u8]) -> bool {
 }
 
 alcyon_alloc::declare_pool!(
-    /// `show pools` `qcs`: request streams (HAProxy's `qcs` + `h3s`), with their buffers.
-    static QCS: Pool<H3StreamCtx> = alcyon_alloc::PoolSpec::new("qcs");
+    /// `show pools` `qcs`: request streams (HAProxy's `qcs` + `h3s`), boxed so the 304-byte
+    /// struct stays in place across take, StreamMap, and drop (H3-D2).
+    static QCS: Pool<Box<H3StreamCtx>> =
+        alcyon_alloc::PoolSpec::new("qcs").size(std::mem::size_of::<H3StreamCtx>());
 );
 alcyon_alloc::declare_pool!(
     /// `show pools` `qcc`: HTTP/3 connections (HAProxy's `qcc` + `h3c`).
@@ -437,28 +439,80 @@ impl H3StreamCtx {
     fn is_live(&self) -> bool {
         !matches!(self.state, H3StreamState::Reset(_))
     }
-}
-
-impl Poolable for H3StreamCtx {
-    fn footprint(&self) -> usize {
-        std::mem::size_of::<Self>() + self.rx.capacity() + self.tx.capacity() + self.text_head.as_ref().map_or(0, |h| h.wire.capacity()) + self.rx_head.as_ref().map_or(0, RxHead::len)
-    }
-
-    fn reset(&mut self, wipe: bool) {
-        let (mut rx, mut tx, mut htx, mut head) =
-            (std::mem::take(&mut self.rx), std::mem::take(&mut self.tx), std::mem::take(&mut self.rx_htx), self.text_head.take());
+    fn reset_in_place(&mut self, wipe: bool) {
+        let Self {
+            id,
+            state,
+            rx,
+            rx_htx,
+            rx_buffered,
+            dispatched,
+            tx,
+            tx_head,
+            tx_fin,
+            fin_sent,
+            head_start,
+            interim_sent,
+            bad_request,
+            text_head,
+            rx_head,
+            head_facts,
+            abs_len,
+            no_memory,
+            content_length,
+            known_body,
+            data_len,
+            phase,
+            data_left,
+            fin,
+            eom,
+        } = self;
         if wipe {
-            alcyon_alloc::wipe_bytes(&mut rx);
-            alcyon_alloc::wipe_bytes(&mut tx);
-            if let Some(h) = head.as_mut() {
+            alcyon_alloc::wipe_bytes(rx);
+            alcyon_alloc::wipe_bytes(tx);
+            if let Some(h) = text_head.as_mut() {
                 alcyon_alloc::wipe_bytes(&mut h.wire);
             }
         }
         rx.clear();
         tx.clear();
-        htx.clear();
-        drop(head);
-        *self = Self { rx, tx, rx_htx: htx, ..Self::default() };
+        rx_htx.clear();
+        *text_head = None;
+        *rx_head = None;
+        *id = 0;
+        *state = H3StreamState::Open;
+        *rx_buffered = 0;
+        *dispatched = false;
+        *tx_head = 0;
+        *tx_fin = false;
+        *fin_sent = false;
+        *head_start = 0;
+        *interim_sent = false;
+        *bad_request = false;
+        *head_facts = HeadFacts::default();
+        *abs_len = 0;
+        *no_memory = false;
+        *content_length = None;
+        *known_body = None;
+        *data_len = 0;
+        *phase = ReqPhase::Before;
+        *data_left = 0;
+        *fin = false;
+        *eom = false;
+    }
+}
+
+impl Poolable for Box<H3StreamCtx> {
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<H3StreamCtx>()
+            + self.rx.capacity()
+            + self.tx.capacity()
+            + self.text_head.as_ref().map_or(0, |h| h.wire.capacity())
+            + self.rx_head.as_ref().map_or(0, RxHead::len)
+    }
+
+    fn reset(&mut self, wipe: bool) {
+        (**self).reset_in_place(wipe);
     }
 
     fn try_new() -> Option<Self> {
@@ -477,7 +531,7 @@ struct UniStream {
 /// An HTTP/3 connection (`docs/design/h3-engine-2026-10-26.md` §2.1). From the `qcc` pool.
 #[derive(Debug)]
 pub struct H3MuxContext {
-    pub streams: StreamMap<PoolBox<H3StreamCtx>, u64>,
+    pub streams: StreamMap<PoolBox<Box<H3StreamCtx>>, u64>,
     uni: StreamMap<UniStream, u64>,
     /// Our control stream, once the owner has opened it ([`Self::open_control`]).
     pub control_out: Option<u64>,
@@ -807,7 +861,7 @@ impl H3MuxContext {
         if self.control_head < self.control_tx.len() {
             return self.control_out;
         }
-        let wants = |st: &&PoolBox<H3StreamCtx>| !st.tx_pending().is_empty() || st.tx_fin && !st.fin_sent;
+        let wants = |st: &&PoolBox<Box<H3StreamCtx>>| !st.tx_pending().is_empty() || st.tx_fin && !st.fin_sent;
         let after = self.tx_last.map_or(0, |l| l + 1);
         let pick = self.streams.values().filter(wants).find(|st| st.id >= after).or_else(|| self.streams.values().find(wants)).map(|st| st.id);
         self.tx_last = pick.or(self.tx_last);
@@ -1268,11 +1322,11 @@ impl HtxMux for H3MuxContext {
     const GIVE_DATA: fn(Vec<u8>) = give_h3_data;
 
     fn stream(&self, id: u64) -> Option<&H3StreamCtx> {
-        self.streams.get(&id).map(|b| &**b)
+        self.streams.get(&id).map(|b| &***b)
     }
 
     fn stream_mut(&mut self, id: u64) -> Option<&mut H3StreamCtx> {
-        self.streams.get_mut(&id).map(|b| &mut **b)
+        self.streams.get_mut(&id).map(|b| &mut ***b)
     }
 
     fn next_dispatch(&self) -> Option<u64> {
@@ -1401,7 +1455,7 @@ mod tests {
 
     #[test]
     fn a_stream_given_back_wiped_keeps_its_memory_and_nothing_else() {
-        let mut st = H3StreamCtx { id: 8, rx: b"secret".to_vec(), tx: b"reply".to_vec(), dispatched: true, ..H3StreamCtx::default() };
+        let mut st = Box::new(H3StreamCtx { id: 8, rx: b"secret".to_vec(), tx: b"reply".to_vec(), dispatched: true, ..H3StreamCtx::default() });
         st.text_head = Some(Box::new(TextHead { wire: b"GET /secret HTTP/1.1\r\nx-secret: 1\r\n\r\n".to_vec(), facts: crate::h2::HeadFacts::default(), abs: String::new(), uri: "/secret".into(), add_len: None }));
         st.rx_htx.push(HtxBlock::Eoh);
         let cap = st.rx.capacity();
@@ -1495,5 +1549,106 @@ mod tests {
         assert_eq!(parse_varint(&out, &mut off).unwrap(), FRAME_DATA);
         let dlen = parse_varint(&out, &mut off).unwrap() as usize;
         assert_eq!(&out[off..off + dlen], b"hi");
+    }
+
+    #[test]
+    fn qcs_boxes_stay_in_place_across_stream_map_and_pool_recycle() {
+        alcyon_alloc::drain_local_pools();
+
+        let mut taken = QCS.take().expect("qcs take");
+        let handle_size = std::mem::size_of_val(&taken);
+        let ctx_ref: &H3StreamCtx = &taken;
+        let addr_taken = std::ptr::from_ref(ctx_ref) as usize;
+        taken.text_head = Some(Box::new(TextHead {
+            wire: Vec::with_capacity(64),
+            facts: HeadFacts::default(),
+            abs: String::new(),
+            uri: "/".into(),
+            add_len: None,
+        }));
+        let rx_dummy = crate::mux_h2::heap_rx_head(32).expect("heap rx_head");
+        let rx_dummy_len = rx_dummy.len();
+        taken.rx_head = Some(rx_dummy);
+        assert!(
+            Poolable::footprint(&*taken) >= std::mem::size_of::<H3StreamCtx>() + 64 + rx_dummy_len,
+            "footprint includes H3StreamCtx, text_head.wire capacity, and rx_head length"
+        );
+        drop(taken);
+
+        let req_headers = encode_field_section(&[
+            (":method".into(), "GET".into()),
+            (":scheme".into(), "https".into()),
+            (":authority".into(), "example.test".into()),
+            (":path".into(), "/".into()),
+        ]);
+        let mut req_frame = Vec::new();
+        encode_frame(&mut req_frame, FRAME_HEADERS, &req_headers);
+
+        let mut mux = H3MuxContext::new();
+        mux.recv(0, &req_frame, true, 42).expect("recv stream 0");
+        let addr_stream0 = std::ptr::from_ref(mux.stream(0).expect("stream 0")) as usize;
+
+        assert_eq!(
+            (handle_size <= 16, addr_stream0 == addr_taken),
+            (true, true),
+            "QCS handle must fit in <=16B (got {handle_size}B) and keep H3StreamCtx in place (taken={addr_taken:#x}, stream0={addr_stream0:#x})"
+        );
+
+        let (rx_cap, tx_cap) = {
+            let st = mux.stream_mut(0).expect("stream 0 mut");
+            st.rx.reserve(256);
+            st.rx.extend_from_slice(b"leftover");
+            st.tx.reserve(512);
+            st.tx.extend_from_slice(b"response-bytes");
+            st.tx_head = 4;
+            st.tx_fin = true;
+            st.fin_sent = true;
+            st.dispatched = true;
+            st.rx_buffered = 123;
+            st.interim_sent = true;
+            st.bad_request = true;
+            st.text_head = Some(Box::new(TextHead {
+                wire: b"GET /bad HTTP/1.1\r\n\r\n".to_vec(),
+                facts: HeadFacts::default(),
+                abs: String::new(),
+                uri: "/bad".into(),
+                add_len: None,
+            }));
+            st.abs_len = 19;
+            st.no_memory = true;
+            st.content_length = Some(77);
+            st.known_body = Some(77);
+            st.data_len = 77;
+            st.data_left = 11;
+            st.eom = true;
+            (st.rx.capacity(), st.tx.capacity())
+        };
+        mux.release(0);
+
+        mux.recv(4, &[], false, 99).expect("recv stream 4");
+        let st4 = mux.stream(4).expect("stream 4");
+        let addr_stream4 = std::ptr::from_ref(st4) as usize;
+        assert_eq!(addr_stream4, addr_taken, "recycled stream 4 reuses exact H3StreamCtx heap address");
+        assert_eq!((st4.id, st4.head_start, st4.state), (4, 99, H3StreamState::Open));
+        assert!(st4.rx.is_empty() && st4.rx.capacity() == rx_cap, "rx cleared in place keeping capacity");
+        assert!(st4.tx.is_empty() && st4.tx.capacity() == tx_cap, "tx cleared in place keeping capacity");
+        assert_eq!(st4.rx_htx.blocks(), &[] as &[HtxBlock]);
+        assert_eq!(
+            (st4.rx_buffered, st4.dispatched, st4.tx_head, st4.tx_fin, st4.fin_sent, st4.interim_sent, st4.bad_request),
+            (0, false, 0, false, false, false, false)
+        );
+        assert_eq!(
+            (st4.abs_len, st4.no_memory, st4.data_len, st4.phase, st4.data_left, st4.fin, st4.eom),
+            (0, false, 0, ReqPhase::Before, 0, false, false)
+        );
+        assert!(st4.text_head.is_none() && st4.rx_head.is_none());
+        assert_eq!(st4.head_facts, HeadFacts::default());
+        assert!(st4.content_length.is_none() && st4.known_body.is_none());
+
+        assert_eq!(
+            alcyon_alloc::PoolDyn::head(&QCS).size,
+            std::mem::size_of::<H3StreamCtx>(),
+            "show pools reports H3StreamCtx size (304B), not Box pointer size (8B)"
+        );
     }
 }
