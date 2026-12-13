@@ -435,17 +435,19 @@ impl StreamTable {
             if count > self.local_max_streams_uni {
                 return Err(ERR_STREAM_LIMIT);
             }
-            if count > self.highest_client_uni_count {
-                self.highest_client_uni_count = count;
+            if count <= self.highest_client_uni_count {
+                return Ok(false);
             }
+            self.highest_client_uni_count = count;
             (self.local_stream_rx_window_uni, 0)
         } else {
             if count > self.local_max_streams_bidi {
                 return Err(ERR_STREAM_LIMIT);
             }
-            if count > self.highest_client_bidi_count {
-                self.highest_client_bidi_count = count;
+            if count <= self.highest_client_bidi_count {
+                return Ok(false);
             }
+            self.highest_client_bidi_count = count;
             (self.local_stream_rx_window_bidi, self.peer_max_stream_data_bidi_local)
         };
         let st = StreamState::new(id, rx_win, tx_win);
@@ -1385,5 +1387,86 @@ mod tests {
             "tx_buf capacity grew unbounded: {tx_cap} > {}",
             2 * window
         );
+    }
+
+    #[test]
+    fn closed_peer_stream_is_not_resurrected_by_late_frames() {
+        let tp = test_params();
+        let mut tbl = StreamTable::new(&tp);
+        tbl.apply_peer_params(&tp);
+
+        // Complete and reap client bidi stream 0.
+        let r0 = tbl
+            .on_stream(StreamFrame {
+                stream_id: 0,
+                offset: 0,
+                fin: true,
+                has_len: true,
+                data: b"req",
+            })
+            .expect("rx 0");
+        assert_eq!(r0.opened, Some((StreamId(0), StreamDirection::Bidirectional)));
+        let _ = tbl.drain_stream_direct(StreamId(0), 16, |_, _| {}).expect("drain 0");
+        assert_eq!(tbl.write_stream(StreamId(0), b"rsp", true), Ok(3));
+        let mut wire = [0u8; 256];
+        assert!(tbl.encode_frames(1, &mut wire) > 0);
+        let ack = AckFrame {
+            largest_acked: 1,
+            ack_delay: 0,
+            first_ack_range: 0,
+            range_count: 0,
+            ranges_bytes: &[],
+            ecn: None,
+        };
+        assert_eq!(tbl.on_app_ack(&ack), vec![StreamId(0)]);
+        assert!(!tbl.contains(0), "stream 0 must be reaped");
+        let rx_before = tbl.rx_data_highest;
+
+        // Late retransmitted STREAM frame for closed stream 0 must be ignored.
+        let late_s = tbl
+            .on_stream(StreamFrame {
+                stream_id: 0,
+                offset: 3,
+                fin: false,
+                has_len: true,
+                data: b"late",
+            })
+            .expect("late STREAM must not error");
+        assert_eq!(late_s.opened, None, "closed stream 0 must not be re-opened");
+        assert_eq!(late_s.readable, None);
+        assert!(!tbl.contains(0), "closed stream 0 must not be re-inserted");
+        assert_eq!(tbl.rx_data_highest, rx_before, "no flow-control charge on closed stream");
+
+        // Late RESET_STREAM frame for closed stream 0 must also be ignored.
+        let late_r = tbl.on_reset_stream(0, 0x01, 10).expect("late RESET_STREAM must not error");
+        assert_eq!(late_r.opened, None);
+        assert_eq!(late_r.readable, None);
+        assert!(!tbl.contains(0));
+        assert_eq!(tbl.rx_data_highest, rx_before);
+
+        // Same for a closed client uni stream (id 2).
+        let u0 = tbl
+            .on_stream(StreamFrame {
+                stream_id: 2,
+                offset: 0,
+                fin: true,
+                has_len: true,
+                data: b"u",
+            })
+            .expect("rx uni 2");
+        assert_eq!(u0.opened, Some((StreamId(2), StreamDirection::Unidirectional)));
+        let _ = tbl.drain_stream_direct(StreamId(2), 16, |_, _| {}).expect("drain uni 2");
+        assert!(!tbl.contains(2), "uni stream 2 must be reaped");
+        let late_u = tbl
+            .on_stream(StreamFrame {
+                stream_id: 2,
+                offset: 1,
+                fin: false,
+                has_len: true,
+                data: b"x",
+            })
+            .expect("late uni STREAM must not error");
+        assert_eq!(late_u.opened, None);
+        assert!(!tbl.contains(2));
     }
 }
