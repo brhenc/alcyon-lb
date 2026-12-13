@@ -769,6 +769,22 @@ impl FusedEndpoint {
         now: Instant,
         is_ack_only: bool,
     ) {
+        if let Some(conn) = self.conn_mut(handle) {
+            let next_tx_pn = match usize::from(level.min(2)) {
+                0 => conn.initial.next_tx_pn,
+                1 => conn.handshake.next_tx_pn,
+                _ => conn.app.next_tx_pn,
+            };
+            if ack.largest_acked >= next_tx_pn {
+                conn.closing = Some(PendingClose {
+                    error_code: ERR_PROTOCOL_VIOLATION,
+                    application: false,
+                    reason: b"ack for unsent packet".to_vec(),
+                });
+                return;
+            }
+        }
+
         let mut acked = std::mem::take(&mut self.scratch_acked);
         let mut lost = std::mem::take(&mut self.scratch_lost);
         let mut fin_acked = std::mem::take(&mut self.scratch_fin_acked);
@@ -2875,5 +2891,39 @@ mod tests {
         }
         assert!(completed, "server handshake must complete after Initial/Handshake flight drop");
         assert!(!cconn.is_handshaking(), "client handshake must complete");
+    }
+
+    #[test]
+    fn q4_ack_for_never_sent_packet_closes_with_protocol_violation() {
+        let now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55560));
+        let mut server = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("server");
+        let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        let handle = server
+            .slots
+            .iter()
+            .find_map(|s| s.live.as_ref().map(|c| c.handle))
+            .expect("live handle");
+        let (next_pn, prev_largest, prev_rec_largest) = {
+            let c = server.conn_ref(handle).expect("conn");
+            (c.app.next_tx_pn, c.app.largest_acked, c.recovery.spaces[2].largest_acked)
+        };
+        let mut fbuf = [0u8; 64];
+        let n = crate::fused::frame::encode_ack(next_pn + 10, 0, 0, &[], None, &mut fbuf)
+            .expect("encode bogus ack");
+        server.process_frames(handle, 2, &fbuf[..n], now);
+        let c = server.conn_ref(handle).expect("conn");
+        assert_eq!(
+            c.closing.as_ref().map(|cl| cl.error_code),
+            Some(ERR_PROTOCOL_VIOLATION),
+            "ACK for never-sent packet must close with PROTOCOL_VIOLATION (0x0a)"
+        );
+        assert_eq!(c.app.largest_acked, prev_largest, "app.largest_acked must be unchanged");
+        assert_eq!(
+            c.recovery.spaces[2].largest_acked, prev_rec_largest,
+            "recovery largest_acked must be unchanged"
+        );
     }
 }
