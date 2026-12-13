@@ -6178,8 +6178,15 @@ fn open_quic_bind(
     }
     qc.max_concurrent_bidi_streams = u64::from(streams);
     let use_mux = h3_mux(g.and_then(|g| g.h3_mux));
-    // Q-2: relay mode stays on quinn; fused is listener-side mux mode only.
-    let requested_transport = g.and_then(|g| g.quic_transport).unwrap_or_default();
+    // Q-2 / Q-5: relay mode stays on quinn; fused is listener-side mux mode only.
+    // Unset in config, `ALCYON_QUIC_TRANSPORT=fused` selects fused (matching `ALCYON_H3_PATH`).
+    let requested_transport = g.and_then(|g| g.quic_transport).unwrap_or_else(|| {
+        if std::env::var("ALCYON_QUIC_TRANSPORT").is_ok_and(|v| v == "fused") {
+            alcyon_config::QuicTransportMode::Fused
+        } else {
+            alcyon_config::QuicTransportMode::Quinn
+        }
+    });
     let quic_transport = if !use_mux && requested_transport == alcyon_config::QuicTransportMode::Fused {
         crate::stderr_line!(
             "[WARNING] tune.alcyon.quic-transport fused requires tune.alcyon.h3-path mux; falling back to quinn"

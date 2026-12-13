@@ -122,6 +122,7 @@ pub struct AckTracker {
     largest_rx_time: Option<Instant>,
     pub ack_needed: bool,
     ack_eliciting_since_ack: u32,
+    last_reordered: bool,
     pub ack_deadline: Option<Instant>,
 }
 
@@ -134,6 +135,7 @@ impl Default for AckTracker {
             largest_rx_time: None,
             ack_needed: false,
             ack_eliciting_since_ack: 0,
+            last_reordered: false,
             ack_deadline: None,
         }
     }
@@ -149,6 +151,7 @@ impl AckTracker {
                 last.1 = pn;
                 self.largest = Some(pn);
                 self.largest_rx_time = Some(now);
+                self.last_reordered = false;
                 return true;
             }
             if pn > last.1 {
@@ -161,6 +164,7 @@ impl AckTracker {
                 self.len += 1;
                 self.largest = Some(pn);
                 self.largest_rx_time = Some(now);
+                self.last_reordered = true;
                 return true;
             }
         } else {
@@ -168,6 +172,7 @@ impl AckTracker {
             self.len = 1;
             self.largest = Some(pn);
             self.largest_rx_time = Some(now);
+            self.last_reordered = false;
             return true;
         }
 
@@ -197,6 +202,7 @@ impl AckTracker {
                     self.ranges.copy_within(1..i, 0);
                     self.ranges[i - 1] = (pn, pn);
                 }
+                self.last_reordered = true;
                 return true;
             }
         }
@@ -211,8 +217,9 @@ impl AckTracker {
         threshold: u32,
         max_ack_delay: Duration,
     ) {
+        let reordered = std::mem::take(&mut self.last_reordered);
         self.ack_eliciting_since_ack = self.ack_eliciting_since_ack.saturating_add(1);
-        if immediate || self.len > 1 || self.ack_eliciting_since_ack >= threshold.max(1) {
+        if immediate || reordered || self.ack_eliciting_since_ack >= threshold.max(1) {
             self.ack_needed = true;
             self.ack_deadline = None;
         } else if self.ack_deadline.is_none() {
@@ -228,6 +235,12 @@ impl AckTracker {
                 self.ack_needed = true;
             }
         }
+    }
+
+    /// Whether an ACK frame should be piggybacked on an outgoing 1-RTT packet.
+    #[must_use]
+    pub const fn has_pending_ack(&self) -> bool {
+        self.ack_needed || self.ack_eliciting_since_ack > 0
     }
 
     /// Clears pending ACK state after an ACK frame has been emitted.
@@ -936,12 +949,16 @@ mod tests {
         assert!(at.record(1, now));
         assert!(at.record(2, now));
         assert_eq!(at.range_count(), 1);
-        // Gap at 3, then 4, then fill 3.
+        // Gap at 3, then 4, then fill 3 (reordered -> immediate ACK).
         assert!(at.record(4, now));
         assert_eq!(at.range_count(), 2);
         assert!(at.record(3, now));
         assert_eq!(at.range_count(), 1);
-        // Delayed ACK threshold + timeout.
+        at.on_ack_eliciting(false, now, 2, Duration::from_millis(25));
+        assert!(at.ack_needed);
+        at.on_ack_sent();
+        // Next in-order packet: delayed ACK threshold + timeout.
+        assert!(at.record(5, now));
         at.on_ack_eliciting(false, now, 2, Duration::from_millis(25));
         assert!(!at.ack_needed);
         assert!(at.ack_deadline.is_some());

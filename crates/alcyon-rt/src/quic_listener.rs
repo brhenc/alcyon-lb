@@ -128,8 +128,9 @@ pub enum QuicBackend {
 
 impl QuicBackend {
     fn defer_accepts(&mut self) {
-        if let Self::Quinn(e) = self {
-            e.defer_accepts();
+        match self {
+            Self::Quinn(e) => e.defer_accepts(),
+            Self::Fused(e) => e.defer_accepts(),
         }
     }
 

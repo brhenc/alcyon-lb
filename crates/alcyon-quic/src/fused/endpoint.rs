@@ -212,6 +212,20 @@ impl FusedConn {
     }
 }
 
+/// Queued client Initial packet waiting for `FusedEndpoint::accept_deferred` (Q-5).
+struct DeferredInitial {
+    remote: SocketAddr,
+    local_ip: Option<IpAddr>,
+    pkt_dcid: ConnectionId,
+    odcid: ConnectionId,
+    peer_scid: ConnectionId,
+    rscid: Option<ConnectionId>,
+    address_validated: bool,
+    counted_half_open: bool,
+    pn_offset: usize,
+    packet: Vec<u8>,
+}
+
 /// One slot in the direct CID slab.
 #[derive(Default)]
 struct Slot {
@@ -248,6 +262,12 @@ pub struct FusedEndpoint {
     rx_scratch: Vec<u8>,
     /// Whether new connections are accepted (false during soft stop).
     accepting: bool,
+    /// Whether datagrams from a pinned peer socket bypass `stop_accepting` (T567).
+    serving_pinned: bool,
+    /// Defer new Initial handshakes until `accept_deferred` (T560).
+    deferring: bool,
+    /// Queued Initial packets awaiting `accept_deferred`.
+    deferred: VecDeque<DeferredInitial>,
     /// Cached earliest timeout across active connections.
     next_timeout: Option<Instant>,
     timeout_dirty: bool,
@@ -294,6 +314,9 @@ impl FusedEndpoint {
             local_half_open: 0,
             rx_scratch: Vec::with_capacity(2048),
             accepting: true,
+            serving_pinned: false,
+            deferring: false,
+            deferred: VecDeque::new(),
             next_timeout: None,
             timeout_dirty: false,
             transmit_polls: 0,
@@ -390,6 +413,7 @@ impl FusedEndpoint {
         peer_scid: ConnectionId,
         rscid: Option<ConnectionId>,
         address_validated: bool,
+        already_counted_half_open: bool,
     ) -> ConnHandle {
         let idx = if let Some(idx) = self.free_slots.pop() {
             idx
@@ -466,7 +490,7 @@ impl FusedEndpoint {
         self.slots[idx as usize].live = Some(conn);
         self.active_handles.push(idx);
         self.initial_dcids.insert(pkt_dcid, handle);
-        if !address_validated {
+        if !address_validated && !already_counted_half_open {
             self.inc_half_open();
         }
         self.event_queue.push_back(TransportEvent::NewConnection {
@@ -487,6 +511,15 @@ impl FusedEndpoint {
         let Some(conn) = slot.live.take() else {
             return;
         };
+        let acks = conn.recovery.ack_stats;
+        crate::endpoint::ACK_TOTALS.ack_eliciting_sent.fetch_add(acks.ack_eliciting_sent, Ordering::Relaxed);
+        crate::endpoint::ACK_TOTALS.ack_only_rcvd.fetch_add(acks.ack_only_received, Ordering::Relaxed);
+        crate::endpoint::ACK_TOTALS.excess.fetch_add(acks.ack_frequency_excess, Ordering::Relaxed);
+        if let Some(sink) = &self.ack_sink {
+            sink.ack_eliciting_sent.fetch_add(acks.ack_eliciting_sent, Ordering::Relaxed);
+            sink.ack_only_rcvd.fetch_add(acks.ack_only_received, Ordering::Relaxed);
+            sink.excess.fetch_add(acks.ack_frequency_excess, Ordering::Relaxed);
+        }
         self.initial_dcids.retain(|_, h| *h != handle);
         self.active_handles.retain(|&i| i != handle.index() as u32);
         self.free_slots.push(handle.index() as u32);
@@ -791,7 +824,6 @@ impl FusedEndpoint {
         let mut fin_acked = std::mem::take(&mut self.scratch_fin_acked);
         fin_acked.clear();
 
-        let mut outcome = crate::fused::recovery::AckOutcome::default();
         let cfg_af = self.config.ack_frequency;
         let pkt_thresh = u64::from(self.config.packet_threshold.max(1));
 
@@ -807,7 +839,7 @@ impl FusedEndpoint {
                     .map_or(ack.largest_acked, |l| l.max(ack.largest_acked)),
             );
 
-            outcome = conn.recovery.on_ack_received(
+            let _ = conn.recovery.on_ack_received(
                 lvl,
                 ack,
                 now,
@@ -843,15 +875,6 @@ impl FusedEndpoint {
             }
 
             requeue_lost_packets(conn, lvl, &lost, cfg_af, pkt_thresh);
-        }
-
-        if level == 2 && is_ack_only {
-            if let Some(sink) = self.ack_sink.as_ref() {
-                sink.ack_only_rcvd.fetch_add(1, Ordering::Relaxed);
-                if outcome.ack_frequency_excess {
-                    sink.excess.fetch_add(1, Ordering::Relaxed);
-                }
-            }
         }
 
         for stream_id in fin_acked.drain(..) {
@@ -945,7 +968,6 @@ impl FusedEndpoint {
         let factor = self.config.anti_amplification_factor;
         let cfg_af = self.config.ack_frequency;
         let pkt_thresh = u64::from(self.config.packet_threshold.max(1));
-        let ack_sink = self.ack_sink.clone();
         let conn = self.conn_mut(handle)?;
         if !conn.has_pending_tx() {
             return None;
@@ -1075,11 +1097,6 @@ impl FusedEndpoint {
                     conn.ack_freq_seq = conn.ack_freq_seq.saturating_add(1);
                     conn.recovery.ack_freq_sent_pn = Some(pkt.pn);
                 }
-                if pkt.ack_eliciting {
-                    if let Some(sink) = ack_sink.as_ref() {
-                        sink.ack_eliciting_sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
                 if let Some(evicted) = conn.recovery.on_packet_sent(2, pkt) {
                     requeue_lost_packets(conn, 2, &[evicted], cfg_af, pkt_thresh);
                 }
@@ -1106,21 +1123,153 @@ impl FusedEndpoint {
         })
     }
 
+    /// Sends an Initial packet carrying `CONNECTION_CLOSE(CONNECTION_REFUSED)` when
+    /// rejecting a new connection during soft stop (RFC 9000 §10.2.2).
+    fn send_connection_refused(
+        &mut self,
+        remote: SocketAddr,
+        local_ip: Option<IpAddr>,
+        client_scid: &[u8],
+        client_dcid: &[u8],
+    ) {
+        let suite = Self::initial_suite();
+        let keys = initial_keys_v1(&suite, client_dcid, rq::Side::Server);
+        let mut payload = [0u8; 32];
+        let p_len = encode_frame(
+            &Frame::ConnectionClose(crate::fused::frame::ConnectionCloseFrame {
+                error_code: 0x02, // CONNECTION_REFUSED
+                frame_type: Some(0),
+                reason: &[],
+            }),
+            &mut payload,
+        )
+        .unwrap_or(0);
+        if p_len == 0 {
+            return;
+        }
+        let mut out = [0u8; 256];
+        let pn = 0u64;
+        let pn_len = 1usize;
+        let Ok((hdr_len, pn_off)) = encode_long_header(
+            LongPacketType::Initial,
+            QUIC_VERSION_1,
+            client_scid,
+            client_dcid,
+            &[],
+            pn,
+            pn_len,
+            p_len + AEAD_TAG_LEN,
+            &mut out,
+        ) else {
+            return;
+        };
+        out[hdr_len..hdr_len + p_len].copy_from_slice(&payload[..p_len]);
+        if let Ok(n) = seal_in_place(
+            keys.local.header.as_ref(),
+            keys.local.packet.as_ref(),
+            &mut out,
+            pn_off,
+            pn_len,
+            pn,
+            p_len,
+        ) {
+            self.pending_transmits.push_back(PendingDatagram {
+                destination: remote,
+                src_ip: local_ip,
+                data: out[..n].to_vec(),
+            });
+        }
+    }
+
+    /// Decrypts and processes a single Initial packet for `handle`.
+    fn process_initial_packet(
+        &mut self,
+        handle: ConnHandle,
+        now: Instant,
+        pn_offset: usize,
+        pkt: &mut [u8],
+    ) -> bool {
+        let mut opened = Err(crate::fused::WireError::CryptoFailed);
+        if let Some(conn) = self
+            .slots
+            .get(handle.index())
+            .filter(|s| s.gen == handle.generation())
+            .and_then(|s| s.live.as_ref())
+        {
+            if conn.initial.discarded {
+                return false;
+            }
+            let Some(keys) = conn.initial.keys.as_ref() else {
+                return false;
+            };
+            let largest = conn.initial.rx_acks.largest;
+            opened = open_in_place(
+                keys.remote.header.as_ref(),
+                keys.remote.packet.as_ref(),
+                pkt,
+                pn_offset,
+                largest,
+            );
+        }
+
+        if let Ok(op) = opened {
+            let mut is_new = false;
+            if let Some(conn) = self.conn_mut(handle) {
+                conn.bytes_received = conn.bytes_received.saturating_add(pkt.len() as u64);
+                conn.idle_deadline = conn.idle_timeout.map(|d| now + d);
+                is_new = conn.initial.rx_acks.record(op.pn, now);
+            }
+            if is_new {
+                let p_start = op.header_len;
+                let p_end = p_start + op.payload_len;
+                self.process_frames(handle, 0, &pkt[p_start..p_end], now);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     // --- Helper methods matching QuicEndpoint surface used by QuicListener ---
 
-    /// Deferred initials are not used in Q-2 (`FusedEndpoint` accepts immediately).
+    /// Defers new connection handshakes until [`Self::accept_deferred`] (T560).
+    pub const fn defer_accepts(&mut self) {
+        self.deferring = true;
+    }
+
+    /// Whether a new connection waits for [`Self::accept_deferred`].
     #[must_use]
-    pub const fn has_deferred(&self) -> bool {
-        false
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
     }
 
-    /// Deferred initials are not used in Q-2.
-    pub const fn accept_deferred(&mut self, _now: Instant) -> bool {
-        false
+    /// Accepts the oldest deferred Initial; returns `false` if none waits.
+    ///
+    /// Already-deferred Initials are accepted even after [`Self::stop_accepting`]
+    /// because they arrived before soft stop (T558).
+    pub fn accept_deferred(&mut self, now: Instant) -> bool {
+        let Some(mut d) = self.deferred.pop_front() else {
+            return false;
+        };
+        let handle = self.alloc_connection(
+            now,
+            d.remote,
+            d.local_ip,
+            d.pkt_dcid,
+            d.odcid,
+            d.peer_scid,
+            d.rscid,
+            d.address_validated,
+            d.counted_half_open,
+        );
+        let _ = self.process_initial_packet(handle, now, d.pn_offset, &mut d.packet);
+        true
     }
 
-    /// Soft-stop pinned-peer flag (no-op in Q-2).
-    pub const fn serve_pinned_peer(&mut self, _on: bool) {}
+    /// Whether datagrams from a pinned peer socket bypass [`Self::stop_accepting`] (T567).
+    pub const fn serve_pinned_peer(&mut self, on: bool) {
+        self.serving_pinned = on;
+    }
 
     /// Stops accepting new connections (soft stop).
     pub const fn stop_accepting(&mut self) {
@@ -1432,7 +1581,7 @@ fn encode_short_packet(
         }
     }
 
-    if space.rx_acks.ack_needed {
+    if space.rx_acks.has_pending_ack() {
         if let Some(n) = space.rx_acks.encode(now, 3, true, &mut out[hdr_len + p_len..payload_end]) {
             p_len += n;
             space.rx_acks.on_ack_sent();
@@ -1571,6 +1720,20 @@ fn encode_close_packet(conn: &mut FusedConn, close: &PendingClose, out: &mut [u8
     Some(n)
 }
 
+impl Drop for FusedEndpoint {
+    fn drop(&mut self) {
+        if self.local_half_open > 0 {
+            if let Some(c) = &self.half_open {
+                let n = self.local_half_open;
+                let _ = c.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(n))
+                });
+            }
+            self.local_half_open = 0;
+        }
+    }
+}
+
 impl QuicTransport for FusedEndpoint {
     fn handle_datagram(
         &mut self,
@@ -1614,11 +1777,25 @@ impl QuicTransport for FusedEndpoint {
                             let handle = if let Some(h) = handle {
                                 h
                             } else {
-                                if !self.accepting || total_dgram_len < MIN_INITIAL_DGRAM_LEN {
+                                if total_dgram_len < MIN_INITIAL_DGRAM_LEN {
                                     offset = pkt_end;
                                     continue;
                                 }
-                                if token.is_empty() {
+                                if !self.accepting && !self.serving_pinned {
+                                    self.send_connection_refused(
+                                        remote,
+                                        local_ip,
+                                        scid.as_bytes(),
+                                        dcid.as_bytes(),
+                                    );
+                                    return Ok(DatagramOutcome::Accepted);
+                                }
+                                if self.deferred.iter().any(|d| d.pkt_dcid == dcid) {
+                                    any_accepted = true;
+                                    offset = pkt_end;
+                                    continue;
+                                }
+                                let (odcid, rscid, address_validated) = if token.is_empty() {
                                     let need_retry = self.config.require_retry
                                         || (self.config.retry_threshold > 0
                                             && self.half_open_count() >= self.config.retry_threshold);
@@ -1626,7 +1803,7 @@ impl QuicTransport for FusedEndpoint {
                                         self.send_retry(now, remote, local_ip, scid.as_bytes(), dcid.as_bytes());
                                         return Ok(DatagramOutcome::Accepted);
                                     }
-                                    self.alloc_connection(now, remote, local_ip, dcid, dcid, scid, None, false)
+                                    (dcid, None, false)
                                 } else {
                                     let max_age = RETRY_TOKEN_LIFETIME.as_secs();
                                     let Some((odcid, rscid)) = crate::fused::retry::open_retry_token(
@@ -1643,61 +1820,54 @@ impl QuicTransport for FusedEndpoint {
                                         offset = pkt_end;
                                         continue;
                                     }
-                                    self.alloc_connection(
-                                        now,
+                                    (odcid, Some(rscid), true)
+                                };
+
+                                if self.deferring {
+                                    let counted_half_open = !address_validated;
+                                    if counted_half_open {
+                                        self.inc_half_open();
+                                    }
+                                    self.deferred.push_back(DeferredInitial {
                                         remote,
                                         local_ip,
-                                        dcid,
+                                        pkt_dcid: dcid,
                                         odcid,
-                                        scid,
-                                        Some(rscid),
-                                        true,
-                                    )
+                                        peer_scid: scid,
+                                        rscid,
+                                        address_validated,
+                                        counted_half_open,
+                                        pn_offset,
+                                        packet: self.rx_scratch[offset..pkt_end].to_vec(),
+                                    });
+                                    any_accepted = true;
+                                    offset = pkt_end;
+                                    continue;
                                 }
+
+                                self.alloc_connection(
+                                    now,
+                                    remote,
+                                    local_ip,
+                                    dcid,
+                                    odcid,
+                                    scid,
+                                    rscid,
+                                    address_validated,
+                                    false,
+                                )
                             };
 
-                            let mut opened = Err(crate::fused::WireError::CryptoFailed);
-                            if let Some(conn) = self
-                                .slots
-                                .get(handle.index())
-                                .filter(|s| s.gen == handle.generation())
-                                .and_then(|s| s.live.as_ref())
-                            {
-                                if conn.initial.discarded {
-                                    offset = pkt_end;
-                                    continue;
-                                }
-                                let Some(keys) = conn.initial.keys.as_ref() else {
-                                    offset = pkt_end;
-                                    continue;
-                                };
-                                let largest = conn.initial.rx_acks.largest;
-                                opened = open_in_place(
-                                    keys.remote.header.as_ref(),
-                                    keys.remote.packet.as_ref(),
-                                    &mut self.rx_scratch[offset..pkt_end],
-                                    pn_offset,
-                                    largest,
-                                );
-                            }
-
-                            if let Ok(op) = opened {
+                            let mut rx_buf = std::mem::take(&mut self.rx_scratch);
+                            if self.process_initial_packet(
+                                handle,
+                                now,
+                                pn_offset,
+                                &mut rx_buf[offset..pkt_end],
+                            ) {
                                 any_accepted = true;
-                                let mut is_new = false;
-                                if let Some(conn) = self.conn_mut(handle) {
-                                    conn.bytes_received =
-                                        conn.bytes_received.saturating_add((pkt_end - offset) as u64);
-                                    conn.idle_deadline = conn.idle_timeout.map(|d| now + d);
-                                    is_new = conn.initial.rx_acks.record(op.pn, now);
-                                }
-                                if is_new {
-                                    let p_start = offset + op.header_len;
-                                    let p_end = p_start + op.payload_len;
-                                    let rx_buf = std::mem::take(&mut self.rx_scratch);
-                                    self.process_frames(handle, 0, &rx_buf[p_start..p_end], now);
-                                    self.rx_scratch = rx_buf;
-                                }
                             }
+                            self.rx_scratch = rx_buf;
                         }
                         LongPacketType::Handshake => {
                             let Some(handle) = self.decode_scid(dcid.as_bytes()) else {
@@ -2267,9 +2437,13 @@ mod tests {
         server.handle_timeout(now + Duration::from_secs(10));
         assert_eq!(server.connection_count(), 0);
 
-        // stop_accepting refuses new Initials.
+        // stop_accepting refuses new Initials with CONNECTION_REFUSED when not serving a pinned peer.
+        server.serve_pinned_peer(false);
         server.stop_accepting();
-        assert_eq!(server.handle_datagram(now, client_addr, None, &f4).expect("stop"), DatagramOutcome::Ignored);
+        assert_eq!(server.handle_datagram(now, client_addr, None, &f4).expect("stop"), DatagramOutcome::Accepted);
+        assert_eq!(server.connection_count(), 0);
+        let mut refuse_buf = vec![0u8; 256];
+        assert!(server.poll_transmit(now, &mut refuse_buf).is_some(), "expected CONNECTION_REFUSED transmit");
     }
 
     #[test]
@@ -2839,7 +3013,14 @@ mod tests {
         let stats = server.ack_stats(h).expect("ack_stats must be Some on FusedEndpoint");
         assert_eq!(stats.ack_frequency_threshold, Some(2));
         assert!(stats.ack_eliciting_sent >= 5, "expected >= 5 ack-eliciting packets, got {}", stats.ack_eliciting_sent);
-        assert!(sink.ack_eliciting_sent.load(Ordering::Relaxed) >= 5);
+        assert_eq!(sink.ack_eliciting_sent.load(Ordering::Relaxed), 0, "sink records ended connections only");
+
+        // Close connection and let drain complete; sink receives the rolled-up totals.
+        server.close_connection(h, 0, b"done");
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        now += Duration::from_secs(10);
+        server.handle_timeout(now);
+        assert!(sink.ack_eliciting_sent.load(Ordering::Relaxed) >= stats.ack_eliciting_sent);
     }
 
     #[test]
@@ -2989,5 +3170,71 @@ mod tests {
             ),
         );
         assert_eq!(evicted.map(|p| p.pn), Some(0), "packet at cap must evict pn 0");
+    }
+
+    #[test]
+    fn q5_defer_accepts_and_serve_pinned_peer() {
+        let mut qcfg = QuicConfig::default();
+        qcfg.retry_threshold = 2;
+        let bind = test_bind();
+        let mut server = FusedEndpoint::new(qcfg, bind.clone(), None).expect("server");
+        server.defer_accepts();
+
+        let server_addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        let client_addr1: SocketAddr = "127.0.0.1:56001".parse().unwrap();
+        let client_addr2: SocketAddr = "127.0.0.1:56002".parse().unwrap();
+        let client_addr3: SocketAddr = "127.0.0.1:56003".parse().unwrap();
+        let now = Instant::now();
+
+        let make_initial = || {
+            let (_ep, _h, mut conn) = make_client(server_addr, now);
+            let mut buf = Vec::new();
+            let t = conn.poll_transmit(now, 1, &mut buf).expect("initial");
+            buf.truncate(t.size);
+            buf
+        };
+
+        let init1 = make_initial();
+        let init2 = make_initial();
+        let init3 = make_initial();
+
+        // First two Initials are deferred (not yet accepted into active_handles),
+        // and each increments half_open immediately so the 3rd gets a Retry.
+        let _ = server.handle_datagram(now, client_addr1, None, &init1);
+        assert!(server.has_deferred(), "first Initial must be deferred");
+        assert_eq!(server.active_handles.len(), 0, "deferred Initial must not run handshake yet");
+
+        let _ = server.handle_datagram(now, client_addr2, None, &init2);
+        let _ = server.handle_datagram(now, client_addr3, None, &init3);
+        let mut out = vec![0u8; 2048];
+        let retry_tx = server.poll_transmit(now, &mut out).expect("3rd Initial must trigger Retry");
+        assert_eq!(retry_tx.destination, client_addr3);
+        assert_eq!(out[0] & 0x30, 0x30, "expected Retry long header (0x30)");
+
+        // Soft stop before accept_deferred: already-queued deferred Initials MUST still be accepted,
+        // while a brand-new Initial from an unpinned peer gets CONNECTION_REFUSED.
+        server.stop_accepting();
+        let init_refused = make_initial();
+        let client_addr_refused: SocketAddr = "127.0.0.1:56009".parse().unwrap();
+        let _ = server.handle_datagram(now, client_addr_refused, None, &init_refused);
+        let refuse_tx = server.poll_transmit(now, &mut out).expect("refused Initial must emit CONNECTION_REFUSED");
+        assert_eq!(refuse_tx.destination, client_addr_refused);
+
+        assert!(server.accept_deferred(now), "first deferred Initial must accept after stop");
+        assert!(server.accept_deferred(now), "second deferred Initial must accept after stop");
+        assert!(!server.has_deferred(), "no more deferred Initials");
+        assert_eq!(server.active_handles.len(), 2);
+
+        // Pinned peer bypasses stop_accepting (T567).
+        let mut server2 = FusedEndpoint::new(QuicConfig::default(), bind, None).expect("server2");
+        server2.defer_accepts();
+        server2.stop_accepting();
+        server2.serve_pinned_peer(true);
+        let init4 = make_initial();
+        let client_addr4: SocketAddr = "127.0.0.1:56004".parse().unwrap();
+        let _ = server2.handle_datagram(now, client_addr4, None, &init4);
+        assert!(server2.has_deferred(), "pinned peer Initial must be accepted during soft stop");
+        assert!(server2.accept_deferred(now));
+        assert_eq!(server2.active_handles.len(), 1);
     }
 }

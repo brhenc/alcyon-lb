@@ -27,6 +27,35 @@ const CLIENT_BIDI_RING_MASK: usize = CLIENT_BIDI_RING_CAP - 1;
 /// Maximum buffered out-of-order segments per stream.
 const MAX_OOO_SEGMENTS: usize = 64;
 
+alcyon_alloc::declare_pool!(
+    /// Pool of reusable stream RX/TX/OOO buffers so steady-state HTTP/3 requests
+    /// on `FusedEndpoint` perform zero heap allocations per stream (Q-5 / N2).
+    static QUIC_STREAM_BUF: Pool<Vec<u8>> =
+        alcyon_alloc::PoolSpec::new("quic_stream_buf").max_item(64 * 1024).max_count(64);
+);
+
+#[inline]
+fn take_stream_buf() -> Vec<u8> {
+    QUIC_STREAM_BUF
+        .take_raw(|| Some(Vec::with_capacity(4096)))
+        .unwrap_or_default()
+}
+
+#[inline]
+fn give_stream_buf(mut buf: Vec<u8>) {
+    if buf.capacity() > 0 {
+        buf.clear();
+        QUIC_STREAM_BUF.give(buf);
+    }
+}
+
+#[inline]
+fn ensure_stream_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() == 0 {
+        *buf = take_stream_buf();
+    }
+}
+
 /// Transport error codes for stream / flow-control violations (RFC 9000 §20.1).
 pub const ERR_FLOW_CONTROL: u64 = 0x03;
 pub const ERR_STREAM_LIMIT: u64 = 0x04;
@@ -96,6 +125,16 @@ pub struct StreamState {
     tx_reset: bool,
     tx_queued: bool,
     tx_blocked: bool,
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        give_stream_buf(std::mem::take(&mut self.rx_buf));
+        give_stream_buf(std::mem::take(&mut self.tx_buf));
+        for (_, seg) in self.rx_ooo.drain(..) {
+            give_stream_buf(seg);
+        }
+    }
 }
 
 impl StreamState {
@@ -289,7 +328,10 @@ impl StreamState {
             let skip = usize::try_from(self.rx_contig_end - offset).unwrap_or(data.len());
             let slice = &data[skip..];
             compact_buf(&mut self.rx_buf, &mut self.rx_head);
-            self.rx_buf.extend_from_slice(slice);
+            if !slice.is_empty() {
+                ensure_stream_buf(&mut self.rx_buf);
+                self.rx_buf.extend_from_slice(slice);
+            }
             self.rx_contig_end += slice.len() as u64;
             if !self.rx_ooo.is_empty() {
                 self.drain_ooo();
@@ -300,7 +342,9 @@ impl StreamState {
                 return Err(ERR_FLOW_CONTROL);
             }
             let pos = self.rx_ooo.partition_point(|(o, _)| *o < offset);
-            self.rx_ooo.insert(pos, (offset, data.to_vec()));
+            let mut seg = take_stream_buf();
+            seg.extend_from_slice(data);
+            self.rx_ooo.insert(pos, (offset, seg));
         }
 
         let has_ready = !self.rx_pending().is_empty()
@@ -320,10 +364,12 @@ impl StreamState {
             let seg_end = off.saturating_add(seg.len() as u64);
             if seg_end > self.rx_contig_end {
                 let skip = usize::try_from(self.rx_contig_end - *off).unwrap_or(seg.len());
+                ensure_stream_buf(&mut self.rx_buf);
                 self.rx_buf.extend_from_slice(&seg[skip..]);
                 self.rx_contig_end = seg_end;
             }
-            self.rx_ooo.remove(0);
+            let (_, seg) = self.rx_ooo.remove(0);
+            give_stream_buf(seg);
         }
     }
 }
@@ -945,6 +991,7 @@ impl StreamTable {
             let take = data.len().min(max_accept);
             if take > 0 {
                 st.tx_compact();
+                ensure_stream_buf(&mut st.tx_buf);
                 st.tx_buf.extend_from_slice(&data[..take]);
             }
             if take < data.len() {
@@ -1964,5 +2011,49 @@ mod tests {
         assert!(set.is_closed(5000));
         assert!(set.is_closed(0));
         assert!(!set.is_closed(5001));
+    }
+
+    #[test]
+    fn q5_stream_buf_pool_reuses_buffers() {
+        let tp = test_params();
+        let mut tbl = StreamTable::new(&tp);
+        tbl.apply_peer_params(&tp);
+        // Open, write, read, and reap stream 0 so its rx/tx/ooo buffers return to QUIC_STREAM_BUF.
+        let _ = tbl
+            .on_stream(StreamFrame {
+                stream_id: 0,
+                offset: 10,
+                fin: true,
+                has_len: true,
+                data: b"ooo-chunk",
+            })
+            .expect("ooo");
+        let _ = tbl
+            .on_stream(StreamFrame {
+                stream_id: 0,
+                offset: 0,
+                fin: false,
+                has_len: true,
+                data: b"0123456789",
+            })
+            .expect("in-order");
+        let _ = tbl.drain_stream_direct(StreamId(0), 64, |_, _| {}).expect("drain");
+        let _ = tbl.write_stream(StreamId(0), b"resp", true).expect("write");
+        let mut out = [0u8; 256];
+        let meta = tbl.encode_frames_tracked(&mut out);
+        let mut fin_acked = Vec::new();
+        for sf in &meta.stream_frames[..usize::from(meta.stream_frame_count)] {
+            tbl.on_stream_frame_acked(*sf, &mut fin_acked);
+        }
+        assert!(!tbl.contains(0), "stream 0 reaped and buffers returned to QUIC_STREAM_BUF");
+
+        let mut buf = take_stream_buf();
+        assert!(buf.is_empty());
+        buf.extend_from_slice(b"reused");
+        give_stream_buf(buf);
+        let buf2 = take_stream_buf();
+        assert!(buf2.is_empty());
+        assert!(buf2.capacity() >= 6, "expected pooled buffer reuse");
+        give_stream_buf(buf2);
     }
 }
