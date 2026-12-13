@@ -1,8 +1,8 @@
 use std::{
     cmp,
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     mem,
-    ops::{Bound, Index, IndexMut, Range},
+    ops::{Bound, Index, IndexMut, Range, RangeBounds},
 };
 
 use rand::{Rng, RngExt};
@@ -37,9 +37,9 @@ pub(super) struct PacketSpace {
     pub(super) largest_ack_eliciting_sent: u64,
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
-    /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
-    pub(super) sent_packets: BTreeMap<u64, SentPacket>,
+    /// Transmitted but not acked, ordered by packet number, so that ACK and loss detection can
+    /// query by range
+    pub(super) sent_packets: SentPackets,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
     /// Recent ECN counters sent by the peer in ACK frames
@@ -84,7 +84,7 @@ impl PacketSpace {
             largest_acked_packet_sent: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: BTreeMap::new(),
+            sent_packets: SentPackets::default(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
 
@@ -275,6 +275,136 @@ impl Index<SpaceId> for [PacketSpace; 3] {
 impl IndexMut<SpaceId> for [PacketSpace; 3] {
     fn index_mut(&mut self, space: SpaceId) -> &mut PacketSpace {
         &mut self.as_mut()[space as usize]
+    }
+}
+
+/// The packets of a space that were sent and are not yet acknowledged, lost or forgotten, by
+/// packet number
+///
+/// Packet numbers are sent in increasing order, so the packets are kept in a deque in that order:
+/// sending appends, and the common acknowledgement (the oldest packets, in order) pops from the
+/// front. A packet taken from the middle leaves an empty slot, dropped once it reaches either end
+/// or once the empty slots outnumber the packets, so memory stays bounded by the number of
+/// packets tracked, as it was with the `BTreeMap` this replaces.
+#[derive(Debug, Default)]
+pub(super) struct SentPackets {
+    slots: VecDeque<(u64, Option<SentPacket>)>,
+    /// Number of `Some` slots
+    len: usize,
+}
+
+impl SentPackets {
+    /// Empty slots kept before the deque is compacted, whatever the number of packets
+    const MAX_HOLES: usize = 16;
+
+    pub(super) fn insert(&mut self, number: u64, packet: SentPacket) {
+        debug_assert!(self.slots.back().is_none_or(|&(last, _)| last < number));
+        self.slots.push_back((number, Some(packet)));
+        self.len += 1;
+    }
+
+    /// Index of the first slot numbered `number` or above
+    fn lower_bound(&self, number: u64) -> usize {
+        let (Some(&(first, _)), Some(&(last, _))) = (self.slots.front(), self.slots.back()) else {
+            return 0;
+        };
+        if number <= first {
+            return 0;
+        }
+        if number > last {
+            return self.slots.len();
+        }
+        // Dense case: no number skipped since the first slot
+        if let Some(&(n, _)) = self.slots.get((number - first) as usize) {
+            if n == number {
+                return (number - first) as usize;
+            }
+        }
+        self.slots.partition_point(|&(n, _)| n < number)
+    }
+
+    fn find(&self, number: u64) -> Option<usize> {
+        let i = self.lower_bound(number);
+        match self.slots.get(i) {
+            Some(&(n, Some(_))) if n == number => Some(i),
+            _ => None,
+        }
+    }
+
+    pub(super) fn get(&self, number: &u64) -> Option<&SentPacket> {
+        self.find(*number).and_then(|i| self.slots[i].1.as_ref())
+    }
+
+    pub(super) fn remove(&mut self, number: &u64) -> Option<SentPacket> {
+        let i = self.find(*number)?;
+        let packet = self.slots[i].1.take();
+        self.len -= 1;
+        while let Some((_, None)) = self.slots.front() {
+            self.slots.pop_front();
+        }
+        while let Some((_, None)) = self.slots.back() {
+            self.slots.pop_back();
+        }
+        let holes = self.slots.len() - self.len;
+        if holes > Self::MAX_HOLES && holes > self.len {
+            self.slots.retain(|(_, p)| p.is_some());
+        }
+        packet
+    }
+
+    /// The packets numbered in `range`, in order
+    pub(super) fn range(
+        &self,
+        range: impl RangeBounds<u64>,
+    ) -> impl Iterator<Item = (&u64, &SentPacket)> {
+        let start = match range.start_bound() {
+            Bound::Included(&n) => self.lower_bound(n),
+            Bound::Excluded(&n) => match n.checked_add(1) {
+                Some(n) => self.lower_bound(n),
+                None => self.slots.len(),
+            },
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&n) => match n.checked_add(1) {
+                Some(n) => self.lower_bound(n),
+                None => self.slots.len(),
+            },
+            Bound::Excluded(&n) => self.lower_bound(n),
+            Bound::Unbounded => self.slots.len(),
+        };
+        self.slots
+            .range(start..end.max(start))
+            .filter_map(|(n, p)| Some((n, p.as_ref()?)))
+    }
+
+    /// The number of the first packet numbered `number` or above, if any
+    pub(super) fn first_from(&self, number: u64) -> Option<u64> {
+        self.range(number..).next().map(|(&n, _)| n)
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &SentPacket> {
+        self.slots.iter().filter_map(|(_, p)| p.as_ref())
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> {
+        self.slots.iter_mut().filter_map(|(_, p)| p.as_mut())
+    }
+
+    pub(super) fn into_values(self) -> impl Iterator<Item = SentPacket> {
+        self.slots.into_iter().filter_map(|(_, p)| p)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Index<&u64> for SentPackets {
+    type Output = SentPacket;
+    fn index(&self, number: &u64) -> &SentPacket {
+        self.get(number).expect("no such sent packet")
     }
 }
 

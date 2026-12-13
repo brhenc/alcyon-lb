@@ -1518,18 +1518,30 @@ impl Connection {
             }
         };
 
-        // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+        // The common ACK has one range: its packets are walked in `sent_packets` directly. With
+        // more ranges, avoid DoS from unreasonably huge ack ranges by filtering out just the new
+        // acks first.
+        let single = ack.single_range();
         let mut newly_acked = ArrayRangeSet::new();
-        for range in ack.iter() {
-            self.packet_number_filter.check_ack(space, range.clone())?;
-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
-                newly_acked.insert_one(pn);
+        match &single {
+            Some(range) => {
+                self.packet_number_filter.check_ack(space, range.clone())?;
+            }
+            None => {
+                for range in ack.iter() {
+                    self.packet_number_filter.check_ack(space, range.clone())?;
+                    for (&pn, _) in self.spaces[space].sent_packets.range(range) {
+                        newly_acked.insert_one(pn);
+                    }
+                }
+                if newly_acked.is_empty() {
+                    return Ok(());
+                }
             }
         }
-
-        if newly_acked.is_empty() {
-            return Ok(());
-        }
+        let mut elts = newly_acked.elts();
+        let mut next_single = single.as_ref().map(|range| *range.start());
+        let mut newly_acked_len = 0u64;
 
         let mut ack_eliciting_acked = false;
         // For `judge`: new ack-eliciting packets, the time the first was sent, whether one was
@@ -1537,7 +1549,24 @@ impl Connection {
         // above and below the previous largest
         let (mut eliciting, mut first_sent, mut explained) = (0u64, None, false);
         let (mut new_above, mut new_below) = (0usize, false);
-        for packet in newly_acked.elts() {
+        loop {
+            let packet = match (&single, next_single) {
+                (Some(range), Some(from)) => {
+                    match self.spaces[space].sent_packets.first_from(from) {
+                        Some(pn) if pn <= *range.end() => {
+                            next_single = pn.checked_add(1);
+                            pn
+                        }
+                        _ => break,
+                    }
+                }
+                (Some(_), None) => break,
+                (None, _) => match elts.next() {
+                    Some(pn) => pn,
+                    None => break,
+                },
+            };
+            newly_acked_len += 1;
             if let Some((frame_pn, prev, _)) = judge {
                 match packet > prev {
                     true => new_above += 1,
@@ -1579,6 +1608,9 @@ impl Connection {
 
                 self.on_packet_acked(now, info);
             }
+        }
+        if newly_acked_len == 0 {
+            return Ok(());
         }
 
         if let Some((_, _, above)) = judge {
@@ -1636,7 +1668,7 @@ impl Connection {
                 // reordering.
                 if new_largest {
                     let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
+                    self.process_ecn(now, space, newly_acked_len, ecn, sent);
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.

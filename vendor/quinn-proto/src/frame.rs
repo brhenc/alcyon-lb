@@ -378,6 +378,16 @@ impl<'a> IntoIterator for &'a Ack {
 }
 
 impl Ack {
+    /// The acknowledged range, if the frame acknowledges only one
+    pub(crate) fn single_range(&self) -> Option<RangeInclusive<u64>> {
+        let mut iter = self.iter();
+        let range = iter.next()?;
+        match iter.data.has_remaining() {
+            true => None,
+            false => Some(range),
+        }
+    }
+
     pub fn encode<W: BufMut>(
         delay: u64,
         ranges: &ArrayRangeSet,

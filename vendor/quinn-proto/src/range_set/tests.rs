@@ -191,6 +191,26 @@ macro_rules! common_set_tests {
 common_set_tests!(range_set, RangeSet);
 common_set_tests!(array_range_set, ArrayRangeSet);
 
+#[test]
+fn array_range_set_appends_at_the_end_without_a_search() {
+    // (range inserted, ranges after it, inserted by the contiguous-append path)
+    let rows: [(Range<u64>, &[Range<u64>], bool); 6] = [
+        (0..1, &[0..1], true),             // empty set
+        (1..3, &[0..3], true),             // starts at the end: extends the last range
+        (5..6, &[0..3, 5..6], true),       // starts past the end: a new last range
+        (6..6, &[0..3, 5..6], false),      // empty range: ignored
+        (4..5, &[0..3, 4..6], false),      // before the end: the general path
+        (5..8, &[0..3, 4..8], false),      // overlaps the last range: the general path
+    ];
+    let mut set = ArrayRangeSet::new();
+    for (range, expected, fast) in rows {
+        let before = super::array_range_set::contiguous_appends();
+        set.insert(range.clone());
+        assert_eq!(set.iter().collect::<Vec<_>>(), expected, "after {range:?}");
+        assert_eq!(super::array_range_set::contiguous_appends() - before, fast as u64, "{range:?}");
+    }
+}
+
 /// A very simple reference implementation of a RangeSet
 struct RefRangeSet {
     data: Vec<bool>,
