@@ -81,7 +81,9 @@ fn spawn_alcyon_with_backend(backend: SocketAddr) -> Alcyon {
         cfg,
         "global\n    nbthread 1\n    hard-stop-after 300ms\n    tune.alcyon.quic-transport fused\n\
          defaults\n    mode http\n    timeout client 10s\n    timeout server 10s\n    timeout connect 2s\n\
-         frontend f\n    bind {tcp}\n    bind quic4@{quic} ssl crt {crt} alpn h3\n    default_backend be\n\
+         frontend f\n    bind {tcp}\n    bind quic4@{quic} ssl crt {crt} alpn h3\n    \
+         http-request return status 200 content-type text/plain string \"LOCAL\" if {{ path /local }}\n    \
+         default_backend be\n\
          backend be\n    server s1 {backend}\n"
     )
     .expect("write cfg");
@@ -443,12 +445,17 @@ fn fused_h3_get_and_post_end_to_end() {
     assert!(hdrs1, "expected H3 HEADERS frame on POST");
     assert_eq!(body1, b"POST:/submit:fused-quic-post-payload-12345");
 
-    // 3. Peer-initiated RFC 9001 §6 1-RTT key update mid-connection
+    // 3. Peer-initiated RFC 9001 §6 1-RTT key update mid-connection + local reply (synchronous child release)
     client.conn.force_key_update();
     let s2 = client.open_request("GET", "/after-key-update", None);
     let (hdrs2, body2) = client.wait_response(s2, Duration::from_secs(5));
     assert!(hdrs2, "expected H3 HEADERS frame after key update");
     assert_eq!(String::from_utf8_lossy(&body2), "OK:/after-key-update");
+
+    let s3 = client.open_request("GET", "/local", None);
+    let (hdrs3, body3) = client.wait_response(s3, Duration::from_secs(5));
+    assert!(hdrs3, "expected H3 HEADERS frame on local return");
+    assert_eq!(String::from_utf8_lossy(&body3), "LOCAL");
 
     drop(alcyon);
     stop.store(true, Ordering::Relaxed);
@@ -504,8 +511,12 @@ fn fused_h3_reset_stream_and_stop_sending_keep_connection_alive() {
     client.step();
     let _ = client.conn.send_stream(doomed).reset(VarInt::from_u32(0x010c)); // H3_REQUEST_CANCELLED
     let _ = client.conn.recv_stream(doomed).stop(VarInt::from_u32(0x010c));
+    // Also open a second stream and immediately reset it so owner_recv observes StreamReset directly.
+    let doomed2 = client.conn.streams().open(Dir::Bi).expect("open doomed2");
+    let _ = client.conn.send_stream(doomed2).reset(VarInt::from_u32(0x010c));
     for _ in 0..10 {
         client.step();
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     // Subsequent request on the same connection must still succeed.

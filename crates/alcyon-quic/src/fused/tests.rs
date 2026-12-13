@@ -27,7 +27,7 @@ fn hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn initial_suite() -> rq::Suite {
+pub(crate) fn initial_suite() -> rq::Suite {
     rq::Suite::try_from(provider::quic_initial_suite(provider::active())).expect("initial suite")
 }
 
@@ -880,4 +880,245 @@ fn frame_iter_multi_frame_and_unknown_type() {
     let mut iter = FrameIter::new(&unknown);
     assert_eq!(iter.next(), Some(Err(WireError::FrameEncodingError)));
     assert_eq!(iter.next(), None);
+}
+
+#[test]
+fn wire_error_codes_and_blocked_retire_frames() {
+    assert_eq!(WireError::FrameEncodingError.transport_error_code(), Some(0x07));
+    assert_eq!(WireError::ProtocolViolation.transport_error_code(), Some(0x0a));
+    assert_eq!(WireError::ReservedBitsNonZero.transport_error_code(), Some(0x0a));
+    assert_eq!(WireError::Truncated.transport_error_code(), None);
+
+    // FrameIter::remaining + DataBlocked, StreamDataBlocked, StreamsBlocked, RetireConnectionId
+    for f in [
+        Frame::DataBlocked(4096),
+        Frame::StreamDataBlocked { stream_id: 4, limit: 8192 },
+        Frame::StreamsBlocked { bidi: true, limit: 10 },
+        Frame::StreamsBlocked { bidi: false, limit: 5 },
+        Frame::RetireConnectionId(3),
+    ] {
+        let mut buf = [0u8; 64];
+        let n = frame::encode_frame(&f, &mut buf).expect("encode");
+        let mut iter = FrameIter::new(&buf[..n]);
+        assert_eq!(iter.remaining().len(), n);
+        assert_eq!(iter.next(), Some(Ok(f)));
+        assert!(iter.remaining().is_empty());
+    }
+
+    // StreamsBlocked limit > MAX_STREAMS_LIMIT -> FrameEncodingError
+    let mut bad_sb = [0u8; 16];
+    bad_sb[0] = 0x16;
+    let vn = varint::encode(frame::MAX_STREAMS_LIMIT + 1, &mut bad_sb[1..]).expect("vi");
+    assert_eq!(FrameIter::new(&bad_sb[..1 + vn]).next(), Some(Err(WireError::FrameEncodingError)));
+
+    let mut out = [0u8; 64];
+    // encode_frame(&Frame::Ack) with first_ack_range > largest_acked -> FrameEncodingError
+    assert_eq!(
+        frame::encode_frame(
+            &Frame::Ack(frame::AckFrame {
+                largest_acked: 5,
+                ack_delay: 0,
+                first_ack_range: 10,
+                range_count: 0,
+                ranges_bytes: &[],
+                ecn: None,
+            }),
+            &mut out,
+        ),
+        Err(WireError::FrameEncodingError)
+    );
+    // encode_ack with invalid first_ack_range > largest_acked or gap underflow -> FrameEncodingError
+    assert_eq!(
+        frame::encode_ack(5, 0, 10, &[], None, &mut out),
+        Err(WireError::FrameEncodingError)
+    );
+    assert_eq!(
+        frame::encode_ack(5, 0, 1, &[(10, 0)], None, &mut out),
+        Err(WireError::FrameEncodingError)
+    );
+    // encode_frame MaxStreams > MAX_STREAMS_LIMIT -> FrameEncodingError
+    assert_eq!(
+        frame::encode_frame(&Frame::MaxStreams { bidi: true, max_streams: frame::MAX_STREAMS_LIMIT + 1 }, &mut out),
+        Err(WireError::FrameEncodingError)
+    );
+    // encode_frame NewConnectionId with retire_prior_to > sequence or empty cid -> FrameEncodingError
+    assert_eq!(
+        frame::encode_frame(
+            &Frame::NewConnectionId { sequence: 1, retire_prior_to: 2, cid: b"abcd", reset_token: [0; 16] },
+            &mut out
+        ),
+        Err(WireError::FrameEncodingError)
+    );
+    assert_eq!(
+        frame::encode_frame(
+            &Frame::NewConnectionId { sequence: 1, retire_prior_to: 0, cid: &[], reset_token: [0; 16] },
+            &mut out
+        ),
+        Err(WireError::FrameEncodingError)
+    );
+}
+
+#[test]
+fn header_and_protect_error_branches() {
+    // parse_header error cases: short CID > 20, truncated short, long CID > 20, invalid pn_len, short buf
+    let long_cid = [0u8; 21];
+    assert_eq!(header::parse_header(&[0x40; 32], 21), Err(WireError::InvalidCidLen));
+    assert_eq!(header::parse_header(&[0x40, 1, 2], 8), Err(WireError::Truncated));
+
+    let mut out = [0u8; 16];
+    assert_eq!(
+        header::encode_long_header(LongPacketType::Retry, QUIC_VERSION_1, b"a", b"b", &[], 0, 1, 16, &mut out),
+        Err(WireError::ProtocolViolation)
+    );
+    assert_eq!(
+        header::encode_long_header(LongPacketType::Initial, QUIC_VERSION_1, b"a", b"b", &[], 0, 0, 16, &mut out),
+        Err(WireError::InvalidPacketNumberLen)
+    );
+    assert_eq!(
+        header::encode_long_header(LongPacketType::Initial, QUIC_VERSION_1, &long_cid, b"b", &[], 0, 1, 16, &mut out),
+        Err(WireError::InvalidCidLen)
+    );
+    assert_eq!(
+        header::encode_long_header(LongPacketType::Handshake, QUIC_VERSION_1, b"a", b"b", b"tok", 0, 1, 16, &mut out),
+        Err(WireError::ProtocolViolation)
+    );
+    assert_eq!(
+        header::encode_long_header(LongPacketType::Initial, QUIC_VERSION_1, b"a", b"b", &[], 0, 1, 1usize << 62, &mut out),
+        Err(WireError::VarIntOverflow)
+    );
+    assert_eq!(
+        header::encode_long_header(LongPacketType::Initial, QUIC_VERSION_1, b"12345678", b"12345678", &[], 0, 4, 100, &mut out[..10]),
+        Err(WireError::BufferTooShort)
+    );
+    assert_eq!(header::encode_short_header(false, false, b"a", 0, 5, &mut out), Err(WireError::InvalidPacketNumberLen));
+    assert_eq!(header::encode_short_header(false, false, &long_cid, 0, 1, &mut out), Err(WireError::InvalidCidLen));
+    assert_eq!(header::encode_short_header(false, false, b"12345678", 0, 4, &mut out[..4]), Err(WireError::BufferTooShort));
+    assert_eq!(header::encode_retry_without_tag(QUIC_VERSION_1, &long_cid, b"b", b"tok", &mut out), Err(WireError::InvalidCidLen));
+    assert_eq!(header::encode_retry_without_tag(QUIC_VERSION_1, b"12345678", b"12345678", b"token1234", &mut out[..8]), Err(WireError::BufferTooShort));
+    // parse_header long header with SCID > 20 -> InvalidCidLen, and truncated payload -> Truncated
+    let mut bad_scid = vec![0xc0, 0, 0, 0, 1, 1, 0xaa, 21];
+    bad_scid.extend_from_slice(&[0u8; 32]);
+    assert_eq!(header::parse_header(&bad_scid, 8), Err(WireError::InvalidCidLen));
+    let trunc_long = [0xc0, 0, 0, 0, 1, 1, 0xaa, 1, 0xbb, 0, 0x20, 0, 0];
+    assert_eq!(header::parse_header(&trunc_long, 8), Err(WireError::Truncated));
+    // Retry packet whose total length is >= 16 and >= pos, but tag_start < pos.
+    let mut trunc_retry = [0u8; 24];
+    trunc_retry[0] = 0xf0;
+    trunc_retry[1..5].copy_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    trunc_retry[5] = 8; // dcid len
+    trunc_retry[14] = 8; // scid len (pos = 23 <= 24, tag_start = 8 < 23)
+    assert_eq!(header::parse_header(&trunc_retry, 8), Err(WireError::Truncated));
+    // encode_long_header with payload_len + pn_len > MAX_VARINT -> VarIntOverflow
+    assert_eq!(
+        header::encode_long_header(LongPacketType::Initial, QUIC_VERSION_1, b"a", b"b", &[], 0, 1, usize::MAX - 1, &mut out),
+        Err(WireError::VarIntOverflow)
+    );
+
+    // encode_pn / decode_pn wrap-around (+ pn_win)
+    assert_eq!(protect::decode_pn(Some(0x01fe), 0x01, 1), 0x0201);
+
+    // protect error paths
+    let suite = initial_suite();
+    let keys = protect::initial_keys_v1(&suite, b"12345678", rq::Side::Server);
+    let mut pkt = [0u8; 64];
+    assert_eq!(protect::remove_header_protection(keys.remote.header.as_ref(), &mut pkt, 0), Err(WireError::Truncated));
+    assert_eq!(protect::remove_header_protection(keys.remote.header.as_ref(), &mut pkt[..10], 5), Err(WireError::Truncated));
+    assert_eq!(protect::apply_header_protection(keys.local.header.as_ref(), &mut pkt, 5, 0), Err(WireError::InvalidPacketNumberLen));
+    assert_eq!(protect::apply_header_protection(keys.local.header.as_ref(), &mut pkt, 0, 1), Err(WireError::Truncated));
+    assert_eq!(protect::apply_header_protection(keys.local.header.as_ref(), &mut pkt[..10], 5, 1), Err(WireError::Truncated));
+    assert_eq!(protect::seal_in_place(keys.local.header.as_ref(), keys.local.packet.as_ref(), &mut pkt, 5, 0, 0, 8), Err(WireError::InvalidPacketNumberLen));
+    assert_eq!(protect::seal_in_place(keys.local.header.as_ref(), keys.local.packet.as_ref(), &mut pkt[..10], 5, 1, 0, 8), Err(WireError::BufferTooShort));
+    assert_eq!(protect::seal_in_place(keys.local.header.as_ref(), keys.local.packet.as_ref(), &mut pkt[..22], 5, 1, 0, 1), Err(WireError::BufferTooShort));
+
+    // decrypt_after_hp truncated, bad tag -> CryptoFailed, reserved bits -> ReservedBitsNonZero
+    assert_eq!(protect::decrypt_after_hp(keys.remote.packet.as_ref(), &mut pkt[..10], 5, 1, None), Err(WireError::Truncated));
+    pkt[0] = 0x40;
+    assert_eq!(protect::decrypt_after_hp(keys.remote.packet.as_ref(), &mut pkt[..30], 5, 1, None), Err(WireError::CryptoFailed));
+
+    // Reserved bits non-zero on a valid sealed packet triggers ReservedBitsNonZero in both open_in_place and decrypt_after_hp
+    let mut rpkt = [0u8; 64];
+    rpkt[0] = 0x40 | 0x18; // short header with reserved bits set
+    rpkt[1..9].copy_from_slice(b"12345678");
+    rpkt[9] = 1; // pn=1
+    rpkt[10..18].copy_from_slice(b"12345678");
+    let (hdr, rest) = rpkt.split_at_mut(10);
+    let tag = keys.remote.packet.encrypt_in_place(1, hdr, &mut rest[..8], None).expect("enc");
+    rest[8..24].copy_from_slice(tag.as_ref());
+    let mut rpkt2 = rpkt;
+    assert_eq!(
+        protect::decrypt_after_hp(keys.remote.packet.as_ref(), &mut rpkt2[..34], 9, 1, None),
+        Err(WireError::ReservedBitsNonZero)
+    );
+    protect::apply_header_protection(keys.remote.header.as_ref(), &mut rpkt[..34], 9, 1).expect("hp");
+    assert_eq!(
+        protect::open_in_place(keys.remote.header.as_ref(), keys.remote.packet.as_ref(), &mut rpkt[..34], 9, None),
+        Err(WireError::ReservedBitsNonZero)
+    );
+    // seal_in_place with total_len < min_sample_end (pn_offset + 4 + 16 = 29, total = 9+1+1+16 = 27 < 29)
+    let mut short_sample = [0u8; 32];
+    assert_eq!(
+        protect::seal_in_place(keys.local.header.as_ref(), keys.local.packet.as_ref(), &mut short_sample, 9, 1, 0, 1),
+        Err(WireError::BufferTooShort)
+    );
+
+    // retry_integrity_tag_v1 errors: cid > 20, pseudo > 2048
+    assert_eq!(protect::retry_integrity_tag_v1(&suite, &long_cid, b"hdr"), Err(WireError::InvalidCidLen));
+    let huge = vec![0u8; 2050];
+    assert_eq!(protect::retry_integrity_tag_v1(&suite, b"1234", &huge), Err(WireError::BufferTooShort));
+}
+
+#[test]
+fn params_custom_values_and_validation_errors() {
+    use crate::fused::params::{ParamError, TransportParams};
+
+    // Custom non-default ack_delay_exponent, max_ack_delay_ms, active_connection_id_limit
+    let mut tp = TransportParams::default();
+    tp.ack_delay_exponent = 5;
+    tp.max_ack_delay_ms = 40;
+    tp.active_connection_id_limit = 4;
+    let enc = tp.encode();
+    let dec = TransportParams::decode_client(&enc).expect("decode custom");
+    assert_eq!(dec.ack_delay_exponent, 5);
+    assert_eq!(dec.max_ack_delay_ms, 40);
+    assert_eq!(dec.active_connection_id_limit, 4);
+
+    let enc_param = |id: u64, val: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 8];
+        let n1 = varint::encode(id, &mut tmp).expect("id");
+        out.extend_from_slice(&tmp[..n1]);
+        let n2 = varint::encode(val.len() as u64, &mut tmp).expect("len");
+        out.extend_from_slice(&tmp[..n2]);
+        out.extend_from_slice(val);
+        out
+    };
+    let enc_vi = |v: u64| -> Vec<u8> {
+        let mut tmp = [0u8; 8];
+        let n = varint::encode(v, &mut tmp).expect("vi");
+        tmp[..n].to_vec()
+    };
+
+    // Truncated parameter value
+    assert_eq!(TransportParams::decode_client(&[0x01, 0x05, 0x00]), Err(ParamError::Truncated));
+    // Duplicate parameter
+    let mut dup = enc_param(0x01, &enc_vi(1000));
+    dup.extend_from_slice(&enc_param(0x01, &enc_vi(1000)));
+    assert_eq!(TransportParams::decode_client(&dup), Err(ParamError::Duplicate(0x01)));
+    // max_udp_payload_size < 1200
+    assert_eq!(TransportParams::decode_client(&enc_param(0x03, &enc_vi(1199))), Err(ParamError::InvalidValue(0x03)));
+    // max_streams_bidi / uni > 2^60
+    assert_eq!(TransportParams::decode_client(&enc_param(0x08, &enc_vi((1 << 60) + 1))), Err(ParamError::InvalidValue(0x08)));
+    assert_eq!(TransportParams::decode_client(&enc_param(0x09, &enc_vi((1 << 60) + 1))), Err(ParamError::InvalidValue(0x09)));
+    // ack_delay_exponent > 20
+    assert_eq!(TransportParams::decode_client(&enc_param(0x0a, &enc_vi(21))), Err(ParamError::InvalidValue(0x0a)));
+    // max_ack_delay > 16383
+    assert_eq!(TransportParams::decode_client(&enc_param(0x0b, &enc_vi(16384))), Err(ParamError::InvalidValue(0x0b)));
+    // disable_active_migration with non-empty value
+    assert_eq!(TransportParams::decode_client(&enc_param(0x0c, &[0x00])), Err(ParamError::InvalidValue(0x0c)));
+    // active_connection_id_limit < 2
+    assert_eq!(TransportParams::decode_client(&enc_param(0x0e, &enc_vi(1))), Err(ParamError::InvalidValue(0x0e)));
+    // initial_source_connection_id > 20 bytes
+    assert_eq!(TransportParams::decode_client(&enc_param(0x0f, &[0u8; 21])), Err(ParamError::InvalidValue(0x0f)));
+    // Trailing garbage inside varint value -> InvalidValue
+    assert_eq!(TransportParams::decode_client(&enc_param(0x01, &[0x01, 0x02])), Err(ParamError::InvalidValue(0x01)));
 }

@@ -1065,4 +1065,220 @@ mod tests {
         // Slot should be reaped now.
         assert!(tbl.client_bidi[0].is_none());
     }
+
+    #[test]
+    fn stream_rx_errors_ooo_and_reset_paths() {
+        let mut tp = test_params();
+        tp.initial_max_data = 40;
+        tp.initial_max_stream_data_bidi_remote = 20;
+        tp.initial_max_stream_data_uni = 20;
+        tp.initial_max_streams_bidi = 2;
+        tp.initial_max_streams_uni = 1;
+        let mut tbl = StreamTable::new(&tp);
+        tbl.apply_peer_params(&tp);
+
+        // Server-initiated uni/bidi on client STREAM or RESET_STREAM -> ERR_STREAM_STATE
+        assert_eq!(
+            tbl.on_stream(StreamFrame { stream_id: 3, offset: 0, fin: false, has_len: true, data: b"x" }).err(),
+            Some(ERR_STREAM_STATE)
+        );
+        assert_eq!(
+            tbl.on_stream(StreamFrame { stream_id: 1, offset: 0, fin: false, has_len: true, data: b"x" }).err(),
+            Some(ERR_STREAM_STATE)
+        );
+        assert_eq!(tbl.on_reset_stream(3, 1, 0).err(), Some(ERR_STREAM_STATE));
+        assert_eq!(tbl.on_stop_sending(2, 1).err(), Some(ERR_STREAM_STATE));
+
+        // Exceed client bidi / uni stream limits -> ERR_STREAM_LIMIT
+        assert_eq!(
+            tbl.on_stream(StreamFrame { stream_id: 8, offset: 0, fin: false, has_len: true, data: b"x" }).err(),
+            Some(ERR_STREAM_LIMIT)
+        );
+        assert_eq!(
+            tbl.on_stream(StreamFrame { stream_id: 6, offset: 0, fin: false, has_len: true, data: b"x" }).err(),
+            Some(ERR_STREAM_LIMIT)
+        );
+
+        // Stream 0: flow control exceeded (> 20) -> ERR_FLOW_CONTROL
+        assert_eq!(
+            tbl.on_stream(StreamFrame { stream_id: 0, offset: 0, fin: false, has_len: true, data: &[b'a'; 21] }).err(),
+            Some(ERR_FLOW_CONTROL)
+        );
+        // Valid 5 bytes, then FIN at 3 (< highest 5) -> ERR_FINAL_SIZE
+        let _ = tbl.on_stream(StreamFrame { stream_id: 0, offset: 0, fin: false, has_len: true, data: b"12345" }).expect("ok");
+        assert_eq!(
+            tbl.on_stream(StreamFrame { stream_id: 0, offset: 0, fin: true, has_len: true, data: b"123" }).err(),
+            Some(ERR_FINAL_SIZE)
+        );
+        // Drain 5 bytes, then duplicate FIN at exact offset 5 -> notifies readable
+        let _ = tbl.drain_stream_direct(StreamId(0), 16, |_, _| {}).expect("drain");
+        let r_fin = tbl.on_stream(StreamFrame { stream_id: 0, offset: 5, fin: true, has_len: true, data: &[] }).expect("fin");
+        assert_eq!(r_fin.readable, Some(StreamId(0)));
+        // Conflicting FIN / data past FIN -> ERR_FINAL_SIZE
+        assert_eq!(
+            tbl.on_stream(StreamFrame { stream_id: 0, offset: 5, fin: true, has_len: true, data: b"x" }).err(),
+            Some(ERR_FINAL_SIZE)
+        );
+        // RESET_STREAM with mismatched final_size != known fin -> ERR_FINAL_SIZE
+        assert_eq!(tbl.on_reset_stream(0, 9, 6).err(), Some(ERR_FINAL_SIZE));
+
+        // Stream 4: OOO gap stop + >MAX_OOO_SEGMENTS -> ERR_FLOW_CONTROL
+        let _ = tbl.on_stream(StreamFrame { stream_id: 4, offset: 10, fin: false, has_len: true, data: b"z" }).expect("ooo");
+        let _ = tbl.on_stream(StreamFrame { stream_id: 4, offset: 0, fin: false, has_len: true, data: b"a" }).expect("in-order");
+        for i in 0..MAX_OOO_SEGMENTS {
+            let res = tbl.on_stream(StreamFrame { stream_id: 4, offset: 2 + (i % 5) as u64, fin: false, has_len: true, data: b"x" });
+            if i == MAX_OOO_SEGMENTS - 1 {
+                assert_eq!(res.err(), Some(ERR_FLOW_CONTROL));
+            }
+        }
+        // RESET_STREAM with final_size < highest -> ERR_FINAL_SIZE
+        assert_eq!(tbl.on_reset_stream(4, 1, 2).err(), Some(ERR_FINAL_SIZE));
+        // Valid RESET_STREAM on stream 4, then subsequent STREAM frame is ignored, drain returns StreamReset
+        let _ = tbl.on_reset_stream(4, 0x42, 11).expect("reset");
+        let ign = tbl.on_stream(StreamFrame { stream_id: 4, offset: 0, fin: false, has_len: true, data: b"y" }).expect("ignored");
+        assert_eq!(ign.readable, None);
+        assert_eq!(tbl.drain_stream_direct(StreamId(4), 16, |_, _| {}), Err(QuicError::StreamReset(0x42)));
+
+        // Brand-new client uni stream 2 opened directly via RESET_STREAM, plus conn flow-control overflow
+        let r_uni = tbl.on_reset_stream(2, 7, 10).expect("reset uni");
+        assert_eq!(r_uni.opened, Some((StreamId(2), StreamDirection::Unidirectional)));
+        // Connection rx_max_data is 40; stream 0 used 5, stream 4 used 11, stream 2 used 10 (total 26).
+        // Another reset pushing past 40 fails with ERR_FLOW_CONTROL.
+        assert_eq!(tbl.on_reset_stream(2, 7, 30).err(), Some(ERR_FLOW_CONTROL));
+        // Brand-new client bidi stream opened directly via RESET_STREAM + on_stream connection FC overflow.
+        let mut tp2 = test_params();
+        tp2.initial_max_data = 10;
+        tp2.initial_max_stream_data_bidi_remote = 20;
+        let mut tbl2 = StreamTable::new(&tp2);
+        tbl2.apply_peer_params(&tp2);
+        let rb = tbl2.on_reset_stream(0, 1, 5).expect("reset new bidi");
+        assert_eq!(rb.opened, Some((StreamId(0), StreamDirection::Bidirectional)));
+        assert_eq!(
+            tbl2.on_stream(StreamFrame { stream_id: 4, offset: 0, fin: false, has_len: true, data: b"123456" }).err(),
+            Some(ERR_FLOW_CONTROL)
+        );
+    }
+
+    #[test]
+    fn stream_tx_flow_control_server_open_reap_and_encode_limits() {
+        let mut tp = test_params();
+        tp.initial_max_data = 32;
+        tp.initial_max_stream_data_bidi_local = 16;
+        tp.initial_max_stream_data_bidi_remote = 16;
+        tp.initial_max_stream_data_uni = 16;
+        tp.initial_max_streams_bidi = 2;
+        tp.initial_max_streams_uni = 2;
+        let mut tbl = StreamTable::new(&tp);
+        tbl.apply_peer_params(&tp);
+
+        // Open server bidi & uni streams up to peer limit, then hit StreamLimit, then MAX_STREAMS raises it.
+        assert_eq!(tbl.open_server_stream(StreamDirection::Bidirectional), Ok(StreamId(1)));
+        assert_eq!(tbl.open_server_stream(StreamDirection::Bidirectional), Ok(StreamId(5)));
+        assert_eq!(tbl.open_server_stream(StreamDirection::Bidirectional), Err(QuicError::StreamLimit));
+        tbl.on_max_streams(true, 3);
+        assert_eq!(tbl.open_server_stream(StreamDirection::Bidirectional), Ok(StreamId(9)));
+
+        assert_eq!(tbl.open_server_stream(StreamDirection::Unidirectional), Ok(StreamId(3)));
+        assert_eq!(tbl.open_server_stream(StreamDirection::Unidirectional), Ok(StreamId(7)));
+        assert_eq!(tbl.open_server_stream(StreamDirection::Unidirectional), Err(QuicError::StreamLimit));
+        tbl.on_max_streams(false, 3);
+        assert_eq!(tbl.open_server_stream(StreamDirection::Unidirectional), Ok(StreamId(11)));
+
+        // Write/finish/reset on unknown stream -> StreamClosed
+        assert_eq!(tbl.write_stream(StreamId(99), b"a", false), Err(QuicError::StreamClosed));
+        assert_eq!(tbl.finish_stream(StreamId(99)), Err(QuicError::StreamClosed));
+
+        // Write more than stream window (16) -> partial write, sets tx_blocked; MAX_STREAM_DATA wakes it.
+        assert_eq!(tbl.write_stream(StreamId(1), &[b'a'; 24], false), Ok(16));
+        assert_eq!(tbl.on_max_stream_data(1, 64), Some(StreamId(1)));
+        // Non-increasing MAX_DATA returns empty; increasing wakes blocked stream.
+        assert!(tbl.on_max_data(10).is_empty());
+        // Exhaust connection tx_max_data (32) by encoding 16 on stream 1 and 16 on stream 5.
+        assert_eq!(tbl.write_stream(StreamId(5), &[b'b'; 16], false), Ok(16));
+        let mut pkt = [0u8; 256];
+        let n1 = tbl.encode_frames(1, &mut pkt);
+        assert!(n1 > 0);
+        // Now conn_room == 0; write to stream 9 buffers into tx_buf, encode_frames marks tx_blocked.
+        assert_eq!(tbl.write_stream(StreamId(9), b"blocked", false), Ok(7));
+        assert!(!tbl.has_pending_tx());
+        assert_eq!(tbl.encode_frames(2, &mut pkt), 0);
+        // MAX_DATA unblocks stream 9!
+        assert_eq!(tbl.on_max_data(1024), vec![StreamId(9)]);
+        assert!(tbl.has_pending_tx());
+
+        // finish_stream + FIN-only has_pending_tx + non-matching ACK
+        let _ = tbl.encode_frames(3, &mut pkt);
+        assert_eq!(tbl.finish_stream(StreamId(9)), Ok(()));
+        assert!(tbl.has_pending_tx());
+        let _ = tbl.encode_frames(4, &mut pkt);
+        let miss_ack = AckFrame { largest_acked: 2, ack_delay: 0, first_ack_range: 0, range_count: 0, ranges_bytes: &[], ecn: None };
+        assert!(tbl.on_app_ack(&miss_ack).is_empty());
+
+        // reset_stream (twice = idempotent) + finish_stream/write_stream after reset -> StreamClosed
+        assert_eq!(tbl.reset_stream(StreamId(5), 0x11), Ok(()));
+        assert_eq!(tbl.reset_stream(StreamId(5), 0x11), Ok(()));
+        assert_eq!(tbl.write_stream(StreamId(5), b"x", false), Err(QuicError::StreamClosed));
+        assert_eq!(tbl.finish_stream(StreamId(5)), Err(QuicError::StreamClosed));
+        // stop_sending on stream 1 + on_stop_sending on stream 3
+        tbl.stop_sending(StreamId(1), 0x22);
+        let ss = tbl.on_stop_sending(3, 0x33).expect("stop_sending");
+        assert_eq!(ss.stopped, Some((StreamId(3), 0x33)));
+        assert!(tbl.has_pending_tx());
+
+        // Tight-buffer encode_frames hits break branches on pending control frames, then full buffer drains them.
+        let mut tiny = [0u8; 2];
+        assert_eq!(tbl.encode_frames(5, &mut tiny), 0);
+        assert!(tbl.encode_frames(5, &mut pkt) > 0);
+
+        // RX replenishment of MAX_DATA, MAX_STREAM_DATA, and MAX_STREAMS (both uni & bidi) + sparse reaping.
+        let _ = tbl.on_stream(StreamFrame { stream_id: 2, offset: 0, fin: true, has_len: true, data: &[b'u'; 12] }).expect("uni 2");
+        let _ = tbl.drain_stream_direct(StreamId(2), 16, |_, _| {}).expect("drain uni 2");
+        let _ = tbl.on_stream(StreamFrame { stream_id: 6, offset: 0, fin: true, has_len: true, data: &[b'u'; 8] }).expect("uni 6");
+        let _ = tbl.drain_stream_direct(StreamId(6), 16, |_, _| {}).expect("drain uni 6");
+        // Client bidi 0 consumes >= half stream window (16) -> queues MAX_STREAM_DATA + MAX_DATA.
+        let _ = tbl.on_stream(StreamFrame { stream_id: 0, offset: 0, fin: false, has_len: true, data: &[b'r'; 10] }).expect("bidi 0");
+        let _ = tbl.drain_stream_direct(StreamId(0), 16, |_, _| {}).expect("drain bidi 0");
+        // Also test tight buffer on MAX_STREAM_DATA and encode_frames emitting MAX_DATA + MAX_STREAMS + MAX_STREAM_DATA.
+        let mut tiny1 = [0u8; 1];
+        assert_eq!(tbl.encode_frames(6, &mut tiny1), 0);
+        assert!(tbl.encode_frames(6, &mut pkt) > 0);
+        // Reap client bidi 0 and 4 -> triggers MAX_STREAMS_BIDI.
+        let _ = tbl.on_stream(StreamFrame { stream_id: 0, offset: 10, fin: true, has_len: true, data: &[] }).expect("fin 0");
+        let _ = tbl.drain_stream_direct(StreamId(0), 16, |_, _| {}).expect("drain fin 0");
+        assert_eq!(tbl.reset_stream(StreamId(0), 0), Ok(()));
+        // Also queue MAX_STREAM_DATA for already-reaped stream 0 so encode_frames pops missing stream.
+        tbl.pending_max_stream_data.push(0);
+        let _ = tbl.on_stream(StreamFrame { stream_id: 4, offset: 0, fin: true, has_len: true, data: b"ok" }).expect("bidi 4");
+        let _ = tbl.drain_stream_direct(StreamId(4), 16, |_, _| {}).expect("drain 4");
+        assert_eq!(tbl.reset_stream(StreamId(4), 0), Ok(()));
+        assert!(tbl.encode_frames(7, &mut pkt) > 0);
+
+        // Exercise on_max_data & on_max_stream_data requeueing an unqueued blocked stream,
+        // plus sparse client-bidi lookup & reset-stream skip in has_pending_tx.
+        let mut tp3 = test_params();
+        tp3.initial_max_data = 8;
+        tp3.initial_max_stream_data_bidi_local = 4;
+        tp3.initial_max_streams_bidi = 200;
+        let mut tbl3 = StreamTable::new(&tp3);
+        tbl3.apply_peer_params(&tp3);
+        let _ = tbl3.on_stream(StreamFrame { stream_id: 0, offset: 0, fin: false, has_len: true, data: b"a" }).expect("s0");
+        // Collide ring slot 0 with stream 512 so stream 512 goes into `sparse`.
+        let _ = tbl3.on_stream(StreamFrame { stream_id: 512, offset: 0, fin: false, has_len: true, data: b"b" }).expect("s512");
+        assert_eq!(tbl3.write_stream(StreamId(512), b"1234", false), Ok(4));
+        assert!(tbl3.has_pending_tx());
+        // Reset stream 512 while still in tx_queue so has_pending_tx skips it.
+        assert_eq!(tbl3.reset_stream(StreamId(512), 1), Ok(()));
+        tbl3.pending_resets.clear();
+        assert!(!tbl3.has_pending_tx());
+        // Mark stream 0 blocked and not queued, then test on_max_stream_data & on_max_data requeue.
+        assert_eq!(tbl3.write_stream(StreamId(0), b"123456", false), Ok(4));
+        tbl3.tx_queue.clear();
+        tbl3.get_mut(0).expect("s0").tx_queued = false;
+        assert_eq!(tbl3.on_max_stream_data(0, 64), Some(StreamId(0)));
+        tbl3.tx_queue.clear();
+        let s0 = tbl3.get_mut(0).expect("s0");
+        s0.tx_queued = false;
+        s0.tx_blocked = true;
+        assert_eq!(tbl3.on_max_data(64), vec![StreamId(0)]);
+    }
 }

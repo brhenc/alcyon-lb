@@ -2903,4 +2903,24 @@ mod strtol_octal_tests {
         // Trailing bytes are ignored (not an error).
         assert_eq!(strtol_octal("600x"), 0o600);
     }
+
+    #[test]
+    fn tune_alcyon_quic_transport_parses_and_refuses_bad_args() {
+        use crate::ast::QuicTransportMode;
+        use crate::parse_config as parse;
+
+        let ok_quinn = parse("global\n  tune.alcyon.quic-transport quinn\n").expect("quinn");
+        assert_eq!(ok_quinn.global.expect("g").quic_transport, Some(QuicTransportMode::Quinn));
+        let ok_fused = parse("global\n  tune.alcyon.quic-transport fused\n").expect("fused");
+        assert_eq!(ok_fused.global.expect("g").quic_transport, Some(QuicTransportMode::Fused));
+
+        let missing = parse("global\n  tune.alcyon.quic-transport\n").expect_err("missing arg");
+        assert!(missing.to_string().contains("expects 'quinn' or 'fused'"), "{missing}");
+
+        let extra = parse("global\n  tune.alcyon.quic-transport quinn extra\n").expect_err("extra arg");
+        assert!(extra.to_string().contains("unexpected argument 'extra'"), "{extra}");
+
+        let bad = parse("global\n  tune.alcyon.quic-transport bogus\n").expect_err("bad arg");
+        assert!(bad.to_string().contains("got 'bogus'"), "{bad}");
+    }
 }

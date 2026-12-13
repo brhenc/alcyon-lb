@@ -171,4 +171,61 @@ mod tests {
         // Expired token fails.
         assert!(open_retry_token(&key, 111, 10, ip, &buf[..n]).is_none());
     }
+
+    #[test]
+    fn retry_token_ipv6_and_error_paths() {
+        use std::net::Ipv6Addr;
+
+        let key = TokenKey::new().expect("token key");
+        let ip6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let odcid = b"\x01\x02\x03\x04";
+        let rscid = b"\x05\x06\x07\x08";
+        let mut tok = [0u8; MAX_RETRY_TOKEN_LEN];
+        let len = seal_retry_token(&key, 200, ip6, odcid, rscid, &mut tok).expect("seal v6");
+        let (o, r) = open_retry_token(&key, 210, 60, ip6, &tok[..len]).expect("open v6");
+        assert_eq!(o.as_bytes(), odcid);
+        assert_eq!(r.as_bytes(), rscid);
+
+        // Oversized CIDs and short output buffer are refused.
+        let big_cid = [0u8; MAX_CID_LEN + 1];
+        assert!(seal_retry_token(&key, 200, ip6, &big_cid, rscid, &mut tok).is_none());
+        assert!(seal_retry_token(&key, 200, ip6, odcid, &big_cid, &mut tok).is_none());
+        let mut tiny = [0u8; 8];
+        assert!(seal_retry_token(&key, 200, ip6, odcid, rscid, &mut tiny).is_none());
+
+        // Truncated / oversized tokens are refused.
+        assert!(open_retry_token(&key, 210, 60, ip6, &[0u8; 10]).is_none());
+        assert!(open_retry_token(&key, 210, 60, ip6, &[0u8; MAX_RETRY_TOKEN_LEN + 1]).is_none());
+
+        // Forged plaintext with bad version byte, bad odcid_len, and bad rscid_len.
+        let forge = |pt_bytes: &[u8]| -> Vec<u8> {
+            let salt = [7u8; SALT_LEN];
+            let mut aad_buf = [0u8; 21];
+            let aad = token_aad(ip6, &mut aad_buf);
+            let mut buf = pt_bytes.to_vec();
+            let pkt_key = key.packet_key(&salt);
+            let tag = pkt_key.encrypt_in_place(0, aad, &mut buf, None).expect("encrypt");
+            let mut out = Vec::from(salt);
+            out.extend_from_slice(&buf);
+            out.extend_from_slice(tag.as_ref());
+            out
+        };
+        let mut bad_ver = vec![99u8; 12];
+        assert!(open_retry_token(&key, 210, 60, ip6, &forge(&bad_ver)).is_none());
+        bad_ver[0] = TOKEN_FMT_V1;
+        bad_ver[1..9].copy_from_slice(&200u64.to_be_bytes());
+        bad_ver[9] = (MAX_CID_LEN + 1) as u8;
+        assert!(open_retry_token(&key, 210, 60, ip6, &forge(&bad_ver)).is_none());
+        let mut bad_rscid = vec![TOKEN_FMT_V1; 14];
+        bad_rscid[1..9].copy_from_slice(&200u64.to_be_bytes());
+        bad_rscid[9] = 1;
+        bad_rscid[10] = 0xaa;
+        bad_rscid[11] = (MAX_CID_LEN + 1) as u8;
+        assert!(open_retry_token(&key, 210, 60, ip6, &forge(&bad_rscid)).is_none());
+
+        // build_retry_packet refuses a buffer too small for the 16-byte Retry integrity tag.
+        let suite = crate::fused::tests::initial_suite();
+        let mut short_pkt = vec![0u8; 7 + 4 + 4 + len + 4];
+        assert!(build_retry_packet(&suite, &key, 200, ip6, odcid, odcid, rscid, &mut short_pkt).is_none());
+    }
 }

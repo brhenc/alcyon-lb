@@ -395,5 +395,59 @@ mod tests {
         assert!(buf.take_ready().is_empty());
         assert!(buf.push(8, b"ld!"));
         assert_eq!(buf.take_ready(), b"!");
+
+        // Empty push returns true; overflow beyond MAX_CRYPTO_OOO_BYTES returns false; OOO segment dropped.
+        assert!(buf.push(11, &[]));
+        assert!(buf.push(20, b"ooo"));
+        assert!(!buf.push(200, &vec![0u8; MAX_CRYPTO_OOO_BYTES + 1]));
+        // Push an earlier OOO segment so drain_ooo hits the break arm on gap.
+        assert!(buf.push(15, b"mid"));
+        assert!(buf.push(11, b"abcd"));
+        assert_eq!(buf.take_ready(), b"abcdmid");
+        // Leave an OOO segment in `buf` so Drop wipes it.
+        assert!(buf.push(100, b"wipe-me"));
+    }
+
+    #[test]
+    fn crypto_send_buf_and_tls_input_and_failure_paths() {
+        let mut s = CryptoSendBuf::default();
+        assert_eq!(s.next_chunk(16), None);
+        s.push(b"hello");
+        assert_eq!(s.next_chunk(5), Some((0, &b"hello"[..])));
+        assert_eq!(s.next_chunk(5), None);
+        s.mark_retransmit();
+        assert_eq!(s.next_chunk(5), Some((0, &b"hello"[..])));
+        s.mark_acked();
+        assert!(!s.has_unacked());
+
+        let mut inp = TlsInput::default();
+        inp.received_close_notify();
+        assert!(!inp.has_seen_eof());
+
+        // tls_failure maps alert-bearing errors to 0x100 + alert and non-alert errors to 0x0a.
+        let alert_err = tls_failure(rustls24::Error::InvalidMessage(
+            rustls24::error::InvalidMessage::InvalidContentType,
+        ));
+        assert!(alert_err.code >= 0x100);
+        let generic_err = tls_failure(rustls24::Error::FailedToGetCurrentTime);
+        assert_eq!(generic_err.code, 0x0a);
+
+        // Exercise FusedTls partial input -> NeedsInput, invalid ClientHello -> Failed state.
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = alcyon_config::parse_config(&format!(
+            "frontend f\n  mode http\n  bind quic4@127.0.0.1:4433 ssl crt {crt} alpn h3\n"
+        ))
+        .expect("parse bind");
+        let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
+        let mut tls = FusedTls::new(&bind, vec![]);
+        assert_eq!(tls.alpn(), None);
+        // 2-byte partial handshake header triggers NeedsInput.
+        let step = tls.read_crypto(&[0x01, 0x00]).expect("partial");
+        assert!(!step.completed);
+        // Garbage handshake message triggers TLS alert failure and moves to HsState::Failed.
+        assert!(tls.read_crypto(&[0x00, 0x04, 0xff, 0xff, 0xff, 0xff]).is_err());
+        assert_eq!(tls.alpn(), None);
+        assert_eq!(tls.peer_transport_params(), None);
+        assert!(matches!(tls.read_crypto(&[0x00]), Err(TlsFailure { code: 0x0a, .. })));
     }
 }
