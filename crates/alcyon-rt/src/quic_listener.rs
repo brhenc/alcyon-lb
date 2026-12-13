@@ -142,6 +142,9 @@ pub struct QuicListener {
     frontend: Option<usize>,
     /// `stats calculate-max-counters` of the frontend this listener hands requests to.
     calculate_max_counters: bool,
+    /// Whether the configuration reads the `alcyon_fc_quic_ack_*` fetches: without them a
+    /// stream takes no acknowledgement counts of its connection (H3-E0).
+    ack_fetches: bool,
     /// Request streams handed to the engine, one per socket pair.
     relays: Vec<Relay>,
     /// Engine ends of socket pairs created since the engine last took them.
@@ -402,6 +405,7 @@ impl QuicListener {
             conns: Vec::new(),
             frontend: None,
             calculate_max_counters: true,
+            ack_fetches: true,
             relays: Vec::new(),
             accepted: Vec::new(),
             outq: HashMap::new(),
@@ -663,6 +667,19 @@ impl QuicListener {
     #[must_use]
     pub fn answered_streams(&self) -> usize {
         self.conns.iter().flatten().filter_map(|c| c.h3.as_ref()).map(|st| st.answered.len()).sum()
+    }
+
+    /// Sets whether the configuration reads the `alcyon_fc_quic_ack_*` fetches (true until
+    /// set: a listener the engine did not configure keeps them).
+    pub fn set_ack_fetches(&mut self, on: bool) {
+        self.ack_fetches = on;
+    }
+
+    /// Whether the streams of this listener's connections take the acknowledgement counts
+    /// the `alcyon_fc_quic_ack_*` fetches read.
+    #[must_use]
+    pub const fn ack_fetches(&self) -> bool {
+        self.ack_fetches
     }
 
     /// How the peer of `conn` acknowledges (T569), for the `alcyon_fc_quic_ack_*` fetches of

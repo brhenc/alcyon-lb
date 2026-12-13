@@ -140,6 +140,10 @@ pub fn release_captures(caps: &mut Vec<Option<Vec<u8>>>) {
 
 /// `to` as a copy of `from`, from the memory it and its values hold.
 fn copy_captures(to: &mut Vec<Option<Vec<u8>>>, from: &[Option<Vec<u8>>]) {
+    // No capture declared (the usual case): nothing to release or copy (H3-E0).
+    if to.is_empty() && from.is_empty() {
+        return;
+    }
     reset_captures(to, from.len());
     for (t, f) in to.iter_mut().zip(from) {
         if let Some(v) = f {
