@@ -487,9 +487,9 @@ fn an_h3_owner_and_its_stream_wake_each_other_in_the_same_pass() {
 /// H3-E0: the owner of a QUIC connection queues itself for another pass after a stream's
 /// request or response moved only when something is left for that pass -- response bytes the
 /// stream still holds, or output quinn did not take. A keep-alive GET's small response goes to
-/// quinn whole, with its FIN: no such pass. Before, every request queued at least one (the
-/// response moved; two, measured: the request too), and the owner stepped about 6.5 times a request (6.2-6.9 over 8 runs),
-/// about 6.05 since (6.0-6.12): the step count is printed, not asserted (ACK timing moves it).
+/// quinn whole, with its FIN: no such pass. Before, every request queued two (its request and
+/// its response moved), and the owner stepped about 6.5 times a request (6.2-6.9 over 8 runs),
+/// 5.0 since (4.97-5.00 over 6): the step count is printed, not asserted (ACK timing moves it).
 #[test]
 #[cfg(debug_assertions)]
 fn an_h3_owner_queues_itself_again_only_when_output_is_left() {

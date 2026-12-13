@@ -15481,11 +15481,14 @@ impl EngineDispatcher<'_> {
         }
         links.extend(e.sess.h2_owner().into_iter().flat_map(|o| o.children.iter().copied()));
         let children = links.len();
-        let mut moved = false;
+        // Something moved, and a stream still holds response bytes the mux had no room for:
+        // the owner runs again once quinn took what it framed (H3-E0).
+        let (mut moved, mut held) = (false, false);
         for &link in links.iter() {
             let Some((o, c)) = self.sessions.get2_mut(owner_idx, link.idx).filter(|(_, c)| c.task == link.task) else { continue };
             if h3_bridge_moves(o, c, now) {
                 moved = true;
+                held |= !c.sess.rep.is_empty();
                 self.wake_now.push(link.task);
             }
         }
@@ -15520,6 +15523,9 @@ impl EngineDispatcher<'_> {
             h3.mux.send_goaway();
         }
         ql.owner_send(conn, &mut h3.mux, |id| !served(id));
+        // Moved output quinn did not take all of: the owner runs again (H3-E0). Not after a
+        // response handed over whole: that pass found nothing to do.
+        let again = moved && (held || alcyon_proto::htx_mux::HtxMux::tx_pending(&*h3.mux));
         let idle = children == 0 && !alcyon_proto::htx_mux::HtxMux::tx_pending(&*h3.mux);
         // A request whose head is still arriving is in flight too: the drain waits for it.
         // Read only in a stop: `head_partial` walks the streams, every pass of every request.
@@ -15564,7 +15570,7 @@ impl EngineDispatcher<'_> {
             self.h2_spawn.push((owner_idx, task));
         }
         // More of a response may be framed now that quinn took the last.
-        if moved {
+        if again {
             #[cfg(debug_assertions)]
             alcyon_sample::work::note(alcyon_sample::work::Op::H3OwnerRequeue, 1);
             self.wake_queue.push(task);
