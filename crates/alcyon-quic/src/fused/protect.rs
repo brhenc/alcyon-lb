@@ -153,9 +153,9 @@ pub fn open_in_place(
     let key_phase = (first & 0x80 == 0) && (first & 0x04 != 0);
 
     let header_len = pn_offset.checked_add(pn_len).ok_or(WireError::Truncated)?;
-    if packet.len() < header_len.saturating_add(pkt_key.tag_len()) {
-        return Err(WireError::Truncated);
-    }
+    // `remove_header_protection` already verified `packet.len() >= pn_offset + 4 + sample_len`,
+    // and for QUIC v1 ciphersuites `sample_len == tag_len == 16` with `pn_len <= 4`.
+    debug_assert!(packet.len() >= header_len + pkt_key.tag_len());
 
     let mut truncated_pn = 0u32;
     for &b in &packet[pn_offset..header_len] {

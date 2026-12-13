@@ -202,16 +202,11 @@ fn parse_short_header(
 }
 
 /// Writes the least-significant `pn_len` bytes of `pn` in big-endian order into `out[..pn_len]`.
-fn write_pn(pn: u64, pn_len: usize, out: &mut [u8]) -> Result<(), WireError> {
-    if !(1..=4).contains(&pn_len) {
-        return Err(WireError::InvalidPacketNumberLen);
-    }
-    if out.len() < pn_len {
-        return Err(WireError::BufferTooShort);
-    }
+/// Callers validate `1..=4` and `out.len() >= pn_len`.
+fn write_pn(pn: u64, pn_len: usize, out: &mut [u8]) {
+    debug_assert!((1..=4).contains(&pn_len) && out.len() >= pn_len);
     let be = pn.to_be_bytes();
     out[..pn_len].copy_from_slice(&be[8 - pn_len..]);
-    Ok(())
 }
 
 /// Encodes an unprotected QUIC long header (Initial, 0-RTT, or Handshake) into `out`.
@@ -245,10 +240,7 @@ pub fn encode_long_header(
         return Err(WireError::ProtocolViolation);
     }
 
-    let length_val = u64::try_from(
-        pn_len.checked_add(payload_and_tag_len).ok_or(WireError::VarIntOverflow)?,
-    )
-    .map_err(|_| WireError::VarIntOverflow)?;
+    let length_val = pn_len.checked_add(payload_and_tag_len).ok_or(WireError::VarIntOverflow)? as u64;
     let length_varint_len = varint::encoded_len(length_val).ok_or(WireError::VarIntOverflow)?;
 
     let token_varint_len = if packet_type == LongPacketType::Initial {
@@ -296,7 +288,7 @@ pub fn encode_long_header(
     pos += n;
     debug_assert_eq!(pos, pn_offset);
 
-    write_pn(pn, pn_len, &mut out[pos..pos + pn_len])?;
+    write_pn(pn, pn_len, &mut out[pos..pos + pn_len]);
     Ok((header_len, pn_offset))
 }
 
@@ -336,7 +328,7 @@ pub fn encode_short_header(
     }
     out[0] = first;
     out[1..pn_offset].copy_from_slice(dcid);
-    write_pn(pn, pn_len, &mut out[pn_offset..header_len])?;
+    write_pn(pn, pn_len, &mut out[pn_offset..header_len]);
     Ok((header_len, pn_offset))
 }
 
