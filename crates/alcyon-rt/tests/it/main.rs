@@ -320,6 +320,7 @@ mod h3_track_sc;
 mod h3_end_to_end;
 mod h3_field_validity;
 mod quic_retry;
+mod quic_fused_handshake;
 mod quic_ack_frequency_compliance;
 mod quic_knobs;
 mod quic_handshake_burst;
