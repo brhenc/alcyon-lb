@@ -26151,14 +26151,12 @@ mod arena_publish_tests {
         engine.arena_publish_at = Instant::now() + Duration::from_secs(3600);
         let mut tick = engine.tick_at(Instant::now()).0;
         let mut step_until = |engine: &mut Engine, cond: &dyn Fn(&Engine) -> bool| {
-            for _ in 0..200 {
+            let met = (0..200).any(|_| {
                 tick += 1;
                 let _ = engine.step(Tick(tick));
-                if cond(engine) {
-                    return;
-                }
-            }
-            panic!("condition never met");
+                cond(engine)
+            });
+            assert!(met, "condition never met");
         };
         let c1 = std::net::TcpStream::connect(addr).expect("connect c1");
         step_until(&mut engine, &|e| e.sessions.live() == 1);
