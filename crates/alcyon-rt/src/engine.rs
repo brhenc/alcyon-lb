@@ -6178,19 +6178,26 @@ fn open_quic_bind(
     }
     qc.max_concurrent_bidi_streams = u64::from(streams);
     let use_mux = h3_mux(g.and_then(|g| g.h3_mux));
-    // Q-2 / Q-5: relay mode stays on quinn; fused is listener-side mux mode only.
-    // Unset in config, `ALCYON_QUIC_TRANSPORT=fused` selects fused (matching `ALCYON_H3_PATH`).
+    // Q-6: `fused` is the default QUIC transport in mux mode; `quinn` remains selectable via
+    // `tune.alcyon.quic-transport quinn` or `ALCYON_QUIC_TRANSPORT=quinn`. Relay mode stays on
+    // `quinn` (warning only when `fused` was explicitly requested).
+    let explicit_fused = g.and_then(|g| g.quic_transport)
+        == Some(alcyon_config::QuicTransportMode::Fused)
+        || (g.and_then(|g| g.quic_transport).is_none()
+            && std::env::var("ALCYON_QUIC_TRANSPORT").is_ok_and(|v| v == "fused"));
     let requested_transport = g.and_then(|g| g.quic_transport).unwrap_or_else(|| {
-        if std::env::var("ALCYON_QUIC_TRANSPORT").is_ok_and(|v| v == "fused") {
-            alcyon_config::QuicTransportMode::Fused
-        } else {
+        if std::env::var("ALCYON_QUIC_TRANSPORT").is_ok_and(|v| v == "quinn") {
             alcyon_config::QuicTransportMode::Quinn
+        } else {
+            alcyon_config::QuicTransportMode::Fused
         }
     });
     let quic_transport = if !use_mux && requested_transport == alcyon_config::QuicTransportMode::Fused {
-        crate::stderr_line!(
-            "[WARNING] tune.alcyon.quic-transport fused requires tune.alcyon.h3-path mux; falling back to quinn"
-        );
+        if explicit_fused {
+            crate::stderr_line!(
+                "[WARNING] tune.alcyon.quic-transport fused requires tune.alcyon.h3-path mux; falling back to quinn"
+            );
+        }
         alcyon_config::QuicTransportMode::Quinn
     } else {
         requested_transport
@@ -7495,6 +7502,13 @@ pub fn h1_do_not_close_on_insecure_t_e() -> bool {
 }
 
 impl Engine {
+    /// Returns `Some(true)` if the first QUIC listener is driven by `FusedEndpoint`,
+    /// `Some(false)` if driven by `quinn-proto`, or `None` if no QUIC listener is bound.
+    #[must_use]
+    pub fn quic_transport_is_fused(&self) -> Option<bool> {
+        self.quic_listeners.first().map(crate::quic_listener::QuicListener::is_fused)
+    }
+
     /// Constructs an `Engine` configured from the given parsed config.
     ///
     /// # Errors

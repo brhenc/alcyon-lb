@@ -453,8 +453,8 @@ pub struct GlobalSection {
     /// `tune.alcyon.quic-ack-frequency-max-delay`: milliseconds (1 to 16383) the peer may delay
     /// an acknowledgement; `None` is 25.
     pub quic_ack_frequency_max_delay_ms: Option<u32>,
-    /// `tune.alcyon.quic-transport quinn|fused` (Alcyon-only, Q-2): which QUIC transport drives
-    /// frontend listeners; `None` is `Quinn`.
+    /// `tune.alcyon.quic-transport quinn|fused` (Alcyon-only, Q-2/Q-6): which QUIC transport drives
+    /// frontend listeners; `None` is `Fused` (or `Quinn` when `tune.alcyon.h3-path relay`).
     pub quic_transport: Option<QuicTransportMode>,
     /// `tune.quic.listen off`: `quic4@`/`quic6@` binds get no UDP socket. T525.
     pub quic_listen: Option<bool>,
@@ -782,13 +782,13 @@ pub enum WarnStyle {
     Notice,
 }
 
-/// The QUIC transport driving frontend listeners (`tune.alcyon.quic-transport`, Q-2).
+/// The QUIC transport driving frontend listeners (`tune.alcyon.quic-transport`, Q-2/Q-6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum QuicTransportMode {
-    /// `quinn-proto` (default).
-    #[default]
+    /// `quinn-proto` fallback transport.
     Quinn,
-    /// Alcyon's own fused QUIC transport (`alcyon_quic::fused::FusedEndpoint`).
+    /// Alcyon's own fused QUIC transport (`alcyon_quic::fused::FusedEndpoint`, default since Q-6).
+    #[default]
     Fused,
 }
 

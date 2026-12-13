@@ -127,6 +127,12 @@ pub enum QuicBackend {
 }
 
 impl QuicBackend {
+    /// Returns `true` when this listener is driven by `FusedEndpoint`.
+    #[must_use]
+    pub const fn is_fused(&self) -> bool {
+        matches!(self, Self::Fused(_))
+    }
+
     fn defer_accepts(&mut self) {
         match self {
             Self::Quinn(e) => e.defer_accepts(),
@@ -1106,6 +1112,12 @@ impl QuicListener {
     #[must_use]
     pub fn raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
+    }
+
+    /// Returns `true` when this listener is driven by `FusedEndpoint`.
+    #[must_use]
+    pub const fn is_fused(&self) -> bool {
+        self.endpoint.is_fused()
     }
 
     /// Borrows the UDP socket for poller registration, without `unsafe` at the call site.

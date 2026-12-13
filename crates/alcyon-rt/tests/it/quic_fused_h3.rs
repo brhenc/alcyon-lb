@@ -564,3 +564,182 @@ fn fused_transport_warns_when_h3_path_is_relay() {
         "expected startup warning naming tune.alcyon.quic-transport fused and quinn fallback, got stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn default_quic_transport_is_fused_and_quinn_is_selectable() {
+    let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+    let build = |global_extra: &str| {
+        let quic = common::reserve_addr();
+        let cfg = format!(
+            "global\n    nbthread 1\n{global_extra}\
+             defaults\n    mode http\n    timeout client 5s\n    timeout server 5s\n    timeout connect 2s\n\
+             frontend f\n    bind quic4@{quic} ssl crt {crt} alpn h3\n    \
+             http-request return status 200 content-type text/plain string \"OK\"\n"
+        );
+        alcyon_rt::engine::Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 16)
+            .expect("Engine::new")
+    };
+
+    // Unset in config (and no ALCYON_QUIC_TRANSPORT override): default is fused.
+    let default_eng = build("");
+    assert_eq!(
+        default_eng.quic_transport_is_fused(),
+        Some(true),
+        "default QUIC transport must be fused"
+    );
+
+    // Explicit `tune.alcyon.quic-transport quinn` remains selectable.
+    let quinn_eng = build("    tune.alcyon.quic-transport quinn\n");
+    assert_eq!(
+        quinn_eng.quic_transport_is_fused(),
+        Some(false),
+        "explicit tune.alcyon.quic-transport quinn must select quinn"
+    );
+
+    // `tune.alcyon.h3-path relay` automatically selects quinn without needing an explicit override.
+    let relay_eng = build("    tune.alcyon.h3-path relay\n");
+    assert_eq!(
+        relay_eng.quic_transport_is_fused(),
+        Some(false),
+        "relay mode must fall back to quinn"
+    );
+}
+
+#[test]
+fn default_fused_interop_curl_and_h2load() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let be_addr = spawn_backend(Arc::clone(&stop));
+    // No `tune.alcyon.quic-transport` line: exercises the default (`fused`).
+    let tcp = common::reserve_addr();
+    let quic = common::reserve_addr();
+    let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = NamedTempFile::new().expect("cfg");
+    write!(
+        cfg,
+        "global\n    nbthread 1\n    hard-stop-after 300ms\n\
+         defaults\n    mode http\n    timeout client 10s\n    timeout server 10s\n    timeout connect 2s\n\
+         frontend f\n    bind {tcp}\n    bind quic4@{quic} ssl crt {crt} alpn h3\n    default_backend b\n\
+         backend b\n    server s1 {be_addr}\n"
+    )
+    .expect("write cfg");
+    let bin = std::env::var("ALCYON_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let child = Command::new(&bin)
+        .env_remove("ALCYON_QUIC_TRANSPORT")
+        .arg("-f")
+        .arg(cfg.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn alcyon");
+    assert!(common::wait_listening(tcp), "alcyon never listened on {tcp}");
+    let _alcyon = Alcyon { child, quic, _cfg: cfg };
+
+    // 1. curl (ngtcp2 + nghttp3) HTTP/3 GET
+    let get_out = Command::new("curl")
+        .args(["-sS", "--http3-only", "-k", "--max-time", "5", "--resolve"])
+        .arg(format!("localhost:{}:127.0.0.1", quic.port()))
+        .arg(format!("https://localhost:{}/curl-get", quic.port()))
+        .output()
+        .expect("curl GET");
+    assert!(
+        get_out.status.success(),
+        "curl GET failed: {}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&get_out.stdout), "OK:/curl-get");
+
+    // 2. curl (ngtcp2 + nghttp3) HTTP/3 POST with body
+    let post_out = Command::new("curl")
+        .args([
+            "-sS",
+            "--http3-only",
+            "-k",
+            "--max-time",
+            "5",
+            "-X",
+            "POST",
+            "--data-binary",
+            "interop-payload-12345",
+            "--resolve",
+        ])
+        .arg(format!("localhost:{}:127.0.0.1", quic.port()))
+        .arg(format!("https://localhost:{}/curl-post", quic.port()))
+        .output()
+        .expect("curl POST");
+    assert!(
+        post_out.status.success(),
+        "curl POST failed: {}",
+        String::from_utf8_lossy(&post_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&post_out.stdout),
+        "POST:/curl-post:interop-payload-12345"
+    );
+
+    // 3. h2load (ngtcp2 + nghttp3) concurrent multi-connection, multi-stream load
+    let h2load_out = Command::new("h2load")
+        .args(["--alpn-list=h3", "-n", "40", "-c", "4", "-m", "4"])
+        .arg(format!("https://127.0.0.1:{}/h2load", quic.port()))
+        .output()
+        .expect("h2load");
+    let h2load_stdout = String::from_utf8_lossy(&h2load_out.stdout);
+    let h2load_stderr = String::from_utf8_lossy(&h2load_out.stderr);
+    assert!(
+        h2load_out.status.success(),
+        "h2load failed:\nstdout:\n{h2load_stdout}\nstderr:\n{h2load_stderr}"
+    );
+    assert!(
+        h2load_stdout.contains("40 succeeded, 0 failed, 0 errored"),
+        "h2load did not succeed all 40 requests:\n{h2load_stdout}"
+    );
+
+    drop(_alcyon);
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn default_fused_interop_curl_retry() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let be_addr = spawn_backend(Arc::clone(&stop));
+    let tcp = common::reserve_addr();
+    let quic = common::reserve_addr();
+    let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = NamedTempFile::new().expect("cfg");
+    write!(
+        cfg,
+        "global\n    nbthread 1\n    hard-stop-after 300ms\n\
+         defaults\n    mode http\n    timeout client 10s\n    timeout server 10s\n    timeout connect 2s\n\
+         frontend f\n    bind {tcp}\n    bind quic4@{quic} ssl crt {crt} alpn h3 quic-force-retry\n    default_backend b\n\
+         backend b\n    server s1 {be_addr}\n"
+    )
+    .expect("write cfg");
+    let bin = std::env::var("ALCYON_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let child = Command::new(&bin)
+        .env_remove("ALCYON_QUIC_TRANSPORT")
+        .arg("-f")
+        .arg(cfg.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn alcyon");
+    assert!(common::wait_listening(tcp), "alcyon never listened on {tcp}");
+    let _alcyon = Alcyon { child, quic, _cfg: cfg };
+
+    let out = Command::new("curl")
+        .args(["-sS", "--http3-only", "-k", "--max-time", "5", "--resolve"])
+        .arg(format!("localhost:{}:127.0.0.1", quic.port()))
+        .arg(format!("https://localhost:{}/curl-retry", quic.port()))
+        .output()
+        .expect("curl Retry GET");
+    assert!(
+        out.status.success(),
+        "curl Retry GET failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "OK:/curl-retry");
+
+    drop(_alcyon);
+    stop.store(true, Ordering::Relaxed);
+}
