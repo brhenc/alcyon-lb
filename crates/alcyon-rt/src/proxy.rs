@@ -2450,16 +2450,9 @@ impl TcpSession {
         // every request walked all of them: 88% of the CPU of an h2 request (T186).
         // A stream another entry still serves is kept until that one is over.
         let (Some(H2Role::Owner(o)), Some(h2)) = (self.h2_role.as_deref(), self.h2_ctx.as_mut()) else { return };
-        // Their memory is the next streams' (T437).
-        let mut streams = std::mem::take(&mut h2.streams);
-        streams.retain(|id, s| {
-            let keep = o.children.iter().any(|l| l.stream_id == *id) || !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_));
-            if !keep {
-                h2.recycle_stream(s);
-            }
-            keep
-        });
-        h2.streams = streams;
+        // Their memory, the context and the room of its HTX, goes back to the `h2s` pool
+        // for the next streams (T437, H2-S).
+        h2.streams.retain(|id, s| o.children.iter().any(|l| l.stream_id == *id) || !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_)));
         if h2.streams.is_empty() {
             h2.trim_idle();
         }
@@ -6651,7 +6644,7 @@ mod tests {
         let mut h2_ctx = alcyon_proto::mux_h2::H2MuxContext::new(alcyon_proto::ConnId(1), true);
         h2_ctx.max_concurrent_streams = 17;
         h2_ctx.glitch_count = 3;
-        let mut st = alcyon_proto::mux_h2::H2StreamCtx::new(1, 65535, 65535);
+        let mut st = alcyon_proto::mux_h2::H2StreamCtx::pooled(1, 65535, 65535).expect("h2s");
         st.state = alcyon_proto::h2::H2StreamState::Open;
         h2_ctx.streams.insert(1, st);
         let h2 = ConnView::H2(&h2_ctx);

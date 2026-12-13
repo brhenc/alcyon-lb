@@ -179,3 +179,44 @@ fn a_head_from_its_fields_is_the_head_from_its_text() {
     assert!(sent_headers(&m).is_empty() || m.tx_buf.len() == before);
     assert!(!m.tx_buf[before..].windows(3).any(|w| w == b"x-a"));
 }
+
+/// No `h2s` to be had for a new stream (`-dMfail`, `tune.fail-alloc`): the stream is refused
+/// with `RST_STREAM(REFUSED_STREAM)` and the connection serves the next one. Measured on
+/// `HAProxy` 3.5-dev11-ce79f339c 2026-12-13 (`-dMfail`, `tune.fail-alloc 5`, `nbthread 1`, `bind
+/// ... proto h2`, `http-request return status 200`; `nghttp -nv` with 40 URIs on one
+/// connection, 7 runs that connected): 13 to 22 of the 40 streams got `RST_STREAM` with
+/// `error_code=REFUSED_STREAM(0x07)`, the rest `200` on the same connection (stream 1
+/// refused, 3 and 5 answered), no GOAWAY.
+///
+/// Here the refusal is made certain on this thread only: the rate is the calling thread's copy
+/// until its next refresh, the stream's head comes from the heap (the default `take_rx_head`,
+/// not a pool), and this test's thread has no `h2s` cached, so the stream's take is a miss.
+#[test]
+fn a_stream_with_no_h2s_to_be_had_is_refused_and_the_connection_serves_the_next() {
+    let mut ctx = MuxH2.init(ConnId(1), true).expect("init");
+    let mut b = H2_CONN_PREFACE.to_vec();
+    b.extend(Frame::Settings { flags: 0, settings: vec![] }.encode());
+    MuxH2.parse(&mut ctx, &b).expect("preface");
+    ctx.tx_consumed = ctx.tx_buf.len();
+    let mut enc = HpackEncoder::new();
+    let get = [field(":method", "GET"), field(":scheme", "https"), field(":authority", "localhost"), field(":path", "/plain")];
+    let headers = |enc: &mut HpackEncoder, sid| Frame::Headers { flags: frame_flags::END_HEADERS | frame_flags::END_STREAM, stream_id: sid, header_block: enc.encode(&get) }.encode();
+
+    alcyon_alloc::pool::set_fail_alloc(100);
+    let refused = MuxH2.parse(&mut ctx, &headers(&mut enc, 1));
+    alcyon_alloc::pool::set_fail_alloc(0);
+    refused.expect("a refused stream is no connection error");
+    let out = ctx.tx_buf[ctx.tx_consumed..].to_vec();
+    let h = FrameHeader::decode(&out).expect("a frame");
+    assert_eq!((h.frame_type, h.stream_id, h.length), (FrameType::RstStream, 1, 4), "{out:02x?}");
+    let code = u32::from_be_bytes(out[FRAME_HEADER_LEN..FRAME_HEADER_LEN + 4].try_into().expect("code"));
+    assert_eq!(code, 0x7, "REFUSED_STREAM");
+    assert_eq!(out.len(), FRAME_HEADER_LEN + 4, "the RST_STREAM only, no GOAWAY: {out:02x?}");
+    assert!(!ctx.streams.contains_key(&1), "the refused stream is not kept");
+    ctx.tx_consumed = ctx.tx_buf.len();
+
+    MuxH2.parse(&mut ctx, &headers(&mut enc, 3)).expect("the next stream");
+    assert!(ctx.streams.contains_key(&3), "the next stream is opened");
+    respond(&mut ctx, 3);
+    assert_eq!(sent_headers(&ctx).len(), 3, "stream 3 answered: 100, 200, trailers");
+}

@@ -66,7 +66,7 @@ fn print_struct(name: &str, total_size: usize, align: usize, mut fields: Vec<Fie
 #[test]
 #[ignore = "prints a report; run by hand"]
 fn print_size_map() {
-    use alcyon_proto::mux_h2::{H2MuxContext, H2StreamCtx, StreamEntry, StreamMap};
+    use alcyon_proto::mux_h2::{H2MuxContext, H2Stream, H2StreamCtx, StreamEntry, StreamMap};
     use alcyon_rt::buf::Buf;
     use alcyon_rt::engine::{Proxy, ProxyIdInfo, RateCtr, SessionEntry};
     use alcyon_rt::proxy::{H2Child, ReqText, TcpSession};
@@ -331,7 +331,6 @@ fn print_size_map() {
             field!(H2MuxContext, graceful_goaway_sent),
             field!(H2MuxContext, highest_opened),
             field!(H2MuxContext, body_scratch),
-            field!(H2MuxContext, spare_htx),
             field!(H2MuxContext, take_rx_head),
             field!(H2MuxContext, ws_key),
         ],
@@ -456,9 +455,10 @@ fn print_size_map() {
     );
 
     eprintln!("\n=== Auxiliary & Private-Field Sizes ===");
-    eprintln!("StreamMap<(u32, H2StreamCtx)>: size={}, align={}", size_of::<StreamMap>(), align_of::<StreamMap>());
-    eprintln!("StreamEntry<'_, H2StreamCtx, u32>: size={}, align={}", size_of::<StreamEntry<'_>>(), align_of::<StreamEntry<'_>>());
+    eprintln!("StreamMap<(u32, H2Stream)>: size={}, align={}", size_of::<StreamMap>(), align_of::<StreamMap>());
+    eprintln!("StreamEntry<'_, H2Stream, u32>: size={}, align={}", size_of::<StreamEntry<'_>>(), align_of::<StreamEntry<'_>>());
     eprintln!("(u32, H2StreamCtx): size={}, align={}", size_of::<(u32, H2StreamCtx)>(), align_of::<(u32, H2StreamCtx)>());
+    eprintln!("(u32, H2Stream): size={}, align={}", size_of::<(u32, H2Stream)>(), align_of::<(u32, H2Stream)>());
     eprintln!("alcyon_rt::proxy::ClientSide: size={}, align={}", size_of::<alcyon_rt::proxy::ClientSide>(), align_of::<alcyon_rt::proxy::ClientSide>());
     eprintln!("alcyon_proto::hpack::DecodedFields: size={}, align={}", size_of::<alcyon_proto::hpack::DecodedFields>(), align_of::<alcyon_proto::hpack::DecodedFields>());
     eprintln!("alcyon_rt::srv_set::ServerArrays: size={}, align={}", size_of::<ServerArrays>(), align_of::<ServerArrays>());
