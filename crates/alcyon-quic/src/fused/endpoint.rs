@@ -423,6 +423,7 @@ impl FusedEndpoint {
             self.config.initial_rtt,
             max_udp_payload,
             self.config.packet_threshold,
+            self.config.send_window,
         );
         let conn = FusedConn {
             handle,
@@ -2933,5 +2934,60 @@ mod tests {
             c.recovery.spaces[2].largest_acked, prev_rec_largest,
             "recovery largest_acked must be unchanged"
         );
+    }
+
+    #[test]
+    fn q4_sent_space_cap_scales_with_send_window() {
+        let now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55561));
+        let mut qcfg = QuicConfig::default();
+        qcfg.send_window = 4 * 1024 * 1024; // 4 MiB -> cap = max(2048, 2 * 4 MiB / 1200) = 6990
+        let mut server = FusedEndpoint::new(qcfg, test_bind(), None).expect("server");
+        let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        let handle = server
+            .slots
+            .iter()
+            .find_map(|s| s.live.as_ref().map(|c| c.handle))
+            .expect("live handle");
+        let c = server.conn_mut(handle).expect("conn");
+        // Discard and reset space 2 to start cleanly from pn 0.
+        c.recovery.spaces[2] = crate::fused::recovery::SentSpace::default();
+        let expected_cap = usize::try_from((4u64 * 1024 * 1024 * 2) / 1200).unwrap();
+        assert!(expected_cap > 2048);
+
+        // Sending 3000 in-flight packets (above 2048, below 6990) must NOT evict any packet.
+        for pn in 0..3000u64 {
+            let ev = c.recovery.on_packet_sent(
+                2,
+                SentPacket::new(pn, now + Duration::from_millis(pn), 1200, true, true),
+            );
+            assert!(
+                ev.is_none(),
+                "4 MiB send_window must not evict in-flight packet at pn={pn} (cap={expected_cap})"
+            );
+        }
+        assert_eq!(c.recovery.lost_packets, 0);
+
+        // Sending up to expected_cap total packets still must not evict; the next one evicts pn 0.
+        for pn in 3000..(expected_cap as u64) {
+            let ev = c.recovery.on_packet_sent(
+                2,
+                SentPacket::new(pn, now + Duration::from_millis(pn), 1200, true, true),
+            );
+            assert!(ev.is_none(), "unexpected eviction at pn={pn} below cap={expected_cap}");
+        }
+        let evicted = c.recovery.on_packet_sent(
+            2,
+            SentPacket::new(
+                expected_cap as u64,
+                now + Duration::from_millis(expected_cap as u64),
+                1200,
+                true,
+                true,
+            ),
+        );
+        assert_eq!(evicted.map(|p| p.pn), Some(0), "packet at cap must evict pn 0");
     }
 }

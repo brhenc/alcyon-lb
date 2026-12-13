@@ -28,11 +28,19 @@ pub const MAX_STREAM_FRAMES_PER_PKT: usize = 4;
 /// Maximum number of ACK ranges tracked inline in [`AckTracker`].
 const MAX_ACK_RANGES: usize = 32;
 
-/// Maximum number of tracked packets retained in a [`SentSpace`] queue.
+/// Floor for the maximum number of tracked packets retained in a [`SentSpace`] queue.
 ///
-/// Prevents unbounded growth if a peer sends ack-eliciting traffic without
-/// ever acknowledging our packets (for example, long runs of ACK-only sends).
+/// The actual per-connection cap is `max(2048, 2 * send_window / 1200)`, computed once
+/// at connection setup by [`sent_space_cap`] so high-BDP configurations do not trigger
+/// spurious eviction losses while still preventing unbounded growth without ACKs.
 pub const MAX_SENT_SPACE_ENTRIES: usize = 2048;
+
+/// Computes the per-connection [`SentSpace`] entry cap from `QuicConfig::send_window`.
+#[must_use]
+pub fn sent_space_cap(send_window: u64) -> usize {
+    let from_window = usize::try_from(send_window.saturating_mul(2) / 1200).unwrap_or(usize::MAX);
+    from_window.max(MAX_SENT_SPACE_ENTRIES)
+}
 
 /// Bitflags for control frames carried in a sent packet, used for retransmission on loss.
 pub const CTRL_HANDSHAKE_DONE: u16 = 1 << 0;
@@ -314,9 +322,13 @@ impl SentSpace {
         self.discarded = true;
     }
 
-    pub fn evict_oldest_if_full(&mut self, cc: &mut CongestionController) -> Option<SentPacket> {
+    pub fn evict_oldest_if_full(
+        &mut self,
+        max_entries: usize,
+        cc: &mut CongestionController,
+    ) -> Option<SentPacket> {
         self.trim_front();
-        if self.queue.len() < MAX_SENT_SPACE_ENTRIES {
+        if self.queue.len() < max_entries {
             return None;
         }
         let mut evicted = self.queue.pop_front()?;
@@ -571,11 +583,18 @@ pub struct RecoveryState {
     pub ack_freq_requested_delay: Duration,
     /// Highest 1-RTT packet number previously acknowledged by an ACK-only packet.
     last_app_largest_acked: Option<u64>,
+    /// Per-connection cap on tracked entries per [`SentSpace`], computed once from `send_window`.
+    max_sent_space_entries: usize,
 }
 
 impl RecoveryState {
     #[must_use]
-    pub fn new(initial_rtt: Duration, max_datagram_size: usize, packet_threshold: u32) -> Self {
+    pub fn new(
+        initial_rtt: Duration,
+        max_datagram_size: usize,
+        packet_threshold: u32,
+        send_window: u64,
+    ) -> Self {
         Self {
             spaces: [SentSpace::default(), SentSpace::default(), SentSpace::default()],
             rtt: RttEstimator::new(initial_rtt),
@@ -589,11 +608,12 @@ impl RecoveryState {
             ack_freq_requested_threshold: None,
             ack_freq_requested_delay: Duration::from_millis(25),
             last_app_largest_acked: None,
+            max_sent_space_entries: sent_space_cap(send_window),
         }
     }
 
     pub fn on_packet_sent(&mut self, level: usize, pkt: SentPacket) -> Option<SentPacket> {
-        let evicted = self.spaces[level].evict_oldest_if_full(&mut self.cc);
+        let evicted = self.spaces[level].evict_oldest_if_full(self.max_sent_space_entries, &mut self.cc);
         if evicted.is_some() {
             self.lost_packets = self.lost_packets.saturating_add(1);
         }
@@ -965,7 +985,7 @@ mod tests {
     #[test]
     fn recovery_packet_threshold_time_threshold_pto_and_excess_acks() {
         let t0 = Instant::now();
-        let mut rec = RecoveryState::new(Duration::from_millis(20), 1200, 3);
+        let mut rec = RecoveryState::new(Duration::from_millis(20), 1200, 3, 1024 * 1024);
         let mut acked = Vec::new();
         let mut lost = Vec::new();
 
@@ -1094,7 +1114,7 @@ mod tests {
     #[test]
     fn q4_sent_space_queue_is_capped_without_acks() {
         let t0 = Instant::now();
-        let mut rec = RecoveryState::new(Duration::from_millis(50), 1200, 3);
+        let mut rec = RecoveryState::new(Duration::from_millis(50), 1200, 3, 1024 * 1024);
         // Send one in-flight ack-eliciting packet followed by 3000 ACK-only packets
         // with no incoming ACKs from the peer.
         assert!(rec.on_packet_sent(2, SentPacket::new(0, t0, 1200, true, true)).is_none());
