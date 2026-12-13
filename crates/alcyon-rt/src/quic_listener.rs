@@ -110,6 +110,14 @@ struct RxMeta {
     truncated: bool,
 }
 
+/// Metadata of one datagram written into `send_raw_bufs[i]` during `send_batch`.
+#[derive(Clone, Copy)]
+struct TxHead {
+    size: usize,
+    dst: SocketAddr,
+    src: Option<std::net::IpAddr>,
+}
+
 /// A QUIC listener managing datagram I/O on a nonblocking UDP socket and driving the QUIC transport.
 pub struct QuicListener {
     /// The poller saw the socket readable this pass ([`QuicListener::mark_ready`]).
@@ -125,6 +133,7 @@ pub struct QuicListener {
     rx_head: usize,
     rx_len: usize,
     send_raw_bufs: Vec<Vec<u8>>,
+    tx_heads: Vec<TxHead>,
     /// Each connection's state, in the slot of its handle's index (Q1, design
     /// `quic-transport-2026-11-01.md` §5 (i)): no hashing on the request path. A slot whose
     /// handle has another generation belongs to a connection that is gone.
@@ -217,6 +226,15 @@ fn h3_of(conns: &mut [Option<ConnSlot>], conn: ConnHandle) -> Option<&mut H3Stat
 /// The owned state of `conn`, if an owner session serves it.
 fn owned_of(conns: &mut [Option<ConnSlot>], conn: ConnHandle) -> Option<&mut OwnedConn> {
     slot_of(conns, conn)?.owned.as_mut()
+}
+
+/// Coalesces consecutive wakeups of `task` in O(1) so multiple events on one connection in a
+/// single `serve` pass do not push its owner repeatedly.
+#[inline]
+fn push_wake(wake: &mut Vec<alcyon_sched::TaskRef>, task: alcyon_sched::TaskRef) {
+    if wake.last() != Some(&task) {
+        wake.push(task);
+    }
 }
 
 /// A connection an owner session serves (T509): what the transport said of it since the
@@ -380,13 +398,14 @@ impl QuicListener {
             rx_head: 0,
             rx_len: 0,
             send_raw_bufs,
+            tx_heads: Vec::with_capacity(BATCH_SIZE),
             conns: Vec::new(),
             frontend: None,
             calculate_max_counters: true,
             relays: Vec::new(),
             accepted: Vec::new(),
             outq: HashMap::new(),
-            scratch: Vec::new(),
+            scratch: vec![0u8; 64 * 1024],
             stopping: false,
             deaf: false,
             pinned: Vec::new(),
@@ -428,7 +447,7 @@ impl QuicListener {
         if let Some(oc) = owned_of(&mut self.conns, conn) {
             oc.owner = Some((idx, task));
             if !oc.read.is_empty() || oc.closed {
-                self.wake.push(task);
+                push_wake(&mut self.wake, task);
             }
         }
     }
@@ -483,8 +502,7 @@ impl QuicListener {
         for (id, code) in oc.stopped.drain(..) {
             let _ = mux.on_stop_sending(id, code);
         }
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.resize(64 * 1024, 0);
+        let scratch = self.scratch.as_mut_slice();
         let mut i = 0;
         while i < oc.read.len() {
             let id = oc.read[i];
@@ -517,7 +535,6 @@ impl QuicListener {
                 oc.read.swap_remove(i);
             }
         }
-        self.scratch = scratch;
         OwnerConn::Open
     }
 
@@ -604,7 +621,7 @@ impl QuicListener {
             oc.stopped.push(st);
         }
         if let Some((_, task)) = oc.owner {
-            self.wake.push(task);
+            push_wake(&mut self.wake, task);
         }
         true
     }
@@ -732,12 +749,9 @@ impl QuicListener {
             return;
         }
         self.open_control_stream(conn_id);
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.resize(64 * 1024, 0);
         for (stream_id, opened) in held {
-            self.stream_event(conn_id, stream_id, opened, &mut scratch);
+            self.stream_event(conn_id, stream_id, opened);
         }
-        self.scratch = scratch;
         self.flush_out();
         // Sent with the rest of the pass's datagrams (Q1: one send per pass).
         self.dirty = true;
@@ -930,26 +944,27 @@ impl QuicListener {
         let wildcard = self.addr.ip().is_unspecified();
 
         loop {
-            // What each datagram needs once its bytes are in `send_raw_bufs[i]`: on the stack,
-            // not two `Vec`s per round (T512: they were half of an h3 request's allocations).
-            let mut heads: [Option<(usize, SocketAddr, Option<std::net::IpAddr>)>; BATCH_SIZE] = [None; BATCH_SIZE];
-            let mut count = 0;
-            for (head, buf) in heads.iter_mut().zip(self.send_raw_bufs.iter_mut()) {
+            // Fill only the `0..count` datagrams actually polled into `self.tx_heads`
+            // (pre-sized to `BATCH_SIZE`), avoiding a 32-element `Option` stack array zeroing
+            // on every round while allocating nothing per request (T512, H3-A-rest-1).
+            self.tx_heads.clear();
+            for buf in &mut self.send_raw_bufs {
                 let Some(tx) = self.endpoint.poll_transmit(now, buf) else { break };
-                *head = Some((tx.size, tx.destination, tx.src_ip));
-                count += 1;
+                self.tx_heads.push(TxHead { size: tx.size, dst: tx.destination, src: tx.src_ip });
             }
 
+            let count = self.tx_heads.len();
             if count == 0 {
                 break;
             }
 
-            let bufs = &self.send_raw_bufs;
-            let one = |i: usize| match (heads[i], bufs.get(i)) {
-                (Some((size, dst, src)), Some(buf)) => {
-                    let mut msg = DgramOut::new(&buf[..size]);
-                    msg.dst_addr = Some(dst);
-                    msg.src_addr = if wildcard { src } else { None };
+            let heads = self.tx_heads.as_slice();
+            let bufs = self.send_raw_bufs.as_slice();
+            let one = |i: usize| match (heads.get(i), bufs.get(i)) {
+                (Some(h), Some(buf)) => {
+                    let mut msg = DgramOut::new(&buf[..h.size]);
+                    msg.dst_addr = Some(h.dst);
+                    msg.src_addr = if wildcard { h.src } else { None };
                     msg
                 }
                 _ => DgramOut::new(&[]),
@@ -1049,9 +1064,6 @@ impl QuicListener {
         self.recv_batch(now)?;
         self.dirty = true;
 
-        // Reused across passes: a relay reads the engine's response through it, 64 KB a time.
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.resize(64 * 1024, 0);
         while let Some(ev) = self.endpoint.poll_event() {
             match ev {
                 TransportEvent::HandshakeComplete { conn, alpn, .. } => {
@@ -1092,10 +1104,10 @@ impl QuicListener {
                     }
                 }
                 TransportEvent::StreamOpened { conn, stream_id, dir } => {
-                    self.stream_event(conn, stream_id, dir == StreamDirection::Bidirectional, &mut scratch);
+                    self.stream_event(conn, stream_id, dir == StreamDirection::Bidirectional);
                 }
                 TransportEvent::StreamReadable { conn, stream_id } => {
-                    self.stream_event(conn, stream_id, false, &mut scratch);
+                    self.stream_event(conn, stream_id, false);
                 }
                 // A finished stream and a reset stream are both done with; the difference
                 // matters to the peer, not to our buffer bookkeeping.
@@ -1142,7 +1154,7 @@ impl QuicListener {
                         if let Some(oc) = slot.owned.as_mut() {
                             oc.closed = true;
                             if let Some((_, task)) = oc.owner {
-                                self.wake.push(task);
+                                push_wake(&mut self.wake, task);
                             }
                         }
                         if std::mem::take(&mut slot.admitted) {
@@ -1180,12 +1192,15 @@ impl QuicListener {
             }
         }
 
-        self.advance_relays(&mut scratch);
-        self.flush_out();
+        if !self.relays.is_empty() {
+            self.advance_relays();
+        }
+        if !self.outq.is_empty() {
+            self.flush_out();
+        }
         if self.stopping {
             self.drain_idle_connections();
         }
-        self.scratch = scratch;
         Ok(())
     }
 
@@ -1369,6 +1384,8 @@ impl QuicListener {
 
     /// Writes what the streams will take. A stream whose last byte and end went out is
     /// owed only its acknowledgement now (`unacked`, for the soft stop).
+    #[cold]
+    #[inline(never)]
     fn flush_out(&mut self) {
         let mut finished = Vec::new();
         for (&(conn_id, stream_id), q) in &mut self.outq {
@@ -1414,7 +1431,7 @@ impl QuicListener {
     /// A stream opened (`opened`) or became readable. On a connection the engine has not
     /// admitted yet it is kept until it is: nothing is read, so the client's flow control
     /// holds the request back.
-    fn stream_event(&mut self, conn_id: ConnHandle, stream_id: StreamId, opened: bool, scratch: &mut [u8]) {
+    fn stream_event(&mut self, conn_id: ConnHandle, stream_id: StreamId, opened: bool) {
         if let Some(slot) = slot_of(&mut self.conns, conn_id).filter(|s| s.pending) {
             slot.held.push((stream_id, opened));
             return;
@@ -1430,11 +1447,13 @@ impl QuicListener {
         // A stream whose first flight already carries the whole request is opened and readable
         // at once, and quinn-proto raises no separate `Readable` for data that arrived before
         // the stream was accepted. Waiting for one left such a request unanswered for ever.
-        self.on_readable(conn_id, stream_id, scratch);
+        self.on_readable(conn_id, stream_id);
     }
 
     /// Reads whatever is available on a stream and, on a request stream, answers it.
-    fn on_readable(&mut self, conn_id: ConnHandle, stream_id: StreamId, scratch: &mut [u8]) {
+    #[cold]
+    #[inline(never)]
+    fn on_readable(&mut self, conn_id: ConnHandle, stream_id: StreamId) {
         let relay = self.relays.iter().position(|r| r.conn == conn_id && r.stream_id == stream_id);
         // A request body the engine has not taken yet stays in the stream, so the client's
         // flow-control window, not our memory, holds the rest back. `advance_relays` reads
@@ -1445,9 +1464,9 @@ impl QuicListener {
         let mut chunk = Vec::new();
         let mut fin = false;
         loop {
-            match self.endpoint.read_stream(conn_id, stream_id, scratch) {
+            match self.endpoint.read_stream(conn_id, stream_id, &mut self.scratch) {
                 Ok(res) => {
-                    chunk.extend_from_slice(&scratch[..res.bytes_read]);
+                    chunk.extend_from_slice(&self.scratch[..res.bytes_read]);
                     if res.fin {
                         fin = true;
                         break;
@@ -1518,6 +1537,8 @@ impl QuicListener {
 
     /// The client reset the request or asked us to stop sending the response: the engine's
     /// stream is cut, which it sees as the client going away.
+    #[cold]
+    #[inline(never)]
     fn abandon_stream(&mut self, conn_id: ConnHandle, stream_id: StreamId) {
         // Its request and its wait for an acknowledgement go (a connection the relay never
         // gave HTTP/3 state has neither). One expression: there is no other branch to take.
@@ -1533,6 +1554,8 @@ impl QuicListener {
 
     /// Hands a request whose HEADERS arrived to the engine: converts it to its HTTP/1 head
     /// and opens the socket pair the engine adopts as a client connection.
+    #[cold]
+    #[inline(never)]
     fn start_relay(&mut self, conn_id: ConnHandle, stream_id: StreamId, buf: &[u8], fin: bool) {
         let Ok(Some((section, after))) = crate::h3_relay::first_headers(buf) else {
             self.respond(conn_id, stream_id, &mux_h3::encode_response(400, &[], b""));
@@ -1583,7 +1606,9 @@ impl QuicListener {
     }
 
     /// Moves request bytes to the engine and the engine's response to the client.
-    fn advance_relays(&mut self, scratch: &mut [u8]) {
+    #[cold]
+    #[inline(never)]
+    fn advance_relays(&mut self) {
         // Request bodies held back by `on_readable` while the engine was behind.
         let waiting: Vec<(ConnHandle, StreamId)> = self
             .relays
@@ -1592,11 +1617,12 @@ impl QuicListener {
             .map(|r| (r.conn, r.stream_id))
             .collect();
         for (c, sid) in waiting {
-            self.on_readable(c, sid, scratch);
+            self.on_readable(c, sid);
         }
 
         let mut out: Vec<(ConnHandle, StreamId, Vec<u8>, bool)> = Vec::new();
         let mut cancelled: Vec<(ConnHandle, StreamId)> = Vec::new();
+        let scratch = self.scratch.as_mut_slice();
         for r in &mut self.relays {
             if r.done {
                 continue;
