@@ -35,11 +35,11 @@ pub fn decode(buf: &[u8]) -> Result<(u64, usize), WireError> {
     if buf.len() < len {
         return Err(WireError::Truncated);
     }
-    let val = match len {
-        1 => u64::from(first & 0x3f),
-        2 => u64::from(u16::from_be_bytes([first & 0x3f, buf[1]])),
-        4 => u64::from(u32::from_be_bytes([first & 0x3f, buf[1], buf[2], buf[3]])),
-        8 => u64::from_be_bytes([
+    let val = match first >> 6 {
+        0 => u64::from(first & 0x3f),
+        1 => u64::from(u16::from_be_bytes([first & 0x3f, buf[1]])),
+        2 => u64::from(u32::from_be_bytes([first & 0x3f, buf[1], buf[2], buf[3]])),
+        _ => u64::from_be_bytes([
             first & 0x3f,
             buf[1],
             buf[2],
@@ -49,7 +49,6 @@ pub fn decode(buf: &[u8]) -> Result<(u64, usize), WireError> {
             buf[6],
             buf[7],
         ]),
-        _ => return Err(WireError::Truncated),
     };
     Ok((val, len))
 }
@@ -71,34 +70,30 @@ pub fn encode(v: u64, out: &mut [u8]) -> Result<usize, WireError> {
 /// or [`WireError::BufferTooShort`] if `out.len() < len`.
 #[allow(clippy::cast_possible_truncation)]
 pub fn encode_with_len(v: u64, len: usize, out: &mut [u8]) -> Result<usize, WireError> {
-    let fits = match len {
-        1 => v < (1u64 << 6),
-        2 => v < (1u64 << 14),
-        4 => v < (1u64 << 30),
-        8 => v <= MAX_VARINT,
-        _ => false,
-    };
-    if !fits {
-        return Err(WireError::VarIntOverflow);
-    }
-    if out.len() < len {
-        return Err(WireError::BufferTooShort);
-    }
     match len {
-        1 => {
+        1 if v < (1u64 << 6) => {
+            if out.is_empty() {
+                return Err(WireError::BufferTooShort);
+            }
             out[0] = v as u8;
         }
-        2 => {
-            let bytes = ((v as u16) | 0x4000).to_be_bytes();
-            out[..2].copy_from_slice(&bytes);
+        2 if v < (1u64 << 14) => {
+            if out.len() < 2 {
+                return Err(WireError::BufferTooShort);
+            }
+            out[..2].copy_from_slice(&((v as u16) | 0x4000).to_be_bytes());
         }
-        4 => {
-            let bytes = ((v as u32) | 0x8000_0000).to_be_bytes();
-            out[..4].copy_from_slice(&bytes);
+        4 if v < (1u64 << 30) => {
+            if out.len() < 4 {
+                return Err(WireError::BufferTooShort);
+            }
+            out[..4].copy_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
         }
-        8 => {
-            let bytes = (v | 0xc000_0000_0000_0000).to_be_bytes();
-            out[..8].copy_from_slice(&bytes);
+        8 if v <= MAX_VARINT => {
+            if out.len() < 8 {
+                return Err(WireError::BufferTooShort);
+            }
+            out[..8].copy_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes());
         }
         _ => return Err(WireError::VarIntOverflow),
     }

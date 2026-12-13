@@ -96,9 +96,7 @@ pub fn remove_header_protection(
     let (first_slice, after_first) = header.split_at_mut(1);
     let pn_slice = &mut after_first[pn_offset - 1..];
 
-    hp_key
-        .decrypt_in_place(sample, &mut first_slice[0], pn_slice)
-        .map_err(|_| WireError::CryptoFailed)?;
+    hp_key.decrypt_in_place(sample, &mut first_slice[0], pn_slice).map_err(|_| WireError::CryptoFailed)?;
 
     Ok(usize::from(first_slice[0] & 0x03) + 1)
 }
@@ -261,9 +259,7 @@ pub fn seal_in_place(
     {
         let (header, rest) = packet[..total_len].split_at_mut(header_len);
         let (payload, tag_slot) = rest.split_at_mut(payload_len);
-        let tag = pkt_key
-            .encrypt_in_place(pn, header, payload, None)
-            .map_err(|_| WireError::CryptoFailed)?;
+        let tag = pkt_key.encrypt_in_place(pn, header, payload, None).map_err(|_| WireError::CryptoFailed)?;
         tag_slot.copy_from_slice(tag.as_ref());
     }
 
@@ -306,9 +302,7 @@ pub fn retry_integrity_tag_v1(
         AeadKey::from(RETRY_INTEGRITY_KEY_V1),
         Iv::from(RETRY_INTEGRITY_NONCE_V1),
     );
-    let tag = key
-        .encrypt_in_place(0, &pseudo[..pseudo_len], &mut [], None)
-        .map_err(|_| WireError::CryptoFailed)?;
+    let tag = key.encrypt_in_place(0, &pseudo[..pseudo_len], &mut [], None).map_err(|_| WireError::CryptoFailed)?;
     let mut out = [0u8; RETRY_TAG_LEN];
     out.copy_from_slice(tag.as_ref());
     Ok(out)

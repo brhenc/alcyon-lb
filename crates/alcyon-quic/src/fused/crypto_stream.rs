@@ -316,41 +316,29 @@ impl FusedTls {
         let res = match std::mem::replace(&mut self.state, HsState::Failed) {
             HsState::Hs(n) => {
                 let mut next = n.process(&mut self.input, &mut events).map_err(tls_failure)?;
-                loop {
-                    match next {
-                        ServerHandshake::NeedsInput(n) => {
-                            if self.server_name.is_none() {
-                                self.server_name = n.side().server_name().map(|d| d.as_ref().to_owned());
-                            }
-                            self.state = HsState::Hs(n);
-                            break Ok(());
-                        }
-                        ServerHandshake::Accepted(a) => {
-                            self.server_name = a.client_hello().server_name().map(|d| d.as_ref().to_owned());
-                            let after = a
-                                .choose_config(Arc::clone(&self.config), self.local_params.clone(), &mut events)
-                                .map_err(tls_failure)?;
-                            next = if let ServerHandshake::NeedsInput(n) = after {
-                                n.process(&mut self.input, &mut events).map_err(tls_failure)?
-                            } else {
-                                after
-                            };
-                        }
-                        other => {
-                            let ServerHandshake::Complete(mut c) = other else {
-                                break Err(TlsFailure {
-                                    code: 0x0a,
-                                    reason: "unexpected QUIC server handshake state".into(),
-                                });
-                            };
-                            events.extend(c.events());
-                            provider::count_handshake(self.provider);
-                            self.state = HsState::Done(c);
-                            step.completed = true;
-                            break Ok(());
-                        }
+                // `rustls24::quic::ServerHandshake` is `#[non_exhaustive]`; only
+                // `NeedsInput`, `Accepted`, and `Complete` exist for QUIC v1 servers.
+                while let ServerHandshake::Accepted(a) = next {
+                    self.server_name = a.client_hello().server_name().map(|d| d.as_ref().to_owned());
+                    next = a
+                        .choose_config(Arc::clone(&self.config), self.local_params.clone(), &mut events)
+                        .map_err(tls_failure)?;
+                    if let ServerHandshake::NeedsInput(n) = next {
+                        next = n.process(&mut self.input, &mut events).map_err(tls_failure)?;
                     }
                 }
+                if let ServerHandshake::NeedsInput(n) = next {
+                    if self.server_name.is_none() {
+                        self.server_name = n.side().server_name().map(|d| d.as_ref().to_owned());
+                    }
+                    self.state = HsState::Hs(n);
+                } else if let ServerHandshake::Complete(mut c) = next {
+                    events.extend(c.events());
+                    provider::count_handshake(self.provider);
+                    self.state = HsState::Done(c);
+                    step.completed = true;
+                }
+                Ok(())
             }
             HsState::Done(mut c) => {
                 let r = c.read_hs(&mut self.input).map_err(tls_failure);
@@ -362,22 +350,19 @@ impl FusedTls {
         };
 
         for ev in events {
-            match ev {
-                QuicEvent::Message(m) => match self.tx_level {
+            if let QuicEvent::Message(m) = ev {
+                match self.tx_level {
                     Level::Initial => step.initial_crypto.extend_from_slice(&m),
                     Level::Handshake => step.handshake_crypto.extend_from_slice(&m),
                     Level::OneRtt => step.one_rtt_crypto.extend_from_slice(&m),
-                },
-                QuicEvent::KeyChange(KeyChange::Handshake { keys }) => {
-                    self.tx_level = Level::Handshake;
-                    step.handshake_keys = Some(keys);
                 }
-                QuicEvent::KeyChange(KeyChange::OneRtt { keys, next }) => {
-                    self.tx_level = Level::OneRtt;
-                    step.one_rtt_keys = Some(keys);
-                    step.one_rtt_next = Some(next);
-                }
-                _ => {}
+            } else if let QuicEvent::KeyChange(KeyChange::Handshake { keys }) = ev {
+                self.tx_level = Level::Handshake;
+                step.handshake_keys = Some(keys);
+            } else if let QuicEvent::KeyChange(KeyChange::OneRtt { keys, next }) = ev {
+                self.tx_level = Level::OneRtt;
+                step.one_rtt_keys = Some(keys);
+                step.one_rtt_next = Some(next);
             }
         }
 
