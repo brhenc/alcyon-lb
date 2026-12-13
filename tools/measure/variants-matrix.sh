@@ -27,7 +27,7 @@ run_locked() { # name cmd...
     game && { echo "$L $name: game running before, waiting 30 s"; sleep 30; continue; }
     [ "$(gov)" = "performance " ] || { echo "$L $name: governor $(gov), not performance" >&2; }
     echo "$L $name try $try start $(date +%H:%M:%S) loadavg $(cut -d' ' -f1-3 /proc/loadavg) governor $(gov)"
-    flock -x /tmp/alcyon-load.lock "$@" > "$OUT/$L.$name.out" 2>&1
+    flock -x /tmp/alcyon-load.lock env ALCYON_MEASURE_SLOT=A "$@" > "$OUT/$L.$name.out" 2>&1
     local rc=$?
     echo "$L $name end $(date +%H:%M:%S) loadavg $(cut -d' ' -f1-3 /proc/loadavg) rc $rc"
     if game; then echo "$L $name: game seen after the run, discarded"; continue; fi
