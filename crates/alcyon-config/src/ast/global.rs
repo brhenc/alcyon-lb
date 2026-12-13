@@ -453,6 +453,9 @@ pub struct GlobalSection {
     /// `tune.alcyon.quic-ack-frequency-max-delay`: milliseconds (1 to 16383) the peer may delay
     /// an acknowledgement; `None` is 25.
     pub quic_ack_frequency_max_delay_ms: Option<u32>,
+    /// `tune.alcyon.quic-transport quinn|fused` (Alcyon-only, Q-2): which QUIC transport drives
+    /// frontend listeners; `None` is `Quinn`.
+    pub quic_transport: Option<QuicTransportMode>,
     /// `tune.quic.listen off`: `quic4@`/`quic6@` binds get no UDP socket. T525.
     pub quic_listen: Option<bool>,
     /// `alcyon.debug.panic <request|response> <path-prefix>`: a test-only fault (T447), accepted
@@ -779,6 +782,28 @@ pub enum WarnStyle {
     Notice,
 }
 
+/// The QUIC transport driving frontend listeners (`tune.alcyon.quic-transport`, Q-2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum QuicTransportMode {
+    /// `quinn-proto` (default).
+    #[default]
+    Quinn,
+    /// Alcyon's own fused QUIC transport (`alcyon_quic::fused::FusedEndpoint`).
+    Fused,
+}
+
+impl QuicTransportMode {
+    /// The transport a configuration name means.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "quinn" => Some(Self::Quinn),
+            "fused" => Some(Self::Fused),
+            _ => None,
+        }
+    }
+}
+
 /// The rustls crypto provider TLS over TCP runs on (`tune.alcyon.crypto-provider`, T460).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TlsCryptoProvider {
@@ -885,6 +910,7 @@ impl Default for GlobalSection {
             buffers_limit: Default::default(),
             buffers_reserve: Default::default(),
             memory_prealloc: Default::default(),
+            quic_transport: Default::default(),
             crypto_provider: Default::default(),
             bufsize: Default::default(),
             bufsize_small: Default::default(),

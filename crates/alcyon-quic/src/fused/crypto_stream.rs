@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+//! CRYPTO frame reassembly, send buffer, and `rustls24::quic::ServerHandshake` driver.
+//!
+//! No 0-RTT support: early data is neither accepted nor negotiated.
+
+use std::sync::Arc;
+
+use alcyon_config::TlsCryptoProvider;
+use alcyon_tls::provider;
+use alcyon_tls::tcp::BindTls;
+use rustls24::error::AlertDescription;
+use rustls24::quic::{self as rq, KeyChange, QuicEvent, Secrets, ServerHandshake, Version};
+use rustls24::server::ServerSide;
+use rustls24::{Connection, ServerConfig, TlsInputBuffer};
+use zeroize::Zeroize;
+
+/// Maximum out-of-order CRYPTO bytes buffered per encryption level (DoS cap).
+const MAX_CRYPTO_OOO_BYTES: usize = 64 * 1024;
+
+/// Reassembles incoming `CRYPTO` frames at arbitrary offsets into a contiguous byte stream.
+#[derive(Default)]
+pub struct CryptoRecvBuf {
+    next_offset: u64,
+    ready: Vec<u8>,
+    ooo: Vec<(u64, Vec<u8>)>,
+    ooo_bytes: usize,
+}
+
+impl CryptoRecvBuf {
+    /// Inserts a `CRYPTO` frame slice at `offset`.
+    ///
+    /// Returns `false` if the out-of-order buffer cap would be exceeded.
+    pub fn push(&mut self, offset: u64, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let end = offset.saturating_add(data.len() as u64);
+        if end <= self.next_offset {
+            return true;
+        }
+        if offset <= self.next_offset {
+            let skip = usize::try_from(self.next_offset - offset).unwrap_or(data.len());
+            self.ready.extend_from_slice(&data[skip..]);
+            self.next_offset = end;
+            self.drain_ooo();
+            return true;
+        }
+        // Out of order: cap buffered bytes to avoid handshake memory DoS.
+        if self.ooo_bytes.saturating_add(data.len()) > MAX_CRYPTO_OOO_BYTES {
+            return false;
+        }
+        self.ooo_bytes += data.len();
+        self.ooo.push((offset, data.to_vec()));
+        self.ooo.sort_by_key(|(off, _)| *off);
+        true
+    }
+
+    fn drain_ooo(&mut self) {
+        let mut i = 0;
+        while i < self.ooo.len() {
+            let (off, ref seg) = self.ooo[i];
+            if off > self.next_offset {
+                break;
+            }
+            let end = off.saturating_add(seg.len() as u64);
+            if end > self.next_offset {
+                let skip = usize::try_from(self.next_offset - off).unwrap_or(seg.len());
+                self.ready.extend_from_slice(&seg[skip..]);
+                self.next_offset = end;
+            }
+            self.ooo_bytes = self.ooo_bytes.saturating_sub(seg.len());
+            i += 1;
+        }
+        if i > 0 {
+            self.ooo.drain(..i);
+        }
+    }
+
+    /// Takes any contiguous bytes ready to feed into TLS.
+    pub fn take_ready(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.ready)
+    }
+}
+
+impl Drop for CryptoRecvBuf {
+    fn drop(&mut self) {
+        self.ready.zeroize();
+        for (_, seg) in &mut self.ooo {
+            seg.zeroize();
+        }
+    }
+}
+
+/// Outbound `CRYPTO` byte stream for one encryption level (Initial or Handshake).
+#[derive(Default)]
+pub struct CryptoSendBuf {
+    data: Vec<u8>,
+    cursor: usize,
+    /// True once every byte written so far has been sent and acknowledged (or space discarded).
+    acked: bool,
+}
+
+impl CryptoSendBuf {
+    /// Appends TLS handshake bytes produced by rustls.
+    pub fn push(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.data.extend_from_slice(bytes);
+            self.acked = false;
+        }
+    }
+
+    /// Whether there are unsent bytes remaining.
+    #[must_use]
+    pub const fn has_unsent(&self) -> bool {
+        self.cursor < self.data.len()
+    }
+
+    /// Whether any data has been written and not yet acknowledged.
+    #[must_use]
+    pub const fn has_unacked(&self) -> bool {
+        !self.data.is_empty() && !self.acked
+    }
+
+    /// Returns `(offset, slice)` of up to `max_len` unsent bytes, advancing the cursor.
+    pub fn next_chunk(&mut self, max_len: usize) -> Option<(u64, &[u8])> {
+        if self.cursor >= self.data.len() || max_len == 0 {
+            return None;
+        }
+        let off = self.cursor;
+        let end = (off + max_len).min(self.data.len());
+        self.cursor = end;
+        Some((off as u64, &self.data[off..end]))
+    }
+
+    /// Marks the entire buffer for retransmission on PTO.
+    pub fn mark_retransmit(&mut self) {
+        if !self.data.is_empty() && !self.acked {
+            self.cursor = 0;
+        }
+    }
+
+    /// Marks all currently queued bytes as acknowledged.
+    pub fn mark_acked(&mut self) {
+        if self.cursor >= self.data.len() {
+            self.acked = true;
+        }
+    }
+}
+
+/// Encryption level for outbound TLS handshake flights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Initial,
+    Handshake,
+    OneRtt,
+}
+
+/// Output produced by one TLS handshake step.
+pub struct TlsStepOut {
+    pub initial_crypto: Vec<u8>,
+    pub handshake_crypto: Vec<u8>,
+    pub one_rtt_crypto: Vec<u8>,
+    pub handshake_keys: Option<rq::Keys>,
+    pub one_rtt_keys: Option<rq::Keys>,
+    pub one_rtt_next: Option<Secrets>,
+    pub completed: bool,
+}
+
+impl Default for TlsStepOut {
+    fn default() -> Self {
+        Self {
+            initial_crypto: Vec::new(),
+            handshake_crypto: Vec::new(),
+            one_rtt_crypto: Vec::new(),
+            handshake_keys: None,
+            one_rtt_keys: None,
+            one_rtt_next: None,
+            completed: false,
+        }
+    }
+}
+
+/// TLS handshake error mapped to a QUIC transport error code (RFC 9001 §4.8).
+#[derive(Debug)]
+pub struct TlsFailure {
+    /// QUIC error code (`0x100 + alert` or `PROTOCOL_VIOLATION` `0x0a`).
+    pub code: u64,
+    pub reason: String,
+}
+
+/// Input adapter for `rustls24::TlsInputBuffer` (wiped on drop).
+#[derive(Default)]
+struct TlsInput {
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl TlsInput {
+    fn push(&mut self, data: &[u8]) {
+        if self.start == self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+        }
+        self.buf.extend_from_slice(data);
+    }
+}
+
+impl TlsInputBuffer for TlsInput {
+    fn slice_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[self.start..]
+    }
+
+    fn discard(&mut self, n: usize) {
+        self.start = (self.start + n).min(self.buf.len());
+    }
+
+    fn received_close_notify(&mut self) {}
+
+    fn has_seen_eof(&self) -> bool {
+        false
+    }
+}
+
+impl Drop for TlsInput {
+    fn drop(&mut self) {
+        self.buf.zeroize();
+    }
+}
+
+enum HsState {
+    Hs(rq::NeedsInput<ServerSide>),
+    Done(Connection<ServerSide, rq::Quic>),
+    Failed,
+}
+
+/// Direct `rustls24::quic::ServerHandshake` driver for [`crate::fused::FusedEndpoint`].
+pub struct FusedTls {
+    state: HsState,
+    config: Arc<ServerConfig>,
+    provider: TlsCryptoProvider,
+    local_params: Vec<u8>,
+    tx_level: Level,
+    input: TlsInput,
+    server_name: Option<String>,
+}
+
+impl FusedTls {
+    /// Starts a new QUIC v1 TLS 1.3 server handshake on the bind's active provider.
+    #[must_use]
+    pub fn new(bind: &Arc<BindTls>, local_params: Vec<u8>) -> Self {
+        let cur = Arc::clone(bind).into_current();
+        Self {
+            state: HsState::Hs(ServerHandshake::start(Version::V1)),
+            config: Arc::clone(&cur.config),
+            provider: cur.provider,
+            local_params,
+            tx_level: Level::Initial,
+            input: TlsInput::default(),
+            server_name: None,
+        }
+    }
+
+    /// Whether the TLS handshake is complete.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self.state, HsState::Done(_))
+    }
+
+    /// Negotiated ALPN protocol, if any.
+    #[must_use]
+    pub fn alpn(&self) -> Option<Vec<u8>> {
+        let outputs: &rustls24::ConnectionOutputs = match &self.state {
+            HsState::Hs(n) => n,
+            HsState::Done(c) => c,
+            HsState::Failed => return None,
+        };
+        outputs.alpn_protocol().map(|p| p.as_ref().to_vec())
+    }
+
+    /// Client SNI, if provided.
+    #[must_use]
+    pub fn server_name(&self) -> Option<String> {
+        self.server_name.clone()
+    }
+
+    /// Raw peer transport parameters received in ClientHello, if available.
+    #[must_use]
+    pub fn peer_transport_params(&self) -> Option<&[u8]> {
+        match &self.state {
+            HsState::Hs(n) => n.quic_transport_parameters(),
+            HsState::Done(c) => c.quic_transport_parameters(),
+            HsState::Failed => None,
+        }
+    }
+
+    /// Feeds contiguous `CRYPTO` bytes into `rustls24` and drains produced messages and keys.
+    ///
+    /// Runs `alcyon_alloc::scrub_stack()` on exit while handshaking (T480 / T534).
+    #[inline(never)]
+    pub fn read_crypto(&mut self, data: &[u8]) -> Result<TlsStepOut, TlsFailure> {
+        let was_handshaking = !self.is_complete();
+        let res = self.read_crypto_inner(data);
+        if was_handshaking {
+            alcyon_alloc::scrub_stack();
+        }
+        res
+    }
+
+    fn read_crypto_inner(&mut self, data: &[u8]) -> Result<TlsStepOut, TlsFailure> {
+        self.input.push(data);
+        let mut events = Vec::new();
+        let mut step = TlsStepOut::default();
+
+        let res = match std::mem::replace(&mut self.state, HsState::Failed) {
+            HsState::Hs(n) => {
+                let mut next = n.process(&mut self.input, &mut events).map_err(tls_failure)?;
+                loop {
+                    match next {
+                        ServerHandshake::NeedsInput(n) => {
+                            if self.server_name.is_none() {
+                                self.server_name = n.side().server_name().map(|d| d.as_ref().to_owned());
+                            }
+                            self.state = HsState::Hs(n);
+                            break Ok(());
+                        }
+                        ServerHandshake::Accepted(a) => {
+                            self.server_name = a.client_hello().server_name().map(|d| d.as_ref().to_owned());
+                            let after = a
+                                .choose_config(Arc::clone(&self.config), self.local_params.clone(), &mut events)
+                                .map_err(tls_failure)?;
+                            next = if let ServerHandshake::NeedsInput(n) = after {
+                                n.process(&mut self.input, &mut events).map_err(tls_failure)?
+                            } else {
+                                after
+                            };
+                        }
+                        other => {
+                            let ServerHandshake::Complete(mut c) = other else {
+                                break Err(TlsFailure {
+                                    code: 0x0a,
+                                    reason: "unexpected QUIC server handshake state".into(),
+                                });
+                            };
+                            events.extend(c.events());
+                            provider::count_handshake(self.provider);
+                            self.state = HsState::Done(c);
+                            step.completed = true;
+                            break Ok(());
+                        }
+                    }
+                }
+            }
+            HsState::Done(mut c) => {
+                let r = c.read_hs(&mut self.input).map_err(tls_failure);
+                events.extend(c.events());
+                self.state = HsState::Done(c);
+                r
+            }
+            HsState::Failed => Err(TlsFailure { code: 0x0a, reason: "TLS handshake already failed".into() }),
+        };
+
+        for ev in events {
+            match ev {
+                QuicEvent::Message(m) => match self.tx_level {
+                    Level::Initial => step.initial_crypto.extend_from_slice(&m),
+                    Level::Handshake => step.handshake_crypto.extend_from_slice(&m),
+                    Level::OneRtt => step.one_rtt_crypto.extend_from_slice(&m),
+                },
+                QuicEvent::KeyChange(KeyChange::Handshake { keys }) => {
+                    self.tx_level = Level::Handshake;
+                    step.handshake_keys = Some(keys);
+                }
+                QuicEvent::KeyChange(KeyChange::OneRtt { keys, next }) => {
+                    self.tx_level = Level::OneRtt;
+                    step.one_rtt_keys = Some(keys);
+                    step.one_rtt_next = Some(next);
+                }
+                _ => {}
+            }
+        }
+
+        res?;
+        Ok(step)
+    }
+}
+
+fn tls_failure(e: rustls24::Error) -> TlsFailure {
+    let code = match AlertDescription::try_from(&e) {
+        Ok(alert) => 0x100 + u64::from(u8::from(alert)),
+        Err(()) => 0x0a,
+    };
+    TlsFailure { code, reason: e.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crypto_recv_reassembles_out_of_order_and_overlaps() {
+        let mut buf = CryptoRecvBuf::default();
+        assert!(buf.push(5, b"world"));
+        assert!(buf.take_ready().is_empty());
+        assert!(buf.push(0, b"hello"));
+        assert_eq!(buf.take_ready(), b"helloworld");
+        // Duplicate/overlap ignored.
+        assert!(buf.push(3, b"lo"));
+        assert!(buf.take_ready().is_empty());
+        assert!(buf.push(8, b"ld!"));
+        assert_eq!(buf.take_ready(), b"!");
+    }
+}

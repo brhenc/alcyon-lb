@@ -6177,14 +6177,27 @@ fn open_quic_bind(
         streams = streams.min(total);
     }
     qc.max_concurrent_bidi_streams = u64::from(streams);
-    let mut ql = crate::quic_listener::QuicListener::bind_for_worker(b.addr, tls, Some(qc), Some(worker_id))?;
+    let use_mux = h3_mux(g.and_then(|g| g.h3_mux));
+    // Q-2: relay mode stays on quinn; fused is listener-side mux mode only.
+    let quic_transport = if use_mux {
+        g.and_then(|g| g.quic_transport).unwrap_or_default()
+    } else {
+        alcyon_config::QuicTransportMode::Quinn
+    };
+    let mut ql = crate::quic_listener::QuicListener::bind_for_worker_with_mode(
+        b.addr,
+        tls,
+        Some(qc),
+        Some(worker_id),
+        quic_transport,
+    )?;
     ql.set_frontend(proxy_idx);
     ql.set_calculate_max_counters(config.global.as_ref().map_or(true, |g| g.stats_calculate_max_counters));
     // Only a configuration that reads them has each stream take the acknowledgement counts.
     ql.set_ack_fetches(config_mentions(config, "alcyon_fc_quic_ack_"));
     ql.gate_connections();
     ql.set_stream_max_total(total);
-    if h3_mux(config.global.as_ref().and_then(|g| g.h3_mux)) {
+    if use_mux {
         ql.serve_by_mux();
     }
 

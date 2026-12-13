@@ -33,6 +33,7 @@ pub use connection::{
 };
 pub use endpoint::{AckTotals, ConnInfo, ConnPhase, QuicEndpoint, ACK_TOTALS};
 pub use error::{QuicError, Result};
+pub use fused::FusedEndpoint;
 pub use listener::QuicListener;
 pub use table::ConnectionTable;
 pub use transport::{

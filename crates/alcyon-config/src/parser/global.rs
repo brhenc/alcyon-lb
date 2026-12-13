@@ -961,6 +961,26 @@ pub(crate) fn parse_global_directive(
             global.quic_ack_frequency_max_delay_ms = Some(ms);
             Ok(())
         }
+        // Q-2 (Alcyon-only): reaches `QuicListener::bind_for_worker` in `engine.rs`, choosing
+        // between `quinn-proto` (default) and `FusedEndpoint`.
+        "tune.alcyon.quic-transport" => {
+            const WANT: &str = "'tune.alcyon.quic-transport' expects 'quinn' or 'fused'";
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("{WANT}.")));
+            };
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(
+                    extra.line,
+                    extra.col,
+                    format!("'tune.alcyon.quic-transport' cannot handle unexpected argument '{}'.", extra.text),
+                ));
+            }
+            let Some(mode) = crate::ast::QuicTransportMode::from_name(&arg.text) else {
+                return Err(ConfigError::new(arg.line, arg.col, format!("{WANT}, got '{}'.", arg.text)));
+            };
+            global.quic_transport = Some(mode);
+            Ok(())
+        }
         "tune.alcyon.crypto-provider" => {
             const WANT: &str = "'tune.alcyon.crypto-provider' expects 'ring' or 'ring-alcyon'";
             let Some(arg) = tokens.get(1) else {

@@ -6,10 +6,16 @@
 //! Purely additive module implementing RFC 9000 wire framing/headers/varints and RFC 9001
 //! in-place header protection + AEAD open/seal directly over `rustls24::quic` keys.
 
+pub mod crypto_stream;
+pub mod endpoint;
 pub mod frame;
 pub mod header;
+pub mod params;
 pub mod protect;
+pub mod retry;
 pub mod varint;
+
+pub use endpoint::FusedEndpoint;
 
 #[cfg(test)]
 mod tests;
