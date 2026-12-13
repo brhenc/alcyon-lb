@@ -9092,7 +9092,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
 
         // 1. Expire scheduler timers
         self.scheduler.set_now(now);
-        let _ = self.scheduler.wake_expired_tasks();
+        // A pass with work queued polls without waiting (below), and the scan after the poll, at
+        // its fresher clock, wakes everything due by then in this same pass: a scan here would
+        // only walk the timer tree once more (T-Loop).
+        let busy = self.scheduler.run_queue_len() > 0;
+        if !busy {
+            let _ = self.scheduler.wake_expired_tasks();
+        }
 
         // 2. Determine epoll wait timeout based on scheduler. Queued tasklets count: a
         // session woken without a socket event -- the next pipelined request already in
@@ -9188,6 +9194,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             poll_timeout = Some(poll_timeout.map_or(remain, |t| t.min(remain)));
         }
         self.housekeeping.worked = false;
+        debug_assert!(!busy || poll_timeout == Some(Duration::ZERO), "a pass with work queued skipped the timer scan and would sleep");
 
         // 3. Poll readiness events
         let mut events = std::mem::take(&mut self.events);
@@ -26255,6 +26262,32 @@ mod nice_updates_tests {
             0,
             "stale nice_updates must not overwrite reused Task.nice"
         );
+    }
+}
+
+#[cfg(test)]
+mod step_timer_tests {
+    use super::*;
+
+    /// T-Loop: a pass that starts with work queued polls without waiting and skips the timer scan
+    /// before the poll (`step_at`); the scan after the poll wakes a timer due by then, so the timer
+    /// runs in that same pass, not one pass late.
+    #[test]
+    fn timer_due_in_a_busy_pass_runs_in_that_pass() {
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:0\n  http-request return status 200\n",
+        )
+        .expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let busy = engine.scheduler.create(WorkKind::new(Kind::Synthetic, 0)).expect("busy task");
+        let timer = engine.scheduler.create(WorkKind::new(Kind::Synthetic, 1)).expect("timer task");
+        let now = engine.tick_at(Instant::now());
+        engine.scheduler.queue_timer(timer, now);
+        engine.scheduler.tasklet_wakeup(busy, Class::Urgent, state::WOKEN_IO);
+        assert!(engine.scheduler.run_queue_len() > 0, "the pass must start with work queued");
+        let _ = engine.step(now);
+        assert!(!engine.scheduler.is_live(busy), "the queued task did not run");
+        assert!(!engine.scheduler.is_live(timer), "the timer due during a busy pass did not run in it");
     }
 }
 
