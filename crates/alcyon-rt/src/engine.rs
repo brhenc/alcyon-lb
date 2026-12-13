@@ -6174,6 +6174,8 @@ fn open_quic_bind(
     let mut ql = crate::quic_listener::QuicListener::bind_for_worker(b.addr, tls, Some(qc), Some(worker_id))?;
     ql.set_frontend(proxy_idx);
     ql.set_calculate_max_counters(config.global.as_ref().map_or(true, |g| g.stats_calculate_max_counters));
+    // Only a configuration that reads them has each stream take the acknowledgement counts.
+    ql.set_ack_fetches(config_mentions(config, "alcyon_fc_quic_ack_"));
     ql.gate_connections();
     ql.set_stream_max_total(total);
     if h3_mux(config.global.as_ref().and_then(|g| g.h3_mux)) {
@@ -6190,6 +6192,40 @@ fn open_quic_bind(
     poller.add(ql.borrowed_fd(), raw_fd_to_u64(lfd), true, false)?;
     quic_listeners.push(ql);
     Ok(())
+}
+
+/// Whether `needle` is written anywhere in `config` (a rule, an ACL, a log format, a
+/// variable's expression...): its `Debug` text is searched as it is written, a piece at a
+/// time, without building it. Run once per QUIC bind at load (H3-E0).
+fn config_mentions(config: &Config, needle: &str) -> bool {
+    use std::fmt::Write as _;
+    /// The end of the text seen so far (a match may straddle two pieces), and whether it matched.
+    struct Find<'a> {
+        needle: &'a str,
+        tail: String,
+        found: bool,
+    }
+    impl std::fmt::Write for Find<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            if self.found {
+                // Stops the formatting: the answer is known.
+                return Err(std::fmt::Error);
+            }
+            self.tail.push_str(s);
+            self.found = self.tail.contains(self.needle);
+            // Keep what may begin a match the next piece ends.
+            let keep = self.needle.len().saturating_sub(1);
+            let mut cut = self.tail.len().saturating_sub(keep);
+            while !self.tail.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.tail.drain(..cut);
+            Ok(())
+        }
+    }
+    let mut f = Find { needle, tail: String::new(), found: false };
+    let _ = write!(f, "{config:?}");
+    f.found
 }
 
 /// A section's timeouts. Its own `timeout` lines are in `own`; the legacy fields carry
@@ -13139,9 +13175,11 @@ fn h3_child_facts(sess: &mut TcpSession, owner: &TcpSession, quic_listeners: &[c
     if owner.client_proto == ClientProto::H3 {
         sess.client_proto = ClientProto::H3;
     }
-    // T569: the connection's acknowledgement counts as this request found them.
-    if let Some(h3) = owner.h3_owner() {
-        let facts = quic_listeners.get(h3.listener as usize).and_then(|ql| ql.ack_facts(h3.conn));
+    // T569: the connection's acknowledgement counts as this request found them, for a
+    // configuration that reads them (H3-E0): the response head refreshes them (T587) only
+    // where they were taken.
+    if let Some((h3, ql)) = owner.h3_owner().and_then(|h3| Some((h3, quic_listeners.get(h3.listener as usize).filter(|ql| ql.ack_fetches())?))) {
+        let facts = ql.ack_facts(h3.conn);
         if let Some(c) = sess.h2_child_mut() {
             c.quic_ack = Some(crate::proxy::QuicAckSrc { listener: h3.listener, conn: h3.conn, facts });
         }
@@ -26554,5 +26592,29 @@ mod purge_tests {
         engine.run_housekeeping(1 << hk::PURGE, std::time::Instant::now());
         assert!(engine.housekeeping.purge_pending.is_none(), "no purge was started");
         assert!(engine.proxies[0].srv_set().live().next().is_some(), "the server is still there");
+    }
+}
+
+#[cfg(test)]
+mod config_mentions_tests {
+    use super::config_mentions;
+
+    /// H3-E0: the `alcyon_fc_quic_ack_*` fetches are found wherever the configuration writes
+    /// them, a match straddling two pieces of the `Debug` text and non-ASCII text before it
+    /// included; a configuration without them is told so.
+    #[test]
+    fn a_fetch_is_found_wherever_the_configuration_writes_it() {
+        let cfg = |rules: &str| {
+            alcyon_config::parse_str(&format!(
+                "defaults\n  mode http\nfrontend fe\n  bind 127.0.0.1:0\n{rules}  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n"
+            ))
+            .expect("parse")
+        };
+        assert!(!config_mentions(&cfg(""), "alcyon_fc_quic_ack_"));
+        assert!(config_mentions(&cfg("  http-request set-var(txn.s) alcyon_fc_quic_ack_ratio\n"), "alcyon_fc_quic_ack_"));
+        assert!(config_mentions(&cfg("  http-request set-header x-é \"%[alcyon_fc_quic_ack_excess]\"\n"), "alcyon_fc_quic_ack_"));
+        assert!(config_mentions(&cfg("  http-request deny if { alcyon_fc_quic_ack_only_rcvd gt 3 }\n"), "alcyon_fc_quic_ack_"));
+        // Non-ASCII text right where a piece is cut, before and without the fetch.
+        assert!(!config_mentions(&cfg("  http-request set-header x-a \"ééééééééééééééééééé\"\n"), "alcyon_fc_quic_ack_"));
     }
 }
