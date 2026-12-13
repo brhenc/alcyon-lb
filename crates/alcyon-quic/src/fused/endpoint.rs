@@ -942,6 +942,8 @@ impl FusedEndpoint {
 
     fn build_conn_datagram(&mut self, handle: ConnHandle, now: Instant, buf: &mut [u8]) -> Option<Transmit> {
         let factor = self.config.anti_amplification_factor;
+        let cfg_af = self.config.ack_frequency;
+        let pkt_thresh = u64::from(self.config.packet_threshold.max(1));
         let ack_sink = self.ack_sink.clone();
         let conn = self.conn_mut(handle)?;
         if !conn.has_pending_tx() {
@@ -992,7 +994,9 @@ impl FusedEndpoint {
                 &mut buf[pos..max_dgram],
             ) {
                 pos += n;
-                conn.recovery.on_packet_sent(0, pkt);
+                if let Some(evicted) = conn.recovery.on_packet_sent(0, pkt) {
+                    requeue_lost_packets(conn, 0, &[evicted], cfg_af, pkt_thresh);
+                }
                 if init_probe {
                     conn.recovery.loss_probes[0] -= 1;
                 }
@@ -1016,7 +1020,9 @@ impl FusedEndpoint {
                 &mut buf[pos..max_dgram],
             ) {
                 pos += n;
-                conn.recovery.on_packet_sent(1, pkt);
+                if let Some(evicted) = conn.recovery.on_packet_sent(1, pkt) {
+                    requeue_lost_packets(conn, 1, &[evicted], cfg_af, pkt_thresh);
+                }
                 if hs_probe {
                     conn.recovery.loss_probes[1] -= 1;
                 }
@@ -1073,7 +1079,9 @@ impl FusedEndpoint {
                         sink.ack_eliciting_sent.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                conn.recovery.on_packet_sent(2, pkt);
+                if let Some(evicted) = conn.recovery.on_packet_sent(2, pkt) {
+                    requeue_lost_packets(conn, 2, &[evicted], cfg_af, pkt_thresh);
+                }
                 if app_probe {
                     conn.recovery.loss_probes[2] -= 1;
                 }

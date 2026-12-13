@@ -28,6 +28,12 @@ pub const MAX_STREAM_FRAMES_PER_PKT: usize = 4;
 /// Maximum number of ACK ranges tracked inline in [`AckTracker`].
 const MAX_ACK_RANGES: usize = 32;
 
+/// Maximum number of tracked packets retained in a [`SentSpace`] queue.
+///
+/// Prevents unbounded growth if a peer sends ack-eliciting traffic without
+/// ever acknowledging our packets (for example, long runs of ACK-only sends).
+pub const MAX_SENT_SPACE_ENTRIES: usize = 2048;
+
 /// Bitflags for control frames carried in a sent packet, used for retransmission on loss.
 pub const CTRL_HANDSHAKE_DONE: u16 = 1 << 0;
 pub const CTRL_MAX_DATA: u16 = 1 << 1;
@@ -308,6 +314,28 @@ impl SentSpace {
         self.discarded = true;
     }
 
+    pub fn evict_oldest_if_full(&mut self, cc: &mut CongestionController) -> Option<SentPacket> {
+        self.trim_front();
+        if self.queue.len() < MAX_SENT_SPACE_ENTRIES {
+            return None;
+        }
+        let mut evicted = self.queue.pop_front()?;
+        self.base_pn = self.base_pn.saturating_add(1);
+        self.trim_front();
+        if evicted.acked || evicted.declared_lost {
+            return None;
+        }
+        evicted.declared_lost = true;
+        if evicted.in_flight {
+            if evicted.ack_eliciting {
+                self.in_flight_ack_eliciting = self.in_flight_ack_eliciting.saturating_sub(1);
+            }
+            cc.remove_in_flight(u64::from(evicted.size));
+            return Some(evicted);
+        }
+        None
+    }
+
     fn trim_front(&mut self) {
         while let Some(front) = self.queue.front() {
             if front.acked || front.declared_lost {
@@ -564,7 +592,11 @@ impl RecoveryState {
         }
     }
 
-    pub fn on_packet_sent(&mut self, level: usize, pkt: SentPacket) {
+    pub fn on_packet_sent(&mut self, level: usize, pkt: SentPacket) -> Option<SentPacket> {
+        let evicted = self.spaces[level].evict_oldest_if_full(&mut self.cc);
+        if evicted.is_some() {
+            self.lost_packets = self.lost_packets.saturating_add(1);
+        }
         if pkt.in_flight {
             self.cc.on_packet_sent(u64::from(pkt.size));
         }
@@ -572,6 +604,7 @@ impl RecoveryState {
             self.ack_stats.ack_eliciting_sent = self.ack_stats.ack_eliciting_sent.saturating_add(1);
         }
         self.spaces[level].on_sent(pkt);
+        evicted
     }
 
     pub fn discard_space(&mut self, level: usize) {
@@ -1056,5 +1089,41 @@ mod tests {
         rec.discard_space(2);
         assert_eq!(rec.cc.bytes_in_flight, 0);
         assert_eq!(rec.loss_probes[2], 0);
+    }
+
+    #[test]
+    fn q4_sent_space_queue_is_capped_without_acks() {
+        let t0 = Instant::now();
+        let mut rec = RecoveryState::new(Duration::from_millis(50), 1200, 3);
+        // Send one in-flight ack-eliciting packet followed by 3000 ACK-only packets
+        // with no incoming ACKs from the peer.
+        assert!(rec.on_packet_sent(2, SentPacket::new(0, t0, 1200, true, true)).is_none());
+        let mut evicted_in_flight = Vec::new();
+        for pn in 1..=3000u64 {
+            if let Some(ev) = rec.on_packet_sent(
+                2,
+                SentPacket::new(pn, t0 + Duration::from_millis(pn), 64, false, false),
+            ) {
+                evicted_in_flight.push(ev.pn);
+            }
+        }
+        assert!(
+            rec.spaces[2].queue.len() <= MAX_SENT_SPACE_ENTRIES,
+            "SentSpace.queue must stay bounded without ACKs, got {}",
+            rec.spaces[2].queue.len()
+        );
+        assert_eq!(
+            evicted_in_flight,
+            vec![0],
+            "only the evicted in-flight packet should be returned for requeue"
+        );
+        assert_eq!(
+            rec.cc.bytes_in_flight, 0,
+            "evicted in-flight packet must be removed from bytes_in_flight"
+        );
+        assert_eq!(
+            rec.spaces[2].in_flight_ack_eliciting, 0,
+            "evicted in-flight ack-eliciting packet must decrement in_flight_ack_eliciting"
+        );
     }
 }
