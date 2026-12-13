@@ -2150,7 +2150,10 @@ impl TcpSession {
         // The log the connection started for its next stream; a session that served a
         // stream before keeps its request line's memory.
         c.strm.log.clone_from(&owner.strm.log);
-        c.tracked_sc.clone_from(&owner.tracked_sc);
+        // No `track-sc` on either side (the usual case): nothing to copy, nor to drop (H3-E0).
+        if !(owner.tracked_sc.is_empty() && c.tracked_sc.is_empty()) {
+            c.tracked_sc.clone_from(&owner.tracked_sc);
+        }
         c.is_first_req = owner.is_first_req;
         // A session that served a stream before has its role and its strings still.
         if let Some(H2Role::Child(ch)) = c.h2_role.as_deref_mut() {
