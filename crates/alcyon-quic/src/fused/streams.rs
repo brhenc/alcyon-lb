@@ -227,6 +227,48 @@ impl StreamState {
     }
 }
 
+/// Number of 64-bit words in [`ClosedSeqSet`] (1024 concurrent stream window).
+const CLOSED_SEQ_WORDS: usize = 16;
+
+/// Allocation-free sliding bitset tracking closed/reaped peer-initiated stream sequences.
+///
+/// All sequences `< base` are closed; bit `i` in `bits` is 1 iff sequence `base + i`
+/// has been closed. This lets out-of-order lower-numbered peer streams (implicitly
+/// opened per RFC 9000 §2.1) open lazily while preventing closed streams from ever
+/// being resurrected by late frames.
+#[derive(Default)]
+struct ClosedSeqSet {
+    base: u64,
+    bits: [u64; CLOSED_SEQ_WORDS],
+}
+
+impl ClosedSeqSet {
+    #[inline]
+    fn is_closed(&self, seq: u64) -> bool {
+        let Some(off) = seq.checked_sub(self.base) else {
+            return true;
+        };
+        let word = (off / 64) as usize;
+        word < CLOSED_SEQ_WORDS && (self.bits[word] & (1u64 << (off % 64))) != 0
+    }
+
+    fn mark_closed(&mut self, seq: u64) {
+        if let Some(off) = seq.checked_sub(self.base) {
+            let word = (off / 64) as usize;
+            if word < CLOSED_SEQ_WORDS {
+                self.bits[word] |= 1u64 << (off % 64);
+                while (self.bits[0] & 1) != 0 {
+                    self.base += 1;
+                    for i in 0..CLOSED_SEQ_WORDS - 1 {
+                        self.bits[i] = (self.bits[i] >> 1) | (self.bits[i + 1] << 63);
+                    }
+                    self.bits[CLOSED_SEQ_WORDS - 1] >>= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Actions produced by incoming stream / flow-control frames.
 #[derive(Default)]
 pub struct RxStreamOutcome {
@@ -250,6 +292,9 @@ pub struct StreamTable {
     /// Highest client-initiated stream sequence seen (+1), for `MAX_STREAMS` validation.
     highest_client_bidi_count: u64,
     highest_client_uni_count: u64,
+    /// Allocation-free sliding bitsets of closed/reaped client-initiated stream sequences.
+    closed_client_bidi: ClosedSeqSet,
+    closed_client_uni: ClosedSeqSet,
     /// Local (server-advertised) limits.
     local_max_streams_bidi: u64,
     local_max_streams_uni: u64,
@@ -299,6 +344,8 @@ impl StreamTable {
             next_server_uni: 3,
             highest_client_bidi_count: 0,
             highest_client_uni_count: 0,
+            closed_client_bidi: ClosedSeqSet::default(),
+            closed_client_uni: ClosedSeqSet::default(),
             local_max_streams_bidi: local_tp.initial_max_streams_bidi,
             local_max_streams_uni: local_tp.initial_max_streams_uni,
             local_bidi_window_count: local_tp.initial_max_streams_bidi,
@@ -395,7 +442,9 @@ impl StreamTable {
             }
         }
         if reaped && is_client_initiated(id) {
+            let seq = id >> 2;
             if is_uni(id) {
+                self.closed_client_uni.mark_closed(seq);
                 self.completed_client_uni = self.completed_client_uni.saturating_add(1);
                 let target = self.completed_client_uni.saturating_add(self.local_uni_window_count);
                 if target >= self.local_max_streams_uni.saturating_add(self.local_uni_window_count / 2) {
@@ -403,6 +452,7 @@ impl StreamTable {
                     self.max_streams_uni_to_send = Some(target);
                 }
             } else {
+                self.closed_client_bidi.mark_closed(seq);
                 self.completed_client_bidi = self.completed_client_bidi.saturating_add(1);
                 let target = self.completed_client_bidi.saturating_add(self.local_bidi_window_count);
                 if target >= self.local_max_streams_bidi.saturating_add((self.local_bidi_window_count / 2).max(1)) {
@@ -432,22 +482,22 @@ impl StreamTable {
         let seq = id >> 2;
         let count = seq.saturating_add(1);
         let (rx_win, tx_win) = if is_uni(id) {
+            if self.closed_client_uni.is_closed(seq) {
+                return Ok(false);
+            }
             if count > self.local_max_streams_uni {
                 return Err(ERR_STREAM_LIMIT);
             }
-            if count <= self.highest_client_uni_count {
-                return Ok(false);
-            }
-            self.highest_client_uni_count = count;
+            self.highest_client_uni_count = self.highest_client_uni_count.max(count);
             (self.local_stream_rx_window_uni, 0)
         } else {
+            if self.closed_client_bidi.is_closed(seq) {
+                return Ok(false);
+            }
             if count > self.local_max_streams_bidi {
                 return Err(ERR_STREAM_LIMIT);
             }
-            if count <= self.highest_client_bidi_count {
-                return Ok(false);
-            }
-            self.highest_client_bidi_count = count;
+            self.highest_client_bidi_count = self.highest_client_bidi_count.max(count);
             (self.local_stream_rx_window_bidi, self.peer_max_stream_data_bidi_local)
         };
         let st = StreamState::new(id, rx_win, tx_win);
@@ -579,6 +629,12 @@ impl StreamTable {
             return Err(ERR_STREAM_STATE);
         }
         let mut out = RxStreamOutcome::default();
+        if is_client_initiated(stream_id) {
+            let is_new = self.ensure_peer_stream(stream_id)?;
+            if is_new {
+                out.opened = Some((StreamId(stream_id), StreamDirection::Bidirectional));
+            }
+        }
         let mut dropped = 0u64;
         if let Some(st) = self.get_mut(stream_id) {
             if !st.tx_reset && !st.tx_fin_sent {
@@ -1468,5 +1524,91 @@ mod tests {
             .expect("late uni STREAM must not error");
         assert_eq!(late_u.opened, None);
         assert!(!tbl.contains(2));
+    }
+
+    #[test]
+    fn out_of_order_peer_streams_open_lazily_and_deliver_data() {
+        let mut tp = TransportParams::default();
+        tp.initial_max_streams_bidi = 100;
+        tp.initial_max_streams_uni = 100;
+        tp.initial_max_data = 1 << 20;
+        tp.initial_max_stream_data_bidi_local = 65536;
+        tp.initial_max_stream_data_bidi_remote = 65536;
+        tp.initial_max_stream_data_uni = 65536;
+        let mut tbl = StreamTable::new(&tp);
+        tbl.apply_peer_params(&tp);
+
+        // Client bidi streams arrive out of order: 8, then 4, then 0 (RFC 9000 §2.1/3.2).
+        for (id, payload) in [(8u64, b"s8".as_slice()), (4, b"s4"), (0, b"s0")] {
+            let out = tbl
+                .on_stream(StreamFrame {
+                    stream_id: id,
+                    offset: 0,
+                    fin: true,
+                    has_len: true,
+                    data: payload,
+                })
+                .expect("ooo bidi stream");
+            assert_eq!(
+                out.opened,
+                Some((StreamId(id), StreamDirection::Bidirectional)),
+                "bidi stream {id} must report opened"
+            );
+            assert_eq!(out.readable, Some(StreamId(id)));
+            let mut got = Vec::new();
+            let (n, fin) = tbl
+                .drain_stream_direct(StreamId(id), 64, |s, _| got.extend_from_slice(s))
+                .expect("drain bidi");
+            assert_eq!(n, payload.len());
+            assert!(fin);
+            assert_eq!(got, payload);
+        }
+
+        // Same for client uni streams: 6 before 2.
+        for (id, payload) in [(6u64, b"u6".as_slice()), (2, b"u2")] {
+            let out = tbl
+                .on_stream(StreamFrame {
+                    stream_id: id,
+                    offset: 0,
+                    fin: true,
+                    has_len: true,
+                    data: payload,
+                })
+                .expect("ooo uni stream");
+            assert_eq!(
+                out.opened,
+                Some((StreamId(id), StreamDirection::Unidirectional)),
+                "uni stream {id} must report opened"
+            );
+            assert_eq!(out.readable, Some(StreamId(id)));
+            let mut got = Vec::new();
+            let (n, fin) = tbl
+                .drain_stream_direct(StreamId(id), 64, |s, _| got.extend_from_slice(s))
+                .expect("drain uni");
+            assert_eq!(n, payload.len());
+            assert!(fin);
+            assert_eq!(got, payload);
+        }
+
+        // Open bidi 20 first, then RESET_STREAM on never-opened lower id 12 and
+        // STOP_SENDING on never-opened lower id 16: both must open and reset, not ignore.
+        let s20 = tbl
+            .on_stream(StreamFrame {
+                stream_id: 20,
+                offset: 0,
+                fin: false,
+                has_len: true,
+                data: b"x",
+            })
+            .expect("open 20");
+        assert_eq!(s20.opened, Some((StreamId(20), StreamDirection::Bidirectional)));
+
+        let r12 = tbl.on_reset_stream(12, 0x07, 0).expect("reset 12");
+        assert_eq!(r12.opened, Some((StreamId(12), StreamDirection::Bidirectional)));
+        assert_eq!(r12.readable, Some(StreamId(12)));
+
+        let ss16 = tbl.on_stop_sending(16, 0x09).expect("stop_sending 16");
+        assert_eq!(ss16.opened, Some((StreamId(16), StreamDirection::Bidirectional)));
+        assert_eq!(ss16.stopped, Some((StreamId(16), 0x09)));
     }
 }

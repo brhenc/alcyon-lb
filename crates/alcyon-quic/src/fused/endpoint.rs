@@ -688,6 +688,13 @@ impl FusedEndpoint {
                     {
                         match res {
                             Ok(out) => {
+                                if let Some((sid, dir)) = out.opened {
+                                    self.event_queue.push_back(TransportEvent::StreamOpened {
+                                        conn: handle,
+                                        stream_id: sid,
+                                        dir,
+                                    });
+                                }
                                 if let Some((sid, code)) = out.stopped {
                                     self.event_queue.push_back(TransportEvent::StreamStopped {
                                         conn: handle,
@@ -2069,6 +2076,9 @@ mod tests {
         s2.process_frames(handle, 2, &fbuf[..n_bad_r], now);
         assert!(s2.conn_ref(handle).expect("c").closing.is_some());
         s2.conn_mut(handle).expect("c").closing = None;
+        // STOP_SENDING on a never-opened client bidi stream (id 12) opens and stops it.
+        let n_new_ss = encode_frame(&Frame::StopSending { stream_id: 12, error_code: 0x05 }, &mut fbuf).expect("ss12");
+        s2.process_frames(handle, 2, &fbuf[..n_new_ss], now);
         // Invalid STOP_SENDING on client uni stream 2 -> sets closing
         let n_bad_ss = encode_frame(&Frame::StopSending { stream_id: 2, error_code: 1 }, &mut fbuf).expect("ss");
         s2.process_frames(handle, 2, &fbuf[..n_bad_ss], now);
