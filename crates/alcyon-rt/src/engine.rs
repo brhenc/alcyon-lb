@@ -4413,7 +4413,12 @@ fn stream_facts_of<const AT_LOG: bool>(sess: &crate::proxy::StreamCore, conn: cr
 /// (`src/http_ana.c`), after the rules ran. `Alcyon` stamps its `request` at parse for
 /// the log's `%Tq`, which the log's contexts read.
 fn request_phase_facts(sess: &TcpSession) -> alcyon_sample::StreamFacts {
-    let mut facts = stream_facts::<false>(sess, None, true);
+    request_phase_facts_of(&sess.core, sess.conn_ref())
+}
+
+/// [`request_phase_facts`] from the stream's core and its connection.
+fn request_phase_facts_of(core: &crate::proxy::StreamCore, conn: crate::proxy::ConnRef<'_>) -> alcyon_sample::StreamFacts {
+    let mut facts = stream_facts_of::<false>(core, conn, None, true);
     if let Some(timers) = facts.timers.as_mut() {
         timers[1] = -1;
     }
@@ -4551,62 +4556,253 @@ fn stream_sample_ctx_of<'a>(
     }
 }
 
-/// CP4a-2: what a request rule's sample reads of the session at the fetch, rather than copied
-/// into a context per rule: the same expressions the rule's context was assembled from.
-impl alcyon_sample::LiveReq for TcpSession {
+/// CP4a-2: what a request rule's sample reads of the stream at the fetch, rather than copied
+/// into a context per rule: the same expressions the rule's context was assembled from. It is
+/// the stream's parts plus the connection's cold view (E3-5c stage 4a batch 4), so a stream of
+/// a multiplexed connection supplies one from its own parts and its owner's connection; a
+/// `TcpSession` builds one per fetch (`TcpSession::live`, `#[inline(always)]`: a handful of
+/// pointer copies, of which the fetch keeps the ones it reads; nothing is stored).
+pub(crate) struct LiveStream<'a> {
+    pub parts: LiveParts<'a>,
+    pub cc: crate::proxy::ColdConn<'a>,
+}
+
+/// The stream's own parts: everything a live fetch reads that is not the connection's. The
+/// `TcpSession` shims answer the fetches that need no connection value from this alone, so a
+/// fetch of the request's path builds no connection view.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveParts<'a> {
+    pub core: &'a crate::proxy::StreamCore,
+    pub facts: &'a crate::proxy::ConnFacts,
+    pub local: &'a crate::proxy::StreamLocal,
+}
+
+// The inherent methods return `'a` data (the trait's are tied to the borrow of the view), so
+// the by-value view of `TcpSession::live` can answer a fetch and go.
+impl<'a> LiveParts<'a> {
+    #[inline(always)]
     fn client_addr(&self) -> Option<SocketAddr> {
         self.local.client_addr
     }
+    #[inline(always)]
     fn server_addr(&self) -> Option<SocketAddr> {
         self.local.server_addr
     }
-    fn so_name(&self) -> Option<&str> {
+    #[inline(always)]
+    fn last_rule(&self) -> Option<(&'a str, u32)> {
+        last_rule_at(self.core.strm.log.last_rule)
+    }
+    #[inline(always)]
+    fn prio(&self) -> (i32, i32) {
+        (self.core.strm.log.prio_class, self.core.strm.log.prio_offset)
+    }
+    #[inline(always)]
+    fn cur_max_retries(&self) -> Option<u16> {
+        Some(self.core.max_retries)
+    }
+    #[inline(always)]
+    fn so_name(&self) -> Option<&'a str> {
         self.facts.so_name.as_deref()
     }
-    fn proxy_tlvs(&self) -> Option<&[u8]> {
-        self.proxy_info.as_ref().map(|p| p.tlv_data.as_slice())
-    }
-    fn saved_syn(&self) -> Option<&[u8]> {
-        self.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref())
-    }
-    fn ssl_fc(&self) -> alcyon_sample::SslFacts<'_> {
-        crate::proxy::ssl_fc(&self.cli_xprt, self.h2_role.as_deref())
-    }
-    fn ssl_fc_crt_name(&self) -> Option<&str> {
-        crate::proxy::ssl_fc_crt_name(&self.cli_xprt, self.h2_role.as_deref())
-    }
-    fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'_>> {
+    #[inline(always)]
+    fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'a>> {
         self.core.htx_slice()
     }
+    #[inline(always)]
+    fn req_uri(&self) -> Option<&'a str> {
+        self.core.req_uri.as_deref()
+    }
+    #[inline(always)]
+    fn req_method(&self) -> Option<&'a str> {
+        self.core.req_method.as_deref()
+    }
+    #[inline(always)]
+    fn req_headers(&self) -> Option<&'a [(String, String)]> {
+        self.core.req_headers.as_deref()
+    }
+    #[inline(always)]
+    fn req_body(&self) -> Option<&'a [u8]> {
+        txn_req_body(self.core)
+    }
+    #[inline(always)]
+    fn captures_req_hdr(&self) -> Option<&'a [Option<Vec<u8>>]> {
+        Some(&self.core.strm.log.req_captures)
+    }
+    #[inline(always)]
+    fn unique_id(&self) -> Option<&'a str> {
+        self.core.strm.log.unique_id.as_deref()
+    }
+}
+
+impl<'a> LiveStream<'a> {
+    #[inline(always)]
+    fn proxy_tlvs(&self) -> Option<&'a [u8]> {
+        self.cc.proxy_tlvs()
+    }
+    #[inline(always)]
+    fn saved_syn(&self) -> Option<&'a [u8]> {
+        self.cc.saved_syn()
+    }
+    #[inline(always)]
+    fn ssl_fc(&self) -> alcyon_sample::SslFacts<'a> {
+        self.cc.ssl_fc()
+    }
+    #[inline(always)]
+    fn ssl_fc_crt_name(&self) -> Option<&'a str> {
+        self.cc.ssl_fc_crt_name()
+    }
+    #[inline(always)]
+    fn term_state(&self) -> Option<[u8; 2]> {
+        Some(sess_term_state(self.parts.core, self.cc.conn))
+    }
+}
+
+impl alcyon_sample::LiveReq for LiveStream<'_> {
+    fn client_addr(&self) -> Option<SocketAddr> {
+        LiveParts::client_addr(&self.parts)
+    }
+    fn server_addr(&self) -> Option<SocketAddr> {
+        LiveParts::server_addr(&self.parts)
+    }
+    fn so_name(&self) -> Option<&str> {
+        LiveParts::so_name(&self.parts)
+    }
+    fn proxy_tlvs(&self) -> Option<&[u8]> {
+        LiveStream::proxy_tlvs(self)
+    }
+    fn saved_syn(&self) -> Option<&[u8]> {
+        LiveStream::saved_syn(self)
+    }
+    fn ssl_fc(&self) -> alcyon_sample::SslFacts<'_> {
+        LiveStream::ssl_fc(self)
+    }
+    fn ssl_fc_crt_name(&self) -> Option<&str> {
+        LiveStream::ssl_fc_crt_name(self)
+    }
+    fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'_>> {
+        LiveParts::htx_slice(&self.parts)
+    }
     fn req_uri(&self) -> Option<&str> {
-        self.req_uri.as_deref()
+        LiveParts::req_uri(&self.parts)
     }
     fn req_method(&self) -> Option<&str> {
-        self.req_method.as_deref()
+        LiveParts::req_method(&self.parts)
     }
     fn req_headers(&self) -> Option<&[(String, String)]> {
-        self.req_headers.as_deref()
+        LiveParts::req_headers(&self.parts)
     }
     fn req_body(&self) -> Option<&[u8]> {
-        txn_req_body(self)
+        LiveParts::req_body(&self.parts)
     }
     fn captures_req_hdr(&self) -> Option<&[Option<Vec<u8>>]> {
-        Some(&self.strm.log.req_captures)
+        LiveParts::captures_req_hdr(&self.parts)
     }
     fn unique_id(&self) -> Option<&str> {
-        self.strm.log.unique_id.as_deref()
+        LiveParts::unique_id(&self.parts)
     }
     fn last_rule(&self) -> Option<(&str, u32)> {
-        last_rule_at(self.strm.log.last_rule)
+        LiveParts::last_rule(&self.parts)
     }
     fn prio(&self) -> (i32, i32) {
-        (self.strm.log.prio_class, self.strm.log.prio_offset)
+        LiveParts::prio(&self.parts)
     }
+    fn term_state(&self) -> Option<[u8; 2]> {
+        LiveStream::term_state(self)
+    }
+    fn cur_max_retries(&self) -> Option<u16> {
+        LiveParts::cur_max_retries(&self.parts)
+    }
+}
+
+
+/// The session as a live stream: its own parts and its own connection. Delegates field by
+/// field to [`LiveStream`]'s inherent methods, which are `#[inline(always)]`.
+impl alcyon_sample::LiveReq for TcpSession {
+    #[inline]
+    fn client_addr(&self) -> Option<SocketAddr> {
+        self.live_parts().client_addr()
+    }
+    #[inline]
+    fn server_addr(&self) -> Option<SocketAddr> {
+        self.live_parts().server_addr()
+    }
+    #[inline]
+    fn so_name(&self) -> Option<&str> {
+        self.live_parts().so_name()
+    }
+    #[inline]
+    fn proxy_tlvs(&self) -> Option<&[u8]> {
+        self.cold_conn().proxy_tlvs()
+    }
+    #[inline]
+    fn saved_syn(&self) -> Option<&[u8]> {
+        self.cold_conn().saved_syn()
+    }
+    #[inline]
+    fn ssl_fc(&self) -> alcyon_sample::SslFacts<'_> {
+        self.cold_conn().ssl_fc()
+    }
+    #[inline]
+    fn ssl_fc_crt_name(&self) -> Option<&str> {
+        self.cold_conn().ssl_fc_crt_name()
+    }
+    #[inline]
+    fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'_>> {
+        self.live_parts().htx_slice()
+    }
+    #[inline]
+    fn req_uri(&self) -> Option<&str> {
+        self.live_parts().req_uri()
+    }
+    #[inline]
+    fn req_method(&self) -> Option<&str> {
+        self.live_parts().req_method()
+    }
+    #[inline]
+    fn req_headers(&self) -> Option<&[(String, String)]> {
+        self.live_parts().req_headers()
+    }
+    #[inline]
+    fn req_body(&self) -> Option<&[u8]> {
+        self.live_parts().req_body()
+    }
+    #[inline]
+    fn captures_req_hdr(&self) -> Option<&[Option<Vec<u8>>]> {
+        self.live_parts().captures_req_hdr()
+    }
+    #[inline]
+    fn unique_id(&self) -> Option<&str> {
+        self.live_parts().unique_id()
+    }
+    #[inline]
+    fn last_rule(&self) -> Option<(&str, u32)> {
+        self.live_parts().last_rule()
+    }
+    #[inline]
+    fn prio(&self) -> (i32, i32) {
+        self.live_parts().prio()
+    }
+    #[inline]
     fn term_state(&self) -> Option<[u8; 2]> {
         Some(sess_term_state(&self.core, self.conn_ref()))
     }
+    #[inline]
     fn cur_max_retries(&self) -> Option<u16> {
-        Some(self.max_retries)
+        self.live_parts().cur_max_retries()
+    }
+}
+
+impl TcpSession {
+    /// This session's [`LiveStream`]: its stream parts and its own connection.
+    #[inline(always)]
+    fn live(&self) -> LiveStream<'_> {
+        LiveStream { parts: self.live_parts(), cc: self.cold_conn() }
+    }
+
+    /// The stream's parts alone, for the fetches that read no connection value.
+    #[inline(always)]
+    fn live_parts(&self) -> LiveParts<'_> {
+        LiveParts { core: &self.core, facts: &self.facts, local: &self.local }
     }
 }
 
@@ -5520,14 +5716,14 @@ impl DoLogPoint {
 #[cold]
 #[inline(never)]
 fn emit_http_req_do_log(
-    sess: &TcpSession,
+    live: &LiveStream<'_>,
     proxies: &crate::table::Table,
     proxy_idx: usize,
     pages_idx: usize,
     phase: &alcyon_sample::PhaseCtx<'_>,
     emit: LogEmit<'_>,
 ) {
-    let mut facts = phase.stream.clone().unwrap_or_else(|| request_phase_facts(sess));
+    let mut facts = phase.stream.clone().unwrap_or_else(|| request_phase_facts_of(live.parts.core, live.cc.conn));
     facts.req_in = 0;
     facts.res_in = 0;
     let phase_og = alcyon_sample::PhaseCtx {
@@ -5535,15 +5731,15 @@ fn emit_http_req_do_log(
         stream: Some(facts),
         ..phase.clone()
     };
-    let sc = SampleContext::live(&phase_og, sess);
-    let mut data = session_log_data(sess, &proxies[proxy_idx], &proxies[pages_idx], emit.pid);
+    let sc = SampleContext::live(&phase_og, live);
+    let mut data = session_log_data_of(live.parts.core, live.parts.facts, live.parts.local, &live.cc, &proxies[proxy_idx], &proxies[pages_idx], emit.pid);
     data.bytes_in = 0;
     data.bytes_out = 0;
     emit_step_log_with(
         &proxies[proxy_idx],
         emit,
         alcyon_config::ast::logging::LogProfileStepKind::HttpReq,
-        stream_log_level(sess.strm.log.log_level, &proxies[proxy_idx], false),
+        stream_log_level(live.parts.core.strm.log.log_level, &proxies[proxy_idx], false),
         &data,
         &sc,
     );
@@ -20075,7 +20271,7 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::DoLog => {
                         if let Some(emit) = step_emit {
-                            emit_http_req_do_log(sess, proxies, proxy_idx, pages_idx, &phase, *emit);
+                            emit_http_req_do_log(&sess.live(), proxies, proxy_idx, pages_idx, &phase, *emit);
                         }
                     }
                     alcyon_config::HttpReqAction::SetLogLevel(l) => {
@@ -22708,7 +22904,7 @@ fn wait_for_request_body(
 
 /// The body a `wait-for-body` saw (X6): a view into the request buffer, behind the head as it is
 /// now (the rules after the wait may have rewritten the head), or the un-framed copy.
-fn txn_req_body(sess: &TcpSession) -> Option<&[u8]> {
+fn txn_req_body(sess: &crate::proxy::StreamCore) -> Option<&[u8]> {
     match sess.strm.txn.as_ref()?.req_body.as_ref()? {
         crate::txn::ReqBody::Owned(b) => Some(b),
         crate::txn::ReqBody::InPlace(len) => {
@@ -22722,7 +22918,7 @@ fn txn_req_body(sess: &TcpSession) -> Option<&[u8]> {
 /// The length of the request head in the request buffer: none of an HTTP/2 or HTTP/3 head
 /// still in its HTX alone (X4, `TcpSession::req_head_pending`), all of the buffer for one
 /// not yet whole.
-fn req_head_len(sess: &TcpSession) -> usize {
+fn req_head_len(sess: &crate::proxy::StreamCore) -> usize {
     let data = sess.req.readable();
     if sess.req_head_pending {
         0
