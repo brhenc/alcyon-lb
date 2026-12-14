@@ -401,7 +401,10 @@ impl StreamLog {
         *bytes_in_at_start = src.bytes_in_at_start;
         *bytes_out_at_start = src.bytes_out_at_start;
         *t_handshake = src.t_handshake;
-        *uniq_id = src.uniq_id;
+        // Each H2/H3 stream gets its own monotonic `%rt` (`uniq_id`), matching HAProxy's
+        // per-stream `stream_new` id even when multiple streams start concurrently before any
+        // finishes (E3-3 fix 3).
+        *uniq_id = STREAM_COUNTER.fetch_add(1, Ordering::Relaxed);
         // Per-stream fields: never populated on an H2/H3 owner connection, reset in place.
         *request = None;
         *queue = None;

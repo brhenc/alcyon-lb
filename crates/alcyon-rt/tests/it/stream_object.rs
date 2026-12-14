@@ -525,9 +525,10 @@ fn a_stream_log_init_from_conn_copies_conn_fields_and_resets_per_stream() {
     assert!(to.request_line.as_deref().is_none() && to.unique_id.is_none());
     assert_eq!((to.status, to.prio_class), (None, 0));
     assert_eq!(
-        (to.bytes_in_at_start, to.bytes_out_at_start, to.t_handshake, to.uniq_id, to.first_byte),
-        (7, 9, 42, from.uniq_id, from.first_byte)
+        (to.bytes_in_at_start, to.bytes_out_at_start, to.t_handshake, to.first_byte),
+        (7, 9, 42, from.first_byte)
     );
+    assert_ne!(to.uniq_id, from.uniq_id, "each child stream gets a fresh %rt uniq_id");
 }
 
 /// CP3: the session of an HTTP/2 stream that ends is parked where it stands: its entry is not

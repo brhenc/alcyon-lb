@@ -711,3 +711,70 @@ fn h2_accept_proxy_forwards_authority_via_send_proxy_v2() {
     );
 }
 
+/// Two concurrent H2 streams on one connection must receive distinct `%rt` (`uniq_id`) values.
+///
+/// Oracle (HAProxy 3.5-dev11, `log-format "rt=%rt r=%r"` on concurrent `/slow` + `/fast`):
+/// `rt=0 r=GET http://localhost/slow HTTP/2.0` and `rt=1 r=GET http://localhost/fast HTTP/2.0`.
+#[test]
+fn h2_concurrent_streams_get_distinct_rt_uniq_ids() {
+    let gate = Gate::new();
+    let be = TestBackend::start(Arc::clone(&gate));
+    let syslog = SyslogSink::start();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fe_addr = common::reserve_addr();
+    let cfg_path = dir.path().join("alcyon.cfg");
+    let cfg = format!(
+        "global\n  nbthread 1\n  log 127.0.0.1:{} local0\n\
+         defaults\n  mode http\n  log global\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend fe\n  bind {fe_addr} proto h2\n\
+         \x20 log-format \"rt=%rt path=%HU\"\n\
+         \x20 default_backend be\n\
+         backend be\n  server s1 {}\n",
+        syslog.port, be.addr
+    );
+    std::fs::write(&cfg_path, cfg).expect("write cfg");
+    let mut child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon"))
+        .arg("-f")
+        .arg(&cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn alcyon");
+    assert!(common::wait_listening(fe_addr), "alcyon did not listen on {fe_addr}");
+
+    let mut s = TcpStream::connect(fe_addr).expect("connect h2");
+    s.set_nodelay(true).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.write_all(CLIENT_PREFACE).unwrap();
+    s.write_all(&frame_bytes(FrameType::Settings, 0, 0, &[])).unwrap();
+    s.write_all(&frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &h2_headers("/slow"))).unwrap();
+    s.write_all(&frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, &h2_headers("/fast"))).unwrap();
+
+    let mut ended = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ended.len() < 2 && Instant::now() < deadline {
+        let Some((hdr, _)) = read_frame(&mut s) else { break };
+        if hdr.frame_type == FrameType::Settings && hdr.flags & FLAG_ACK == 0 {
+            let _ = s.write_all(&frame_bytes(FrameType::Settings, FLAG_ACK, 0, &[]));
+        } else if matches!(hdr.frame_type, FrameType::Headers | FrameType::Data) && hdr.flags & FLAG_END_STREAM != 0 {
+            ended.insert(hdr.stream_id);
+            if hdr.stream_id == 3 {
+                gate.open();
+            }
+        }
+    }
+    drop(s);
+
+    let logs = syslog.wait_for_matching(2, Duration::from_secs(3), |l| l.contains("/slow") || l.contains("/fast"));
+    common::stop(&mut child);
+    assert_eq!(logs.len(), 2, "expected 2 logs, got: {logs:?}");
+    let rt_of = |l: &str| -> String {
+        l.split_whitespace()
+            .find_map(|tok| tok.strip_prefix("rt="))
+            .unwrap_or_else(|| panic!("missing rt= in {l}"))
+            .to_string()
+    };
+    let rt0 = rt_of(&logs[0]);
+    let rt1 = rt_of(&logs[1]);
+    assert_ne!(rt0, rt1, "concurrent H2 streams must have distinct %rt ids: {logs:?}");
+}
