@@ -178,10 +178,9 @@ fn run_row(bin: &str, row: &Row) -> Result<(u64, String, u64), String> {
     let backend_released = Arc::clone(&released);
     let backend_side = row.side;
     let backend_thread = thread::spawn(move || {
-        let Ok((conn, _)) = backend.accept() else {
+        let Some(mut conn) = common::accept_until_released(&backend, &backend_released) else {
             return;
         };
-        let mut conn = conn;
         if let Err(_) = conn.set_read_timeout(Some(Duration::from_secs(10))) {
             return;
         }
@@ -424,4 +423,24 @@ fn mode_http_refuses_fin_timeouts() {
         err.contains("'timeout client-fin' is implemented for 'mode tcp' only in Alcyon"),
         "wrong inherited mode-http refusal: {err}"
     );
+}
+
+/// The backend thread of a row whose proxy never connects must still end once the row is
+/// released, or `run_row` hangs in its join (T660: a 300 s suite hang).
+#[test]
+fn an_unconnected_backend_ends_when_released() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let released = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = Arc::clone(&released);
+    thread::spawn(move || {
+        let got = common::accept_until_released(&listener, &r).is_some();
+        let _ = tx.send(got);
+    });
+    thread::sleep(Duration::from_millis(100));
+    released.store(true, Ordering::SeqCst);
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(got) => assert!(!got, "nothing connected, yet a connection was accepted"),
+        Err(_) => panic!("the accept did not end within 3 s of the release"),
+    }
 }

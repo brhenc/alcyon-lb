@@ -346,3 +346,25 @@ pub fn reference(rel: &str) -> Option<std::path::PathBuf> {
         None
     }
 }
+
+/// Accepts one connection (a backend's, from the proxy), or gives up once `released` is set. A
+/// plain `accept()` blocks forever when the proxy never connects (a row whose client could
+/// not connect, a proxy that died), and the coordinator then hangs joining this thread.
+pub fn accept_until_released(listener: &std::net::TcpListener, released: &std::sync::atomic::AtomicBool) -> Option<std::net::TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    loop {
+        match listener.accept() {
+            Ok((conn, _)) => {
+                conn.set_nonblocking(false).ok()?;
+                return Some(conn);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if released.load(std::sync::atomic::Ordering::SeqCst) {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
