@@ -7163,4 +7163,74 @@ mod tests {
         t.set(5, None);
         assert!(t.get(5).is_none());
     }
+
+    /// E3-3 covercheck: `PooledRspHead::deref_mut` / `try_new`, `H2Child::set_rsp_head`
+    /// overwriting an existing pooled head in place, and `h2_child_done(..., keep=false)`
+    /// clearing `rsp_head` and `late_trailers` before stashing `sp.role`.
+    #[test]
+    fn rsp_head_pool_helpers_and_h2_child_done_clear_spare_role() {
+        use alcyon_alloc::Poolable;
+        use alcyon_proto::response_head::{check_response_head, ResponseHead};
+
+        assert!(super::PooledRspHead::try_new().is_none());
+
+        let extract_index = |raw: &[u8]| match check_response_head(raw, false) {
+            ResponseHead::Valid { index, .. } => index,
+            ResponseHead::Invalid => None,
+        };
+        let h200 = extract_index(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n").expect("valid 200");
+        let h201 = extract_index(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n").expect("valid 201");
+        assert!(extract_index(b"NOT_HTTP\r\n\r\n").is_none());
+
+        let mut owner = super::TcpSession::new_with_mode(
+            super::ClientSide::H2Child,
+            super::Mode::Http,
+            Vec::new(),
+            Vec::new(),
+            super::Timeouts::default(),
+            0,
+            alcyon_sched::Tick::ETERNITY,
+        );
+        owner.h2_ctx = Some(Box::new(alcyon_proto::mux_h2::H2MuxContext::new(alcyon_proto::ConnId(1), true)));
+        owner.h2_role = Some(Box::new(super::H2Role::Owner(super::H2Owner::default())));
+        let mut child = super::TcpSession::new_with_mode(
+            super::ClientSide::H2Child,
+            super::Mode::Http,
+            Vec::new(),
+            Vec::new(),
+            super::Timeouts::default(),
+            0,
+            alcyon_sched::Tick::ETERNITY,
+        );
+        child.h2_role = Some(Box::new(super::H2Role::Child(super::H2Child {
+            owner: None,
+            stream: super::H2ActiveStream { id: 1, body: Default::default(), chunk_out: false },
+            late_trailers: None,
+            rsp_head: None,
+            reset: false,
+            rst_code: None,
+            finished: false,
+            conn_end: None,
+            owner_tx_pending: false,
+            rst: None,
+            goaway: None,
+            tls: None,
+            quic_ack: None,
+            req_abs: super::ReqText::default(),
+            owner_fd: None,
+        })));
+        let ch = child.h2_child_mut().expect("child role");
+        ch.set_rsp_head(Some(h200));
+        assert_eq!(ch.rsp_head.as_deref().map(|h| h.status), Some(200));
+        // Overwrite existing pooled RspHead in place + exercise PooledRspHead::deref_mut.
+        ch.set_rsp_head(Some(h201));
+        assert_eq!(ch.rsp_head.as_deref().map(|h| h.status), Some(201));
+        ch.rsp_head.as_deref_mut().expect("rsp_head present").status = 204;
+        assert_eq!(ch.rsp_head.as_deref().map(|h| h.status), Some(204));
+
+        // `h2_child_done` with `keep = false` stashes `sp.role` after clearing `rsp_head`.
+        owner.h2_child_done(&mut child, None, false);
+        let spare = owner.h2_owner().and_then(|o| o.spare.role.as_deref()).expect("spare role stashed");
+        assert!(matches!(spare, super::H2Role::Child(sp_ch) if sp_ch.rsp_head.is_none() && sp_ch.late_trailers.is_none()));
+    }
 }

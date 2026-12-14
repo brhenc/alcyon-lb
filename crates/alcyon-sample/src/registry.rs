@@ -11918,4 +11918,14 @@ mod map_cov_tests {
         };
         assert_eq!(eval_compiled_map(&cm, Smp::Sint(1)), None);
     }
+
+    #[test]
+    fn owner_proxy_tlvs_leave_none_clears_buffer() {
+        let mut tlvs = vec![0x02, 0x00, 0x03, b'a', b'b', b'c'];
+        super::enter_owner_proxy_tlvs(&mut tlvs);
+        assert!(tlvs.is_empty());
+        super::with_owner_proxy_tlvs(|got| assert_eq!(got, Some(&[0x02, 0x00, 0x03, b'a', b'b', b'c'][..])));
+        super::leave_owner_proxy_tlvs(None);
+        super::with_owner_proxy_tlvs(|got| assert_eq!(got, None));
+    }
 }
