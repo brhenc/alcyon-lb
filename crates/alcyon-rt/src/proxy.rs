@@ -981,6 +981,7 @@ pub fn reserve_scrape_boxes(n: usize) {
 pub fn register_pools() {
     SCRAPE_BOXES.register();
     PENDCONN.register();
+    TRACKED_SC_POOL.register();
 }
 
 /// The request's method or URI as the session keeps it between requests (T436): one `String`
@@ -1208,13 +1209,14 @@ pub enum ClientProto {
 /// The (table, key) a stick counter slot tracks.
 pub type ScSlot = Option<(usize, StickKey)>;
 
-/// The slots a session tracks stick counters in (`track-sc*`). Slots 0 and 1 are inline; slot 2
-/// is inline too until a slot above it is tracked (`global tune.stick-counters <n>` raises the
-/// ceiling from 3 to `n`), then slots 2..=100 move to one box. No wider than the three inline
-/// slots it replaces: `TcpSession` is held per connection and its size is bounded
-/// (`tests/it/struct_sizes.rs`).
+/// The slots a session or stream tracks stick counters in (`track-sc*`). Slots 0 and 1 are
+/// inline; slot 2 is inline too until a slot above it is tracked (`global tune.stick-counters <n>`
+/// raises the ceiling from 3 to `n`), then slots 2..=100 move to one box.
+///
+/// Held behind [`TrackedSc`] (a `ColdBox` backed by [`TRACKED_SC_POOL`], E3-2) so `TcpSession`
+/// pays only 8 bytes inline and untracked connections allocate nothing.
 #[derive(Debug, Clone, Default)]
-pub struct TrackedSc {
+pub struct TrackedScInner {
     inline: [ScSlot; 2],
     high: HighSc,
 }
@@ -1228,7 +1230,183 @@ enum HighSc {
     Boxed(Box<[ScSlot; 99]>),
 }
 
+alcyon_alloc::declare_pool!(
+    /// `show pools` `tracked_sc`: pooled [`TrackedScInner`] boxes for sessions and streams with
+    /// `track-sc*` rules (E3-2).
+    pub static TRACKED_SC_POOL: Pool<Box<TrackedScInner>> = alcyon_alloc::PoolSpec::new("tracked_sc");
+);
+
+impl alcyon_alloc::Poolable for Box<TrackedScInner> {
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<TrackedScInner>()
+    }
+
+    fn reset(&mut self, _wipe: bool) {
+        TrackedScInner::clear(self);
+    }
+
+    fn try_new() -> Option<Self> {
+        Some(Box::new(TrackedScInner::default()))
+    }
+}
+
+/// Cold, pool-backed wrapper around [`TrackedScInner`] (8 bytes inline on [`TcpSession`], E3-2).
+///
+/// Untracked sessions and H2/H3 streams without stream-level `track-sc*` rules hold `None` and
+/// allocate nothing. Returning a box on `clear()` or `Drop` recycles it into [`TRACKED_SC_POOL`].
+#[derive(Debug)]
+pub struct TrackedSc(alcyon_alloc::ColdBox<TrackedScInner>);
+
+impl Default for TrackedSc {
+    #[inline]
+    fn default() -> Self {
+        Self(alcyon_alloc::ColdBox::none())
+    }
+}
+
+impl Drop for TrackedSc {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.reset(&TRACKED_SC_POOL);
+    }
+}
+
 impl TrackedSc {
+    /// Empty (unallocated) tracked-counter set.
+    #[must_use]
+    #[inline]
+    pub const fn none() -> Self {
+        Self(alcyon_alloc::ColdBox::none())
+    }
+
+    /// Whether a cold box is currently allocated.
+    #[must_use]
+    #[inline]
+    pub fn is_allocated(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Inner slots, if a box is allocated.
+    #[must_use]
+    #[inline]
+    pub fn as_inner(&self) -> Option<&TrackedScInner> {
+        self.0.as_ref()
+    }
+
+    /// The (table, key) a slot tracks, or `None`.
+    #[must_use]
+    #[inline]
+    pub fn get(&self, slot: usize) -> Option<&(usize, StickKey)> {
+        self.0.as_ref()?.get(slot)
+    }
+
+    /// The (table, key) a slot tracks, mutably.
+    #[must_use]
+    #[inline]
+    pub fn get_mut(&mut self, slot: usize) -> Option<&mut (usize, StickKey)> {
+        self.0.as_mut()?.get_mut(slot)
+    }
+
+    /// Set (or clear, with `None`) the slot's (table, key). Allocates a pooled box on the first
+    /// `Some` write.
+    #[inline]
+    pub fn set(&mut self, slot: usize, v: ScSlot) {
+        if v.is_none() {
+            if let Some(t) = self.0.as_mut() {
+                t.set(slot, None);
+            }
+            return;
+        }
+        if let Some(t) = self.0.get_or_init(&TRACKED_SC_POOL) {
+            t.set(slot, v);
+        }
+    }
+
+    /// Whether no slot holds anything (the usual case).
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(TrackedScInner::is_empty)
+    }
+
+    /// Clear every slot and return any allocated box to [`TRACKED_SC_POOL`].
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0.reset(&TRACKED_SC_POOL);
+    }
+
+    /// Whether the slots above 2 are in use (an overflow box is allocated).
+    #[must_use]
+    #[inline]
+    pub fn has_high(&self) -> bool {
+        self.0.as_ref().is_some_and(TrackedScInner::has_high)
+    }
+
+    /// Calls `f(slot, &(table, key))` for every slot that holds one, in slot order.
+    #[inline]
+    pub fn for_each(&self, f: impl FnMut(usize, &(usize, StickKey))) {
+        if let Some(t) = self.0.as_ref() {
+            t.for_each(f);
+        }
+    }
+}
+
+thread_local! {
+    /// Fast-path flag: `true` only while an H2/H3 child stream is running AND its live owner
+    /// connection has an allocated `TrackedSc` box (E3-2).
+    static OWNER_SC_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The live owner connection's `TrackedSc`, swapped in for the duration of a child stream's
+    /// run and swapped back on every exit point (mirroring `alcyon_sample::vars::enter_sess`).
+    static OWNER_SC: std::cell::RefCell<TrackedSc> = const { std::cell::RefCell::new(TrackedSc::none()) };
+}
+
+/// Bind an H2/H3 owner connection's `TrackedSc` for the duration of a child stream's run (E3-2).
+/// Zero cost when the owner tracks no stick counters.
+#[inline]
+pub fn enter_owner_sc(owner: &mut TrackedSc) {
+    if owner.is_allocated() {
+        OWNER_SC.with(|cell| {
+            *cell.borrow_mut() = std::mem::replace(owner, TrackedSc::none());
+        });
+        OWNER_SC_SET.set(true);
+    }
+}
+
+/// Return the bound owner `TrackedSc` to `owner` (or recycle it into `TRACKED_SC_POOL` if
+/// `owner` is `None`). No-op if nothing was bound.
+#[inline]
+pub fn leave_owner_sc(owner: Option<&mut TrackedSc>) {
+    if OWNER_SC_SET.replace(false) {
+        OWNER_SC.with(|cell| {
+            let taken = std::mem::replace(&mut *cell.borrow_mut(), TrackedSc::none());
+            if let Some(o) = owner {
+                *o = taken;
+            }
+        });
+    }
+}
+
+/// Run `f` with the bound owner connection's [`TrackedScInner`], if any. Fast-path is a single
+/// thread-local bool check.
+#[inline]
+pub fn with_owner_sc<R>(f: impl FnOnce(&TrackedScInner) -> R) -> Option<R> {
+    if !OWNER_SC_SET.get() {
+        return None;
+    }
+    OWNER_SC.with(|cell| {
+        let guard = cell.borrow();
+        guard.as_inner().map(f)
+    })
+}
+
+/// Whether the bound owner connection currently tracks `slot`.
+#[must_use]
+#[inline]
+pub fn owner_sc_has(slot: usize) -> bool {
+    with_owner_sc(|t| t.get(slot).is_some()).unwrap_or(false)
+}
+
+impl TrackedScInner {
     /// The (table, key) a slot tracks, or `None`.
     #[must_use]
     #[inline]
@@ -2148,10 +2326,9 @@ impl TcpSession {
         // The log the connection started for its next stream; a session that served a
         // stream before keeps its request line's memory.
         c.strm.log.clone_from(&owner.strm.log);
-        // No `track-sc` on either side (the usual case): nothing to copy, nor to drop (H3-E0).
-        if !(owner.tracked_sc.is_empty() && c.tracked_sc.is_empty()) {
-            c.tracked_sc.clone_from(&owner.tracked_sc);
-        }
+        // (The connection's `tracked_sc` is not copied: each run of the stream binds the
+        // connection's slots via `enter_owner_sc`, E3-2; the child holds only its own
+        // stream-level `track-sc*` slots.)
         c.is_first_req = owner.is_first_req;
         // A session that served a stream before has its role and its strings still.
         if let Some(H2Role::Child(ch)) = c.h2_role.as_deref_mut() {
@@ -2397,19 +2574,8 @@ impl TcpSession {
     /// are armed again for the next request, with this deadline.
     pub fn h2_child_done(&mut self, child: &mut TcpSession, inspect: Option<Tick>, keep: bool) {
         // Other streams may be served beside this one: the rest of the connection's state is
-        // left as they made it. (Its `sess.` variables are the connection's, live: E3-1.)
-        // The child's slots that this session does not track yet are handed over.
-        if !child.tracked_sc.is_empty() {
-            let top = if child.tracked_sc.has_high() { 100 } else { 2 };
-            for slot in 0..=top {
-                if self.tracked_sc.get(slot).is_none() {
-                    if let Some(v) = child.tracked_sc.get(slot).cloned() {
-                        child.tracked_sc.set(slot, None);
-                        self.tracked_sc.set(slot, Some(v));
-                    }
-                }
-            }
-        }
+        // left as they made it. (Its `sess.` variables and `tracked_sc` slots are the
+        // connection's, live: E3-1, E3-2; stream-level `track-sc*` slots are never handed back.)
         self.stick_acct_in = self.stick_acct_in.max(child.stick_acct_in);
         self.stick_out_pending += child.stick_out_pending + child.strm.log.bytes_from_server;
         self.strm.log.reset(self.bytes_in, self.bytes_out);
@@ -6232,7 +6398,7 @@ mod tests {
 
     #[test]
     fn tracked_sc_overflow_iter_and_clear() {
-        let mut t = TrackedSc::default();
+        let mut t = super::TrackedScInner::default();
         assert!(t.is_empty());
         t.set(3, Some((7, stick_key())));
         t.set(9, Some((8, stick_key())));
@@ -6812,10 +6978,10 @@ mod tests {
         assert_eq!(parse_netscaler_cip(magic, &std(&b4_hl4, b"GET / HTTP/1.1\r\n")), Err(CipError::BadProto));
     }
 
-    /// `h2_child_done` hands the stream's tracked slots to its owner, inline and in the
-    /// overflow box alike, and gives the child back nothing.
+    /// E3-2: `h2_child_done` never merges stream-level tracked slots back into the owner
+    /// connection, and leaves the owner's own slots untouched.
     #[test]
-    fn h2_child_done_hands_slots_to_the_owner() {
+    fn h2_child_done_does_not_merge_child_slots_to_owner() {
         use alcyon_stick_table::entry::StickKey;
         use std::net::Ipv4Addr;
         let key = StickKey::Ip(Ipv4Addr::new(127, 0, 0, 1).into());
@@ -6837,63 +7003,23 @@ mod tests {
             0,
             alcyon_sched::Tick::ETERNITY,
         );
+        owner.tracked_sc.set(0, Some((5, key.clone())));
         child.tracked_sc.set(1, Some((7, key.clone())));
         child.tracked_sc.set(3, Some((8, key.clone())));
         child.tracked_sc.set(100, Some((9, key.clone())));
         owner.h2_child_done(&mut child, None, false);
-        assert_eq!(owner.tracked_sc.get(1), Some(&(7, key.clone())));
-        assert_eq!(owner.tracked_sc.get(3), Some(&(8, key.clone())));
-        assert_eq!(owner.tracked_sc.get(100), Some(&(9, key.clone())));
-        assert!(child.tracked_sc.get(1).is_none());
-        assert!(child.tracked_sc.get(3).is_none());
-        assert!(child.tracked_sc.get(100).is_none());
+        assert_eq!(owner.tracked_sc.get(0), Some(&(5, key.clone())));
+        assert!(owner.tracked_sc.get(1).is_none());
+        assert!(owner.tracked_sc.get(3).is_none());
+        assert!(owner.tracked_sc.get(100).is_none());
     }
 
-    /// A slot the owner already holds stays the owner's: the child keeps its own and keeps
-    /// the overflow box it had.
-    #[test]
-    fn h2_child_done_leaves_an_owned_slot_to_the_owner() {
-        use alcyon_stick_table::entry::StickKey;
-        use std::net::Ipv4Addr;
-        let key = StickKey::Ip(Ipv4Addr::new(127, 0, 0, 1).into());
-        let mut owner = super::TcpSession::new_with_mode(
-            super::ClientSide::H2Child,
-            super::Mode::Http,
-            Vec::new(),
-            Vec::new(),
-            super::Timeouts::default(),
-            0,
-            alcyon_sched::Tick::ETERNITY,
-        );
-        let mut child = super::TcpSession::new_with_mode(
-            super::ClientSide::H2Child,
-            super::Mode::Http,
-            Vec::new(),
-            Vec::new(),
-            super::Timeouts::default(),
-            0,
-            alcyon_sched::Tick::ETERNITY,
-        );
-        owner.tracked_sc.set(1, Some((7, key.clone())));
-        owner.tracked_sc.set(3, Some((7, key.clone())));
-        child.tracked_sc.set(1, Some((8, key.clone())));
-        child.tracked_sc.set(3, Some((8, key.clone())));
-        child.tracked_sc.set(9, Some((9, key.clone())));
-        owner.h2_child_done(&mut child, None, false);
-        assert_eq!(owner.tracked_sc.get(1), Some(&(7, key.clone())));
-        assert_eq!(owner.tracked_sc.get(3), Some(&(7, key.clone())));
-        assert_eq!(owner.tracked_sc.get(9), Some(&(9, key.clone())));
-        assert_eq!(child.tracked_sc.get(1), Some(&(8, key.clone())));
-        assert_eq!(child.tracked_sc.get(3), Some(&(8, key.clone())));
-        assert!(child.tracked_sc.get(9).is_none());
-        assert!(child.tracked_sc.has_high());
-    }
-
-    /// `clear` empties the slots and keeps an allocated overflow box for the next use.
+    /// `TrackedScInner::clear` empties the slots and keeps an allocated overflow box for reuse,
+    /// and `TrackedSc::clear` returns the outer box to `TRACKED_SC_POOL`.
     #[test]
     fn tracked_sc_clear_keeps_the_overflow_box() {
         use alcyon_stick_table::entry::StickKey;
-        let mut t = super::TrackedSc::default();
+        let mut t = super::TrackedScInner::default();
         t.set(3, Some((7, StickKey::Integer(1))));
         assert!(t.has_high());
         t.clear();
@@ -6901,13 +7027,21 @@ mod tests {
         assert!(t.has_high());
         t.set(2, Some((8, StickKey::Integer(2))));
         assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2))));
+
+        let mut cold = super::TrackedSc::default();
+        assert!(!cold.is_allocated());
+        cold.set(1, Some((7, StickKey::Integer(1))));
+        assert!(cold.is_allocated());
+        cold.clear();
+        assert!(!cold.is_allocated());
+        assert!(cold.is_empty());
     }
 
     /// Slot 2 tracked alone stays inline; tracking a slot above it moves slot 2 into the box.
     #[test]
     fn tracked_sc_slot2_moves_into_the_box() {
         use alcyon_stick_table::entry::StickKey;
-        let mut t = super::TrackedSc::default();
+        let mut t = super::TrackedScInner::default();
         t.set(2, Some((8, StickKey::Integer(2))));
         assert!(!t.has_high());
         t.set(5, Some((9, StickKey::Integer(5))));
@@ -6920,9 +7054,43 @@ mod tests {
         assert!(t.get(101).is_none());
     }
 
-    /// `TrackedSc` is no wider than the three inline slots it replaced (`TcpSession` is bounded).
+    /// `TrackedSc` is a single cold pointer (8 bytes on 64-bit, E3-2); `TrackedScInner` is
+    /// three inline slots wide.
     #[test]
-    fn tracked_sc_is_three_slots_wide() {
-        assert_eq!(std::mem::size_of::<super::TrackedSc>(), 3 * std::mem::size_of::<super::ScSlot>());
+    fn tracked_sc_is_cold_pointer_wide() {
+        assert_eq!(std::mem::size_of::<super::TrackedSc>(), std::mem::size_of::<usize>());
+        assert_eq!(std::mem::size_of::<super::TrackedScInner>(), 3 * std::mem::size_of::<super::ScSlot>());
+    }
+
+    /// `TrackedSc::get_mut`, `set(_, None)`, and `has_high` work across empty, inline, and
+    /// overflow (`tune.stick-counters` > 3) slots.
+    #[test]
+    fn tracked_sc_get_mut_clear_slot_and_high_slots() {
+        use alcyon_stick_table::entry::StickKey;
+        let mut t = super::TrackedSc::default();
+        // Clearing on an unallocated TrackedSc is a no-op and does not allocate.
+        assert!(t.get_mut(0).is_none());
+        assert!(!t.has_high());
+        t.set(0, None);
+        assert!(!t.is_allocated());
+
+        // Inline slot mutation and clearing.
+        t.set(0, Some((1, StickKey::Integer(10))));
+        t.set(1, Some((2, StickKey::Integer(20))));
+        assert!(!t.has_high());
+        let (tbl, key) = t.get_mut(0).expect("slot 0 must be present");
+        *tbl = 11;
+        *key = StickKey::Integer(110);
+        assert_eq!(t.get(0), Some(&(11, StickKey::Integer(110))));
+        t.set(0, None);
+        assert!(t.get(0).is_none());
+        assert_eq!(t.get(1), Some(&(2, StickKey::Integer(20))));
+
+        // Slot above 2 (under `tune.stick-counters`) allocates the overflow box and flips `has_high`.
+        t.set(5, Some((6, StickKey::Integer(50))));
+        assert!(t.has_high());
+        assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50))));
+        t.set(5, None);
+        assert!(t.get(5).is_none());
     }
 }

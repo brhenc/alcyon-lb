@@ -8739,7 +8739,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         None,
                         0,
                         false,
-                        tracked.clone(),
+                        std::mem::take(&mut tracked),
                         bufsize,
                         maxrewrite,
                         flood,
@@ -11273,7 +11273,7 @@ fn eval_tcp_req_content_rules(
                 if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &ctx.as_ctx(), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
-                        if sess.tracked_sc.get(slot).is_none() {
+                        if sess.tracked_sc.get(slot).is_none() && (sess.h2_role.is_none() || !crate::proxy::owner_sc_has(slot)) {
                             let _ = tbl.update_entry(&key, |data| data.track(false));
                             stick.track(slot, t_idx, &key);
                             sess.tracked_sc.set(slot, Some((t_idx, key)));
@@ -11787,18 +11787,35 @@ fn stream_vars_enter(sess: &mut TcpSession, fe: &Proxy) {
 
 /// The start of an h2/h3 stream's run: its connection's store, in the entry `owner` (index,
 /// task) if it is still there, holds the run's `sess.` variables (`vars::enter_sess`), as
-/// `HAProxy`'s streams read the one `sess->vars` (E3-1). A connection gone first left its
-/// stream a copy of them in the stream's own store (`h2_owner_released`).
+/// `HAProxy`'s streams read the one `sess->vars` (E3-1) and `sess->stkctr` (E3-2). A
+/// connection gone first left its stream a copy of its `sess.` variables (`h2_owner_released`),
+/// and settled its own tracked counters when it closed.
 fn conn_vars_enter(sessions: &mut SessionArena, owner: (u32, alcyon_sched::TaskRef)) {
     if let Some(o) = sessions.get_mut(owner.0).filter(|o| o.task == owner.1) {
         alcyon_sample::vars::enter_sess(&mut o.sess.strm.vars);
+        crate::proxy::enter_owner_sc(&mut o.sess.tracked_sc);
     }
 }
 
-/// The end of [`conn_vars_enter`]: the store goes back to the connection, or is emptied if
-/// it went in the run. Nothing when the run bound none, or a release gave it back already.
+/// The end of [`conn_vars_enter`]: the stores go back to the connection. Nothing when the run
+/// bound none, or a release (`end_stream` / `park_in_place` / `stream_panicked`) gave them back
+/// already.
+///
+/// The owner entry is guaranteed to still exist here: `step_stream` runs single-threaded on one
+/// worker, and a child stream's run never frees its owner (`end_stream` only frees the child
+/// itself; connection termination requests are recorded in `ch.conn_end` and acted on by the
+/// owner in a later turn). Thus `OWNER_SC` can never be dropped without being returned to its
+/// owner (no `conn_cur` leak).
 fn conn_vars_leave(sessions: &mut SessionArena, owner: (u32, alcyon_sched::TaskRef)) {
-    alcyon_sample::vars::leave_sess(sessions.get_mut(owner.0).filter(|o| o.task == owner.1).map(|o| &mut o.sess.strm.vars));
+    let o = sessions.get_mut(owner.0).filter(|o| o.task == owner.1);
+    debug_assert!(
+        o.is_some(),
+        "an H2/H3 owner cannot be freed while its child's step_stream holds its conn vars/sc"
+    );
+    if let Some(o) = o {
+        alcyon_sample::vars::leave_sess(Some(&mut o.sess.strm.vars));
+        crate::proxy::leave_owner_sc(Some(&mut o.sess.tracked_sc));
+    }
 }
 
 /// The end of [`with_stream_vars`]: the thread's store goes back to `sess`, or is emptied
@@ -12621,6 +12638,7 @@ fn init_client_session(
     match session_rules {
         SessionEvalOutcome::Accept => {}
         SessionEvalOutcome::Reject => {
+            untrack_slots(proxies, &sess.tracked_sc);
             sess.abort_client();
             // A refused session, not a refused request: `denied_sess` (the `dses` column),
             // as `HAProxy`'s `tcp_exec_l5_rules` does.
@@ -12628,6 +12646,7 @@ fn init_client_session(
             return None;
         }
         SessionEvalOutcome::SilentDrop(ttl) => {
+            untrack_slots(proxies, &sess.tracked_sc);
             let is_ipv6 = peer_addr.is_some_and(|a| a.is_ipv6());
             sess.silent_drop_client(is_ipv6, ttl);
             proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
@@ -15704,27 +15723,36 @@ impl EngineDispatcher<'_> {
         // count done), or ends it, credits them itself (T300: under load, the second of two
         // streams was often freed after its connection and its bytes were lost).
         let kept = finished && conn_end.is_none() && owner.is_some();
-        let out = if kept { 0 } else { std::mem::take(&mut child.sess.stick_out_pending) + child.sess.strm.log.bytes_from_server };
-        if due > 0 || out > 0 {
-            for_tracked(&*env.proxies, &child.sess, |data| data.add_bytes(due, out));
-        }
-        let Some(owner) = owner else { return };
-        // A stream of an h2 or QUIC connection is a session of its own for `HAProxy`: the slots
-        // its `http-request track-sc*` rules took are counted for it and given back here, not
-        // handed to the connection (T624, T627). The connection's own slots stay shared. (A
-        // stream freed after its connection cannot tell its own slots from the shared ones: skipped.)
-        let top = if child.sess.tracked_sc.has_high() { 100 } else { 2 };
-        for slot in 0..=top {
-            let Some(mine) = child.sess.tracked_sc.get(slot) else { continue };
-            let same = owner.sess.tracked_sc.get(slot).is_some_and(|(t, k)| *t == mine.0 && *k == mine.1);
-            if !same {
-                let (t, k) = (mine.0, mine.1.clone());
-                child.sess.tracked_sc.set(slot, None);
-                if let Some(table) = env.proxies.get(t).and_then(|p| p.stick_table.as_ref()) {
-                    let _ = table.update_entry(&k, |data| data.untrack());
+        let out_owner = if kept { 0 } else { std::mem::take(&mut child.sess.stick_out_pending) + child.sess.strm.log.bytes_from_server };
+        let out_child = child.sess.strm.log.bytes_from_server;
+        // Stream-level `track-sc*` slots belong solely to this stream (E3-2): credit its own
+        // bytes and untrack them unconditionally, even when orphaned (never touching any freed
+        // or recycled owner).
+        if !child.sess.tracked_sc.is_empty() {
+            child.sess.tracked_sc.for_each(|_, (t_idx, key)| {
+                if let Some(table) = env.proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
+                    let _ = table.update_entry(key, |data| {
+                        if due > 0 || out_child > 0 {
+                            data.add_bytes(due, out_child);
+                        }
+                        data.untrack();
+                    });
                 }
+            });
+            child.sess.tracked_sc.clear();
+        }
+        // Session-level `track-sc*` slots stay on the owner connection (never cloned to the
+        // child): credit any pending bytes directly to the live owner's slots.
+        if let Some(ref owner) = owner {
+            if (due > 0 || out_owner > 0) && !owner.sess.tracked_sc.is_empty() {
+                owner.sess.tracked_sc.for_each(|_, (t_idx, key)| {
+                    if let Some(table) = env.proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
+                        let _ = table.update_entry(key, |data| data.add_bytes(due, out_owner));
+                    }
+                });
             }
         }
+        let Some(owner) = owner else { return };
         let owner_task = owner.task;
         // An HTTP/3 owner runs in this pass too (L2): its own closes (a GOAWAY framed, then
         // `closing`) still wait for the next pass (`step_h3_owner`, T558), so a second run
@@ -16450,6 +16478,7 @@ impl EngineDispatcher<'_> {
             stream_vars_leave(Some(&mut entry.sess));
             let mut owner = entry.sess.h2_child().and_then(|c| c.owner).and_then(|(idx, task)| self.sessions.get_mut(idx).filter(|o| o.task == task));
             alcyon_sample::vars::leave_sess(owner.as_deref_mut().map(|o| &mut o.sess.strm.vars));
+            crate::proxy::leave_owner_sc(owner.as_deref_mut().map(|o| &mut o.sess.tracked_sc));
             let env = ReleaseEnv { proxies: &mut *self.proxies, fdtab: &mut *self.fdtab, poller: &mut *self.poller, idle_pool: &mut *self.idle_backend_pool, wake_now: &mut self.wake_now };
             Self::h2_child_released(env, &mut entry, owner, now, false);
         } else {
@@ -16487,6 +16516,7 @@ impl EngineDispatcher<'_> {
         debug_assert!(!e.buf_wait.queued(), "a finished stream waits for no buffer");
         stream_vars_leave(Some(&mut e.sess));
         alcyon_sample::vars::leave_sess(Some(&mut o.sess.strm.vars));
+        crate::proxy::leave_owner_sc(Some(&mut o.sess.tracked_sc));
         let env = ReleaseEnv { proxies: &mut *self.proxies, fdtab: &mut *self.fdtab, poller: &mut *self.poller, idle_pool: &mut *self.idle_backend_pool, wake_now: &mut self.wake_now };
         Self::h2_child_released(env, e, Some(&mut *o), now, true);
         e.sess.close_notify_both();
@@ -16575,7 +16605,9 @@ impl EngineDispatcher<'_> {
         // variables are dropped: no other stream may see them. The connection's `sess.` ones
         // go back to it, if it is still there (E3-1).
         let owner = self.sessions.get(session_idx).and_then(|e| e.sess.h2_child()).and_then(|c| c.owner);
-        alcyon_sample::vars::leave_sess(owner.and_then(|(i, t)| self.sessions.get_mut(i).filter(|o| o.task == t)).map(|o| &mut o.sess.strm.vars));
+        let mut owner = owner.and_then(|(i, t)| self.sessions.get_mut(i).filter(|o| o.task == t));
+        alcyon_sample::vars::leave_sess(owner.as_deref_mut().map(|o| &mut o.sess.strm.vars));
+        crate::proxy::leave_owner_sc(owner.as_deref_mut().map(|o| &mut o.sess.tracked_sc));
         stream_vars_leave(None);
         CURRENT_TIMEOUTS.set(None);
         PENDING_NICE.set(None);
@@ -18785,6 +18817,7 @@ impl EngineDispatcher<'_> {
         // entry of the previous request of the connection until then, which is not this one's.
         let mut due = (0, 0);
         let deferred = if resume.is_none() { proxies[proxy_idx].rules.sc_deferred } else { 0 };
+        let mut counted_init = 0u128;
         if resume.is_none() {
             // One update per slot: the request, and the bytes of the ones that are over.
             let (din, dout) = stick_bytes_due(&entry.sess, false);
@@ -18802,8 +18835,25 @@ impl EngineDispatcher<'_> {
                     });
                 }
             });
+            // Session-level slots on an H2/H3 owner connection (E3-2): stream `http-request
+            // track-sc*` rules cannot replace them, so count this request on them immediately.
+            // Skip the TLS lookup outright on H1 connections (`h2_role.is_none()`).
+            if entry.sess.h2_role.is_some() {
+                crate::proxy::with_owner_sc(|owner| {
+                    owner.for_each(|slot, (t_idx, key)| {
+                        if entry.sess.tracked_sc.get(slot).is_some() { return; }
+                        if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
+                            let _ = table.update_entry(key, |data| {
+                                data.count_request();
+                                data.add_bytes(din, dout);
+                            });
+                        }
+                        counted_init |= 1u128 << slot;
+                    });
+                });
+            }
         }
-        let counted = std::cell::Cell::new(0u128);
+        let counted = std::cell::Cell::new(counted_init);
 
         let stick = StickView::new(proxies, &entry.sess.tracked_sc);
         let act_conn = proxies[proxy_idx].listener_act_conn(entry.sess.so_id_opt());
@@ -19703,14 +19753,19 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::TrackSc { slot: slot_n, table, .. } => {
                         let slot = *slot_n as usize;
+                        // Session-level `track-sc*` on an H2/H3 owner connection cannot be
+                        // overridden by a stream-level `http-request track-sc*` (E3-2).
+                        // Skip the TLS lookup outright on H1 connections.
+                        if sess.h2_role.is_some() && crate::proxy::owner_sc_has(slot) {
+                            continue;
+                        }
                         let t_idx = table.as_ref().map_or(pages_idx, |tname| proxies.iter().position(|p| p.name == *tname).unwrap_or(pages_idx));
                         let tbl = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
                         if let (Some(k), Some(table)) = (resolve_stick_key(rc.expr.as_ref(), registry, &make_ctx!(sess), tbl), tbl) {
-                            let before = sess.tracked_sc.get(slot).cloned();
-                            track_http_slot(proxies, &mut sess.tracked_sc, slot, t_idx, k.clone());
+                            let changed = track_http_slot(proxies, &mut sess.tracked_sc, slot, t_idx, k.clone());
                             // The request is counted in the entry the slot ends on, once.
                             let mut c = counted.get();
-                            if before != sess.tracked_sc.get(slot).cloned() || (deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) {
+                            if changed || (deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) {
                                 stick.track(slot, t_idx, &k);
                                 let _ = table.update_entry(&k, |data| {
                                     data.count_request();
@@ -24155,7 +24210,7 @@ fn run_res_rules_in<'a>(
                 // slot is bound, and the request is counted there once -- with the error or
                 // failure the response carries, because the count the request side does when
                 // the response comes is already past.
-                if c.tracked.get(slot).is_none() {
+                if c.tracked.get(slot).is_none() && !crate::proxy::owner_sc_has(slot) {
                     let t_idx = table.map_or(c.px_idx, |t| c.proxies.iter().position(|p| p.name == t).unwrap_or(c.px_idx));
                     let t = c.proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
                     if let (Some(k), Some(t)) = (resolve_stick_key(expr, registry, ctx, t), t) {
@@ -24280,9 +24335,11 @@ fn untrack_slots(proxies: &crate::table::Table, tracked: &crate::proxy::TrackedS
     });
 }
 
-fn track_http_slot(proxies: &crate::table::Table, tracked: &mut crate::proxy::TrackedSc, slot: usize, t_idx: usize, key: StickKey) {
-    if tracked.get(slot).as_ref().is_some_and(|(old_idx, old_key)| *old_idx == t_idx && *old_key == key) {
-        return;
+/// Tracks `(t_idx, key)` in `slot`, untracking any previous entry first.
+/// Returns `true` if the slot changed, `false` if it already tracked `(t_idx, key)`.
+fn track_http_slot(proxies: &crate::table::Table, tracked: &mut crate::proxy::TrackedSc, slot: usize, t_idx: usize, key: StickKey) -> bool {
+    if tracked.get(slot).is_some_and(|(old_idx, old_key)| *old_idx == t_idx && *old_key == key) {
+        return false;
     }
     if let Some((old_idx, old_key)) = tracked.get(slot).cloned() {
         proxies.get(old_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|t| {
@@ -24293,6 +24350,7 @@ fn track_http_slot(proxies: &crate::table::Table, tracked: &mut crate::proxy::Tr
         let _ = t.update_entry(&key, |data| data.track(false));
     });
     tracked.set(slot, Some((t_idx, key)));
+    true
 }
 
 /// What a `sc-inc-gpc*`, `sc-add-gpc` or `sc-set-gpt*` rule does to the entry tracked in slot
@@ -24305,20 +24363,41 @@ fn sc_gpc_rule(
     which: Gpc,
     op: GpcOp,
 ) {
-    tracked.get(usize::from(sc)).into_iter().for_each(|(t_idx, key)| {
+    let slot = usize::from(sc);
+    let apply = |(t_idx, key): &(usize, StickKey)| {
         proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
             let _ = table.gpc_op(key, true, which, op);
         });
-    });
+    };
+    if let Some(entry) = tracked.get(slot) {
+        apply(entry);
+    } else {
+        crate::proxy::with_owner_sc(|o| {
+            if let Some(entry) = o.get(slot) {
+                apply(entry);
+            }
+        });
+    }
 }
 
-/// Applies `f` to the entry each stick counter of `sess` tracks.
+/// Applies `f` to the entry each stick counter of `sess` tracks (the stream's own slots plus,
+/// on an H2/H3 child stream, any live session-level slots on its owner connection, E3-2).
 fn for_tracked(proxies: &crate::table::Table, sess: &TcpSession, f: impl Fn(&mut alcyon_stick_table::StickEntryData)) {
-    sess.tracked_sc.for_each(|_, (t_idx, key)| {
-        proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
+    let apply = |t_idx: usize, key: &StickKey| {
+        proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
             let _ = table.update_entry(key, |data| f(data));
         });
-    });
+    };
+    sess.tracked_sc.for_each(|_, (t_idx, key)| apply(*t_idx, key));
+    if sess.h2_role.is_some() {
+        crate::proxy::with_owner_sc(|o| {
+            o.for_each(|slot, (t_idx, key)| {
+                if sess.tracked_sc.get(slot).is_none() {
+                    apply(*t_idx, key);
+                }
+            });
+        });
+    }
 }
 
 /// The bytes `sess` has exchanged that its tracked entries are not credited yet, in and out:

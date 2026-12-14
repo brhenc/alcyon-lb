@@ -169,6 +169,7 @@ mod h1_big_chunk_line;
 mod chunked_resp_to_http10;
 mod h1_compat_globals;
 mod default_path;
+mod e3_2_tracked_sc;
 mod early_hint;
 mod entity_fetches;
 mod cli_answer_delivery;

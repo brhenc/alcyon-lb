@@ -86,12 +86,15 @@ fn server_check_state_stays_small() {
 /// `proto_h2`/`h3` into `ClientProto`, and converted `so_id` (`u32`, sentinel `0`) and
 /// `inspect_exp` (`Tick`, sentinel `Tick::ETERNITY`), shrinking `TcpSession` from 1560 to
 /// 1528 bytes and ratcheting `SessionEntry` down from 1664 to 1632.
+/// E3-2 moved `TcpSession::tracked_sc` (120 bytes inline) behind a `ColdBox<TrackedSc>` (8 bytes,
+/// allocated from `TRACKED_SC_POOL` only when a `track-sc*` rule fires), shrinking `TcpSession`
+/// from 1528 to 1416 bytes and ratcheting `SessionEntry` down from 1632 to 1520.
 #[test]
 fn session_entry_stays_small() {
     let sess = size_of::<alcyon_rt::proxy::TcpSession>();
-    assert!(sess <= 1528, "TcpSession grew to {sess} bytes (bound 1528): one is held per client connection, box the new field");
+    assert!(sess <= 1416, "TcpSession grew to {sess} bytes (bound 1416): one is held per client connection, box the new field");
     let n = size_of::<alcyon_rt::engine::SessionEntry>();
-    assert!(n <= 1632, "SessionEntry grew to {n} bytes (bound 1632): one is held per client connection, box the new field");
+    assert!(n <= 1520, "SessionEntry grew to {n} bytes (bound 1520): one is held per client connection, box the new field");
 }
 
 /// `L7Retry` is 16 bytes: its own tag (the niche of `Saved(L7Box)`'s `Option` is inside the
