@@ -2157,6 +2157,7 @@ mod fused_backend_tests {
                 let _ = ql2.endpoint.handle_datagram(now, peer, Some(addr2.ip()), &out[..t.size]);
                 out.clear();
             }
+            while ql2.endpoint.accept_deferred(now) {}
             while let Some(tx) = ql2.endpoint.poll_transmit(now, &mut sbuf) {
                 let mut resp = Vec::new();
                 if let Some(alcyon_quic::quinn_proto::DatagramEvent::ConnectionEvent(_, e)) =
