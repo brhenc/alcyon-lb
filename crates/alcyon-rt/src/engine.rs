@@ -11273,7 +11273,7 @@ fn eval_tcp_req_content_rules(
                 if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &ctx.as_ctx(), proxies.get(t_idx).and_then(|p| p.stick_table.as_ref())) {
                     if let Some(tbl) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) {
                         // A slot that tracks an entry already keeps it (`stream_track_stkctr` is not called again).
-                        if sess.tracked_sc.get(slot).is_none() && !crate::proxy::owner_sc_has(slot) {
+                        if sess.tracked_sc.get(slot).is_none() && (sess.h2_role.is_none() || !crate::proxy::owner_sc_has(slot)) {
                             let _ = tbl.update_entry(&key, |data| data.track(false));
                             stick.track(slot, t_idx, &key);
                             sess.tracked_sc.set(slot, Some((t_idx, key)));
@@ -18831,18 +18831,21 @@ impl EngineDispatcher<'_> {
             });
             // Session-level slots on an H2/H3 owner connection (E3-2): stream `http-request
             // track-sc*` rules cannot replace them, so count this request on them immediately.
-            crate::proxy::with_owner_sc(|owner| {
-                owner.for_each(|slot, (t_idx, key)| {
-                    if entry.sess.tracked_sc.get(slot).is_some() { return; }
-                    if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
-                        let _ = table.update_entry(key, |data| {
-                            data.count_request();
-                            data.add_bytes(din, dout);
-                        });
-                    }
-                    counted_init |= 1u128 << slot;
+            // Skip the TLS lookup outright on H1 connections (`h2_role.is_none()`).
+            if entry.sess.h2_role.is_some() {
+                crate::proxy::with_owner_sc(|owner| {
+                    owner.for_each(|slot, (t_idx, key)| {
+                        if entry.sess.tracked_sc.get(slot).is_some() { return; }
+                        if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
+                            let _ = table.update_entry(key, |data| {
+                                data.count_request();
+                                data.add_bytes(din, dout);
+                            });
+                        }
+                        counted_init |= 1u128 << slot;
+                    });
                 });
-            });
+            }
         }
         let counted = std::cell::Cell::new(counted_init);
 
@@ -19746,17 +19749,17 @@ impl EngineDispatcher<'_> {
                         let slot = *slot_n as usize;
                         // Session-level `track-sc*` on an H2/H3 owner connection cannot be
                         // overridden by a stream-level `http-request track-sc*` (E3-2).
-                        if crate::proxy::owner_sc_has(slot) {
+                        // Skip the TLS lookup outright on H1 connections.
+                        if sess.h2_role.is_some() && crate::proxy::owner_sc_has(slot) {
                             continue;
                         }
                         let t_idx = table.as_ref().map_or(pages_idx, |tname| proxies.iter().position(|p| p.name == *tname).unwrap_or(pages_idx));
                         let tbl = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
                         if let (Some(k), Some(table)) = (resolve_stick_key(rc.expr.as_ref(), registry, &make_ctx!(sess), tbl), tbl) {
-                            let before = sess.tracked_sc.get(slot).cloned();
-                            track_http_slot(proxies, &mut sess.tracked_sc, slot, t_idx, k.clone());
+                            let changed = track_http_slot(proxies, &mut sess.tracked_sc, slot, t_idx, k.clone());
                             // The request is counted in the entry the slot ends on, once.
                             let mut c = counted.get();
-                            if before != sess.tracked_sc.get(slot).cloned() || (deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) {
+                            if changed || (deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) {
                                 stick.track(slot, t_idx, &k);
                                 let _ = table.update_entry(&k, |data| {
                                     data.count_request();
@@ -24326,9 +24329,11 @@ fn untrack_slots(proxies: &crate::table::Table, tracked: &crate::proxy::TrackedS
     });
 }
 
-fn track_http_slot(proxies: &crate::table::Table, tracked: &mut crate::proxy::TrackedSc, slot: usize, t_idx: usize, key: StickKey) {
-    if tracked.get(slot).as_ref().is_some_and(|(old_idx, old_key)| *old_idx == t_idx && *old_key == key) {
-        return;
+/// Tracks `(t_idx, key)` in `slot`, untracking any previous entry first.
+/// Returns `true` if the slot changed, `false` if it already tracked `(t_idx, key)`.
+fn track_http_slot(proxies: &crate::table::Table, tracked: &mut crate::proxy::TrackedSc, slot: usize, t_idx: usize, key: StickKey) -> bool {
+    if tracked.get(slot).is_some_and(|(old_idx, old_key)| *old_idx == t_idx && *old_key == key) {
+        return false;
     }
     if let Some((old_idx, old_key)) = tracked.get(slot).cloned() {
         proxies.get(old_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|t| {
@@ -24339,6 +24344,7 @@ fn track_http_slot(proxies: &crate::table::Table, tracked: &mut crate::proxy::Tr
         let _ = t.update_entry(&key, |data| data.track(false));
     });
     tracked.set(slot, Some((t_idx, key)));
+    true
 }
 
 /// What a `sc-inc-gpc*`, `sc-add-gpc` or `sc-set-gpt*` rule does to the entry tracked in slot
@@ -24377,13 +24383,15 @@ fn for_tracked(proxies: &crate::table::Table, sess: &TcpSession, f: impl Fn(&mut
         });
     };
     sess.tracked_sc.for_each(|_, (t_idx, key)| apply(*t_idx, key));
-    crate::proxy::with_owner_sc(|o| {
-        o.for_each(|slot, (t_idx, key)| {
-            if sess.tracked_sc.get(slot).is_none() {
-                apply(*t_idx, key);
-            }
+    if sess.h2_role.is_some() {
+        crate::proxy::with_owner_sc(|o| {
+            o.for_each(|slot, (t_idx, key)| {
+                if sess.tracked_sc.get(slot).is_none() {
+                    apply(*t_idx, key);
+                }
+            });
         });
-    });
+    }
 }
 
 /// The bytes `sess` has exchanged that its tracked entries are not credited yet, in and out:
