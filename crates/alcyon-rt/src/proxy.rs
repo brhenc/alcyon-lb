@@ -739,6 +739,21 @@ impl H2Child {
         }
     }
 
+    /// `http-request reject` (`silent` false) and `silent-drop` on a stream's request: see
+    /// [`TcpSession::refuse_request`].
+    fn refuse(&mut self, silent: bool, is_ipv6: bool, ttl: u8) {
+        use alcyon_proto::h2::H2Error;
+        if silent && ttl == 0 && raw::can_tcp_repair() {
+            // Plain `silent-drop` with `TCP_REPAIR` available (measured on `HAProxy` as root): no
+            // frame at all, the connection goes quiet when its owner closes it.
+            self.end_conn(ConnEnd::SilentDrop(is_ipv6, 0));
+        } else {
+            self.rst = Some(if silent { H2Error::RefusedStream } else { H2Error::EnhanceYourCalm });
+            self.goaway = (!silent).then_some(H2Error::EnhanceYourCalm);
+        }
+        self.finished = true;
+    }
+
     /// Store `head` in the pooled [`RSP_HEAD_POOL`] slot, reusing an existing box in place
     /// when present and returning any box to the pool on `None` (E3-3).
     pub fn set_rsp_head(&mut self, head: Option<alcyon_proto::response_head::RspHead>) {
@@ -1770,6 +1785,13 @@ pub struct StreamLocal {
     /// What the servers sent in the requests that are over and not credited yet.
     pub stick_out_pending: u64,
     pub created_at: u64,
+    /// The client's address as this stream holds it (`%ci`, `src`): the connection's, or what
+    /// `tcp-request session set-src`, a PROXY header or a stream-level `set-src` made it.
+    /// Written per request on H1 ([`Self::set_addrs`]) and per stream by a stream of an
+    /// HTTP/2 or HTTP/3 connection.
+    pub client_addr: Option<SocketAddr>,
+    /// The address the client connected to, as `client_addr` (`%fi`, `dst`).
+    pub server_addr: Option<SocketAddr>,
     pub timeouts: Timeouts,
     /// Deadline for the operation currently in flight on each side.
     pub cli_exp: Tick,
@@ -1779,6 +1801,71 @@ pub struct StreamLocal {
     pub passes_ran_out: bool,
     /// First request on this connection.
     pub is_first_req: bool,
+}
+
+impl ConnFacts {
+    /// What a stream of an HTTP/2 or HTTP/3 connection takes of its owner's facts when it is
+    /// made ([`TcpSession::h2_child_of`]). Not `mode`, `client_proto` (the stream's own, from
+    /// `new_with_mode` and `h3_child_facts`) nor `so_name`'s allocation (cloned in place).
+    #[inline]
+    pub fn inherit(&mut self, owner: &ConnFacts) {
+        self.parser_kind = owner.parser_kind;
+        self.so_name.clone_from(&owner.so_name);
+        self.so_id = owner.so_id;
+        self.http_request_ms = owner.http_request_ms;
+        self.fc_src = owner.fc_src;
+        self.fc_dst = owner.fc_dst;
+        self.bufsize = owner.bufsize;
+        self.maxrewrite = owner.maxrewrite;
+        self.accept_unsafe_request = owner.accept_unsafe_request;
+        self.http_hardening = owner.http_hardening;
+    }
+}
+
+impl StreamLocal {
+    /// The addresses a stream starts from: the session's (`sess`: a PROXY header's or
+    /// `tcp-request session set-src`/`set-dst`'s), else the connection's (`facts`). Called when
+    /// a request starts on H1 ([`TcpSession::reset_for_next_request`]) and when a stream of an
+    /// HTTP/2 or HTTP/3 connection starts ([`TcpSession::h2_child_init`]). Unset (no PROXY
+    /// header, no session set-src/dst): one null check.
+    #[inline]
+    pub fn reset_addrs(&mut self, facts: &ConnFacts, sess: Option<&SessAddr>) {
+        match sess {
+            None => {
+                self.client_addr = facts.fc_src;
+                self.server_addr = facts.fc_dst;
+            }
+            Some(a) => {
+                self.client_addr = a.src.or(facts.fc_src);
+                self.server_addr = a.dst.or(facts.fc_dst);
+            }
+        }
+    }
+
+    /// What a stream of an HTTP/2 or HTTP/3 connection takes of its owner's per-stream state
+    /// when it starts ([`TcpSession::h2_child_init`]): the bytes not credited yet are the
+    /// stream's to credit (with its request) and the connection's accounting moves past them
+    /// (`owner_bytes_in_at_start`: the owner's log's), so a stream served beside it does not
+    /// credit them again; the `tcp-request content` deadline the owner armed for its next
+    /// request is the stream's; the first-request mark is copied. The addresses are
+    /// [`Self::reset_addrs`]'s.
+    #[inline]
+    pub fn take_from_owner(&mut self, owner: &mut StreamLocal, owner_bytes_in_at_start: u64) {
+        self.stick_acct_in = owner.stick_acct_in;
+        self.stick_out_pending = std::mem::take(&mut owner.stick_out_pending);
+        owner.stick_acct_in = owner.stick_acct_in.max(owner_bytes_in_at_start);
+        self.created_at = crate::txnlog::created_at_ns();
+        self.inspect_exp = std::mem::replace(&mut owner.inspect_exp, Tick::ETERNITY);
+        self.is_first_req = owner.is_first_req;
+    }
+
+    /// The client's deadline for the pre-request handshake that is about to run (see
+    /// [`TcpSession::arm_handshake`]).
+    #[inline]
+    pub fn arm_handshake(&mut self, now: Tick, client_hs_ms: u32) {
+        let ms = if client_hs_ms != 0 { client_hs_ms } else { self.timeouts.client };
+        self.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+    }
 }
 
 pub struct TcpSession {
@@ -1796,7 +1883,6 @@ pub struct TcpSession {
     /// `ClientXprt::Plain` is what every session had implicitly before this existed and
     /// compiles to the same `raw::recv`/`raw::send` calls.
     pub cli_xprt: ClientXprt,
-    pub client_addr: Option<SocketAddr>,
     /// Set when the PROXY header was refused: the connection logs that, not a request.
     pub proxy_hdr_err: Option<ProxyHdrError>,
     pub cliexp: Vec<CompiledExp>,
@@ -1821,7 +1907,6 @@ pub struct TcpSession {
     /// `req_exp` is the idle wait, not a request head's.
     pub req_idle: bool,
     pub proxy_info: Option<Box<alcyon_proto::ProxyInfo>>,
-    pub server_addr: Option<SocketAddr>,
     /// The client address as the session holds it (`HAProxy`'s `sess->src`/`sess->dst`):
     /// what `tcp-request session set-src`/`set-dst` and a received PROXY header write, and
     /// what each new request's stream inherits ([`Self::reset_for_next_request`],
@@ -1924,8 +2009,8 @@ macro_rules! conn_ref_of {
             so_id: $s.facts.so_id,
             fc_src: $s.facts.fc_src,
             fc_dst: $s.facts.fc_dst,
-            client_addr: $s.client_addr,
-            server_addr: $s.server_addr,
+            client_addr: $s.local.client_addr,
+            server_addr: $s.local.server_addr,
             proxy_info: $s.proxy_info.as_deref(),
             sess_addr: $s.sess_addr.as_deref(),
             timeouts: $s.local.timeouts,
@@ -2154,6 +2239,284 @@ impl Drop for TcpSession {
     }
 }
 
+impl StreamCore {
+    /// How many of `rep`'s bytes may be written to the client now (see
+    /// [`TcpSession::rep_window`]).
+    #[must_use]
+    pub fn rep_window(&self, facts: &ConnFacts) -> usize {
+        let data = self.rep.readable();
+        match &self.strm.txn {
+            Some(t) if facts.mode == Mode::Http && t.rsp.holds_trailer(data, facts.bufsize) => 0,
+            Some(t) if facts.mode == Mode::Http => t.client_window(data),
+            _ => data.len(),
+        }
+    }
+
+    /// Output the client may be sent now, short of what an HTTP/2 mux holds for it
+    /// ([`TcpSession::has_pending_output`]).
+    #[must_use]
+    pub fn has_pending_output(&self, facts: &ConnFacts) -> bool {
+        self.rep_window(facts) > 0 || self.pending_resp.as_deref().is_some_and(PendingOut::has_output)
+    }
+
+    /// `timeout tunnel` for this stream (see [`TcpSession::tunnel_ms`]); `mode` is the
+    /// connection's ([`ConnFacts::mode`]).
+    #[must_use]
+    pub fn tunnel_ms(&self, mode: Mode) -> Option<u32> {
+        let set = self.strm.timeouts_set.as_ref().map_or(0, |s| s.ms[alcyon_sample::TimeoutKind::Tunnel as usize]);
+        let ms = if set != 0 { set } else { self.be_tunnel_ms };
+        let on = match mode {
+            Mode::Tcp => self.srv_state == ScState::Established,
+            _ => mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| t.rsp == txn::MsgState::Tunnel && t.req == txn::MsgState::Tunnel),
+        };
+        (ms != 0 && on).then_some(ms)
+    }
+
+    /// The client's I/O timer of a stream that is not an HTTP/2 connection (see
+    /// [`TcpSession::arm_client`]).
+    #[inline]
+    pub(crate) fn arm_client(&mut self, local: &mut StreamLocal, mode: Mode, now: Tick) {
+        if matches!(self.cli_state, ScState::ShutR | ScState::ShutW) {
+            self.arm_client_half_closed(local, mode, now);
+            return;
+        }
+        // A stream of an HTTP/2 connection has a timer of its own, as `HAProxy`'s streams
+        // have, its connection none while streams are attached (T300).
+        let ms = self.tunnel_ms(mode).unwrap_or(local.timeouts.client);
+        local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+    }
+
+    /// [`Self::arm_client`] for a half-closed client, off the common pass.
+    #[cold]
+    #[inline(never)]
+    fn arm_client_half_closed(&mut self, local: &mut StreamLocal, mode: Mode, now: Tick) {
+        if self.cli_state == ScState::ShutR {
+            local.cli_exp = Tick::ETERNITY;
+            return;
+        }
+        let ms = self.tunnel_ms(mode).unwrap_or(local.timeouts.client);
+        local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        self.flags.set(sess_flags::CLI_FIN_ARMED);
+    }
+
+    /// The server's I/O timer, as [`Self::arm_client`]'s (`server_ms`: `timeout server`).
+    #[inline]
+    fn arm_server(&mut self, server_ms: u32, mode: Mode, now: Tick) {
+        if matches!(self.srv_state, ScState::ShutR | ScState::ShutW) {
+            self.arm_server_half_closed(server_ms, mode, now);
+            return;
+        }
+        let ms = self.tunnel_ms(mode).unwrap_or(server_ms);
+        self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+    }
+
+    /// [`Self::arm_server`] for a half-closed server, off the common pass.
+    #[cold]
+    #[inline(never)]
+    fn arm_server_half_closed(&mut self, server_ms: u32, mode: Mode, now: Tick) {
+        if self.srv_state == ScState::ShutR {
+            self.srv_exp = Tick::ETERNITY;
+            return;
+        }
+        let ms = self.tunnel_ms(mode).unwrap_or(server_ms);
+        self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        self.flags.set(sess_flags::SRV_FIN_ARMED);
+    }
+
+    /// See [`TcpSession::apply_fin_timeouts`].
+    #[cold]
+    #[inline(never)]
+    pub fn apply_fin_timeouts(&mut self, local: &mut StreamLocal, now: Tick, cli_fin: u32, srv_fin: u32) {
+        if self.flags.has(sess_flags::CLI_FIN_ARMED) && cli_fin != 0 {
+            local.cli_exp = now.add(cli_fin);
+        }
+        if self.flags.has(sess_flags::SRV_FIN_ARMED) && srv_fin != 0 {
+            self.srv_exp = now.add(srv_fin);
+        }
+        self.flags.clear(sess_flags::FIN_ARMED);
+    }
+
+    /// See [`TcpSession::attach_server_from`] (`connect_ms`: `timeout connect`).
+    pub fn attach_server_from(&mut self, fd: OwnedFd, xprt: ServerXprt, src: Option<std::net::SocketAddr>, connect_ms: u32, now: Tick) {
+        self.strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
+        self.bc_src = src;
+        self.srv = Some(fd);
+        self.srv_xprt = xprt;
+        self.srv_cant_recv = false;
+        self.srv_state = ScState::Connecting;
+        self.bc_err = None;
+        self.conn_exp = if connect_ms == 0 { Tick::ETERNITY } else { now.add(connect_ms) };
+    }
+
+    /// See [`TcpSession::server_connected`].
+    pub fn server_connected(&mut self, local: &mut StreamLocal, mode: Mode, now: Tick) {
+        self.srv_state = if mode == Mode::Http {
+            ScState::Ready
+        } else {
+            ScState::Established
+        };
+        // A TLS handshake or a `socks4` tunnel still to run stay under `timeout connect`
+        // (re-parked by `process_srv_io` once the handshake completes). For `socks4`,
+        // `bc_err` and `log.connect` wait until the tunnel grants the connection so a
+        // refused or timed-out handshake reports `SC`/`sC` and its `CO_ER_SOCKS4_*`.
+        if !self.socks4_active() {
+            self.bc_err = Some(&BC_CONNECTED);
+            self.strm.log.connect = Some(crate::txnlog::loop_now());
+            if self.srv_xprt.is_ready() {
+                self.conn_exp = Tick::ETERNITY;
+            }
+        }
+        // The server just connected: not half-closed, so no `timeout server-fin` yet.
+        self.arm_server(local.timeouts.server, mode, now);
+        // A TCP stream is a tunnel from here: the client's timer, armed at accept, restarts.
+        if mode == Mode::Tcp && self.tunnel_ms(mode).is_some() {
+            self.arm_client(local, mode, now);
+        }
+        // `AN_RES_INSPECT` runs from here, before any of the response has arrived.
+        if let Some(r) = self.res_inspect.as_mut() {
+            let Some(delay) = r.armed.take() else { return };
+            r.pending = true;
+            self.flags.set(sess_flags::RARE_ARMED);
+            r.exp = delay.map_or(Tick::ETERNITY, |ms| now.add(ms));
+        }
+    }
+
+    /// A `socks4` tunnel is in flight on the server connection (its `CO_FL_SOCKS4_*`
+    /// phases): the request is still out, or the reply still owed.
+    #[must_use]
+    #[inline]
+    pub fn socks4_active(&self) -> bool {
+        self.flags.has(sess_flags::SOCKS4_SEND | sess_flags::SOCKS4_RECV)
+    }
+
+    /// Whether the SOCKS4 tunnel handshake failed on the current connect attempt.
+    #[must_use]
+    #[inline]
+    pub fn socks4_failed(&self) -> bool {
+        self.flags.has(sess_flags::SOCKS4_FAILED)
+    }
+
+    /// Clears all `SOCKS4_*` handshake flags on the session.
+    #[inline]
+    pub fn clear_socks4(&mut self) {
+        self.flags.clear(sess_flags::SOCKS4_ALL);
+    }
+
+    /// `timeout connect` is over: the connect fails. Whether it did (a timer that no longer
+    /// applies is disarmed, see [`TcpSession::check_timeouts`]).
+    #[inline]
+    fn expire_connect(&mut self, now: Tick) -> bool {
+        if self.conn_exp.is_expired(now) {
+            self.conn_exp = Tick::ETERNITY;
+            if self.conn_timer_live() {
+                self.srv_state = ScState::Error;
+                self.ending.get_or_insert(Ending::Timeout(Which::Connect));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `timeout client` is over and its timer is live: the client's side fails.
+    #[inline]
+    fn fail_client_timeout(&mut self) {
+        self.cli_state = ScState::Error;
+        self.ending.get_or_insert(Ending::Timeout(Which::Client));
+    }
+
+    /// `timeout server` is over: the server's side fails. Whether it did.
+    #[inline]
+    fn expire_server(&mut self, facts: &ConnFacts, now: Tick) -> bool {
+        if self.srv_exp.is_expired(now) {
+            if self.srv_timer_live(facts) {
+                self.srv_state = ScState::Error;
+                self.ending.get_or_insert(Ending::Timeout(Which::Server));
+                return true;
+            }
+            self.srv_exp = Tick::ETERNITY;
+        }
+        false
+    }
+
+    fn conn_timer_live(&self) -> bool {
+        self.srv_state == ScState::Connecting
+            || (matches!(self.srv_state, ScState::Ready | ScState::Established)
+                && (self.srv_xprt.is_tls() && !self.srv_xprt.is_ready()
+                    || self.socks4_active()))
+    }
+
+    fn cli_timer_live(&self, facts: &ConnFacts, owner_busy: bool, mux_pending: bool) -> bool {
+        // A tarpitted request is held for `timeout tarpit` alone.
+        if self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| w.tarpit)) {
+            return false;
+        }
+        // An HTTP/2 connection has no timer of its own while streams are attached: each
+        // stream has its own (`h2c_may_expire`, T300).
+        if owner_busy {
+            return false;
+        }
+        // A request whose buffer is full and not yet taken by the server (the connect still
+        // pending, or the server slow) owes nothing either: `sc_rcv_may_expire` is false while
+        // the channel has no room (`SC_FL_NEED_ROOM`), so `timeout client` does not run. Without
+        // this the held streams of an HTTP/2 connection timed out, freed their receive buffers
+        // and let the demux open a connect for each stream behind them (T379, VV-16).
+        if facts.mode == Mode::Http
+            && self.strm.txn.as_ref().is_some_and(|t| !t.req.is_done() && !t.local)
+            && self.req.readable().len() >= facts.bufsize.saturating_sub(facts.maxrewrite)
+        {
+            return false;
+        }
+        // Once an HTTP request is complete the client owes nothing until its response
+        // starts: the wait belongs to `timeout server`, as in HAProxy.
+        let awaiting_server = facts.mode == Mode::Http
+            && self.strm.txn.as_ref().is_some_and(|t| t.req.is_done() && !t.local && t.error.is_none())
+            && !(self.has_pending_output(facts) || mux_pending);
+        // A request with no body is complete once its head is in: the client owes nothing
+        // while the stream connects or waits for a connection (`sC--`, not `cH--`, T496).
+        let head_only = facts.mode == Mode::Http
+            && self.strm.txn.as_ref().is_some_and(|t| matches!(t.req, txn::MsgState::Head { body: txn::Framing::None, .. }) && !t.local && t.error.is_none())
+            && !(self.has_pending_output(facts) || mux_pending);
+        // So is one whose `Content-Length` body is all in the buffer, only waiting for the
+        // server connection to forward it (T501; HAProxy: a complete POST to an unreachable
+        // server is `sC--` at the connect timeout, not `cC--` at the client's).
+        let body_buffered = facts.mode == Mode::Http
+            && !(self.has_pending_output(facts) || mux_pending)
+            && self.strm.txn.as_ref().is_some_and(|t| match t.req {
+                txn::MsgState::Head { body: txn::Framing::Length(n), .. } if !t.local && t.error.is_none() => {
+                    let data = self.req.readable();
+                    find_eoh(data).is_some_and(|(h, e)| (data.len() - (h + e)) as u64 >= n)
+                }
+                _ => false,
+            });
+        let awaiting_server = awaiting_server || head_only || body_buffered;
+        // So is the turnaround before a retry (`SC_ST_TAR`).
+        !awaiting_server
+            && !self.retry_after.is_set()
+            && matches!(
+                self.cli_state,
+                ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
+            )
+    }
+
+    fn srv_timer_live(&self, facts: &ConnFacts) -> bool {
+        // A server connection kept idle between HTTP transactions owes nothing.
+        let srv_idle = facts.mode == Mode::Http && self.strm.txn.is_none();
+        // Nor one whose request is still coming, with nothing of it waiting for the server
+        // to take: the wait is the client's (`SE_FL_EXP_NO_DATA` until the request's end,
+        // `sc_rcv_may_expire`). A stalled upload ends at `timeout client`, not at a shorter
+        // `timeout server` (T305 item 2). A send the server does not take still times out.
+        let awaiting_client = facts.mode == Mode::Http
+            && self.req.readable().is_empty()
+            && self.strm.txn.as_ref().is_some_and(|t| !matches!(t.req, txn::MsgState::Done | txn::MsgState::Tunnel));
+        !srv_idle
+            && !awaiting_client
+            && matches!(
+                self.srv_state,
+                ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
+            )
+    }
+}
+
 impl TcpSession {
     /// Read-only view of this session's connection-only fields (zero copy, zero allocation).
     #[must_use]
@@ -2324,7 +2687,7 @@ impl TcpSession {
     /// (the only case the offset is added in), so the slot lookup stays off every
     /// `SampleContext` and log line of an ordinary server.
     pub fn bc_dst(&self, ofst: impl FnOnce() -> i32) -> Option<SocketAddr> {
-        self.target_addr.filter(|_| !self.bc_idle()).map(|t| crate::engine::connect_addr_with(t, self.server_addr, ofst))
+        self.target_addr.filter(|_| !self.bc_idle()).map(|t| crate::engine::connect_addr_with(t, self.local.server_addr, ofst))
     }
 
     /// Whether the session is a stream of an HTTP/2 connection (T280).
@@ -2486,17 +2849,8 @@ impl TcpSession {
     /// and sends a `GOAWAY` with the same code, `silent-drop` only resets the stream
     /// (`REFUSED_STREAM`) and the connection goes on.
     pub fn refuse_request(&mut self, silent: bool, is_ipv6: bool, ttl: u8) {
-        use alcyon_proto::h2::H2Error;
         if let Some(c) = self.h2_child_mut() {
-            if silent && ttl == 0 && raw::can_tcp_repair() {
-                // Plain `silent-drop` with `TCP_REPAIR` available (measured on `HAProxy` as root): no
-                // frame at all, the connection goes quiet when its owner closes it.
-                c.end_conn(ConnEnd::SilentDrop(is_ipv6, 0));
-            } else {
-                c.rst = Some(if silent { H2Error::RefusedStream } else { H2Error::EnhanceYourCalm });
-                c.goaway = (!silent).then_some(H2Error::EnhanceYourCalm);
-            }
-            c.finished = true;
+            c.refuse(silent, is_ipv6, ttl);
         } else if silent {
             self.silent_drop_client(is_ipv6, ttl);
         }
@@ -2527,23 +2881,12 @@ impl TcpSession {
             | sess_flags::KEEP_REQUEST_LINE;
         let mut c = TcpSession::new_with_mode(ClientSide::H2Child, owner.facts.mode, Vec::new(), Vec::new(), owner.local.timeouts, owner.max_retries, Tick::ETERNITY);
         c.local.cli_exp = Tick::ETERNITY;
-        c.facts.parser_kind = owner.facts.parser_kind;
-        c.client_addr = owner.client_addr;
-        c.facts.so_name.clone_from(&owner.facts.so_name);
-        c.facts.so_id = owner.facts.so_id;
-        c.facts.http_request_ms = owner.facts.http_request_ms;
+        c.facts.inherit(&owner.facts);
         c.keep_alive_ms = owner.keep_alive_ms;
         c.accept_proxy = owner.accept_proxy;
         // (The connection's `proxy_info` is not cloned: each run of the stream binds the
         // owner's PROXY TLVs via `alcyon_sample::enter_owner_proxy_tlvs`, E3-3. If the owner
         // closes first, `h2_owner_released` copies `proxy_info` so orphan logs still render.)
-        c.server_addr = owner.server_addr;
-        c.facts.fc_src = owner.facts.fc_src;
-        c.facts.fc_dst = owner.facts.fc_dst;
-        c.facts.bufsize = owner.facts.bufsize;
-        c.facts.maxrewrite = owner.facts.maxrewrite;
-        c.facts.accept_unsafe_request = owner.facts.accept_unsafe_request;
-        c.facts.http_hardening = owner.facts.http_hardening;
         c.flags.set(owner.flags.0 & INHERIT_CONN_FLAGS);
         c.h2_child_init(owner, owner_ref, stream);
         c
@@ -2569,16 +2912,7 @@ impl TcpSession {
         // stream-level set goes with that stream, not this one.
         // The session's value is the connection's (`owner`): the stream reads it there, so
         // its own session never holds (or allocates) a copy.
-        match owner.sess_addr.as_deref() {
-            None => {
-                c.client_addr = c.facts.fc_src;
-                c.server_addr = c.facts.fc_dst;
-            }
-            Some(a) => {
-                c.client_addr = a.src.or(c.facts.fc_src);
-                c.server_addr = a.dst.or(c.facts.fc_dst);
-            }
-        }
+        c.local.reset_addrs(&c.facts, owner.sess_addr.as_deref());
         c.flags.set_to(sess_flags::CLOSE_CLIENT, owner.flags.has(sess_flags::CLOSE_CLIENT));
         c.flags.set_to(sess_flags::STOPPING, owner.flags.has(sess_flags::STOPPING));
         c.flags.set_to(sess_flags::CLI_UNIX, owner.flags.has(sess_flags::CLI_UNIX));
@@ -2587,10 +2921,8 @@ impl TcpSession {
         // The bytes not credited yet are the stream's to credit (with its request): the
         // connection's accounting moves past them, so a stream served beside it does not
         // credit them again.
-        c.local.stick_acct_in = owner.local.stick_acct_in;
-        c.local.stick_out_pending = std::mem::take(&mut owner.local.stick_out_pending);
-        owner.local.stick_acct_in = owner.local.stick_acct_in.max(owner.strm.log.bytes_in_at_start);
-        c.local.created_at = crate::txnlog::created_at_ns();
+        let at_start = owner.strm.log.bytes_in_at_start;
+        c.local.take_from_owner(&mut owner.local, at_start);
         // The `tcp-request content` rules the owner armed for the next request run on this
         // one (`end_txn` armed them for the next request of the connection).
         let tcp_done = owner.flags.replace(sess_flags::TCP_INSPECT_DONE, true);
@@ -2598,7 +2930,6 @@ impl TcpSession {
         // A stream's entry has no connect log or `rate_max` of its own, nor deferred session
         // rules: the content inspection it takes over is its only rare check (T599).
         c.flags.set_to(sess_flags::RARE_ARMED, !tcp_done);
-        c.local.inspect_exp = std::mem::replace(&mut owner.local.inspect_exp, Tick::ETERNITY);
         // (The connection's `sess.` variables are not copied: each run of the stream binds
         // the connection's store, `engine::conn_vars_enter`, E3-1.)
         // The log the connection started for its next stream: copy only the connection-level
@@ -2607,7 +2938,6 @@ impl TcpSession {
         // (The connection's `tracked_sc` is not copied: each run of the stream binds the
         // connection's slots via `enter_owner_sc`, E3-2; the child holds only its own
         // stream-level `track-sc*` slots.)
-        c.local.is_first_req = owner.local.is_first_req;
         // A session that served a stream before has its role and its strings still.
         if let Some(H2Role::Child(ch)) = c.h2_role.as_deref_mut() {
             let H2Child { owner: o, stream: st, late_trailers, rsp_head, reset, rst_code, finished, conn_end, owner_tx_pending, rst, goaway, tls: _, quic_ack, req_abs, owner_fd } = ch;
@@ -2760,11 +3090,12 @@ impl TcpSession {
                     passes_ran_out,
                     is_first_req: _,
                     created_at: _,
+                    client_addr: _,
+                    server_addr: _,
                     inspect_exp: _,
                 },
             cli: _,
             cli_xprt: _,
-            client_addr: _,
             proxy_hdr_err,
             cliexp,
             srvexp,
@@ -2778,7 +3109,6 @@ impl TcpSession {
             req_index: _,
             req_idle,
             proxy_info,
-            server_addr: _,
             // The connection's session value: a stream's session never holds one, each
             // stream's connector reads the owner's at stream start (`h2_child_init`).
             sess_addr: _,
@@ -3069,6 +3399,8 @@ impl TcpSession {
                 stick_acct_in: 0,
                 stick_out_pending: 0,
                 created_at: crate::txnlog::created_at_ns(),
+                client_addr: None,
+                server_addr: None,
                 timeouts,
                 cli_exp: Tick::ETERNITY,
                 inspect_exp: Tick::ETERNITY,
@@ -3077,7 +3409,6 @@ impl TcpSession {
             },
             cli,
             cli_xprt: ClientXprt::Plain,
-            client_addr: None,
             proxy_hdr_err: None,
             cliexp,
             srvexp,
@@ -3091,7 +3422,6 @@ impl TcpSession {
             req_index: 0,
             req_idle: false,
             proxy_info: None,
-            server_addr: None,
             sess_addr: None,
             h2_ctx: None,
             h2_idle_start: now,
@@ -3219,10 +3549,14 @@ impl TcpSession {
     /// is not output yet), the overflow of a local reply, or HTTP/2 frames.
     #[must_use]
     pub fn has_pending_output(&self) -> bool {
-        self.rep_window() > 0
-            || self.pending_resp.as_deref().is_some_and(PendingOut::has_output)
-            || self.h2_ctx.as_ref().is_some_and(|h| h.tx_consumed < h.tx_buf.len())
-            || self.h2_child().is_some_and(|c| c.owner_tx_pending)
+        self.core.has_pending_output(&self.facts) || self.mux_pending_output()
+    }
+
+    /// The HTTP/2 part of [`Self::has_pending_output`]: frames queued on a connection, or the
+    /// owner's output a stream waits on.
+    #[inline]
+    fn mux_pending_output(&self) -> bool {
+        self.h2_ctx.as_ref().is_some_and(|h| h.tx_consumed < h.tx_buf.len()) || self.h2_child().is_some_and(|c| c.owner_tx_pending)
     }
 
     /// Whether the session must be run again with no socket event to wake it.
@@ -3291,19 +3625,13 @@ impl TcpSession {
     /// `timeout client`; `timeout tunnel` still replaces the base timeout (T267). The fin
     /// timeout is the engine's to apply ([`Self::apply_fin_timeouts`]): this arms the base one
     /// and marks the side, so the common pass is one state compare.
+    #[inline]
     pub(crate) fn arm_client(&mut self, now: Tick) {
         if self.h2_ctx.is_some() {
             self.arm_h2_connection(now);
             return;
         }
-        if matches!(self.cli_state, ScState::ShutR | ScState::ShutW) {
-            self.arm_client_half_closed(now);
-            return;
-        }
-        // A stream of an HTTP/2 connection has a timer of its own, as `HAProxy`'s streams
-        // have, its connection none while streams are attached (T300).
-        let ms = self.tunnel_ms().unwrap_or(self.local.timeouts.client);
-        self.local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        self.core.arm_client(&mut self.local, self.facts.mode, now);
     }
 
     /// Arms the client deadline for the pre-request handshake that is about to run:
@@ -3311,21 +3639,7 @@ impl TcpSession {
     /// called at creation: the deadline holds until the client sends data, after which the next
     /// `arm_client` re-arms it with `timeout client`.
     pub(crate) fn arm_handshake(&mut self, now: Tick, client_hs_ms: u32) {
-        let ms = if client_hs_ms != 0 { client_hs_ms } else { self.local.timeouts.client };
-        self.local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
-    }
-
-    /// [`Self::arm_client`] for a half-closed client, off the common pass.
-    #[cold]
-    #[inline(never)]
-    fn arm_client_half_closed(&mut self, now: Tick) {
-        if self.cli_state == ScState::ShutR {
-            self.local.cli_exp = Tick::ETERNITY;
-            return;
-        }
-        let ms = self.tunnel_ms().unwrap_or(self.local.timeouts.client);
-        self.local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
-        self.flags.set(sess_flags::CLI_FIN_ARMED);
+        self.local.arm_handshake(now, client_hs_ms);
     }
 
     /// `timeout client-fin` (the frontend's, `cli_fin`) and `timeout server-fin` (the
@@ -3335,13 +3649,7 @@ impl TcpSession {
     #[cold]
     #[inline(never)]
     pub fn apply_fin_timeouts(&mut self, now: Tick, cli_fin: u32, srv_fin: u32) {
-        if self.flags.has(sess_flags::CLI_FIN_ARMED) && cli_fin != 0 {
-            self.local.cli_exp = now.add(cli_fin);
-        }
-        if self.flags.has(sess_flags::SRV_FIN_ARMED) && srv_fin != 0 {
-            self.srv_exp = now.add(srv_fin);
-        }
-        self.flags.clear(sess_flags::FIN_ARMED);
+        self.core.apply_fin_timeouts(&mut self.local, now, cli_fin, srv_fin);
     }
 
     /// The deadline of an HTTP/2 connection (`h2c_update_timeout`, `src/mux_h2.c`). With a
@@ -3388,13 +3696,7 @@ impl TcpSession {
     /// sides; without it those two go on.
     #[must_use]
     pub fn tunnel_ms(&self) -> Option<u32> {
-        let set = self.strm.timeouts_set.as_ref().map_or(0, |s| s.ms[alcyon_sample::TimeoutKind::Tunnel as usize]);
-        let ms = if set != 0 { set } else { self.be_tunnel_ms };
-        let on = match self.facts.mode {
-            Mode::Tcp => self.srv_state == ScState::Established,
-            _ => self.facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| t.rsp == txn::MsgState::Tunnel && t.req == txn::MsgState::Tunnel),
-        };
-        (ms != 0 && on).then_some(ms)
+        self.core.tunnel_ms(self.facts.mode)
     }
 
     /// The chosen backend's `timeout tunnel` and `timeout queue` apply from here (`stream_set_backend`).
@@ -3460,26 +3762,9 @@ impl TcpSession {
     /// (`ScState::ShutR`) waits nothing, a side whose write Alcyon has shut (`ScState::ShutW`)
     /// runs the backend's `timeout server-fin` where it is set, else `timeout server` (applied
     /// by [`Self::apply_fin_timeouts`], as the client's).
+    #[inline]
     fn arm_server(&mut self, now: Tick) {
-        if matches!(self.srv_state, ScState::ShutR | ScState::ShutW) {
-            self.arm_server_half_closed(now);
-            return;
-        }
-        let ms = self.tunnel_ms().unwrap_or(self.local.timeouts.server);
-        self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
-    }
-
-    /// [`Self::arm_server`] for a half-closed server, off the common pass.
-    #[cold]
-    #[inline(never)]
-    fn arm_server_half_closed(&mut self, now: Tick) {
-        if self.srv_state == ScState::ShutR {
-            self.srv_exp = Tick::ETERNITY;
-            return;
-        }
-        let ms = self.tunnel_ms().unwrap_or(self.local.timeouts.server);
-        self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
-        self.flags.set(sess_flags::SRV_FIN_ARMED);
+        self.core.arm_server(self.local.timeouts.server, self.facts.mode, now);
     }
 
     /// Attaches a server-side connection that is still connecting.
@@ -3496,51 +3781,12 @@ impl TcpSession {
     /// [`Self::attach_server_with_xprt`] for a connection whose local address `src` is known
     /// already: one taken from the idle pool, which kept it (T550 Q8).
     pub fn attach_server_from(&mut self, fd: OwnedFd, xprt: ServerXprt, src: Option<std::net::SocketAddr>, now: Tick) {
-        self.strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
-        self.bc_src = src;
-        self.srv = Some(fd);
-        self.srv_xprt = xprt;
-        self.srv_cant_recv = false;
-        self.srv_state = ScState::Connecting;
-        self.bc_err = None;
-        self.conn_exp = if self.local.timeouts.connect == 0 {
-            Tick::ETERNITY
-        } else {
-            now.add(self.local.timeouts.connect)
-        };
+        self.core.attach_server_from(fd, xprt, src, self.local.timeouts.connect, now);
     }
 
     /// The server connection completed.
     pub fn server_connected(&mut self, now: Tick) {
-        self.srv_state = if self.facts.mode == Mode::Http {
-            ScState::Ready
-        } else {
-            ScState::Established
-        };
-        // A TLS handshake or a `socks4` tunnel still to run stay under `timeout connect`
-        // (re-parked by `process_srv_io` once the handshake completes). For `socks4`,
-        // `bc_err` and `log.connect` wait until the tunnel grants the connection so a
-        // refused or timed-out handshake reports `SC`/`sC` and its `CO_ER_SOCKS4_*`.
-        if !self.socks4_active() {
-            self.bc_err = Some(&BC_CONNECTED);
-            self.strm.log.connect = Some(crate::txnlog::loop_now());
-            if self.srv_xprt.is_ready() {
-                self.conn_exp = Tick::ETERNITY;
-            }
-        }
-        // The server just connected: not half-closed, so no `timeout server-fin` yet.
-        self.arm_server(now);
-        // A TCP stream is a tunnel from here: the client's timer, armed at accept, restarts.
-        if self.facts.mode == Mode::Tcp && self.tunnel_ms().is_some() {
-            self.arm_client(now);
-        }
-        // `AN_RES_INSPECT` runs from here, before any of the response has arrived.
-        if let Some(r) = self.core.res_inspect.as_mut() {
-            let Some(delay) = r.armed.take() else { return };
-            r.pending = true;
-            self.core.flags.set(sess_flags::RARE_ARMED);
-            r.exp = delay.map_or(Tick::ETERNITY, |ms| now.add(ms));
-        }
+        self.core.server_connected(&mut self.local, self.facts.mode, now);
     }
 
     /// Gives the stream a retry budget of `n`, before any connect attempt: a new request,
@@ -3650,12 +3896,7 @@ impl TcpSession {
     /// byte layer reads the server and writes the client in one call.
     #[must_use]
     pub fn rep_window(&self) -> usize {
-        let data = self.rep.readable();
-        match &self.strm.txn {
-            Some(t) if self.facts.mode == Mode::Http && t.rsp.holds_trailer(data, self.facts.bufsize) => 0,
-            Some(t) if self.facts.mode == Mode::Http => t.client_window(data),
-            _ => data.len(),
-        }
+        self.core.rep_window(&self.facts)
     }
 
     /// Rewrites the framing of a chunked request body in `req` as `HAProxy` forwards it,
@@ -4086,16 +4327,7 @@ impl TcpSession {
         // level goes with it; the session's own set (`tcp-request session set-src`) and the
         // PROXY header's survive the request.
         // Unset (no PROXY header, no session set-src/dst): one null check.
-        match self.sess_addr.as_deref() {
-            None => {
-                self.client_addr = self.facts.fc_src;
-                self.server_addr = self.facts.fc_dst;
-            }
-            Some(a) => {
-                self.client_addr = a.src.or(self.facts.fc_src);
-                self.server_addr = a.dst.or(self.facts.fc_dst);
-            }
-        }
+        self.local.reset_addrs(&self.facts, self.sess_addr.as_deref());
         self.local.stick_out_pending += self.strm.log.bytes_from_server;
         // The stream becomes the next request's in place (O1a): its transaction, log,
         // captures, `txn.`/`req.`/`res.` variables, stick keys and set timeouts go.
@@ -4525,11 +4757,11 @@ impl TcpSession {
             // `sess->src`); the stream that has not materialized its own yet reads it
             // from there, and each new stream inherits it.
             self.sess_addr_mut().src = Some(src);
-            self.client_addr = Some(src);
+            self.local.client_addr = Some(src);
         }
         if let Some(dst) = info.dst_sockaddr() {
             self.sess_addr_mut().dst = Some(dst);
-            self.server_addr = Some(dst);
+            self.local.server_addr = Some(dst);
         }
         self.proxy_info = Some(Box::new(info));
         self.accept_proxy = AcceptProxy::Done;
@@ -4626,8 +4858,8 @@ impl TcpSession {
         if let Some(c) = a.cip.as_mut() {
             c.done = true;
         }
-        self.client_addr = Some(src);
-        self.server_addr = Some(dst);
+        self.local.client_addr = Some(src);
+        self.local.server_addr = Some(dst);
         self.cli_state = if self.facts.mode == Mode::Http { ScState::Ready } else { ScState::Established };
     }
 
@@ -5678,7 +5910,7 @@ impl TcpSession {
             // plus the server's offset, cut to 16 bits.
             let target = self
                 .target_addr
-                .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |t| crate::engine::connect_addr(t, self.server_addr, SOCKS4_PORT_OFST.get()));
+                .map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |t| crate::engine::connect_addr(t, self.local.server_addr, SOCKS4_PORT_OFST.get()));
             let mut hs = crate::socks4::Hs {
                 sent: ((self.flags.0 & sess_flags::SOCKS4_SENT_MASK) >> sess_flags::SOCKS4_SENT_SHIFT) as u8,
                 receiving: self.flags.has(sess_flags::SOCKS4_RECV),
@@ -5974,13 +6206,8 @@ impl TcpSession {
     /// need to `TICK_ETERNITY`: left armed and expired, it is the session's next expiry
     /// and wakes it at once, every pass. Progress, or a new server connection, re-arms it.
     pub fn check_timeouts(&mut self, now: Tick) -> bool {
-        if self.conn_exp.is_expired(now) {
-            self.conn_exp = Tick::ETERNITY;
-            if self.conn_timer_live() {
-                self.srv_state = ScState::Error;
-                self.ending.get_or_insert(Ending::Timeout(Which::Connect));
-                return true;
-            }
+        if self.core.expire_connect(now) {
+            return true;
         }
         if self.local.cli_exp.is_expired(now) {
             if self.cli_timer_live() {
@@ -6022,8 +6249,7 @@ impl TcpSession {
                     self.arm_client(now);
                     return false;
                 }
-                self.cli_state = ScState::Error;
-                self.ending.get_or_insert(Ending::Timeout(Which::Client));
+                self.core.fail_client_timeout();
                 return true;
             }
             self.local.cli_exp = Tick::ETERNITY;
@@ -6031,15 +6257,7 @@ impl TcpSession {
         if self.req_exp.is_expired(now) && self.expire_request() {
             return true;
         }
-        if self.srv_exp.is_expired(now) {
-            if self.srv_timer_live() {
-                self.srv_state = ScState::Error;
-                self.ending.get_or_insert(Ending::Timeout(Which::Server));
-                return true;
-            }
-            self.srv_exp = Tick::ETERNITY;
-        }
-        false
+        self.core.expire_server(&self.facts, now)
     }
 
     /// `timeout http-request` is over: if the head is still not complete, that is the
@@ -6059,103 +6277,12 @@ impl TcpSession {
         .is_some()
     }
 
-    /// A `socks4` tunnel is in flight on the server connection (its `CO_FL_SOCKS4_*`
-    /// phases): the request is still out, or the reply still owed.
-    #[must_use]
+    /// [`StreamCore::cli_timer_live`], with what the HTTP/2 mux owes it read here: whether this
+    /// connection's streams are attached, and whether the mux holds output for the client.
     #[inline]
-    pub fn socks4_active(&self) -> bool {
-        self.flags.has(sess_flags::SOCKS4_SEND | sess_flags::SOCKS4_RECV)
-    }
-
-    /// Whether the SOCKS4 tunnel handshake failed on the current connect attempt.
-    #[must_use]
-    #[inline]
-    pub fn socks4_failed(&self) -> bool {
-        self.flags.has(sess_flags::SOCKS4_FAILED)
-    }
-
-    /// Clears all `SOCKS4_*` handshake flags on the session.
-    #[inline]
-    pub fn clear_socks4(&mut self) {
-        self.flags.clear(sess_flags::SOCKS4_ALL);
-    }
-
-    fn conn_timer_live(&self) -> bool {
-        self.srv_state == ScState::Connecting
-            || (matches!(self.srv_state, ScState::Ready | ScState::Established)
-                && (self.srv_xprt.is_tls() && !self.srv_xprt.is_ready()
-                    || self.socks4_active()))
-    }
-
     fn cli_timer_live(&self) -> bool {
-        // A tarpitted request is held for `timeout tarpit` alone.
-        if self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| w.tarpit)) {
-            return false;
-        }
-        // An HTTP/2 connection has no timer of its own while streams are attached: each
-        // stream has its own (`h2c_may_expire`, T300).
-        if self.h2_owner().is_some_and(|o| !o.children.is_empty()) {
-            return false;
-        }
-        // A request whose buffer is full and not yet taken by the server (the connect still
-        // pending, or the server slow) owes nothing either: `sc_rcv_may_expire` is false while
-        // the channel has no room (`SC_FL_NEED_ROOM`), so `timeout client` does not run. Without
-        // this the held streams of an HTTP/2 connection timed out, freed their receive buffers
-        // and let the demux open a connect for each stream behind them (T379, VV-16).
-        if self.facts.mode == Mode::Http
-            && self.strm.txn.as_ref().is_some_and(|t| !t.req.is_done() && !t.local)
-            && self.req.readable().len() >= self.facts.bufsize.saturating_sub(self.facts.maxrewrite)
-        {
-            return false;
-        }
-        // Once an HTTP request is complete the client owes nothing until its response
-        // starts: the wait belongs to `timeout server`, as in HAProxy.
-        let awaiting_server = self.facts.mode == Mode::Http
-            && self.strm.txn.as_ref().is_some_and(|t| t.req.is_done() && !t.local && t.error.is_none())
-            && !self.has_pending_output();
-        // A request with no body is complete once its head is in: the client owes nothing
-        // while the stream connects or waits for a connection (`sC--`, not `cH--`, T496).
-        let head_only = self.facts.mode == Mode::Http
-            && self.strm.txn.as_ref().is_some_and(|t| matches!(t.req, txn::MsgState::Head { body: txn::Framing::None, .. }) && !t.local && t.error.is_none())
-            && !self.has_pending_output();
-        // So is one whose `Content-Length` body is all in the buffer, only waiting for the
-        // server connection to forward it (T501; HAProxy: a complete POST to an unreachable
-        // server is `sC--` at the connect timeout, not `cC--` at the client's).
-        let body_buffered = self.facts.mode == Mode::Http
-            && !self.has_pending_output()
-            && self.strm.txn.as_ref().is_some_and(|t| match t.req {
-                txn::MsgState::Head { body: txn::Framing::Length(n), .. } if !t.local && t.error.is_none() => {
-                    let data = self.req.readable();
-                    find_eoh(data).is_some_and(|(h, e)| (data.len() - (h + e)) as u64 >= n)
-                }
-                _ => false,
-            });
-        let awaiting_server = awaiting_server || head_only || body_buffered;
-        // So is the turnaround before a retry (`SC_ST_TAR`).
-        !awaiting_server
-            && !self.retry_after.is_set()
-            && matches!(
-                self.cli_state,
-                ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
-            )
-    }
-
-    fn srv_timer_live(&self) -> bool {
-        // A server connection kept idle between HTTP transactions owes nothing.
-        let srv_idle = self.facts.mode == Mode::Http && self.strm.txn.is_none();
-        // Nor one whose request is still coming, with nothing of it waiting for the server
-        // to take: the wait is the client's (`SE_FL_EXP_NO_DATA` until the request's end,
-        // `sc_rcv_may_expire`). A stalled upload ends at `timeout client`, not at a shorter
-        // `timeout server` (T305 item 2). A send the server does not take still times out.
-        let awaiting_client = self.facts.mode == Mode::Http
-            && self.req.readable().is_empty()
-            && self.strm.txn.as_ref().is_some_and(|t| !matches!(t.req, txn::MsgState::Done | txn::MsgState::Tunnel));
-        !srv_idle
-            && !awaiting_client
-            && matches!(
-                self.srv_state,
-                ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
-            )
+        let owner_busy = self.h2_owner().is_some_and(|o| !o.children.is_empty());
+        self.core.cli_timer_live(&self.facts, owner_busy, self.mux_pending_output())
     }
 
     /// The earliest deadline across both sides, for the scheduler's wait queue.
@@ -7123,8 +7250,8 @@ mod tests {
         let mut s2 = super::TcpSession::new(std::os::fd::OwnedFd::from(b), Default::default(), 0, alcyon_sched::Tick::ETERNITY);
         s2.enable_accept_netscaler_cip(0x1234_5678);
         assert!(s2.finish_cip_peek(Ok((src, dst, 52)), Io::Done(52)));
-        assert_eq!(s2.client_addr, Some(src));
-        assert_eq!(s2.server_addr, Some(dst));
+        assert_eq!(s2.local.client_addr, Some(src));
+        assert_eq!(s2.local.server_addr, Some(dst));
     }
 
     #[test]
@@ -7477,5 +7604,27 @@ mod tests {
         assert_eq!(&s.rep.readable()[4..], b"abcdef");
         // All of it is in `rep`, which has not gone out yet: the reply is kept until it has.
         assert!(s.pending_resp.is_some());
+    }
+
+    /// E3-5b stage 3: a stream's addresses are the session's (PROXY header, `set-src`) over the
+    /// connection's, and a stream of a connection takes what the owner has not credited yet.
+    #[test]
+    fn stream_local_addresses_and_owner_hand_over() {
+        let a = |p: u16| Some(std::net::SocketAddr::from(([10, 0, 0, 1], p)));
+        let mut f = super::TcpSession::new_with_mode(super::ClientSide::H2Child, alcyon_config::Mode::Http, Vec::new(), Vec::new(), super::Timeouts::default(), 0, alcyon_sched::Tick::ETERNITY).facts.clone();
+        f.fc_src = a(1);
+        f.fc_dst = a(2);
+        let mut l = super::StreamLocal { stick_acct_in: 5, stick_out_pending: 7, created_at: 0, client_addr: None, server_addr: None, timeouts: super::Timeouts::default(), cli_exp: alcyon_sched::Tick::ETERNITY, inspect_exp: alcyon_sched::Tick(9), passes_ran_out: false, is_first_req: true };
+        l.reset_addrs(&f, None);
+        assert_eq!((l.client_addr, l.server_addr), (a(1), a(2)));
+        let sa = super::SessAddr { src: a(3), dst: None, ..Default::default() };
+        l.reset_addrs(&f, Some(&sa));
+        assert_eq!((l.client_addr, l.server_addr), (a(3), a(2)));
+        let mut cs = super::TcpSession::new_with_mode(super::ClientSide::H2Child, alcyon_config::Mode::Http, Vec::new(), Vec::new(), super::Timeouts::default(), 0, alcyon_sched::Tick::ETERNITY);
+        let c = &mut cs.local;
+        c.is_first_req = false;
+        c.take_from_owner(&mut l, 50);
+        assert_eq!((c.stick_acct_in, c.stick_out_pending, c.inspect_exp, c.is_first_req), (5, 7, alcyon_sched::Tick(9), true));
+        assert_eq!((l.stick_acct_in, l.stick_out_pending, l.inspect_exp), (50, 0, alcyon_sched::Tick::ETERNITY));
     }
 }

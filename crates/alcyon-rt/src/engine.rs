@@ -4362,8 +4362,8 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         stick: Some(stick),
         fc: fc.map(|c| c as &dyn alcyon_sample::FrontConnState),
         sid: s.h2_active().map(|a| i64::from(a.id)).or(Some(i64::from(s.req_index))),
-        client_addr: s.client_addr,
-        server_addr: s.server_addr,
+        client_addr: s.local.client_addr,
+        server_addr: s.local.server_addr,
         fc_src: s.fc_src(),
         fc_dst: s.fc_dst(),
         is_first_req: s.local.is_first_req,
@@ -4427,10 +4427,10 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
 /// into a context per rule: the same expressions the rule's context was assembled from.
 impl alcyon_sample::LiveReq for TcpSession {
     fn client_addr(&self) -> Option<SocketAddr> {
-        self.client_addr
+        self.local.client_addr
     }
     fn server_addr(&self) -> Option<SocketAddr> {
-        self.server_addr
+        self.local.server_addr
     }
     fn so_name(&self) -> Option<&str> {
         self.facts.so_name.as_deref()
@@ -4734,8 +4734,8 @@ fn session_log_data<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, pid: u3
     let req_hdr = fe.req_header_slot_count().min(l.req_captures.len());
     let res_hdr = fe.res_header_slot_count().min(l.res_captures.len());
     crate::logfmt::LogData {
-        client: s.client_addr,
-        frontend_addr: s.server_addr,
+        client: s.local.client_addr,
+        frontend_addr: s.local.server_addr,
         unix_luid: if s.flags.has(sess_flags::CLI_UNIX) { s.facts.so_id } else { 0 },
         frontend: &fe.name,
         // QUIC is TLS, though the relayed stream the engine reads is not (T130).
@@ -5899,7 +5899,7 @@ fn proxy_header_error_line(entry: &SessionEntry, proxies: &crate::table::Table, 
             let sd_len = u32::try_from(line.len()).unwrap_or(0);
             let listener = s.facts.so_name.as_deref().map_or_else(|| s.facts.so_id.to_string(), str::to_string);
             let unix_luid = if s.flags.has(sess_flags::CLI_UNIX) { s.facts.so_id } else { 0 };
-            line.extend_from_slice(crate::logfmt::connection_error_line(s.client_addr, unix_luid, s.strm.log.date(), &fe.name, &listener, &failure.message).as_bytes());
+            line.extend_from_slice(crate::logfmt::connection_error_line(s.local.client_addr, unix_luid, s.strm.log.date(), &fe.name, &listener, &failure.message).as_bytes());
             (line, sd_len)
         }
     };
@@ -7308,9 +7308,9 @@ fn forwarded_element(fwd: &alcyon_config::Forwarded, sess: &TcpSession, ctx: &Sa
         }
     }
     // The address of the stream (`set-src`/`set-dst` change it), and the port of the connection.
-    let src = sess.client_addr.map(|a| (a.ip(), if a.port() == 0 { sess.fc_src().map_or(0, |c| c.port()) } else { a.port() }));
+    let src = sess.local.client_addr.map(|a| (a.ip(), if a.port() == 0 { sess.fc_src().map_or(0, |c| c.port()) } else { a.port() }));
     let dst_port = sess.fc_dst().map_or(0, |c| c.port());
-    let dst = sess.server_addr.map(|a| a.ip()).or(sess.fc_dst().map(|a| a.ip())).map(|ip| (ip, dst_port));
+    let dst = sess.local.server_addr.map(|a| a.ip()).or(sess.fc_dst().map(|a| a.ip())).map(|ip| (ip, dst_port));
     for (name, node, port, addr) in [("by", &fwd.by, &fwd.by_port, dst), ("for", &fwd.for_, &fwd.for_port, src)] {
         if *node == Off {
             continue;
@@ -8536,9 +8536,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 proto: if s.flags.has(sess_flags::CLI_UNIX) {
                     "unix_stream"
                 } else {
-                    if s.client_addr.is_some_and(|a| a.is_ipv6()) { "tcpv6" } else { "tcpv4" }
+                    if s.local.client_addr.is_some_and(|a| a.is_ipv6()) { "tcpv6" } else { "tcpv4" }
                 },
-                src: s.client_addr,
+                src: s.local.client_addr,
                 so_id: s.facts.so_id,
                 fe: fe.map(|_| e.route.proxy_idx),
                 be,
@@ -10742,7 +10742,7 @@ fn run_deferred_session_rules(proxy_idx: usize, proxies: &crate::table::Table, s
             proxies[proxy_idx].counters().denied_sess.fetch_add(1, Ordering::Relaxed);
         }
         SessionEvalOutcome::SilentDrop(ttl) => {
-            let is_ipv6 = sess.fc_src().or(sess.client_addr).is_some_and(|a| a.is_ipv6());
+            let is_ipv6 = sess.fc_src().or(sess.local.client_addr).is_some_and(|a| a.is_ipv6());
             sess.silent_drop_client(is_ipv6, ttl);
             proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
             proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
@@ -11025,8 +11025,8 @@ fn eval_tcp_req_session_rules(
     let mut ctx = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
-        client_addr: sess.client_addr,
-        server_addr: sess.server_addr,
+        client_addr: sess.local.client_addr,
+        server_addr: sess.local.server_addr,
         fc_src: sess.fc_src(),
         so_name: sess.facts.so_name.as_deref(),
         so_id: sess.so_id_opt(),
@@ -11104,7 +11104,7 @@ fn eval_tcp_req_session_rules(
                     let port = sess.sess_src().or(sess.facts.fc_src).map_or(0, |a| a.port());
                     let new_addr = SocketAddr::new(ip, port);
                     sess.sess_addr.get_or_insert_with(Box::default).src = Some(new_addr);
-                    sess.client_addr = Some(new_addr);
+                    sess.local.client_addr = Some(new_addr);
                     ctx.client_addr = Some(new_addr);
                 }
             }
@@ -11114,7 +11114,7 @@ fn eval_tcp_req_session_rules(
                     let port = sess.sess_dst().or(sess.facts.fc_dst).map_or(0, |a| a.port());
                     let new_addr = SocketAddr::new(ip, port);
                     sess.sess_addr.get_or_insert_with(Box::default).dst = Some(new_addr);
-                    sess.server_addr = Some(new_addr);
+                    sess.local.server_addr = Some(new_addr);
                     ctx.server_addr = Some(new_addr);
                 }
             }
@@ -11122,7 +11122,7 @@ fn eval_tcp_req_session_rules(
                 if let Some(port) = eval_port_expr(rc.expr.as_ref(), registry, &SampleContext::live(&ctx, &*sess)) {
                     let new_addr = with_port(sess.sess_src().or(sess.facts.fc_src), port);
                     sess.sess_addr.get_or_insert_with(Box::default).src = Some(new_addr);
-                    sess.client_addr = Some(new_addr);
+                    sess.local.client_addr = Some(new_addr);
                     ctx.client_addr = Some(new_addr);
                 }
             }
@@ -11130,7 +11130,7 @@ fn eval_tcp_req_session_rules(
                 if let Some(port) = eval_port_expr(rc.expr.as_ref(), registry, &SampleContext::live(&ctx, &*sess)) {
                     let new_addr = with_port(sess.sess_dst().or(sess.facts.fc_dst), port);
                     sess.sess_addr.get_or_insert_with(Box::default).dst = Some(new_addr);
-                    sess.server_addr = Some(new_addr);
+                    sess.local.server_addr = Some(new_addr);
                     ctx.server_addr = Some(new_addr);
                 }
             }
@@ -11177,7 +11177,7 @@ fn eval_tcp_req_session_rules(
             alcyon_config::TcpReqSessionAction::SetFcTos { expr } | alcyon_config::TcpReqSessionAction::SetTos { expr } => {
                 if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &SampleContext::live(&ctx, &*sess)) {
                     if let Some(fd) = sess.fc_tcp_fd() {
-                        raw::set_tos(fd, sess.client_addr, tos);
+                        raw::set_tos(fd, sess.local.client_addr, tos);
                     }
                 }
             }
@@ -11247,8 +11247,8 @@ fn eval_tcp_req_content_rules(
     let mut ctx = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
-        client_addr: sess.client_addr,
-        server_addr: sess.server_addr,
+        client_addr: sess.local.client_addr,
+        server_addr: sess.local.server_addr,
         fc_src: sess.fc_src(),
         so_name: sess.facts.so_name.as_deref(),
         so_id: sess.so_id_opt(),
@@ -11339,12 +11339,12 @@ fn eval_tcp_req_content_rules(
             alcyon_config::TcpReqContentAction::SetSrc { expr: _ } => {
                 let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &ctx.as_ctx())).map(|smp| sample_to_string(&smp)).unwrap_or_default();
                 if let Ok(ip) = val.parse::<IpAddr>() {
-                    let port = sess.client_addr.map_or(0, |a| a.port());
+                    let port = sess.local.client_addr.map_or(0, |a| a.port());
                     let new_addr = SocketAddr::new(ip, port);
-                    sess.client_addr = Some(new_addr);
+                    sess.local.client_addr = Some(new_addr);
                     ctx.client_addr = Some(new_addr);
                 } else if let Ok(sa) = val.parse::<SocketAddr>() {
-                    sess.client_addr = Some(sa);
+                    sess.local.client_addr = Some(sa);
                     ctx.client_addr = Some(sa);
                 }
             }
@@ -11366,26 +11366,26 @@ fn eval_tcp_req_content_rules(
             alcyon_config::TcpReqContentAction::SetDst { expr: _ } => {
                 let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &ctx.as_ctx())).map(|smp| sample_to_string(&smp)).unwrap_or_default();
                 if let Ok(ip) = val.parse::<IpAddr>() {
-                    let port = sess.server_addr.map_or(0, |a| a.port());
+                    let port = sess.local.server_addr.map_or(0, |a| a.port());
                     let new_addr = SocketAddr::new(ip, port);
-                    sess.server_addr = Some(new_addr);
+                    sess.local.server_addr = Some(new_addr);
                     ctx.server_addr = Some(new_addr);
                 } else if let Ok(sa) = val.parse::<SocketAddr>() {
-                    sess.server_addr = Some(sa);
+                    sess.local.server_addr = Some(sa);
                     ctx.server_addr = Some(sa);
                 }
             }
             alcyon_config::TcpReqContentAction::SetSrcPort { expr: _ } => {
                 if let Some(port) = eval_port_expr(rc.expr.as_ref(), registry, &ctx.as_ctx()) {
-                    let new_addr = with_port(sess.client_addr, port);
-                    sess.client_addr = Some(new_addr);
+                    let new_addr = with_port(sess.local.client_addr, port);
+                    sess.local.client_addr = Some(new_addr);
                     ctx.client_addr = Some(new_addr);
                 }
             }
             alcyon_config::TcpReqContentAction::SetDstPort { expr: _ } => {
                 if let Some(port) = eval_port_expr(rc.expr.as_ref(), registry, &ctx.as_ctx()) {
-                    let new_addr = with_port(sess.server_addr, port);
-                    sess.server_addr = Some(new_addr);
+                    let new_addr = with_port(sess.local.server_addr, port);
+                    sess.local.server_addr = Some(new_addr);
                     ctx.server_addr = Some(new_addr);
                 }
             }
@@ -11462,7 +11462,7 @@ fn eval_tcp_req_content_rules(
             alcyon_config::TcpReqContentAction::SetFcTos { expr } | alcyon_config::TcpReqContentAction::SetTos { expr } => {
                 if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx()) {
                     if let Some(fd) = sess.fc_tcp_fd() {
-                        raw::set_tos(fd, sess.client_addr, tos);
+                        raw::set_tos(fd, sess.local.client_addr, tos);
                     }
                 }
             }
@@ -11552,8 +11552,8 @@ fn eval_tcp_res_content_rules(
     let mut phase = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
-        client_addr: sess.client_addr,
-        server_addr: sess.server_addr,
+        client_addr: sess.local.client_addr,
+        server_addr: sess.local.server_addr,
         fc_src: sess.fc_src(),
         so_name: sess.facts.so_name.as_deref(),
         so_id: sess.so_id_opt(),
@@ -11689,7 +11689,7 @@ fn eval_tcp_res_content_rules(
             alcyon_config::TcpResAction::SetFcTos { expr } | alcyon_config::TcpResAction::SetTos { expr } => {
                 if let Some(fd) = sess.fc_tcp_fd() {
                     if let Some(val) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx) {
-                        raw::set_tos(fd, sess.client_addr, val as i32);
+                        raw::set_tos(fd, sess.local.client_addr, val as i32);
                     }
                 }
             }
@@ -12015,7 +12015,7 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
         // server connection goes the same way as `reject`'s: a close that
         // cannot turn into a reset.
         ContentEvalResult::SilentDrop(ttl) => {
-            let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+            let is_ipv6 = entry.sess.local.client_addr.is_some_and(|a| a.is_ipv6());
             entry.sess.silent_drop_client(is_ipv6, ttl);
             if let Some(srv_fd) = entry.sess.srv.as_ref() {
                 raw::shutdown_both(srv_fd.as_fd());
@@ -12401,8 +12401,8 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
     let send_v1 = proxy.srv_set().send_proxy_at(idx);
 
     if send_v2 {
-        let src = sess.client_addr;
-        let dst = sess.server_addr.or_else(|| (!sess.flags.has(sess_flags::CLI_UNIX)).then_some(proxy.addr));
+        let src = sess.local.client_addr;
+        let dst = sess.local.server_addr.or_else(|| (!sess.flags.has(sess_flags::CLI_UNIX)).then_some(proxy.addr));
         // Nothing from the client's incoming header: `make_proxy_line_v2` copies no TLVs of
         // it, only the ones the server line asks for, in the order CRC32c, ALPN, authority,
         // unique-id after the `set-proxy-v2-tlv-fmt` TLVs.
@@ -12582,8 +12582,8 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
         }
         Some(hdr)
     } else if send_v1 {
-        let src = sess.client_addr;
-        let dst = sess.server_addr.or_else(|| (!sess.flags.has(sess_flags::CLI_UNIX)).then_some(proxy.addr));
+        let src = sess.local.client_addr;
+        let dst = sess.local.server_addr.or_else(|| (!sess.flags.has(sess_flags::CLI_UNIX)).then_some(proxy.addr));
         Some(alcyon_proto::encode_proxy_v1(src, dst))
     } else {
         None
@@ -12641,8 +12641,8 @@ fn init_client_session(
         retries,
         now,
     );
-    sess.client_addr = client_addr;
-    sess.server_addr = server_addr;
+    sess.local.client_addr = client_addr;
+    sess.local.server_addr = server_addr;
     sess.facts.fc_src = fc_src;
     sess.facts.fc_dst = fc_dst;
     sess.facts.so_id = so_id;
@@ -12804,7 +12804,7 @@ fn init_client_session(
             }
             None => proxy
                 .pick_and_take(true, || {
-                    let a = proxy.select_server_with_key(sess.client_addr.map(|a| a.ip()), sess.req_uri.as_deref(), lb_snap)?;
+                    let a = proxy.select_server_with_key(sess.local.client_addr.map(|a| a.ip()), sess.req_uri.as_deref(), lb_snap)?;
                     Some((proxy.srv_set().slot_of_addr(a), a))
                 })
                 .map(|((i, a), _)| {
@@ -12822,7 +12822,7 @@ fn init_client_session(
             sess.target_addr = Some(target);
             let srv_set = proxy.srv_set();
             let s_idx = srv_set.slot_of_addr(target);
-            let real = connect_addr_with(target, sess.server_addr, || s_idx.map_or(0, |i| srv_set.port_ofst_at(i)));
+            let real = connect_addr_with(target, sess.local.server_addr, || s_idx.map_or(0, |i| srv_set.port_ofst_at(i)));
             let socks4 = socks4_proxy_of(proxies, proxy_idx, s_idx);
             let source = s_idx.and_then(|i| srv_set.source_addr_at(i));
             let connected = crate::socks4::connect_opts(
@@ -13945,7 +13945,7 @@ fn retry_server_connect(
 
     let be_idx = EngineDispatcher::resolve_backend(entry, proxies).unwrap_or(entry.route.proxy_idx);
     entry.route.backend_idx = be_idx;
-    let source_ip = entry.sess.client_addr.map(|a| a.ip());
+    let source_ip = entry.sess.local.client_addr.map(|a| a.ip());
     let be = &proxies[be_idx];
     // `stream_choose_redispatch`: with `option redispatch` the retry may be balanced anew.
     // A retry that waited out its turnaround (`SC_ST_TAR`) resumes here: the server was
@@ -14069,7 +14069,7 @@ fn retry_server_connect(
 
     set_target(entry, target_addr);
     let be_srv = proxies[be_idx].srv_set();
-    let real = connect_addr_with(target_addr, entry.sess.server_addr, || s_idx.map_or(0, |i| be_srv.port_ofst_at(i)));
+    let real = connect_addr_with(target_addr, entry.sess.local.server_addr, || s_idx.map_or(0, |i| be_srv.port_ofst_at(i)));
     let socks4 = socks4_proxy_of(proxies, be_idx, s_idx);
     let source = s_idx.and_then(|i| be_srv.source_addr_at(i));
     if let Ok((srv_fd, immediate)) = crate::socks4::connect_opts(
@@ -14401,8 +14401,8 @@ impl EngineDispatcher<'_> {
             fc_tcp_fd: sess.fc_tcp_fd(),
             bc_tcp_fd: sess.srv.as_ref().map(|f| f.as_raw_fd()),
             tcp_info: tcp_info_reader(sess),
-            client_addr: sess.client_addr,
-            server_addr: sess.server_addr,
+            client_addr: sess.local.client_addr,
+            server_addr: sess.local.server_addr,
             fc_src: sess.fc_src(),
             so_name: sess.facts.so_name.as_deref(),
             so_id: sess.so_id_opt(),
@@ -16058,7 +16058,7 @@ impl EngineDispatcher<'_> {
             if entry.sess.flags.has(sess_flags::RARE_ARMED) && entry.connect_log_due && !entry.sess.handshake_pending() && entry.sess.cli_xprt.is_ready() {
                 entry.connect_log_due = false;
                 let fe = &self.proxies[entry.route.proxy_idx];
-                let line = if entry.sess.client_addr.is_none() && entry.sess.flags.has(sess_flags::CLI_UNIX) {
+                let line = if entry.sess.local.client_addr.is_none() && entry.sess.flags.has(sess_flags::CLI_UNIX) {
                     format!(
                         "Connect to unix:{} ({}/{})",
                         entry.sess.facts.so_id,
@@ -16067,7 +16067,7 @@ impl EngineDispatcher<'_> {
                     )
                 } else {
                     let unknown = SocketAddr::from(([0, 0, 0, 0], 0));
-                    let (src, dst) = (entry.sess.client_addr.unwrap_or(unknown), entry.sess.server_addr.unwrap_or(unknown));
+                    let (src, dst) = (entry.sess.local.client_addr.unwrap_or(unknown), entry.sess.local.server_addr.unwrap_or(unknown));
                     format!(
                         "Connect from {}:{} to {}:{} ({}/{})",
                         src.ip(),
@@ -16272,7 +16272,7 @@ impl EngineDispatcher<'_> {
                             entry.sess.flags.set(sess_flags::TCP_INSPECT_DONE);
                         }
                         ContentEvalResult::SilentDrop(ttl) => {
-                            let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+                            let is_ipv6 = entry.sess.local.client_addr.is_some_and(|a| a.is_ipv6());
                             entry.sess.silent_drop_client(is_ipv6, ttl);
                             entry.sess.strm.log.term.get_or_insert(*b"PR");
                             // As the reject above: refused before the analysers take the request in.
@@ -16775,7 +16775,7 @@ impl EngineDispatcher<'_> {
             if let Some(srv) = entry.route.target_server_idx.and_then(|i| self.proxies.get(entry.route.srv_backend_idx)?.srv_counters(i)) {
                 srv.eint.fetch_add(1, Ordering::Relaxed);
             }
-            let client = entry.sess.client_addr.map_or_else(String::new, |a| format!(", client {a}"));
+            let client = entry.sess.local.client_addr.map_or_else(String::new, |a| format!(", client {a}"));
             crate::stderr_line!("[ALERT] alcyon: a stream of frontend '{}'{client} panicked; it was closed, the process serves on", fe.name);
             self.end_stream::<MUX>(session_idx, now, false);
         });
@@ -17622,8 +17622,8 @@ impl EngineDispatcher<'_> {
             proxies: Some(&ProxiesView(proxies)),
             stick: Some(&stick),
             fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
-            client_addr: entry.sess.client_addr,
-            server_addr: entry.sess.server_addr,
+            client_addr: entry.sess.local.client_addr,
+            server_addr: entry.sess.local.server_addr,
             fc_src: entry.sess.fc_src(),
             fc_tcp_fd: entry.sess.fc_tcp_fd(),
             bc_tcp_fd: entry.sess.srv.as_ref().map(|f| f.as_raw_fd()),
@@ -17841,7 +17841,7 @@ impl EngineDispatcher<'_> {
                     alcyon_config::TcpResAction::SetFcTos { expr } | alcyon_config::TcpResAction::SetTos { expr } => {
                         if let Some(fd) = tcp_ctx.phase.fc_tcp_fd {
                             if let Some(val) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, tcp_ctx) {
-                                raw::set_tos(fd, entry.sess.client_addr, val as i32);
+                                raw::set_tos(fd, entry.sess.local.client_addr, val as i32);
                             }
                         }
                     }
@@ -18101,7 +18101,7 @@ impl EngineDispatcher<'_> {
             if let Some(ttl) = rejected_ttl {
                 // `tcp-response content silent-drop rst-ttl <n>` in `mode http`: the client
                 // connection is reset with the TTL, nothing sent.
-                let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+                let is_ipv6 = entry.sess.local.client_addr.is_some_and(|a| a.is_ipv6());
                 entry.sess.silent_drop_client(is_ipv6, ttl);
                 entry.sess.strm.log.term.get_or_insert(*b"PR");
                 proxies[entry.route.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
@@ -18220,7 +18220,7 @@ impl EngineDispatcher<'_> {
                     proxies[entry.route.proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                     proxies[entry.route.proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                     proxies[entry.route.backend_idx.min(proxies.len() - 1)].counters().denied_req.fetch_add(1, Ordering::Relaxed);
-                    let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+                    let is_ipv6 = entry.sess.local.client_addr.is_some_and(|a| a.is_ipv6());
                     entry.sess.refuse_request(true, is_ipv6, ttl);
                     if let Some(txn) = entry.sess.strm.txn.as_mut() {
                         txn.close_after = true;
@@ -18355,8 +18355,8 @@ impl EngineDispatcher<'_> {
         let name = proxies[serving].name.as_str();
         alcyon_sample::PhaseCtx {
             proxies: Some(view),
-            client_addr: sess.client_addr,
-            server_addr: sess.server_addr,
+            client_addr: sess.local.client_addr,
+            server_addr: sess.local.server_addr,
             fc_src: sess.fc_src(),
             saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
             fc_dst: sess.fc_dst(),
@@ -19247,7 +19247,7 @@ impl EngineDispatcher<'_> {
                         proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                         proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                         for_tracked(proxies, sess, |data| data.count_err());
-                        let is_ipv6 = sess.client_addr.is_some_and(|a| a.is_ipv6());
+                        let is_ipv6 = sess.local.client_addr.is_some_and(|a| a.is_ipv6());
                         let (silent, ttl) = match rule.action {
                             alcyon_config::HttpReqAction::SilentDrop => (true, 0),
                             alcyon_config::HttpReqAction::SilentDropTtl(ttl) => (true, ttl),
@@ -19451,19 +19451,19 @@ impl EngineDispatcher<'_> {
                         let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
                         // The address changes, the port stays (`tcp_action_req_set_src`).
                         if let Ok(ip) = val.parse::<IpAddr>() {
-                            let port = sess.client_addr.map_or(0, |a| a.port());
-                            sess.client_addr = Some(SocketAddr::new(ip, port));
+                            let port = sess.local.client_addr.map_or(0, |a| a.port());
+                            sess.local.client_addr = Some(SocketAddr::new(ip, port));
                         }
                     }
                     alcyon_config::HttpReqAction::SetSrcPort { expr: _ } => {
                         if let Some(port) = eval_port_expr(rc.expr.as_ref(), registry, &make_ctx!(sess)) {
-                            sess.client_addr = Some(with_port(sess.client_addr, port));
+                            sess.local.client_addr = Some(with_port(sess.local.client_addr, port));
                         }
                     }
                     alcyon_config::HttpReqAction::SetFcTos { expr } | alcyon_config::HttpReqAction::SetTos { expr } => {
                         if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
                             if let Some(fd) = sess.fc_tcp_fd() {
-                                raw::set_tos(fd, sess.client_addr, tos);
+                                raw::set_tos(fd, sess.local.client_addr, tos);
                             }
                         }
                     }
@@ -19509,8 +19509,8 @@ impl EngineDispatcher<'_> {
                         if let Some(alcyon_sample::Sample::Sint(n)) = port {
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                             let port = n as u16;
-                            let ip = sess.server_addr.map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip());
-                            sess.server_addr = Some(SocketAddr::new(ip, port));
+                            let ip = sess.local.server_addr.map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip());
+                            sess.local.server_addr = Some(SocketAddr::new(ip, port));
                         }
                     }
                     alcyon_config::HttpReqAction::SetRetries { value } => {
@@ -19531,8 +19531,8 @@ impl EngineDispatcher<'_> {
                     alcyon_config::HttpReqAction::SetDst { expr: _ } => {
                         let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
                         if let Ok(ip) = val.parse::<IpAddr>() {
-                            let port = sess.server_addr.map_or(0, |a| a.port());
-                            sess.server_addr = Some(SocketAddr::new(ip, port));
+                            let port = sess.local.server_addr.map_or(0, |a| a.port());
+                            sess.local.server_addr = Some(SocketAddr::new(ip, port));
                         }
                     }
                     alcyon_config::HttpReqAction::DoResolve(d) => {
@@ -20140,7 +20140,7 @@ impl EngineDispatcher<'_> {
                     return None;
                 }
                 ContentEvalResult::SilentDrop(ttl) => {
-                    let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+                    let is_ipv6 = entry.sess.local.client_addr.is_some_and(|a| a.is_ipv6());
                     entry.sess.silent_drop_client(is_ipv6, ttl);
                     entry.sess.strm.log.term.get_or_insert(*b"PR");
                     // Counted on the frontend and, the backend being assigned now, on the
@@ -20265,7 +20265,7 @@ impl EngineDispatcher<'_> {
                 proxies[proxy_idx].stats_config.forwardfor_header_name.as_deref().unwrap_or("X-Forwarded-For")
             };
             let has_own = entry.sess.htx_slice().is_some_and(|s| s.get_header(hdr).is_some());
-            let client_ip = entry.sess.client_addr.map(|a| a.ip());
+            let client_ip = entry.sess.local.client_addr.map(|a| a.ip());
             if let Some(ip) = client_ip.filter(|_| always || !has_own) {
                 let in_except = xff_excepts.iter().any(|e| !e.is_empty() && ip_in_cidr(ip, e));
                 if !in_except {
@@ -20289,7 +20289,7 @@ impl EngineDispatcher<'_> {
             };
             let dst_ip = entry
                 .sess
-                .server_addr
+                .local.server_addr
                 .or_else(|| (!entry.sess.flags.has(sess_flags::CLI_UNIX)).then_some(entry.sess.target_addr).flatten())
                 .map(|a| a.ip());
             if let Some(ip) = dst_ip {
@@ -20396,7 +20396,7 @@ impl EngineDispatcher<'_> {
         lb_snap: &mut crate::lb::LbSnapCache,
         step_emit: Option<&LogEmit<'_>>,
     ) -> Option<crate::stats_html::AdminAction> {
-        let source_ip = entry.sess.client_addr.map(|a| a.ip());
+        let source_ip = entry.sess.local.client_addr.map(|a| a.ip());
         entry.sess.flags.set_to(sess_flags::LB_PICKED, cookie_server.is_none());
         // The server's slot is taken with the pick (T590): checked apart, two workers both
         // took a `maxconn 1` server's last one. A server persistence or `use-server` names
@@ -20688,7 +20688,7 @@ impl EngineDispatcher<'_> {
         // `socks4 <proxy>`: a new connection goes out to the proxy; the tunnel request
         // carries the server's address and is driven before any traffic. A pooled
         // connection finished its handshake when it was made.
-        let real = connect_addr_with(target_addr, entry.sess.server_addr, || s_idx.map_or(0, |i| proxies[be_idx].srv_set().port_ofst_at(i)));
+        let real = connect_addr_with(target_addr, entry.sess.local.server_addr, || s_idx.map_or(0, |i| proxies[be_idx].srv_set().port_ofst_at(i)));
         let socks4 = socks4_proxy_of(proxies, be_idx, s_idx);
 
         let mut reused = None;
@@ -20935,7 +20935,7 @@ impl EngineDispatcher<'_> {
                     return;
                 }
                 ContentEvalResult::SilentDrop(ttl) => {
-                    let is_ipv6 = entry.sess.client_addr.is_some_and(|a| a.is_ipv6());
+                    let is_ipv6 = entry.sess.local.client_addr.is_some_and(|a| a.is_ipv6());
                     entry.sess.silent_drop_client(is_ipv6, ttl);
                     entry.sess.strm.log.term.get_or_insert(*b"PR");
                     // Counted on the frontend and, the backend being assigned now, on the
@@ -20952,7 +20952,7 @@ impl EngineDispatcher<'_> {
             }
         }
 
-        let source_ip = entry.sess.client_addr.map(|a| a.ip());
+        let source_ip = entry.sess.local.client_addr.map(|a| a.ip());
         // `force-persist` in `mode tcp`: the rules are evaluated here, once, for the two
         // picks they change (`ignore-persist` only acts on the HTTP cookie).
         let (force, _) = Self::persist_flags(&entry.sess, be_idx, proxies);
@@ -20991,7 +20991,7 @@ impl EngineDispatcher<'_> {
         // the real server address and is driven by the stream before any traffic
         // (`TcpSession::process_srv_io`), mirroring `tcp_connect_server` +
         // `conn_send_socks4_proxy_request`.
-        let real = connect_addr_with(target_addr, entry.sess.server_addr, || s_idx.map_or(0, |i| proxies[be_idx].srv_set().port_ofst_at(i)));
+        let real = connect_addr_with(target_addr, entry.sess.local.server_addr, || s_idx.map_or(0, |i| proxies[be_idx].srv_set().port_ofst_at(i)));
         let socks4 = socks4_proxy_of(proxies, be_idx, s_idx);
         set_target(entry, target_addr);
         // A connect that completed at once (`connect()` returning 0, which a TCP socket on
@@ -22675,7 +22675,7 @@ fn reject_req_hdr_names(
         ResolvedErrorBody::Custom { content_type, reply } => {
             let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx {
                 proxies: Some(&ProxiesView(proxies)),
-                client_addr: sess.client_addr,
+                client_addr: sess.local.client_addr,
                 fc_src: sess.fc_src(),
                 proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
                 saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
@@ -24926,8 +24926,8 @@ fn after_res_on_reply<'r>(
             fc_tcp_fd: sess.fc_tcp_fd(),
             bc_tcp_fd: sess.srv.as_ref().map(|f| f.as_raw_fd()),
             tcp_info: tcp_info_reader(sess),
-            client_addr: sess.client_addr,
-            server_addr: sess.server_addr,
+            client_addr: sess.local.client_addr,
+            server_addr: sess.local.server_addr,
             fc_src: sess.fc_src(),
             so_name: sess.facts.so_name.as_deref(),
             so_id: sess.so_id_opt(),
@@ -25026,7 +25026,7 @@ fn proxy_error_response(sess: &TcpSession, be: &Proxy, fe: &Proxy, proxies: &cra
             Some(alcyon_config::ErrorPageSource::Custom { content_type, .. }) => {
                 let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx {
                     proxies: Some(&ProxiesView(proxies)),
-                    client_addr: sess.client_addr,
+                    client_addr: sess.local.client_addr,
                     fc_src: sess.fc_src(),
                     proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
                     saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
