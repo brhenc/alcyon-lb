@@ -5321,14 +5321,17 @@ impl DoLogPoint {
     fn here(kind: alcyon_config::ast::logging::LogProfileStepKind, res_uses_log_level: bool, log_level: i8) -> Self {
         let level = if res_uses_log_level { RES_LOG_LEVEL.get() } else { log_level };
         let status = CURRENT_RES_STATUS.get();
-        let vars = alcyon_sample::vars::with_current(|v| v.snapshot()).unwrap_or_default();
+        let vars = alcyon_sample::vars::snapshot_running();
         Self { kind, level, status, vars }
     }
 
     /// Sends the line with the variables of this point in place.
     fn emit(mut self, entry: &SessionEntry, proxies: &crate::table::Table, emit: LogEmit<'_>) {
         let swapped = alcyon_sample::vars::with_current_mut(|m| std::mem::swap(m, &mut self.vars)).is_some();
+        // The snapshot holds the connection's `sess.` variables of an h2/h3 stream too (E3-1).
+        let bound = alcyon_sample::vars::set_sess_bound(false);
         emit_step_log_entry_level(entry, proxies, emit, self.kind, self.level, Some(self.status));
+        let _ = alcyon_sample::vars::set_sess_bound(bound);
         if swapped {
             let _ = alcyon_sample::vars::with_current_mut(|m| std::mem::swap(m, &mut self.vars));
         }
@@ -11782,6 +11785,22 @@ fn stream_vars_enter(sess: &mut TcpSession, fe: &Proxy) {
     }
 }
 
+/// The start of an h2/h3 stream's run: its connection's store, in the entry `owner` (index,
+/// task) if it is still there, holds the run's `sess.` variables (`vars::enter_sess`), as
+/// `HAProxy`'s streams read the one `sess->vars` (E3-1). A connection gone first left its
+/// stream a copy of them in the stream's own store (`h2_owner_released`).
+fn conn_vars_enter(sessions: &mut SessionArena, owner: (u32, alcyon_sched::TaskRef)) {
+    if let Some(o) = sessions.get_mut(owner.0).filter(|o| o.task == owner.1) {
+        alcyon_sample::vars::enter_sess(&mut o.sess.strm.vars);
+    }
+}
+
+/// The end of [`conn_vars_enter`]: the store goes back to the connection, or is emptied if
+/// it went in the run. Nothing when the run bound none, or a release gave it back already.
+fn conn_vars_leave(sessions: &mut SessionArena, owner: (u32, alcyon_sched::TaskRef)) {
+    alcyon_sample::vars::leave_sess(sessions.get_mut(owner.0).filter(|o| o.task == owner.1).map(|o| &mut o.sess.strm.vars));
+}
+
 /// The end of [`with_stream_vars`]: the thread's store goes back to `sess`, or is emptied
 /// with a stream that is gone.
 fn stream_vars_leave(sess: Option<&mut TcpSession>) {
@@ -15804,6 +15823,12 @@ impl EngineDispatcher<'_> {
                 ch.owner = None;
                 ch.owner_fd = None;
             }
+            // Its `sess.` variables were the connection's (E3-1): it keeps a copy of them for
+            // what it still evaluates and logs, as `HAProxy`'s session outlives its streams.
+            // The connection's are in the thread's store while it is freed in its own run.
+            alcyon_sample::vars::with_stream_scope(&mut owner.sess.strm.vars, alcyon_sample::VarScope::Sess, |conn| {
+                c.sess.strm.vars.copy_scope_from(conn, alcyon_sample::VarScope::Sess);
+            });
             // (Its owner's pass has usually told it the connection is closed already.)
             if c.sess.cli_state != ScState::Error {
                 c.sess.cli_state = ScState::Closed;
@@ -15818,9 +15843,17 @@ impl EngineDispatcher<'_> {
     /// run never waits -- a stream that waits ends its run and is woken for another.
     /// `timer`: a timer woke it (`WOKEN_TIMER`): the run looks at its timers (L3).
     fn step_stream(&mut self, session_idx: u32, timer: bool) -> Outcome {
+        let mut conn = None;
         if let Some(entry) = self.sessions.get_mut(session_idx) {
             stream_vars_enter(&mut entry.sess, &self.proxies[entry.proxy_idx]);
             stream_timeouts_enter(self.proxies, entry.proxy_idx, entry.backend_idx, &entry.sess);
+            // An h2/h3 stream's `sess.` variables are its connection's (E3-1).
+            if entry.sess.h2_role.is_some() {
+                conn = entry.sess.h2_child().and_then(|c| c.owner);
+            }
+        }
+        if let Some(owner) = conn {
+            conn_vars_enter(self.sessions, owner);
         }
         let out = self.step_stream_run(session_idx, timer);
         // Refused a buffer at `tune.buffers.limit` in this run: it waits for one (S6).
@@ -15834,6 +15867,9 @@ impl EngineDispatcher<'_> {
                 }
                 None => drop(crate::buf_wait::take_want()),
             }
+        }
+        if let Some(owner) = conn {
+            conn_vars_leave(self.sessions, owner);
         }
         stream_vars_leave(self.sessions.get_mut(session_idx).map(|e| &mut e.sess));
         CURRENT_TIMEOUTS.set(None);
@@ -16412,7 +16448,8 @@ impl EngineDispatcher<'_> {
             // The stream is freed in its own run: its variables are in the run's map
             // until they go back to it here, for its connection's.
             stream_vars_leave(Some(&mut entry.sess));
-            let owner = entry.sess.h2_child().and_then(|c| c.owner).and_then(|(idx, task)| self.sessions.get_mut(idx).filter(|o| o.task == task));
+            let mut owner = entry.sess.h2_child().and_then(|c| c.owner).and_then(|(idx, task)| self.sessions.get_mut(idx).filter(|o| o.task == task));
+            alcyon_sample::vars::leave_sess(owner.as_deref_mut().map(|o| &mut o.sess.strm.vars));
             let env = ReleaseEnv { proxies: &mut *self.proxies, fdtab: &mut *self.fdtab, poller: &mut *self.poller, idle_pool: &mut *self.idle_backend_pool, wake_now: &mut self.wake_now };
             Self::h2_child_released(env, &mut entry, owner, now, false);
         } else {
@@ -16449,6 +16486,7 @@ impl EngineDispatcher<'_> {
         // (A transaction that ended has had its buffers: it waits for none.)
         debug_assert!(!e.buf_wait.queued(), "a finished stream waits for no buffer");
         stream_vars_leave(Some(&mut e.sess));
+        alcyon_sample::vars::leave_sess(Some(&mut o.sess.strm.vars));
         let env = ReleaseEnv { proxies: &mut *self.proxies, fdtab: &mut *self.fdtab, poller: &mut *self.poller, idle_pool: &mut *self.idle_backend_pool, wake_now: &mut self.wake_now };
         Self::h2_child_released(env, e, Some(&mut *o), now, true);
         e.sess.close_notify_both();
@@ -16534,7 +16572,10 @@ impl EngineDispatcher<'_> {
     #[inline(never)]
     fn stream_panicked(&mut self, session_idx: u32) -> Outcome {
         // What the run had put in the thread's context, as `step_stream` takes it back. The
-        // variables are dropped: no other stream may see them.
+        // variables are dropped: no other stream may see them. The connection's `sess.` ones
+        // go back to it, if it is still there (E3-1).
+        let owner = self.sessions.get(session_idx).and_then(|e| e.sess.h2_child()).and_then(|c| c.owner);
+        alcyon_sample::vars::leave_sess(owner.and_then(|(i, t)| self.sessions.get_mut(i).filter(|o| o.task == t)).map(|o| &mut o.sess.strm.vars));
         stream_vars_leave(None);
         CURRENT_TIMEOUTS.set(None);
         PENDING_NICE.set(None);
@@ -25063,7 +25104,6 @@ mod arena_tests {
                 tls: None,
                 quic_ack: None,
                 req_abs: Default::default(),
-                sess_vars_at_start: Default::default(),
                 owner_fd: None,
             })
         };
