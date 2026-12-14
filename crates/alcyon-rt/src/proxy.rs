@@ -7061,4 +7061,39 @@ mod tests {
         assert_eq!(std::mem::size_of::<super::TrackedSc>(), std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::TrackedScInner>(), 3 * std::mem::size_of::<super::ScSlot>());
     }
+
+    /// `TrackedSc::get_mut`, `set(_, None)`, and `has_high` work across empty, inline, and
+    /// overflow (`tune.stick-counters` > 3) slots.
+    #[test]
+    fn tracked_sc_get_mut_clear_slot_and_high_slots() {
+        use alcyon_stick_table::entry::StickKey;
+        let mut t = super::TrackedSc::default();
+        // Clearing on an unallocated TrackedSc is a no-op and does not allocate.
+        assert!(t.get_mut(0).is_none());
+        assert!(!t.has_high());
+        t.set(0, None);
+        assert!(!t.is_allocated());
+
+        // Inline slot mutation and clearing.
+        t.set(0, Some((1, StickKey::Integer(10))));
+        t.set(1, Some((2, StickKey::Integer(20))));
+        assert!(!t.has_high());
+        if let Some((tbl, key)) = t.get_mut(0) {
+            *tbl = 11;
+            *key = StickKey::Integer(110);
+        } else {
+            panic!("slot 0 must be present");
+        }
+        assert_eq!(t.get(0), Some(&(11, StickKey::Integer(110))));
+        t.set(0, None);
+        assert!(t.get(0).is_none());
+        assert_eq!(t.get(1), Some(&(2, StickKey::Integer(20))));
+
+        // Slot above 2 (under `tune.stick-counters`) allocates the overflow box and flips `has_high`.
+        t.set(5, Some((6, StickKey::Integer(50))));
+        assert!(t.has_high());
+        assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50))));
+        t.set(5, None);
+        assert!(t.get(5).is_none());
+    }
 }

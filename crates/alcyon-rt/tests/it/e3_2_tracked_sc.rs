@@ -600,3 +600,78 @@ fn tracked_sc_pool_is_listed_in_show_pools() {
     );
     p.stop();
 }
+
+/// An H2 stream on a connection with `tcp-request session track-sc0 src` must credit
+/// `http_err_cnt` on 404 and `http_fail_cnt` on 503 via `for_tracked`'s owner fallback.
+///
+/// Oracle (HAProxy 3.5-dev11, `/200` + `/404` + `/503` on one H2 connection):
+/// `conn_cur=0 http_req_cnt=3 http_err_cnt=1 http_fail_cnt=1`.
+#[test]
+fn h2_session_track_sc0_counts_404_and_503_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind status backend");
+    let be_addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let _be = thread::spawn(move || {
+        listener.set_nonblocking(true).ok();
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).ok();
+                    s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = &buf[..n];
+                    let resp: &[u8] = if req.windows(4).any(|w| w == b"/404") {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"
+                    } else if req.windows(4).any(|w| w == b"/503") {
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    };
+                    let _ = s.write_all(resp);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let p = TestProxy::start(&format!(
+        "frontend fe\n\
+         \x20 bind {{fe_addr}} proto h2\n\
+         \x20 stick-table type ip size 1k expire 60s store http_req_cnt,http_err_cnt,http_fail_cnt,conn_cur\n\
+         \x20 tcp-request session track-sc0 src\n\
+         \x20 default_backend be\n\
+         backend be\n\
+         \x20 server s1 {be_addr}\n"
+    ));
+
+    let out = Command::new("curl")
+        .args(["-sS", "--http2-prior-knowledge", "-w", "%{http_code} "])
+        .args(["-o", "/dev/null", &format!("http://{}/200", p.fe_addr)])
+        .args(["-o", "/dev/null", &format!("http://{}/404", p.fe_addr)])
+        .args(["-o", "/dev/null", &format!("http://{}/503", p.fe_addr)])
+        .output()
+        .expect("run curl h2");
+    assert!(
+        out.status.success(),
+        "curl h2 failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let codes = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(codes.trim(), "200 404 503", "unexpected statuses: {codes:?}");
+
+    thread::sleep(Duration::from_millis(100));
+    let tbl = p.cli("show table fe");
+    assert_eq!(table_field(&tbl, "127.0.0.1", "http_req_cnt"), Some(3), "{tbl}");
+    assert_eq!(table_field(&tbl, "127.0.0.1", "http_err_cnt"), Some(1), "{tbl}");
+    assert_eq!(table_field(&tbl, "127.0.0.1", "http_fail_cnt"), Some(1), "{tbl}");
+    assert_eq!(table_field(&tbl, "127.0.0.1", "conn_cur"), Some(0), "{tbl}");
+
+    stop.store(true, Ordering::Relaxed);
+    p.stop();
+}
