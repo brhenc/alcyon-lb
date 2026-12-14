@@ -1851,6 +1851,93 @@ pub struct TcpSession {
     pub use_proxy_header: bool,
 }
 
+/// Borrowed, read-only view of the connection-only fields of a [`TcpSession`] (E3-4).
+///
+/// Built without copies or allocation: on HTTP/1 it borrows from the session itself
+/// ([`TcpSession::conn_ref`] / [`TcpSession::split_core_conn`]); on HTTP/2 and HTTP/3 child
+/// streams (E3-5's `MuxStream`) it borrows from the owner connection's `TcpSession`.
+#[derive(Clone, Copy)]
+pub struct ConnRef<'a> {
+    pub mode: Mode,
+    pub parser_kind: ParserKind,
+    pub client_proto: ClientProto,
+    pub accept_proxy: AcceptProxy,
+    pub cli_xprt: &'a ClientXprt,
+    pub cli_fd: Option<i32>,
+    pub so_name: Option<&'a str>,
+    pub so_id: u32,
+    pub fc_src: Option<SocketAddr>,
+    pub fc_dst: Option<SocketAddr>,
+    pub client_addr: Option<SocketAddr>,
+    pub server_addr: Option<SocketAddr>,
+    pub proxy_info: Option<&'a alcyon_proto::ProxyInfo>,
+    pub sess_addr: Option<&'a SessAddr>,
+    pub timeouts: Timeouts,
+    pub http_request_ms: u32,
+    pub keep_alive_ms: u32,
+    pub bufsize: usize,
+    pub maxrewrite: usize,
+    pub accept_unsafe_request: bool,
+    pub http_hardening: u32,
+    pub use_proxy_header: bool,
+    pub is_first_req: bool,
+    pub req_index: u32,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub stick_acct_in: u64,
+    pub stick_out_pending: u64,
+    pub glitches_credited: u32,
+    pub h1_glitches: u16,
+    pub h1_fe_glitches_threshold: u16,
+    pub created_at: u64,
+}
+
+impl StreamCore {
+    pub(crate) fn fail_request(&mut self, status: u16, is_h2_child: bool) {
+        self.strm.log.term = Some(*b"PR");
+        self.req.clear();
+        self.req_head_pending = false;
+        // A refused request is refused for the log as well: `HAProxy` keeps no line of it
+        // (`%r` = `<BADREQ>`) and records no time for it (`%TR` = -1), whatever the head
+        // check already wrote of both (T281). The head errors that refuse before either was
+        // written are unchanged: `None` and an empty line are what they already were.
+        self.strm.log.request = None;
+        self.strm.log.request_line.reset();
+        self.strm.txn = Some(HttpTxn::failed(status));
+        // A stream of an HTTP/2 connection fails alone: its answer goes out as HEADERS and the
+        // connection and its other streams go on (T464), so its state is not the connection's.
+        if !is_h2_child {
+            self.cli_state = ScState::ShutR;
+        }
+        self.ending.get_or_insert(Ending::Error);
+    }
+
+    pub(crate) fn fail_alloc(&mut self, conn: ConnRef<'_>, h2_child: Option<&mut H2Child>) {
+        self.ending = Some(Ending::Error);
+        // A stream's `bytes_out` is its connection's, which has written before it (SETTINGS,
+        // the other streams' frames): its own response has started when its transaction says so.
+        let nothing_sent = match h2_child {
+            Some(_) => self.strm.txn.as_ref().is_none_or(|t| t.rsp == txn::MsgState::Waiting),
+            None => conn.bytes_out == self.strm.log.bytes_out_at_start,
+        };
+        if conn.mode == Mode::Http && nothing_sent && self.rep.is_empty() {
+            self.req.clear();
+            self.strm.txn = Some(HttpTxn::failed(500));
+            // On HTTP/2 the failure stays on the stream (T464): see `fail_request`.
+            if h2_child.is_none() && !matches!(self.cli_state, ScState::Closed | ScState::Error) {
+                self.cli_state = ScState::ShutR;
+            }
+        } else if let Some(c) = h2_child {
+            // Part of the response is out: the stream is reset, the connection goes on.
+            c.rst = Some(alcyon_proto::h2::H2Error::InternalError);
+            c.finished = true;
+            self.cli_state = ScState::Closed;
+        } else if !matches!(self.cli_state, ScState::Closed | ScState::Error) {
+            self.cli_state = ScState::Closed;
+        }
+    }
+}
+
 impl std::ops::Deref for TcpSession {
     type Target = StreamCore;
     #[inline(always)]
@@ -1988,6 +2075,132 @@ impl Drop for TcpSession {
 }
 
 impl TcpSession {
+    /// Read-only view of this session's connection-only fields (zero copy, zero allocation).
+    #[must_use]
+    #[inline]
+    pub fn conn_ref(&self) -> ConnRef<'_> {
+        ConnRef {
+            mode: self.mode,
+            parser_kind: self.parser_kind,
+            client_proto: self.client_proto,
+            accept_proxy: self.accept_proxy,
+            cli_xprt: &self.cli_xprt,
+            cli_fd: self.cli.fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
+            so_name: self.so_name.as_deref(),
+            so_id: self.so_id,
+            fc_src: self.fc_src,
+            fc_dst: self.fc_dst,
+            client_addr: self.client_addr,
+            server_addr: self.server_addr,
+            proxy_info: self.proxy_info.as_deref(),
+            sess_addr: self.sess_addr.as_deref(),
+            timeouts: self.timeouts,
+            http_request_ms: self.http_request_ms,
+            keep_alive_ms: self.keep_alive_ms,
+            bufsize: self.bufsize,
+            maxrewrite: self.maxrewrite,
+            accept_unsafe_request: self.accept_unsafe_request,
+            http_hardening: self.http_hardening,
+            use_proxy_header: self.use_proxy_header,
+            is_first_req: self.is_first_req,
+            req_index: self.req_index,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            stick_acct_in: self.stick_acct_in,
+            stick_out_pending: self.stick_out_pending,
+            glitches_credited: self.glitches_credited,
+            h1_glitches: self.h1_glitches,
+            h1_fe_glitches_threshold: self.h1_fe_glitches_threshold,
+            created_at: self.created_at,
+        }
+    }
+
+    /// Split into `(&mut StreamCore, ConnRef<'_>)` with disjoint field borrows (zero copy,
+    /// zero allocation).
+    #[inline]
+    pub fn split_core_conn(&mut self) -> (&mut StreamCore, ConnRef<'_>) {
+        let conn = ConnRef {
+            mode: self.mode,
+            parser_kind: self.parser_kind,
+            client_proto: self.client_proto,
+            accept_proxy: self.accept_proxy,
+            cli_xprt: &self.cli_xprt,
+            cli_fd: self.cli.fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
+            so_name: self.so_name.as_deref(),
+            so_id: self.so_id,
+            fc_src: self.fc_src,
+            fc_dst: self.fc_dst,
+            client_addr: self.client_addr,
+            server_addr: self.server_addr,
+            proxy_info: self.proxy_info.as_deref(),
+            sess_addr: self.sess_addr.as_deref(),
+            timeouts: self.timeouts,
+            http_request_ms: self.http_request_ms,
+            keep_alive_ms: self.keep_alive_ms,
+            bufsize: self.bufsize,
+            maxrewrite: self.maxrewrite,
+            accept_unsafe_request: self.accept_unsafe_request,
+            http_hardening: self.http_hardening,
+            use_proxy_header: self.use_proxy_header,
+            is_first_req: self.is_first_req,
+            req_index: self.req_index,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            stick_acct_in: self.stick_acct_in,
+            stick_out_pending: self.stick_out_pending,
+            glitches_credited: self.glitches_credited,
+            h1_glitches: self.h1_glitches,
+            h1_fe_glitches_threshold: self.h1_fe_glitches_threshold,
+            created_at: self.created_at,
+        };
+        (&mut self.core, conn)
+    }
+
+    /// Split into `(&mut StreamCore, ConnRef<'_>, Option<&mut H2Child>)` with disjoint field
+    /// borrows (zero copy, zero allocation).
+    #[inline]
+    pub fn split_core_conn_h2(&mut self) -> (&mut StreamCore, ConnRef<'_>, Option<&mut H2Child>) {
+        let conn = ConnRef {
+            mode: self.mode,
+            parser_kind: self.parser_kind,
+            client_proto: self.client_proto,
+            accept_proxy: self.accept_proxy,
+            cli_xprt: &self.cli_xprt,
+            cli_fd: self.cli.fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
+            so_name: self.so_name.as_deref(),
+            so_id: self.so_id,
+            fc_src: self.fc_src,
+            fc_dst: self.fc_dst,
+            client_addr: self.client_addr,
+            server_addr: self.server_addr,
+            proxy_info: self.proxy_info.as_deref(),
+            sess_addr: self.sess_addr.as_deref(),
+            timeouts: self.timeouts,
+            http_request_ms: self.http_request_ms,
+            keep_alive_ms: self.keep_alive_ms,
+            bufsize: self.bufsize,
+            maxrewrite: self.maxrewrite,
+            accept_unsafe_request: self.accept_unsafe_request,
+            http_hardening: self.http_hardening,
+            use_proxy_header: self.use_proxy_header,
+            is_first_req: self.is_first_req,
+            req_index: self.req_index,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            stick_acct_in: self.stick_acct_in,
+            stick_out_pending: self.stick_out_pending,
+            glitches_credited: self.glitches_credited,
+            h1_glitches: self.h1_glitches,
+            h1_fe_glitches_threshold: self.h1_fe_glitches_threshold,
+            created_at: self.created_at,
+        };
+        let h2_child = match self.h2_role.as_deref_mut() {
+            Some(H2Role::Child(c)) => Some(c),
+            _ => None,
+        };
+        (&mut self.core, conn, h2_child)
+    }
+
     /// The bind id (`so_id`), or `None` when unset (`0`).
     #[inline(always)]
     #[must_use]
@@ -3705,7 +3918,8 @@ impl TcpSession {
     pub fn write_reply_with(&mut self, raw: &[u8], announce_close: bool) {
         // The request is read past its head below: an HTTP/2 one still in its HTX goes in first.
         if self.req_head_pending {
-            crate::h2_bridge::write_pending_head(self, false, None);
+            let (core, _, h2_child) = self.split_core_conn_h2();
+            crate::h2_bridge::write_pending_head(core, h2_child.map(|c| &mut c.stream), false, None);
         }
         let h2 = self.is_h2();
         let txn = self.core.strm.txn.get_or_insert_with(|| HttpTxn::new(txn::Framing::None, false));
@@ -3990,22 +4204,8 @@ impl TcpSession {
     /// The request cannot be parsed. It is answered with `status` -- by the engine, which
     /// has the error pages -- and the connection closes; nothing more is read from it.
     pub(crate) fn fail_request(&mut self, status: u16) {
-        self.strm.log.term = Some(*b"PR");
-        self.req.clear();
-        self.req_head_pending = false;
-        // A refused request is refused for the log as well: `HAProxy` keeps no line of it
-        // (`%r` = `<BADREQ>`) and records no time for it (`%TR` = -1), whatever the head
-        // check already wrote of both (T281). The head errors that refuse before either was
-        // written are unchanged: `None` and an empty line are what they already were.
-        self.strm.log.request = None;
-        self.strm.log.request_line.reset();
-        self.strm.txn = Some(HttpTxn::failed(status));
-        // A stream of an HTTP/2 connection fails alone: its answer goes out as HEADERS and the
-        // connection and its other streams go on (T464), so its state is not the connection's.
-        if self.h2_child_mut().is_none() {
-            self.cli_state = ScState::ShutR;
-        }
-        self.ending.get_or_insert(Ending::Error);
+        let is_h2_child = matches!(self.h2_role.as_deref(), Some(H2Role::Child(_)));
+        self.core.fail_request(status, is_h2_child);
     }
 
     /// The request buffer, or this stream waits for one (S6): `Ok(false)` while it waits, the
@@ -4065,28 +4265,8 @@ impl TcpSession {
     #[cold]
     #[inline(never)]
     pub(crate) fn fail_alloc(&mut self) {
-        self.ending = Some(Ending::Error);
-        // A stream's `bytes_out` is its connection's, which has written before it (SETTINGS,
-        // the other streams' frames): its own response has started when its transaction says so.
-        let nothing_sent = match self.h2_child_mut() {
-            Some(_) => self.strm.txn.as_ref().is_none_or(|t| t.rsp == txn::MsgState::Waiting),
-            None => self.bytes_out == self.strm.log.bytes_out_at_start,
-        };
-        if self.mode == Mode::Http && nothing_sent && self.rep.is_empty() {
-            self.req.clear();
-            self.strm.txn = Some(HttpTxn::failed(500));
-            // On HTTP/2 the failure stays on the stream (T464): see `fail_request`.
-            if self.h2_child_mut().is_none() && !matches!(self.cli_state, ScState::Closed | ScState::Error) {
-                self.cli_state = ScState::ShutR;
-            }
-        } else if let Some(c) = self.h2_child_mut() {
-            // Part of the response is out: the stream is reset, the connection goes on.
-            c.rst = Some(alcyon_proto::h2::H2Error::InternalError);
-            c.finished = true;
-            self.cli_state = ScState::Closed;
-        } else if !matches!(self.cli_state, ScState::Closed | ScState::Error) {
-            self.cli_state = ScState::Closed;
-        }
+        let (core, conn, h2_child) = self.split_core_conn_h2();
+        core.fail_alloc(conn, h2_child);
     }
 
     /// The client's `close` and `keep-alive` taken out of the request's `Connection` headers,
@@ -6698,9 +6878,11 @@ mod tests {
         o.process(alcyon_sched::Tick(1000)).expect("process");
         let d = crate::h2_bridge::dispatch_next(o.h2_ctx.as_deref_mut().expect("h2"), false).expect("the request is dispatched");
         let mut s = super::TcpSession::h2_child_of(&mut o, (0, alcyon_sched::TaskRef::NONE), d.stream);
-        crate::h2_bridge::start_request(&mut s, d);
+        let (core, conn, h2_child) = s.split_core_conn_h2();
+        crate::h2_bridge::start_request(core, conn, h2_child, d);
         // The send writes the head (X4); this test goes there without the engine.
-        assert!(crate::h2_bridge::write_pending_head(&mut s, false, None));
+        let (core, _, h2_child) = s.split_core_conn_h2();
+        assert!(crate::h2_bridge::write_pending_head(core, h2_child.map(|c| &mut c.stream), false, None));
         assert_eq!(s.h2_active().map(|a| a.id), Some(1), "the stream is the child's");
         s.strm.txn.as_mut().expect("txn").req_rules_done = true;
 
@@ -6748,7 +6930,7 @@ mod tests {
             s.process(alcyon_sched::Tick(1000)).expect("process");
             let moved = {
                 let Some(super::H2Role::Child(ch)) = s.h2_role.as_deref_mut() else { panic!("a child") };
-                crate::h2_bridge::pump_request_body(o.h2_ctx.as_deref_mut().expect("h2"), &mut ch.stream, &mut s.req).0
+                crate::h2_bridge::pump_request_body(o.h2_ctx.as_deref_mut().expect("h2"), &mut ch.stream, &mut s.core.req).0
             };
             if done(&s) && s.req.is_empty() {
                 break;
@@ -7262,5 +7444,32 @@ mod tests {
         owner.h2_child_done(&mut child, None, false);
         let spare = owner.h2_owner().and_then(|o| o.spare.role.as_deref()).expect("spare role stashed");
         assert!(matches!(spare, super::H2Role::Child(sp_ch) if sp_ch.rsp_head.is_none() && sp_ch.late_trailers.is_none()));
+    }
+
+    #[test]
+    fn conn_ref_and_split_core_disjoint_borrows() {
+        let (cli, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mut s = super::TcpSession::new(cli.into(), super::Timeouts::default(), 2, alcyon_sched::Tick(1000));
+        s.so_id = 7;
+        s.bytes_in = 123;
+        let c0 = s.conn_ref();
+        assert_eq!(c0.so_id, 7);
+        assert_eq!(c0.bytes_in, 123);
+        assert!(c0.cli_fd.is_some());
+        {
+            let (core, conn) = s.split_core_conn();
+            assert_eq!(conn.so_id, 7);
+            assert_eq!(conn.bytes_in, 123);
+            core.conn_retries = 1;
+        }
+        assert_eq!(s.conn_retries, 1);
+        {
+            let (core, conn, h2_child) = s.split_core_conn_h2();
+            assert!(h2_child.is_none());
+            assert_eq!(conn.mode, super::Mode::Tcp);
+            core.fail_request(400, false);
+        }
+        assert_eq!(s.strm.log.term, Some(*b"PR"));
+        assert_eq!(s.ending, Some(super::Ending::Error));
     }
 }
