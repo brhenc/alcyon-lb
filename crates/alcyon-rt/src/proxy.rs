@@ -1934,6 +1934,28 @@ macro_rules! conn_ref_of {
 }
 
 impl StreamCore {
+    /// Moves what fits of a pending local reply (`PendingOut::Raw`) into `rep` and drops the reply once all of it is in `rep` and `rep` has gone
+    /// out. True if bytes moved. The HTTP/1 side of `TcpSession::drain_pending_raw_h2`.
+    #[inline]
+    pub(crate) fn pump_pending_raw(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(PendingOut::Raw(ref data, ref mut offset)) = self.pending_resp.as_deref_mut() {
+            // `writable` compacts a used-up tail itself: no room after it means `rep` is full.
+            let space = self.rep.writable().len();
+            if space > 0 && *offset < data.len() {
+                let to_copy = space.min(data.len() - *offset);
+                self.rep.writable()[..to_copy].copy_from_slice(&data[*offset..*offset + to_copy]);
+                self.rep.commit(to_copy);
+                *offset += to_copy;
+                changed = true;
+            }
+            if *offset >= data.len() && self.rep.is_empty() {
+                self.pending_resp = None;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn fail_request(&mut self, status: u16, is_h2_child: bool) {
         self.strm.log.term = Some(*b"PR");
         self.req.clear();
@@ -5330,22 +5352,7 @@ impl TcpSession {
             // A reply waiting for a buffer (S6b, `write_reply_with`), refused again.
             return self.wait_for_buffer(crate::buf_wait::Class::MuxTx).map(|_| changed);
         }
-        if let Some(PendingOut::Raw(ref data, ref mut offset)) = self.core.pending_resp.as_deref_mut() {
-            if self.core.rep.writable().is_empty() && self.core.rep.len() < self.core.rep.capacity() {
-                self.core.rep.compact();
-            }
-            let space = self.core.rep.writable().len();
-            if space > 0 && *offset < data.len() {
-                let to_copy = space.min(data.len() - *offset);
-                self.core.rep.writable()[..to_copy].copy_from_slice(&data[*offset..*offset + to_copy]);
-                self.core.rep.commit(to_copy);
-                *offset += to_copy;
-                changed = true;
-            }
-            if *offset >= data.len() && self.core.rep.is_empty() {
-                self.pending_resp = None;
-            }
-        }
+        changed |= self.core.pump_pending_raw();
 
         // A response to a HEAD that carries a body anyway (the server answered a GET):
         // the body is read to its end and dropped.
@@ -7413,5 +7420,35 @@ mod tests {
         }
         assert_eq!(s.strm.log.term, Some(*b"PR"));
         assert_eq!(s.ending, Some(super::Ending::Error));
+    }
+
+    /// covercheck (E3-4): a stats page's pending reply on an HTTP/2 stream goes into `rep` and
+    /// is dropped once all of it is there.
+    #[test]
+    fn drain_pending_raw_h2_moves_the_reply_into_rep() {
+        let (cli, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mut s = super::TcpSession::new(cli.into(), super::Timeouts::default(), 2, alcyon_sched::Tick(1000));
+        assert!(s.rep.alloc_for(crate::buf_wait::Class::SeRx));
+        s.pending_resp = Some(Box::new(super::PendingOut::Raw(b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), 0)));
+        s.drain_pending_raw_h2();
+        assert_eq!(s.rep.readable(), b"HTTP/1.1 200 OK\r\n\r\n");
+        assert!(s.pending_resp.is_none());
+    }
+
+    /// covercheck (E3-4): a `rep` whose tail is used up but whose head has gone out takes the
+    /// rest of a pending reply after what it still holds.
+    #[test]
+    fn pump_pending_raw_compacts_a_used_up_tail() {
+        let (cli, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mut s = super::TcpSession::new(cli.into(), super::Timeouts::default(), 2, alcyon_sched::Tick(1000));
+        assert!(s.rep.alloc_for(crate::buf_wait::Class::SeRx));
+        let cap = s.rep.writable().len();
+        s.rep.commit(cap);
+        s.rep.consume(cap - 4);
+        s.pending_resp = Some(Box::new(super::PendingOut::Raw(b"abcdef".to_vec(), 0)));
+        assert!(s.core.pump_pending_raw());
+        assert_eq!(&s.rep.readable()[4..], b"abcdef");
+        // All of it is in `rep`, which has not gone out yet: the reply is kept until it has.
+        assert!(s.pending_resp.is_some());
     }
 }

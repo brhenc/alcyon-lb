@@ -1048,6 +1048,17 @@ fn pump_htx_body(msg: &mut alcyon_proto::htx::Htx, st: &mut H2ReqBody, req: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// covercheck (E3-4): an HTTP/1 request head (no HTTP/2 stream) is written without
+    /// `transfer-encoding` room; the pending flag is taken whatever the encoder says.
+    #[test]
+    fn write_pending_head_without_an_h2_stream_takes_the_pending_flag() {
+        let (mut s, _peer) = session();
+        s.req_head_pending = true;
+        s.has_htx = true;
+        let _ = write_pending_head(&mut s, false, None);
+        assert!(!s.req_head_pending);
+    }
     use crate::proxy::{TcpSession, Timeouts};
     use alcyon_proto::conn::ConnId;
     use std::os::unix::net::UnixStream;
