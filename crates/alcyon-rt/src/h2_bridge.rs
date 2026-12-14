@@ -400,7 +400,7 @@ pub fn write_pending_head(sess: &mut TcpSession, lower: bool, case_map: Option<&
     if let Some(c) = sess.h2_child_mut() {
         c.stream.body.head_room = 0;
     }
-    let htx = alcyon_proto::htx::HtxSliceRef::new(sess.htx_buf.raw_slice(), sess.htx_blocks);
+    let htx = alcyon_proto::htx::HtxSliceRef::new(sess.core.htx_buf.raw_slice(), sess.core.htx_blocks);
     let chunked = sess.h2_active().is_some_and(|a| a.chunk_out);
     let sl = SlFlags::XFER_LEN
         | if chunked {
@@ -413,7 +413,7 @@ pub fn write_pending_head(sess: &mut TcpSession, lower: bool, case_map: Option<&
     let mut opts = H1EncodeOpts::new(H1Dir::Request, sl, lower);
     opts.case_map = case_map;
     let mut refused = false;
-    if sess.req.replace_head_with(0, |out| match h1_encode_head(htx, &opts, out) {
+    if sess.core.req.replace_head_with(0, |out| match h1_encode_head(htx, &opts, out) {
         Ok(e) => Some(e.len),
         Err(e) => {
             refused = e != alcyon_proto::htx::HtxError::BufferTooSmall;
@@ -852,7 +852,7 @@ pub fn stream_is_reset(h2: &H2MuxContext, id: u32) -> bool {
 /// What is left in either buffer is dropped, as it would be taken for the next stream's.
 /// The caller ends the transaction. `false` when there is none.
 pub fn abort_reset_stream(sess: &mut TcpSession) -> bool {
-    let Some(txn) = sess.strm.txn.as_mut() else {
+    let Some(txn) = sess.core.strm.txn.as_mut() else {
         return false;
     };
     let response_done = txn.rsp.is_done();
@@ -865,10 +865,10 @@ pub fn abort_reset_stream(sess: &mut TcpSession) -> bool {
     txn.rsp = MsgState::Done;
     if !response_done {
         // `SC_FL_NOLINGER`: closed when the transaction ends, the server connection is reset.
-        if let Some(srv) = sess.srv.as_ref() {
+        if let Some(srv) = sess.core.srv.as_ref() {
             raw::abort_with_rst(srv.as_fd());
         }
-        if sess.queue.leave() {
+        if sess.core.queue.leave() {
             sess.strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
             sess.strm.log.term = Some(*b"CQ");
         } else if txn.local {
