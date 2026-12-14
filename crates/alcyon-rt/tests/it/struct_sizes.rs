@@ -105,3 +105,14 @@ fn l7_retry_stays_16_bytes() {
     let n = size_of::<alcyon_rt::txn::L7Retry>();
     assert_eq!(n, 16, "L7Retry is {n} bytes (bound 16): a dataless variant must not grow it");
 }
+
+/// E3-3 moved `H2Child::rsp_head` (~400 bytes inline) behind an `alcyon_alloc::PoolBox<Box<RspHead>>`,
+/// shrinking `H2Role` from ~664 bytes to <= 280 bytes.
+#[test]
+fn h2_role_stays_small() {
+    let n = size_of::<alcyon_rt::proxy::H2Role>();
+    assert!(
+        n <= 280,
+        "H2Role grew to {n} bytes (bound 280): one is boxed per H2/H3 stream, move large fields behind a pool box"
+    );
+}
