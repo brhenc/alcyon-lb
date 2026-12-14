@@ -229,8 +229,15 @@ fn run_row(bin: &str, row: &Row) -> Result<(u64, String, u64), String> {
     let client_released = Arc::clone(&released);
     let client_side = row.side;
     let client_thread = thread::spawn(move || {
-        let Ok(mut c) = TcpStream::connect(fe) else {
-            return;
+        // The stats socket comes up before the frontend listens: a refused connect is retried
+        // (a refused one never reaches the proxy, so it cannot be mistaken for the row's).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut c = loop {
+            match TcpStream::connect(fe) {
+                Ok(c) => break c,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Err(_) => return,
+            }
         };
         let _ = c.write_all(b"x\n");
         let _ = c.flush();
