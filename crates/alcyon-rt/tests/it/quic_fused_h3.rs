@@ -765,5 +765,42 @@ fn default_fused_interop_curl_retry() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "OK:/curl-retry");
 
     drop(_alcyon);
+
+    // Also verify ALCYON_QUIC_TRANSPORT=quinn env fallback serves HTTP/3 end-to-end.
+    let tcp_q = common::reserve_addr();
+    let quic_q = common::reserve_addr();
+    let mut cfg_q = NamedTempFile::new().expect("cfg_q");
+    write!(
+        cfg_q,
+        "global\n    nbthread 1\n    hard-stop-after 300ms\n\
+         defaults\n    mode http\n    timeout client 10s\n    timeout server 10s\n    timeout connect 2s\n\
+         frontend f\n    bind {tcp_q}\n    bind quic4@{quic_q} ssl crt {crt} alpn h3\n    default_backend b\n\
+         backend b\n    server s1 {be_addr}\n"
+    )
+    .expect("write cfg_q");
+    let child_q = Command::new(&bin)
+        .env("ALCYON_QUIC_TRANSPORT", "quinn")
+        .arg("-f")
+        .arg(cfg_q.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn alcyon quinn");
+    assert!(common::wait_listening(tcp_q), "alcyon quinn never listened on {tcp_q}");
+    let _alcyon_q = Alcyon { child: child_q, quic: quic_q, _cfg: cfg_q };
+    let q_out = Command::new("curl")
+        .args(["-sS", "--http3-only", "-k", "--max-time", "5", "--resolve"])
+        .arg(format!("localhost:{}:127.0.0.1", quic_q.port()))
+        .arg(format!("https://localhost:{}/quinn-env", quic_q.port()))
+        .output()
+        .expect("curl quinn GET");
+    assert!(
+        q_out.status.success(),
+        "curl quinn GET failed: {}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&q_out.stdout), "OK:/quinn-env");
+
+    drop(_alcyon_q);
     stop.store(true, Ordering::Relaxed);
 }

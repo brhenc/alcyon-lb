@@ -2055,5 +2055,64 @@ mod tests {
         assert!(buf2.is_empty());
         assert!(buf2.capacity() >= 6, "expected pooled buffer reuse");
         give_stream_buf(buf2);
+
+        // Cover StreamState::drop with rx_ooo segments, ClosedSeqSet::mark_closed below base,
+        // OOO tx ACK gap, queue_retransmit after tx_reset, tiny-buffer retransmit requeue,
+        // and on_control_lost for MAX_DATA / MAX_STREAMS_UNI / MAX_STREAM_DATA.
+        {
+            let mut tbl2 = StreamTable::new(&tp);
+            tbl2.apply_peer_params(&tp);
+            let _ = tbl2.on_stream(StreamFrame {
+                stream_id: 0,
+                offset: 10,
+                fin: false,
+                has_len: true,
+                data: b"ooo",
+            });
+            // Dropping tbl2 here exercises StreamState::drop returning rx_ooo segment to pool.
+        }
+        let mut set = ClosedSeqSet::default();
+        set.mark_closed(0);
+        assert_eq!(set.base, 1);
+        set.mark_closed(0); // seq < base -> early return
+
+        let mut tbl3 = StreamTable::new(&tp);
+        tbl3.apply_peer_params(&tp);
+        let _ = tbl3.on_stream(StreamFrame {
+            stream_id: 0,
+            offset: 0,
+            fin: true,
+            has_len: true,
+            data: b"hi",
+        });
+        let _ = tbl3.write_stream(StreamId(0), b"abcdefghij", true);
+        let mut out_small = [0u8; 64];
+        let _ = tbl3.encode_frames_tracked(&mut out_small);
+        let mut fin_acked = Vec::new();
+        // OOO ACK for [5..10) leaves gap at 0 -> hits `else { break; }` in on_stream_frame_acked.
+        tbl3.on_stream_frame_acked(
+            SentStreamFrame { stream_id: 0, offset: 5, len: 5, fin: true },
+            &mut fin_acked,
+        );
+        // Report [0..5) lost -> queued for retransmit; encode into 2-byte and 5-byte buffers
+        // to cover both tiny-buffer requeue branches in encode_frames_tracked.
+        tbl3.on_stream_frame_lost(SentStreamFrame { stream_id: 0, offset: 0, len: 5, fin: false });
+        let mut tiny2 = [0u8; 2];
+        let _ = tbl3.encode_frames_tracked(&mut tiny2);
+        let mut tiny4 = [0u8; 4];
+        let _ = tbl3.encode_frames_tracked(&mut tiny4);
+
+        // on_control_lost for CTRL_MAX_DATA, CTRL_MAX_STREAMS_UNI, and max_stream_data_id.
+        let mut lost_pkt = SentPacket::new(1, std::time::Instant::now(), 100, true, true);
+        lost_pkt.ctrl_flags = CTRL_MAX_DATA | CTRL_MAX_STREAMS_UNI;
+        lost_pkt.max_stream_data_id = Some(0);
+        tbl3.on_control_lost(&lost_pkt);
+        assert!(tbl3.max_data_to_send.is_some());
+        assert!(tbl3.max_streams_uni_to_send.is_some());
+        assert!(tbl3.pending_max_stream_data.contains(&0));
+
+        // Reset stream then report lost frame -> hits `if self.tx_reset { return; }`.
+        let _ = tbl3.reset_stream(StreamId(0), 0x01);
+        tbl3.on_stream_frame_lost(SentStreamFrame { stream_id: 0, offset: 0, len: 5, fin: false });
     }
 }

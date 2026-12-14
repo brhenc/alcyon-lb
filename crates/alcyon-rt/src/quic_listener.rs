@@ -2059,7 +2059,7 @@ mod fused_backend_tests {
         .expect("parse bind");
         let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
         let ep = alcyon_quic::fused::FusedEndpoint::new(QuicConfig::default(), Arc::clone(&bind), None).expect("fused");
-        let ql_q = QuicListener::bind_for_worker_with_mode(
+        let mut ql_q = QuicListener::bind_for_worker_with_mode(
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
             &bind,
             None,
@@ -2069,6 +2069,8 @@ mod fused_backend_tests {
         .expect("quinn listener");
         assert_eq!(ql_q.transport().alpn(ConnHandle::new(0, 1)), None);
         assert_eq!(ql_q.transport().server_name(ConnHandle::new(0, 1)), None);
+        ql_q.endpoint.stop_sending(ConnHandle::new(0, 1), StreamId(0), 0);
+        assert!(ql_q.endpoint.finish_stream(ConnHandle::new(0, 1), StreamId(0)).is_err());
         let mut backend = QuicBackend::Fused(ep);
         let now = Instant::now();
         let h = ConnHandle::new(0, 1);

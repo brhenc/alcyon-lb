@@ -366,5 +366,19 @@ mod tests {
         let mut raw = Vec::new();
         put_bytes(&mut raw, TP_ORIGINAL_DCID, b"\xaa\xbb");
         assert_eq!(TransportParams::decode_client(&raw), Err(ParamError::ServerOnly(TP_ORIGINAL_DCID)));
+
+        // Duplicate min_ack_delay and min_ack_delay > max_ack_delay are rejected.
+        let mut dup = Vec::new();
+        put_varint(&mut dup, TP_MIN_ACK_DELAY, 1_000);
+        put_varint(&mut dup, TP_MIN_ACK_DELAY, 1_000);
+        assert_eq!(TransportParams::decode_client(&dup), Err(ParamError::Duplicate(TP_MIN_ACK_DELAY)));
+
+        let mut bad = Vec::new();
+        put_varint(&mut bad, TP_MAX_ACK_DELAY, 10);
+        put_varint(&mut bad, TP_MIN_ACK_DELAY, 20_000);
+        assert_eq!(
+            TransportParams::decode_client(&bad),
+            Err(ParamError::InvalidValue(TP_MIN_ACK_DELAY))
+        );
     }
 }

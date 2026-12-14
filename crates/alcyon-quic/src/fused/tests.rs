@@ -812,8 +812,9 @@ fn frame_connection_close_handshake_done_new_cid_ack_freq() {
         None,
         true,
     );
-    // HANDSHAKE_DONE (0x1e)
+    // HANDSHAKE_DONE (0x1e) and IMMEDIATE_ACK (0x1f)
     roundtrip_single(&Frame::HandshakeDone, Some(&[0x1e]), true);
+    roundtrip_single(&Frame::ImmediateAck, Some(&[0x1f]), true);
 
     // NEW_CONNECTION_ID (0x18)
     let cid = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22];

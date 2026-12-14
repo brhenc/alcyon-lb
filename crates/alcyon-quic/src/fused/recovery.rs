@@ -1163,4 +1163,69 @@ mod tests {
             "evicted in-flight ack-eliciting packet must decrement in_flight_ack_eliciting"
         );
     }
+
+    #[test]
+    fn q4_recovery_and_ack_tracker_edge_branches() {
+        let t0 = Instant::now();
+        // AckTracker OOO merge_prev, merge_next, middle insert, and eviction at i > 0 when full.
+        let mut at = AckTracker::default();
+        assert!(at.record(100, t0));
+        assert!(at.record(10, t0)); // insert before 100
+        assert!(at.record(11, t0)); // merge_prev with (10, 10)
+        assert!(at.record(99, t0)); // merge_next with (100, 100)
+        assert!(at.record(50, t0)); // insert in middle
+        // Fill to MAX_ACK_RANGES (32) with spaced ranges above 200, then insert OOO in middle.
+        let mut at2 = AckTracker::default();
+        for k in 0..MAX_ACK_RANGES as u64 {
+            assert!(at2.record(10 + k * 4, t0));
+        }
+        assert_eq!(at2.range_count(), MAX_ACK_RANGES);
+        assert!(at2.record(20, t0)); // hits `else if i > 0` eviction path
+
+        // Cubic CC: ack during recovery (sent_time <= recovery_start) and cwnd >= w_max branch.
+        let mut cc = CongestionController::new(1200);
+        cc.on_packet_sent(1200);
+        cc.on_congestion_event(t0, t0 + Duration::from_millis(10));
+        // Ack packet sent before recovery_start -> early return.
+        cc.on_packet_acked(1200, t0, t0 + Duration::from_millis(20), Duration::from_millis(10));
+        // Force congestion avoidance with cwnd >= w_max to cover the k = 0.0 branch.
+        cc.w_max = cc.cwnd as f64;
+        cc.ssthresh = cc.cwnd;
+        cc.epoch_start = None;
+        cc.on_packet_sent(1200);
+        cc.on_packet_acked(
+            1200,
+            t0 + Duration::from_millis(30),
+            t0 + Duration::from_millis(40),
+            Duration::from_millis(10),
+        );
+
+        // RecoveryState: detect_lost_packets before largest_acked, duplicate ACK, discarded space ops.
+        let mut rec = RecoveryState::new(Duration::from_millis(50), 1200, 3, 1024 * 1024);
+        let mut acked = Vec::new();
+        let mut lost = Vec::new();
+        rec.detect_lost_packets(2, t0, &mut lost); // no largest_acked yet
+        rec.on_packet_sent(2, SentPacket::new(0, t0, 1200, true, true));
+        let mut abuf = [0u8; 64];
+        let n = encode_ack(0, 0, 0, &[], None, &mut abuf).expect("enc ack");
+        let frame = crate::fused::frame::FrameIter::new(&abuf[..n])
+            .next()
+            .expect("frame")
+            .expect("dec ack");
+        let crate::fused::frame::Frame::Ack(ack) = frame else { unreachable!() };
+        rec.on_ack_received(2, &ack, t0 + Duration::from_millis(5), true, Duration::from_millis(25), 3, false, &mut acked, &mut lost);
+        // Send pn 1 so queue is non-empty, then re-ACK pn 0 to hit `if pkt.acked { continue; }`.
+        rec.on_packet_sent(2, SentPacket::new(1, t0 + Duration::from_millis(6), 1200, true, true));
+        rec.spaces[2].queue.push_front(SentPacket { acked: true, ..SentPacket::new(0, t0, 1200, true, true) });
+        rec.spaces[2].base_pn = 0;
+        rec.on_ack_received(2, &ack, t0 + Duration::from_millis(10), true, Duration::from_millis(25), 3, false, &mut acked, &mut lost);
+
+        // Discarded space early returns in on_ack_received, detect_lost_packets, unacked_packets.
+        rec.discard_space(2);
+        let out = rec.on_ack_received(2, &ack, t0 + Duration::from_millis(15), true, Duration::from_millis(25), 3, false, &mut acked, &mut lost);
+        assert_eq!(out.newly_acked_count, 0);
+        rec.detect_lost_packets(2, t0 + Duration::from_millis(15), &mut lost);
+        rec.unacked_packets(2, &mut lost);
+        assert!(lost.is_empty());
+    }
 }

@@ -3237,4 +3237,76 @@ mod tests {
         assert!(server2.accept_deferred(now));
         assert_eq!(server2.active_handles.len(), 1);
     }
+
+    #[test]
+    fn q6_cover_endpoint_edge_branches() {
+        let now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 56010));
+        let mut server = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("server");
+        let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        let handle = server
+            .slots
+            .iter()
+            .find_map(|s| s.live.as_ref().map(|c| c.handle))
+            .expect("live handle");
+
+        // 1. Two ACK frames in one packet -> hits `if let Some(prev) = deferred_ack.replace(ack)`.
+        let mut fbuf = [0u8; 64];
+        let n1 = crate::fused::frame::encode_ack(0, 0, 0, &[], None, &mut fbuf).expect("ack1");
+        let n2 = crate::fused::frame::encode_ack(0, 0, 0, &[], None, &mut fbuf[n1..]).expect("ack2");
+        server.process_frames(handle, 2, &fbuf[..n1 + n2], now);
+
+        // 2. cc_allow = false with ack_needed = true -> sends ACK-only 1-RTT without stream/AF frames.
+        {
+            let c = server.conn_mut(handle).expect("conn");
+            c.recovery.cc.bytes_in_flight = c.recovery.cc.cwnd + 1200;
+            c.app.rx_acks.record(99, now);
+            c.app.rx_acks.ack_needed = true;
+            c.ack_freq_to_send = Some((1, 1000, 3));
+        }
+        let mut out = vec![0u8; 2048];
+        let tx = server.poll_transmit(now, &mut out);
+        assert!(tx.is_some(), "ACK-only 1-RTT must transmit even when cc_allow is false");
+
+        // 3. SentSpace eviction requeue in spaces 0, 1, and 2 during build_conn_datagram.
+        let cap = crate::fused::recovery::MAX_SENT_SPACE_ENTRIES;
+        {
+            let c = server.conn_mut(handle).expect("conn");
+            c.recovery.cc.bytes_in_flight = 0;
+            // Re-install dummy Initial/Handshake keys from app keys' initial_suite so spaces 0/1 can send.
+            let suite = FusedEndpoint::initial_suite();
+            let k0 = initial_keys_v1(&suite, c.odcid.as_bytes(), rq::Side::Server);
+            let k1 = initial_keys_v1(&suite, c.odcid.as_bytes(), rq::Side::Server);
+            c.initial.keys = Some(k0);
+            c.handshake.keys = Some(k1);
+            c.initial.discarded = false;
+            c.handshake.discarded = false;
+            c.initial.next_tx_pn = cap as u64;
+            c.handshake.next_tx_pn = cap as u64;
+            c.app.next_tx_pn = cap as u64;
+            for lvl in 0..3 {
+                c.recovery.spaces[lvl] = crate::fused::recovery::SentSpace::default();
+                for pn in 0..cap as u64 {
+                    c.recovery.spaces[lvl].on_sent(SentPacket::new(pn, now, 64, true, true));
+                }
+                c.recovery.loss_probes[lvl] = 1;
+            }
+            c.app.rx_acks.record(100, now);
+            c.app.rx_acks.ack_needed = true;
+        }
+        let _ = server.poll_transmit(now, &mut out);
+
+        // 4. Undersized Initial datagram (< 1200 bytes) with defer_accepts enabled is ignored.
+        let mut def_srv = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("def");
+        def_srv.defer_accepts();
+        let mut tiny_init = vec![0u8; 64];
+        tiny_init[0] = 0xc0; // Long header, Initial
+        tiny_init[1..5].copy_from_slice(&1u32.to_be_bytes()); // QUIC v1
+        tiny_init[5] = 8; // dcid len
+        tiny_init[14] = 8; // scid len
+        let _ = def_srv.handle_datagram(now, client_addr, None, &tiny_init);
+        assert!(!def_srv.has_deferred(), "undersized Initial must be dropped before deferring");
+    }
 }

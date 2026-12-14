@@ -537,5 +537,20 @@ mod tests {
         assert_eq!(tls.alpn(), None);
         assert_eq!(tls.peer_transport_params(), None);
         assert!(matches!(tls.read_crypto(&[0x00]), Err(TlsFailure { code: 0x0a, .. })));
+
+        // Cover CryptoSendBuf empty/zero-len/gap-retransmit/ack-prune branches.
+        let mut sb = CryptoSendBuf::default();
+        assert!(!sb.has_unacked());
+        sb.mark_retransmit();
+        sb.push(b"abcdefghij");
+        assert!(sb.next_chunk(0).is_none());
+        let (o1, c1) = sb.next_chunk(10).expect("chunk");
+        assert_eq!((o1, c1), (0, b"abcdefghij".as_slice()));
+        sb.mark_range_acked(0, 0); // start >= end no-op
+        sb.mark_range_acked(5, 5); // ack tail [5..10), leaving [0..5) unacked
+        sb.mark_retransmit(); // pushes gap (0, 5)
+        sb.mark_range_acked(0, 5); // retains only unacked retransmits (drops (0, 5))
+        assert!(!sb.has_unacked());
+        sb.mark_retransmit(); // no-op when fully acked
     }
 }
