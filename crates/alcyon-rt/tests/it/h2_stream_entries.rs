@@ -120,10 +120,16 @@ fn be_streams(e: &Engine) -> u32 {
     counter(e, "be", |c| c.be_streams.load(Ordering::Relaxed))
 }
 
-/// The entries with a transaction, and those without.
+/// The entries with a transaction, and those without: the connections' (the session arena)
+/// and their streams' (the stream arena, E3-5).
 fn entries(e: &Engine) -> (usize, usize) {
-    let with = e.sessions.iter().filter(|(_, s)| s.sess.strm.txn.is_some()).count();
-    (with, e.sessions.live() - with)
+    let with = e.sessions.iter().chain(e.streams.iter()).filter(|(_, s)| s.sess.strm.txn.is_some()).count();
+    (with, e.sessions.live() + e.streams.live() - with)
+}
+
+/// Only the connection's entry is left: its stream's is freed (or parked for the next one).
+fn stream_gone(e: &Engine) -> bool {
+    e.sessions.live() == 1 && e.streams.live() == 0
 }
 
 /// Runs the engine, reading what the proxy sends, until `done` holds of it or 3 s pass.
@@ -176,7 +182,7 @@ fn a_stream_is_served_by_an_entry_of_its_own_and_freed_with_its_end() {
     assert_eq!(act_conn(&s.engine), 1, "the connection counts once in act_conn, its stream not");
     assert_eq!(be_streams(&s.engine), 1, "the stream counts once in be_streams");
     s.go.store(true, Ordering::SeqCst);
-    assert!(drive(&mut s, &mut c, &mut rx, |e, rx| ended(rx, 1) && e.sessions.live() == 1), "the response came and the stream's entry went: {} live", s.engine.sessions.live());
+    assert!(drive(&mut s, &mut c, &mut rx, |e, rx| ended(rx, 1) && stream_gone(e)), "the response came and the stream's entry went: {:?}", entries(&s.engine));
     assert_eq!(entries(&s.engine), (0, 1), "the connection's entry stays");
     assert_eq!((act_conn(&s.engine), be_streams(&s.engine)), (1, 0), "act_conn, be_streams after the stream");
     // A second stream: the same again, on the server connection the first one kept.
@@ -185,7 +191,7 @@ fn a_stream_is_served_by_an_entry_of_its_own_and_freed_with_its_end() {
     assert!(drive(&mut s, &mut c, &mut rx, |e, _| entries(e).0 == 1 && be_streams(e) == 1), "the second stream never reached its backend");
     assert_eq!(entries(&s.engine), (1, 1));
     s.go.store(true, Ordering::SeqCst);
-    assert!(drive(&mut s, &mut c, &mut rx, |e, rx| ended(rx, 3) && e.sessions.live() == 1), "the second response, and its entry freed");
+    assert!(drive(&mut s, &mut c, &mut rx, |e, rx| ended(rx, 3) && stream_gone(e)), "the second response, and its entry freed");
     assert_eq!(s.conns.load(Ordering::SeqCst), 1, "the second stream took the server connection the first one kept");
     drop(c);
     assert!(drive_closed(&mut s), "the connection's entry went with the client: {} live", s.engine.sessions.live());
@@ -193,7 +199,7 @@ fn a_stream_is_served_by_an_entry_of_its_own_and_freed_with_its_end() {
 }
 
 fn drive_closed(s: &mut Setup) -> bool {
-    common::drive_until(&mut s.engine, |e| e.sessions.live() == 0)
+    common::drive_until(&mut s.engine, |e| e.sessions.live() == 0 && e.streams.live() == 0)
 }
 
 #[test]
@@ -219,11 +225,11 @@ fn a_reset_stream_frees_its_entry_and_the_connection_serves_the_next() {
     assert!(drive(&mut s, &mut c, &mut rx, |e, _| entries(e).0 == 1 && be_streams(e) == 1), "the stream never reached its backend");
     assert_eq!(entries(&s.engine), (1, 1), "one entry with the stream's transaction, one for the connection");
     c.write_all(&frame(0x3, 0, 1, &8u32.to_be_bytes())).expect("RST_STREAM CANCEL");
-    assert!(drive(&mut s, &mut c, &mut rx, |e, _| e.sessions.live() == 1), "the reset stream's entry stayed: {:?}", entries(&s.engine));
+    assert!(drive(&mut s, &mut c, &mut rx, |e, _| stream_gone(e)), "the reset stream's entry stayed: {:?}", entries(&s.engine));
     assert_eq!((act_conn(&s.engine), be_streams(&s.engine)), (1, 0));
     s.go.store(true, Ordering::SeqCst);
     c.write_all(&request(3)).expect("request");
-    assert!(drive(&mut s, &mut c, &mut rx, |e, rx| ended(rx, 3) && e.sessions.live() == 1), "the next stream was not served");
+    assert!(drive(&mut s, &mut c, &mut rx, |e, rx| ended(rx, 3) && stream_gone(e)), "the next stream was not served");
 }
 
 /// The binary under test, or the oracle with `T280_ORACLE=/path/to/haproxy`.

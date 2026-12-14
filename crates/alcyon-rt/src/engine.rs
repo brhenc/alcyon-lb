@@ -2782,6 +2782,11 @@ pub struct SessionEntry {
     pub parked: bool,
 }
 
+/// The bit a stream-arena index carries in a `show sess` id (E3-5), apart from the session
+/// arena's (none) and the applets' (`0x8000_0000`): arena indices stay under 2^24
+/// (`alcyon_sched::task::MAX_KIND_INDEX`).
+pub const STREAM_ID_BIT: u32 = 0x4000_0000;
+
 /// Whether the soft stop has asked for its `pool_gc` (one request for every worker).
 static SOFT_STOP_GC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2817,6 +2822,67 @@ pub fn session_pool_stats() -> Option<alcyon_alloc::PoolHead> {
     Some(SESSION_POOL.head())
 }
 
+/// Slots of every worker's [`StreamArena`], for `show pools` (pool `stream`, E3-5): the entries
+/// of the streams of HTTP/2 and HTTP/3 connections, as `HAProxy`'s `pool_head_stream` holds its
+/// `struct stream`s, apart from the `session` pool of the connections.
+pub static STREAM_POOL: alcyon_alloc::ArenaStats = alcyon_alloc::ArenaStats::new(
+    "stream",
+    std::mem::size_of::<Option<SessionEntry>>(),
+    std::mem::align_of::<Option<SessionEntry>>(),
+    file!(),
+    line!(),
+);
+
+/// `show pools` provider for the `stream` pool.
+#[allow(clippy::unnecessary_wraps)]
+pub fn stream_pool_stats() -> Option<alcyon_alloc::PoolHead> {
+    Some(STREAM_POOL.head())
+}
+
+/// The streams of the worker's HTTP/2 and HTTP/3 connections (E3-5): a [`SessionArena`] of its
+/// own, counted as pool `stream`, so that a connection holds one `session` slot whatever it
+/// multiplexes. Its indices are the ones `Kind::MuxStream` tasks, [`crate::proxy::H2ChildLink`]
+/// and an owner's parked list name; a [`SessionArena`] index never is one of them (the owner of
+/// a stream is always a session, its stream always here).
+pub struct StreamArena(pub SessionArena);
+
+impl StreamArena {
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut a = SessionArena::with_capacity(cap);
+        a.stats = &STREAM_POOL;
+        StreamArena(a)
+    }
+}
+
+impl StreamArena {
+    /// `pool_gc`: the parked stream entries of every connection of `owners` are freed (a
+    /// cache, AGENTS §8). How many.
+    pub fn drain_parked(&mut self, owners: &mut SessionArena) -> usize {
+        let mut idxs = Vec::new();
+        owners.iter_mut().filter_map(|(_, e)| e.sess.h2_owner_mut()).for_each(|o| idxs.append(&mut o.parked));
+        for &i in &idxs {
+            self.free_parked(i);
+        }
+        idxs.len()
+    }
+}
+
+impl std::ops::Deref for StreamArena {
+    type Target = SessionArena;
+    #[inline]
+    fn deref(&self) -> &SessionArena {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StreamArena {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut SessionArena {
+        &mut self.0
+    }
+}
+
 /// Per-thread storage for active sessions: an [`alcyon_alloc::Arena`] (design 3.7). A close
 /// frees the slot and nothing more; the burst capacity goes back only in `pool_gc`
 /// ([`Arena::compact`](alcyon_alloc::Arena::compact)).
@@ -2835,11 +2901,13 @@ pub struct SessionArena {
     /// `tune.memory.prealloc` made its slots: `pool_gc` does not compact it.
     presized: bool,
     published: alcyon_alloc::arena::Published,
+    /// Which `show pools` line counts it: `session`, or `stream` for a [`StreamArena`].
+    stats: &'static alcyon_alloc::ArenaStats,
 }
 
 impl Drop for SessionArena {
     fn drop(&mut self) {
-        SESSION_POOL.retire(&mut self.published);
+        self.stats.retire(&mut self.published);
     }
 }
 
@@ -2865,6 +2933,7 @@ impl SessionArena {
             peak: 0,
             presized: false,
             published: alcyon_alloc::arena::Published::default(),
+            stats: &SESSION_POOL,
         }
     }
 
@@ -2878,7 +2947,7 @@ impl SessionArena {
     #[inline]
     pub fn publish(&mut self) {
         let mut last = self.published;
-        SESSION_POOL.publish_arena::<SessionEntry>(&mut last, self);
+        self.stats.publish_arena::<SessionEntry>(&mut last, self);
         self.published = last;
     }
 
@@ -2916,7 +2985,7 @@ impl SessionArena {
         }
         let idx = u32::try_from(self.entries.len()).ok()?;
         if !alcyon_alloc::arena::grow_for_one(&mut self.entries, &mut self.free) {
-            SESSION_POOL.failed();
+            self.stats.failed();
             return None;
         }
         self.live += 1;
@@ -2936,34 +3005,6 @@ impl SessionArena {
         self.entries.get_mut(idx as usize)?.as_mut().filter(|e| !e.parked)
     }
 
-    /// Borrows `idx` mutably and, if it is an HTTP/2 child whose owner is a different live slot
-    /// in this arena, borrows that owner immutably (`split_at_mut`, no allocation or atomics).
-    pub fn get_mut_with_owner(&mut self, idx: u32) -> Option<(&mut SessionEntry, Option<&SessionEntry>)> {
-        let owner_ref = {
-            let e = self.entries.get(idx as usize)?.as_ref().filter(|e| !e.parked)?;
-            match e.sess.h2_role.as_deref() {
-                Some(crate::proxy::H2Role::Child(c)) => c.owner.filter(|&(oi, _)| oi != idx),
-                _ => None,
-            }
-        };
-        if let Some((owner_idx, owner_task)) = owner_ref
-            .filter(|&(oi, ot)| self.entries.get(oi as usize).and_then(|s| s.as_ref()).is_some_and(|o| !o.parked && o.task == ot))
-        {
-            let (a, b) = (idx as usize, owner_idx as usize);
-            if a < b {
-                let (lo, hi) = self.entries.split_at_mut(b);
-                let entry = lo[a].as_mut()?;
-                let owner = hi[0].as_ref()?;
-                return Some((entry, Some(owner)));
-            }
-            let (lo, hi) = self.entries.split_at_mut(a);
-            let owner = lo[b].as_ref()?;
-            let entry = hi[0].as_mut()?;
-            return Some((entry, Some(owner)));
-        }
-        Some((self.entries.get_mut(idx as usize)?.as_mut().filter(|e| !e.parked)?, None))
-    }
-
     /// The entry that [`EngineDispatcher::reset_parked`] marked parked, in its slot (O1b, CP3), is
     /// counted so: the session of an HTTP/2 stream that is over, which its connection keeps for
     /// its next stream ([`Self::unpark`]). Not seen by `get`, `iter` or `live`.
@@ -2978,15 +3019,6 @@ impl SessionArena {
         self.parked
     }
 
-    /// `pool_gc`: every connection's parked sessions are freed (a cache, AGENTS §8). How many.
-    pub fn drain_parked(&mut self) -> usize {
-        let mut idxs = Vec::new();
-        self.iter_mut().filter_map(|(_, e)| e.sess.h2_owner_mut()).for_each(|o| idxs.append(&mut o.parked));
-        for &i in &idxs {
-            self.free_parked(i);
-        }
-        idxs.len()
-    }
 
     /// Frees the parked entry `idx` (its connection's list names only parked ones).
     pub fn free_parked(&mut self, idx: u32) {
@@ -3001,19 +3033,6 @@ impl SessionArena {
         self.live += 1;
         self.parked -= 1;
         Some(e)
-    }
-
-    /// Two distinct entries at once: an HTTP/2 connection's owner and one of its streams,
-    /// whose bytes the owner moves (T280). `None` if `a == b` or either is free.
-    pub fn get2_mut(&mut self, a: u32, b: u32) -> Option<(&mut SessionEntry, &mut SessionEntry)> {
-        let (ai, bi) = (a as usize, b as usize);
-        if ai == bi || ai.max(bi) >= self.entries.len() {
-            return None;
-        }
-        let (lo, hi) = (ai.min(bi), ai.max(bi));
-        let (left, right) = self.entries.split_at_mut(hi);
-        let (x, y) = (left[lo].as_mut()?, right[0].as_mut()?);
-        Some(if ai < bi { (x, y) } else { (y, x) })
     }
 
     pub fn free(&mut self, idx: u32) -> Option<SessionEntry> {
@@ -3066,7 +3085,7 @@ impl Engine {
     /// above the pre-size). A close never does; only this does.
     fn compact_arenas(&mut self) {
         use alcyon_alloc::Arena;
-        let released = self.sessions.compact() + self.applets.compact() + self.scheduler.tasks.compact() + self.lb_snap.compact();
+        let released = self.sessions.compact() + self.streams.compact() + self.applets.compact() + self.scheduler.tasks.compact() + self.lb_snap.compact();
         if released > 0 {
             let _ = alcyon_alloc::trim_heap();
         }
@@ -3088,7 +3107,7 @@ impl alcyon_alloc::Arena<SessionEntry> for SessionArena {
         if self.presized {
             return 0;
         }
-        alcyon_alloc::arena::compact_slots(&mut self.entries, &mut self.free, self.live + self.parked, self.floor, &mut self.peak, &SESSION_POOL)
+        alcyon_alloc::arena::compact_slots(&mut self.entries, &mut self.free, self.live + self.parked, self.floor, &mut self.peak, self.stats)
     }
 }
 
@@ -3126,6 +3145,8 @@ pub struct Engine {
     /// (`crate::resolvers`); empty elsewhere.
     resolvers: Vec<crate::resolvers::Section>,
     pub sessions: SessionArena,
+    /// The entries of the streams of HTTP/2 and HTTP/3 connections (E3-5, pool `stream`).
+    pub streams: StreamArena,
     pub applets: AppletArena,
     /// This worker's hash-pick snapshots (T633): one `(generation, Arc<snapshot>)` per
     /// hash-balanced backend picked on, so a steady-state pick takes no lock and scans
@@ -8019,6 +8040,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             pending_check_ops_scratch: Vec::new(),
             resolvers,
             sessions,
+            streams: StreamArena::with_capacity(0),
             applets,
             lb_snap: crate::lb::LbSnapCache::with_hash_proxies(hash_proxies),
             cli_listener: None,
@@ -8378,7 +8400,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let wid = self.mailbox_wid;
         let proxies = &self.proxies;
         let mut n = 0;
-        for (idx, e) in self.sessions.iter_mut() {
+        let streams = self.streams.0.iter_mut().map(|(i, e)| (STREAM_ID_BIT | i, e));
+        for (idx, e) in self.sessions.iter_mut().chain(streams) {
             let hit = match f {
                 SessFilter::Server { be, srv } => e.srv_backend_idx == be && e.target_server_idx == Some(srv),
                 SessFilter::Backend(be) => e.srv_backend_idx == be,
@@ -8432,11 +8455,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
         let (streams, queued) = match srv {
             Some(srv) => (
-                self.sessions.iter().filter(|(_, e)| e.srv_backend_idx == be && e.target_server_idx == Some(srv)).count(),
+                self.sessions.iter().chain(self.streams.iter()).filter(|(_, e)| e.srv_backend_idx == be && e.target_server_idx == Some(srv)).count(),
                 crate::proxy::queued_on(be, srv),
             ),
             // `del backend`: `beconn`, the streams attached to the backend, and its queue.
-            None => (self.sessions.iter().filter(|(_, e)| counted_backend(e) == Some(be)).count(), crate::proxy::queued_on_backend(be)),
+            None => (self.sessions.iter().chain(self.streams.iter()).filter(|(_, e)| counted_backend(e) == Some(be)).count(), crate::proxy::queued_on_backend(be)),
         };
         gather.reply(self.mailbox_wid, (streams + queued) as u64);
     }
@@ -8449,7 +8472,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let rel = |t: Tick| t.is_set().then(|| i64::from(t.0.wrapping_sub(now.0).cast_signed()));
         let wid = self.mailbox_wid;
         let mut out = Vec::new();
-        for (idx, e) in self.sessions.iter() {
+        // The streams of HTTP/2 and HTTP/3 connections are listed with the sessions (E3-5),
+        // under ids of their own.
+        let streams = self.streams.iter().map(|(i, e)| (STREAM_ID_BIT | i, e));
+        for (idx, e) in self.sessions.iter().chain(streams) {
             let s = &e.sess;
             let http = matches!(s.mode, Mode::Http);
             // HTTP/1 creates no stream before a request (`HAProxy` lists none for an idle
@@ -8972,9 +8998,20 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     #[cold]
     #[inline(never)]
     fn wake_buffer_waiters(&mut self) {
-        while let Some((task, idx)) = crate::buf_wait::next_offered() {
-            match self.sessions.get_mut(idx) {
-                Some(e) if e.task == task && e.buf_wait.queued() && self.scheduler.is_live(task) => {
+        // A waiter is queued under its task (E3-5: a session's and a stream's index may be
+        // equal), the task saying which arena its entry is in.
+        while let Some((task, _)) = crate::buf_wait::next_offered() {
+            let entry = if self.scheduler.is_live(task) {
+                let kind = self.scheduler.tasks.get(task).kind;
+                match kind.kind() {
+                    Some(Kind::MuxStream) => self.streams.get_mut(kind.index()),
+                    _ => self.sessions.get_mut(kind.index()),
+                }
+            } else {
+                None
+            };
+            match entry {
+                Some(e) if e.task == task && e.buf_wait.queued() => {
                     e.buf_wait.dequeued();
                     e.buf_wait.set_offered(true);
                     self.scheduler.tasklet_wakeup(task, Class::Urgent, state::WOKEN_IO);
@@ -9144,6 +9181,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     #[inline]
     fn publish_arenas(&mut self) {
         self.sessions.publish();
+        self.streams.publish();
         self.applets.publish();
         self.scheduler.tasks.publish();
         self.lb_snap.publish();
@@ -9161,7 +9199,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         alcyon_sample::work::note(alcyon_sample::work::Op::Pass, 1);
         self.now = now;
         crate::watchdog::progress();
-        crate::watchdog::set_streams(self.sessions.live());
+        crate::watchdog::set_streams(self.sessions.live() + self.streams.live());
         self.wake_queued();
         if crate::buf_wait::pending() {
             self.wake_buffer_waiters();
@@ -9228,7 +9266,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // A `pool_gc` was asked for (a signal, the stop path, a failed allocation on any
         // thread): this thread empties its caches, and the engine its own scratch lists.
         if crate::pool_gc::poll() {
-            self.sessions.drain_parked();
+            self.streams.drain_parked(&mut self.sessions);
             self.compact_arenas();
             self.wake_now_scratch = Vec::new();
             self.links_scratch = Vec::new();
@@ -9332,11 +9370,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     // clears `TASK_HEAVY` once `CO_FL_SSL_WAIT_HS` is gone).
                     if self.scheduler.is_heavy(task) {
                         let kind = self.scheduler.tasks.get(task).kind;
-                        let done = kind.kind() != Some(Kind::Stream)
-                            || self
-                                .sessions
-                                .get(kind.index())
-                                .is_none_or(|e| !e.sess.cli_tls_handshaking() && !e.sess.srv_tls_handshaking());
+                        let entry = match kind.kind() {
+                            Some(Kind::Stream) => Some(self.sessions.get(kind.index())),
+                            Some(Kind::MuxStream) => Some(self.streams.get(kind.index())),
+                            _ => None,
+                        };
+                        let done = entry.is_none_or(|e| e.is_none_or(|e| !e.sess.cli_tls_handshaking() && !e.sess.srv_tls_handshaking()));
                         if done {
                             self.scheduler.set_heavy(task, false);
                         }
@@ -9423,6 +9462,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
 
         let mut dispatcher = EngineDispatcher {
             sessions: &mut self.sessions,
+            streams: &mut self.streams,
             applets: &mut self.applets,
             lb_snap: &mut self.lb_snap,
             proxies: &mut self.proxies,
@@ -9624,9 +9664,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let stream_id = d.stream.id;
             // The session of a stream that is over serves this one, in place (O1b).
             if let Some(idx) = owner.sess.h2_owner_mut().and_then(|o| o.parked.pop()) {
-                let Some(task) = self.scheduler.create(WorkKind::new(Kind::Stream, idx)) else { self.sessions.free_parked(idx); return };
-                self.sessions.unpark(idx);
-                let Some((owner, child)) = self.sessions.get2_mut(owner_idx, idx) else { return };
+                let Some(task) = self.scheduler.create(WorkKind::new(Kind::MuxStream, idx)) else { self.streams.free_parked(idx); return };
+                self.streams.unpark(idx);
+                let Some(child) = self.streams.get_mut(idx) else { return };
                 child.sess.h2_child_again(&mut owner.sess, (owner_idx, owner_task), d.stream);
                 h3_child_facts(&mut child.sess, &owner.sess, &self.quic_listeners);
                 child.task = task;
@@ -9662,9 +9702,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 parked: false,
             };
             // Neither fails before the `u32` indices run out.
-            let Some(child_idx) = self.sessions.alloc(entry) else { return };
-            let Some(task) = self.scheduler.create(WorkKind::new(Kind::Stream, child_idx)) else { self.sessions.free(child_idx); return };
-            let Some((owner, child)) = self.sessions.get2_mut(owner_idx, child_idx) else { return };
+            let Some(child_idx) = self.streams.alloc(entry) else { return };
+            let Some(task) = self.scheduler.create(WorkKind::new(Kind::MuxStream, child_idx)) else { self.streams.free(child_idx); return };
+            let Some(child) = self.streams.get_mut(child_idx) else { return };
             child.task = task;
             h2_child_start(owner, child, &mut self.fdtab, now, (owner_task, child_idx, task, stream_id), d, wake_queue);
         }
@@ -10344,6 +10384,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // serves the CLI, left as soon as it had no client session, and dropped
                 // the CLI sessions open on it).
                 if self.sessions.live() == 0
+                    && self.streams.live() == 0
                     && self.applets.live() == 0
                     && !self.quic_listeners.iter().any(crate::quic_listener::QuicListener::is_busy)
                 {
@@ -10429,8 +10470,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
 
         // An HTTP session finishes the transaction it is in and then closes, instead of
-        // waiting for another request that this process will not be around to serve.
-        for (_, e) in self.sessions.iter_mut() {
+        // waiting for another request that this process will not be around to serve. The
+        // streams of HTTP/2 and HTTP/3 connections too (E3-5: in their own arena).
+        for (_, e) in self.sessions.iter_mut().chain(self.streams.0.iter_mut()) {
             if e.sess.mode == Mode::Http {
                 if let Some(t) = e.sess.strm.txn.as_mut() {
                     t.close_after = true;
@@ -10469,7 +10511,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// which a client that kept sending through a WebSocket saw as a reset, not an EOF.
     fn linger_close_sessions(&mut self) {
         use std::os::fd::AsFd;
-        for (_, e) in self.sessions.iter_mut() {
+        for (_, e) in self.sessions.iter_mut().chain(self.streams.0.iter_mut()) {
             e.sess.shutw_cli();
             if let Some(srv) = e.sess.srv.as_ref() {
                 raw::shutdown_write(srv.as_fd());
@@ -10480,7 +10522,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let mut done: std::collections::HashSet<std::os::fd::RawFd> = std::collections::HashSet::new();
         loop {
             let mut pending = 0usize;
-            for (_, e) in self.sessions.iter_mut() {
+            for (_, e) in self.sessions.iter_mut().chain(self.streams.0.iter_mut()) {
                 for fd in e.sess.cli_fd().into_iter().chain(e.sess.srv.as_ref().map(|s| s.as_fd())) {
                     if done.contains(&std::os::fd::AsRawFd::as_raw_fd(&fd)) {
                         continue;
@@ -10513,7 +10555,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         use alcyon_proto::h2::H2StreamState;
         use alcyon_proto::mux::Mux;
         let mut wake = Vec::new();
-        for (_, e) in self.sessions.iter_mut() {
+        for (_, e) in self.sessions.iter_mut().chain(self.streams.0.iter_mut()) {
             let idle = e.sess.mode == Mode::Http
                 && e.sess.strm.txn.is_none()
                 && e.sess.req.is_empty()
@@ -10584,7 +10626,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     ) -> usize {
         let mut wake_queue = Vec::new();
         let count = shutdown_matching_sessions(
-            self.sessions.iter_mut().map(|(_, e)| e),
+            self.sessions.iter_mut().chain(self.streams.0.iter_mut()).map(|(_, e)| e),
             &mut self.proxies,
             backend_name,
             server_id,
@@ -13022,8 +13064,35 @@ fn trigger_resolutions(resolvers: &mut [crate::resolvers::Section], timers: &mut
 }
 
 /// Internal dispatcher executing scheduler tasks against runtime sessions and health checks.
+/// The arena the entry of a stream being run is in: the [`StreamArena`] for a
+/// `Kind::MuxStream` (`$mux`), else the session arena. `$mux` is a `const` parameter: neither
+/// instance of the caller keeps a branch.
+macro_rules! slots {
+    ($s:ident, $mux:expr) => {
+        if $mux {
+            &mut $s.streams.0
+        } else {
+            &mut *$s.sessions
+        }
+    };
+}
+
+/// The entry `idx` of the arena `MUX` names and, for a stream of a connection, its owner when
+/// it is still there (the same task): borrowed from two arenas, never one slot twice.
+#[inline(always)]
+#[allow(clippy::inline_always)] // one lookup per run on the H1 path, as `get_mut` was
+fn entry_with_owner<'s, const MUX: bool>(sessions: &'s mut SessionArena, streams: &'s mut StreamArena, idx: u32) -> Option<(&'s mut SessionEntry, Option<&'s SessionEntry>)> {
+    if !MUX {
+        return Some((sessions.get_mut(idx)?, None));
+    }
+    let e = streams.get_mut(idx)?;
+    let owner = e.sess.h2_child().and_then(|c| c.owner).and_then(|(oi, ot)| sessions.get(oi).filter(|o| o.task == ot));
+    Some((e, owner))
+}
+
 struct EngineDispatcher<'a> {
     sessions: &'a mut SessionArena,
+    streams: &'a mut StreamArena,
     applets: &'a mut AppletArena,
     lb_snap: &'a mut crate::lb::LbSnapCache,
     proxies: &'a mut Proxies,
@@ -15556,7 +15625,7 @@ impl EngineDispatcher<'_> {
         for k in 0..n {
             let i = (first + k) % n;
             let Some(link) = self.sessions.get(owner_idx).and_then(|e| e.sess.h2_owner()).and_then(|o| o.children.get(i).copied()) else { break };
-            let Some((o, c)) = self.sessions.get2_mut(owner_idx, link.idx).filter(|(_, c)| c.task == link.task) else { continue };
+            let (Some(o), Some(c)) = (self.sessions.get_mut(owner_idx), self.streams.get_mut(link.idx).filter(|c| c.task == link.task)) else { continue };
             let window = |o: &SessionEntry| o.sess.h2_ctx.as_ref().map_or(0, |h| h.conn_send_window);
             let before = window(o);
             if h2_bridge_moves(o, c, now) {
@@ -15577,7 +15646,7 @@ impl EngineDispatcher<'_> {
         }
         for i in 0..n {
             let Some(link) = self.sessions.get(owner_idx).and_then(|e| e.sess.h2_owner()).and_then(|o| o.children.get(i).copied()) else { break };
-            let Some((o, c)) = self.sessions.get2_mut(owner_idx, link.idx).filter(|(_, c)| c.task == link.task) else { continue };
+            let (Some(o), Some(c)) = (self.sessions.get_mut(owner_idx), self.streams.get_mut(link.idx).filter(|c| c.task == link.task)) else { continue };
             if h2_bridge_state(o, c, self.proxies) {
                 self.wake_now.push(link.task);
             }
@@ -15627,7 +15696,7 @@ impl EngineDispatcher<'_> {
         // the owner runs again once quinn took what it framed (H3-E0).
         let (mut moved, mut held) = (false, false);
         for &link in links.iter() {
-            let Some((o, c)) = self.sessions.get2_mut(owner_idx, link.idx).filter(|(_, c)| c.task == link.task) else { continue };
+            let (Some(o), Some(c)) = (self.sessions.get_mut(owner_idx), self.streams.get_mut(link.idx).filter(|c| c.task == link.task)) else { continue };
             if h3_bridge_moves(o, c, now) {
                 moved = true;
                 held |= !c.sess.rep.is_empty();
@@ -15674,7 +15743,7 @@ impl EngineDispatcher<'_> {
         let in_flight = stopping && (alcyon_proto::htx_mux::HtxMux::next_dispatch(&*h3.mux).is_some() || h3.mux.head_partial().is_some());
         let failed = h3.mux.error.is_some();
         for &link in links.iter() {
-            let Some((o, c)) = self.sessions.get2_mut(owner_idx, link.idx).filter(|(_, c)| c.task == link.task) else { continue };
+            let (Some(o), Some(c)) = (self.sessions.get_mut(owner_idx), self.streams.get_mut(link.idx).filter(|c| c.task == link.task)) else { continue };
             if h3_bridge_state(o, c, failed) {
                 self.wake_now.push(link.task);
             }
@@ -15874,7 +15943,7 @@ impl EngineDispatcher<'_> {
     fn h2_owner_released(&mut self, owner: &mut SessionEntry) {
         let links = owner.sess.h2_owner_mut().map(|o| std::mem::take(&mut o.children)).unwrap_or_default();
         for link in links {
-            let Some(c) = self.sessions.get_mut(link.idx).filter(|c| c.task == link.task) else { continue };
+            let Some(c) = self.streams.get_mut(link.idx).filter(|c| c.task == link.task) else { continue };
             if let Some(ch) = c.sess.h2_child_mut() {
                 ch.owner = None;
                 ch.owner_fd = None;
@@ -15903,25 +15972,25 @@ impl EngineDispatcher<'_> {
     /// ([`with_stream_vars`]): everything a stream evaluates happens inside a run, and a
     /// run never waits -- a stream that waits ends its run and is woken for another.
     /// `timer`: a timer woke it (`WOKEN_TIMER`): the run looks at its timers (L3).
-    fn step_stream(&mut self, session_idx: u32, timer: bool) -> Outcome {
+    fn step_stream<const MUX: bool>(&mut self, session_idx: u32, timer: bool) -> Outcome {
         let mut conn = None;
-        if let Some(entry) = self.sessions.get_mut(session_idx) {
+        if let Some(entry) = slots!(self, MUX).get_mut(session_idx) {
             stream_vars_enter(&mut entry.sess, &self.proxies[entry.proxy_idx]);
             stream_timeouts_enter(self.proxies, entry.proxy_idx, entry.backend_idx, &entry.sess);
             // An h2/h3 stream's `sess.` variables are its connection's (E3-1).
-            if entry.sess.h2_role.is_some() {
+            if MUX {
                 conn = entry.sess.h2_child().and_then(|c| c.owner);
             }
         }
         if let Some(owner) = conn {
             conn_vars_enter(self.sessions, owner);
         }
-        let out = self.step_stream_run(session_idx, timer);
+        let out = self.step_stream_run::<MUX>(session_idx, timer);
         // Refused a buffer at `tune.buffers.limit` in this run: it waits for one (S6).
         if crate::buf_wait::wanted() {
-            match self.sessions.get_mut(session_idx) {
+            match slots!(self, MUX).get_mut(session_idx) {
                 Some(entry) => {
-                    if buf_wait_enter(entry, session_idx) {
+                    if buf_wait_enter(entry) {
                         self.wake_queue.push(entry.task);
                     }
                     update_interests(entry, self.fdtab, self.poller);
@@ -15932,29 +16001,30 @@ impl EngineDispatcher<'_> {
         if let Some(owner) = conn {
             conn_vars_leave(self.sessions, owner);
         }
-        stream_vars_leave(self.sessions.get_mut(session_idx).map(|e| &mut e.sess));
+        stream_vars_leave(slots!(self, MUX).get_mut(session_idx).map(|e| &mut e.sess));
         CURRENT_TIMEOUTS.set(None);
         out
     }
 
     #[allow(clippy::too_many_lines)] // one dispatch chain; splitting it would obscure the order
-    fn step_stream_run(&mut self, session_idx: u32, timer: bool) -> Outcome {
+    fn step_stream_run<const MUX: bool>(&mut self, session_idx: u32, timer: bool) -> Outcome {
         // The time now, not the time the pass started: `step` takes its tick before it waits
         // in the poller, so a stream woken by a request after an idle second would arm a
         // `wait-for-body` of 300 ms from a second ago.
         let now = self.now;
-        let (is_h2_owner, is_h3_owner) = self.sessions.get(session_idx).map_or((false, false), |e| (e.sess.h2_ctx.is_some(), e.sess.h3_owner().is_some()));
+        // (A stream of a connection is never the owner of one.)
+        let (is_h2_owner, is_h3_owner) = if MUX { (false, false) } else { self.sessions.get(session_idx).map_or((false, false), |e| (e.sess.h2_ctx.is_some(), e.sess.h3_owner().is_some())) };
         if is_h3_owner {
             let out = self.step_h3_owner(session_idx, now);
             if matches!(out, Outcome::Done) {
-                self.end_stream(session_idx, now, false);
+                self.end_stream::<false>(session_idx, now, false);
             }
             return out;
         }
         let mut connect_line: Option<(usize, String)> = None;
         let mut owner_ref: Option<(u32, TaskRef)> = None;
         {
-            let Some(entry) = self.sessions.get_mut(session_idx) else {
+            let Some(entry) = slots!(self, MUX).get_mut(session_idx) else {
                 return Outcome::Done;
             };
             #[cfg(debug_assertions)]
@@ -16086,7 +16156,7 @@ impl EngineDispatcher<'_> {
             self.h2_owner_pass(session_idx, now);
         }
         let (is_done, pending_admin, log_line, checkcache_alert) = {
-            let Some((entry, owner)) = self.sessions.get_mut_with_owner(session_idx) else { return Outcome::Done };
+            let Some((entry, owner)) = entry_with_owner::<MUX>(self.sessions, self.streams, session_idx) else { return Outcome::Done };
             let fc = crate::proxy::ConnView::from_stream(&entry.sess, owner.map(|o| &o.sess));
             // The glitches the HTTP/2 connection counted since the last pass go to the entries
             // its stream counters track (`glitch_cnt`, `glitch_rate`); while a stream is served,
@@ -16386,11 +16456,7 @@ impl EngineDispatcher<'_> {
             // the same pass see the live stream count drop as each finishes, matching HAProxy's
             // synchronous mux send (`h2_snd_buf` -> `h2s_close`).
             if !is_done {
-                if let Some((o, c)) = self
-                    .sessions
-                    .get2_mut(owner_idx, session_idx)
-                    .filter(|(o, _)| o.task == owner_task && o.sess.h2_ctx.is_some())
-                {
+                if let (Some(o), Some(c)) = (self.sessions.get_mut(owner_idx).filter(|o| o.task == owner_task && o.sess.h2_ctx.is_some()), self.streams.get_mut(session_idx)) {
                     if !c.sess.rep.is_empty() && h2_bridge_moves(o, c, now) {
                         let pending = o.sess.h2_ctx.as_deref().is_some_and(|h| h.tx_consumed < h.tx_buf.len());
                         if let Some(ch) = c.sess.h2_child_mut() { ch.owner_tx_pending = pending; }
@@ -16406,9 +16472,9 @@ impl EngineDispatcher<'_> {
             self.send_log(be, LogLevel::Alert, b"", msg.as_bytes());
         }
         if let Some((line, sd, level)) = log_line {
-            let fe = self.sessions.get(session_idx).map_or(0, |e| e.proxy_idx);
+            let fe = slots!(self, MUX).get(session_idx).map_or(0, |e| e.proxy_idx);
             if self.any_log_profile && self.proxies[fe].any_log_profile {
-                self.send_stream_log_profiled(fe, &line, sd, session_idx, level, false);
+                self.send_stream_log_profiled(fe, &line, sd, (MUX, session_idx), level, false);
             } else {
                 self.send_stream_log(fe, level, &line, sd);
             }
@@ -16422,7 +16488,8 @@ impl EngineDispatcher<'_> {
                 let _ = shutdown_matching_sessions(
                     self.sessions
                         .iter_mut()
-                        .filter_map(|(idx, e)| if idx == session_idx { None } else { Some(e) }),
+                        .filter_map(|(idx, e)| if !MUX && idx == session_idx { None } else { Some(e) })
+                        .chain(self.streams.iter_mut().filter_map(|(idx, e)| if MUX && idx == session_idx { None } else { Some(e) })),
                     self.proxies,
                     be_name,
                     sv_id,
@@ -16433,7 +16500,7 @@ impl EngineDispatcher<'_> {
 
         // Step 6: Completion cleanup
         if is_done {
-            self.end_stream(session_idx, now, true);
+            self.end_stream::<MUX>(session_idx, now, true);
             Outcome::Done
         } else {
             Outcome::Keep
@@ -16443,10 +16510,10 @@ impl EngineDispatcher<'_> {
     /// A stream that ended: its log line, then its entry freed and everything it held
     /// released (`close_notify`: a TLS client is told, which a stream a panic ended skips:
     /// its TLS state may be mid-record).
-    fn end_stream(&mut self, session_idx: u32, now: Tick, close_notify: bool) {
+    fn end_stream<const MUX: bool>(&mut self, session_idx: u32, now: Tick, close_notify: bool) {
         // A TCP connection's line, and an HTTP transaction's that ended with the
         // connection rather than through `end_txn` (aborted, timed out).
-        let line = self.sessions.get_mut(session_idx).and_then(|e| {
+        let line = slots!(self, MUX).get_mut(session_idx).and_then(|e| {
             // A refused PROXY header has its own line, never the frontend's format.
             if embryonic_failure(&e.sess).is_some() {
                 e.log_line = None;
@@ -16479,7 +16546,7 @@ impl EngineDispatcher<'_> {
         });
         if let Some((fe, line, sd, level, is_embryonic)) = line {
             if self.any_log_profile && self.proxies[fe].any_log_profile {
-                self.send_stream_log_profiled(fe, &line, sd, session_idx, level, is_embryonic);
+                self.send_stream_log_profiled(fe, &line, sd, (MUX, session_idx), level, is_embryonic);
             } else {
                 self.send_stream_log(fe, level, &line, sd);
             }
@@ -16489,13 +16556,13 @@ impl EngineDispatcher<'_> {
         // panic's) leaves its session where it is, parked by its connection for its next
         // stream (O1b, CP3), while the connection serves and keeps fewer than it may serve at
         // once (this one is among its children still).
-        if close_notify && self.park_in_place(session_idx, now) {
+        if MUX && close_notify && self.park_in_place(session_idx, now) {
             return;
         }
         // `option nolinger` on the frontend/listen: close the client socket with
         // SO_LINGER {1,0} (TCP only, not Unix domain sockets). Done before the session is
         // freed, which is what closes the descriptor.
-        if let Some(e) = self.sessions.get(session_idx) {
+        if let Some(e) = slots!(self, MUX).get(session_idx) {
             if e.sess.nolinger_cli() && !e.sess.flags.has(sess_flags::CLI_UNIX) {
                 if let Some(fd) = e.sess.cli_fd() {
                     raw::abort_with_rst(fd);
@@ -16510,11 +16577,12 @@ impl EngineDispatcher<'_> {
                 }
             }
         }
-        let Some(mut entry) = self.sessions.free(session_idx) else { return };
+        let Some(mut entry) = slots!(self, MUX).free(session_idx) else { return };
         if entry.buf_wait.queued() {
-            crate::buf_wait::leave(session_idx);
+            crate::buf_wait::leave(entry.task.0);
         }
-        if entry.sess.is_h2_child() {
+        debug_assert_eq!(MUX, entry.sess.is_h2_child(), "a stream of a connection is in the stream arena, and only one");
+        if MUX {
             // The stream is freed in its own run: its variables are in the run's map
             // until they go back to it here, for its connection's.
             stream_vars_leave(Some(&mut entry.sess));
@@ -16530,7 +16598,7 @@ impl EngineDispatcher<'_> {
             }
             // The sessions it kept for its next streams go with it.
             for idx in entry.sess.h2_owner_mut().map(|o| std::mem::take(&mut o.parked)).unwrap_or_default() {
-                self.sessions.free_parked(idx);
+                self.streams.free_parked(idx);
             }
         }
         if close_notify {
@@ -16552,8 +16620,8 @@ impl EngineDispatcher<'_> {
     /// once: released and reset where it stands in the arena, not moved out and back (CP3).
     /// Whether it was kept; if not, the caller frees it.
     fn park_in_place(&mut self, idx: u32, now: Tick) -> bool {
-        let Some(owner_ref) = self.sessions.get(idx).and_then(|e| e.sess.h2_child()).filter(|c| c.finished && c.conn_end.is_none()).and_then(|c| c.owner) else { return false };
-        let Some((o, e)) = self.sessions.get2_mut(owner_ref.0, idx).filter(|(o, _)| o.task == owner_ref.1 && Self::keeps_streams(o)) else { return false };
+        let Some(owner_ref) = self.streams.get(idx).and_then(|e| e.sess.h2_child()).filter(|c| c.finished && c.conn_end.is_none()).and_then(|c| c.owner) else { return false };
+        let (Some(o), Some(e)) = (self.sessions.get_mut(owner_ref.0).filter(|o| o.task == owner_ref.1 && Self::keeps_streams(o)), self.streams.get_mut(idx)) else { return false };
         e.sess.end_dump();
         // (A transaction that ended has had its buffers: it waits for none.)
         debug_assert!(!e.buf_wait.queued(), "a finished stream waits for no buffer");
@@ -16575,12 +16643,12 @@ impl EngineDispatcher<'_> {
         let extra = if h.children.is_empty() { h.parked.len() } else { 0 };
         h.parked.push(idx);
         Self::reset_parked(e);
-        self.sessions.count_parked();
+        self.streams.count_parked();
         for _ in 0..extra {
             // The oldest first: this one, last, stays.
             let i = self.sessions.get_mut(owner_ref.0).and_then(|o| o.sess.h2_owner_mut()).map(|h| h.parked.remove(0));
             debug_assert!(i.is_some(), "the owner was found above");
-            i.into_iter().for_each(|i| self.sessions.free_parked(i));
+            i.into_iter().for_each(|i| self.streams.free_parked(i));
         }
         true
     }
@@ -16644,11 +16712,11 @@ impl EngineDispatcher<'_> {
     /// for any other panic. Design and the state it resets: `tasks/T447-progress.md`.
     #[cold]
     #[inline(never)]
-    fn stream_panicked(&mut self, session_idx: u32) -> Outcome {
+    fn stream_panicked<const MUX: bool>(&mut self, session_idx: u32) -> Outcome {
         // What the run had put in the thread's context, as `step_stream` takes it back. The
         // variables are dropped: no other stream may see them. The connection's `sess.` ones
         // go back to it, if it is still there (E3-1).
-        let owner = self.sessions.get(session_idx).and_then(|e| e.sess.h2_child()).and_then(|c| c.owner);
+        let owner = if MUX { self.streams.get(session_idx).and_then(|e| e.sess.h2_child()).and_then(|c| c.owner) } else { None };
         let mut owner = owner.and_then(|(i, t)| self.sessions.get_mut(i).filter(|o| o.task == t));
         alcyon_sample::vars::leave_sess(owner.as_deref_mut().map(|o| &mut o.sess.strm.vars));
         crate::proxy::leave_owner_sc(owner.as_deref_mut().map(|o| &mut o.sess.tracked_sc));
@@ -16662,7 +16730,7 @@ impl EngineDispatcher<'_> {
         }
         let now = self.now;
         let ended = crate::crash::contain(|| {
-            let Some(entry) = self.sessions.get_mut(session_idx) else { return };
+            let Some(entry) = slots!(self, MUX).get_mut(session_idx) else { return };
             // The task is destroyed when this returns: nothing queued during the pass may
             // name it any more (T100).
             let task = entry.task;
@@ -16670,7 +16738,10 @@ impl EngineDispatcher<'_> {
             self.wake_queue.retain(|t| *t != task);
             self.wake_now.retain(|t| *t != task);
             self.heavy.retain(|t| *t != task);
-            self.h2_spawn.retain(|(idx, _)| *idx != session_idx);
+            // (The connections that have streams to start: a session index.)
+            if !MUX {
+                self.h2_spawn.retain(|(idx, _)| *idx != session_idx);
+            }
             entry.sess.ending = Some(crate::proxy::Ending::Error);
             // An HTTP stream that has no server yet failed in its request (`IR`, as
             // `HAProxy`'s `return_int_err` sets `SF_FINST_R`); otherwise the phase it reached.
@@ -16688,7 +16759,7 @@ impl EngineDispatcher<'_> {
             }
             let client = entry.sess.client_addr.map_or_else(String::new, |a| format!(", client {a}"));
             crate::stderr_line!("[ALERT] alcyon: a stream of frontend '{}'{client} panicked; it was closed, the process serves on", fe.name);
-            self.end_stream(session_idx, now, false);
+            self.end_stream::<MUX>(session_idx, now, false);
         });
         if ended.is_err() { crate::crash::abort_uncontained("closing it panicked too") }
         Outcome::Done
@@ -21185,12 +21256,12 @@ impl EngineDispatcher<'_> {
         proxy_idx: usize,
         line: &[u8],
         sd: u32,
-        session_idx: u32,
+        (mux, session_idx): (bool, u32),
         level: LogLevel,
         is_embryonic: bool,
     ) {
         if self.proxies.get(proxy_idx).is_none() { return; }
-        let entry = self.sessions.get(session_idx);
+        let entry = if mux { self.streams.get(session_idx) } else { self.sessions.get(session_idx) };
         let origin = if is_embryonic {
             alcyon_config::ast::logging::LogProfileStepKind::Error
         } else {
@@ -21329,7 +21400,12 @@ impl EngineDispatcher<'_> {
             Some(Kind::Stream) => {
                 let session_idx = kind.index();
                 // A panic in the run closes this stream, not the process (T447).
-                crate::crash::contain(|| self.step_stream(session_idx, woken & state::WOKEN_TIMER != 0)).unwrap_or_else(|()| self.stream_panicked(session_idx))
+                crate::crash::contain(|| self.step_stream::<false>(session_idx, woken & state::WOKEN_TIMER != 0)).unwrap_or_else(|()| self.stream_panicked::<false>(session_idx))
+            }
+            // A stream of an HTTP/2 or HTTP/3 connection, in the stream arena (E3-5).
+            Some(Kind::MuxStream) => {
+                let idx = kind.index();
+                crate::crash::contain(|| self.step_stream::<true>(idx, woken & state::WOKEN_TIMER != 0)).unwrap_or_else(|()| self.stream_panicked::<true>(idx))
             }
             Some(Kind::Check) => {
                 let check_idx = kind.index() as usize;
@@ -25172,94 +25248,6 @@ mod arena_tests {
         assert!(!b.prealloc(usize::MAX), "a reservation past the address space");
         assert_eq!(b.slots(), 0);
     }
-
-    /// Two entries at once are two distinct, live ones (T280): the same index twice, or one
-    /// past the end, is none.
-    #[test]
-    fn get2_mut_is_none_for_one_entry_twice_or_a_missing_one() {
-        let mut a = SessionArena::with_capacity(2);
-        assert!(a.get2_mut(0, 0).is_none());
-        assert!(a.get2_mut(0, 1).is_none());
-    }
-
-    /// `get_mut_with_owner` works whether the child's slot index is below or above the owner's.
-    #[test]
-    fn get_mut_with_owner_handles_both_index_orders() {
-        use std::os::fd::OwnedFd;
-        let make = |task_idx: u32, role: Option<crate::proxy::H2Role>| {
-            let (x, _y) = std::os::unix::net::UnixStream::pair().expect("pair");
-            let mut sess = crate::proxy::TcpSession::new(OwnedFd::from(x), Default::default(), 0, alcyon_sched::Tick::ETERNITY);
-            sess.h2_role = role.map(Box::new);
-            super::SessionEntry {
-                sess,
-                task: alcyon_sched::TaskRef(task_idx),
-                proxy_idx: 0,
-                backend_idx: 0,
-                srv_backend_idx: 0,
-                target_server_idx: None,
-                cli_raw_fd: -1,
-                srv_raw_fd: None,
-                cli_interest: super::Interest::NONE,
-                srv_interest: super::Interest::NONE,
-                actconn_reclaimed: false,
-                stats_done: false,
-                be_counted: std::cell::Cell::new(u32::MAX),
-                connect_log_due: false,
-                rate_max_due: false,
-                srv_served: 0,
-                bs_id: 0,
-                log_line: None,
-                log_err: false,
-                log_level: super::LogLevel::Info,
-                log_sd: 0,
-                buf_wait: crate::buf_wait::WaitState::default(),
-                parked: false,
-            }
-        };
-        let mut arena = SessionArena::with_capacity(4);
-        let child_role = |oi: u32, ot: u32| {
-            crate::proxy::H2Role::Child(crate::proxy::H2Child {
-                owner: Some((oi, alcyon_sched::TaskRef(ot))),
-                stream: crate::proxy::H2ActiveStream { id: 1, body: Default::default(), chunk_out: false },
-                late_trailers: None,
-                rsp_head: None,
-                reset: false,
-                rst_code: None,
-                finished: false,
-                conn_end: None,
-                owner_tx_pending: false,
-                rst: None,
-                goaway: None,
-                tls: None,
-                quic_ack: None,
-                req_abs: Default::default(),
-                owner_fd: None,
-            })
-        };
-        // Slot 0 = child pointing to owner at slot 1 (a < b), slot 1 = owner.
-        let i0 = arena.alloc(make(10, Some(child_role(1, 20)))).unwrap();
-        let i1 = arena.alloc(make(20, Some(crate::proxy::H2Role::Owner(Default::default())))).unwrap();
-        assert_eq!((i0, i1), (0, 1));
-        {
-            let (c, o) = arena.get_mut_with_owner(0).unwrap();
-            assert_eq!(c.task, alcyon_sched::TaskRef(10));
-            assert_eq!(o.unwrap().task, alcyon_sched::TaskRef(20));
-        }
-        // Slot 2 = child pointing to owner at slot 1 (a > b).
-        let i2 = arena.alloc(make(30, Some(child_role(1, 20)))).unwrap();
-        assert_eq!(i2, 2);
-        {
-            let (c, o) = arena.get_mut_with_owner(2).unwrap();
-            assert_eq!(c.task, alcyon_sched::TaskRef(30));
-            assert_eq!(o.unwrap().task, alcyon_sched::TaskRef(20));
-        }
-        // Slot 3 = child with a stale owner task ref -> returns owner as None.
-        let i3 = arena.alloc(make(40, Some(child_role(1, 999)))).unwrap();
-        assert_eq!(i3, 3);
-        let (c, o) = arena.get_mut_with_owner(3).unwrap();
-        assert_eq!(c.task, alcyon_sched::TaskRef(40));
-        assert!(o.is_none());
-    }
 }
 
 #[cfg(test)]
@@ -26244,13 +26232,14 @@ mod stats_req_headers_tests {
 /// failure's answer is written in its next run; nothing else would wake it: T473).
 #[cold]
 #[inline(never)]
-fn buf_wait_enter(entry: &mut SessionEntry, session_idx: u32) -> bool {
+fn buf_wait_enter(entry: &mut SessionEntry) -> bool {
     let Some(class) = crate::buf_wait::take_want() else { return false };
     let front = entry.buf_wait.take_offered();
     if entry.buf_wait.queued() {
         return false;
     }
-    if crate::buf_wait::enter(entry.task, session_idx, class, front) {
+    // Queued under its task's slot: unique to the stream whichever arena holds it (E3-5).
+    if crate::buf_wait::enter(entry.task, entry.task.0, class, front) {
         entry.buf_wait.enqueued(class);
         // A buffer given back on this thread after the refusal, or moved onto the pool's shelf by
         // another thread before this stream was queued (`shelved` saw no waiter yet, or
@@ -26330,7 +26319,7 @@ mod unpublished_tests {
         let mut e = entry(0);
         e.task = TaskRef(1);
         crate::buf_wait::want(crate::buf_wait::Class::MuxRx);
-        assert!(!buf_wait_enter(&mut e, 0));
+        assert!(!buf_wait_enter(&mut e));
         assert!(e.buf_wait.queued());
         let pending = crate::buf_wait::pending();
         while crate::buf_wait::next_offered().is_some() {}

@@ -676,10 +676,10 @@ fn parked_h2_sessions_fall_back_when_idle_and_go_with_pool_gc() {
         std::mem::size_of::<alcyon_rt::engine::SessionEntry>(),
         std::mem::size_of::<alcyon_rt::proxy::H2Role>()
     );
-    assert!(engine.sessions.parked() <= 1, "{} sessions parked by an idle connection", engine.sessions.parked());
+    assert!(engine.streams.parked() <= 1, "{} sessions parked by an idle connection", engine.streams.parked());
     alcyon_rt::pool_gc::request();
     let _ = engine.run_once();
-    assert_eq!(engine.sessions.parked(), 0, "pool_gc frees the parked sessions");
+    assert_eq!(engine.streams.parked(), 0, "pool_gc frees the parked sessions");
     // The connection still serves.
     h2_get(&mut engine, &mut client, &mut rx, 1 + 2 * N);
     running.store(false, Ordering::Relaxed);

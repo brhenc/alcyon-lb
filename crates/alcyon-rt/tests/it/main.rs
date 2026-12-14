@@ -171,6 +171,7 @@ mod h1_compat_globals;
 mod default_path;
 mod e3_2_tracked_sc;
 mod e3_3_h2child;
+mod e3_5_stream_arena;
 mod early_hint;
 mod entity_fetches;
 mod cli_answer_delivery;
