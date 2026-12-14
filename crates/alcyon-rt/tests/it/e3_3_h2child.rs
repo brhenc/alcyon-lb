@@ -564,3 +564,68 @@ fn h2_parked_child_reuse_clears_rsp_head_and_stream_log() {
     assert!(logs[0].contains("/first"), "log 0: {}", logs[0]);
     assert!(logs[1].contains("/second") && logs[1].contains("Th=0"), "log 1: {}", logs[1]);
 }
+
+/// CLI `shutdown session <owner>` frees the H2 owner while its child stream is still waiting on
+/// a slow backend, exercising `h2_owner_released`'s `proxy_info` copy so the orphaned child's
+/// access log still renders `fc_pp_authority` and `fc_pp_tlv`.
+#[test]
+fn h2_owner_shutdown_preserves_pp2_tlvs_for_orphaned_child() {
+    let gate = Gate::new();
+    let be = TestBackend::start(Arc::clone(&gate));
+    let syslog = SyslogSink::start();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("admin.sock");
+    let fe_addr = common::reserve_addr();
+    let cfg_path = dir.path().join("alcyon.cfg");
+    let cfg = format!(
+        "global\n  nbthread 1\n  stats socket {} mode 600 level admin\n  log 127.0.0.1:{} local0\n\
+         defaults\n  mode http\n  log global\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend fe\n  bind {fe_addr} accept-proxy\n\
+         \x20 log-format \"path=%HU auth=%[fc_pp_authority] tlv=%[fc_pp_tlv(0xe0)] ci=%ci:%cp fi=%fi st=%ST ts=%ts\"\n\
+         \x20 default_backend be\n\
+         backend be\n  server s1 {}\n",
+        sock.display(),
+        syslog.port,
+        be.addr
+    );
+    std::fs::write(&cfg_path, cfg).expect("write cfg");
+    let mut child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon"))
+        .arg("-f")
+        .arg(&cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn alcyon");
+    assert!(common::wait_listening(fe_addr), "alcyon did not listen on {fe_addr}");
+
+    let mut s = TcpStream::connect(fe_addr).expect("connect h2");
+    s.set_nodelay(true).unwrap();
+    let pp2 = make_pp2_v4(
+        [198, 51, 100, 9],
+        55111,
+        [127, 0, 0, 1],
+        fe_addr.port(),
+        &[(0x02, b"orphan.example.com"), (0xe0, b"orp99")],
+    );
+    s.write_all(&pp2).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    s.write_all(CLIENT_PREFACE).unwrap();
+    s.write_all(&frame_bytes(FrameType::Settings, 0, 0, &[])).unwrap();
+    s.write_all(&frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &h2_headers("/slow"))).unwrap();
+    thread::sleep(Duration::from_millis(150));
+
+    // `shutdown sessions backend fe` shuts down the H2 owner session (whose `srv_backend_idx`
+    // is `fe`) while leaving the child stream (dispatched to `be`) alive in `be`, exercising
+    // `h2_owner_released` and its `proxy_info` copy to the orphaned child.
+    let _ = cli_cmd(&sock, "shutdown sessions backend fe");
+
+    let logs = syslog.wait_for_matching(1, Duration::from_secs(3), |l| l.contains("/slow"));
+    gate.open();
+    drop(s);
+    common::stop(&mut child);
+    assert!(!logs.is_empty(), "expected orphaned child access log after owner shutdown");
+    let line = &logs[0];
+    assert!(line.contains("auth=orphan.example.com"), "orphan log missing auth: {line}");
+    assert!(line.contains("tlv=orp99"), "orphan log missing tlv: {line}");
+    assert!(line.contains("ci=198.51.100.9:55111"), "orphan log missing ci: {line}");
+}
