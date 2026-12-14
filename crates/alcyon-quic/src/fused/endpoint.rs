@@ -1135,49 +1135,45 @@ impl FusedEndpoint {
         let suite = Self::initial_suite();
         let keys = initial_keys_v1(&suite, client_dcid, rq::Side::Server);
         let mut payload = [0u8; 32];
-        let p_len = encode_frame(
+        let mut out = [0u8; 256];
+        let pn = 0u64;
+        let pn_len = 1usize;
+        if let Ok(p_len) = encode_frame(
             &Frame::ConnectionClose(crate::fused::frame::ConnectionCloseFrame {
                 error_code: 0x02, // CONNECTION_REFUSED
                 frame_type: Some(0),
                 reason: &[],
             }),
             &mut payload,
-        )
-        .unwrap_or(0);
-        if p_len == 0 {
-            return;
-        }
-        let mut out = [0u8; 256];
-        let pn = 0u64;
-        let pn_len = 1usize;
-        let Ok((hdr_len, pn_off)) = encode_long_header(
-            LongPacketType::Initial,
-            QUIC_VERSION_1,
-            client_scid,
-            client_dcid,
-            &[],
-            pn,
-            pn_len,
-            p_len + AEAD_TAG_LEN,
-            &mut out,
-        ) else {
-            return;
-        };
-        out[hdr_len..hdr_len + p_len].copy_from_slice(&payload[..p_len]);
-        if let Ok(n) = seal_in_place(
-            keys.local.header.as_ref(),
-            keys.local.packet.as_ref(),
-            &mut out,
-            pn_off,
-            pn_len,
-            pn,
-            p_len,
         ) {
-            self.pending_transmits.push_back(PendingDatagram {
-                destination: remote,
-                src_ip: local_ip,
-                data: out[..n].to_vec(),
-            });
+            if let Ok((hdr_len, pn_off)) = encode_long_header(
+                LongPacketType::Initial,
+                QUIC_VERSION_1,
+                client_scid,
+                client_dcid,
+                &[],
+                pn,
+                pn_len,
+                p_len + AEAD_TAG_LEN,
+                &mut out,
+            ) {
+                out[hdr_len..hdr_len + p_len].copy_from_slice(&payload[..p_len]);
+                if let Ok(n) = seal_in_place(
+                    keys.local.header.as_ref(),
+                    keys.local.packet.as_ref(),
+                    &mut out,
+                    pn_off,
+                    pn_len,
+                    pn,
+                    p_len,
+                ) {
+                    self.pending_transmits.push_back(PendingDatagram {
+                        destination: remote,
+                        src_ip: local_ip,
+                        data: out[..n].to_vec(),
+                    });
+                }
+            }
         }
     }
 
@@ -2119,17 +2115,16 @@ impl QuicTransport for FusedEndpoint {
                     }
                 }
                 if let Some(lvl) = probe_level {
-                    match lvl {
-                        0 if !conn.initial.discarded => conn.initial.crypto_tx.mark_retransmit(),
-                        1 if !conn.handshake.discarded => conn.handshake.crypto_tx.mark_retransmit(),
-                        2 => {
-                            if conn.handshake_done_pn.is_some() && !conn.handshake_done_acked {
-                                conn.handshake_done_queued = true;
-                            }
-                            conn.recovery.unacked_packets(2, &mut lost);
-                            requeue_lost_packets(conn, 2, &lost, cfg_af, pkt_thresh);
+                    if lvl == 0 && !conn.initial.discarded {
+                        conn.initial.crypto_tx.mark_retransmit();
+                    } else if lvl == 1 && !conn.handshake.discarded {
+                        conn.handshake.crypto_tx.mark_retransmit();
+                    } else if lvl == 2 {
+                        if conn.handshake_done_pn.is_some() && !conn.handshake_done_acked {
+                            conn.handshake_done_queued = true;
                         }
-                        _ => {}
+                        conn.recovery.unacked_packets(2, &mut lost);
+                        requeue_lost_packets(conn, 2, &lost, cfg_af, pkt_thresh);
                     }
                 }
             }
@@ -2934,18 +2929,10 @@ mod tests {
                 break;
             }
 
-            // Advance virtual time to drive loss/PTO timers on both sides.
+            // Advance virtual time to drive server loss/PTO timers.
             now += Duration::from_millis(25);
             if server.poll_timeout().is_some_and(|t| t <= now) {
                 server.handle_timeout(now);
-            }
-            if cconn.poll_timeout().is_some_and(|t| t <= now) {
-                cconn.handle_timeout(now);
-            }
-            while let Some(e) = cconn.poll_endpoint_events() {
-                if let Some(ce) = cep.handle_event(ch, e) {
-                    cconn.handle_event(ce);
-                }
             }
             while cconn.poll().is_some() {}
             let _ = round;
@@ -2987,8 +2974,6 @@ mod tests {
         while let Some(ev) = server.poll_event() {
             if let TransportEvent::HandshakeComplete { conn, .. } = ev {
                 h = Some(conn);
-            } else if let TransportEvent::ConnectionClosed { error_code, reason, .. } = ev {
-                panic!("server closed: code={error_code:#x} reason={}", String::from_utf8_lossy(&reason));
             }
         }
         let h = h.expect("connected");

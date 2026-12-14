@@ -176,8 +176,10 @@ impl AckTracker {
             return true;
         }
 
-        // Slow path: out-of-order or duplicate packet.
-        for i in 0..self.len {
+        // Slow path: out-of-order or duplicate packet (pn <= self.ranges[self.len - 1].1).
+        let mut i = 0;
+        loop {
+            debug_assert!(i < self.len);
             let (s, e) = self.ranges[i];
             if pn >= s && pn <= e {
                 return false;
@@ -205,8 +207,8 @@ impl AckTracker {
                 self.last_reordered = true;
                 return true;
             }
+            i += 1;
         }
-        false
     }
 
     /// Marks an ack-eliciting packet received and updates `ack_needed` / `ack_deadline`.
@@ -347,9 +349,7 @@ impl SentSpace {
         let mut evicted = self.queue.pop_front()?;
         self.base_pn = self.base_pn.saturating_add(1);
         self.trim_front();
-        if evicted.acked || evicted.declared_lost {
-            return None;
-        }
+        debug_assert!(!evicted.acked && !evicted.declared_lost);
         evicted.declared_lost = true;
         if evicted.in_flight {
             if evicted.ack_eliciting {
@@ -857,18 +857,14 @@ impl RecoveryState {
         let mult = 1u32 << shift;
         let mut earliest_pto: Option<Instant> = None;
         for (level, sp) in self.spaces.iter().enumerate() {
-            if !sp.has_unacked_in_flight() {
+            if !sp.has_unacked_in_flight() || (level == 2 && !handshake_confirmed) {
                 continue;
             }
-            if level == 2 && !handshake_confirmed {
-                continue;
+            if let Some(last_sent) = sp.time_of_last_ack_eliciting {
+                let dur = self.rtt.pto_base(peer_max_ack_delay, level == 2) * mult;
+                let t = last_sent + dur;
+                earliest_pto = Some(earliest_pto.map_or(t, |e| e.min(t)));
             }
-            let Some(last_sent) = sp.time_of_last_ack_eliciting else {
-                continue;
-            };
-            let dur = self.rtt.pto_base(peer_max_ack_delay, level == 2) * mult;
-            let t = last_sent + dur;
-            earliest_pto = Some(earliest_pto.map_or(t, |e| e.min(t)));
         }
         earliest_pto
     }

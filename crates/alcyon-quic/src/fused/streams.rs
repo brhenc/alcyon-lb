@@ -1198,7 +1198,7 @@ impl StreamTable {
                             let avail_len = (r_len as usize).min(st.tx_buf.len().saturating_sub(avail_start));
                             let take = avail_len.min(payload_cap);
                             let fin_now = r_fin && take == avail_len;
-                            if take > 0 || fin_now {
+                            if take > 0 || (fin_now && rem > hdr_base) {
                                 let data = &st.tx_buf[avail_start..avail_start + take];
                                 let frame = Frame::Stream(StreamFrame {
                                     stream_id: id,
@@ -1219,8 +1219,6 @@ impl StreamTable {
                                     if left > 0 || (r_fin && !fin_now) {
                                         st.tx_retransmit.push((r_off + take as u64, left as u32, r_fin));
                                     }
-                                } else {
-                                    st.tx_retransmit.push((r_off, r_len, r_fin));
                                 }
                             } else {
                                 st.tx_retransmit.push((r_off, r_len, r_fin));
@@ -2089,18 +2087,29 @@ mod tests {
         let mut out_small = [0u8; 64];
         let _ = tbl3.encode_frames_tracked(&mut out_small);
         let mut fin_acked = Vec::new();
-        // OOO ACK for [5..10) leaves gap at 0 -> hits `else { break; }` in on_stream_frame_acked.
+        // OOO ACK for [5..10) leaves gap at 0; subsequent in-order ACK for [0..3) advances
+        // tx_acked_off to 3 and hits `else { break; }` on the still-gapped (5, 10) entry (C1).
         tbl3.on_stream_frame_acked(
             SentStreamFrame { stream_id: 0, offset: 5, len: 5, fin: true },
             &mut fin_acked,
         );
-        // Report [0..5) lost -> queued for retransmit; encode into 2-byte and 5-byte buffers
-        // to cover both tiny-buffer requeue branches in encode_frames_tracked.
-        tbl3.on_stream_frame_lost(SentStreamFrame { stream_id: 0, offset: 0, len: 5, fin: false });
-        let mut tiny2 = [0u8; 2];
-        let _ = tbl3.encode_frames_tracked(&mut tiny2);
-        let mut tiny4 = [0u8; 4];
-        let _ = tbl3.encode_frames_tracked(&mut tiny4);
+        tbl3.on_stream_frame_acked(
+            SentStreamFrame { stream_id: 0, offset: 0, len: 3, fin: false },
+            &mut fin_acked,
+        );
+        // Report a lost slice at a large offset (8-byte varint -> hdr_base = 10) and encode into
+        // a 12-byte buffer (payload_cap = 0, take = 0, fin = false) so it requeues onto tx_retransmit (C2).
+        if let Some(st) = tbl3.get_mut(0) {
+            st.tx_retransmit.push((1_073_741_824, 5, false));
+            st.tx_queued = true;
+            tbl3.tx_queue.push_back(0);
+        }
+        let mut tiny12 = [0u8; 12];
+        let _ = tbl3.encode_frames_tracked(&mut tiny12);
+        // Clear synthetic retransmit entry before resetting.
+        if let Some(st) = tbl3.get_mut(0) {
+            st.tx_retransmit.clear();
+        }
 
         // on_control_lost for CTRL_MAX_DATA, CTRL_MAX_STREAMS_UNI, and max_stream_data_id.
         let mut lost_pkt = SentPacket::new(1, std::time::Instant::now(), 100, true, true);
