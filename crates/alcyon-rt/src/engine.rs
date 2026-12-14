@@ -7718,6 +7718,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let mut scheduler = Scheduler::with_capacity(capacity);
         let mut fdtab = FdTab::with_capacity(capacity * 2);
         let mut sessions = SessionArena::with_capacity(capacity);
+        // The buffer wait queues, for as many sessions as the arena is sized for (S6b §3): a
+        // session's stream queued at `tune.buffers.limit` allocates nothing. Short of memory,
+        // they grow on use instead; an h2/h3 stream's slots grow with use (T673).
+        let _ = crate::buf_wait::presize(capacity);
         let applets = AppletArena::with_capacity(capacity);
         // `tune.alcyon.counters per-thread` (T582 Q4): this worker's counter rows, now, not on the
         // request path; short of memory the start fails, naming the size.
@@ -8160,12 +8164,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // T281: every bind is listening before the engine is handed to the caller, so the
         // first bind to accept implies every bind is listening.
         engine.listen_all()?;
-        // The buffer wait queues, for as many tasks as the task arena is sized for, its boot
-        // tasks made (S6b §3; T673: a waiter is queued under its task since E3-5, and the task
-        // arena holds listeners and mux streams beside sessions): a stream queued at
-        // `tune.buffers.limit` allocates nothing while the task arena does not grow. Short of
-        // memory, they grow on use instead.
-        let _ = crate::buf_wait::presize(engine.scheduler.tasks.capacity());
         Ok(engine)
     }
 
@@ -9000,8 +8998,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     #[cold]
     #[inline(never)]
     fn wake_buffer_waiters(&mut self) {
-        // A waiter is queued under its task (E3-5: a session's and a stream's index may be
-        // equal), the task saying which arena its entry is in.
+        // A waiter's task says which arena its entry is in (E3-5: a session's and a stream's
+        // index may be equal; their queue keys are not).
         while let Some((task, _)) = crate::buf_wait::next_offered() {
             let entry = if self.scheduler.is_live(task) {
                 let kind = self.scheduler.tasks.get(task).kind;
@@ -15992,7 +15990,7 @@ impl EngineDispatcher<'_> {
         if crate::buf_wait::wanted() {
             match slots!(self, MUX).get_mut(session_idx) {
                 Some(entry) => {
-                    if buf_wait_enter(entry) {
+                    if buf_wait_enter(entry, crate::buf_wait::key(MUX, session_idx)) {
                         self.wake_queue.push(entry.task);
                     }
                     update_interests(entry, self.fdtab, self.poller);
@@ -16581,7 +16579,7 @@ impl EngineDispatcher<'_> {
         }
         let Some(mut entry) = slots!(self, MUX).free(session_idx) else { return };
         if entry.buf_wait.queued() {
-            crate::buf_wait::leave(entry.task.0);
+            crate::buf_wait::leave(crate::buf_wait::key(MUX, session_idx));
         }
         debug_assert_eq!(MUX, entry.sess.is_h2_child(), "a stream of a connection is in the stream arena, and only one");
         if MUX {
@@ -26229,19 +26227,18 @@ mod stats_req_headers_tests {
 }
 
 /// Puts a stream refused a buffer at `tune.buffers.limit` in its class's wait queue (S6,
-/// [`crate::buf_wait`]); a stream woken for a buffer and refused again goes back to the front.
+/// [`crate::buf_wait`]) under `key`, its arena slot's ([`crate::buf_wait::key`]); a stream woken for a buffer and refused again goes back to the front.
 /// The queue cannot grow: the stream fails, as in S5, and `true` says it must run again (its
 /// failure's answer is written in its next run; nothing else would wake it: T473).
 #[cold]
 #[inline(never)]
-fn buf_wait_enter(entry: &mut SessionEntry) -> bool {
+fn buf_wait_enter(entry: &mut SessionEntry, key: u32) -> bool {
     let Some(class) = crate::buf_wait::take_want() else { return false };
     let front = entry.buf_wait.take_offered();
     if entry.buf_wait.queued() {
         return false;
     }
-    // Queued under its task's slot: unique to the stream whichever arena holds it (E3-5).
-    if crate::buf_wait::enter(entry.task, entry.task.0, class, front) {
+    if crate::buf_wait::enter(entry.task, key, class, front) {
         entry.buf_wait.enqueued(class);
         // A buffer given back on this thread after the refusal, or moved onto the pool's shelf by
         // another thread before this stream was queued (`shelved` saw no waiter yet, or
@@ -26321,7 +26318,7 @@ mod unpublished_tests {
         let mut e = entry(0);
         e.task = TaskRef(1);
         crate::buf_wait::want(crate::buf_wait::Class::MuxRx);
-        assert!(!buf_wait_enter(&mut e));
+        assert!(!buf_wait_enter(&mut e, 0));
         assert!(e.buf_wait.queued());
         let pending = crate::buf_wait::pending();
         while crate::buf_wait::next_offered().is_some() {}

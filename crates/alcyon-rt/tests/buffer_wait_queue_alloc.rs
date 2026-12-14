@@ -68,19 +68,19 @@ fn send(engine: &mut Engine, addr: SocketAddr, req: &[u8]) -> String {
 /// A stream past `tune.buffers.limit` waits in a queue; when the queue cannot grow to take it
 /// (S6, `buf_wait::enter`), that stream fails as in S5, and the next stream is served once the
 /// holders are gone. Since S6b the queues are lists through arrays indexed by the waiter's slot,
-/// reserved at start; since E3-5 the slot is the waiter's task (a session's and a stream's arena
-/// index may be equal), so the room reserved is the task arena's (T673), and a queue past it
-/// grows by doubling, as the task arena does. The engine is presized for three sessions; as many
-/// connections as the queues have room hold a buffer each, the limit, so the next stream's task
-/// is past that room (the listener's task comes first): its entry doubles the queue's array,
-/// refused. The stream's failure answer (500) itself waits for a buffer as any local reply (S6b)
+/// reserved at start for the sessions (T673: keyed by the session's arena index, an h2/h3
+/// stream's apart, not by its task, which the task arena's health checks and listeners push past
+/// the reservation), and a queue past it grows by doubling, as the session arena does. The engine
+/// is presized for three sessions; as many connections as the queues have room hold a buffer
+/// each, the limit, so the next stream's session is past that room: its entry doubles the
+/// queue's array, refused. The stream's failure answer (500) itself waits for a buffer as any local reply (S6b)
 /// and comes once the holders are gone: it used to wait for `timeout client`, nothing waking it
 /// (T473).
 #[test]
 fn a_stream_whose_wait_queue_cannot_grow_fails_as_without_a_buffer() {
     let (mut engine, addr) = engine_sized("global\n  tune.buffers.reserve 0\n", "  http-request return status 200 content-type text/plain string ok\n", 3);
     let room = alcyon_rt::buf_wait::room();
-    assert!(room >= 3, "the queues have room for the task arena's reservation: {room}");
+    assert!(room >= 3, "the queues have room for the sessions reserved: {room}");
     alcyon_rt::buf::set_buffers_limit(room);
     // `room` connections each holding a buffer for a partial head: the limit.
     let mut held: Vec<TcpStream> = (0..room)
