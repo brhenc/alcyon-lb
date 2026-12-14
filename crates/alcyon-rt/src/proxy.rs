@@ -2243,8 +2243,20 @@ impl StreamCore {
     /// How many of `rep`'s bytes may be written to the client now (see
     /// [`TcpSession::rep_window`]).
     #[must_use]
+    #[inline]
     pub fn rep_window(&self, facts: &ConnFacts) -> usize {
+        // Asked about 22 times per H1 request, almost always with nothing in `rep`: no byte
+        // of an empty buffer is in any window, so that case is decided at the caller.
         let data = self.rep.readable();
+        if data.is_empty() {
+            return 0;
+        }
+        self.rep_window_of(data, facts)
+    }
+
+    /// [`Self::rep_window`] of a non-empty `data`, out of line.
+    #[inline(never)]
+    fn rep_window_of(&self, data: &[u8], facts: &ConnFacts) -> usize {
         match &self.strm.txn {
             Some(t) if facts.mode == Mode::Http && t.rsp.holds_trailer(data, facts.bufsize) => 0,
             Some(t) if facts.mode == Mode::Http => t.client_window(data),
@@ -2262,12 +2274,12 @@ impl StreamCore {
     /// `timeout tunnel` for this stream (see [`TcpSession::tunnel_ms`]); `mode` is the
     /// connection's ([`ConnFacts::mode`]).
     #[must_use]
-    pub fn tunnel_ms(&self, mode: Mode) -> Option<u32> {
+    pub fn tunnel_ms(&self, facts: &ConnFacts) -> Option<u32> {
         let set = self.strm.timeouts_set.as_ref().map_or(0, |s| s.ms[alcyon_sample::TimeoutKind::Tunnel as usize]);
         let ms = if set != 0 { set } else { self.be_tunnel_ms };
-        let on = match mode {
+        let on = match facts.mode {
             Mode::Tcp => self.srv_state == ScState::Established,
-            _ => mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| t.rsp == txn::MsgState::Tunnel && t.req == txn::MsgState::Tunnel),
+            _ => facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| t.rsp == txn::MsgState::Tunnel && t.req == txn::MsgState::Tunnel),
         };
         (ms != 0 && on).then_some(ms)
     }
@@ -2275,50 +2287,50 @@ impl StreamCore {
     /// The client's I/O timer of a stream that is not an HTTP/2 connection (see
     /// [`TcpSession::arm_client`]).
     #[inline]
-    pub(crate) fn arm_client(&mut self, local: &mut StreamLocal, mode: Mode, now: Tick) {
+    pub(crate) fn arm_client(&mut self, local: &mut StreamLocal, facts: &ConnFacts, now: Tick) {
         if matches!(self.cli_state, ScState::ShutR | ScState::ShutW) {
-            self.arm_client_half_closed(local, mode, now);
+            self.arm_client_half_closed(local, facts, now);
             return;
         }
         // A stream of an HTTP/2 connection has a timer of its own, as `HAProxy`'s streams
         // have, its connection none while streams are attached (T300).
-        let ms = self.tunnel_ms(mode).unwrap_or(local.timeouts.client);
+        let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.client);
         local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
     }
 
     /// [`Self::arm_client`] for a half-closed client, off the common pass.
     #[cold]
     #[inline(never)]
-    fn arm_client_half_closed(&mut self, local: &mut StreamLocal, mode: Mode, now: Tick) {
+    fn arm_client_half_closed(&mut self, local: &mut StreamLocal, facts: &ConnFacts, now: Tick) {
         if self.cli_state == ScState::ShutR {
             local.cli_exp = Tick::ETERNITY;
             return;
         }
-        let ms = self.tunnel_ms(mode).unwrap_or(local.timeouts.client);
+        let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.client);
         local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
         self.flags.set(sess_flags::CLI_FIN_ARMED);
     }
 
     /// The server's I/O timer, as [`Self::arm_client`]'s (`server_ms`: `timeout server`).
     #[inline]
-    fn arm_server(&mut self, server_ms: u32, mode: Mode, now: Tick) {
+    fn arm_server(&mut self, local: &StreamLocal, facts: &ConnFacts, now: Tick) {
         if matches!(self.srv_state, ScState::ShutR | ScState::ShutW) {
-            self.arm_server_half_closed(server_ms, mode, now);
+            self.arm_server_half_closed(local, facts, now);
             return;
         }
-        let ms = self.tunnel_ms(mode).unwrap_or(server_ms);
+        let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.server);
         self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
     }
 
     /// [`Self::arm_server`] for a half-closed server, off the common pass.
     #[cold]
     #[inline(never)]
-    fn arm_server_half_closed(&mut self, server_ms: u32, mode: Mode, now: Tick) {
+    fn arm_server_half_closed(&mut self, local: &StreamLocal, facts: &ConnFacts, now: Tick) {
         if self.srv_state == ScState::ShutR {
             self.srv_exp = Tick::ETERNITY;
             return;
         }
-        let ms = self.tunnel_ms(mode).unwrap_or(server_ms);
+        let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.server);
         self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
         self.flags.set(sess_flags::SRV_FIN_ARMED);
     }
@@ -2349,8 +2361,8 @@ impl StreamCore {
     }
 
     /// See [`TcpSession::server_connected`].
-    pub fn server_connected(&mut self, local: &mut StreamLocal, mode: Mode, now: Tick) {
-        self.srv_state = if mode == Mode::Http {
+    pub fn server_connected(&mut self, local: &mut StreamLocal, facts: &ConnFacts, now: Tick) {
+        self.srv_state = if facts.mode == Mode::Http {
             ScState::Ready
         } else {
             ScState::Established
@@ -2367,10 +2379,10 @@ impl StreamCore {
             }
         }
         // The server just connected: not half-closed, so no `timeout server-fin` yet.
-        self.arm_server(local.timeouts.server, mode, now);
+        self.arm_server(local, facts, now);
         // A TCP stream is a tunnel from here: the client's timer, armed at accept, restarts.
-        if mode == Mode::Tcp && self.tunnel_ms(mode).is_some() {
-            self.arm_client(local, mode, now);
+        if facts.mode == Mode::Tcp && self.tunnel_ms(facts).is_some() {
+            self.arm_client(local, facts, now);
         }
         // `AN_RES_INSPECT` runs from here, before any of the response has arrived.
         if let Some(r) = self.res_inspect.as_mut() {
@@ -3631,7 +3643,7 @@ impl TcpSession {
             self.arm_h2_connection(now);
             return;
         }
-        self.core.arm_client(&mut self.local, self.facts.mode, now);
+        self.core.arm_client(&mut self.local, &self.facts, now);
     }
 
     /// Arms the client deadline for the pre-request handshake that is about to run:
@@ -3696,7 +3708,7 @@ impl TcpSession {
     /// sides; without it those two go on.
     #[must_use]
     pub fn tunnel_ms(&self) -> Option<u32> {
-        self.core.tunnel_ms(self.facts.mode)
+        self.core.tunnel_ms(&self.facts)
     }
 
     /// The chosen backend's `timeout tunnel` and `timeout queue` apply from here (`stream_set_backend`).
@@ -3764,7 +3776,7 @@ impl TcpSession {
     /// by [`Self::apply_fin_timeouts`], as the client's).
     #[inline]
     fn arm_server(&mut self, now: Tick) {
-        self.core.arm_server(self.local.timeouts.server, self.facts.mode, now);
+        self.core.arm_server(&self.local, &self.facts, now);
     }
 
     /// Attaches a server-side connection that is still connecting.
@@ -3786,7 +3798,7 @@ impl TcpSession {
 
     /// The server connection completed.
     pub fn server_connected(&mut self, now: Tick) {
-        self.core.server_connected(&mut self.local, self.facts.mode, now);
+        self.core.server_connected(&mut self.local, &self.facts, now);
     }
 
     /// Gives the stream a retry budget of `n`, before any connect attempt: a new request,
