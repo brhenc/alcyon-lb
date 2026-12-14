@@ -7078,12 +7078,9 @@ mod tests {
         t.set(0, Some((1, StickKey::Integer(10))));
         t.set(1, Some((2, StickKey::Integer(20))));
         assert!(!t.has_high());
-        if let Some((tbl, key)) = t.get_mut(0) {
-            *tbl = 11;
-            *key = StickKey::Integer(110);
-        } else {
-            panic!("slot 0 must be present");
-        }
+        let (tbl, key) = t.get_mut(0).expect("slot 0 must be present");
+        *tbl = 11;
+        *key = StickKey::Integer(110);
         assert_eq!(t.get(0), Some(&(11, StickKey::Integer(110))));
         t.set(0, None);
         assert!(t.get(0).is_none());
