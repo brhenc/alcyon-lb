@@ -694,6 +694,56 @@ pub struct SampleContext<'a> {
     pub live: Option<&'a dyn LiveReq>,
 }
 
+/// Active-stream binding for an H2/H3 owner connection's PROXY protocol TLV bytes (not a cache:
+/// swapped in on `enter_owner_proxy_tlvs` and returned to the owner on `leave_owner_proxy_tlvs`,
+/// E3-3).
+struct OwnerProxyTlvs(Vec<u8>);
+
+thread_local! {
+    /// Fast-path flag: `true` only while an H2/H3 child stream is running AND its live owner
+    /// connection was accepted with PROXY protocol (`owner.proxy_info.is_some()`, E3-3).
+    static OWNER_PROXY_TLVS_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The live owner connection's PROXY protocol TLV bytes, swapped in for the duration of
+    /// a child stream's run and swapped back on every exit point (E3-3).
+    static OWNER_PROXY_TLVS: std::cell::RefCell<OwnerProxyTlvs> = const { std::cell::RefCell::new(OwnerProxyTlvs(Vec::new())) };
+}
+
+/// Bind an H2/H3 owner connection's PROXY protocol TLV bytes for the duration of a child
+/// stream's run (E3-3). Only called when the owner has `proxy_info.is_some()`.
+#[inline]
+pub fn enter_owner_proxy_tlvs(tlvs: &mut Vec<u8>) {
+    OWNER_PROXY_TLVS.with(|cell| {
+        std::mem::swap(&mut cell.borrow_mut().0, tlvs);
+    });
+    OWNER_PROXY_TLVS_SET.set(true);
+}
+
+/// Return the bound owner PROXY protocol TLV bytes to `tlvs` (or clear if `None`).
+/// Fast-path is a single thread-local bool read (no write when unbound).
+#[inline]
+pub fn leave_owner_proxy_tlvs(tlvs: Option<&mut Vec<u8>>) {
+    if !OWNER_PROXY_TLVS_SET.get() {
+        return;
+    }
+    OWNER_PROXY_TLVS_SET.set(false);
+    OWNER_PROXY_TLVS.with(|cell| {
+        let mut stored = cell.borrow_mut();
+        match tlvs {
+            Some(dst) => std::mem::swap(&mut stored.0, dst),
+            None => stored.0.clear(),
+        }
+    });
+}
+
+/// Run `f` with the bound live H2/H3 owner connection's PROXY protocol TLV bytes, if any (E3-3).
+#[inline]
+pub fn with_owner_proxy_tlvs<R>(f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+    if !OWNER_PROXY_TLVS_SET.get() {
+        return f(None);
+    }
+    OWNER_PROXY_TLVS.with(|cell| f(Some(cell.borrow().0.as_slice())))
+}
+
 impl<'a> SampleContext<'a> {
     /// A context reading `phase` only.
     #[inline]
@@ -746,6 +796,18 @@ impl<'a> SampleContext<'a> {
         match self.live {
             Some(l) => l.proxy_tlvs(),
             None => self.phase.proxy_tlvs,
+        }
+    }
+
+    /// Calls `f` with the connection's PROXY protocol TLV bytes: the stream's own
+    /// [`Self::proxy_tlvs`] first, else the live H2/H3 owner connection's bound TLVs
+    /// ([`with_owner_proxy_tlvs`], E3-3).
+    #[inline]
+    pub fn with_proxy_tlvs<R>(&self, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+        if let Some(tlvs) = self.proxy_tlvs() {
+            f(Some(tlvs))
+        } else {
+            with_owner_proxy_tlvs(f)
         }
     }
 
@@ -2324,7 +2386,7 @@ impl Registry {
         // T331: `smp_fetch_fc_rcvd_proxy`: `CO_FL_RCVD_PROXY`, set once a PROXY header
         // (v1, v1 UNKNOWN, v2 PROXY or LOCAL) has been parsed. `proxy_tlvs` is `Some` exactly
         // then: `apply_proxy_header` stores every parsed header in `proxy_info`.
-        let fc_rcvd_proxy_fetch: FetchFn = |ctx, _args| Some(Sample::Bool(ctx.proxy_tlvs().is_some()));
+        let fc_rcvd_proxy_fetch: FetchFn = |ctx, _args| Some(Sample::Bool(ctx.with_proxy_tlvs(|t| t.is_some())));
         self.register_fetch(FetchDesc {
             name: "fc_rcvd_proxy",
             out_type: SampleType::Bool,
@@ -4943,16 +5005,18 @@ impl Registry {
             name: "fc_pp_unique_id",
             out_type: SampleType::Str,
             func: |ctx, _args| {
-                let mut t = ctx.proxy_tlvs()?;
-                while t.len() >= 3 {
-                    let len = usize::from(u16::from_be_bytes([t[1], t[2]]));
-                    let value = t.get(3..3 + len)?;
-                    if t[0] == 0x05 {
-                        return Some(Sample::Str(String::from_utf8_lossy(value).into_owned()));
+                ctx.with_proxy_tlvs(|tlvs| {
+                    let mut t = tlvs?;
+                    while t.len() >= 3 {
+                        let len = usize::from(u16::from_be_bytes([t[1], t[2]]));
+                        let value = t.get(3..3 + len)?;
+                        if t[0] == 0x05 {
+                            return Some(Sample::Str(String::from_utf8_lossy(value).into_owned()));
+                        }
+                        t = &t[3 + len..];
                     }
-                    t = &t[3 + len..];
-                }
-                None
+                    None
+                })
             },
         });
         // `smp_fetch_fc_pp_authority`: `fc_pp_tlv(PP2_TYPE_AUTHORITY)`, first occurrence only:
@@ -4962,16 +5026,18 @@ impl Registry {
             name: "fc_pp_authority",
             out_type: SampleType::Str,
             func: |ctx, _args| {
-                let mut t = ctx.proxy_tlvs()?;
-                while t.len() >= 3 {
-                    let len = usize::from(u16::from_be_bytes([t[1], t[2]]));
-                    let value = t.get(3..3 + len)?;
-                    if t[0] == alcyon_proto::tlv_types::PP2_TYPE_AUTHORITY {
-                        return Some(Sample::Str(String::from_utf8_lossy(value).into_owned()));
+                ctx.with_proxy_tlvs(|tlvs| {
+                    let mut t = tlvs?;
+                    while t.len() >= 3 {
+                        let len = usize::from(u16::from_be_bytes([t[1], t[2]]));
+                        let value = t.get(3..3 + len)?;
+                        if t[0] == alcyon_proto::tlv_types::PP2_TYPE_AUTHORITY {
+                            return Some(Sample::Str(String::from_utf8_lossy(value).into_owned()));
+                        }
+                        t = &t[3 + len..];
                     }
-                    t = &t[3 + len..];
-                }
-                None
+                    None
+                })
             },
         });
         self.register_fetch(FetchDesc {
@@ -4984,7 +5050,55 @@ impl Registry {
                 } else {
                     target_type_str.parse::<u8>().ok()?
                 };
-                let tlvs_data = ctx.proxy_tlvs()?;
+                ctx.with_proxy_tlvs(|tlvs| {
+                    let tlvs_data = tlvs?;
+                    let mut matches = Vec::new();
+                    let mut idx = 0;
+                    while idx + 3 <= tlvs_data.len() {
+                        let tlv_type = tlvs_data[idx];
+                        let tlv_len = usize::from(u16::from_be_bytes([tlvs_data[idx + 1], tlvs_data[idx + 2]]));
+                        let val_start = idx + 3;
+                        let val_end = val_start + tlv_len;
+                        if val_end > tlvs_data.len() {
+                            break;
+                        }
+                        if tlv_type == target_type {
+                            matches.push(&tlvs_data[val_start..val_end]);
+                        }
+                        idx = val_end;
+                    }
+                    if matches.is_empty() {
+                        return None;
+                    }
+                    if let Some(occ) = args.get(1).and_then(|s| s.parse::<i64>().ok()) {
+                        if occ > 0 {
+                            let uidx = usize::try_from(occ - 1).ok()?;
+                            return matches.get(uidx).map(|s| Sample::Bin((*s).to_vec()));
+                        } else if occ < 0 {
+                            let back = usize::try_from(occ.unsigned_abs()).ok()?;
+                            let uidx = matches.len().checked_sub(back)?;
+                            return matches.get(uidx).map(|s| Sample::Bin((*s).to_vec()));
+                        }
+                    }
+                    matches.first().map(|s| Sample::Bin((*s).to_vec()))
+                })
+            },
+        });
+        self.register_multi_fetch("fc_pp_tlv", |ctx, args| {
+            let Some(target_type_str) = args.first() else {
+                return Vec::new();
+            };
+            let Some(target_type) = (if let Some(hex) = target_type_str.strip_prefix("0x").or_else(|| target_type_str.strip_prefix("0X")) {
+                u8::from_str_radix(hex, 16).ok()
+            } else {
+                target_type_str.parse::<u8>().ok()
+            }) else {
+                return Vec::new();
+            };
+            ctx.with_proxy_tlvs(|tlvs| {
+                let Some(tlvs_data) = tlvs else {
+                    return Vec::new();
+                };
                 let mut matches = Vec::new();
                 let mut idx = 0;
                 while idx + 3 <= tlvs_data.len() {
@@ -5001,67 +5115,23 @@ impl Registry {
                     idx = val_end;
                 }
                 if matches.is_empty() {
-                    return None;
+                    return Vec::new();
                 }
                 if let Some(occ) = args.get(1).and_then(|s| s.parse::<i64>().ok()) {
                     if occ > 0 {
-                        let uidx = usize::try_from(occ - 1).ok()?;
-                        return matches.get(uidx).map(|s| Sample::Bin((*s).to_vec()));
-                    } else if occ < 0 {
-                        let back = usize::try_from(occ.unsigned_abs()).ok()?;
-                        let uidx = matches.len().checked_sub(back)?;
-                        return matches.get(uidx).map(|s| Sample::Bin((*s).to_vec()));
-                    }
-                }
-                matches.first().map(|s| Sample::Bin((*s).to_vec()))
-            },
-        });
-        self.register_multi_fetch("fc_pp_tlv", |ctx, args| {
-            let Some(target_type_str) = args.first() else {
-                return Vec::new();
-            };
-            let Some(target_type) = (if let Some(hex) = target_type_str.strip_prefix("0x").or_else(|| target_type_str.strip_prefix("0X")) {
-                u8::from_str_radix(hex, 16).ok()
-            } else {
-                target_type_str.parse::<u8>().ok()
-            }) else {
-                return Vec::new();
-            };
-            let Some(tlvs_data) = ctx.proxy_tlvs() else {
-                return Vec::new();
-            };
-            let mut matches = Vec::new();
-            let mut idx = 0;
-            while idx + 3 <= tlvs_data.len() {
-                let tlv_type = tlvs_data[idx];
-                let tlv_len = usize::from(u16::from_be_bytes([tlvs_data[idx + 1], tlvs_data[idx + 2]]));
-                let val_start = idx + 3;
-                let val_end = val_start + tlv_len;
-                if val_end > tlvs_data.len() {
-                    break;
-                }
-                if tlv_type == target_type {
-                    matches.push(&tlvs_data[val_start..val_end]);
-                }
-                idx = val_end;
-            }
-            if matches.is_empty() {
-                return Vec::new();
-            }
-            if let Some(occ) = args.get(1).and_then(|s| s.parse::<i64>().ok()) {
-                if occ > 0 {
-                    if let Ok(uidx) = usize::try_from(occ - 1) {
-                        return matches.get(uidx).map(|s| Sample::Bin((*s).to_vec())).into_iter().collect();
-                    }
-                } else if occ < 0 {
-                    if let Ok(back) = usize::try_from(occ.unsigned_abs()) {
-                        if let Some(uidx) = matches.len().checked_sub(back) {
+                        if let Ok(uidx) = usize::try_from(occ - 1) {
                             return matches.get(uidx).map(|s| Sample::Bin((*s).to_vec())).into_iter().collect();
+                        }
+                    } else if occ < 0 {
+                        if let Ok(back) = usize::try_from(occ.unsigned_abs()) {
+                            if let Some(uidx) = matches.len().checked_sub(back) {
+                                return matches.get(uidx).map(|s| Sample::Bin((*s).to_vec())).into_iter().collect();
+                            }
                         }
                     }
                 }
-            }
-            matches.into_iter().map(|m| Sample::Bin(m.to_vec())).collect()
+                matches.into_iter().map(|m| Sample::Bin(m.to_vec())).collect()
+            })
         });
         self.register_fetch(FetchDesc {
             name: "var",
@@ -11847,5 +11917,15 @@ mod map_cov_tests {
             default: MapDefault::None,
         };
         assert_eq!(eval_compiled_map(&cm, Smp::Sint(1)), None);
+    }
+
+    #[test]
+    fn owner_proxy_tlvs_leave_none_clears_buffer() {
+        let mut tlvs = vec![0x02, 0x00, 0x03, b'a', b'b', b'c'];
+        super::enter_owner_proxy_tlvs(&mut tlvs);
+        assert!(tlvs.is_empty());
+        super::with_owner_proxy_tlvs(|got| assert_eq!(got, Some(&[0x02, 0x00, 0x03, b'a', b'b', b'c'][..])));
+        super::leave_owner_proxy_tlvs(None);
+        super::with_owner_proxy_tlvs(|got| assert_eq!(got, None));
     }
 }

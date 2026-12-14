@@ -11794,6 +11794,9 @@ fn conn_vars_enter(sessions: &mut SessionArena, owner: (u32, alcyon_sched::TaskR
     if let Some(o) = sessions.get_mut(owner.0).filter(|o| o.task == owner.1) {
         alcyon_sample::vars::enter_sess(&mut o.sess.strm.vars);
         crate::proxy::enter_owner_sc(&mut o.sess.tracked_sc);
+        if let Some(p) = o.sess.proxy_info.as_deref_mut() {
+            alcyon_sample::enter_owner_proxy_tlvs(&mut p.tlv_data);
+        }
     }
 }
 
@@ -11815,6 +11818,7 @@ fn conn_vars_leave(sessions: &mut SessionArena, owner: (u32, alcyon_sched::TaskR
     if let Some(o) = o {
         alcyon_sample::vars::leave_sess(Some(&mut o.sess.strm.vars));
         crate::proxy::leave_owner_sc(Some(&mut o.sess.tracked_sc));
+        alcyon_sample::leave_owner_proxy_tlvs(o.sess.proxy_info.as_deref_mut().map(|p| &mut p.tlv_data));
     }
 }
 
@@ -12395,18 +12399,41 @@ fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: 
             // `PP2_TYPE_AUTHORITY`: the value of the first authority TLV the client's own
             // PROXY header carried (`conn_get_tlv`) -- its raw bytes, whatever they are, no
             // UTF-8 check -- else the SNI of the client's TLS connection (`ssl_sock_get_sni`);
-            // with neither, no TLV.
-            let value: Option<&[u8]> = sess
-                .proxy_info
-                .as_ref()
-                .and_then(|p| p.as_header().find_tlv(alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_AUTHORITY).and_then(Result::ok))
-                .map(|t| t.value)
-                .or_else(|| crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()).sni.map(str::as_bytes));
-            if let Some(value) = value {
+            // with neither, no TLV. On an H2/H3 child stream whose owner was accepted with
+            // PROXY protocol, read the owner's bound TLVs live (E3-3).
+            let push_auth = |tlv_data: &mut Vec<u8>, value: &[u8]| {
                 let value = &value[..value.len().min(usize::from(u16::MAX))];
                 tlv_data.push(alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_AUTHORITY);
                 tlv_data.extend_from_slice(&u16::try_from(value.len()).unwrap_or(u16::MAX).to_be_bytes());
                 tlv_data.extend_from_slice(value);
+            };
+            if let Some(value) = sess
+                .proxy_info
+                .as_ref()
+                .and_then(|p| p.as_header().find_tlv(alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_AUTHORITY).and_then(Result::ok))
+                .map(|t| t.value)
+            {
+                push_auth(&mut tlv_data, value);
+            } else {
+                let wrote_owner = sess.h2_role.is_some()
+                    && alcyon_sample::with_owner_proxy_tlvs(|tlvs| {
+                        let mut t = tlvs.unwrap_or(&[]);
+                        while t.len() >= 3 {
+                            let len = usize::from(u16::from_be_bytes([t[1], t[2]]));
+                            let Some(val) = t.get(3..3 + len) else { break };
+                            if t[0] == alcyon_proto::proxy_protocol::tlv_types::PP2_TYPE_AUTHORITY {
+                                push_auth(&mut tlv_data, val);
+                                return true;
+                            }
+                            t = &t[3 + len..];
+                        }
+                        false
+                    });
+                if !wrote_owner {
+                    if let Some(sni) = crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()).sni {
+                        push_auth(&mut tlv_data, sni.as_bytes());
+                    }
+                }
             }
         }
         if opts & alcyon_config::ast::server::PPV2_UNIQUE_ID != 0 {
@@ -15857,6 +15884,11 @@ impl EngineDispatcher<'_> {
             alcyon_sample::vars::with_stream_scope(&mut owner.sess.strm.vars, alcyon_sample::VarScope::Sess, |conn| {
                 c.sess.strm.vars.copy_scope_from(conn, alcyon_sample::VarScope::Sess);
             });
+            // Preserve the connection's PROXY header for orphaned streams so their access logs
+            // still render `fc_pp_authority` / `fc_pp_tlv` / `fc_rcvd_proxy` (E3-3).
+            if owner.sess.proxy_info.is_some() {
+                c.sess.proxy_info.clone_from(&owner.sess.proxy_info);
+            }
             // (Its owner's pass has usually told it the connection is closed already.)
             if c.sess.cli_state != ScState::Error {
                 c.sess.cli_state = ScState::Closed;
@@ -16479,6 +16511,7 @@ impl EngineDispatcher<'_> {
             let mut owner = entry.sess.h2_child().and_then(|c| c.owner).and_then(|(idx, task)| self.sessions.get_mut(idx).filter(|o| o.task == task));
             alcyon_sample::vars::leave_sess(owner.as_deref_mut().map(|o| &mut o.sess.strm.vars));
             crate::proxy::leave_owner_sc(owner.as_deref_mut().map(|o| &mut o.sess.tracked_sc));
+            alcyon_sample::leave_owner_proxy_tlvs(owner.as_deref_mut().and_then(|o| o.sess.proxy_info.as_deref_mut()).map(|p| &mut p.tlv_data));
             let env = ReleaseEnv { proxies: &mut *self.proxies, fdtab: &mut *self.fdtab, poller: &mut *self.poller, idle_pool: &mut *self.idle_backend_pool, wake_now: &mut self.wake_now };
             Self::h2_child_released(env, &mut entry, owner, now, false);
         } else {
@@ -16517,6 +16550,7 @@ impl EngineDispatcher<'_> {
         stream_vars_leave(Some(&mut e.sess));
         alcyon_sample::vars::leave_sess(Some(&mut o.sess.strm.vars));
         crate::proxy::leave_owner_sc(Some(&mut o.sess.tracked_sc));
+        alcyon_sample::leave_owner_proxy_tlvs(o.sess.proxy_info.as_deref_mut().map(|p| &mut p.tlv_data));
         let env = ReleaseEnv { proxies: &mut *self.proxies, fdtab: &mut *self.fdtab, poller: &mut *self.poller, idle_pool: &mut *self.idle_backend_pool, wake_now: &mut self.wake_now };
         Self::h2_child_released(env, e, Some(&mut *o), now, true);
         e.sess.close_notify_both();
@@ -16608,6 +16642,7 @@ impl EngineDispatcher<'_> {
         let mut owner = owner.and_then(|(i, t)| self.sessions.get_mut(i).filter(|o| o.task == t));
         alcyon_sample::vars::leave_sess(owner.as_deref_mut().map(|o| &mut o.sess.strm.vars));
         crate::proxy::leave_owner_sc(owner.as_deref_mut().map(|o| &mut o.sess.tracked_sc));
+        alcyon_sample::leave_owner_proxy_tlvs(owner.as_deref_mut().and_then(|o| o.sess.proxy_info.as_deref_mut()).map(|p| &mut p.tlv_data));
         stream_vars_leave(None);
         CURRENT_TIMEOUTS.set(None);
         PENDING_NICE.set(None);
@@ -17335,7 +17370,7 @@ impl EngineDispatcher<'_> {
             }
             // What an HTTP/2 or HTTP/3 client's HEADERS are written from.
             if let Some(c) = entry.sess.h2_child_mut() {
-                c.rsp_head = index;
+                c.set_rsp_head(index);
             }
             set_rsp(entry);
             return;

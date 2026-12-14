@@ -643,6 +643,44 @@ pub enum ConnEnd {
     SilentDrop(bool, u8),
 }
 
+/// Newtype wrapper around `Box<RspHead>` so [`alcyon_alloc::Poolable`] can be implemented
+/// locally for [`RSP_HEAD_POOL`] (E3-3).
+#[derive(Debug)]
+pub struct PooledRspHead(pub Box<alcyon_proto::response_head::RspHead>);
+
+impl std::ops::Deref for PooledRspHead {
+    type Target = alcyon_proto::response_head::RspHead;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PooledRspHead {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+alcyon_alloc::declare_pool!(
+    /// `show pools` `rsp_head`: pooled [`alcyon_proto::response_head::RspHead`] boxes for
+    /// H2/H3 child streams (E3-3).
+    pub static RSP_HEAD_POOL: Pool<PooledRspHead> = alcyon_alloc::PoolSpec::new("rsp_head");
+);
+
+impl alcyon_alloc::Poolable for PooledRspHead {
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<alcyon_proto::response_head::RspHead>()
+    }
+
+    fn reset(&mut self, _wipe: bool) {}
+
+    fn try_new() -> Option<Self> {
+        None
+    }
+}
+
 /// The child's side: the stream it serves and its owner.
 #[allow(clippy::struct_excessive_bools)]
 pub struct H2Child {
@@ -656,8 +694,8 @@ pub struct H2Child {
     /// The response head as [`alcyon_proto::response_head::check_response_head`] indexed it,
     /// kept up to date through the edits the engine made since, its names in lower case:
     /// what the client's HEADERS are written from (E2). `None`: the head is read again.
-    /// Here and not in the transaction: the session entry stays small.
-    pub rsp_head: Option<alcyon_proto::response_head::RspHead>,
+    /// Pooled out-of-line behind [`RSP_HEAD_POOL`] so [`H2Role`] stays small (E3-3).
+    pub rsp_head: Option<alcyon_alloc::PoolBox<PooledRspHead>>,
     /// The client (or the mux) reset the stream.
     pub reset: bool,
     /// The 32-bit H2 error code of the `RST_STREAM` that reset the stream (`fs.rst_code`):
@@ -698,6 +736,24 @@ impl H2Child {
     fn end_conn(&mut self, how: ConnEnd) {
         if !matches!(self.conn_end, Some(ConnEnd::Abort | ConnEnd::SilentDrop(..))) {
             self.conn_end = Some(how);
+        }
+    }
+
+    /// Store `head` in the pooled [`RSP_HEAD_POOL`] slot, reusing an existing box in place
+    /// when present and returning any box to the pool on `None` (E3-3).
+    pub fn set_rsp_head(&mut self, head: Option<alcyon_proto::response_head::RspHead>) {
+        match head {
+            Some(ix) => {
+                if let Some(b) = self.rsp_head.as_deref_mut() {
+                    *b.0 = ix;
+                } else if let Some(mut b) = RSP_HEAD_POOL.take_with(|| Some(PooledRspHead(Box::new(ix)))) {
+                    *b.0 = ix;
+                    self.rsp_head = Some(b);
+                }
+            }
+            None => {
+                self.rsp_head = None;
+            }
         }
     }
 }
@@ -982,6 +1038,7 @@ pub fn register_pools() {
     SCRAPE_BOXES.register();
     PENDCONN.register();
     TRACKED_SC_POOL.register();
+    RSP_HEAD_POOL.register();
 }
 
 /// The request's method or URI as the session keeps it between requests (T436): one `String`
@@ -2258,7 +2315,9 @@ impl TcpSession {
         c.http_request_ms = owner.http_request_ms;
         c.keep_alive_ms = owner.keep_alive_ms;
         c.accept_proxy = owner.accept_proxy;
-        c.proxy_info.clone_from(&owner.proxy_info);
+        // (The connection's `proxy_info` is not cloned: each run of the stream binds the
+        // owner's PROXY TLVs via `alcyon_sample::enter_owner_proxy_tlvs`, E3-3. If the owner
+        // closes first, `h2_owner_released` copies `proxy_info` so orphan logs still render.)
         c.server_addr = owner.server_addr;
         c.fc_src = owner.fc_src;
         c.fc_dst = owner.fc_dst;
@@ -2323,9 +2382,9 @@ impl TcpSession {
         c.inspect_exp = std::mem::replace(&mut owner.inspect_exp, Tick::ETERNITY);
         // (The connection's `sess.` variables are not copied: each run of the stream binds
         // the connection's store, `engine::conn_vars_enter`, E3-1.)
-        // The log the connection started for its next stream; a session that served a
-        // stream before keeps its request line's memory.
-        c.strm.log.clone_from(&owner.strm.log);
+        // The log the connection started for its next stream: copy only the connection-level
+        // timing/counter fields and reset per-stream fields in place (E3-3).
+        c.strm.log.init_from_conn(&owner.strm.log);
         // (The connection's `tracked_sc` is not copied: each run of the stream binds the
         // connection's slots via `enter_owner_sc`, E3-2; the child holds only its own
         // stream-level `track-sc*` slots.)
@@ -2478,7 +2537,7 @@ impl TcpSession {
             http_hardening: _,
             drop_req_trailers,
             bc_flags,
-            proxy_info: _,
+            proxy_info,
             server_addr: _,
             send_proxy_header,
             created_at: _,
@@ -2497,8 +2556,9 @@ impl TcpSession {
             maxrewrite: _,
             h2_ctx: _,
             h2_idle_start,
-            // Its fields are the next stream's, set when it starts (`h2_child_init`).
-            h2_role: _,
+            // Pooled boxes on the child role are returned immediately on park (E3-3); the
+            // remaining fields are overwritten when the next stream starts (`h2_child_init`).
+            h2_role,
             h2_flood_config: _,
             h1_glitches,
             h1_fe_glitches_threshold: _,
@@ -2565,6 +2625,11 @@ impl TcpSession {
         stick_stores.clear();
         *timeouts_set = None;
         tracked_sc.clear();
+        *proxy_info = None;
+        if let Some(H2Role::Child(ch)) = h2_role.as_deref_mut() {
+            ch.late_trailers = None;
+            ch.rsp_head = None;
+        }
         *h2_idle_start = Tick::ETERNITY;
     }
 
@@ -2591,6 +2656,11 @@ impl TcpSession {
             sp.request_line.reset();
             sp.req_headers = child.req_headers.take();
             // Nothing reads the stream's role once it is over: its entry is being freed.
+            // Return pooled boxes before stashing the spare role on the owner (E3-3).
+            if let Some(H2Role::Child(ch)) = child.h2_role.as_deref_mut() {
+                ch.late_trailers = None;
+                ch.rsp_head = None;
+            }
             sp.role = child.h2_role.take();
         }
         self.is_first_req = false;
@@ -7092,5 +7162,75 @@ mod tests {
         assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50))));
         t.set(5, None);
         assert!(t.get(5).is_none());
+    }
+
+    /// E3-3 covercheck: `PooledRspHead::deref_mut` / `try_new`, `H2Child::set_rsp_head`
+    /// overwriting an existing pooled head in place, and `h2_child_done(..., keep=false)`
+    /// clearing `rsp_head` and `late_trailers` before stashing `sp.role`.
+    #[test]
+    fn rsp_head_pool_helpers_and_h2_child_done_clear_spare_role() {
+        use alcyon_alloc::Poolable;
+        use alcyon_proto::response_head::{check_response_head, ResponseHead};
+
+        assert!(super::PooledRspHead::try_new().is_none());
+
+        let extract_index = |raw: &[u8]| match check_response_head(raw, false) {
+            ResponseHead::Valid { index, .. } => index,
+            ResponseHead::Invalid => None,
+        };
+        let h200 = extract_index(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n").expect("valid 200");
+        let h201 = extract_index(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n").expect("valid 201");
+        assert!(extract_index(b"NOT_HTTP\r\n\r\n").is_none());
+
+        let mut owner = super::TcpSession::new_with_mode(
+            super::ClientSide::H2Child,
+            super::Mode::Http,
+            Vec::new(),
+            Vec::new(),
+            super::Timeouts::default(),
+            0,
+            alcyon_sched::Tick::ETERNITY,
+        );
+        owner.h2_ctx = Some(Box::new(alcyon_proto::mux_h2::H2MuxContext::new(alcyon_proto::ConnId(1), true)));
+        owner.h2_role = Some(Box::new(super::H2Role::Owner(super::H2Owner::default())));
+        let mut child = super::TcpSession::new_with_mode(
+            super::ClientSide::H2Child,
+            super::Mode::Http,
+            Vec::new(),
+            Vec::new(),
+            super::Timeouts::default(),
+            0,
+            alcyon_sched::Tick::ETERNITY,
+        );
+        child.h2_role = Some(Box::new(super::H2Role::Child(super::H2Child {
+            owner: None,
+            stream: super::H2ActiveStream { id: 1, body: Default::default(), chunk_out: false },
+            late_trailers: None,
+            rsp_head: None,
+            reset: false,
+            rst_code: None,
+            finished: false,
+            conn_end: None,
+            owner_tx_pending: false,
+            rst: None,
+            goaway: None,
+            tls: None,
+            quic_ack: None,
+            req_abs: super::ReqText::default(),
+            owner_fd: None,
+        })));
+        let ch = child.h2_child_mut().expect("child role");
+        ch.set_rsp_head(Some(h200));
+        assert_eq!(ch.rsp_head.as_deref().map(|h| h.status), Some(200));
+        // Overwrite existing pooled RspHead in place + exercise PooledRspHead::deref_mut.
+        ch.set_rsp_head(Some(h201));
+        assert_eq!(ch.rsp_head.as_deref().map(|h| h.status), Some(201));
+        ch.rsp_head.as_deref_mut().expect("rsp_head present").status = 204;
+        assert_eq!(ch.rsp_head.as_deref().map(|h| h.status), Some(204));
+
+        // `h2_child_done` with `keep = false` stashes `sp.role` after clearing `rsp_head`.
+        owner.h2_child_done(&mut child, None, false);
+        let spare = owner.h2_owner().and_then(|o| o.spare.role.as_deref()).expect("spare role stashed");
+        assert!(matches!(spare, super::H2Role::Child(sp_ch) if sp_ch.rsp_head.is_none() && sp_ch.late_trailers.is_none()));
     }
 }

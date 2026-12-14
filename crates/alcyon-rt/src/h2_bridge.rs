@@ -603,7 +603,7 @@ fn queued_hint(txn: &HttpTxn, data: &[u8]) -> Option<(usize, usize)> {
 
 /// [`forward_response`] for any mux the bridge drives (T509), the DATA staged in `scratch`.
 #[allow(clippy::too_many_arguments)]
-pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, scratch: &mut Vec<u8>, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_proto::response_head::RspHead>) -> bool {
+pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, scratch: &mut Vec<u8>, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_alloc::PoolBox<crate::proxy::PooledRspHead>>) -> bool {
     let id = u64::from(stream_id);
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
@@ -706,7 +706,7 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
 /// The response of a stream, as HEADERS then DATA frames, as much as the client's
 /// flow-control windows take. `srv_gone`: the server side has ended. `true` when the
 /// response was cut short by the server and the stream reset for it (`SD`).
-pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_proto::response_head::RspHead>) -> bool {
+pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_alloc::PoolBox<crate::proxy::PooledRspHead>>) -> bool {
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
     }
