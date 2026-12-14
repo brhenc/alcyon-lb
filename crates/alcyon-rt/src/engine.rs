@@ -5746,15 +5746,24 @@ fn emit_http_req_do_log(
 }
 
 /// The `http-after-response` `do-log` of a reply the proxy builds: sent where the rule runs
-/// (`do_log_action`), from the session as it is, at `level`.
+/// (`do_log_action`), from the session as it is, at `level`. The stream's parts and its
+/// connection ([`LiveStream`]) carry it: the owner's, for a stream of a multiplexed connection.
 #[cold]
 #[inline(never)]
-fn emit_after_res_do_log(sess: &TcpSession, proxies: &crate::table::Table, fe_idx: usize, be_idx: usize, level: i8, emit: LogEmit<'_>) {
+fn emit_after_res_do_log(
+    live: &LiveStream<'_>,
+    child: Option<&crate::proxy::H2Child>,
+    proxies: &crate::table::Table,
+    fe_idx: usize,
+    be_idx: usize,
+    level: i8,
+    emit: LogEmit<'_>,
+) {
     let kind = alcyon_config::ast::logging::LogProfileStepKind::HttpAfterRes;
     let (fe, be) = (&proxies[fe_idx], &proxies[be_idx]);
-    let (view, stick) = (ProxiesView(proxies), StickView::new(proxies, &sess.tracked_sc));
+    let (view, stick) = (ProxiesView(proxies), StickView::new(proxies, &live.parts.core.tracked_sc));
     let st = CURRENT_RES_STATUS.get();
-    let mut phase = alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(kind.og_name()), ..stream_sample_ctx(sess, fe, be, &view, &stick, None) };
+    let mut phase = alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(kind.og_name()), ..stream_sample_ctx_of(live.parts.core, live.parts.facts, live.parts.local, child, &live.cc, fe, be, &view, &stick, None) };
     if st > 0 {
         phase.res_status = Some(st);
     }
@@ -5763,11 +5772,11 @@ fn emit_after_res_do_log(sess: &TcpSession, proxies: &crate::table::Table, fe_id
         facts.res_in = 0;
     }
     let sc = SampleContext { phase: &phase, live: None };
-    let mut data = session_log_data(sess, fe, be, emit.pid);
+    let mut data = session_log_data_of(live.parts.core, live.parts.facts, live.parts.local, &live.cc, fe, be, emit.pid);
     if st > 0 {
         data.status = i64::from(st);
     }
-    data.term_state = sess_term_state(&sess.core, sess.conn_ref());
+    data.term_state = sess_term_state(live.parts.core, live.cc.conn);
     data.bytes_in = 0;
     data.bytes_out = 0;
     emit_step_log_with(fe, emit, kind, stream_log_level(level, fe, false), &data, &sc);
@@ -11878,15 +11887,20 @@ fn res_sample_may_change(expr: &Expr, rep: &[u8]) -> bool {
 /// rejects, or all have run; a condition on response data that may still grow and does
 /// not hold yet makes them wait, until the server closes, the buffer fills, or
 /// `tcp-response inspect-delay` runs out, when they decide on what is there.
-fn eval_tcp_res_content_rules(
+fn eval_tcp_res_content_rules<S: StreamSlot>(
     proxy: &Proxy,
     fe_idx: usize,
     proxies: &crate::table::Table,
     registry: &Registry,
-    sess: &mut TcpSession,
+    s: &mut S,
     now: Tick,
     step_emit: Option<&LogEmit<'_>>,
 ) -> ContentEvalResult {
+    // The response data lives on the stream, but the inspect timer, the tracked counters and the
+    // connection facts (`sess_addr`, `cli_xprt`, ...) are connection-only: a `tcp-response` rule
+    // runs on a session entry, never on a mux stream.
+    let entry = s.as_session_entry_mut().expect("tcp-response content rules need the connection");
+    let sess = &mut entry.sess;
     let server_closed = matches!(sess.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
     let res_exp = sess.res_inspect.as_ref().map_or(Tick::ETERNITY, |r| r.exp);
     let expired = !res_exp.is_set() || res_exp.is_expired(now);
@@ -12301,9 +12315,12 @@ fn apply_fin_timeouts(entry: &mut SessionEntry, proxies: &crate::table::Table, n
 /// The first pass runs in the pass that detects the server connect (`back_establish` in
 /// src/stream.c starts the `AN_RES_INSPECT` analyser before any of the response has
 /// arrived); the following ones run when the server's data or close wakes the stream.
-fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick, step_emit: Option<&LogEmit<'_>>) {
+fn res_inspect_pass<S: StreamSlot>(s: &mut S, proxies: &crate::table::Table, now: Tick, step_emit: Option<&LogEmit<'_>>) {
+    // The `tcp-response` pass only reads and writes the session entry's route and connection;
+    // it is never run for a mux stream.
+    let entry = s.as_session_entry_mut().expect("tcp-response pass needs the connection");
     let be_idx = entry.route.backend_idx;
-    let res = eval_tcp_res_content_rules(&proxies[be_idx], entry.route.proxy_idx, proxies, sample_registry(), &mut entry.sess, now, step_emit);
+    let res = eval_tcp_res_content_rules(&proxies[be_idx], entry.route.proxy_idx, proxies, sample_registry(), entry, now, step_emit);
     if res != ContentEvalResult::Waiting {
         entry.sess.res_inspect.reset(&crate::proxy::RES_INSPECT_POOL);
     }
@@ -17306,8 +17323,8 @@ impl EngineDispatcher<'_> {
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    fn apply_http_response_rules_in(
-        entry: &mut SessionEntry,
+    fn apply_http_response_rules_in<S: StreamSlot>(
+        s: &mut S,
         proxies: &crate::table::Table,
         now: Tick,
         lowered: &mut bool,
@@ -17316,6 +17333,9 @@ impl EngineDispatcher<'_> {
         fc: Option<crate::proxy::ConnView<'_>>,
         has_observe: bool,
     ) {
+        // The response rules read and write the session entry's connection and route; they are
+        // never run for a mux stream.
+        let entry = s.as_session_entry_mut().expect("http-response rules need the connection");
         let threshold = entry.sess.facts.bufsize.saturating_sub(entry.sess.facts.maxrewrite);
         // Empty lines ahead of a status line are skipped (`H1_MSG_RPBEFORE`), so that the
         // end of the head is not looked for in them (T275).
@@ -25340,7 +25360,7 @@ fn after_res_on_reply<'r>(
         let mut log = || {
             if let Some(emit) = emit {
                 let level = if res_uses_log_level { RES_LOG_LEVEL.get() } else { log_level };
-                emit_after_res_do_log(s, proxies, fe_idx, be_idx, level, *emit);
+                emit_after_res_do_log(&s.live(), s.h2_child(), proxies, fe_idx, be_idx, level, *emit);
             }
         };
         // The slots the connection tracks, for the `sc-*` rules: a borrow of the field, so the
