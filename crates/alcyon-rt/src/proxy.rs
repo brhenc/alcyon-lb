@@ -1892,6 +1892,47 @@ pub struct ConnRef<'a> {
     pub created_at: u64,
 }
 
+/// Builds a [`ConnRef`] from a `TcpSession`'s connection-only fields, borrowing each field
+/// separately so the caller can hold `&mut $s.core` at the same time.
+macro_rules! conn_ref_of {
+    ($s:expr) => {
+        ConnRef {
+            mode: $s.mode,
+            parser_kind: $s.parser_kind,
+            client_proto: $s.client_proto,
+            accept_proxy: $s.accept_proxy,
+            cli_xprt: &$s.cli_xprt,
+            cli_fd: $s.cli.fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
+            so_name: $s.so_name.as_deref(),
+            so_id: $s.so_id,
+            fc_src: $s.fc_src,
+            fc_dst: $s.fc_dst,
+            client_addr: $s.client_addr,
+            server_addr: $s.server_addr,
+            proxy_info: $s.proxy_info.as_deref(),
+            sess_addr: $s.sess_addr.as_deref(),
+            timeouts: $s.timeouts,
+            http_request_ms: $s.http_request_ms,
+            keep_alive_ms: $s.keep_alive_ms,
+            bufsize: $s.bufsize,
+            maxrewrite: $s.maxrewrite,
+            accept_unsafe_request: $s.accept_unsafe_request,
+            http_hardening: $s.http_hardening,
+            use_proxy_header: $s.use_proxy_header,
+            is_first_req: $s.is_first_req,
+            req_index: $s.req_index,
+            bytes_in: $s.bytes_in,
+            bytes_out: $s.bytes_out,
+            stick_acct_in: $s.stick_acct_in,
+            stick_out_pending: $s.stick_out_pending,
+            glitches_credited: $s.glitches_credited,
+            h1_glitches: $s.h1_glitches,
+            h1_fe_glitches_threshold: $s.h1_fe_glitches_threshold,
+            created_at: $s.created_at,
+        }
+    };
+}
+
 impl StreamCore {
     pub(crate) fn fail_request(&mut self, status: u16, is_h2_child: bool) {
         self.strm.log.term = Some(*b"PR");
@@ -2077,123 +2118,24 @@ impl Drop for TcpSession {
 impl TcpSession {
     /// Read-only view of this session's connection-only fields (zero copy, zero allocation).
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn conn_ref(&self) -> ConnRef<'_> {
-        ConnRef {
-            mode: self.mode,
-            parser_kind: self.parser_kind,
-            client_proto: self.client_proto,
-            accept_proxy: self.accept_proxy,
-            cli_xprt: &self.cli_xprt,
-            cli_fd: self.cli.fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
-            so_name: self.so_name.as_deref(),
-            so_id: self.so_id,
-            fc_src: self.fc_src,
-            fc_dst: self.fc_dst,
-            client_addr: self.client_addr,
-            server_addr: self.server_addr,
-            proxy_info: self.proxy_info.as_deref(),
-            sess_addr: self.sess_addr.as_deref(),
-            timeouts: self.timeouts,
-            http_request_ms: self.http_request_ms,
-            keep_alive_ms: self.keep_alive_ms,
-            bufsize: self.bufsize,
-            maxrewrite: self.maxrewrite,
-            accept_unsafe_request: self.accept_unsafe_request,
-            http_hardening: self.http_hardening,
-            use_proxy_header: self.use_proxy_header,
-            is_first_req: self.is_first_req,
-            req_index: self.req_index,
-            bytes_in: self.bytes_in,
-            bytes_out: self.bytes_out,
-            stick_acct_in: self.stick_acct_in,
-            stick_out_pending: self.stick_out_pending,
-            glitches_credited: self.glitches_credited,
-            h1_glitches: self.h1_glitches,
-            h1_fe_glitches_threshold: self.h1_fe_glitches_threshold,
-            created_at: self.created_at,
-        }
+        conn_ref_of!(self)
     }
 
     /// Split into `(&mut StreamCore, ConnRef<'_>)` with disjoint field borrows (zero copy,
     /// zero allocation).
-    #[inline]
+    #[inline(always)]
     pub fn split_core_conn(&mut self) -> (&mut StreamCore, ConnRef<'_>) {
-        let conn = ConnRef {
-            mode: self.mode,
-            parser_kind: self.parser_kind,
-            client_proto: self.client_proto,
-            accept_proxy: self.accept_proxy,
-            cli_xprt: &self.cli_xprt,
-            cli_fd: self.cli.fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
-            so_name: self.so_name.as_deref(),
-            so_id: self.so_id,
-            fc_src: self.fc_src,
-            fc_dst: self.fc_dst,
-            client_addr: self.client_addr,
-            server_addr: self.server_addr,
-            proxy_info: self.proxy_info.as_deref(),
-            sess_addr: self.sess_addr.as_deref(),
-            timeouts: self.timeouts,
-            http_request_ms: self.http_request_ms,
-            keep_alive_ms: self.keep_alive_ms,
-            bufsize: self.bufsize,
-            maxrewrite: self.maxrewrite,
-            accept_unsafe_request: self.accept_unsafe_request,
-            http_hardening: self.http_hardening,
-            use_proxy_header: self.use_proxy_header,
-            is_first_req: self.is_first_req,
-            req_index: self.req_index,
-            bytes_in: self.bytes_in,
-            bytes_out: self.bytes_out,
-            stick_acct_in: self.stick_acct_in,
-            stick_out_pending: self.stick_out_pending,
-            glitches_credited: self.glitches_credited,
-            h1_glitches: self.h1_glitches,
-            h1_fe_glitches_threshold: self.h1_fe_glitches_threshold,
-            created_at: self.created_at,
-        };
+        let conn = conn_ref_of!(self);
         (&mut self.core, conn)
     }
 
     /// Split into `(&mut StreamCore, ConnRef<'_>, Option<&mut H2Child>)` with disjoint field
     /// borrows (zero copy, zero allocation).
-    #[inline]
+    #[inline(always)]
     pub fn split_core_conn_h2(&mut self) -> (&mut StreamCore, ConnRef<'_>, Option<&mut H2Child>) {
-        let conn = ConnRef {
-            mode: self.mode,
-            parser_kind: self.parser_kind,
-            client_proto: self.client_proto,
-            accept_proxy: self.accept_proxy,
-            cli_xprt: &self.cli_xprt,
-            cli_fd: self.cli.fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
-            so_name: self.so_name.as_deref(),
-            so_id: self.so_id,
-            fc_src: self.fc_src,
-            fc_dst: self.fc_dst,
-            client_addr: self.client_addr,
-            server_addr: self.server_addr,
-            proxy_info: self.proxy_info.as_deref(),
-            sess_addr: self.sess_addr.as_deref(),
-            timeouts: self.timeouts,
-            http_request_ms: self.http_request_ms,
-            keep_alive_ms: self.keep_alive_ms,
-            bufsize: self.bufsize,
-            maxrewrite: self.maxrewrite,
-            accept_unsafe_request: self.accept_unsafe_request,
-            http_hardening: self.http_hardening,
-            use_proxy_header: self.use_proxy_header,
-            is_first_req: self.is_first_req,
-            req_index: self.req_index,
-            bytes_in: self.bytes_in,
-            bytes_out: self.bytes_out,
-            stick_acct_in: self.stick_acct_in,
-            stick_out_pending: self.stick_out_pending,
-            glitches_credited: self.glitches_credited,
-            h1_glitches: self.h1_glitches,
-            h1_fe_glitches_threshold: self.h1_fe_glitches_threshold,
-            created_at: self.created_at,
-        };
+        let conn = conn_ref_of!(self);
         let h2_child = match self.h2_role.as_deref_mut() {
             Some(H2Role::Child(c)) => Some(c),
             _ => None,
