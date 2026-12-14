@@ -116,3 +116,17 @@ fn h2_role_stays_small() {
         "H2Role grew to {n} bytes (bound 280): one is boxed per H2/H3 stream, move large fields behind a pool box"
     );
 }
+
+/// E3-4 factored per-request state out of `TcpSession` into an inline `StreamCore`
+/// (shared between H1 `TcpSession` and E3-5's `MuxStream`).
+/// Measured at 1040 bytes (`Stream` 568 B + 3×`Buf` 144 B + `req_uri`/`req_method` 64 B +
+/// `target_addr`/`bc_src` 64 B + `req_headers`/`send_proxy_header` 48 B + scalars/ptrs 152 B),
+/// with nothing boxed on the H1 path so `TcpSession` stays at 1416 bytes.
+#[test]
+fn stream_core_stays_small() {
+    let n = size_of::<alcyon_rt::proxy::StreamCore>();
+    assert!(
+        n <= 1040,
+        "StreamCore grew to {n} bytes (bound 1040): one will be held per concurrent H2/H3 stream in StreamArena"
+    );
+}
