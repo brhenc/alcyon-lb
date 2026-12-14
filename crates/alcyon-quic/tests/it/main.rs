@@ -21,3 +21,4 @@ mod quic_client;
 mod handle_hasher;
 mod quic_pools;
 mod owner_close;
+mod padding_scan;
