@@ -11797,18 +11797,24 @@ fn conn_vars_enter(sessions: &mut SessionArena, owner: (u32, alcyon_sched::TaskR
     }
 }
 
-/// The end of [`conn_vars_enter`]: the stores go back to the connection, or are emptied if
-/// it went in the run. Nothing when the run bound none, or a release gave them back already.
+/// The end of [`conn_vars_enter`]: the stores go back to the connection. Nothing when the run
+/// bound none, or a release (`end_stream` / `park_in_place` / `stream_panicked`) gave them back
+/// already.
+///
+/// The owner entry is guaranteed to still exist here: `step_stream` runs single-threaded on one
+/// worker, and a child stream's run never frees its owner (`end_stream` only frees the child
+/// itself; connection termination requests are recorded in `ch.conn_end` and acted on by the
+/// owner in a later turn). Thus `OWNER_SC` can never be dropped without being returned to its
+/// owner (no `conn_cur` leak).
 fn conn_vars_leave(sessions: &mut SessionArena, owner: (u32, alcyon_sched::TaskRef)) {
-    match sessions.get_mut(owner.0).filter(|o| o.task == owner.1) {
-        Some(o) => {
-            alcyon_sample::vars::leave_sess(Some(&mut o.sess.strm.vars));
-            crate::proxy::leave_owner_sc(Some(&mut o.sess.tracked_sc));
-        }
-        None => {
-            alcyon_sample::vars::leave_sess(None);
-            crate::proxy::leave_owner_sc(None);
-        }
+    let o = sessions.get_mut(owner.0).filter(|o| o.task == owner.1);
+    debug_assert!(
+        o.is_some(),
+        "an H2/H3 owner cannot be freed while its child's step_stream holds its conn vars/sc"
+    );
+    if let Some(o) = o {
+        alcyon_sample::vars::leave_sess(Some(&mut o.sess.strm.vars));
+        crate::proxy::leave_owner_sc(Some(&mut o.sess.tracked_sc));
     }
 }
 
