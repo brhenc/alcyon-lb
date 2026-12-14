@@ -679,7 +679,8 @@ fn h2_accept_proxy_forwards_authority_via_send_proxy_v2() {
         51234,
         [127, 0, 0, 1],
         fe_addr.port(),
-        &[(0x02, b"auth.example.com")],
+        // A TLV before the authority: the owner's TLVs are walked past it.
+        &[(0xe0, b"tok42"), (0x02, b"auth.example.com")],
     );
     s.write_all(&pp2).unwrap();
     thread::sleep(Duration::from_millis(50));
