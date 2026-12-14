@@ -7718,10 +7718,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let mut scheduler = Scheduler::with_capacity(capacity);
         let mut fdtab = FdTab::with_capacity(capacity * 2);
         let mut sessions = SessionArena::with_capacity(capacity);
-        // The buffer wait queues, for as many streams as the arena is sized for (S6b §3): a
-        // stream queued at `tune.buffers.limit` allocates nothing. Short of memory, they grow
-        // on use instead.
-        let _ = crate::buf_wait::presize(capacity);
         let applets = AppletArena::with_capacity(capacity);
         // `tune.alcyon.counters per-thread` (T582 Q4): this worker's counter rows, now, not on the
         // request path; short of memory the start fails, naming the size.
@@ -8164,6 +8160,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // T281: every bind is listening before the engine is handed to the caller, so the
         // first bind to accept implies every bind is listening.
         engine.listen_all()?;
+        // The buffer wait queues, for as many tasks as the task arena is sized for, its boot
+        // tasks made (S6b §3; T673: a waiter is queued under its task since E3-5, and the task
+        // arena holds listeners and mux streams beside sessions): a stream queued at
+        // `tune.buffers.limit` allocates nothing while the task arena does not grow. Short of
+        // memory, they grow on use instead.
+        let _ = crate::buf_wait::presize(engine.scheduler.tasks.capacity());
         Ok(engine)
     }
 
