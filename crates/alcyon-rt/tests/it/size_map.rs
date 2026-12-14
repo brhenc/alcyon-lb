@@ -68,7 +68,7 @@ fn print_struct(name: &str, total_size: usize, align: usize, mut fields: Vec<Fie
 fn print_size_map() {
     use alcyon_proto::mux_h2::{H2MuxContext, H2Stream, H2StreamCtx, StreamEntry, StreamMap};
     use alcyon_rt::buf::Buf;
-    use alcyon_rt::engine::{Proxy, ProxyIdInfo, RateCtr, SessionEntry};
+    use alcyon_rt::engine::{Proxy, ProxyIdInfo, RateCtr, Route, SessionEntry};
     use alcyon_rt::proxy::{H2Child, ReqText, TcpSession};
     use alcyon_rt::srv_rt::{ServerAddrs, ServerMaxconns, ServerNames, ServerWeights};
     use alcyon_rt::srv_set::{ServerArrays, ServerIdArrays};
@@ -83,26 +83,35 @@ fn print_size_map() {
         vec![
             field!(SessionEntry, sess),
             field!(SessionEntry, task),
-            field!(SessionEntry, proxy_idx),
-            field!(SessionEntry, backend_idx),
-            field!(SessionEntry, srv_backend_idx),
-            field!(SessionEntry, target_server_idx),
             field!(SessionEntry, cli_raw_fd),
-            field!(SessionEntry, srv_raw_fd),
             field!(SessionEntry, cli_interest),
-            field!(SessionEntry, srv_interest),
-            field!(SessionEntry, actconn_reclaimed),
-            field!(SessionEntry, stats_done),
-            field!(SessionEntry, be_counted),
             field!(SessionEntry, connect_log_due),
+            field!(SessionEntry, actconn_reclaimed),
             field!(SessionEntry, rate_max_due),
-            field!(SessionEntry, srv_served),
-            field!(SessionEntry, bs_id),
-            field!(SessionEntry, log_line),
-            field!(SessionEntry, log_err),
-            field!(SessionEntry, log_sd),
-            field!(SessionEntry, buf_wait),
+            field!(SessionEntry, stats_done),
+            field!(SessionEntry, route),
             field!(SessionEntry, parked),
+        ],
+    );
+
+    print_struct(
+        "alcyon_rt::engine::Route",
+        size_of::<Route>(),
+        align_of::<Route>(),
+        vec![
+            field!(Route, proxy_idx),
+            field!(Route, backend_idx),
+            field!(Route, srv_backend_idx),
+            field!(Route, target_server_idx),
+            field!(Route, srv_raw_fd),
+            field!(Route, srv_interest),
+            field!(Route, be_counted),
+            field!(Route, srv_served),
+            field!(Route, bs_id),
+            field!(Route, log_line),
+            field!(Route, log_err),
+            field!(Route, log_sd),
+            field!(Route, buf_wait),
         ],
     );
 
