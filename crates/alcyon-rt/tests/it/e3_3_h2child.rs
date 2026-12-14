@@ -629,3 +629,85 @@ fn h2_owner_shutdown_preserves_pp2_tlvs_for_orphaned_child() {
     assert!(line.contains("tlv=orp99"), "orphan log missing tlv: {line}");
     assert!(line.contains("ci=198.51.100.9:55111"), "orphan log missing ci: {line}");
 }
+
+/// H2 frontend with `accept-proxy` (PROXY v2 authority TLV) forwarding to a backend server
+/// with `send-proxy-v2 proxy-v2-options authority`: the backend must receive the client's
+/// `PP2_TYPE_AUTHORITY` TLV via `engine.rs`'s live owner-TLS fallback.
+///
+/// Oracle (HAProxy 3.5-dev11): backend receives PP2 header with TLV `0x02 0x00 0x10 "auth.example.com"`.
+#[test]
+fn h2_accept_proxy_forwards_authority_via_send_proxy_v2() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind pp2 backend");
+    let be_addr = listener.local_addr().unwrap();
+    let got_raw: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let got_raw_c = Arc::clone(&got_raw);
+    let _be = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            got_raw_c.lock().unwrap().extend_from_slice(&buf[..n]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fe_addr = common::reserve_addr();
+    let cfg_path = dir.path().join("alcyon.cfg");
+    let cfg = format!(
+        "global\n  nbthread 1\n\
+         defaults\n  mode http\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend fe\n  bind {fe_addr} accept-proxy\n\
+         \x20 default_backend be\n\
+         backend be\n  server s1 {be_addr} send-proxy-v2 proxy-v2-options authority\n"
+    );
+    std::fs::write(&cfg_path, cfg).expect("write cfg");
+    let mut child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon"))
+        .arg("-f")
+        .arg(&cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn alcyon");
+    assert!(common::wait_listening(fe_addr), "alcyon did not listen on {fe_addr}");
+
+    let mut s = TcpStream::connect(fe_addr).expect("connect h2");
+    s.set_nodelay(true).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let pp2 = make_pp2_v4(
+        [198, 51, 100, 8],
+        51234,
+        [127, 0, 0, 1],
+        fe_addr.port(),
+        &[(0x02, b"auth.example.com")],
+    );
+    s.write_all(&pp2).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    s.write_all(CLIENT_PREFACE).unwrap();
+    s.write_all(&frame_bytes(FrameType::Settings, 0, 0, &[])).unwrap();
+    s.write_all(&frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &h2_headers("/"))).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let Some((hdr, _)) = read_frame(&mut s) else { break };
+        if hdr.frame_type == FrameType::Settings && hdr.flags & FLAG_ACK == 0 {
+            let _ = s.write_all(&frame_bytes(FrameType::Settings, FLAG_ACK, 0, &[]));
+        } else if matches!(hdr.frame_type, FrameType::Headers | FrameType::Data) && hdr.stream_id == 1 && hdr.flags & FLAG_END_STREAM != 0 {
+            break;
+        }
+    }
+    drop(s);
+    common::stop(&mut child);
+
+    let raw = got_raw.lock().unwrap().clone();
+    assert!(raw.len() >= 16, "backend received no PP2 header: {raw:?}");
+    assert_eq!(&raw[..12], b"\x0d\x0a\x0d\x0a\x00\x0d\x0a\x51\x55\x49\x54\x0a", "missing PP2 sig");
+    let plen = usize::from(u16::from_be_bytes([raw[14], raw[15]]));
+    let tlvs = &raw[16 + 12..16 + plen];
+    let expected = b"\x02\x00\x10auth.example.com";
+    assert!(
+        tlvs.windows(expected.len()).any(|w| w == expected),
+        "backend PP2 missing authority TLV: tlvs={tlvs:?}"
+    );
+}
+
