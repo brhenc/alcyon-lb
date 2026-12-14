@@ -2795,7 +2795,7 @@ pub struct SessionEntry {
 /// streams of an HTTP/2 or HTTP/3 connection stop being sessions. Every accessor is a field
 /// projection, so the `SessionEntry` instance of a generic helper is the code it had before.
 /// Connection-only state is not here: a helper that needs it guards the use with `!S::MUX` and
-/// reaches it through [`Self::conn`].
+/// reaches it through [`Self::as_session_entry`].
 // `child`, `local`, the setters: the later batches' helpers use them.
 #[allow(dead_code)]
 pub(crate) trait StreamSlot {
@@ -4544,7 +4544,7 @@ impl alcyon_sample::LiveReq for TcpSession {
         crate::proxy::ssl_fc_crt_name(&self.cli_xprt, self.h2_role.as_deref())
     }
     fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'_>> {
-        TcpSession::htx_slice(self)
+        self.core.htx_slice()
     }
     fn req_uri(&self) -> Option<&str> {
         self.req_uri.as_deref()
@@ -13747,8 +13747,8 @@ fn h3_bridge_state(o: &mut SessionEntry, c: &mut SessionEntry, failed: bool) -> 
 /// more is sent on the stream); ended here, the line went out without them, the stream was
 /// reset, and the trailers that came after were a `GOAWAY` for a frame on a closed stream.
 /// So too an extended CONNECT's tunnel the server ended first (T505).
-fn h2_request_open(sess: &TcpSession, txn: &crate::txn::HttpTxn) -> bool {
-    (txn.req.is_done() || txn.req == MsgState::Tunnel) && !txn.local && sess.h2_active().is_some_and(|a| !a.body.done)
+fn h2_request_open(child: Option<&crate::proxy::H2Child>, txn: &crate::txn::HttpTxn) -> bool {
+    (txn.req.is_done() || txn.req == MsgState::Tunnel) && !txn.local && child.is_some_and(|c| !c.stream.body.done)
 }
 
 /// A stream of an HTTP/2 connection whose reply the proxy made itself (`http-request
@@ -13756,8 +13756,8 @@ fn h2_request_open(sess: &TcpSession, txn: &crate::txn::HttpTxn) -> bool {
 /// `h2_child_released` resets it with `NO_ERROR` so the client stops sending, as `HAProxy`
 /// does (measured on 3.5-dev8, T314). A response from a server does not do this: `HAProxy`
 /// leaves such a stream open until the request ends.
-fn h2_local_reply_over_open_request(sess: &TcpSession, txn: &crate::txn::HttpTxn) -> bool {
-    txn.local && txn.rsp.is_done() && sess.h2_active().is_some_and(|a| !a.body.done)
+fn h2_local_reply_over_open_request(child: Option<&crate::proxy::H2Child>, txn: &crate::txn::HttpTxn) -> bool {
+    txn.local && txn.rsp.is_done() && child.is_some_and(|c| !c.stream.body.done)
 }
 
 /// Ends the HTTP session: the server connection is pooled if `reusable`, the client
@@ -15070,7 +15070,7 @@ impl EngineDispatcher<'_> {
         };
         if drained && txn.aborted {
             close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
-        } else if drained && (txn.finished() || h2_local_reply_over_open_request(&entry.sess, txn)) && !h2_request_open(&entry.sess, txn) {
+        } else if drained && (txn.finished() || h2_local_reply_over_open_request(entry.child(), txn)) && !h2_request_open(entry.child(), txn) {
             Self::end_txn(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid);
         }
         admin
@@ -16473,15 +16473,13 @@ impl EngineDispatcher<'_> {
                 && entry.sess.srv_state == ScState::Init
                 && !entry.sess.handshake_pending()
                 // The server connection follows the client's handshakes (`HAProxy` starts
-                // the request's analysers only after them); plaintext is ready at once.
+                // the request's analysers only after them); plaintext is ready at once. A TLS
+                // frontend connects to the server only once the client's handshake has completed
+                // (`HAProxy` does not: a stalled handshake holds the connection with no server,
+                // measured on the oracle 2026-11-23); `is_ready()` defers TLS only.
                 && entry.sess.cli_xprt.is_ready()
                 && entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE)
                 && !entry.sess.is_done()
-                // A TLS frontend connects to the server only once the client's handshake
-                // has completed (`HAProxy` does not: a stalled handshake holds the
-                // connection with no server, measured on the oracle 2026-11-23).
-                // `is_ready()` is true for a plaintext client, so this defers TLS only.
-                && entry.sess.cli_xprt.is_ready()
                 // A retry waiting out its turnaround connects in step 2 when it is over.
                 && !entry.sess.retry_after.is_set()
             {
@@ -16991,7 +16989,7 @@ impl EngineDispatcher<'_> {
             return;
         }
         let table = client_case_table(&proxies[entry.route.proxy_idx]);
-        let lower = names_lower(&entry.sess, &proxies[entry.route.proxy_idx]);
+        let lower = names_lower(&*entry, &proxies[entry.route.proxy_idx]);
         if !lower && table.is_none() {
             return;
         }
@@ -17509,7 +17507,7 @@ impl EngineDispatcher<'_> {
             // Off (`tune.alcyon.h1-lowercase-headers`, the default), the names stay as they came:
             // nothing to write, and nothing left for `write_response_head_names` either.
             if let Some(ix) = &index {
-                if names_lower(&entry.sess, &proxies[fe_idx]) {
+                if names_lower(&*entry, &proxies[fe_idx]) {
                     entry.sess.rep.edit_keeping_lines(|head, _| {
                         for f in ix.fields() {
                             head[f.at as usize..f.colon as usize].make_ascii_lowercase();
@@ -22256,7 +22254,8 @@ fn rewrite_request_connection(sess: &mut TcpSession, opt_close: bool) {
     if count == 0 {
         let close = kept(sess, false, false);
         if let Some(tok) = crate::txn::request_connection_token(close, http11, false) {
-            add_req_connection(sess, tok);
+            let h2_child = sess.h2_child().is_some();
+            add_req_connection(&mut sess.core, &sess.facts, h2_child, tok);
         }
         return;
     }
@@ -22357,7 +22356,7 @@ fn reread_request_length(sess: &mut TcpSession) -> bool {
 /// What removing or replacing the request headers matched by `name` changes `req.bytes_out`
 /// by, in the non-HTX request (`req_headers`): their bytes of name and value. The HTX request
 /// gets the same from `htx.set_header` / `htx.remove_header`'s return, in the pass they take.
-fn req_hdr_kv_sum(sess: &TcpSession, name: &str) -> u64 {
+fn req_hdr_kv_sum(sess: &crate::proxy::StreamCore, name: &str) -> u64 {
     sess.req_headers
         .as_deref()
         .map_or(0, |h| {
@@ -22370,7 +22369,7 @@ fn req_hdr_kv_sum(sess: &TcpSession, name: &str) -> u64 {
 
 /// What a request rule's edit changes `req.bytes_out` by: the bytes of the header name and
 /// value the edit adds against the ones it removes.
-fn bump_req_out(sess: &mut TcpSession, delta: i64) {
+fn bump_req_out(sess: &mut crate::proxy::StreamCore, delta: i64) {
     if let Some(t) = sess.strm.txn.as_mut() {
         t.req_adj += delta;
     }
@@ -22378,7 +22377,7 @@ fn bump_req_out(sess: &mut TcpSession, delta: i64) {
 
 /// [`bump_req_out`] for an edit that only adds (`add-header`): `n` bytes, no sign to test.
 #[inline(always)]
-fn grow_req_out(sess: &mut TcpSession, n: u64) {
+fn grow_req_out(sess: &mut crate::proxy::StreamCore, n: u64) {
     if let Some(t) = sess.strm.txn.as_mut() {
         t.req_adj += n as i64;
     }
@@ -22388,7 +22387,7 @@ fn grow_req_out(sess: &mut TcpSession, n: u64) {
 /// matched nothing (the common `del-header` of a header the request lacks) changes nothing,
 /// so it does not touch the transaction.
 #[inline(always)]
-fn shrink_req_out(sess: &mut TcpSession, n: u64) {
+fn shrink_req_out(sess: &mut crate::proxy::StreamCore, n: u64) {
     if n != 0 {
         if let Some(t) = sess.strm.txn.as_mut() {
             t.req_adj -= n as i64;
@@ -22396,7 +22395,7 @@ fn shrink_req_out(sess: &mut TcpSession, n: u64) {
     }
 }
 
-fn set_req_header(sess: &mut TcpSession, name: &str, val: &str) {
+fn set_req_header(sess: &mut crate::proxy::StreamCore, name: &str, val: &str) {
     let add = name.len() as i64 + val.len() as i64;
     if sess.has_htx {
         // `htx.set_header` reports the message bytes the replaced headers took, in the same
@@ -22435,8 +22434,8 @@ fn add_req_header_fit(sess: &mut TcpSession, name: &str, val: &str) -> bool {
 /// is (the client's own tokens went at the parse, [`crate::proxy`]'s `strip_request_connection`),
 /// so the line goes in where it belongs, with the HTX block; nothing is written out again. A
 /// request that edits go through [`add_req_header`].
-fn add_req_connection(sess: &mut TcpSession, tok: &str) {
-    let plain_h1 = req_text_is_htx(sess) && sess.h2_active().is_none() && sess.facts.client_proto != ClientProto::H3;
+fn add_req_connection(sess: &mut crate::proxy::StreamCore, facts: &crate::proxy::ConnFacts, h2_child: bool, tok: &str) {
+    let plain_h1 = req_text_is_htx(sess) && !h2_child && facts.client_proto != ClientProto::H3;
     let mut line = [0u8; 40];
     let parts: [&[u8]; 3] = [b"connection: ", tok.as_bytes(), b"\r\n"];
     let mut n = 0;
@@ -22459,7 +22458,7 @@ fn add_req_connection(sess: &mut TcpSession, tok: &str) {
     }
 }
 
-fn add_req_header(sess: &mut TcpSession, name: &str, val: &str) {
+fn add_req_header(sess: &mut crate::proxy::StreamCore, name: &str, val: &str) {
     if sess.has_htx {
         sess.with_htx_mut(|htx| {
             let _ = htx.add_header(name, val);
@@ -22476,7 +22475,7 @@ fn add_req_header(sess: &mut TcpSession, name: &str, val: &str) {
 /// Whether the head in the request buffer is the HTX's (an HTTP/1 head nothing has edited
 /// since it was parsed, or an HTTP/2 one as the bridge wrote it): a text edit may then be
 /// made to both. An edited head is the HTX's alone until the send writes it (X2).
-fn req_text_is_htx(sess: &TcpSession) -> bool {
+fn req_text_is_htx(sess: &crate::proxy::StreamCore) -> bool {
     sess.has_htx && !sess.htx_modified
 }
 
@@ -22507,7 +22506,8 @@ fn apply_send_name_header(
     if s.req_head_deferred.is_none() {
         let old_len = s.req.len();
         s.req.inject_http_header(name, srv_name);
-        bump_req_out(s, s.req.len() as i64 - old_len as i64);
+        let delta = s.req.len() as i64 - old_len as i64;
+        bump_req_out(s, delta);
         if h2 {
             let _ = s.with_htx_mut(|htx| htx.set_header(name, srv_name));
         }
@@ -22667,7 +22667,7 @@ fn req_head_len(sess: &TcpSession) -> usize {
     }
 }
 
-fn del_req_header(sess: &mut TcpSession, name: &str) {
+fn del_req_header(sess: &mut crate::proxy::StreamCore, name: &str) {
     // `-m beg|end|sub|reg` names a set of headers: remove each that matches. The message bytes
     // the removal frees are counted in the same pass, so `req.bytes_out` needs no second scan.
     let removed = if !sess.has_htx {
@@ -24842,8 +24842,9 @@ pub(crate) fn rewrite_header_names_before(buf: &mut [u8], eoh: Option<(usize, us
 /// The response's names go to the client in lower case: `tune.alcyon.h1-lowercase-headers on`,
 /// or a client that is not HTTP/1 (an h2/h3 stream's child: HTTP/2 and HTTP/3 names are lower
 /// case, and the mux reads them from the head so, `indexed_fields`).
-fn names_lower(sess: &TcpSession, fe: &Proxy) -> bool {
-    fe.h1_lower || sess.is_h2_child()
+fn names_lower<S: StreamSlot>(entry: &S, fe: &Proxy) -> bool {
+    // A stream of a multiplexed connection is always an h2/h3 child.
+    fe.h1_lower || S::MUX || entry.as_session_entry().is_some_and(|e| e.sess.is_h2_child())
 }
 
 /// The table to write the names of a message for the client from: the frontend has
@@ -26223,7 +26224,7 @@ mod add_req_connection_tests {
         let mut s = TcpSession::new(OwnedFd::from(a), Default::default(), 0, Tick::ETERNITY);
         s.req.replace_prefix(0, b"GET / HTTP/1.0\r\nHost: a\r\n\r\n");
         s.req_headers = Some(vec![("Host".to_string(), "a".to_string())]);
-        add_req_connection(&mut s, "keep-alive");
+        add_req_connection(&mut s.core, &s.facts, false, "keep-alive");
         assert_eq!(s.req_headers.as_ref().map(Vec::len), Some(2));
         assert_eq!(s.req.readable(), b"GET / HTTP/1.0\r\nHost: a\r\n\r\n", "not written before the send");
         encode_if_modified(&mut s, false, None);

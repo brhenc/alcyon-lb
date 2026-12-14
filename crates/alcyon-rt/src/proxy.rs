@@ -1643,7 +1643,7 @@ pub struct StreamCore {
     pub htx_tail: usize,
     pub htx_blocks: usize,
     /// The length of an HTTP/1 request head indexed in place in `htx_buf` (X2): the head is
-    /// copied to its front, the rest is the reserve ([`TcpSession::htx_region`]); 0 for an HTX
+    /// copied to its front, the rest is the reserve ([`StreamCore::htx_region`]); 0 for an HTX
     /// built from fields.
     pub htx_head: u32,
     /// X3b-2: an edited head (`htx_modified`) not written out of its HTX before the server was
@@ -1787,7 +1787,7 @@ pub struct StreamLocal {
     pub created_at: u64,
     /// The client's address as this stream holds it (`%ci`, `src`): the connection's, or what
     /// `tcp-request session set-src`, a PROXY header or a stream-level `set-src` made it.
-    /// Written per request on H1 ([`Self::set_addrs`]) and per stream by a stream of an
+    /// Written per request on H1 ([`Self::reset_addrs`]) and per stream by a stream of an
     /// HTTP/2 or HTTP/3 connection.
     pub client_addr: Option<SocketAddr>,
     /// The address the client connected to, as `client_addr` (`%fi`, `dst`).
@@ -2526,6 +2526,88 @@ impl StreamCore {
                 self.srv_state,
                 ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
             )
+    }
+
+    #[must_use]
+    pub fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'_>> {
+        if self.has_htx {
+            Some(alcyon_proto::htx::HtxSliceRef::new(
+                self.htx_buf.raw_slice(),
+                self.htx_blocks,
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn with_htx_mut<F, R>(&mut self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut alcyon_proto::htx::HtxSlice<'_>) -> R,
+    {
+        if !self.has_htx {
+            return None;
+        }
+        let tail = self.htx_tail;
+        let blocks = self.htx_blocks;
+        let region = self.htx_region();
+        let mut slice = alcyon_proto::htx::HtxSlice::over_received_with(self.htx_buf.htx_slice_mut(), region, tail, blocks);
+        let res = f(&mut slice);
+        self.htx_tail = slice.tail_addr();
+        self.htx_blocks = slice.num_blocks();
+        self.htx_buf.note_htx(self.htx_tail, self.htx_blocks * alcyon_proto::htx::HTX_DESC_SIZE);
+        self.htx_modified = true;
+        Some(res)
+    }
+
+    /// Where the HTX lies in `htx_buf`: a request head indexed in place at its front and the
+    /// reserve after it ([`Self::htx_head`]), or an HTX of its own memory.
+    #[must_use]
+    pub fn htx_region(&self) -> alcyon_proto::htx::HtxRegion {
+        let n = self.htx_head as usize;
+        alcyon_proto::htx::HtxRegion { head_start: 0, head_end: n, reserve_start: n }
+    }
+
+    /// [`Self::with_htx_mut`] for an edit made to the request buffer's head too (a line cut
+    /// out of it or put in with its block): the head there stays the HTX's, and nothing is
+    /// written out of the HTX at the send for it (X2).
+    pub fn with_htx_synced<F, R>(&mut self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut alcyon_proto::htx::HtxSlice<'_>) -> R,
+    {
+        let was = self.htx_modified;
+        let r = self.with_htx_mut(f);
+        self.htx_modified = was;
+        r
+    }
+
+    /// Makes sure the HTX holds `bytes` more of header (and its descriptor). This HTX is
+    /// laid out with 16-byte block descriptors where `HAProxy`'s are 8, so a request that
+    /// still has room in the message `HAProxy` would hold may have none in this buffer: the
+    /// buffer is then replaced by a larger one, the data kept at the front and the
+    /// descriptors at the end, as they were.
+    pub fn htx_reserve(&mut self, bytes: usize) {
+        use alcyon_proto::htx::HTX_DESC_SIZE;
+        self.htx_buf.alloc_if_needed();
+        let len = self.htx_buf.raw_slice().len();
+        let descs = self.htx_blocks * HTX_DESC_SIZE;
+        let free = len.saturating_sub(descs).saturating_sub(self.htx_tail);
+        let needed = bytes + HTX_DESC_SIZE;
+        if free >= needed {
+            return;
+        }
+        let new_len = len + (needed - free) + 4096;
+        let mut bigger = Buf::with_capacity(new_len);
+        // No memory for the larger one: the HTX keeps the one it has, and what does not fit
+        // in it is refused as when the rewrite space runs out.
+        if !bigger.is_allocated() {
+            return;
+        }
+        let old = self.htx_buf.raw_slice();
+        let new = bigger.htx_slice_mut();
+        new[..self.htx_tail].copy_from_slice(&old[..self.htx_tail]);
+        new[new_len - descs..].copy_from_slice(&old[len - descs..]);
+        bigger.note_htx(self.htx_tail, descs);
+        self.htx_buf = bigger;
     }
 }
 
@@ -3463,88 +3545,6 @@ impl TcpSession {
             // The head's HTX is gone once it is forwarded: the version is kept apart.
             self.strm.txn.as_ref().and_then(|t| txn::version_text(t.req_version))
         }
-    }
-
-    #[must_use]
-    pub fn htx_slice(&self) -> Option<alcyon_proto::htx::HtxSliceRef<'_>> {
-        if self.has_htx {
-            Some(alcyon_proto::htx::HtxSliceRef::new(
-                self.htx_buf.raw_slice(),
-                self.htx_blocks,
-            ))
-        } else {
-            None
-        }
-    }
-
-    pub fn with_htx_mut<F, R>(&mut self, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut alcyon_proto::htx::HtxSlice<'_>) -> R,
-    {
-        if !self.has_htx {
-            return None;
-        }
-        let tail = self.htx_tail;
-        let blocks = self.htx_blocks;
-        let region = self.htx_region();
-        let mut slice = alcyon_proto::htx::HtxSlice::over_received_with(self.core.htx_buf.htx_slice_mut(), region, tail, blocks);
-        let res = f(&mut slice);
-        self.core.htx_tail = slice.tail_addr();
-        self.core.htx_blocks = slice.num_blocks();
-        self.core.htx_buf.note_htx(self.core.htx_tail, self.core.htx_blocks * alcyon_proto::htx::HTX_DESC_SIZE);
-        self.htx_modified = true;
-        Some(res)
-    }
-
-    /// Where the HTX lies in `htx_buf`: a request head indexed in place at its front and the
-    /// reserve after it ([`Self::htx_head`]), or an HTX of its own memory.
-    #[must_use]
-    pub fn htx_region(&self) -> alcyon_proto::htx::HtxRegion {
-        let n = self.htx_head as usize;
-        alcyon_proto::htx::HtxRegion { head_start: 0, head_end: n, reserve_start: n }
-    }
-
-    /// [`Self::with_htx_mut`] for an edit made to the request buffer's head too (a line cut
-    /// out of it or put in with its block): the head there stays the HTX's, and nothing is
-    /// written out of the HTX at the send for it (X2).
-    pub fn with_htx_synced<F, R>(&mut self, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut alcyon_proto::htx::HtxSlice<'_>) -> R,
-    {
-        let was = self.htx_modified;
-        let r = self.with_htx_mut(f);
-        self.htx_modified = was;
-        r
-    }
-
-    /// Makes sure the HTX holds `bytes` more of header (and its descriptor). This HTX is
-    /// laid out with 16-byte block descriptors where `HAProxy`'s are 8, so a request that
-    /// still has room in the message `HAProxy` would hold may have none in this buffer: the
-    /// buffer is then replaced by a larger one, the data kept at the front and the
-    /// descriptors at the end, as they were.
-    pub fn htx_reserve(&mut self, bytes: usize) {
-        use alcyon_proto::htx::HTX_DESC_SIZE;
-        self.htx_buf.alloc_if_needed();
-        let len = self.htx_buf.raw_slice().len();
-        let descs = self.htx_blocks * HTX_DESC_SIZE;
-        let free = len.saturating_sub(descs).saturating_sub(self.htx_tail);
-        let needed = bytes + HTX_DESC_SIZE;
-        if free >= needed {
-            return;
-        }
-        let new_len = len + (needed - free) + 4096;
-        let mut bigger = Buf::with_capacity(new_len);
-        // No memory for the larger one: the HTX keeps the one it has, and what does not fit
-        // in it is refused as when the rewrite space runs out.
-        if !bigger.is_allocated() {
-            return;
-        }
-        let old = self.htx_buf.raw_slice();
-        let new = bigger.htx_slice_mut();
-        new[..self.htx_tail].copy_from_slice(&old[..self.htx_tail]);
-        new[new_len - descs..].copy_from_slice(&old[len - descs..]);
-        bigger.note_htx(self.htx_tail, descs);
-        self.htx_buf = bigger;
     }
 
     pub fn clear_htx(&mut self) {
