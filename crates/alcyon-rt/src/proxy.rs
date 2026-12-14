@@ -1804,6 +1804,17 @@ pub struct StreamLocal {
 }
 
 impl ConnFacts {
+    /// The bind id (`so_id`), or `None` when unset (`0`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn so_id_opt(&self) -> Option<u32> {
+        if self.so_id != 0 {
+            Some(self.so_id)
+        } else {
+            None
+        }
+    }
+
     /// What a stream of an HTTP/2 or HTTP/3 connection takes of its owner's facts when it is
     /// made ([`TcpSession::h2_child_of`]). Not `mode`, `client_proto` (the stream's own, from
     /// `new_with_mode` and `h3_child_facts`) nor `so_name`'s allocation (cloned in place).
@@ -2611,12 +2622,140 @@ impl StreamCore {
     }
 }
 
+impl StreamCore {
+    /// The kept server connection is idle between transactions.
+    #[inline(always)]
+    pub fn bc_idle(&self) -> bool {
+        self.bc_flags & 1 != 0
+    }
+
+    /// [`TcpSession::bc_src`].
+    #[must_use]
+    pub fn bc_src_active(&self) -> Option<SocketAddr> {
+        self.bc_src.filter(|_| !self.bc_idle())
+    }
+
+    /// [`TcpSession::bc_dst`], given the frontend address the session's `local` holds.
+    #[must_use]
+    pub fn bc_dst_with(&self, server_addr: Option<SocketAddr>, ofst: impl FnOnce() -> i32) -> Option<SocketAddr> {
+        self.target_addr.filter(|_| !self.bc_idle()).map(|t| crate::engine::connect_addr_with(t, server_addr, ofst))
+    }
+
+    /// [`TcpSession::bc_http_major`] given the proxy's mode.
+    #[must_use]
+    pub fn bc_http_major_with(&self, mode: Mode) -> Option<u8> {
+        (mode == Mode::Http && self.srv.is_some()).then_some(1)
+    }
+
+    /// [`TcpSession::client_version`] from the connection's protocol and whether it is HTTP/2:
+    /// the two a stream of a multiplexed connection takes from its owner.
+    #[must_use]
+    pub fn client_version_with(&self, proto: ClientProto, is_h2: bool) -> Option<&'static str> {
+        if proto == ClientProto::H3 {
+            Some("HTTP/3.0")
+        } else if is_h2 {
+            Some("HTTP/2.0")
+        } else if self.has_htx {
+            None
+        } else {
+            // The head's HTX is gone once it is forwarded: the version is kept apart.
+            self.strm.txn.as_ref().and_then(|t| txn::version_text(t.req_version))
+        }
+    }
+}
+
+/// `fc_tcp_fd` of a connection from its role: a stream's is its owner's socket while the owner
+/// lives; otherwise the connection's own (`own`, read only then).
+#[inline]
+fn fc_tcp_fd_of(role: Option<&H2Role>, own: impl FnOnce() -> Option<i32>) -> Option<i32> {
+    match role {
+        // `None` once the owner is gone: its socket may be closed and its number reused.
+        Some(H2Role::Child(ch)) => ch.owner.and(ch.owner_fd),
+        _ => own(),
+    }
+}
+
+/// The QUIC counts of a connection from its role (the `alcyon_fc_quic_ack_*` fetches).
+#[inline]
+fn quic_facts_of(role: Option<&H2Role>) -> Option<alcyon_sample::QuicAckFacts> {
+    match role {
+        Some(H2Role::Child(c)) => c.quic_ack.as_ref(),
+        Some(H2Role::Relay(q)) => Some(q),
+        _ => None,
+    }
+    .and_then(|q| q.facts)
+}
+
+/// The connection-level values the cold readers of a stream (log lines, error pages, sample
+/// contexts) take besides the stream's own parts (E3-5c stage 4a batch 3): for a session that
+/// is its own connection ([`TcpSession::cold_conn`]) its own fields; for a stream of a
+/// multiplexed connection the owner's. Built only where a line is logged, a page made or a
+/// context assembled, never on the per-request path.
+pub(crate) struct ColdConn<'a> {
+    /// `bytes_in`, `proxy_info`, `sess_addr`, `cli_xprt`, `req_index`, ... of the connection.
+    pub conn: ConnRef<'a>,
+    /// The connection's TLS and QUIC facts when they are the role's (a child's copy).
+    pub role: Option<&'a H2Role>,
+    /// The client speaks HTTP/2 (an owner, or one of its streams).
+    pub is_h2: bool,
+}
+
+impl<'a> ColdConn<'a> {
+    /// `fc_tcp_fd`: the client connection's TCP socket.
+    #[must_use]
+    pub fn fc_tcp_fd(&self) -> Option<i32> {
+        fc_tcp_fd_of(self.role, || self.conn.cli_fd)
+    }
+
+    #[must_use]
+    pub fn ssl_fc(&self) -> alcyon_sample::SslFacts<'a> {
+        ssl_fc(self.conn.cli_xprt, self.role)
+    }
+
+    #[must_use]
+    pub fn ssl_fc_crt_name(&self) -> Option<&'a str> {
+        ssl_fc_crt_name(self.conn.cli_xprt, self.role)
+    }
+
+    #[must_use]
+    pub fn quic_facts(&self) -> Option<alcyon_sample::QuicAckFacts> {
+        quic_facts_of(self.role)
+    }
+
+    /// `ssl_fc`, the `~` of `%ft`: the connection is TLS (a stream's, its owner's).
+    #[must_use]
+    pub fn cli_is_tls(&self) -> bool {
+        self.conn.cli_xprt.is_tls() || matches!(self.role, Some(H2Role::Child(c)) if c.tls.is_some())
+    }
+
+    #[must_use]
+    pub fn fc_http_major(&self) -> Option<u8> {
+        (self.conn.mode == Mode::Http).then(|| if self.is_h2 { 2 } else { 1 })
+    }
+
+    #[must_use]
+    pub fn saved_syn(&self) -> Option<&'a [u8]> {
+        self.conn.sess_addr.and_then(|a| a.saved_syn.as_deref())
+    }
+
+    #[must_use]
+    pub fn proxy_tlvs(&self) -> Option<&'a [u8]> {
+        self.conn.proxy_info.map(|p| p.tlv_data.as_slice())
+    }
+}
+
 impl TcpSession {
     /// Read-only view of this session's connection-only fields (zero copy, zero allocation).
     #[must_use]
     #[inline(always)]
     pub fn conn_ref(&self) -> ConnRef<'_> {
         conn_ref_of!(self)
+    }
+
+    /// This session as its own connection, for the cold readers ([`ColdConn`]).
+    #[inline(always)]
+    pub(crate) fn cold_conn(&self) -> ColdConn<'_> {
+        ColdConn { conn: conn_ref_of!(self), role: self.h2_role.as_deref(), is_h2: self.is_h2() }
     }
 
     /// Split into `(&mut StreamCore, ConnRef<'_>)` with disjoint field borrows (zero copy,
@@ -2643,11 +2782,7 @@ impl TcpSession {
     #[inline(always)]
     #[must_use]
     pub const fn so_id_opt(&self) -> Option<u32> {
-        if self.facts.so_id != 0 {
-            Some(self.facts.so_id)
-        } else {
-            None
-        }
+        self.facts.so_id_opt()
     }
 
     /// Whether `tcp-response content` rules are still holding the response.
@@ -2715,11 +2850,7 @@ impl TcpSession {
     #[must_use]
     #[inline]
     pub fn fc_tcp_fd(&self) -> Option<i32> {
-        match self.h2_role.as_deref() {
-            // `None` once the owner is gone: its socket may be closed and its number reused.
-            Some(H2Role::Child(ch)) => ch.owner.and(ch.owner_fd),
-            _ => self.cli_fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
-        }
+        fc_tcp_fd_of(self.h2_role.as_deref(), || self.cli_fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)))
     }
 
     /// Whether the session speaks HTTP/2 to its client: the connection's owner, or one of
@@ -2743,7 +2874,7 @@ impl TcpSession {
     /// a server connection, or in TCP mode.
     #[must_use]
     pub fn bc_http_major(&self) -> Option<u8> {
-        (self.facts.mode == Mode::Http && self.srv.is_some()).then_some(1)
+        self.core.bc_http_major_with(self.facts.mode)
     }
 
     /// The client connection's source address as the connection saw it.
@@ -2761,7 +2892,7 @@ impl TcpSession {
     /// `%bi` and `%bp`: the local address of the server connection.
     #[must_use]
     pub fn bc_src(&self) -> Option<SocketAddr> {
-        self.bc_src.filter(|_| !self.bc_idle())
+        self.core.bc_src_active()
     }
 
     /// `bc_dst`: where the server connection was made, or is being made, to -- the
@@ -2781,7 +2912,7 @@ impl TcpSession {
     /// (the only case the offset is added in), so the slot lookup stays off every
     /// `SampleContext` and log line of an ordinary server.
     pub fn bc_dst(&self, ofst: impl FnOnce() -> i32) -> Option<SocketAddr> {
-        self.target_addr.filter(|_| !self.bc_idle()).map(|t| crate::engine::connect_addr_with(t, self.local.server_addr, ofst))
+        self.core.bc_dst_with(self.local.server_addr, ofst)
     }
 
     /// Whether the session is a stream of an HTTP/2 connection (T280).
@@ -2847,7 +2978,7 @@ impl TcpSession {
     #[must_use]
     #[inline]
     pub fn quic_facts(&self) -> Option<alcyon_sample::QuicAckFacts> {
-        self.quic_ack().and_then(|q| q.facts)
+        quic_facts_of(self.h2_role.as_deref())
     }
 
     pub fn h3_owner_mut(&mut self) -> Option<&mut H3Owner> {
@@ -3535,16 +3666,7 @@ impl TcpSession {
     /// version of the message the client sent (`2.0`, `3.0`).
     #[must_use]
     pub fn client_version(&self) -> Option<&'static str> {
-        if self.facts.client_proto == ClientProto::H3 {
-            Some("HTTP/3.0")
-        } else if self.is_h2() {
-            Some("HTTP/2.0")
-        } else if self.has_htx {
-            None
-        } else {
-            // The head's HTX is gone once it is forwarded: the version is kept apart.
-            self.strm.txn.as_ref().and_then(|t| txn::version_text(t.req_version))
-        }
+        self.core.client_version_with(self.facts.client_proto, self.is_h2())
     }
 
     pub fn clear_htx(&mut self) {
@@ -3984,12 +4106,6 @@ impl TcpSession {
         if drop {
             self.rewrite_req_chunk_framing();
         }
-    }
-
-    /// The kept server connection is idle between transactions.
-    #[inline(always)]
-    pub fn bc_idle(&self) -> bool {
-        self.bc_flags & 1 != 0
     }
 
     /// Set or clear the "kept server connection is idle" bit.

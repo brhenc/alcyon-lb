@@ -4353,12 +4353,19 @@ fn waiting_entity_of(w: &crate::txn::BodyWait, rules: &[alcyon_config::Located<a
 /// connection attempt, once made, counts as forwarded. A connection retry (`retried`) is an
 /// error too (`conn_retries` with no error flag); a redispatch is one retry, so it is
 /// covered.
+#[inline(always)]
 fn stream_facts<const AT_LOG: bool>(sess: &TcpSession, status: Option<u16>, timers: bool) -> alcyon_sample::StreamFacts {
+    stream_facts_of::<AT_LOG>(&sess.core, sess.conn_ref(), status, timers)
+}
+
+/// [`stream_facts`] from the stream's core and its connection's view (the owner's, for a stream
+/// of a multiplexed connection): it reads nothing else.
+fn stream_facts_of<const AT_LOG: bool>(sess: &crate::proxy::StreamCore, conn: crate::proxy::ConnRef<'_>, status: Option<u16>, timers: bool) -> alcyon_sample::StreamFacts {
     let log = &sess.strm.log;
     let used = sess.max_retries.saturating_sub(sess.conn_retries);
     let forwarded = log.queue.is_some() || log.connect.is_some();
-    let req_in = stream_bytes_in(&sess.core, sess.conn_ref());
-    let res_in = stream_bytes_out(&sess.core);
+    let req_in = stream_bytes_in(sess, conn);
+    let res_in = stream_bytes_out(sess);
     // `req.bytes_out`/`res.bytes_out` (`logs`, stream.c) read what went out on each side: the
     // request's and response's HTX size after the rules' rewrites, `2x` for a reply the proxy
     // made itself (`http_forward_proxy_resp` and the stream send both advance the counter).
@@ -4429,7 +4436,11 @@ fn request_date(log: &crate::txnlog::StreamLog) -> (i64, u32) {
 /// always do once accepted; HTTP sessions do only once a request head was parsed (not
 /// `<BADREQ>` or idle/aborted pre-head connections).
 fn stream_has_strm(s: &TcpSession) -> bool {
-    s.facts.mode == Mode::Tcp || s.strm.txn.as_ref().is_some_and(|t| t.req_len_hdrs.is_some())
+    stream_has_strm_of(&s.core, s.facts.mode)
+}
+
+fn stream_has_strm_of(core: &crate::proxy::StreamCore, mode: Mode) -> bool {
+    mode == Mode::Tcp || core.strm.txn.as_ref().is_some_and(|t| t.req_len_hdrs.is_some())
 }
 
 /// The `fc_*`/`bc_*` TCP_INFO sources of a session: the raw fds the fetches read
@@ -4451,33 +4462,54 @@ fn tcp_info_reader(sess: &TcpSession) -> Option<fn(i32, u8) -> Option<u32>> {
 }
 
 /// The sample context a log line's `%[...]` reads.
+#[inline(always)]
 fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: &'a ProxiesView<'a>, stick: &'a StickView<'a>, fc: Option<&'a crate::proxy::ConnView<'a>>) -> alcyon_sample::PhaseCtx<'a> {
-    let (fc_fd, bc_fd, tcp_info_reader) = tcp_info_from_sess(s);
+    stream_sample_ctx_of(&s.core, &s.facts, &s.local, s.h2_child(), &s.cold_conn(), fe, be, view, stick, fc)
+}
+
+/// [`stream_sample_ctx`] from the stream's parts and its connection's ([`ColdConn`]): the
+/// owner's, for a stream of a multiplexed connection.
+#[allow(clippy::too_many_arguments)]
+fn stream_sample_ctx_of<'a>(
+    s: &'a crate::proxy::StreamCore,
+    facts: &'a crate::proxy::ConnFacts,
+    local: &'a crate::proxy::StreamLocal,
+    child: Option<&'a crate::proxy::H2Child>,
+    cc: &crate::proxy::ColdConn<'a>,
+    fe: &'a Proxy,
+    be: &'a Proxy,
+    view: &'a ProxiesView<'a>,
+    stick: &'a StickView<'a>,
+    fc: Option<&'a crate::proxy::ConnView<'a>>,
+) -> alcyon_sample::PhaseCtx<'a> {
+    let fc_fd = cc.fc_tcp_fd();
+    let bc_fd = s.srv.as_ref().map(|f| f.as_raw_fd());
+    let tcp_info_reader: Option<fn(i32, u8) -> Option<u32>> = (fc_fd.is_some() || bc_fd.is_some()).then_some(crate::raw::tcp_info_val);
     alcyon_sample::PhaseCtx {
         proxies: Some(view),
         stick: Some(stick),
         fc: fc.map(|c| c as &dyn alcyon_sample::FrontConnState),
-        sid: s.h2_active().map(|a| i64::from(a.id)).or(Some(i64::from(s.req_index))),
-        client_addr: s.local.client_addr,
-        server_addr: s.local.server_addr,
-        fc_src: s.fc_src(),
-        fc_dst: s.fc_dst(),
-        is_first_req: s.local.is_first_req,
-        proxy_tlvs: s.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
-        saved_syn: s.saved_syn(),
-        ssl_fc: crate::proxy::ssl_fc(&s.cli_xprt, s.h2_role.as_deref()),
-        ssl_fc_crt_name: crate::proxy::ssl_fc_crt_name(&s.cli_xprt, s.h2_role.as_deref()),
-        quic_acks: s.quic_facts(),
+        sid: child.map(|c| i64::from(c.stream.id)).or(Some(i64::from(cc.conn.req_index))),
+        client_addr: local.client_addr,
+        server_addr: local.server_addr,
+        fc_src: facts.fc_src,
+        fc_dst: facts.fc_dst,
+        is_first_req: local.is_first_req,
+        proxy_tlvs: cc.proxy_tlvs(),
+        saved_syn: cc.saved_syn(),
+        ssl_fc: cc.ssl_fc(),
+        ssl_fc_crt_name: cc.ssl_fc_crt_name(),
+        quic_acks: cc.quic_facts(),
         fc_tcp_fd: fc_fd,
         bc_tcp_fd: bc_fd,
         tcp_info: tcp_info_reader,
-        fc_http_major: s.fc_http_major(),
-        bc_http_major: s.bc_http_major(),
-        fs_aborted: s.h2_child().map(|c| c.reset),
-        fs_rst_code: s.h2_child().and_then(|c| c.rst_code),
+        fc_http_major: cc.fc_http_major(),
+        bc_http_major: s.bc_http_major_with(facts.mode),
+        fs_aborted: child.map(|c| c.reset),
+        fs_rst_code: child.and_then(|c| c.rst_code),
         bs_aborted: s.srv_xprt.h2().map(|h| h.aborted()),
         bs_rst_code: s.srv_xprt.h2().and_then(|h| h.rst_code()),
-        req_version: s.client_version(),
+        req_version: s.client_version_with(facts.client_proto, cc.is_h2),
         ssl_bc: s.srv_xprt.ssl_facts(),
         ssl_s_leaf: s.srv_xprt.peer_leaf(),
         htx_slice: s.htx_slice(),
@@ -4488,8 +4520,8 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         fe_id: Some(fe.ids.iid),
         be_name: Some(&be.name),
         be_id: Some(be.ids.iid),
-        so_name: s.facts.so_name.as_deref(),
-        so_id: s.so_id_opt(),
+        so_name: facts.so_name.as_deref(),
+        so_id: facts.so_id_opt(),
         captures_req_hdr: Some(&s.strm.log.req_captures),
         captures_res_hdr: Some(&s.strm.log.res_captures),
         unique_id: s.strm.log.unique_id.as_deref(),
@@ -4499,15 +4531,15 @@ fn stream_sample_ctx<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, view: 
         prio: (s.strm.log.prio_class, s.strm.log.prio_offset),
         bc_err: s.bc_err.copied(),
         bc_reused: Some(s.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
-        term_state: Some(sess_term_state(&s.core, s.conn_ref())),
-        bc_dst: s.bc_dst(|| s.strm.log.server.map_or(0, |i| be.srv_set().port_ofst_at(i.get() as usize - 1))),
-        bc_src: s.bc_src(),
+        term_state: Some(sess_term_state(s, cc.conn)),
+        bc_dst: s.bc_dst_with(local.server_addr, || s.strm.log.server.map_or(0, |i| be.srv_set().port_ofst_at(i.get() as usize - 1))),
+        bc_src: s.bc_src_active(),
         // The stream's five logs ride with every stream context: the timer fetches
         // (`req.timer.tq`, `res.timer.data`, ...) read them, and they are `duration_since`
         // on instants the stream already holds, not clock reads.
-        stream: Some(stream_facts::<true>(s, None, true)),
-        act_conn: fe.listener_act_conn(s.so_id_opt()),
-        uniq_id: stream_has_strm(s).then_some(s.strm.log.uniq_id),
+        stream: Some(stream_facts_of::<true>(s, cc.conn, None, true)),
+        act_conn: fe.listener_act_conn(facts.so_id_opt()),
+        uniq_id: stream_has_strm_of(s, facts.mode).then_some(s.strm.log.uniq_id),
         waiting_entity: s.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| {
             let (rules, stage) = if w.backend { (&be.http_req_rules, true) } else { (&fe.http_req_rules, false) };
             waiting_entity_of(&w, rules, stage)
@@ -4592,34 +4624,39 @@ fn sess_term_state(core: &crate::proxy::StreamCore, conn: crate::proxy::ConnRef<
 
 /// What the stream measured, for its log line and `unique-id-format`. `proxies` holds the
 /// frontend at `entry.proxy_idx`, or is the frontend alone (`proxy_idx` then 0).
+#[inline(always)]
 fn stream_log_data<'a>(entry: &'a SessionEntry, proxies: &'a (impl crate::table::ProxyList + ?Sized), proxy_idx: usize, pid: u32) -> crate::logfmt::LogData<'a> {
+    stream_log_data_of(entry, &entry.sess.cold_conn(), proxies, proxy_idx, pid)
+}
+
+/// [`stream_log_data`] of any stream slot, with its connection's view ([`ColdConn`]): the
+/// owner's, for a stream of a multiplexed connection.
+fn stream_log_data_of<'a, S: StreamSlot>(entry: &'a S, cc: &crate::proxy::ColdConn<'a>, proxies: &'a (impl crate::table::ProxyList + ?Sized), proxy_idx: usize, pid: u32) -> crate::logfmt::LogData<'a> {
+    let (core, route) = (entry.core(), entry.route());
     let fe = &proxies[proxy_idx];
-    let be = proxies.get(entry.route.backend_idx).filter(|_| proxies.len() > 1).unwrap_or(fe);
+    let be = proxies.get(route.backend_idx).filter(|_| proxies.len() > 1).unwrap_or(fe);
     crate::logfmt::LogData {
         // The server's port offset, by its slot, as the connect applied it. `target_addr` and
         // `target_server_idx` are set and cleared together, so no other slot is needed here.
-        server_addr: entry.sess.bc_dst(|| {
-            entry
-                .route.target_server_idx
-                .and_then(|i| proxies.get(entry.route.srv_backend_idx).map(|p| p.srv_set().port_ofst_at(i)))
+        server_addr: core.bc_dst_with(entry.local().server_addr, || {
+            route.target_server_idx
+                .and_then(|i| proxies.get(route.srv_backend_idx).map(|p| p.srv_set().port_ofst_at(i)))
                 .unwrap_or(0)
         }),
-        backend_addr: entry.sess.bc_src(),
-        server: entry
-            .route.target_server_idx
-            .or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1))
-            .and_then(|i| proxies.get(entry.route.srv_backend_idx)?.srv_set().name_at(i)),
+        backend_addr: core.bc_src_active(),
+        server: route.target_server_idx
+            .or_else(|| core.strm.log.server.map(|i| i.get() as usize - 1))
+            .and_then(|i| proxies.get(route.srv_backend_idx)?.srv_set().name_at(i)),
         term_state: term_state(entry),
         // The stream has let go of its backend when the line is made: only the others count.
         beconn: {
-            let own = counted_backend(&entry.route).and_then(|i| proxies.get(i)).is_some_and(|p| std::ptr::eq(p, be));
+            let own = counted_backend(route).and_then(|i| proxies.get(i)).is_some_and(|p| std::ptr::eq(p, be));
             be.stats.iter().map(|st| u64::from(st.be_streams.load(Ordering::Relaxed))).sum::<u64>().saturating_sub(u64::from(own))
         },
-        srvconn: entry
-            .route.target_server_idx
-            .and_then(|i| proxies.get(entry.route.srv_backend_idx)?.srv_set().actconn_cell(i))
+        srvconn: route.target_server_idx
+            .and_then(|i| proxies.get(route.srv_backend_idx)?.srv_set().actconn_cell(i))
             .map_or(0, |a| u64::from(a.load(Ordering::Relaxed))),
-        ..session_log_data(&entry.sess, fe, be, pid)
+        ..session_log_data_of(core, entry.facts(), entry.local(), cc, fe, be, pid)
     }
 }
 
@@ -4822,7 +4859,22 @@ fn stream_bytes_in(core: &crate::proxy::StreamCore, conn: crate::proxy::ConnRef<
 
 /// What the session alone knows, before (or without) a server: what `unique-id-format`
 /// reads when a TCP stream's PROXY header is built at connect.
+#[inline(always)]
 fn session_log_data<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, pid: u32) -> crate::logfmt::LogData<'a> {
+    session_log_data_of(&s.core, &s.facts, &s.local, &s.cold_conn(), fe, be, pid)
+}
+
+/// [`session_log_data`] from the stream's parts and its connection's ([`ColdConn`]): the
+/// owner's, for a stream of a multiplexed connection.
+fn session_log_data_of<'a>(
+    s: &'a crate::proxy::StreamCore,
+    facts: &'a crate::proxy::ConnFacts,
+    local: &'a crate::proxy::StreamLocal,
+    cc: &crate::proxy::ColdConn<'a>,
+    fe: &'a Proxy,
+    be: &'a Proxy,
+    pid: u32,
+) -> crate::logfmt::LogData<'a> {
     let l = &s.strm.log;
     let sum = |p: &Proxy| p.stats.iter().map(|st| u64::from(st.act_conn.load(Ordering::Relaxed))).sum::<u64>();
     // The capture vectors are sized to the frontend's slots in `begin_http_stream`; a stream
@@ -4831,14 +4883,14 @@ fn session_log_data<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, pid: u3
     let req_hdr = fe.req_header_slot_count().min(l.req_captures.len());
     let res_hdr = fe.res_header_slot_count().min(l.res_captures.len());
     crate::logfmt::LogData {
-        client: s.local.client_addr,
-        frontend_addr: s.local.server_addr,
-        unix_luid: if s.flags.has(sess_flags::CLI_UNIX) { s.facts.so_id } else { 0 },
+        client: local.client_addr,
+        frontend_addr: local.server_addr,
+        unix_luid: if s.flags.has(sess_flags::CLI_UNIX) { facts.so_id } else { 0 },
         frontend: &fe.name,
         // QUIC is TLS, though the relayed stream the engine reads is not (T130).
-        frontend_ssl: s.cli_is_tls() || s.facts.client_proto == ClientProto::H3,
-        ssl_cipher: crate::proxy::ssl_fc(&s.cli_xprt, s.h2_role.as_deref()).cipher,
-        ssl_version: crate::proxy::ssl_fc(&s.cli_xprt, s.h2_role.as_deref()).protocol,
+        frontend_ssl: cc.cli_is_tls() || facts.client_proto == ClientProto::H3,
+        ssl_cipher: cc.ssl_fc().cipher,
+        ssl_version: cc.ssl_fc().protocol,
         backend: &be.name,
         backend_http: be.mode == Mode::Http,
         accept_date: l.date(),
@@ -4852,9 +4904,9 @@ fn session_log_data<'a>(s: &'a TcpSession, fe: &'a Proxy, be: &'a Proxy, pid: u3
         t_data: l.ms(l.data),
         t_close: if l.asap_done || fe.log_opts & alcyon_config::LOG_OPT_ASAP != 0 { l.ms(l.data.or(Some(crate::txnlog::loop_now()))) } else { l.ms(Some(crate::txnlog::loop_now())) },
         plus: fe.log_opts & alcyon_config::LOG_OPT_ASAP != 0,
-        status: stream_status(&s.core),
-        bytes_out: stream_bytes_out(&s.core),
-        bytes_in: stream_bytes_in(&s.core, s.conn_ref()),
+        status: stream_status(s),
+        bytes_out: stream_bytes_out(s),
+        bytes_in: stream_bytes_in(s, cc.conn),
         // `%tsc`'s cookie characters: only a backend with a cookie mode shows them.
         cookie_state: match (&be.cookie, s.strm.txn.as_ref()) {
             (Some(c), Some(t)) if c.rewrite || c.indirect || c.insert || c.prefix => t.ck.log_chars(),
@@ -18449,20 +18501,32 @@ impl EngineDispatcher<'_> {
     /// What a `stats` rule's condition and its `http-error` template see of the stream: the
     /// request line, headers, addresses, and the proxy as frontend and backend.
     fn stats_ctx<'a>(sess: &'a crate::proxy::TcpSession, view: &'a ProxiesView<'a>, serving: usize) -> alcyon_sample::PhaseCtx<'a> {
+        Self::stats_ctx_of(&sess.core, &sess.facts, &sess.local, &sess.cold_conn(), view, serving)
+    }
+
+    /// [`Self::stats_ctx`] from the stream's parts and its connection's ([`ColdConn`]).
+    fn stats_ctx_of<'a>(
+        sess: &'a crate::proxy::StreamCore,
+        facts: &'a crate::proxy::ConnFacts,
+        local: &'a crate::proxy::StreamLocal,
+        cc: &crate::proxy::ColdConn<'a>,
+        view: &'a ProxiesView<'a>,
+        serving: usize,
+    ) -> alcyon_sample::PhaseCtx<'a> {
         let proxies = view.0;
         let name = proxies[serving].name.as_str();
         alcyon_sample::PhaseCtx {
             proxies: Some(view),
-            client_addr: sess.local.client_addr,
-            server_addr: sess.local.server_addr,
-            fc_src: sess.fc_src(),
-            saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
-            fc_dst: sess.fc_dst(),
-            is_first_req: sess.local.is_first_req,
-            ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
-            quic_acks: sess.quic_facts(),
-            fc_http_major: sess.fc_http_major(),
-            req_version: sess.client_version(),
+            client_addr: local.client_addr,
+            server_addr: local.server_addr,
+            fc_src: facts.fc_src,
+            saved_syn: cc.saved_syn(),
+            fc_dst: facts.fc_dst,
+            is_first_req: local.is_first_req,
+            ssl_fc: cc.ssl_fc(),
+            quic_acks: cc.quic_facts(),
+            fc_http_major: cc.fc_http_major(),
+            req_version: sess.client_version_with(facts.client_proto, cc.is_h2),
             req_uri: sess.req_uri.as_deref(),
             req_method: sess.req_method.as_deref(),
             htx_slice: sess.htx_slice(),
@@ -25121,25 +25185,41 @@ fn after_res_on_reply<'r>(
 /// HAProxy's `http_error_message` picks it: the backend's `http-error`/`errorfile` for
 /// `status`, then the frontend's, then the built-in page.
 fn proxy_error_response(sess: &TcpSession, be: &Proxy, fe: &Proxy, proxies: &crate::table::Table, status: u16) -> Vec<u8> {
+    proxy_error_response_of(&sess.core, &sess.facts, &sess.local, &sess.cold_conn(), be, fe, proxies, status)
+}
+
+/// [`proxy_error_response`] from the stream's parts and its connection's ([`ColdConn`]): the
+/// owner's, for a stream of a multiplexed connection.
+#[allow(clippy::too_many_arguments)]
+fn proxy_error_response_of(
+    sess: &crate::proxy::StreamCore,
+    facts: &crate::proxy::ConnFacts,
+    local: &crate::proxy::StreamLocal,
+    cc: &crate::proxy::ColdConn<'_>,
+    be: &Proxy,
+    fe: &Proxy,
+    proxies: &crate::table::Table,
+    status: u16,
+) -> Vec<u8> {
     let own = |proxy: &Proxy| -> Option<Vec<u8>> {
         match proxy.error_replies.get(&status) {
             Some(alcyon_config::ErrorPageSource::Raw(bytes)) => return Some(copy_page(bytes)),
             Some(alcyon_config::ErrorPageSource::Custom { content_type, .. }) => {
                 let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx {
                     proxies: Some(&ProxiesView(proxies)),
-                    client_addr: sess.local.client_addr,
-                    fc_src: sess.fc_src(),
-                    proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
-                    saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
-                    so_name: sess.facts.so_name.as_deref(),
-                    so_id: sess.so_id_opt(),
-                    fc_dst: sess.fc_dst(),
-                    is_first_req: sess.local.is_first_req,
-                    ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
-                    quic_acks: sess.quic_facts(),
-                    fc_http_major: sess.fc_http_major(),
-                    bc_http_major: sess.bc_http_major(),
-                    req_version: sess.client_version(),
+                    client_addr: local.client_addr,
+                    fc_src: facts.fc_src,
+                    proxy_tlvs: cc.proxy_tlvs(),
+                    saved_syn: cc.saved_syn(),
+                    so_name: facts.so_name.as_deref(),
+                    so_id: facts.so_id_opt(),
+                    fc_dst: facts.fc_dst,
+                    is_first_req: local.is_first_req,
+                    ssl_fc: cc.ssl_fc(),
+                    quic_acks: cc.quic_facts(),
+                    fc_http_major: cc.fc_http_major(),
+                    bc_http_major: sess.bc_http_major_with(facts.mode),
+                    req_version: sess.client_version_with(facts.client_proto, cc.is_h2),
                     ssl_bc: sess.srv_xprt.ssl_facts(),
                     ssl_s_leaf: sess.srv_xprt.peer_leaf(),
                     htx_slice: sess.htx_slice(),
@@ -25150,7 +25230,7 @@ fn proxy_error_response(sess: &TcpSession, be: &Proxy, fe: &Proxy, proxies: &cra
                     fe_id: Some(fe.ids.iid),
                     be_name: Some(be.name.as_str()),
                     be_id: Some(be.ids.iid),
-                    uniq_id: stream_has_strm(sess).then_some(sess.strm.log.uniq_id),
+                    uniq_id: stream_has_strm_of(sess, facts.mode).then_some(sess.strm.log.uniq_id),
                     ..Default::default()
                 }, live: None };
                 return Some(build_templated_error_response(
