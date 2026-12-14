@@ -605,8 +605,31 @@ fn default_quic_transport_is_fused_and_quinn_is_selectable() {
     );
 }
 
+fn require_curl_http3() {
+    let ok = Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("HTTP3"));
+    assert!(ok, "this test needs a curl with HTTP/3; it fails rather than skips");
+}
+
+fn require_h2load_http3() {
+    let ok = Command::new("h2load")
+        .arg("--help")
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("--h3")
+        });
+    assert!(
+        ok,
+        "this test needs h2load from nghttp2 built with HTTP/3 (--h3); it fails rather than skips"
+    );
+}
+
 #[test]
 fn default_fused_interop_curl_and_h2load() {
+    require_curl_http3();
+    require_h2load_http3();
     let stop = Arc::new(AtomicBool::new(false));
     let be_addr = spawn_backend(Arc::clone(&stop));
     // No `tune.alcyon.quic-transport` line: exercises the default (`fused`).
@@ -682,7 +705,7 @@ fn default_fused_interop_curl_and_h2load() {
         .args(["--alpn-list=h3", "-n", "40", "-c", "4", "-m", "4"])
         .arg(format!("https://127.0.0.1:{}/h2load", quic.port()))
         .output()
-        .expect("h2load");
+        .expect("h2load (from nghttp2 built with HTTP/3) failed to spawn");
     let h2load_stdout = String::from_utf8_lossy(&h2load_out.stdout);
     let h2load_stderr = String::from_utf8_lossy(&h2load_out.stderr);
     assert!(
@@ -700,6 +723,7 @@ fn default_fused_interop_curl_and_h2load() {
 
 #[test]
 fn default_fused_interop_curl_retry() {
+    require_curl_http3();
     let stop = Arc::new(AtomicBool::new(false));
     let be_addr = spawn_backend(Arc::clone(&stop));
     let tcp = common::reserve_addr();
