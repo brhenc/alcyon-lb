@@ -20,6 +20,7 @@ alcyon-sample = { path = "../../crates/alcyon-sample" }
 alcyon-regex = { path = "../../crates/alcyon-regex" }
 alcyon-rt = { path = "../../crates/alcyon-rt" }
 alcyon-sched = { path = "../../crates/alcyon-sched" }
+alcyon-quic = { path = "../../crates/alcyon-quic" }
 
 [[bin]]
 name = "h1_request"
@@ -130,6 +131,27 @@ bench = false
 [[bin]]
 name = "h2_mux"
 path = "fuzz_targets/h2_mux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_packet_parse"
+path = "fuzz_targets/quic_packet_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_frames"
+path = "fuzz_targets/quic_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_qpack_mux"
+path = "fuzz_targets/h3_qpack_mux.rs"
 test = false
 doc = false
 bench = false

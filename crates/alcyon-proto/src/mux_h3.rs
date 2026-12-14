@@ -900,6 +900,12 @@ impl H3MuxContext {
         self.streams.get(&id).is_some_and(|st| st.tx_fin && !st.fin_sent && st.tx_pending().is_empty())
     }
 
+    /// Whether stream `id` has a FIN pending once its remaining TX bytes are accepted (Q-3 fused write+FIN).
+    #[must_use]
+    pub fn tx_fin_pending(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|st| st.tx_fin && !st.fin_sent)
+    }
+
     /// The owner finished stream `id`.
     pub fn fin_written(&mut self, id: u64) {
         if let Some(st) = self.streams.get_mut(&id) {

@@ -21,6 +21,7 @@ pub mod connection;
 pub mod crypto;
 pub mod endpoint;
 pub mod error;
+pub mod fused;
 pub mod listener;
 pub mod table;
 pub mod transport;
@@ -32,6 +33,7 @@ pub use connection::{
 };
 pub use endpoint::{AckTotals, ConnInfo, ConnPhase, QuicEndpoint, ACK_TOTALS};
 pub use error::{QuicError, Result};
+pub use fused::FusedEndpoint;
 pub use listener::QuicListener;
 pub use table::ConnectionTable;
 pub use transport::{
