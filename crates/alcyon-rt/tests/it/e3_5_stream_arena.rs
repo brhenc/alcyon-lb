@@ -69,7 +69,8 @@ fn backend(go: Arc<AtomicBool>, seen: Arc<AtomicUsize>) -> SocketAddr {
 
 fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(payload.len()).expect("len");
-    let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags];
+    let [_, l0, l1, l2] = len.to_be_bytes();
+    let mut f = vec![l0, l1, l2, kind, flags];
     f.extend_from_slice(&stream.to_be_bytes());
     f.extend_from_slice(payload);
     f
@@ -316,6 +317,6 @@ fn h2_streams_waiting_for_buffers_are_woken_and_served() {
         c.write_all(&request(id)).unwrap();
     }
     let rx = read_until_ended(&mut c, &[1, 3, 5, 7, 9]);
-    assert!(!rx.is_empty());
+    assert_ne!(rx, Vec::<u8>::new());
     drop(c);
 }
