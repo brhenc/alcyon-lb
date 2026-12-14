@@ -16309,6 +16309,15 @@ impl EngineDispatcher<'_> {
                     Self::connect_tcp_backend(entry, self.proxies, self.fdtab, self.poller, now, self.lb_snap, self.step_emit);
                 }
                 log_if_newly_connected(self.any_connect_log, was_connected, entry, self.proxies, self.step_emit);
+                // A connect that failed here (no server up, or refused at once with no retry
+                // left) ends the server side after Step 3's pass, which has nothing left to
+                // wake it: no socket on that side, and the client's read shut or idle. A pass
+                // now closes the client, as `HAProxy` does at once (EOF after 0.000 s,
+                // measured 2026-12-14). Without it a client that had closed stayed for good
+                // and held the soft stop (T660), and one still open waited for `timeout client`.
+                if matches!(entry.sess.srv_state, ScState::Error | ScState::Closed) {
+                    advance_entry(entry, &self.proxies, now);
+                }
             }
 
             // A server connection parked after a response that no request has taken back
@@ -20872,6 +20881,9 @@ impl EngineDispatcher<'_> {
 
         let Some(((s_idx, target_addr), counted)) = target else {
             entry.sess.srv_state = ScState::Error;
+            // No server up: the connect's failure, `SC` in the log, also for a client that
+            // closed first (`HAProxy`, measured 2026-12-14; it was logged `--`).
+            entry.sess.ending.get_or_insert(crate::proxy::Ending::ConnectFailed);
             return;
         };
 

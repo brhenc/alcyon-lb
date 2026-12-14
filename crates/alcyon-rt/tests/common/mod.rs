@@ -252,10 +252,8 @@ fn dump_slow_stop(pid: u32) -> Option<std::path::PathBuf> {
 /// test off when it stops cleanly; add none.
 const SLOW_STOP_BACKLOG: &[&str] = &[
     "abortonclose::a_connecting_request_is_dropped_only_with_abortonclose",
-    "check_rules::tcp_check_unreachable_server_fails_at_the_connect",
     // 12-05 22:12: failed this way in 3 gate runs in a row (never alone, 0 in 60 under load);
     // same cause as the line above, worked in case C0193-CHECKSTOP. Take both off together.
-    "check_rules::tcp_check_connection_errors_name_their_step",
     "client_gone_while_blocked::a_client_reset_while_its_socket_is_not_polled_costs_no_cpu",
     "h2_alpn_settings::an_h2_alpn_client_that_sends_nothing_is_sent_nothing",
     "h3_connection_session::the_transport_windows_follow_bufsize_and_the_stream_data_ratio::mux",
