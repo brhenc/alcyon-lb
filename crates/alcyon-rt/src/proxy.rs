@@ -1184,7 +1184,7 @@ pub mod sess_flags {
     pub const BE_REJECTED: u32 = 1 << 28;
     /// The client's timer was armed this pass while its write side is shut (`ScState::ShutW`),
     /// on `timeout client`: the engine applies the frontend's `timeout client-fin` over it
-    /// right after the pass ([`super::TcpSession::apply_fin_timeouts`]). The common pass
+    /// right after the pass (the engine's `apply_fin_timeouts`). The common pass
     /// never sets it, so it reads no fin timeout.
     pub const CLI_FIN_ARMED: u32 = 1 << 29;
     /// The server's, as [`CLI_FIN_ARMED`], for the backend's `timeout server-fin`.
@@ -1663,7 +1663,7 @@ pub struct StreamCore {
     /// The chosen backend's `timeout tunnel` and `timeout queue`, in ms (0: none). The queue
     /// one is `timeout connect` where the backend has no `timeout queue` of its own (the
     /// value `HAProxy` is configured with). What `set-timeout` set for the stream is in
-    /// `timeouts_set` and wins; see [`TcpSession::tunnel_ms`] and [`TcpSession::queue_ms`].
+    /// `timeouts_set` and wins; see [`StreamCore::tunnel_ms`] and [`TcpSession::queue_ms`].
     pub be_tunnel_ms: u32,
     pub be_queue_ms: u32,
     /// The request waits for a server slot (`maxconn`): see [`QueueWait`].
@@ -1930,7 +1930,8 @@ pub struct TcpSession {
     /// pointer that stays NULL until set): 8 bytes and no allocation on a connection that
     /// does not use it, one allocation on one that does. Not folded into `proxy_info`: a
     /// `tcp-request session set-src` sets it without any PROXY header. Read through
-    /// [`Self::sess_src`]/[`Self::sess_dst`]/[`Self::saved_syn`], written through
+    /// [`Self::sess_src`]/[`Self::sess_dst`] (and the cold view's
+    /// [`ColdConn::saved_syn`]), written through
     /// [`Self::sess_addr_mut`] and, for the recorded SYN, once at accept; an HTTP/2 stream
     /// reads its connection's ([`Self::h2_child_init`]), so the box is never cloned per
     /// stream.
@@ -2282,7 +2283,7 @@ impl StreamCore {
         self.rep_window(facts) > 0 || self.pending_resp.as_deref().is_some_and(PendingOut::has_output)
     }
 
-    /// `timeout tunnel` for this stream (see [`TcpSession::tunnel_ms`]); `mode` is the
+    /// `timeout tunnel` for this stream (see [`StreamCore::tunnel_ms`]); `mode` is the
     /// connection's ([`ConnFacts::mode`]).
     #[must_use]
     pub fn tunnel_ms(&self, facts: &ConnFacts) -> Option<u32> {
@@ -2346,7 +2347,7 @@ impl StreamCore {
         self.flags.set(sess_flags::SRV_FIN_ARMED);
     }
 
-    /// See [`TcpSession::apply_fin_timeouts`].
+    /// See the engine's `apply_fin_timeouts`.
     #[cold]
     #[inline(never)]
     pub fn apply_fin_timeouts(&mut self, local: &mut StreamLocal, now: Tick, cli_fin: u32, srv_fin: u32) {
@@ -2629,6 +2630,12 @@ impl StreamCore {
         self.bc_flags & 1 != 0
     }
 
+    /// Sets the `bc_idle` bit (`set_bc_idle` on the session).
+    #[inline]
+    pub fn set_bc_idle(&mut self, idle: bool) {
+        self.bc_flags = if idle { self.bc_flags | 1 } else { self.bc_flags & !1 };
+    }
+
     /// [`TcpSession::bc_src`].
     #[must_use]
     pub fn bc_src_active(&self) -> Option<SocketAddr> {
@@ -2802,15 +2809,6 @@ impl TcpSession {
     #[inline]
     pub fn sess_dst(&self) -> Option<SocketAddr> {
         self.sess_addr.as_deref().and_then(|a| a.dst)
-    }
-
-    /// The SYN the kernel recorded for the connection (`bind tcp-ss`), read once at accept;
-    /// `None` on a connection whose bind did not ask for it. What the `fc_saved_syn`
-    /// fetch reads.
-    #[inline]
-    #[must_use]
-    pub fn saved_syn(&self) -> Option<&[u8]> {
-        self.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref())
     }
 
     /// The session's addresses to write, boxed on first use (once per connection that sets
@@ -3757,7 +3755,7 @@ impl TcpSession {
     /// disabled; a side whose write Alcyon has shut (it sent the client its FIN,
     /// `ScState::ShutW`) runs the frontend's `timeout client-fin` where it is set, else
     /// `timeout client`; `timeout tunnel` still replaces the base timeout (T267). The fin
-    /// timeout is the engine's to apply ([`Self::apply_fin_timeouts`]): this arms the base one
+    /// timeout is the engine's to apply (the engine's `apply_fin_timeouts`): this arms the base one
     /// and marks the side, so the common pass is one state compare.
     #[inline]
     pub(crate) fn arm_client(&mut self, now: Tick) {
@@ -3774,16 +3772,6 @@ impl TcpSession {
     /// `arm_client` re-arms it with `timeout client`.
     pub(crate) fn arm_handshake(&mut self, now: Tick, client_hs_ms: u32) {
         self.local.arm_handshake(now, client_hs_ms);
-    }
-
-    /// `timeout client-fin` (the frontend's, `cli_fin`) and `timeout server-fin` (the
-    /// backend's, `srv_fin`), in ms, 0 unset, over the timer of each side the pass just armed
-    /// while its write direction was shut (`sess_flags::FIN_ARMED`). The engine calls it
-    /// after [`Self::advance`] when one of those bits is set.
-    #[cold]
-    #[inline(never)]
-    pub fn apply_fin_timeouts(&mut self, now: Tick, cli_fin: u32, srv_fin: u32) {
-        self.core.apply_fin_timeouts(&mut self.local, now, cli_fin, srv_fin);
     }
 
     /// The deadline of an HTTP/2 connection (`h2c_update_timeout`, `src/mux_h2.c`). With a
@@ -3821,16 +3809,6 @@ impl TcpSession {
         self.core.flags.set_to(sess_flags::H2_HEAD_PARTIAL, partial);
         let to = if h2.last_client_stream_id > 0 && !partial && self.keep_alive_ms != 0 { self.keep_alive_ms } else { self.facts.http_request_ms };
         self.local.cli_exp = if to != 0 { self.h2_idle_start.add(to) } else { client };
-    }
-
-    /// `timeout tunnel` for this stream, the backend's or the one `set-timeout tunnel` gave
-    /// it (`s->tunnel_timeout`), while it is a tunnel: a TCP stream once its server is
-    /// connected, an HTTP one once both its request and its response are one (a `101`, or
-    /// a `2xx` to `CONNECT`). Then it replaces `timeout client` and `timeout server` on both
-    /// sides; without it those two go on.
-    #[must_use]
-    pub fn tunnel_ms(&self) -> Option<u32> {
-        self.core.tunnel_ms(&self.facts)
     }
 
     /// The chosen backend's `timeout tunnel` and `timeout queue` apply from here (`stream_set_backend`).
@@ -3895,7 +3873,7 @@ impl TcpSession {
     /// The server's I/O timer, as [`Self::arm_client`]'s: a side Alcyon no longer reads
     /// (`ScState::ShutR`) waits nothing, a side whose write Alcyon has shut (`ScState::ShutW`)
     /// runs the backend's `timeout server-fin` where it is set, else `timeout server` (applied
-    /// by [`Self::apply_fin_timeouts`], as the client's).
+    /// by the engine's `apply_fin_timeouts`, as the client's).
     #[inline]
     fn arm_server(&mut self, now: Tick) {
         self.core.arm_server(&self.local, &self.facts, now);
@@ -6274,7 +6252,7 @@ impl TcpSession {
     /// until a timeout fired (T261).
     /// One pass of the state machine and its re-arms. A side re-armed while its write
     /// direction is shut (`ScState::ShutW`) is left marked (`sess_flags::FIN_ARMED`) for the
-    /// engine to apply `timeout client-fin`/`server-fin` over ([`Self::apply_fin_timeouts`]).
+    /// engine to apply `timeout client-fin`/`server-fin` over (the engine's `apply_fin_timeouts`).
     /// A pass that drives a `socks4` handshake rebuilds its request with the port offset the
     /// engine set for it ([`set_socks4_port_ofst`]).
     pub fn advance(&mut self, now: Tick) {
