@@ -25,7 +25,7 @@ use crate::syslog::SyslogTarget;
 use crate::srv_set::{ServerArrays, ServerIdArrays};
 use alcyon_config::LogLevel;
 use crate::txn::MsgState;
-use crate::proxy::{sess_flags, ClientProto, TcpSession, Timeouts};
+use crate::proxy::{sess_flags, ClientProto, NOLINGER_SRV, TcpSession, Timeouts};
 use crate::raw;
 use alcyon_config::{BalanceAlgorithm, Config, Mode, StickRule, UseBackendRule};
 use alcyon_proto::endpoint::ScState;
@@ -13680,8 +13680,8 @@ const SRV_PARK_MS: u32 = 100;
 
 /// Detaches the server connection from the session: into the idle pool when it can carry
 /// another request, closed otherwise. The server slot it held is released either way.
-fn release_server(
-    entry: &mut SessionEntry,
+fn release_server<S: StreamSlot>(
+    s: &mut S,
     proxies: &crate::table::Table,
     fdtab: &mut FdTab,
     poller: &mut Poller,
@@ -13689,65 +13689,71 @@ fn release_server(
     reusable: bool,
 ) {
     // A parked or kept connection has already left the server's count of connections in use.
-    let parked = entry.sess.srv_uncounted();
+    // (`srv_uncounted` reads only stream state, so it is inlined here.)
+    let parked = s.core().flags.has(sess_flags::SRV_KEPT) || s.core().srv_park_exp.is_set();
+    // The pool key is a connection-level value (`sess_addr`), reached through the session
+    // entry: `TcpSession::pool_conn_key` is its accessor (it reads only the owner's
+    // `sess_addr`, so it is computed once here, before the release decision). `map_or`
+    // returns 0 for a non-`SessionEntry` slot, matching the method's own `None` semantics.
+    let pool_key = s.as_session_entry().map_or(0, |e| e.sess.pool_conn_key());
     let mut actconn_released = false;
-    if let Some(srv_fd) = entry.sess.srv.take() {
+    if let Some(srv_fd) = s.core_mut().srv.take() {
         let sfd = srv_fd.as_raw_fd();
-        entry.route.srv_raw_fd = None;
+        s.route_mut().srv_raw_fd = None;
         let reusable = reusable
-            && matches!(entry.sess.srv_state, ScState::Ready | ScState::Established)
+            && matches!(s.core().srv_state, ScState::Ready | ScState::Established)
             // A tunnel whose SOCKS4 handshake has not finished cannot be pooled.
-            && !entry.sess.socks4_active()
+            && !s.core().socks4_active()
             // A connection that opened with a PROXY header speaks for this client only.
-            && !entry.sess.flags.has(sess_flags::SEND_PROXY_PREPENDED)
+            && !s.core().flags.has(sess_flags::SEND_PROXY_PREPENDED)
             // A TLS session goes to the pool with its socket, once it is established.
-            && entry.sess.srv_xprt.is_ready()
+            && s.core().srv_xprt.is_ready()
             // An h2 connection with no stream open and no GOAWAY (T540).
-            && entry.sess.srv_xprt.reusable()
-            && proxies.get(entry.route.srv_backend_idx).is_some_and(|p| {
+            && s.core().srv_xprt.reusable()
+            && proxies.get(s.route().srv_backend_idx).is_some_and(|p| {
                 p.http_reuse != alcyon_config::HttpReuse::Never
                     // An h2 connection is its session's under `safe` (T540, `session_add_conn`).
-                    && !(p.http_reuse == alcyon_config::HttpReuse::Safe && entry.sess.srv_xprt.is_h2())
+                    && !(p.http_reuse == alcyon_config::HttpReuse::Safe && s.core().srv_xprt.is_h2())
             });
         // Whether the server closes it later is an event on it while it is idle
         // (`IdlePool::idle_event`): nothing is probed, here or when it is taken (T434).
         // The pool is keyed by server; a server that maps the destination may have been
         // connected anywhere, so its connections are not pooled.
-        let xprt = std::mem::replace(&mut entry.sess.srv_xprt, crate::xprt::ServerXprt::Plain);
+        let xprt = std::mem::replace(&mut s.core_mut().srv_xprt, crate::xprt::ServerXprt::Plain);
         // Only a server's connections are pooled (`srv_add_to_idle_list` needs one).
-        let key = entry
-            .sess
-            .target_addr
+        let target_addr = s.core().target_addr;
+        let (srv_backend_idx, target_server_idx) = (s.route().srv_backend_idx, s.route().target_server_idx);
+        let key = target_addr
             .filter(|&a| reusable && !maps_destination(a))
-            .and_then(|addr| idle_key(addr, entry.route.srv_backend_idx, entry.route.target_server_idx, xprt.sni().map(str::to_string), entry.sess.pool_conn_key()));
-        if let (Some(key), Some(be)) = (key, proxies.get(entry.route.srv_backend_idx)) {
+            .and_then(|addr| idle_key(addr, srv_backend_idx, target_server_idx, xprt.sni().map(str::to_string), pool_key));
+        if let (Some(key), Some(be)) = (key, proxies.get(s.route().srv_backend_idx)) {
             let cfg = be.ids.server_pool(key.srv.1);
             let used = be.srv_set().actconn_at(key.srv.1) + u32::from(parked);
             // Out of use before it counts as idle (`srv_add_to_idle_list` moves it from one
             // count to the other at once): in use and idle at the same time, another worker
             // weighing a release saw one connection more than there were and closed one the
             // next burst needed (T224). `used` above still counts it, as `HAProxy`'s does.
-            release_server_actconn(entry, proxies, parked);
+            release_server_actconn(s, proxies, parked);
             actconn_released = true;
             // Idle, it stays in this worker's epoll set, for reads only (`h1_detach`
             // subscribing it `SUB_RETRY_RECV`): its server's close is an event on it
             // (`IdlePool::idle_event`), and the request that takes it again from this
             // worker's lists registers nothing (T434). After a response it waits for reads
             // already: no `epoll_ctl`.
-            if entry.route.srv_interest != Interest::READ {
+            if s.route().srv_interest != Interest::READ {
                 let _ = poller.modify(srv_fd.as_fd(), raw_fd_to_u64(sfd), true, false);
             }
-            entry.route.srv_interest = Interest::NONE;
+            s.route_mut().srv_interest = Interest::NONE;
             fdtab.set_idle(sfd);
             // An h2 connection is one a first request may take under `aggressive` from its
             // first response on: `HAProxy` keeps it in the server's available list (A.3 row 7,
             // 1 connection for 5 clients one after the other; T540).
-            let safe = entry.route.srv_served >= 2 || xprt.is_h2();
+            let safe = s.route().srv_served >= 2 || xprt.is_h2();
             idle_pool.ensure_sized(proxies);
-            if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: entry.sess.bc_src, req_count: entry.route.bs_id }, safe, cfg, used, crate::txnlog::loop_now()) {
+            if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: s.core().bc_src, req_count: s.route().bs_id }, safe, cfg, used, crate::txnlog::loop_now()) {
                 // Closing its only descriptor takes it out of the epoll set.
                 fdtab.remove(sfd);
-                if entry.sess.nolinger_srv() {
+                if s.core().bc_flags & NOLINGER_SRV != 0 {
                     raw::abort_with_rst(conn.fd.as_fd());
                 }
                 conn.close();
@@ -13755,9 +13761,9 @@ fn release_server(
         } else {
             let _ = poller.delete(srv_fd.as_fd());
             fdtab.remove(sfd);
-            entry.route.srv_interest = Interest::NONE;
+            s.route_mut().srv_interest = Interest::NONE;
             let mut xprt = xprt;
-            if entry.sess.nolinger_srv() {
+            if s.core().bc_flags & NOLINGER_SRV != 0 {
                 // `PR_O_TCP_NOLING`: close with SO_LINGER {1,0}, no close_notify (SE_SHW_SILENT).
                 raw::abort_with_rst(srv_fd.as_fd());
             } else {
@@ -13765,23 +13771,23 @@ fn release_server(
             }
         }
     }
-    entry.route.srv_raw_fd = None;
-    entry.sess.srv_park_exp = Tick::ETERNITY;
-    entry.sess.flags.clear(sess_flags::SRV_KEPT);
-    entry.sess.srv_xprt = crate::xprt::ServerXprt::Plain;
-    entry.sess.clear_socks4();
+    s.route_mut().srv_raw_fd = None;
+    s.core_mut().srv_park_exp = Tick::ETERNITY;
+    s.core_mut().flags.clear(sess_flags::SRV_KEPT);
+    s.core_mut().srv_xprt = crate::xprt::ServerXprt::Plain;
+    s.core_mut().clear_socks4();
     if !actconn_released {
-        release_server_actconn(entry, proxies, parked);
+        release_server_actconn(s, proxies, parked);
     }
-    entry.route.target_server_idx = None;
-    entry.sess.target_addr = None;
-    entry.sess.bc_src = None;
-    entry.sess.bc_err = None;
-    entry.route.srv_served = 0;
-    entry.sess.srv_state = ScState::Init;
+    s.route_mut().target_server_idx = None;
+    s.core_mut().target_addr = None;
+    s.core_mut().bc_src = None;
+    s.core_mut().bc_err = None;
+    s.route_mut().srv_served = 0;
+    s.core_mut().srv_state = ScState::Init;
     // The next server connection is a new one and gets its own PROXY header.
-    if entry.sess.facts.mode == Mode::Http {
-        entry.sess.flags.clear(sess_flags::SEND_PROXY_PREPENDED);
+    if s.facts().mode == Mode::Http {
+        s.core_mut().flags.clear(sess_flags::SEND_PROXY_PREPENDED);
     }
 }
 
@@ -14099,8 +14105,8 @@ fn h2_local_reply_over_open_request(child: Option<&crate::proxy::H2Child>, txn: 
 
 /// Ends the HTTP session: the server connection is pooled if `reusable`, the client
 /// connection closed.
-fn close_http_session(
-    entry: &mut SessionEntry,
+fn close_http_session<S: StreamSlot>(
+    s: &mut S,
     proxies: &crate::table::Table,
     fdtab: &mut FdTab,
     poller: &mut Poller,
@@ -14109,17 +14115,21 @@ fn close_http_session(
 ) {
     // A transaction that ends with its connection, not through `end_txn` (cut short by
     // either side), logs here, while its request and response are still known.
-    if entry.sess.strm.txn.is_some() && entry.route.log_line.is_none() {
-        set_stream_log(entry, proxies, std::process::id());
+    if s.core().strm.txn.is_some() && s.route().log_line.is_none() {
+        if let Some(entry) = s.as_session_entry_mut() {
+            set_stream_log(entry, proxies, std::process::id());
+        }
     }
-    release_server(entry, proxies, fdtab, poller, idle_pool, reusable);
-    if matches!(entry.sess.cli_state, ScState::Ready | ScState::Established | ScState::ShutR) {
-        entry.sess.shutw_cli();
+    release_server(s, proxies, fdtab, poller, idle_pool, reusable);
+    if matches!(s.core().cli_state, ScState::Ready | ScState::Established | ScState::ShutR) {
+        if let Some(entry) = s.as_session_entry_mut() {
+            entry.sess.shutw_cli();
+        }
     }
-    entry.sess.strm.txn = None;
-    entry.sess.cli_state = ScState::Closed;
-    entry.sess.srv_state = ScState::Closed;
-    entry.sess.ending.get_or_insert(crate::proxy::Ending::Complete);
+    s.core_mut().strm.txn = None;
+    s.core_mut().cli_state = ScState::Closed;
+    s.core_mut().srv_state = ScState::Closed;
+    s.core_mut().ending.get_or_insert(crate::proxy::Ending::Complete);
 }
 
 /// `srv_inc_sess_ctr`: a stream was assigned to the server at `addr` of backend `be_idx`,
@@ -15578,17 +15588,19 @@ impl EngineDispatcher<'_> {
     /// both, and logs `400 ... PH--` (T281). Alcyon stopped forwarding at the error and waited:
     /// the server, holding a request with no end, answered or timed out, and that answer
     /// reached the client. `true` when the transaction ended here.
-    fn request_body_broken(
-        entry: &mut SessionEntry,
+    fn request_body_broken<S: StreamSlot>(
+        s: &mut S,
         proxies: &crate::table::Table,
         fdtab: &mut FdTab,
         poller: &mut Poller,
         idle_pool: &mut IdlePool,
     ) -> bool {
-        if entry.sess.is_h2() || entry.sess.facts.client_proto == ClientProto::H3 {
+        // `is_h2` is the connection's H2 flag (carried by `ColdConn`), not a stream state.
+        let is_h2 = s.parts().cc.is_h2;
+        if is_h2 || s.facts().client_proto == ClientProto::H3 {
             return false;
         }
-        let Some(txn) = entry.sess.strm.txn.as_ref().filter(|t| {
+        let Some(txn) = s.core().strm.txn.as_ref().filter(|t| {
             !t.local
                 && !t.aborted
                 && t.error.is_none()
@@ -15601,20 +15613,20 @@ impl EngineDispatcher<'_> {
         }) else {
             return false;
         };
-        if !txn.req.check_body(entry.sess.req.readable()).stuck(entry.sess.req.len(), entry.sess.facts.bufsize) {
+        if !txn.req.check_body(s.core().req.readable()).stuck(s.core().req.len(), s.facts().bufsize) {
             return false;
         }
-        if let Some(srv) = entry.sess.srv.as_ref() {
+        if let Some(srv) = s.core().srv.as_ref() {
             raw::abort_with_rst(srv.as_fd());
         }
         // Nothing of it forwarded yet (held whole, `MsgState::holds_trailer`): `HAProxy` never
         // made it a request (`PR`, as `<BADREQ>`).
         let term = if matches!(txn.req, MsgState::Head { .. }) { *b"PR" } else { *b"PH" };
-        entry.sess.strm.log.status = Some(400);
-        entry.sess.strm.log.term = Some(term);
-        entry.sess.req.clear();
-        entry.sess.rep.clear();
-        close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
+        s.core_mut().strm.log.status = Some(400);
+        s.core_mut().strm.log.term = Some(term);
+        s.core_mut().req.clear();
+        s.core_mut().rep.clear();
+        close_http_session(s, proxies, fdtab, poller, idle_pool, false);
         true
     }
 
