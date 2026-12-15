@@ -15567,17 +15567,18 @@ impl EngineDispatcher<'_> {
     /// idle one at once too; after an aborted stream it waits for `timeout client`).
     /// Kept instead, the stream held its server connection for `timeout client`, then
     /// the connection a second one after its GOAWAY (T269).
-    fn h2_client_left(
-        entry: &mut SessionEntry,
+    fn h2_client_left<S: StreamSlot>(
+        s: &mut S,
         proxies: &crate::table::Table,
         fdtab: &mut FdTab,
         poller: &mut Poller,
         idle_pool: &mut IdlePool,
     ) -> bool {
-        if entry.sess.cli_state != ScState::ShutR || !crate::h2_bridge::abort_on_client_left(&mut entry.sess.core) {
+        let cli_state = s.core().cli_state;
+        if cli_state != ScState::ShutR || !crate::h2_bridge::abort_on_client_left(s.core_mut()) {
             return false;
         }
-        close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
+        close_http_session(s, proxies, fdtab, poller, idle_pool, false);
         true
     }
 
