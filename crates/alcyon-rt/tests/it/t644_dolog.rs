@@ -141,16 +141,17 @@ fn a_request_do_log_reads_live_fetches_of_the_connection_and_request() {
          log-format \"live src=%[src,ipmask(8)] dst=%[dst,ipmask(8)] so=%[so_name] pp=%[fc_pp_tlv(0x01)] \
          syn=%[fc_saved_syn,length] ssl=%[ssl_fc] crt=%[ssl_fc_crtname] \
          cap=%[capture.req.hdr(0)] \
-         id=%[unique-id] prio=%[prio_class] st=%[txn.sess_term_state] mr=%[cur_max_retries] %OG\"\n  \
+         id=%[unique-id] ph=%[req.proto_http] ver=%[req.ver] cm=%[capture.req.method] cu=%[capture.req.uri] lr=%[last_rule_line] prio=%[prio_class] st=%[txn.sess_term_state] mr=%[cur_max_retries] %OG\"\n  \
          log-steps close\n  http-request do-log\n  default_backend be\n\nbackend be\n  server app1 {{be}}\n"
     );
-    // `syn=` and `mr=` are rendered but not compared: Alcyon differs from HAProxy on both
-    // (`fc_saved_syn` without `tcp-ss` is `-`, not `0`; `cur_max_retries` at the rule is the
-    // backend's count, not 0), recorded in tasks/T678.
+    // `syn=`, `mr=`, `ph=`, `cm=` and `cu=` are rendered but not compared: Alcyon differs from
+    // HAProxy on each (`fc_saved_syn` without `tcp-ss` is `-`, not `0`; `cur_max_retries` at the
+    // rule is the backend's count, not 0; `req.proto_http` and `capture.req.method`/`uri` read
+    // the request where HAProxy gives none), recorded in tasks/T678.
     let got: Vec<String> = lines_for(&cfg)
         .iter()
-        .map(|l| l.split(' ').filter(|w| !w.starts_with("syn=") && !w.starts_with("mr=")).collect::<Vec<_>>().join(" "))
+        .map(|l| l.split(' ').filter(|w| !["syn=", "mr=", "ph=", "cm=", "cu="].iter().any(|p| w.starts_with(p))).collect::<Vec<_>>().join(" "))
         .collect();
-    let want = |step: &str| format!("live src=127.0.0.0 dst=127.0.0.0 so=l1 pp=- ssl=0 crt=- cap=x id=id1 prio=0 st=-- {step}");
+    let want = |step: &str| format!("live src=127.0.0.0 dst=127.0.0.0 so=l1 pp=- ssl=0 crt=- cap=x id=id1 ver=1.1 lr=- prio=0 st=-- {step}");
     assert_eq!(got, [want("http-req"), want("txn_close")]);
 }
