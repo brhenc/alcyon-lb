@@ -11210,10 +11210,10 @@ fn emit_tcp_req_conn_do_log(
 fn emit_tcp_req_sess_do_log(
     proxy: &Proxy,
     emit: LogEmit<'_>,
-    sess: &TcpSession,
+    live: &LiveStream<'_>,
     ctx: &mut alcyon_sample::PhaseCtx<'_>,
 ) {
-    let mut data = session_log_data(sess, proxy, proxy, emit.pid);
+    let mut data = session_log_data_of(live.parts.core, live.parts.facts, live.parts.local, &live.cc, proxy, proxy, emit.pid);
     data.bytes_in = 0;
     data.bytes_out = 0;
     if let Some(facts) = ctx.stream.as_mut() {
@@ -11222,7 +11222,7 @@ fn emit_tcp_req_sess_do_log(
     }
     ctx.log_origin = Some(alcyon_config::ast::logging::LogProfileStepKind::TcpReqSess.og_name());
     let sc = SampleContext { phase: ctx, live: None };
-    emit_step_log_with(proxy, emit, alcyon_config::ast::logging::LogProfileStepKind::TcpReqSess, stream_log_level(sess.strm.log.log_level, proxy, false), &data, &sc);
+    emit_step_log_with(proxy, emit, alcyon_config::ast::logging::LogProfileStepKind::TcpReqSess, stream_log_level(live.parts.core.strm.log.log_level, proxy, false), &data, &sc);
     ctx.log_origin = None;
 }
 
@@ -11232,10 +11232,10 @@ fn emit_tcp_req_cont_do_log(
     fe: &Proxy,
     be: &Proxy,
     emit: LogEmit<'_>,
-    sess: &TcpSession,
+    live: &LiveStream<'_>,
     ctx: &mut alcyon_sample::PhaseCtx<'_>,
 ) {
-    let mut data = session_log_data(sess, fe, be, emit.pid);
+    let mut data = session_log_data_of(live.parts.core, live.parts.facts, live.parts.local, &live.cc, fe, be, emit.pid);
     data.bytes_in = 0;
     data.bytes_out = 0;
     if let Some(facts) = ctx.stream.as_mut() {
@@ -11244,7 +11244,7 @@ fn emit_tcp_req_cont_do_log(
     }
     ctx.log_origin = Some(alcyon_config::ast::logging::LogProfileStepKind::TcpReqCont.og_name());
     let sc = SampleContext { phase: ctx, live: None };
-    emit_step_log_with(fe, emit, alcyon_config::ast::logging::LogProfileStepKind::TcpReqCont, stream_log_level(sess.strm.log.log_level, fe, false), &data, &sc);
+    emit_step_log_with(fe, emit, alcyon_config::ast::logging::LogProfileStepKind::TcpReqCont, stream_log_level(live.parts.core.strm.log.log_level, fe, false), &data, &sc);
     ctx.log_origin = None;
 }
 
@@ -11591,7 +11591,7 @@ fn eval_tcp_req_session_rules(
             }
             alcyon_config::TcpReqSessionAction::DoLog => {
                 if let Some(emit) = step_emit {
-                    emit_tcp_req_sess_do_log(proxy, *emit, sess, &mut ctx);
+                    emit_tcp_req_sess_do_log(proxy, *emit, &sess.live(), &mut ctx);
                 }
             }
             alcyon_config::TcpReqSessionAction::SetFcTos { expr } | alcyon_config::TcpReqSessionAction::SetTos { expr } => {
@@ -11872,7 +11872,7 @@ fn eval_tcp_req_content_rules(
             }
             alcyon_config::TcpReqContentAction::DoLog => {
                 if let Some(emit) = step_emit {
-                    emit_tcp_req_cont_do_log(&proxies[fe_idx], proxy, *emit, sess, &mut ctx);
+                    emit_tcp_req_cont_do_log(&proxies[fe_idx], proxy, *emit, &sess.live(), &mut ctx);
                 }
             }
             alcyon_config::TcpReqContentAction::SetLogLevel(level) => {
@@ -14831,50 +14831,71 @@ fn flush_pending_nice(updates: &mut Vec<(TaskRef, i16)>, task: TaskRef) {
 impl EngineDispatcher<'_> {
     /// What the sample fetches of a request rule see: the session, the proxy whose rules
     /// run (for its counters), and the proxies' state.
-    fn request_ctx<'a>(sess: &'a TcpSession, proxy: &Proxy, view: &'a ProxiesView<'a>, stick: &'a StickView<'a>) -> alcyon_sample::PhaseCtx<'a> {
+    /// The request context a request rule's condition sees, built from the stream's parts and
+    /// its connection: `core`, `facts` and `local` are the stream's own fields (they are not,
+    /// despite being a whole `TcpSession`, connection fields), and `cc` carries the connection's
+    /// (`proxy_info`, `sess_addr`, `cli_xprt` and the TLS/QUIC facts).
+    fn request_ctx_of<'a>(
+        core: &'a crate::proxy::StreamCore,
+        facts: &'a crate::proxy::ConnFacts,
+        local: &'a crate::proxy::StreamLocal,
+        cc: &crate::proxy::ColdConn<'a>,
+        proxy: &Proxy,
+        view: &'a ProxiesView<'a>,
+        stick: &'a StickView<'a>,
+    ) -> alcyon_sample::PhaseCtx<'a> {
+        let fc_fd = cc.fc_tcp_fd();
+        let bc_fd = core.srv.as_ref().map(|f| f.as_raw_fd());
+        let tcp_info: Option<fn(i32, u8) -> Option<u32>> = (fc_fd.is_some() || bc_fd.is_some()).then_some(crate::raw::tcp_info_val);
         alcyon_sample::PhaseCtx {
             proxies: Some(view),
             stick: Some(stick),
-            fc_tcp_fd: sess.fc_tcp_fd(),
-            bc_tcp_fd: sess.srv.as_ref().map(|f| f.as_raw_fd()),
-            tcp_info: tcp_info_reader(sess),
-            client_addr: sess.local.client_addr,
-            server_addr: sess.local.server_addr,
-            fc_src: sess.fc_src(),
-            so_name: sess.facts.so_name.as_deref(),
-            so_id: sess.so_id_opt(),
-            fc_dst: sess.fc_dst(),
-            is_first_req: sess.local.is_first_req,
-            proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
-            saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
-            ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
-            quic_acks: sess.quic_facts(),
-            fc_http_major: sess.fc_http_major(),
-            bc_http_major: sess.bc_http_major(),
-            req_version: sess.client_version(),
-            ssl_bc: sess.srv_xprt.ssl_facts(),
-        ssl_s_leaf: sess.srv_xprt.peer_leaf(),
+            fc_tcp_fd: fc_fd,
+            bc_tcp_fd: bc_fd,
+            tcp_info,
+            client_addr: local.client_addr,
+            server_addr: local.server_addr,
+            fc_src: facts.fc_src,
+            so_name: facts.so_name.as_deref(),
+            so_id: facts.so_id_opt(),
+            fc_dst: facts.fc_dst,
+            is_first_req: local.is_first_req,
+            proxy_tlvs: cc.proxy_tlvs(),
+            saved_syn: cc.saved_syn(),
+            ssl_fc: cc.ssl_fc(),
+            quic_acks: cc.quic_facts(),
+            fc_http_major: cc.fc_http_major(),
+            bc_http_major: core.bc_http_major_with(facts.mode),
+            req_version: core.client_version_with(facts.client_proto, cc.is_h2),
+            ssl_bc: core.srv_xprt.ssl_facts(),
+            ssl_s_leaf: core.srv_xprt.peer_leaf(),
             // The body a `wait-for-body` saw; otherwise the bytes in the buffer.
-            req_body: match txn_req_body(sess) {
+            req_body: match txn_req_body(core) {
                 Some(body) => Some(body),
-                None if sess.req.readable().is_empty() => None,
-                None => Some(sess.req.readable()),
+                None if core.req.readable().is_empty() => None,
+                None => Some(core.req.readable()),
             },
-            raw_req: (sess.facts.mode == Mode::Tcp).then(|| sess.req.readable()),
+            raw_req: (facts.mode == Mode::Tcp).then(|| core.req.readable()),
             htx: None,
-            htx_slice: sess.htx_slice(),
-            req_uri: sess.req_uri.as_deref(),
-            req_method: sess.req_method.as_deref(),
-            req_headers: sess.req_headers.as_deref(),
-            act_conn: proxy.listener_act_conn(sess.so_id_opt()),
-            unique_id: sess.strm.log.unique_id.as_deref(),
-            accept_date: Some(sess.strm.log.date()),
-            captures_req_hdr: Some(&sess.strm.log.req_captures),
-            captures_res_hdr: Some(&sess.strm.log.res_captures),
-            last_rule: last_rule_at(sess.strm.log.last_rule),
-            uniq_id: Some(sess.strm.log.uniq_id),
+            htx_slice: core.htx_slice(),
+            req_uri: core.req_uri.as_deref(),
+            req_method: core.req_method.as_deref(),
+            req_headers: core.req_headers.as_deref(),
+            act_conn: proxy.listener_act_conn(facts.so_id_opt()),
+            unique_id: core.strm.log.unique_id.as_deref(),
+            accept_date: Some(core.strm.log.date()),
+            captures_req_hdr: Some(&core.strm.log.req_captures),
+            captures_res_hdr: Some(&core.strm.log.res_captures),
+            last_rule: last_rule_at(core.strm.log.last_rule),
+            uniq_id: Some(core.strm.log.uniq_id),
             ..Default::default()
         }
+    }
+
+    /// The request context, from a whole session: the stream's parts plus the connection,
+    /// which is the shape every call site already has.
+    fn request_ctx<'a>(sess: &'a TcpSession, proxy: &Proxy, view: &'a ProxiesView<'a>, stick: &'a StickView<'a>) -> alcyon_sample::PhaseCtx<'a> {
+        Self::request_ctx_of(&sess.core, &sess.facts, &sess.local, &sess.cold_conn(), proxy, view, stick)
     }
 
     /// The backend a request goes to: the first `use_backend` rule that holds and names a
@@ -18785,8 +18806,8 @@ impl EngineDispatcher<'_> {
 
     /// What a `stats` rule's condition and its `http-error` template see of the stream: the
     /// request line, headers, addresses, and the proxy as frontend and backend.
-    fn stats_ctx<'a>(sess: &'a crate::proxy::TcpSession, view: &'a ProxiesView<'a>, serving: usize) -> alcyon_sample::PhaseCtx<'a> {
-        Self::stats_ctx_of(&sess.core, &sess.facts, &sess.local, &sess.cold_conn(), view, serving)
+    fn stats_ctx<'a>(live: &'a LiveStream<'a>, view: &'a ProxiesView<'a>, serving: usize) -> alcyon_sample::PhaseCtx<'a> {
+        Self::stats_ctx_of(live.parts.core, live.parts.facts, live.parts.local, &live.cc, view, serving)
     }
 
     /// [`Self::stats_ctx`] from the stream's parts and its connection's ([`ColdConn`]).
@@ -18832,7 +18853,8 @@ impl EngineDispatcher<'_> {
         let registry = sample_registry();
         let Some(cond) = cond else { return true };
         let view = ProxiesView(proxies);
-        let ctx = Self::stats_ctx(sess, &view, serving);
+        let live = sess.live();
+        let ctx = Self::stats_ctx(&live, &view, serving);
         eval_condition(cond, &ctx.as_ctx(), &proxies[serving].acls, registry)
     }
 
@@ -18879,7 +18901,8 @@ impl EngineDispatcher<'_> {
                     {
                         // `%s` is `<STATS>` for a stream the stats applet serves.
                         let view = ProxiesView(proxies);
-                        let ctx = Self::stats_ctx(sess, &view, serving);
+                        let live = sess.live();
+                        let ctx = Self::stats_ctx(&live, &view, serving);
                         let data = crate::logfmt::LogData { server: Some("<STATS>"), ..crate::logfmt::LogData::of_context(&ctx.as_ctx()) };
                         build_templated_error_response(status, content_type, reply, Some(&data), &ctx.as_ctx(), registry)
                     }
