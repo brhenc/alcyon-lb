@@ -19464,25 +19464,25 @@ impl EngineDispatcher<'_> {
         let act_conn = proxies[proxy_idx].listener_act_conn(entry.sess.so_id_opt());
         // The stream a `do-resolve` wakes (T489).
         let my_task = entry.task;
-        let eval_http_rules_held = |rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], compiled: &[crate::rule_compiled::Rule], acls: &alcyon_sample::Acls, sess: &mut TcpSession, be_retries: u16, fe_name: Option<&str>, be_name: Option<&str>, pages_idx: usize, be_stage: bool, start: usize| -> Result<RuleFlow, u16> {
+        let eval_http_rules_held = |rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], compiled: &[crate::rule_compiled::Rule], acls: &alcyon_sample::Acls, entry: &mut SessionEntry, be_retries: u16, fe_name: Option<&str>, be_name: Option<&str>, pages_idx: usize, be_stage: bool, start: usize| -> Result<RuleFlow, u16> {
             // CP4a-2: what does not change while the rules run, once for the phase; each rule's
             // context is this and the live session, read at the fetch (`LiveReq`).
-            let (fc_fd, bc_fd, tcp_info_reader) = tcp_info_from_sess(sess);
+            let (fc_fd, bc_fd, tcp_info_reader) = tcp_info_from_sess(&entry.sess);
             let phase = alcyon_sample::PhaseCtx {
                 proxies: Some(&ProxiesView(proxies)),
                 fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
-                sid: sess.h2_active().map(|a| i64::from(a.id)).or(Some(i64::from(sess.req_index))),
-                fc_src: sess.fc_src(),
-                so_id: sess.so_id_opt(),
-                fc_dst: sess.fc_dst(),
-                is_first_req: sess.local.is_first_req,
+                sid: entry.sess.h2_active().map(|a| i64::from(a.id)).or(Some(i64::from(entry.sess.req_index))),
+                fc_src: entry.sess.fc_src(),
+                so_id: entry.sess.so_id_opt(),
+                fc_dst: entry.sess.fc_dst(),
+                is_first_req: entry.sess.local.is_first_req,
                 fc_tcp_fd: fc_fd,
                 bc_tcp_fd: bc_fd,
                 tcp_info: tcp_info_reader,
-                quic_acks: sess.quic_facts(),
-                fc_http_major: sess.fc_http_major(),
-                bc_http_major: sess.bc_http_major(),
-                req_version: sess.client_version(),
+                quic_acks: entry.sess.quic_facts(),
+                fc_http_major: entry.sess.fc_http_major(),
+                bc_http_major: entry.sess.bc_http_major(),
+                req_version: entry.sess.client_version(),
                 // `ssl_bc` stays `None`: the parser refuses every `ssl_bc*` fetch in a request
                 // rule, as HAProxy does (`rule_exprs.rs`, "server-side connection"; T341).
                 htx: None,
@@ -19490,26 +19490,26 @@ impl EngineDispatcher<'_> {
                 be_name,
                 fe_id: fe_name.and_then(|n| proxies.iter().find(|p| p.has_frontend && p.name == n)).map(|p| p.ids.iid),
                 be_id: be_name.and_then(|n| proxies.iter().find(|p| p.has_backend && p.name == n)).map(|p| p.ids.iid),
-                accept_date: Some(sess.strm.log.date()),
-                request_date: Some(request_date(&sess.strm.log)),
+                accept_date: Some(entry.sess.strm.log.date()),
+                request_date: Some(request_date(&entry.sess.strm.log)),
                 // The request's time to its first byte after the connection's handshakes
                 // (`s->logs.t_idle`, `%Ti`), as `req.timer.idle` reads it in a request rule.
-                req_timer_idle: sess.strm.log.t_idle_ms(),
+                req_timer_idle: entry.sess.strm.log.t_idle_ms(),
                 // The stream exists by the time the request rules run (`smp->strm`): a rule
                 // that reads a timer fetch carries the stream's logs, `-1` where nothing is
                 // stamped yet (`request_phase_facts` keeps `t_request` at `-1` for the whole
                 // phase); the clock reads run only when a rule needs them (T455).
-                stream: proxies[pages_idx].rules.req_stream.then(|| request_phase_facts(sess)),
+                stream: proxies[pages_idx].rules.req_stream.then(|| request_phase_facts(&entry.sess)),
                 be_max_retries: Some(be_retries),
                 acls: Some(acls),
                 act_conn,
                 stick: Some(&stick),
-                uniq_id: Some(sess.strm.log.uniq_id),
+                uniq_id: Some(entry.sess.strm.log.uniq_id),
                 // The wait these rules run to clear (`body_wait`), as `waiting_entity`
                 // names it: `rules` is the list its `rule` indexes and `be_stage` its
                 // stage, so the two never disagree.
-                waiting_entity: sess.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| waiting_entity_of(&w, rules, be_stage)),
-                use_proxy_header: sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn),
+                waiting_entity: entry.sess.strm.txn.as_ref().and_then(|t| t.body_wait).and_then(|w| waiting_entity_of(&w, rules, be_stage)),
+                use_proxy_header: entry.sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn),
                 ..Default::default()
             };
             macro_rules! make_ctx {
@@ -19521,10 +19521,10 @@ impl EngineDispatcher<'_> {
             // Each list starts strict (`http_req_get_intercept_rule` clears
             // `HTTP_MSGF_SOFT_RW`) and sizes the request as it is now.
             STRICT_MODE.set(true);
-            req_htx_init(sess);
+            req_htx_init(&entry.sess);
             for (rule_idx, (rule, rc)) in rules.iter().zip(compiled).enumerate().skip(start) {
                 // Compiled with the proxy (S7): nothing is looked up by its text.
-                let matches = rc.cond.as_ref().is_none_or(|cond| cond.eval(&make_ctx!(sess), acls, registry));
+                let matches = rc.cond.as_ref().is_none_or(|cond| cond.eval(&make_ctx!(&entry.sess), acls, registry));
                 if !matches {
                     continue;
                 }
@@ -19540,7 +19540,7 @@ impl EngineDispatcher<'_> {
                         | alcyon_config::HttpReqAction::SilentDrop
                         | alcyon_config::HttpReqAction::SilentDropTtl(_)
                 ) {
-                    note_last_rule(sess, rule.line.get());
+                    note_last_rule(&mut entry.sess, rule.line.get());
                 }
 
 
@@ -19552,13 +19552,13 @@ impl EngineDispatcher<'_> {
                         error_page,
                     } => {
                         // `http_action_return` (HAProxy): counted only when the rule is the
-                        // frontend's (`sess->fe == s->be`), a backend's answer is not.
+                        // frontend's (`&entry.sess->fe == s->be`), a backend's answer is not.
                         if !be_stage {
                             proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                         }
                         // The flags are set before the reply is formatted: a `hdr` of it that
                         // reads `txn.sess_term_state` sees `LR`.
-                        sess.strm.log.term.get_or_insert(*b"LR");
+                        entry.sess.strm.log.term.get_or_insert(*b"LR");
                         let body = resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], *status, error_page.as_ref(), content_type.as_ref(), rc.reply.as_deref(), rc.page.as_deref());
                         // The status line of an `errorfile` reply's own head (0 for a reply
                         // built from a template), to keep the log at the rule's status after
@@ -19569,14 +19569,14 @@ impl EngineDispatcher<'_> {
                         };
                         crate::reuse::with_bytes(|full_resp| {
                             match body {
-                                ResolvedErrorBody::Raw(bytes) => send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, bytes, step_emit),
+                                ResolvedErrorBody::Raw(bytes) => send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, bytes, step_emit),
                                 ResolvedErrorBody::Custom { content_type, reply } => {
-                                    let ctx = make_ctx!(sess);
+                                    let ctx = make_ctx!(&entry.sess);
                                     let line = reply.is_some_and(crate::rule_compiled::Reply::uses_request_line).then(|| request_line_of(&ctx));
-                                    let data = reply.filter(|r| r.needs_stream()).and_then(|_| stream_data(sess, proxies, &ctx, line.as_deref()));
+                                    let data = reply.filter(|r| r.needs_stream()).and_then(|_| stream_data(&entry.sess, proxies, &ctx, line.as_deref()));
                                     build_templated_error_response_into(full_resp, *status, content_type, reply, data.as_ref(), &ctx, registry);
-                                    fit_or_500(sess, proxies, proxy_idx, pages_idx, full_resp);
-                                    send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, full_resp, step_emit);
+                                    fit_or_500(&entry.sess, proxies, proxy_idx, pages_idx, full_resp);
+                                    send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, full_resp, step_emit);
                                 }
                             }
                         });
@@ -19588,7 +19588,7 @@ impl EngineDispatcher<'_> {
                         // `set-status`, or the 500 of a reply that does not fit) leaves the
                         // head's status logged.
                         if raw_status != 0 {
-                            if let Some(t) = sess.strm.txn.as_mut() {
+                            if let Some(t) = entry.sess.strm.txn.as_mut() {
                                 if t.status == raw_status {
                                     t.status = *status;
                                 }
@@ -19597,25 +19597,25 @@ impl EngineDispatcher<'_> {
                         // The transaction is taken before the close line is built (`end_txn`
                         // takes it), so the status the close's `%ST` reads must live in the
                         // stream's log state too.
-                        sess.strm.log.status = Some(*status);
+                        entry.sess.strm.log.status = Some(*status);
                         // `http_req_get_intercept_rule` sets `last_entity` once `http_action_return`
                         // returns, so `http-after-response` inside `return` sees nothing, while the
                         // log line sees the rule.
-                        note_last_rule(sess, rule.line.get());
+                        note_last_rule(&mut entry.sess, rule.line.get());
                         return Ok(RuleFlow::Replied);
                     }
                     // `use-service prometheus-exporter`: the metrics page answers the request and
                     // no later rule runs (`ACT_RET_STOP`). This is where the configuration
                     // keyword reaches `promex::scrape_reply`.
                     alcyon_config::HttpReqAction::UseServicePrometheus => {
-                        sess.strm.log.applet = true;
-                        if sess.req_uri.as_deref().is_some_and(|u| !crate::promex::query_ok(u)) {
-                            send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, crate::promex::BAD_QUERY, step_emit);
+                        entry.sess.strm.log.applet = true;
+                        if entry.sess.req_uri.as_deref().is_some_and(|u| !crate::promex::query_ok(u)) {
+                            send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, crate::promex::BAD_QUERY, step_emit);
                         } else {
                             // The body is produced into the response buffer by
                             // `promex::pump` on every pass over the session.
-                            sess.start_scrape();
-                            crate::promex::pump(sess, &*proxies, &*checks, pid);
+                            entry.sess.start_scrape();
+                            crate::promex::pump(&mut entry.sess, &*proxies, &*checks, pid);
                         }
                         return Ok(RuleFlow::Replied);
                     }
@@ -19629,79 +19629,79 @@ impl EngineDispatcher<'_> {
                         // `http_process_req_common`'s `deny` label still runs the cookie scan
                         // when the frontend has a `capture cookie`: the cookie is logged.
                         if proxies[proxy_idx].req_cookie_capture().is_some() {
-                            let _ = manage_client_cookies(sess, &proxies[proxy_idx], &proxies[proxy_idx]);
+                            let _ = manage_client_cookies(&mut entry.sess, &proxies[proxy_idx], &proxies[proxy_idx]);
                         }
                         // Denied by the proxy: `PR`, not a rule's answer (`LR`). Set before the
                         // reply is formatted, for a `hdr` that reads `txn.sess_term_state`.
-                        sess.strm.log.term = Some(*b"PR");
+                        entry.sess.strm.log.term = Some(*b"PR");
                         let body = resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], status_code, error_page.as_ref(), content_type.as_ref(), rc.reply.as_deref(), rc.page.as_deref());
                         let resp: Vec<u8> = match body {
                             ResolvedErrorBody::Raw(bytes) => bytes.to_vec(),
                             ResolvedErrorBody::Custom { content_type, reply } => {
-                                let ctx = make_ctx!(sess);
+                                let ctx = make_ctx!(&entry.sess);
                                 let line = reply.is_some_and(crate::rule_compiled::Reply::uses_request_line).then(|| request_line_of(&ctx));
-                                let data = reply.filter(|r| r.needs_stream()).and_then(|_| stream_data(sess, proxies, &ctx, line.as_deref()));
+                                let data = reply.filter(|r| r.needs_stream()).and_then(|_| stream_data(&entry.sess, proxies, &ctx, line.as_deref()));
                                 let mut r = build_templated_error_response(status_code, content_type, reply, data.as_ref(), &ctx, registry);
-                                fit_or_500(sess, proxies, proxy_idx, pages_idx, &mut r);
+                                fit_or_500(&entry.sess, proxies, proxy_idx, pages_idx, &mut r);
                                 r
                             }
                         };
                         // `dreq` of the proxy whose rule denied (`http_req_get_intercept_rule`).
                         proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
-                        proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
+                        proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                         // A deny by the backend's own rules also counts on the backend row
-                        // (`HAProxy`: `sess->be_tgcounters->denied_req`).
+                        // (`HAProxy`: `&entry.sess->be_tgcounters->denied_req`).
                         if be_stage {
                             proxies[pages_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
-                            proxies[pages_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
+                            proxies[pages_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                         }
-                        for_tracked(proxies, sess, |data| data.count_err());
-                        send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
+                        for_tracked(proxies, &entry.sess, |data| data.count_err());
+                        send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
                         return Ok(RuleFlow::Replied);
                     }
                     alcyon_config::HttpReqAction::Tarpit { deny_status, content_type, lf_string: _, error_page } => {
                         // The request is held until `timeout tarpit` (`timeout connect` when
                         // unset) has passed, then answered like a `deny` with status 500.
-                        let held = sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.tarpit && w.backend == be_stage && w.rule == rule_idx);
+                        let held = entry.sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.tarpit && w.backend == be_stage && w.rule == rule_idx);
                         // The `tarpit` label runs the cookie scan too (`http_process_req_common`).
                         if held.is_none() && proxies[proxy_idx].req_cookie_capture().is_some() {
-                            let _ = manage_client_cookies(sess, &proxies[proxy_idx], &proxies[proxy_idx]);
+                            let _ = manage_client_cookies(&mut entry.sess, &proxies[proxy_idx], &proxies[proxy_idx]);
                         }
                         let deadline = held.map_or_else(
                             || {
                                 let t = &proxies[proxy_idx].stats_config.raw_timeouts;
                                 // `http-request set-timeout tarpit` of this stream wins.
-                                let set = sess.strm.timeouts_set.as_ref().map(|s| s.ms[TimeoutKind::Tarpit as usize]).filter(|&ms| ms != 0);
+                                let set = entry.sess.strm.timeouts_set.as_ref().map(|s| s.ms[TimeoutKind::Tarpit as usize]).filter(|&ms| ms != 0);
                                 let ms = set.unwrap_or_else(|| t.tarpit.or(t.connect).map_or(0, millis_to_u32));
                                 now.add(ms)
                             },
                             |w| w.deadline,
                         );
                         if !deadline.is_expired(now) {
-                            if let Some(t) = sess.strm.txn.as_mut() {
+                            if let Some(t) = entry.sess.strm.txn.as_mut() {
                                 t.body_wait = Some(crate::txn::BodyWait { backend: be_stage, rule: rule_idx, deadline, tarpit: true, inspect: false, resolve: false });
                             }
                             return Ok(RuleFlow::Suspend);
                         }
-                        if let Some(t) = sess.strm.txn.as_mut() {
+                        if let Some(t) = entry.sess.strm.txn.as_mut() {
                             t.body_wait = None;
                         }
                         let status_code = deny_status.unwrap_or(500);
-                        sess.strm.log.term = Some(*b"PT");
+                        entry.sess.strm.log.term = Some(*b"PT");
                         let body = resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], status_code, error_page.as_ref(), content_type.as_ref(), rc.reply.as_deref(), rc.page.as_deref());
                         let resp: Vec<u8> = match body {
                             ResolvedErrorBody::Raw(bytes) => bytes.to_vec(),
                             ResolvedErrorBody::Custom { content_type, reply } => {
-                                let ctx = make_ctx!(sess);
+                                let ctx = make_ctx!(&entry.sess);
                                 let line = reply.is_some_and(crate::rule_compiled::Reply::uses_request_line).then(|| request_line_of(&ctx));
-                                let data = reply.filter(|r| r.needs_stream()).and_then(|_| stream_data(sess, proxies, &ctx, line.as_deref()));
+                                let data = reply.filter(|r| r.needs_stream()).and_then(|_| stream_data(&entry.sess, proxies, &ctx, line.as_deref()));
                                 let mut r = build_templated_error_response(status_code, content_type, reply, data.as_ref(), &ctx, registry);
-                                fit_or_500(sess, proxies, proxy_idx, pages_idx, &mut r);
+                                fit_or_500(&entry.sess, proxies, proxy_idx, pages_idx, &mut r);
                                 r
                             }
                         };
-                        for_tracked(proxies, sess, |data| data.count_err());
-                        send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
+                        for_tracked(proxies, &entry.sess, |data| data.count_err());
+                        send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
                         return Ok(RuleFlow::Replied);
                     }
                     alcyon_config::HttpReqAction::Allow => {
@@ -19713,29 +19713,29 @@ impl EngineDispatcher<'_> {
                     alcyon_config::HttpReqAction::Reject
                     | alcyon_config::HttpReqAction::SilentDrop
                     | alcyon_config::HttpReqAction::SilentDropTtl(_) => {
-                        sess.strm.log.term = Some(*b"PR");
+                        entry.sess.strm.log.term = Some(*b"PR");
                         proxies[proxy_idx].counters().denied_req.fetch_add(1, Ordering::Relaxed);
-                        proxies[proxy_idx].li_counters(sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
-                        for_tracked(proxies, sess, |data| data.count_err());
-                        let is_ipv6 = sess.local.client_addr.is_some_and(|a| a.is_ipv6());
+                        proxies[proxy_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
+                        for_tracked(proxies, &entry.sess, |data| data.count_err());
+                        let is_ipv6 = entry.sess.local.client_addr.is_some_and(|a| a.is_ipv6());
                         let (silent, ttl) = match rule.action {
                             alcyon_config::HttpReqAction::SilentDrop => (true, 0),
                             alcyon_config::HttpReqAction::SilentDropTtl(ttl) => (true, ttl),
                             _ => (false, 1),
                         };
-                        sess.refuse_request(silent, is_ipv6, ttl);
+                        entry.sess.refuse_request(silent, is_ipv6, ttl);
                         // No response is owed, and the server's absence is no 502.
-                        if let Some(t) = sess.strm.txn.as_mut() {
+                        if let Some(t) = entry.sess.strm.txn.as_mut() {
                             t.close_after = true;
                             t.aborted = true;
                         }
-                        sess.cli_state = ScState::Closed;
-                        sess.srv_state = ScState::Closed;
+                        entry.sess.cli_state = ScState::Closed;
+                        entry.sess.srv_state = ScState::Closed;
                         return Ok(RuleFlow::Replied);
                     }
                     alcyon_config::HttpReqAction::Auth { realm } => {
                         // `http_action_auth` (HAProxy): counted only when the rule is the
-                        // frontend's (`sess->fe == s->be`), a backend's answer is not.
+                        // frontend's (`&entry.sess->fe == s->be`), a backend's answer is not.
                         if !be_stage {
                             proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                         }
@@ -19743,26 +19743,26 @@ impl EngineDispatcher<'_> {
                         // page with `Proxy-Authenticate` when the request is a forward-proxy
                         // one: `TX_USE_PX_CONN`, `http_action_auth`); with no realm, the name
                         // of the proxy the rule is in.
-                        let use_px_conn = sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn);
+                        let use_px_conn = entry.sess.strm.txn.as_ref().is_some_and(|t| t.use_px_conn);
                         let status = if use_px_conn { 407 } else { 401 };
                         let realm = realm.as_deref().or(if be_stage { be_name } else { fe_name }).unwrap_or_default();
                         let page = match resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], status, Some(&alcyon_config::ErrorPageSource::DefaultErrorfiles), None, None, None) {
                             ResolvedErrorBody::Raw(bytes) => bytes.to_vec(),
                             ResolvedErrorBody::Custom { content_type, reply } => {
-                                build_templated_error_response(status, content_type, reply, None, &make_ctx!(sess), registry)
+                                build_templated_error_response(status, content_type, reply, None, &make_ctx!(&entry.sess), registry)
                             }
                         };
                         let header = if use_px_conn { "proxy-authenticate" } else { "www-authenticate" };
                         let resp = with_header_at_end_of_head(&page, &format!("{header}: Basic realm=\"{realm}\""));
-                        for_tracked(proxies, sess, |data| data.count_err());
-                        send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
+                        for_tracked(proxies, &entry.sess, |data| data.count_err());
+                        send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
                         return Ok(RuleFlow::Replied);
                     }
                     alcyon_config::HttpReqAction::Redirect(r) => {
                         // `http_apply_redirect_rule` (src/http_ana.c).
-                        let ctx = make_ctx!(sess);
+                        let ctx = make_ctx!(&entry.sess);
                         let target = render_rule_fmt(rc, &ctx, registry);
-                        let uri = sess.req_uri.as_deref().unwrap_or("/");
+                        let uri = entry.sess.req_uri.as_deref().unwrap_or("/");
                         let (pfx, path, query) = split_uri(uri);
                         let query_part = if query.is_empty() { String::new() } else { format!("?{query}") };
                         let mut loc = match r.kind {
@@ -19793,7 +19793,7 @@ impl EngineDispatcher<'_> {
                             continue;
                         }
                         // `http_apply_redirect_rule` (HAProxy): counted only when the rule is
-                        // the frontend's (`sess->fe == s->be`), a backend's redirect is not.
+                        // the frontend's (`&entry.sess->fe == s->be`), a backend's redirect is not.
                         if !be_stage {
                             proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
                         }
@@ -19816,26 +19816,26 @@ impl EngineDispatcher<'_> {
                             None => {}
                         }
                         reply.push_str("\r\n");
-                        send_proxy_reply(sess, &*proxies, proxy_idx, pages_idx, reply.as_bytes(), step_emit);
+                        send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, reply.as_bytes(), step_emit);
                         return Ok(RuleFlow::Replied);
                     }
                     alcyon_config::HttpReqAction::SetPath { fmt: _ } => {
-                        let new_path = render_rule_fmt(rc, &make_ctx!(sess), registry);
+                        let new_path = render_rule_fmt(rc, &make_ctx!(&entry.sess), registry);
                         let rebuilt = {
-                            let current_uri = sess.req_uri.as_deref().unwrap_or("/");
+                            let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
                             let (pfx, _, query) = split_uri(current_uri);
                             rebuild_uri(pfx, &new_path, query)
                         };
-                        if !req_set_uri(sess, rebuilt) && STRICT_MODE.get() {
+                        if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                             return Err(500);
                         }
                     }
                     alcyon_config::HttpReqAction::ReplacePath { regex, .. } => {
                         let step = {
-                            let current_uri = sess.req_uri.as_deref().unwrap_or("/");
+                            let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
                             // A target with no path (`*`, `http://h?q=1`) is left alone.
                             target_parts(current_uri).filter(|(_, path, _)| !path.is_empty()).and_then(|(pfx, path, query)| {
-                                replace_uri_part(path, regex, rc.fmt.as_ref(), &make_ctx!(sess), registry)
+                                replace_uri_part(path, regex, rc.fmt.as_ref(), &make_ctx!(&entry.sess), registry)
                                     .map(|r| r.map(|new_path| rebuild_uri(pfx, &new_path, query)))
                             })
                         };
@@ -19843,36 +19843,36 @@ impl EngineDispatcher<'_> {
                             None => {}
                             Some(Err(())) => return Err(500),
                             Some(Ok(rebuilt)) => {
-                                if !req_set_uri(sess, rebuilt) && STRICT_MODE.get() {
+                                if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                                     return Err(500);
                                 }
                             }
                         }
                     }
                     alcyon_config::HttpReqAction::SetPathq { fmt: _ } => {
-                        let new_pathq = render_rule_fmt(rc, &make_ctx!(sess), registry);
+                        let new_pathq = render_rule_fmt(rc, &make_ctx!(&entry.sess), registry);
                         let rebuilt = {
-                            let current_uri = sess.req_uri.as_deref().unwrap_or("/");
+                            let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
                             let (pfx, _, _) = split_uri(current_uri);
                             format!("{pfx}{new_pathq}")
                         };
-                        if !req_set_uri(sess, rebuilt) && STRICT_MODE.get() {
+                        if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                             return Err(500);
                         }
                     }
                     alcyon_config::HttpReqAction::ReplacePathq { regex, .. } => {
                         let step = {
-                            let current_uri = sess.req_uri.as_deref().unwrap_or("/");
+                            let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
                             target_parts(current_uri).and_then(|(pfx, path, query)| {
                                 let pathq = if query.is_empty() { path.to_string() } else { format!("{path}?{query}") };
-                                replace_uri_part(&pathq, regex, rc.fmt.as_ref(), &make_ctx!(sess), registry).map(|r| r.map(|n| format!("{pfx}{n}")))
+                                replace_uri_part(&pathq, regex, rc.fmt.as_ref(), &make_ctx!(&entry.sess), registry).map(|r| r.map(|n| format!("{pfx}{n}")))
                             })
                         };
                         match step {
                             None => {}
                             Some(Err(())) => return Err(500),
                             Some(Ok(rebuilt)) => {
-                                if !req_set_uri(sess, rebuilt) && STRICT_MODE.get() {
+                                if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                                     return Err(500);
                                 }
                             }
@@ -19881,77 +19881,77 @@ impl EngineDispatcher<'_> {
                     alcyon_config::HttpReqAction::ReplaceUri { regex, .. } => {
                         // The whole target, scheme and authority included.
                         let step = {
-                            let current_uri = sess.req_uri.as_deref().unwrap_or("/");
-                            replace_uri_part(current_uri, regex, rc.fmt.as_ref(), &make_ctx!(sess), registry)
+                            let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
+                            replace_uri_part(current_uri, regex, rc.fmt.as_ref(), &make_ctx!(&entry.sess), registry)
                         };
                         match step {
                             None => {}
                             Some(Err(())) => return Err(500),
                             Some(Ok(rebuilt)) => {
-                                if !(req_set_uri(sess, rebuilt) && req_update_host(sess)) && STRICT_MODE.get() {
+                                if !(req_set_uri(&mut entry.sess, rebuilt) && req_update_host(&mut entry.sess)) && STRICT_MODE.get() {
                                     return Err(500);
                                 }
                             }
                         }
                     }
                     alcyon_config::HttpReqAction::SetQuery { fmt: _ } => {
-                        let new_query = render_rule_fmt(rc, &make_ctx!(sess), registry);
+                        let new_query = render_rule_fmt(rc, &make_ctx!(&entry.sess), registry);
                         let rebuilt = {
-                            let current_uri = sess.req_uri.as_deref().unwrap_or("/");
+                            let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
                             let (pfx, path, _) = split_uri(current_uri);
                             rebuild_uri(pfx, path, &new_query)
                         };
-                        if !req_set_uri(sess, rebuilt) && STRICT_MODE.get() {
+                        if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                             return Err(500);
                         }
                     }
                     alcyon_config::HttpReqAction::SetUri { fmt: _ } => {
-                        let new_uri = render_rule_fmt(rc, &make_ctx!(sess), registry);
-                        if !(req_set_uri(sess, new_uri) && req_update_host(sess)) && STRICT_MODE.get() {
+                        let new_uri = render_rule_fmt(rc, &make_ctx!(&entry.sess), registry);
+                        if !(req_set_uri(&mut entry.sess, new_uri) && req_update_host(&mut entry.sess)) && STRICT_MODE.get() {
                             return Err(500);
                         }
                     }
                     alcyon_config::HttpReqAction::SetMethod { fmt: _ } => {
-                        let new_method = render_rule_fmt(rc, &make_ctx!(sess), registry);
-                        if !req_set_method(sess, new_method) && STRICT_MODE.get() {
+                        let new_method = render_rule_fmt(rc, &make_ctx!(&entry.sess), registry);
+                        if !req_set_method(&mut entry.sess, new_method) && STRICT_MODE.get() {
                             return Err(500);
                         }
                     }
                     alcyon_config::HttpReqAction::SetSrc { expr: _ } => {
-                        let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
+                        let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
                         // The address changes, the port stays (`tcp_action_req_set_src`).
                         if let Ok(ip) = val.parse::<IpAddr>() {
-                            let port = sess.local.client_addr.map_or(0, |a| a.port());
-                            sess.local.client_addr = Some(SocketAddr::new(ip, port));
+                            let port = entry.sess.local.client_addr.map_or(0, |a| a.port());
+                            entry.sess.local.client_addr = Some(SocketAddr::new(ip, port));
                         }
                     }
                     alcyon_config::HttpReqAction::SetSrcPort { expr: _ } => {
-                        if let Some(port) = eval_port_expr(rc.expr.as_ref(), registry, &make_ctx!(sess)) {
-                            sess.local.client_addr = Some(with_port(sess.local.client_addr, port));
+                        if let Some(port) = eval_port_expr(rc.expr.as_ref(), registry, &make_ctx!(&entry.sess)) {
+                            entry.sess.local.client_addr = Some(with_port(entry.sess.local.client_addr, port));
                         }
                     }
                     alcyon_config::HttpReqAction::SetFcTos { expr } | alcyon_config::HttpReqAction::SetTos { expr } => {
-                        if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
-                            if let Some(fd) = sess.fc_tcp_fd() {
-                                raw::set_tos(fd, sess.local.client_addr, tos);
+                        if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess)) {
+                            if let Some(fd) = entry.sess.fc_tcp_fd() {
+                                raw::set_tos(fd, entry.sess.local.client_addr, tos);
                             }
                         }
                     }
                     alcyon_config::HttpReqAction::SetBcTos { expr } => {
-                        if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
-                            crate::stream::store_bc_tos(&mut sess.strm.bc_opts, tos);
+                        if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess)) {
+                            crate::stream::store_bc_tos(&mut entry.sess.strm.bc_opts, tos);
                         }
                     }
                     alcyon_config::HttpReqAction::SetFcMark { expr } | alcyon_config::HttpReqAction::SetMark { expr } => {
-                        if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
-                            if let Some(fd) = sess.fc_tcp_fd() {
+                        if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess)) {
+                            if let Some(fd) = entry.sess.fc_tcp_fd() {
                                 raw::set_mark(fd, mark);
                             }
                         }
                     }
                     alcyon_config::HttpReqAction::SetBcMark { expr } => {
-                        if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess)) {
-                            crate::stream::store_bc_mark(&mut sess.strm.bc_opts, mark);
+                        if let Some(mark) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess)) {
+                            crate::stream::store_bc_mark(&mut entry.sess.strm.bc_opts, mark);
                         }
                     }
                     alcyon_config::HttpReqAction::SetPriorityClass { .. } | alcyon_config::HttpReqAction::SetPriorityOffset { .. } => {
@@ -19959,13 +19959,13 @@ impl EngineDispatcher<'_> {
                         // integer (a string that is not a number is 0), clamped; a sample that
                         // cannot be fetched changes nothing.
                         let value = rc.expr.as_ref()
-                            .and_then(|e| e.eval_sample(registry, &make_ctx!(sess)))
+                            .and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess)))
                             .map(|smp| sample_as_sint(&smp));
                         if let Some(v) = value {
                             if matches!(rule.action, alcyon_config::HttpReqAction::SetPriorityClass { .. }) {
-                                sess.strm.log.prio_class = v.clamp(-2047, 2047) as i32;
+                                entry.sess.strm.log.prio_class = v.clamp(-2047, 2047) as i32;
                             } else {
-                                sess.strm.log.prio_offset = v.clamp(-524_287, 524_287) as i32;
+                                entry.sess.strm.log.prio_offset = v.clamp(-524_287, 524_287) as i32;
                             }
                         }
                     }
@@ -19974,35 +19974,35 @@ impl EngineDispatcher<'_> {
                         // integer, truncated to 16 bits, on the stream's destination; an
                         // address of another family becomes 0.0.0.0.
                         let port = rc.expr.as_ref()
-                            .and_then(|e| e.eval_sample(registry, &make_ctx!(sess)))
+                            .and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess)))
                             .and_then(|smp| alcyon_sample::cast::cast(smp, alcyon_sample::SampleType::Sint));
                         if let Some(alcyon_sample::Sample::Sint(n)) = port {
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                             let port = n as u16;
-                            let ip = sess.local.server_addr.map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip());
-                            sess.local.server_addr = Some(SocketAddr::new(ip, port));
+                            let ip = entry.sess.local.server_addr.map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip());
+                            entry.sess.local.server_addr = Some(SocketAddr::new(ip, port));
                         }
                     }
                     alcyon_config::HttpReqAction::SetRetries { value } => {
                         // `stream_action_set_retries` (src/stream.c): an expression's value
                         // is used only in 0..=100. A backend switch afterwards resets it.
                         match value {
-                            alcyon_config::RetriesValue::Fixed(n) => sess.set_retries(*n),
+                            alcyon_config::RetriesValue::Fixed(n) => entry.sess.set_retries(*n),
                             alcyon_config::RetriesValue::Expr(_) => {
                                 let n = rc.expr.as_ref()
-                                    .and_then(|e| e.eval_sample(registry, &make_ctx!(sess)))
+                                    .and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess)))
                                     .and_then(|smp| alcyon_sample::cast::cast(smp, alcyon_sample::SampleType::Sint));
                                 if let Some(alcyon_sample::Sample::Sint(n @ 0..=100)) = n {
-                                    sess.set_retries(u16::try_from(n).unwrap_or(0));
+                                    entry.sess.set_retries(u16::try_from(n).unwrap_or(0));
                                 }
                             }
                         }
                     }
                     alcyon_config::HttpReqAction::SetDst { expr: _ } => {
-                        let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
+                        let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
                         if let Ok(ip) = val.parse::<IpAddr>() {
-                            let port = sess.local.server_addr.map_or(0, |a| a.port());
-                            sess.local.server_addr = Some(SocketAddr::new(ip, port));
+                            let port = entry.sess.local.server_addr.map_or(0, |a| a.port());
+                            entry.sess.local.server_addr = Some(SocketAddr::new(ip, port));
                         }
                     }
                     alcyon_config::HttpReqAction::DoResolve(d) => {
@@ -20012,31 +20012,31 @@ impl EngineDispatcher<'_> {
                         // The cache mark it asked at is in `TcpSession::dr_wait` (shared with `tcp-request
                         // content do-resolve`: a stream waits on one rule at a time), not in the
                         // `BodyWait`, which would grow every session by 8 (`struct_sizes`).
-                        let held = sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.resolve && w.backend == be_stage && w.rule == rule_idx);
-                        let asked = held.and(crate::resolvers::dr_wait_unpack(sess.dr_wait)).filter(|w| w.0 == rule_idx).map(|w| w.1);
-                        let step = with_rule_name(rc.expr.as_ref(), registry, &make_ctx!(sess), |name| match asked {
+                        let held = entry.sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.resolve && w.backend == be_stage && w.rule == rule_idx);
+                        let asked = held.and(crate::resolvers::dr_wait_unpack(entry.sess.dr_wait)).filter(|w| w.0 == rule_idx).map(|w| w.1);
+                        let step = with_rule_name(rc.expr.as_ref(), registry, &make_ctx!(&entry.sess), |name| match asked {
                             Some(asked) => crate::resolvers::dr_poll(d.section_idx, d.prefer_ipv4, name, asked).map_or(crate::resolvers::DrStep::Wait, crate::resolvers::DrStep::Done),
                             None => crate::resolvers::dr_start(d.section_idx, d.prefer_ipv4, name, my_task, std::time::Instant::now()),
                         });
                         match step {
                             crate::resolvers::DrStep::Wait if held.is_none_or(|w| !w.deadline.is_expired(now)) => {
                                 if held.is_none() {
-                                    if let Some(t) = sess.strm.txn.as_mut() {
+                                    if let Some(t) = entry.sess.strm.txn.as_mut() {
                                         t.body_wait = Some(crate::txn::BodyWait { backend: be_stage, rule: rule_idx, deadline: now.add(DO_RESOLVE_WAIT_MS), tarpit: false, inspect: false, resolve: true });
                                     }
-                                    sess.dr_wait = crate::resolvers::dr_wait_pack(rule_idx, crate::resolvers::dr_mark());
+                                    entry.sess.dr_wait = crate::resolvers::dr_wait_pack(rule_idx, crate::resolvers::dr_mark());
                                 }
                                 return Ok(RuleFlow::Suspend);
                             }
                             // A wait past its bound goes on with no address, like an empty answer.
                             crate::resolvers::DrStep::Wait | crate::resolvers::DrStep::Done(None) => {}
-                            crate::resolvers::DrStep::Done(Some(ip)) => alcyon_sample::vars::store_by_name(&mut sess.strm.vars, &d.var_name, alcyon_sample::vars::In::Owned(ip_sample(ip))),
+                            crate::resolvers::DrStep::Done(Some(ip)) => alcyon_sample::vars::store_by_name(&mut entry.sess.strm.vars, &d.var_name, alcyon_sample::vars::In::Owned(ip_sample(ip))),
                         }
                         if held.is_some() {
-                            if let Some(t) = sess.strm.txn.as_mut() {
+                            if let Some(t) = entry.sess.strm.txn.as_mut() {
                                 t.body_wait = None;
                             }
-                            sess.dr_wait = 0;
+                            entry.sess.dr_wait = 0;
                         }
                     }
                     alcyon_config::HttpReqAction::SetVar { var_name, .. } => {
@@ -20046,42 +20046,42 @@ impl EngineDispatcher<'_> {
                         // A constant (`str(hello)`) is copied in, with no allocation (T364 S6).
                         let e = rc.expr.as_ref();
                         if let Some(c) = e.and_then(|e| e.constant(registry)) {
-                            store_var_in(&mut sess.core.strm.vars, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
+                            store_var_in(&mut entry.sess.core.strm.vars, &rc.var(var_name), alcyon_sample::vars::In::Ref(c));
                         } else {
                             // The value borrows the request through `ctx`, which borrows the whole
                             // session: the stream's variables are taken out for the store (a
                             // swap of an empty `Vec`, no allocation) and put back.
-                            let mut vars = std::mem::take(&mut sess.core.strm.vars);
-                            let ctx = make_ctx!(sess);
+                            let mut vars = std::mem::take(&mut entry.sess.core.strm.vars);
+                            let ctx = make_ctx!(&entry.sess);
                             if let Some(val) = e.and_then(|e| e.eval_smp(registry, &ctx)) {
                                 rc.var(var_name).store_smp(&mut vars, val);
                             }
-                            sess.core.strm.vars = vars;
+                            entry.sess.core.strm.vars = vars;
                         }
                     }
                     alcyon_config::HttpReqAction::SetVarFmt { var_name, fmt } => {
                         // Rendered into a per-thread string and stored from it: none built for the value (R4).
                         crate::reuse::with_string(|val| {
-                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(sess), registry, sess, proxies));
-                            store_var_text(&mut sess.core.strm.vars, &rc.var(var_name), val);
+                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(&entry.sess), registry, &entry.sess, proxies));
+                            store_var_text(&mut entry.sess.core.strm.vars, &rc.var(var_name), val);
                         });
                     }
                     alcyon_config::HttpReqAction::UnsetVar { var_name } => {
-                        unset_var(&mut sess.core.strm.vars, &rc.var(var_name));
+                        unset_var(&mut entry.sess.core.strm.vars, &rc.var(var_name));
                     }
                     alcyon_config::HttpReqAction::SetVarsFromMap { scope, file, type_ } => {
                         // The value borrows the stream through `ctx`: the stream's variables
                         // are taken out for the store (a swap of an empty `Vec`, no allocation)
                         // and put back, as the `set-var` arm does.
-                        let mut vars = std::mem::take(&mut sess.core.strm.vars);
+                        let mut vars = std::mem::take(&mut entry.sess.core.strm.vars);
                         set_vars_from_map(&mut vars, scope, file, type_, alcyon_sample::vars::from_map_max());
-                        sess.strm.vars = vars;
+                        entry.sess.strm.vars = vars;
                     }
                     alcyon_config::HttpReqAction::StrictMode { on } => {
                         STRICT_MODE.set(*on);
                     }
                     alcyon_config::HttpReqAction::DisableL7Retry => {
-                        if let Some(t) = sess.strm.txn.as_mut() {
+                        if let Some(t) = entry.sess.strm.txn.as_mut() {
                             t.l7 = crate::txn::L7Retry::Disabled;
                         }
                     }
@@ -20093,12 +20093,12 @@ impl EngineDispatcher<'_> {
                         // load (`rc.pat`); when no registered reference answers its name the
                         // action does nothing, as `HAProxy`'s `pat_ref_lookup` finds none.
                         if let Some(op) = rc.pat.as_ref() {
-                            let ctx = make_ctx!(sess);
-                            apply_pat_op(op, |f, out| render_rule_format(f, out, &ctx, registry, sess, proxies));
+                            let ctx = make_ctx!(&entry.sess);
+                            apply_pat_op(op, |f, out| render_rule_format(f, out, &ctx, registry, &entry.sess, proxies));
                         }
                     }
                     alcyon_config::HttpReqAction::SetTimeout { timeout_type, timeout_val } => {
-                        let ms = match rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(sess))) {
+                        let ms = match rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess))) {
                             // The sample is cast to an integer of milliseconds (no units) and
                             // truncated to 32 bits, as `http_action_set_timeout` does.
                             Some(Sample::Sint(n)) => n as u32,
@@ -20112,12 +20112,12 @@ impl EngineDispatcher<'_> {
                         if let Some(kind) = TimeoutKind::from_name(timeout_type)
                             .filter(|k| ms != 0 || matches!(k, TimeoutKind::Client | TimeoutKind::Server | TimeoutKind::Connect))
                         {
-                            let before = sess.local.timeouts;
-                            sess.strm.timeouts_set.get_or_insert_with(|| Box::new(crate::proxy::TimeoutsSet { ms: [0; 6], before })).ms[kind as usize] = ms;
+                            let before = entry.sess.local.timeouts;
+                            entry.sess.strm.timeouts_set.get_or_insert_with(|| Box::new(crate::proxy::TimeoutsSet { ms: [0; 6], before })).ms[kind as usize] = ms;
                             match kind {
-                                TimeoutKind::Client => sess.local.timeouts.client = ms,
-                                TimeoutKind::Server => sess.local.timeouts.server = ms,
-                                TimeoutKind::Connect => sess.local.timeouts.connect = ms,
+                                TimeoutKind::Client => entry.sess.local.timeouts.client = ms,
+                                TimeoutKind::Server => entry.sess.local.timeouts.server = ms,
+                                TimeoutKind::Connect => entry.sess.local.timeouts.connect = ms,
                                 // Queue and tunnel are read from `timeouts_set` when the request
                                 // is queued (`TcpSession::queue_ms`) and while it is a tunnel
                                 // (`TcpSession::tunnel_ms`); so is the tarpit.
@@ -20130,11 +20130,11 @@ impl EngineDispatcher<'_> {
                         }
                     }
                     alcyon_config::HttpReqAction::NormalizeUri { normalizer, full, strict } => {
-                        let current_uri = sess.req_uri.as_deref().unwrap_or("/");
+                        let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
                         if let Ok(new_uri) = apply_normalize_uri(current_uri, normalizer, *full, *strict) {
                             // Through the HTX message, as `set-uri` does: setting only
                             // `req_uri` left the request that went out unchanged.
-                            if !req_set_uri(sess, new_uri) && STRICT_MODE.get() {
+                            if !req_set_uri(&mut entry.sess, new_uri) && STRICT_MODE.get() {
                                 return Err(500);
                             }
                         } else {
@@ -20146,8 +20146,8 @@ impl EngineDispatcher<'_> {
                         // skipped otherwise (`fail_rewrite`).
                         // The value is rendered into a per-thread string (T437).
                         let fits = crate::reuse::with_string(|val| {
-                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(sess), registry, sess, proxies));
-                            req_rule_header(sess, name, val, true)
+                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(&entry.sess), registry, &entry.sess, proxies));
+                            req_rule_header(&mut entry.sess, name, val, true)
                         });
                         if !fits && STRICT_MODE.get() {
                             return Err(500);
@@ -20155,8 +20155,8 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::AddHeader { name, .. } => {
                         let fits = crate::reuse::with_string(|val| {
-                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(sess), registry, sess, proxies));
-                            req_rule_header(sess, name, val, false)
+                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(&entry.sess), registry, &entry.sess, proxies));
+                            req_rule_header(&mut entry.sess, name, val, false)
                         });
                         if !fits && STRICT_MODE.get() {
                             return Err(500);
@@ -20168,12 +20168,12 @@ impl EngineDispatcher<'_> {
                         // and HTTP/2 do). A run of unconditional `early-hint` rules shares one
                         // 103; the run ends (and the 103 goes out) at the next rule that is not
                         // an unconditional `early-hint`.
-                        let is_h2 = sess.is_h2();
+                        let is_h2 = entry.sess.is_h2();
                         // Start the 103 for this run (the status line goes out once). As in
                         // `HAProxy`'s `http_early_hint_start`, the transaction's status is 103
                         // while a run is open, and goes back to 0 when the run ends. HTTP/1.0
                         // (and a session without a request yet) gets no 103.
-                        let started = match sess.strm.txn.as_mut() {
+                        let started = match entry.sess.strm.txn.as_mut() {
                             Some(txn) if is_h2 || txn.req_http11 => {
                                 let started = txn.status != 103;
                                 txn.status = 103;
@@ -20182,15 +20182,15 @@ impl EngineDispatcher<'_> {
                             _ => continue,
                         };
                         if started {
-                            sess.rep.put(b"HTTP/1.1 103 Early Hints\r\n");
+                            entry.sess.rep.put(b"HTTP/1.1 103 Early Hints\r\n");
                         }
                         // Add this rule's header to the 103.
                         crate::reuse::with_string(|val| {
-                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(sess), registry, sess, proxies));
-                            sess.rep.put(name.as_bytes());
-                            sess.rep.put(b": ");
-                            sess.rep.put(val.as_bytes());
-                            sess.rep.put(b"\r\n");
+                            rc.fmt.iter().for_each(|f| render_rule_format(f, val, &make_ctx!(&entry.sess), registry, &entry.sess, proxies));
+                            entry.sess.rep.put(name.as_bytes());
+                            entry.sess.rep.put(b": ");
+                            entry.sess.rep.put(val.as_bytes());
+                            entry.sess.rep.put(b"\r\n");
                         });
                         // Does the run continue? (the next rule is an unconditional
                         // `early-hint` in the same rule list)
@@ -20199,8 +20199,8 @@ impl EngineDispatcher<'_> {
                         });
                         if !continues {
                             // Terminate the 103 head (the empty line) so the client can parse it.
-                            sess.rep.put(b"\r\n");
-                            if let Some(txn) = sess.strm.txn.as_mut() {
+                            entry.sess.rep.put(b"\r\n");
+                            if let Some(txn) = entry.sess.strm.txn.as_mut() {
                                 // The run is over: rules after it set their own status (a deny).
                                 txn.status = 0;
                                 if is_h2 && txn.rsp == MsgState::Waiting {
@@ -20214,20 +20214,20 @@ impl EngineDispatcher<'_> {
                             if !is_h2 {
                                 // HTTP/1: send the 103 to the client now, before any later
                                 // rule (e.g. `deny`) clears `rep`.
-                                sess.flush_early_hint();
+                                entry.sess.flush_early_hint();
                             }
                         }
                     }
                     alcyon_config::HttpReqAction::DelHeader { name } => {
-                        let freed = req_hdr_bytes(sess, name);
-                        del_req_header(sess, name);
+                        let freed = req_hdr_bytes(&entry.sess, name);
+                        del_req_header(&mut entry.sess, name);
                         res_htx_resize(freed, 0);
                     }
                     alcyon_config::HttpReqAction::HeadersBin { op, prefix, .. } => {
                         // A list that cannot be fetched changes nothing (`sample_fetch_as_type`).
-                        let bin = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(sess))).map(sample_to_bin);
+                        let bin = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess))).map(sample_to_bin);
                         if let Some(bin) = bin {
-                            match req_headers_bin(sess, *op, prefix, &bin) {
+                            match req_headers_bin(&mut entry.sess, *op, prefix, &bin) {
                                 crate::hdrs_bin::Walk::Done => {}
                                 crate::hdrs_bin::Walk::Rewrite if !STRICT_MODE.get() => {}
                                 crate::hdrs_bin::Walk::Rewrite | crate::hdrs_bin::Walk::Invalid => return Err(500),
@@ -20236,8 +20236,8 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::ReplaceHeader { name, regex, .. } => {
                         let mut repl = crate::reuse::string();
-                        rc.fmt.iter().for_each(|f| f.render_into(&mut repl, &make_ctx!(sess), registry, None));
-                        let failed = replace_req_header(sess, name, regex, &repl).is_err();
+                        rc.fmt.iter().for_each(|f| f.render_into(&mut repl, &make_ctx!(&entry.sess), registry, None));
+                        let failed = replace_req_header(&mut entry.sess, name, regex, &repl).is_err();
                         crate::reuse::give(repl);
                         if failed {
                             return Err(500);
@@ -20245,52 +20245,52 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::ReplaceValue { name, regex, .. } => {
                         let mut repl = crate::reuse::string();
-                        rc.fmt.iter().for_each(|f| f.render_into(&mut repl, &make_ctx!(sess), registry, None));
-                        let failed = replace_req_value(sess, name, regex, &repl).is_err();
+                        rc.fmt.iter().for_each(|f| f.render_into(&mut repl, &make_ctx!(&entry.sess), registry, None));
+                        let failed = replace_req_value(&mut entry.sess, name, regex, &repl).is_err();
                         crate::reuse::give(repl);
                         if failed {
                             return Err(500);
                         }
                     }
-                    alcyon_config::HttpReqAction::ScIncGpc0 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Zero, GpcOp::Inc),
-                    alcyon_config::HttpReqAction::ScIncGpc1 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::One, GpcOp::Inc),
+                    alcyon_config::HttpReqAction::ScIncGpc0 { sc } => sc_gpc_rule(proxies, &entry.sess.tracked_sc, *sc, Gpc::Zero, GpcOp::Inc),
+                    alcyon_config::HttpReqAction::ScIncGpc1 { sc } => sc_gpc_rule(proxies, &entry.sess.tracked_sc, *sc, Gpc::One, GpcOp::Inc),
                     alcyon_config::HttpReqAction::ScSetGpt0 { sc, expr } => {
-                        let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess));
-                        sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Zero, GpcOp::SetTag(val));
+                        let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess));
+                        sc_gpc_rule(proxies, &entry.sess.tracked_sc, *sc, Gpc::Zero, GpcOp::SetTag(val));
                     }
-                    alcyon_config::HttpReqAction::ScIncGpc { idx, sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Inc),
+                    alcyon_config::HttpReqAction::ScIncGpc { idx, sc } => sc_gpc_rule(proxies, &entry.sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Inc),
                     alcyon_config::HttpReqAction::ScAddGpc { idx, sc, expr } => {
-                        let n = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess));
-                        sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Add(u64::from(n)));
+                        let n = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess));
+                        sc_gpc_rule(proxies, &entry.sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Add(u64::from(n)));
                     }
                     alcyon_config::HttpReqAction::ScSetGpt { idx, sc, expr } => {
-                        let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(sess));
-                        sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
+                        let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess));
+                        sc_gpc_rule(proxies, &entry.sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
                     }
                     alcyon_config::HttpReqAction::Pause { time_ms, expr: _ } => {
                         // `http_action_pause`: the wait starts once (the stream's `body_wait`
                         // holds its deadline across the yields, as a tarpit's does), and the
                         // rules go on when it has passed. No value, or one not above 0, is no
                         // wait.
-                        let held = sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.tarpit && w.backend == be_stage && w.rule == rule_idx);
+                        let held = entry.sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.tarpit && w.backend == be_stage && w.rule == rule_idx);
                         let deadline = if let Some(w) = held {
                             Some(w.deadline)
                         } else {
-                            let ms = pause_ms(*time_ms, rc.expr.as_ref(), registry, &make_ctx!(sess));
+                            let ms = pause_ms(*time_ms, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess));
                             (ms > 0).then(|| now.add(ms))
                         };
                         if let Some(deadline) = deadline.filter(|d| !d.is_expired(now)) {
-                            if let Some(t) = sess.strm.txn.as_mut() {
+                            if let Some(t) = entry.sess.strm.txn.as_mut() {
                                 t.body_wait = Some(crate::txn::BodyWait { backend: be_stage, rule: rule_idx, deadline, tarpit: true, inspect: false, resolve: false });
                             }
                             return Ok(RuleFlow::Suspend);
                         }
-                        if let Some(t) = sess.strm.txn.as_mut() {
+                        if let Some(t) = entry.sess.strm.txn.as_mut() {
                             t.body_wait = None;
                         }
                     }
                     alcyon_config::HttpReqAction::WaitForBody { time_ms, at_least, no_fail } => {
-                        match wait_for_request_body(sess, &proxies[pages_idx], be_stage, rule_idx, *time_ms, *at_least, now) {
+                        match wait_for_request_body(entry, &proxies[pages_idx], be_stage, rule_idx, *time_ms, *at_least, now) {
                             BodyWait::Ready => {}
                             BodyWait::Pending => return Ok(RuleFlow::Suspend),
                             BodyWait::TimedOut => {
@@ -20302,9 +20302,9 @@ impl EngineDispatcher<'_> {
                                 // The wait ended in `ACT_RET_ABRT`, so the rule is the
                                 // entity that ended the rule set: `last_entity` names it.
                                 if time_ms.is_some() {
-                                    note_last_rule(sess, rule.line.get());
+                                    note_last_rule(&mut entry.sess, rule.line.get());
                                 }
-                                sess.strm.log.term.get_or_insert(*b"cR");
+                                entry.sess.strm.log.term.get_or_insert(*b"cR");
                                 return Err(408);
                             }
                             BodyWait::ClientGone => {
@@ -20318,16 +20318,16 @@ impl EngineDispatcher<'_> {
                                 // written for the log line alone (`HAProxy`'s
                                 // `SC_FL_EOS`/`SC_ABRT`, which its log turns into the `C` of
                                 // `CR--`).
-                                if let Some(t) = sess.strm.txn.as_mut() {
+                                if let Some(t) = entry.sess.strm.txn.as_mut() {
                                     t.wait_client_gone = true;
                                 }
-                                sess.strm.log.term.get_or_insert(*b"CR");
+                                entry.sess.strm.log.term.get_or_insert(*b"CR");
                             }
                             // A broken `at_least` expression is an `ACT_RET_INV`: the rule
                             // is the one that ended the set, so `last_entity` names it.
                             BodyWait::Malformed => {
                                 if time_ms.is_some() {
-                                    note_last_rule(sess, rule.line.get());
+                                    note_last_rule(&mut entry.sess, rule.line.get());
                                 }
                                 return Err(400);
                             }
@@ -20339,7 +20339,7 @@ impl EngineDispatcher<'_> {
                         let val = rc
                             .expr
                             .as_ref()
-                            .and_then(|e| e.eval_sample(registry, &make_ctx!(sess)))
+                            .and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess)))
                             .map(|smp| sample_to_string(&smp));
                         // `id` names one of the frontend's slots (a backend's rule too); without
                         // it the rule's own, which the engine assigned when the proxy was built.
@@ -20350,7 +20350,7 @@ impl EngineDispatcher<'_> {
                         if let (Some(target_id), Some(val), false) = (id, val, foreign) {
                             // With `id`, the length is the declared slot's.
                             let max = len.or_else(|| proxies[proxy_idx].req_capture_slots.get(*target_id).map(|(_, l)| *l));
-                            if let Some(slot) = sess.strm.log.req_captures.get_mut(*target_id) {
+                            if let Some(slot) = entry.sess.strm.log.req_captures.get_mut(*target_id) {
                                 alcyon_sample::capture_write::discard(false, *target_id);
                                 crate::txnlog::set_capture(slot, &cut_at(&val, max.unwrap_or(usize::MAX)));
                             }
@@ -20361,13 +20361,13 @@ impl EngineDispatcher<'_> {
                         // Session-level `track-sc*` on an H2/H3 owner connection cannot be
                         // overridden by a stream-level `http-request track-sc*` (E3-2).
                         // Skip the TLS lookup outright on H1 connections.
-                        if sess.h2_role.is_some() && crate::proxy::owner_sc_has(slot) {
+                        if entry.sess.h2_role.is_some() && crate::proxy::owner_sc_has(slot) {
                             continue;
                         }
                         let t_idx = table.as_ref().map_or(pages_idx, |tname| proxies.iter().position(|p| p.name == *tname).unwrap_or(pages_idx));
                         let tbl = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
-                        if let (Some(k), Some(table)) = (resolve_stick_key(rc.expr.as_ref(), registry, &make_ctx!(sess), tbl), tbl) {
-                            let changed = track_http_slot(proxies, &mut sess.tracked_sc, slot, t_idx, k.clone());
+                        if let (Some(k), Some(table)) = (resolve_stick_key(rc.expr.as_ref(), registry, &make_ctx!(&entry.sess), tbl), tbl) {
+                            let changed = track_http_slot(proxies, &mut entry.sess.tracked_sc, slot, t_idx, k.clone());
                             // The request is counted in the entry the slot ends on, once.
                             let mut c = counted.get();
                             if changed || (deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) {
@@ -20383,13 +20383,13 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::DoLog => {
                         if let Some(emit) = step_emit {
-                            emit_http_req_do_log(&sess.live(), proxies, proxy_idx, pages_idx, &phase, *emit);
+                            emit_http_req_do_log(&entry.sess.live(), proxies, proxy_idx, pages_idx, &phase, *emit);
                         }
                     }
                     alcyon_config::HttpReqAction::SetLogLevel(l) => {
                         // As the rule fires: the stream's lines from here on (later
                         // `do-log`s, the end line) are at this level (`s->logs.level`).
-                        sess.strm.log.log_level = *l;
+                        entry.sess.strm.log.log_level = *l;
                     }
                     alcyon_config::HttpReqAction::SetNice(n) => {
                         // Applied once the pass is over; the scheduler reads it on the
@@ -20422,7 +20422,7 @@ impl EngineDispatcher<'_> {
             let fe_rules = &proxies[proxy_idx].http_req_rules;
             let fe_acls = &proxies[proxy_idx].acls;
             let start = resume.map_or(0, |w| w.rule);
-            let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, &mut entry.sess, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), None, proxy_idx, false, start);
+            let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, entry, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), None, proxy_idx, false, start);
             if deferred != 0 && !matches!(flow, Ok(RuleFlow::Suspend)) {
                 count_deferred(&entry.sess);
             }
@@ -20479,7 +20479,7 @@ impl EngineDispatcher<'_> {
                 // until its body is, then back past the rules that already ran.
                 if entry.sess.req_method.as_deref() == Some("POST") && Self::stats_admin_allowed(&entry.sess, proxies, proxy_idx) {
                     let at = proxies[proxy_idx].http_req_rules.len();
-                    match wait_for_request_body(&mut entry.sess, &proxies[proxy_idx], false, at, None, 0, now) {
+                    match wait_for_request_body(entry, &proxies[proxy_idx], false, at, None, 0, now) {
                         BodyWait::Ready => {}
                         BodyWait::Pending => return None,
                         // The applet is the one that answers (measured: `LR`) a body that does
@@ -20632,7 +20632,7 @@ impl EngineDispatcher<'_> {
             let be_rules = &proxies[be_idx].http_req_rules;
             let be_acls = &proxies[be_idx].acls;
             let start = resume.filter(|w| w.backend).map_or(0, |w| w.rule);
-            match eval_http_rules(be_rules, &proxies[be_idx].rules.http_req, be_acls, &mut entry.sess, proxies[be_idx].retries, Some(&proxies[proxy_idx].name), Some(&proxies[be_idx].name), be_idx, true, start) {
+            match eval_http_rules(be_rules, &proxies[be_idx].rules.http_req, be_acls, entry, proxies[be_idx].retries, Some(&proxies[proxy_idx].name), Some(&proxies[be_idx].name), be_idx, true, start) {
                 Ok(RuleFlow::Replied) => {
                     // The backend's rules answered the request themselves (`return`, `redirect`,
                     // `auth`, `deny`, `reject`, `silent-drop`): the stream is counted on the
@@ -22923,8 +22923,8 @@ enum BodyWait {
 /// read in place: the wait is over when the body is complete, `at_least` bytes of it are
 /// here, or `req` is as full as `HAProxy` lets a request get (`tune.bufsize` less
 /// `tune.maxrewrite`); then `req.body` is what is there, chunk framing removed.
-fn wait_for_request_body(
-    sess: &mut TcpSession,
+fn wait_for_request_body<S: StreamSlot>(
+    s: &mut S,
     fe: &Proxy,
     backend: bool,
     rule: usize,
@@ -22933,35 +22933,39 @@ fn wait_for_request_body(
     now: Tick,
 ) -> BodyWait {
     // The request is in `Head` until its rules are done, which is where this runs.
-    let framing = sess.strm.txn.as_ref().map_or(crate::txn::Framing::None, |t| {
+    let framing = s.core().strm.txn.as_ref().map_or(crate::txn::Framing::None, |t| {
         if let MsgState::Head { body, .. } = t.req { body } else { crate::txn::Framing::None }
     });
-    let held = sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.backend == backend && w.rule == rule);
+    let held = s.core().strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.backend == backend && w.rule == rule);
     let deadline = match held {
         Some(w) => w.deadline,
         None => {
             // `Expect: 100-continue`: the client is invited to send its body now, and the
-            // server, which was not asked, is not told to.
+            // server, which was not asked, is not told to. The interim goes to the client
+            // socket, which is connection-only state, so it is reached through the session
+            // entry here, on this rare path.
             let asks = |name: &str, value: &str| name.eq_ignore_ascii_case("expect") && value.trim().eq_ignore_ascii_case("100-continue");
-            let expects = sess.htx_slice().is_some_and(|htx| htx.headers().any(|(name, value)| asks(name, value)));
+            let expects = s.core().htx_slice().is_some_and(|htx| htx.headers().any(|(name, value)| asks(name, value)));
             if expects {
                 // (An HTTP/2 client is not sent the interim response: raw bytes would be no
                 // HTTP/2.)
-                if !sess.is_h2() {
-                    sess.send_before_close(b"HTTP/1.1 100 Continue\r\n\r\n");
+                if let Some(entry) = s.as_session_entry_mut() {
+                    if !entry.sess.is_h2() {
+                        entry.sess.send_before_close(b"HTTP/1.1 100 Continue\r\n\r\n");
+                    }
                 }
-                del_req_header(sess, "expect");
+                del_req_header(s.core_mut(), "expect");
             }
             let timeouts = &fe.stats_config.raw_timeouts;
             let wait_ms = time_ms.or_else(|| timeouts.http_request.map(millis_to_u32));
             wait_ms.filter(|ms| *ms > 0).map_or(Tick::ETERNITY, |ms| now.add(ms))
         }
     };
-    let data = sess.req.readable();
-    let head = req_head_len(sess);
+    let data = s.core().req.readable();
+    let head = req_head_len(s.core());
     // A `Content-Length` body is read where it is: its length so far, no copy (the pass runs
     // again at every read while it is incomplete). Other framings are un-framed into `body`.
-    let limit = sess.facts.bufsize.saturating_sub(sess.facts.maxrewrite);
+    let limit = s.facts().bufsize.saturating_sub(s.facts().maxrewrite);
     let mut body = Vec::new();
     let mut in_place = None;
     let progress = if let crate::txn::Framing::Length(n) = framing {
@@ -22975,7 +22979,7 @@ fn wait_for_request_body(
     };
     // The buffer is full when `tune.maxrewrite` is all that is left of it, and what a rule
     // sees of the body is what fits before that.
-    let full = sess.req.len() >= limit;
+    let full = s.core().req.len() >= limit;
     body.truncate(limit.saturating_sub(head));
     let body_len = in_place.map_or(body.len(), |n| n.min(limit.saturating_sub(head)));
     let enough = at_least > 0 && body_len >= at_least as usize;
@@ -22983,7 +22987,7 @@ fn wait_for_request_body(
         BodyWait::Malformed
     } else if progress == crate::txn::BodyProgress::Complete || enough || full {
         BodyWait::Ready
-    } else if !matches!(sess.cli_state, ScState::Ready | ScState::Established) {
+    } else if !matches!(s.core().cli_state, ScState::Ready | ScState::Established) {
         BodyWait::ClientGone
     } else if deadline.is_expired(now) {
         BodyWait::TimedOut
@@ -22995,14 +22999,14 @@ fn wait_for_request_body(
     // that arrived does (`http_wait_for_request_body`, `http_end`): `Tq` is the time spent
     // reading what the client managed to send.
     match outcome {
-        BodyWait::Ready if held.is_some() => sess.strm.log.request = Some(crate::txnlog::loop_now()),
-        BodyWait::ClientGone => sess.strm.log.request = Some(crate::txnlog::loop_now()),
-        BodyWait::TimedOut | BodyWait::Malformed => sess.strm.log.request = None,
+        BodyWait::Ready if held.is_some() => s.core_mut().strm.log.request = Some(crate::txnlog::loop_now()),
+        BodyWait::ClientGone => s.core_mut().strm.log.request = Some(crate::txnlog::loop_now()),
+        BodyWait::TimedOut | BodyWait::Malformed => s.core_mut().strm.log.request = None,
         _ => {}
     }
     let pending = matches!(outcome, BodyWait::Pending);
     let ready = matches!(outcome, BodyWait::Ready);
-    for txn in sess.strm.txn.as_mut() {
+    for txn in s.core_mut().strm.txn.as_mut() {
         txn.body_wait = pending.then_some(crate::txn::BodyWait { backend, rule, deadline, tarpit: false, inspect: false, resolve: false });
         if ready {
             txn.req_body = Some(match in_place {
