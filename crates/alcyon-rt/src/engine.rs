@@ -2796,6 +2796,16 @@ pub struct SessionEntry {
 /// projection, so the `SessionEntry` instance of a generic helper is the code it had before.
 /// Connection-only state is not here: a helper that needs it guards the use with `!S::MUX` and
 /// reaches it through [`Self::as_session_entry`].
+/// All the parts a hot path may need, as disjoint borrows: the core (mutable) and the connection's
+/// (`facts`, `local`, and `ColdConn`), so a helper can build a phase context and write the core's
+/// variables in the same pass.
+pub(crate) struct Parts<'a> {
+    pub core: &'a mut crate::proxy::StreamCore,
+    pub facts: &'a crate::proxy::ConnFacts,
+    pub local: &'a crate::proxy::StreamLocal,
+    pub cc: crate::proxy::ColdConn<'a>,
+}
+
 // `child`, `local`, the setters: the later batches' helpers use them.
 #[allow(dead_code)]
 pub(crate) trait StreamSlot {
@@ -2808,6 +2818,11 @@ pub(crate) trait StreamSlot {
     fn facts(&self) -> &crate::proxy::ConnFacts;
     fn local(&self) -> &crate::proxy::StreamLocal;
     fn local_mut(&mut self) -> &mut crate::proxy::StreamLocal;
+    /// All the parts a hot path may need, as disjoint borrows: the core (mutable) and the
+    /// connection's cold view. The connection fields that live in `ConnFacts`/`StreamLocal`
+    /// are read through the cold view's `conn`; only the core needs a mutable borrow, and it
+    /// is disjoint from the connection's fields.
+    fn parts(&mut self) -> Parts<'_>;
     /// The H2/H3 child state of the stream: `None` for a session that is not a child stream.
     fn child(&self) -> Option<&crate::proxy::H2Child>;
     fn child_mut(&mut self) -> Option<&mut crate::proxy::H2Child>;
@@ -2852,6 +2867,57 @@ impl StreamSlot for SessionEntry {
     #[inline(always)]
     fn local_mut(&mut self) -> &mut crate::proxy::StreamLocal {
         &mut self.sess.local
+    }
+    #[inline(always)]
+    fn parts(&mut self) -> Parts<'_> {
+        // Build the connection's `ConnRef` from direct field borrows, as `conn_ref_of!`
+        // does (`cli_fd` goes through the public method since the field is private). Only
+        // the connection's fields are borrowed, never the core, so they stay disjoint from
+        // the mutable borrow of the core: a helper can build a phase context and write the
+        // core's variables in the same pass.
+        let conn = crate::proxy::ConnRef {
+            mode: self.sess.facts.mode,
+            parser_kind: self.sess.facts.parser_kind,
+            client_proto: self.sess.facts.client_proto,
+            accept_proxy: self.sess.accept_proxy,
+            cli_xprt: &self.sess.cli_xprt,
+            cli_fd: self.sess.cli_fd().map(|f| std::os::fd::AsRawFd::as_raw_fd(&f)),
+            so_name: self.sess.facts.so_name.as_deref(),
+            so_id: self.sess.facts.so_id,
+            fc_src: self.sess.facts.fc_src,
+            fc_dst: self.sess.facts.fc_dst,
+            client_addr: self.sess.local.client_addr,
+            server_addr: self.sess.local.server_addr,
+            proxy_info: self.sess.proxy_info.as_deref(),
+            sess_addr: self.sess.sess_addr.as_deref(),
+            timeouts: self.sess.local.timeouts,
+            http_request_ms: self.sess.facts.http_request_ms,
+            keep_alive_ms: self.sess.keep_alive_ms,
+            bufsize: self.sess.facts.bufsize,
+            maxrewrite: self.sess.facts.maxrewrite,
+            accept_unsafe_request: self.sess.facts.accept_unsafe_request,
+            http_hardening: self.sess.facts.http_hardening,
+            use_proxy_header: self.sess.use_proxy_header,
+            is_first_req: self.sess.local.is_first_req,
+            req_index: self.sess.req_index,
+            bytes_in: self.sess.bytes_in,
+            bytes_out: self.sess.bytes_out,
+            stick_acct_in: self.sess.local.stick_acct_in,
+            stick_out_pending: self.sess.local.stick_out_pending,
+            glitches_credited: self.sess.glitches_credited,
+            h1_glitches: self.sess.h1_glitches,
+            h1_fe_glitches_threshold: self.sess.h1_fe_glitches_threshold,
+            created_at: self.sess.local.created_at,
+        };
+        let role = self.sess.h2_role.as_deref();
+        let is_h2 = self.sess.is_h2();
+        let cc = crate::proxy::ColdConn { conn, role, is_h2 };
+        Parts {
+            core: &mut self.sess.core,
+            facts: &self.sess.facts,
+            local: &self.sess.local,
+            cc,
+        }
     }
     #[inline(always)]
     fn child(&self) -> Option<&crate::proxy::H2Child> {
@@ -11896,53 +11962,52 @@ fn eval_tcp_res_content_rules<S: StreamSlot>(
     now: Tick,
     step_emit: Option<&LogEmit<'_>>,
 ) -> ContentEvalResult {
-    // The response data lives on the stream, but the inspect timer, the tracked counters and the
-    // connection facts (`sess_addr`, `cli_xprt`, ...) are connection-only: a `tcp-response` rule
-    // runs on a session entry, never on a mux stream.
-    let entry = s.as_session_entry_mut().expect("tcp-response content rules need the connection");
-    let sess = &mut entry.sess;
-    let server_closed = matches!(sess.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
-    let res_exp = sess.res_inspect.as_ref().map_or(Tick::ETERNITY, |r| r.exp);
+    // Reach the connection's fields through the slot's parts: they are borrows disjoint
+    // from the core, so the rules may write the core's variables while the phase context
+    // reads the connection.
+    let Parts { core, facts, local, cc } = s.parts();
+    let server_closed = matches!(core.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
+    let res_exp = core.res_inspect.as_ref().map_or(Tick::ETERNITY, |r| r.exp);
     let expired = !res_exp.is_set() || res_exp.is_expired(now);
-    let final_ = server_closed || sess.rep.is_full() || expired;
-    let rep_bytes = sess.core.rep.readable();
-    let stick = StickView::new(proxies, &sess.tracked_sc);
+    let final_ = server_closed || core.rep.is_full() || expired;
+    let rep_bytes = core.rep.readable();
+    let stick = StickView::new(proxies, &core.tracked_sc);
     // Named so a `do-log` line can name its step (`log_origin`) while `ctx` borrows it.
     let mut phase = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
-        client_addr: sess.local.client_addr,
-        server_addr: sess.local.server_addr,
-        fc_src: sess.fc_src(),
-        so_name: sess.facts.so_name.as_deref(),
-        so_id: sess.so_id_opt(),
-        fc_dst: sess.fc_dst(),
-        proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
-        saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
-        ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
-        quic_acks: sess.quic_facts(),
-        fc_http_major: sess.fc_http_major(),
-        bc_http_major: sess.bc_http_major(),
-        req_version: sess.client_version(),
-        ssl_bc: sess.core.srv_xprt.ssl_facts(),
-        ssl_s_leaf: sess.core.srv_xprt.peer_leaf(),
+        client_addr: local.client_addr,
+        server_addr: local.server_addr,
+        fc_src: facts.fc_src,
+        so_name: facts.so_name.as_deref(),
+        so_id: facts.so_id_opt(),
+        fc_dst: facts.fc_dst,
+        proxy_tlvs: cc.proxy_tlvs(),
+        saved_syn: cc.saved_syn(),
+        ssl_fc: cc.ssl_fc(),
+        quic_acks: cc.quic_facts(),
+        fc_http_major: cc.fc_http_major(),
+        bc_http_major: core.bc_http_major_with(facts.mode),
+        req_version: core.client_version_with(facts.client_proto, cc.is_h2),
+        ssl_bc: core.srv_xprt.ssl_facts(),
+        ssl_s_leaf: core.srv_xprt.peer_leaf(),
         res_body: Some(rep_bytes),
         raw_res: Some(rep_bytes),
-        fc_tcp_fd: sess.fc_tcp_fd(),
-        bc_tcp_fd: sess.core.srv.as_ref().map(|f| f.as_raw_fd()),
-        tcp_info: tcp_info_reader(sess),
-        act_conn: proxy.listener_act_conn(sess.so_id_opt()),
-        unique_id: sess.core.strm.log.unique_id.as_deref(),
-        accept_date: Some(sess.core.strm.log.date()),
-        captures_req_hdr: Some(&sess.core.strm.log.req_captures),
-        captures_res_hdr: Some(&sess.core.strm.log.res_captures),
-        bc_err: sess.core.bc_err.copied(),
-        bc_reused: Some(sess.core.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
-        term_state: Some(sess_term_state(&sess.core, sess.conn_ref())),
-        bc_dst: sess.bc_dst(|| sess.core.strm.log.server.map_or(0, |i| proxy.srv_set().port_ofst_at(i.get() as usize - 1))),
-        bc_src: sess.bc_src(),
-        last_rule: last_rule_at(sess.core.strm.log.last_rule),
-        uniq_id: Some(sess.core.strm.log.uniq_id),
+        fc_tcp_fd: cc.fc_tcp_fd(),
+        bc_tcp_fd: core.srv.as_ref().map(|f| f.as_raw_fd()),
+        tcp_info: (cc.fc_tcp_fd().is_some() || core.srv.is_some()).then_some(crate::raw::tcp_info_val),
+        act_conn: proxy.listener_act_conn(facts.so_id_opt()),
+        unique_id: core.strm.log.unique_id.as_deref(),
+        accept_date: Some(core.strm.log.date()),
+        captures_req_hdr: Some(&core.strm.log.req_captures),
+        captures_res_hdr: Some(&core.strm.log.res_captures),
+        bc_err: core.bc_err.copied(),
+        bc_reused: Some(core.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
+        term_state: Some(sess_term_state(&core, cc.conn)),
+        bc_dst: core.bc_dst_with(local.server_addr, || core.strm.log.server.map_or(0, |i| proxy.srv_set().port_ofst_at(i.get() as usize - 1))),
+        bc_src: core.bc_src_active(),
+        last_rule: last_rule_at(core.strm.log.last_rule),
+        uniq_id: Some(core.strm.log.uniq_id),
         ..Default::default()
     };
     for (rule, rc) in proxy.tcp_res_content_rules.iter().zip(&proxy.rules.tcp_res_content) {
@@ -11970,41 +12035,51 @@ fn eval_tcp_res_content_rules<S: StreamSlot>(
         }
         match &rule.action {
             alcyon_config::TcpResAction::Accept => {
-                note_last_rule(sess, rule.line.get());
+                if rule.line.get() != 0 {
+                    core.strm.log.last_rule = rule.line.get();
+                }
                 return ContentEvalResult::Done;
             }
             alcyon_config::TcpResAction::Reject => {
-                note_last_rule(sess, rule.line.get());
+                if rule.line.get() != 0 {
+                    core.strm.log.last_rule = rule.line.get();
+                }
                 return ContentEvalResult::Reject;
             }
             alcyon_config::TcpResAction::SilentDrop => {
-                note_last_rule(sess, rule.line.get());
+                if rule.line.get() != 0 {
+                    core.strm.log.last_rule = rule.line.get();
+                }
                 return ContentEvalResult::SilentDrop(0);
             }
             alcyon_config::TcpResAction::SilentDropTtl(ttl) => {
-                note_last_rule(sess, rule.line.get());
+                if rule.line.get() != 0 {
+                    core.strm.log.last_rule = rule.line.get();
+                }
                 return ContentEvalResult::SilentDrop(*ttl);
             }
             // Final, like `accept`: the analyzer is done and later rules do not run. The
             // server-side close is performed by the caller (Step 3.45), which sees the
             // `Close` result the same way it sees `Reject`.
             alcyon_config::TcpResAction::Close => {
-                note_last_rule(sess, rule.line.get());
+                if rule.line.get() != 0 {
+                    core.strm.log.last_rule = rule.line.get();
+                }
                 return ContentEvalResult::Close;
             }
             alcyon_config::TcpResAction::SetVar { var_name, expr: _ } => {
-                set_var_from(&mut sess.core.strm.vars, &rc.var(var_name), rc.expr.as_ref(), &ctx, registry);
+                set_var_from(&mut core.strm.vars, &rc.var(var_name), rc.expr.as_ref(), &ctx, registry);
             }
             alcyon_config::TcpResAction::SetVarFmt { var_name, fmt: _ } => {
-                store_var(&mut sess.core.strm.vars, &rc.var(var_name), render_rule_fmt(rc, &ctx, registry));
+                store_var(&mut core.strm.vars, &rc.var(var_name), render_rule_fmt(rc, &ctx, registry));
             }
-            alcyon_config::TcpResAction::UnsetVar { var_name } => unset_var(&mut sess.core.strm.vars, &rc.var(var_name)),
+            alcyon_config::TcpResAction::UnsetVar { var_name } => unset_var(&mut core.strm.vars, &rc.var(var_name)),
             alcyon_config::TcpResAction::SetVarsFromMap { scope, file, type_ } => {
-                set_vars_from_map(&mut sess.core.strm.vars, scope, file, type_, alcyon_sample::vars::from_map_max());
+                set_vars_from_map(&mut core.strm.vars, scope, file, type_, alcyon_sample::vars::from_map_max());
             }
             alcyon_config::TcpResAction::SetLogLevel(level) => {
                 // The stream's log level from the next line on (`s->logs.level`).
-                sess.core.strm.log.log_level = *level;
+                core.strm.log.log_level = *level;
             }
             alcyon_config::TcpResAction::DoLog => {
                 // One line at the `tcp-res-cont` step (`do_log_action`), at the level the
@@ -12013,12 +12088,12 @@ fn eval_tcp_res_content_rules<S: StreamSlot>(
                 if let Some(emit) = step_emit {
                     phase.log_origin = Some(alcyon_config::ast::logging::LogProfileStepKind::TcpResCont.og_name());
                     let sc = SampleContext { phase: &phase, live: None };
-                    let data = session_log_data(sess, &proxies[fe_idx], proxy, emit.pid);
+                    let data = session_log_data_of(&core, facts, local, &cc, &proxies[fe_idx], proxy, emit.pid);
                     emit_step_log_with(
                         &proxies[fe_idx],
                         *emit,
                         alcyon_config::ast::logging::LogProfileStepKind::TcpResCont,
-                        stream_log_level(sess.core.strm.log.log_level, &proxies[fe_idx], false),
+                        stream_log_level(core.strm.log.log_level, &proxies[fe_idx], false),
                         &data,
                         &sc,
                     );
@@ -12027,33 +12102,33 @@ fn eval_tcp_res_content_rules<S: StreamSlot>(
             }
             // The stick-counter actions, on the entries `track-sc*` bound to this connection;
             // the value samples the response, as `SMP_OPT_DIR_RES` does in `action_set_gpt`.
-            alcyon_config::TcpResAction::ScIncGpc0 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Zero, GpcOp::Inc),
-            alcyon_config::TcpResAction::ScIncGpc1 { sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::One, GpcOp::Inc),
+            alcyon_config::TcpResAction::ScIncGpc0 { sc } => sc_gpc_rule(proxies, &core.tracked_sc, *sc, Gpc::Zero, GpcOp::Inc),
+            alcyon_config::TcpResAction::ScIncGpc1 { sc } => sc_gpc_rule(proxies, &core.tracked_sc, *sc, Gpc::One, GpcOp::Inc),
             alcyon_config::TcpResAction::ScSetGpt0 { sc, expr } => {
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx);
-                sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Zero, GpcOp::SetTag(val));
+                sc_gpc_rule(proxies, &core.tracked_sc, *sc, Gpc::Zero, GpcOp::SetTag(val));
             }
-            alcyon_config::TcpResAction::ScIncGpc { idx, sc } => sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Inc),
+            alcyon_config::TcpResAction::ScIncGpc { idx, sc } => sc_gpc_rule(proxies, &core.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Inc),
             alcyon_config::TcpResAction::ScAddGpc { idx, sc, expr } => {
                 let n = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx);
-                sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Add(u64::from(n)));
+                sc_gpc_rule(proxies, &core.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::Add(u64::from(n)));
             }
             alcyon_config::TcpResAction::ScSetGpt { idx, sc, expr } => {
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx);
-                sc_gpc_rule(proxies, &sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
+                sc_gpc_rule(proxies, &core.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
             }
             // `set-fc-tos`/`set-fc-mark` (and the deprecated `set-tos`/`set-mark`): the
             // client connection, applied when the response passes; the value is set on the
             // client socket and nothing is kept on the stream.
             alcyon_config::TcpResAction::SetFcTos { expr } | alcyon_config::TcpResAction::SetTos { expr } => {
-                if let Some(fd) = sess.fc_tcp_fd() {
+                if let Some(fd) = cc.fc_tcp_fd() {
                     if let Some(val) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx) {
-                        raw::set_tos(fd, sess.local.client_addr, val as i32);
+                        raw::set_tos(fd, local.client_addr, val as i32);
                     }
                 }
             }
             alcyon_config::TcpResAction::SetFcMark { expr } | alcyon_config::TcpResAction::SetMark { expr } => {
-                if let Some(fd) = sess.fc_tcp_fd() {
+                if let Some(fd) = cc.fc_tcp_fd() {
                     if let Some(val) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx) {
                         raw::set_mark(fd, val as i32);
                     }
@@ -12315,10 +12390,7 @@ fn apply_fin_timeouts(entry: &mut SessionEntry, proxies: &crate::table::Table, n
 /// The first pass runs in the pass that detects the server connect (`back_establish` in
 /// src/stream.c starts the `AN_RES_INSPECT` analyser before any of the response has
 /// arrived); the following ones run when the server's data or close wakes the stream.
-fn res_inspect_pass<S: StreamSlot>(s: &mut S, proxies: &crate::table::Table, now: Tick, step_emit: Option<&LogEmit<'_>>) {
-    // The `tcp-response` pass only reads and writes the session entry's route and connection;
-    // it is never run for a mux stream.
-    let entry = s.as_session_entry_mut().expect("tcp-response pass needs the connection");
+fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick, step_emit: Option<&LogEmit<'_>>) {
     let be_idx = entry.route.backend_idx;
     let res = eval_tcp_res_content_rules(&proxies[be_idx], entry.route.proxy_idx, proxies, sample_registry(), entry, now, step_emit);
     if res != ContentEvalResult::Waiting {
@@ -17323,8 +17395,8 @@ impl EngineDispatcher<'_> {
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    fn apply_http_response_rules_in<S: StreamSlot>(
-        s: &mut S,
+    fn apply_http_response_rules_in(
+        entry: &mut SessionEntry,
         proxies: &crate::table::Table,
         now: Tick,
         lowered: &mut bool,
@@ -17333,9 +17405,6 @@ impl EngineDispatcher<'_> {
         fc: Option<crate::proxy::ConnView<'_>>,
         has_observe: bool,
     ) {
-        // The response rules read and write the session entry's connection and route; they are
-        // never run for a mux stream.
-        let entry = s.as_session_entry_mut().expect("http-response rules need the connection");
         let threshold = entry.sess.facts.bufsize.saturating_sub(entry.sess.facts.maxrewrite);
         // Empty lines ahead of a status line are skipped (`H1_MSG_RPBEFORE`), so that the
         // end of the head is not looked for in them (T275).
