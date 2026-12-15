@@ -14742,50 +14742,71 @@ fn flush_pending_nice(updates: &mut Vec<(TaskRef, i16)>, task: TaskRef) {
 impl EngineDispatcher<'_> {
     /// What the sample fetches of a request rule see: the session, the proxy whose rules
     /// run (for its counters), and the proxies' state.
-    fn request_ctx<'a>(sess: &'a TcpSession, proxy: &Proxy, view: &'a ProxiesView<'a>, stick: &'a StickView<'a>) -> alcyon_sample::PhaseCtx<'a> {
+    /// The request context a request rule's condition sees, built from the stream's parts and
+    /// its connection: `core`, `facts` and `local` are the stream's own fields (they are not,
+    /// despite being a whole `TcpSession`, connection fields), and `cc` carries the connection's
+    /// (`proxy_info`, `sess_addr`, `cli_xprt` and the TLS/QUIC facts).
+    fn request_ctx_of<'a>(
+        core: &'a crate::proxy::StreamCore,
+        facts: &'a crate::proxy::ConnFacts,
+        local: &'a crate::proxy::StreamLocal,
+        cc: &crate::proxy::ColdConn<'a>,
+        proxy: &Proxy,
+        view: &'a ProxiesView<'a>,
+        stick: &'a StickView<'a>,
+    ) -> alcyon_sample::PhaseCtx<'a> {
+        let fc_fd = cc.fc_tcp_fd();
+        let bc_fd = core.srv.as_ref().map(|f| f.as_raw_fd());
+        let tcp_info: Option<fn(i32, u8) -> Option<u32>> = (fc_fd.is_some() || bc_fd.is_some()).then_some(crate::raw::tcp_info_val);
         alcyon_sample::PhaseCtx {
             proxies: Some(view),
             stick: Some(stick),
-            fc_tcp_fd: sess.fc_tcp_fd(),
-            bc_tcp_fd: sess.srv.as_ref().map(|f| f.as_raw_fd()),
-            tcp_info: tcp_info_reader(sess),
-            client_addr: sess.local.client_addr,
-            server_addr: sess.local.server_addr,
-            fc_src: sess.fc_src(),
-            so_name: sess.facts.so_name.as_deref(),
-            so_id: sess.so_id_opt(),
-            fc_dst: sess.fc_dst(),
-            is_first_req: sess.local.is_first_req,
-            proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
-            saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
-            ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
-            quic_acks: sess.quic_facts(),
-            fc_http_major: sess.fc_http_major(),
-            bc_http_major: sess.bc_http_major(),
-            req_version: sess.client_version(),
-            ssl_bc: sess.srv_xprt.ssl_facts(),
-        ssl_s_leaf: sess.srv_xprt.peer_leaf(),
+            fc_tcp_fd: fc_fd,
+            bc_tcp_fd: bc_fd,
+            tcp_info,
+            client_addr: local.client_addr,
+            server_addr: local.server_addr,
+            fc_src: facts.fc_src,
+            so_name: facts.so_name.as_deref(),
+            so_id: facts.so_id_opt(),
+            fc_dst: facts.fc_dst,
+            is_first_req: local.is_first_req,
+            proxy_tlvs: cc.proxy_tlvs(),
+            saved_syn: cc.saved_syn(),
+            ssl_fc: cc.ssl_fc(),
+            quic_acks: cc.quic_facts(),
+            fc_http_major: cc.fc_http_major(),
+            bc_http_major: core.bc_http_major_with(facts.mode),
+            req_version: core.client_version_with(facts.client_proto, cc.is_h2),
+            ssl_bc: core.srv_xprt.ssl_facts(),
+            ssl_s_leaf: core.srv_xprt.peer_leaf(),
             // The body a `wait-for-body` saw; otherwise the bytes in the buffer.
-            req_body: match txn_req_body(sess) {
+            req_body: match txn_req_body(core) {
                 Some(body) => Some(body),
-                None if sess.req.readable().is_empty() => None,
-                None => Some(sess.req.readable()),
+                None if core.req.readable().is_empty() => None,
+                None => Some(core.req.readable()),
             },
-            raw_req: (sess.facts.mode == Mode::Tcp).then(|| sess.req.readable()),
+            raw_req: (facts.mode == Mode::Tcp).then(|| core.req.readable()),
             htx: None,
-            htx_slice: sess.htx_slice(),
-            req_uri: sess.req_uri.as_deref(),
-            req_method: sess.req_method.as_deref(),
-            req_headers: sess.req_headers.as_deref(),
-            act_conn: proxy.listener_act_conn(sess.so_id_opt()),
-            unique_id: sess.strm.log.unique_id.as_deref(),
-            accept_date: Some(sess.strm.log.date()),
-            captures_req_hdr: Some(&sess.strm.log.req_captures),
-            captures_res_hdr: Some(&sess.strm.log.res_captures),
-            last_rule: last_rule_at(sess.strm.log.last_rule),
-            uniq_id: Some(sess.strm.log.uniq_id),
+            htx_slice: core.htx_slice(),
+            req_uri: core.req_uri.as_deref(),
+            req_method: core.req_method.as_deref(),
+            req_headers: core.req_headers.as_deref(),
+            act_conn: proxy.listener_act_conn(facts.so_id_opt()),
+            unique_id: core.strm.log.unique_id.as_deref(),
+            accept_date: Some(core.strm.log.date()),
+            captures_req_hdr: Some(&core.strm.log.req_captures),
+            captures_res_hdr: Some(&core.strm.log.res_captures),
+            last_rule: last_rule_at(core.strm.log.last_rule),
+            uniq_id: Some(core.strm.log.uniq_id),
             ..Default::default()
         }
+    }
+
+    /// The request context, from a whole session: the stream's parts plus the connection,
+    /// which is the shape every call site already has.
+    fn request_ctx<'a>(sess: &'a TcpSession, proxy: &Proxy, view: &'a ProxiesView<'a>, stick: &'a StickView<'a>) -> alcyon_sample::PhaseCtx<'a> {
+        Self::request_ctx_of(&sess.core, &sess.facts, &sess.local, &sess.cold_conn(), proxy, view, stick)
     }
 
     /// The backend a request goes to: the first `use_backend` rule that holds and names a
