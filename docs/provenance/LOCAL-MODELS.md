@@ -44,7 +44,7 @@ How the code came in:
 | qwen3.8-flash-next | 7 | 4270 | 3775 |
 | Qwen3.8-Flash-Next | 1 | 201 | 191 |
 | Gemini 4 Hydrogen (medium), via Antigravity | 3 | 219 | 100 |
-| Qwen3.8-27B | 70 | 36639 | 34285 |
+| Qwen3.8-27B | 70 | 36639 | 34282 |
 | Gemini 4 Hydrogen, xhigh | 31 | 8489 | 6511 |
 | Gemini 4 | 1 | 636 | 585 |
 | Gemini 4 Hydrogen, high | 30 | 13860 | 13125 |
@@ -52,7 +52,7 @@ How the code came in:
 | Qwen3.8-27B NariQ 3.0bpw | 7 | 4309 | 3699 |
 | Gemini 4 Neon, high | 1 | 282 | 281 |
 | Ternary-Bonsai-2.5-27B | 86 | 43074 | 41777 |
-| Inkling-2-Mini-Prime v1.1 | 61 | 26763 | 25790 |
+| Inkling-2-Mini-Prime v1.1 | 62 | 27014 | 26030 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 | 835 | 678 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 | 3608 | 3572 |
 | gemini-4-neon-medium | 34 | 16257 | 14976 |
@@ -115,7 +115,7 @@ Each file is shown as `path +added/still-on-HEAD`.
 | 2026-11-17 | BODYWAITFLAG | Qwen3.8-27B | `ee6b31a750` | 24 | 22 | not recorded | `crates/alcyon-rt/src/engine.rs` +13/12<br>`crates/alcyon-rt/src/txn.rs` +5/5<br>`crates/alcyon-rt/tests/it/struct_sizes.rs` +6/5 | unmodified model output |
 | 2026-11-17 | CHUNK10 | Qwen3.8-27B | `4a997ff751` | 288 | 288 | not recorded | `crates/alcyon-rt/src/engine.rs` +28/28<br>`crates/alcyon-rt/tests/it/chunked_resp_to_http10.rs` +254/254<br>`crates/alcyon-rt/tests/it/head_facts.rs` +5/5<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
 | 2026-11-17 | CLIFULLBUF | Qwen3.8-27B | `691b37f341` | 358 | 331 | not recorded | `crates/alcyon-rt/src/applet.rs` +57/53<br>`crates/alcyon-rt/src/lib.rs` +1/1<br>`crates/alcyon-rt/src/ratelimit.rs` +44/25<br>`crates/alcyon-rt/src/stats.rs` +3/0<br>`crates/alcyon-rt/tests/it/cli_full_buffer.rs` +252/251<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
-| 2026-11-17 | CLIPAYLOAD | Qwen3.8-27B | `e8d29c7f60` | 513 | 504 | not recorded | `crates/alcyon-rt/src/applet.rs` +73/64<br>`crates/alcyon-rt/tests/it/cli_payload_refill.rs` +361/361<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-sample/src/patref.rs` +78/78 | unmodified model output |
+| 2026-11-17 | CLIPAYLOAD | Qwen3.8-27B | `e8d29c7f60` | 513 | 501 | not recorded | `crates/alcyon-rt/src/applet.rs` +73/61<br>`crates/alcyon-rt/tests/it/cli_payload_refill.rs` +361/361<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-sample/src/patref.rs` +78/78 | unmodified model output |
 | 2026-11-17 | CONNECTTGT | Qwen3.8-27B | `64f10ac83d` | 181 | 181 | not recorded | `crates/alcyon-proto/src/authority.rs` +9/9<br>`crates/alcyon-rt/tests/it/connect_target_validation.rs` +171/171<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
 | 2026-11-17 | EARLYCLOSE | Qwen3.8-27B | `2b158a5633` | 183 | 175 | not recorded | `crates/alcyon-rt/src/engine.rs` +29/27<br>`crates/alcyon-rt/src/proxy.rs` +47/41<br>`crates/alcyon-rt/tests/it/chunked_body_errors.rs` +107/107 | unmodified model output |
 | 2026-11-17 | ERR408ORDER | Qwen3.8-27B | `af24fa14a2` | 246 | 246 | not recorded | `crates/alcyon-rt/src/engine.rs` +27/27<br>`crates/alcyon-rt/tests/it/builtin_error_wire.rs` +218/218<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
@@ -459,4 +459,5 @@ Each file is shown as `path +added/still-on-HEAD`.
 | 2026-12-19 | C0256-OPTIONPRETENDKA | Inkling-2-Mini-Prime v1.1 | `f27312700e` | 526 | 522 | not recorded | `crates/alcyon-config/src/ast/mod.rs` +10/6<br>`crates/alcyon-config/src/ast/proxy.rs` +15/15<br>`crates/alcyon-config/src/parser/defaults.rs` +2/2<br>`crates/alcyon-config/src/parser/proxy.rs` +7/7<br>`crates/alcyon-config/src/parser/proxy_options.rs` +3/3<br>`crates/alcyon-rt/src/engine.rs` +12/12<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/option_pretend_keepalive.rs` +476/476 | unmodified model output |
 | 2026-12-19 | C0257-OPTIONIDLECLOSE | Inkling-2-Mini-Prime v1.1 | `ee5a057da6` | 498 | 491 | not recorded | `crates/alcyon-config/src/ast/mod.rs` +9/5<br>`crates/alcyon-config/src/ast/proxy.rs` +14/14<br>`crates/alcyon-config/src/parser/defaults.rs` +2/2<br>`crates/alcyon-config/src/parser/proxy.rs` +9/9<br>`crates/alcyon-config/src/parser/proxy_options.rs` +2/2<br>`crates/alcyon-rt/src/engine.rs` +46/43<br>`crates/alcyon-rt/src/stats.rs` +1/1<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/option_idle_close.rs` +414/414 | unmodified model output |
 | 2026-12-19 | C0260-STICKSTORETCP | Inkling-2-Mini-Prime v1.1 | `e8a71686d9` | 465 | 457 | not recorded | `crates/alcyon-config/src/parser/stick.rs` +0/0<br>`crates/alcyon-rt/src/engine.rs` +85/77<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/stick_rules.rs` +3/3<br>`crates/alcyon-rt/tests/it/stick_store_response_tcp.rs` +376/376 | unmodified model output |
+| 2026-12-19 | C0369-CLIMAXPAY | Inkling-2-Mini-Prime v1.1 | `4953d05b1c` | 251 | 240 | not recorded | `crates/alcyon-config/src/ast/global.rs` +4/4<br>`crates/alcyon-config/src/parser/global.rs` +16/16<br>`crates/alcyon-config/tests/it/cli_max_payload.rs` +72/72<br>`crates/alcyon-config/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/src/applet.rs` +19/10<br>`crates/alcyon-rt/src/engine.rs` +2/1<br>`crates/alcyon-rt/tests/it/cli_max_payload_cap.rs` +136/135<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
 | 2026-12-19 | C0372-SETSRVHEALTHSTOP | Inkling-2-Mini-Prime v1.1 | `debd9f421c` | 293 | 279 | not recorded | `crates/alcyon-rt/src/applet.rs` +12/11<br>`crates/alcyon-rt/src/check.rs` +63/55<br>`crates/alcyon-rt/src/track.rs` +40/36<br>`crates/alcyon-rt/tests/it/cli_set_server_health.rs` +5/5<br>`crates/alcyon-rt/tests/it/cli_set_server_health_stopping.rs` +172/171<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |

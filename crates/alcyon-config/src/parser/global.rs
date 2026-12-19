@@ -1057,6 +1057,22 @@ pub(crate) fn parse_global_directive(
             global.bufsize_large = Some(rounded);
             Ok(())
         }
+        // `tune.cli.max-payload-size <size>`: the largest payload a CLI command may carry in
+        // its dedicated area (larger than the command-line buffer). Default 128 kB. The size is
+        // parsed with the same `parse_size_ui` rules as the other size keywords (u32, `k`/`m`/`g`
+        // suffixes, the character that overflowed is named).
+        "tune.cli.max-payload-size" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a size argument.")));
+            };
+            let v = parse_tune_size(&arg.text, name, arg.line, arg.col)?;
+            global.cli_max_payload_size = Some(v);
+            Ok(())
+        }
         // `tune.{rcvbuf,sndbuf,notsent-lowat}.{client,server}`: HAProxy sets one socket option
         // on every TCP connection of that side (`session.c` for the client side, `proto_tcp.c`
         // for the server side) -- `SO_RCVBUF`/`SO_SNDBUF` on each accepted client connection and
