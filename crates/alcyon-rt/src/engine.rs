@@ -12436,8 +12436,10 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
     }
     match res {
         ContentEvalResult::Waiting => {}
-        // Released: forward what was held.
+        // Released: the store-response rules take their keys from the response held here,
+        // then the response is forwarded.
         ContentEvalResult::Done => {
+            stick_store_response_tcp(entry, proxies);
             advance_entry(entry, proxies, now);
             if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
                 apply_fin_timeouts(entry, proxies, now);
@@ -22623,6 +22625,87 @@ fn apply_normalize_uri(
         }
         _ => Ok(uri.to_string()),
     }
+}
+
+/// `stick store-response` in `mode tcp`: the backend's store-response rules take a key
+/// from the response bytes (`res.payload(...)`, etc.) and queue it to be stored with the
+/// server that answered. Only the first rule per table is applied; a rule whose table is
+/// already stored in this phase is skipped, and the request phase's stores are not
+/// consulted (they coexist, `process_store_rules`, src/stream.c). The keys are queued in
+/// `sess.strm.stick_stores` and committed by the caller once the stream is logged.
+fn stick_store_response_tcp(entry: &mut SessionEntry, proxies: &crate::table::Table) {
+    let be_idx = entry.route.srv_backend_idx;
+    let be = &proxies[be_idx];
+    if be.stick_rules.is_empty() {
+        return;
+    }
+    if entry.sess.rep.readable().is_empty() {
+        return;
+    }
+    // The request-time stores (`stick store-request`) are taken out of the stream so the
+    // response-time stores can share the same buffer without borrowing the stream back.
+    let mut stores = std::mem::take(&mut entry.sess.strm.stick_stores);
+    let rep_bytes = entry.sess.rep.readable();
+    let from_request = stores.len();
+    let view = ProxiesView(proxies);
+    let stick = StickView::new(proxies, &entry.sess.tracked_sc);
+    let phase = alcyon_sample::PhaseCtx {
+        proxies: Some(&view),
+        stick: Some(&stick),
+        client_addr: entry.sess.local.client_addr,
+        server_addr: entry.sess.local.server_addr,
+        fc_src: entry.sess.fc_src(),
+        so_name: entry.sess.facts.so_name.as_deref(),
+        so_id: entry.sess.so_id_opt(),
+        fc_dst: entry.sess.fc_dst(),
+        proxy_tlvs: entry.sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
+        saved_syn: entry.sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
+        ssl_fc: crate::proxy::ssl_fc(&entry.sess.cli_xprt, entry.sess.h2_role.as_deref()),
+        quic_acks: entry.sess.quic_facts(),
+        fc_http_major: entry.sess.fc_http_major(),
+        bc_http_major: entry.sess.bc_http_major(),
+        req_version: entry.sess.client_version(),
+        ssl_bc: entry.sess.srv_xprt.ssl_facts(),
+        ssl_s_leaf: entry.sess.srv_xprt.peer_leaf(),
+        res_body: Some(rep_bytes),
+        raw_res: Some(rep_bytes),
+        act_conn: be.listener_act_conn(entry.sess.so_id_opt()),
+        unique_id: entry.sess.strm.log.unique_id.as_deref(),
+        accept_date: Some(entry.sess.strm.log.date()),
+        captures_req_hdr: Some(&entry.sess.strm.log.req_captures),
+        captures_res_hdr: Some(&entry.sess.strm.log.res_captures),
+        bc_err: entry.sess.bc_err.copied(),
+        bc_reused: Some(entry.sess.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
+        term_state: Some(sess_term_state(&entry.sess.core, entry.sess.conn_ref())),
+        uniq_id: Some(entry.sess.strm.log.uniq_id),
+        ..Default::default()
+    };
+    let registry = sample_registry();
+    for (rule, rc) in be
+        .stick_rules
+        .iter()
+        .zip(&be.rules.stick)
+        .filter(|(r, _)| r.rule_type == alcyon_config::StickRuleType::StickStoreResponse)
+    {
+        let t_idx = match &rule.table {
+            Some(name) => proxies.iter().position(|p| p.name == *name).unwrap_or(be_idx),
+            None => be_idx,
+        };
+        // Only the first store-response rule per table is applied, and it coexists with a
+        // store-request entry for the same table (`process_store_rules`, src/stream.c).
+        if stores[from_request..].iter().any(|(t, _)| *t == t_idx) || stores.len() >= 8 {
+            continue;
+        }
+        if rc.cond.as_ref().is_some_and(|c| !c.eval(&phase.as_ctx(), &be.acls, registry)) {
+            continue;
+        }
+        if let Some(tbl) = proxies[t_idx].stick_table.as_ref() {
+            if let Some(key) = resolve_stick_key(rc.expr.as_ref(), registry, &phase.as_ctx(), Some(tbl)) {
+                stores.push((t_idx, key));
+            }
+        }
+    }
+    entry.sess.strm.stick_stores = stores;
 }
 
 /// `process_store_rules`: each key queued for a table is stored there with the id of the

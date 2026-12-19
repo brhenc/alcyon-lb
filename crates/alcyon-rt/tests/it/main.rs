@@ -628,6 +628,7 @@ mod stick_gpc_rules;
 mod stick_key_types;
 mod stick_own_table;
 mod stick_rules;
+mod stick_store_response_tcp;
 mod stick_table;
 mod stick_table_bounds;
 mod stick_untrack;
