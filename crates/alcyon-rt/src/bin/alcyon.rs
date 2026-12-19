@@ -1129,6 +1129,7 @@ fn main() {
         config.global.as_ref().and_then(|g| g.description.as_deref()),
     );
     alcyon_rt::stats::NBTHREAD.store(nbthread as u32, std::sync::atomic::Ordering::Relaxed);
+    alcyon_rt::stats::set_max_ssl_conns(config.global.as_ref().and_then(|g| g.maxsslconn).unwrap_or(0));
 
     // The soft limit on open files goes up to `maxsock` before any socket is opened;
     // `maxsock` counts `maxconn`, settled first.

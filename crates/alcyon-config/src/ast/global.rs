@@ -603,6 +603,9 @@ pub struct GlobalSection {
     pub h1_be_glitches_threshold: Option<u16>,
     /// Global maximum connection limit.
     pub maxconn: Option<u32>,
+    /// `maxsslconn <n>`: the cap on concurrent TLS connections (front + back), `0` (or
+    /// unset) = unlimited.
+    pub maxsslconn: Option<u32>,
     /// `maxconnrate`: the per-process connection rate ceiling per second (`global.cps_lim`).
     /// `HAProxy` accepts any integer (no range check) and keeps the 32-bit truncated value
     /// in its `int`; a negative one reads huge through the unsigned `freq` of
@@ -934,6 +937,7 @@ impl Default for GlobalSection {
             h1_fe_glitches_threshold: Default::default(),
             h1_be_glitches_threshold: Default::default(),
             maxconn: Default::default(),
+            maxsslconn: Default::default(),
             maxconnrate: Default::default(),
             maxsessrate: Default::default(),
             maxsslrate: Default::default(),
