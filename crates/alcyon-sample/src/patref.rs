@@ -883,8 +883,7 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
                         method = Some(group[i + 1].to_string());
                         i += 2;
                     }
-                    "-u" if flags => i += 2,
-                    "-i" | "-n" | "-M" if flags => i += 1,
+                    "-i" | "-n" | "-M" | "-u" if flags => i += if w == "-u" { 2 } else { 1 },
                     "--" if flags => {
                         flags = false;
                         i += 1;
@@ -1340,6 +1339,13 @@ mod tests {
     use super::*;
     use crate::sample::Sample;
 
+    /// The references are process-wide and [`scan_config`] renumbers them all, so a test
+    /// that holds an id must not run beside one that scans.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn tmp(name: &str, text: &str) -> String {
         let p = std::env::temp_dir().join(format!("alcyon-t171-{}-{name}", std::process::id()));
         std::fs::write(&p, text).expect("write");
@@ -1348,6 +1354,7 @@ mod tests {
 
     #[test]
     fn a_file_matcher_follows_the_commands() {
+        let _serial = serial();
         let path = tmp("a.acl", "/x\n");
         let r = acl_file(&path).expect("file");
         let m = Matcher::File(Arc::new(FileMatcher::new(Arc::clone(&r), "beg", false).expect("matcher")));
@@ -1385,6 +1392,7 @@ mod tests {
 
     #[test]
     fn key_parsers_follow_haproxy_at_the_edges() {
+        let _serial = serial();
         // strl2llrc rejects what overflows, however many digits
         assert_eq!(int_key_error("99999999999999999999999999999999999999999"), Some("'99999999999999999999999999999999999999999' is not a number".to_string()));
         // an empty key is "not a valid number range" (pat_parse_int)
@@ -1397,6 +1405,7 @@ mod tests {
 
     #[test]
     fn a_map_file_that_cannot_be_read_is_refused_unless_virtual_or_optional() {
+        let _serial = serial();
         // T343, measured on HAProxy 3.5-dev8: "failed to open pattern file </nonexistent>.";
         // `virt@` and `opt@` maps load without a file.
         let args = ["/nonexistent".to_string()];
@@ -1409,6 +1418,7 @@ mod tests {
 
     #[test]
     fn map_keys_are_checked_by_the_converter_that_reads_them() {
+        let _serial = serial();
         let ints = tmp("i.map", "1 one\n");
         let ips = tmp("ip.map", "10.0.0.0/8 ten\n");
         let regs = tmp("r.map", "^/a x\n");
@@ -1438,6 +1448,7 @@ mod tests {
     /// payload line (the lines before it stay added).
     #[test]
     fn map_values_are_checked_by_the_converters_output_type() {
+        let _serial = serial();
         let f = tmp("vi.map", "a 1\nb xx\n");
         let args = [f.clone()];
         let why = |n: &str| crate::registry::check_converter_args(n, &args);
@@ -1464,6 +1475,7 @@ mod tests {
 
     #[test]
     fn converter_map_knows_only_map_converters() {
+        let _serial = serial();
         assert_eq!(converter_map("map"), Some((MapKeys::Str, MapVals::Str)));
         assert_eq!(converter_map("map_ip_int"), Some((MapKeys::Ip, MapVals::Int)));
         assert_eq!(converter_map("map_foo"), None);
@@ -1473,6 +1485,7 @@ mod tests {
 
     #[test]
     fn the_scan_registers_acl_and_map_files_in_the_order_written() {
+        let _serial = serial();
         let acl = tmp("s.acl", "/s\n");
         let map = tmp("s.map", "k v\n");
         let (mi, mp, mr) = (tmp("s_i.map", "1 a\n"), tmp("s_p.map", "1.1.1.1 a\n"), tmp("s_r.map", "^a b\n"));
@@ -1491,5 +1504,22 @@ mod tests {
         let expr = list(RefKind::Acl).into_iter().find(|r| r.file.is_empty()).expect("an expression ref");
         let out = command("add", RefKind::Acl, &[&format!("#{}", expr.id()), "/q"], None);
         assert!(out.contains("cannot be changed at runtime"), "{out}");
+    }
+
+    /// `parse_acl_expr`'s flags are not patterns; after `--` every word is one, and `-m`
+    /// names the method `add acl` validates by.
+    #[test]
+    fn inline_acl_flags_are_skipped() {
+        let _serial = serial();
+        let text = "frontend f\n  acl fl src -m ip -n -M -u 7 -i -- 10.0.0.1 10.0.0.2\n";
+        scan_config(text, &|l| ("flags.cfg".to_string(), l), &|p, _| p.to_string());
+        let expr = list(RefKind::Acl)
+            .into_iter()
+            .find(|r| lock(&r.users).iter().any(|u| u.contains("'flags.cfg'")))
+            .expect("the flags.cfg expression");
+        let keys: Vec<String> = expr.entries().into_iter().map(|e| e.key).collect();
+        assert_eq!(keys, ["10.0.0.1", "10.0.0.2"]);
+        let out = command("add", RefKind::Acl, &[&format!("#{}", expr.id()), "nope"], None);
+        assert_eq!(out, "'nope' is not a valid IPv4 or IPv6 address.\n");
     }
 }
