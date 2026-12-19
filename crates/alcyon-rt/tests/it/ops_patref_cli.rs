@@ -248,9 +248,8 @@ fn acl_command_errors() {
     assert_eq!(cli(&alcyon, "add acl #9 /q"), "Unknown ACL identifier. Please use #<id> or <file>.\n\n");
     assert_eq!(cli(&alcyon, "del acl #0"), "This command expects two parameters: ACL identifier and key.\n\n");
     assert_eq!(cli(&alcyon, "clear acl"), "Missing ACL identifier.\n\n");
-    // An inline expression's own reference accepts `add acl` (it validates the pattern by the
-    // expression's match method; `/q` is a valid `path` pattern), as `HAProxy` does.
-    assert_eq!(cli(&alcyon, "add acl #1 /q"), "\n");
+    // Inline patterns are not changeable here: refused rather than accepted and ignored.
+    assert!(cli(&alcyon, "add acl #1 /q").contains("cannot be changed at runtime"));
 }
 
 /// T363h: a backslash protects the character after it from the command separator too

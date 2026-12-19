@@ -401,7 +401,24 @@ impl PatRef {
         self.version.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// An inline expression's patterns are compiled into its matcher at load and nothing
+    /// reads this reference's entries back, so a runtime change is refused rather than
+    /// answered with success and dropped (AGENTS.md rule 5). `HAProxy` applies it; this is a
+    /// documented gap. [`check_key`](Self::check_key) validates first, so a bad pattern gets
+    /// `HAProxy`'s own refusal (`add acl #3 y` on `src`).
+    fn writable(&self) -> Result<(), String> {
+        if self.file.is_empty() {
+            return Err("the inline patterns of an ACL cannot be changed at runtime (not supported); use an ACL file with -f".to_string());
+        }
+        Ok(())
+    }
+
     fn check_key(&self, key: &str) -> Result<(), String> {
+        self.check_key_syntax(key)?;
+        self.writable()
+    }
+
+    fn check_key_syntax(&self, key: &str) -> Result<(), String> {
         match self.kind {
             RefKind::Map => match map_key_error(*lock(&self.map_keys), key, false) {
                 Some(e) => Err(format!("{e}.")),
@@ -484,6 +501,7 @@ impl PatRef {
     /// key is removed, and when none is there `HAProxy`'s `pat_ref_delete` found nothing and
     /// the action is a no-op, as this is.
     pub fn del(&self, key: &str) -> Result<(), String> {
+        self.writable()?;
         write(&self.entries).remove_key(key);
         self.changed();
         Ok(())
@@ -842,29 +860,48 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
             let Some(fetch) = group.first() else { continue };
             let name = fetch.split('(').next().unwrap_or(fetch);
             // The patterns written inline, and the files the `-f` options name: the file
-            // reference's method is the fetch, and the inline patterns are recorded so that
-            // `show acl #<id>` lists them.
+            // reference's method is the fetch's (or the `-m` one), and the inline patterns are
+            // recorded so that `show acl #<id>` lists them. The flags are `parse_acl_expr`'s:
+            // `-i`, `-n`, `-M`, `-f <file>`, `-m <method>`, `-u <id>`; after `--` every word
+            // is a pattern.
             let mut patterns: Vec<&str> = Vec::new();
+            let mut files: Vec<Arc<PatRef>> = Vec::new();
+            let mut method = None;
             let mut i = 1;
+            let mut flags = true;
             while i < group.len() {
-                match group[i] {
-                    "-f" if i + 1 < group.len() => {
+                let w = group[i];
+                match w {
+                    "-f" if flags && i + 1 < group.len() => {
                         if let Ok(r) = acl_file(&resolve(group[i + 1], n + 1)) {
                             r.add_user(format!("acl at file '{file}' line {fline}"));
-                            r.add_method(&match_method_of(name));
-                            record_first(&mut ordered, r, n + 1, true);
+                            files.push(r);
                         }
                         i += 2;
                     }
-                    "-m" if i + 1 < group.len() => i += 2,
+                    "-m" if flags && i + 1 < group.len() => {
+                        method = Some(group[i + 1].to_string());
+                        i += 2;
+                    }
+                    "-u" if flags => i += 2,
+                    "-i" | "-n" | "-M" if flags => i += 1,
+                    "--" if flags => {
+                        flags = false;
+                        i += 1;
+                    }
                     _ => {
-                        patterns.push(group[i]);
+                        patterns.push(w);
                         i += 1;
                     }
                 }
             }
+            let method = method.unwrap_or_else(|| match_method_of(name));
+            for r in files {
+                r.add_method(&method);
+                record_first(&mut ordered, r, n + 1, true);
+            }
             let r = acl_expr(format!("acl '{name}' file '{file}' line {fline}"), &patterns);
-            r.add_method(&match_method_of(name));
+            r.add_method(&method);
             record_first(&mut ordered, r, n + 1, false);
         }
         // `map(<file>,...)`, `map_beg(<file>,...)`, ...: the sample converters register the
@@ -1148,6 +1185,7 @@ fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Resul
                 return Err(missing_id());
             };
             let r = find(kind, id)?;
+            r.writable()?;
             // A plain `clear` purges the current generation, through the same rule as a
             // `clear @<ver>`: only when that generation is the reference's oldest node.
             r.clear_gen(gen.unwrap_or_else(|| r.generations().0));
@@ -1238,6 +1276,7 @@ fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Resul
                 ));
             }
             let r = find(kind, args[0])?;
+            r.writable()?;
             let removed = {
                 let mut t = write(&r.entries);
                 t.ids(args[1]).into_iter().filter(|id| t.remove(*id)).count()
@@ -1447,10 +1486,10 @@ mod tests {
             assert!(maps.contains(&format!("({f}) pattern loaded from file '{f}' used by map at file 'c.cfg' line 5")), "{maps}");
         }
         assert!(maps.contains(&format!("({map}) pattern loaded from file '{map}' used by map at file 'c.cfg' line 3")), "{maps}");
-        // `add acl` on an inline expression validates the pattern by its match method, as
-        // `HAProxy` does (a valid `str` pattern is accepted).
+        // The inline patterns of an expression are not changeable: refused, not ignored
+        // (a pattern its method refuses still gets that refusal first).
         let expr = list(RefKind::Acl).into_iter().find(|r| r.file.is_empty()).expect("an expression ref");
         let out = command("add", RefKind::Acl, &[&format!("#{}", expr.id()), "/q"], None);
-        assert_eq!(out, "", "{out}");
+        assert!(out.contains("cannot be changed at runtime"), "{out}");
     }
 }
