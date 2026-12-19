@@ -4762,11 +4762,14 @@ impl alcyon_sample::LiveReq for LiveStream<'_> {
     fn req_method(&self) -> Option<&str> {
         LiveParts::req_method(&self.parts)
     }
+    // The live stream is read only by a log line (`http-request do-log`), and the fetches that
+    // read the parsed request headers or the body are refused in a log-format, as HAProxy
+    // refuses them ("needs 'HTTP request headers' which is not available here"): none.
     fn req_headers(&self) -> Option<&[(String, String)]> {
-        LiveParts::req_headers(&self.parts)
+        None
     }
     fn req_body(&self) -> Option<&[u8]> {
-        LiveParts::req_body(&self.parts)
+        None
     }
     fn captures_req_hdr(&self) -> Option<&[Option<Vec<u8>>]> {
         LiveParts::captures_req_hdr(&self.parts)
