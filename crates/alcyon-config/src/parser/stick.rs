@@ -146,16 +146,6 @@ pub(crate) fn validate_stick_rules(
             if !has_table(table) {
                 return Err(ConfigError::alerts(vec![(0, format!("Proxy '{name}': unable to find stick-table '{table}'."))]));
             }
-            if mode == Mode::Tcp && r.rule_type == StickRuleType::StickStoreResponse {
-                return Err(ConfigError::new(
-                    1,
-                    1,
-                    format!(
-                        "Proxy '{name}': 'stick store-response' is not supported in TCP mode: Alcyon does not \
-                         inspect the response there, so a key taken from it could not be stored."
-                    ),
-                ));
-            }
         }
     }
     Ok(())
