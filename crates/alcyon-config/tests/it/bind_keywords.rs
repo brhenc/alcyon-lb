@@ -629,15 +629,44 @@ fn tls_ticket_keys_is_accepted_and_stores_the_path() {
 }
 
 #[test]
-fn tls_ticket_keys_skips_blank_lines() {
-    let tmp = std::env::temp_dir().join(format!("alcyon-tls-ticket-keys-blank-{}", std::process::id()));
+fn tls_ticket_keys_file_errors_are_the_oracles() {
+    // Review (2026-12-19), measured on HAProxy 3.5-dev11 `-c`: every line is a key (a blank
+    // line decodes to 0 bytes, a trailing space is invalid base64), the first key fixes the
+    // size, and the message names the file: `'<file>' : <what>`. (The model's test here
+    // expected blank lines to be skipped; the oracle refuses them.)
+    let k48 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let k80 = format!("{}=", "A".repeat(107));
+    let k47 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let tmp = std::env::temp_dir().join(format!("alcyon-tls-ticket-keys-errs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir");
-    let key_file = tmp.join("keys.pem");
-    std::fs::write(&key_file, "\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\nAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\nAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n").expect("write keys");
-    let cfg = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
-        .expect("blank lines must be skipped");
-    assert_eq!(cfg.frontends[0].binds[0].tls_ticket_keys.as_deref(), Some(key_file.as_path()));
+    let cases: Vec<(String, &str)> = vec![
+        (format!("{k48}\n\n{k48}\n{k48}\n"), "wrong sized key on line 2"),
+        (format!("\n{k48}\n{k48}\n{k48}\n"), "wrong sized key on line 1"),
+        (format!("{k48} \n{k48}\n{k48}\n"), "unable to decode base64 key on line 1"),
+        (format!("{k48}\n!!!notb64\n{k48}\n"), "unable to decode base64 key on line 2"),
+        (format!("{k48}\n{k47}\n{k48}\n"), "wrong sized key on line 2"),
+        (format!("{k48}\n{k80}\n{k48}\n"), "wrong sized key on line 2"),
+        (format!("{k80}\n{k80}\n{k48}\n"), "wrong sized key on line 3"),
+        (format!("{k48}\n{k48}\n"), "please supply at least 3 keys in the tls-tickets-file"),
+        (String::new(), "please supply at least 3 keys in the tls-tickets-file"),
+    ];
+    for (i, (content, want)) in cases.iter().enumerate() {
+        let key_file = tmp.join(format!("keys{i}"));
+        std::fs::write(&key_file, content).expect("write keys");
+        let err = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
+            .expect_err(want)
+            .to_string();
+        assert!(err.contains(&format!("'{}' : {want}", key_file.display())), "case {i}: {err}");
+    }
+    // CRLF line ends and a missing final newline are accepted, as are 80-byte keys.
+    for (i, content) in [format!("{k48}\r\n{k48}\r\n{k48}\r\n"), format!("{k48}\n{k48}\n{k48}"),
+                         format!("{k80}\n{k80}\n{k80}\n")].iter().enumerate() {
+        let key_file = tmp.join(format!("ok{i}"));
+        std::fs::write(&key_file, content).expect("write keys");
+        in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
+            .unwrap_or_else(|e| panic!("ok case {i}: {e}"));
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -646,7 +675,8 @@ fn tls_ticket_keys_refuses_a_missing_file() {
     let err = in_frontend("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys /nonexistent/alcyon-keys.pem")
         .expect_err("missing file must be refused")
         .to_string();
-    assert!(err.contains("tls-ticket-keys"), "{err}");
+    // The oracle's message (review 2026-12-19; the model's test only asked for the keyword).
+    assert!(err.contains("'/nonexistent/alcyon-keys.pem' : unable to load ssl tickets keys file"), "{err}");
 }
 
 #[test]

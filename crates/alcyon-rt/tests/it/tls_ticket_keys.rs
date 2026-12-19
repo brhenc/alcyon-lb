@@ -504,3 +504,111 @@ fn k12() {
     let _p = start(&env, false);
     ticket_and_resume(&env, env.g_addr, "-tls1_2", "k12 g alone");
 }
+
+// Review (Claude, 2026-12-19). Measured on HAProxy 3.5-dev11 (~/reference/haproxy):
+// a ticket from a `tls-ticket-keys` ring advertises `tune.ssl.lifetime` as its lifetime hint
+// and is refused once it is older than that (a new session, TLS 1.2 and 1.3); `set ssl
+// tls-key` takes `#<id>` as well as the filename, and ignores words after the key.
+
+/// The proxy with `tune.ssl.lifetime <secs>` and the key file on `frontend f`.
+fn start_with_lifetime(env: &Env, secs: u32) -> Proc {
+    let cfg = config(env, true).replacen("global\n", &format!("global\n  tune.ssl.lifetime {secs}\n"), 1);
+    let path = env._dir.path().join("cfg-lifetime.txt");
+    std::fs::write(&path, cfg).expect("write config");
+    let child = Command::new(bin())
+        .arg("-f")
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn proxy");
+    let p = Proc(child);
+    let started = Instant::now();
+    while std::os::unix::net::UnixStream::connect(&env.sock).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(10), "stats socket never accepted ({})", bin());
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(common::wait_listening(env.addr), "proxy never listened ({})", bin());
+    p
+}
+
+/// `openssl s_client` that closes stdin after 0.4 s (the TLS 1.3 ticket arrives after the
+/// handshake), so one run takes ~0.5 s rather than the client timeout.
+fn s_client_quick(addr: SocketAddr, tls_flag: &str, sess_out: Option<&Path>, sess_in: Option<&Path>) -> String {
+    let mut cmd = Command::new("openssl");
+    cmd.arg("s_client").arg("-connect").arg(addr.to_string()).arg(tls_flag);
+    if let Some(f) = sess_out {
+        cmd.arg("-sess_out").arg(f);
+    }
+    if let Some(f) = sess_in {
+        cmd.arg("-sess_in").arg(f);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn openssl s_client");
+    thread::sleep(Duration::from_millis(400));
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("wait openssl s_client");
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    combined
+}
+
+#[test]
+fn review_ticket_lifetime_hint_is_tune_ssl_lifetime() {
+    let env = setup();
+    let _p = start_with_lifetime(&env, 3);
+    for flag in ["-tls1_2", "-tls1_3"] {
+        let out = s_client_quick(env.addr, flag, None, None);
+        assert!(out.contains("TLS session ticket lifetime hint: 3 (seconds)"), "{flag}: {out}");
+    }
+}
+
+#[test]
+fn review_a_ticket_older_than_tune_ssl_lifetime_is_not_resumed() {
+    let env = setup();
+    let _p = start_with_lifetime(&env, 3);
+    for flag in ["-tls1_2", "-tls1_3"] {
+        let sess = env._dir.path().join(format!("sess{flag}.pem"));
+        let issued = Instant::now();
+        let _ = s_client_quick(env.addr, flag, Some(&sess), None);
+        let out = s_client_quick(env.addr, flag, None, Some(&sess));
+        assert!(issued.elapsed() < Duration::from_secs(3), "{flag}: too slow to test the fresh ticket");
+        assert!(was_resumed(&out), "{flag}: a fresh ticket must resume:\n{out}");
+        thread::sleep(Duration::from_secs(4).saturating_sub(issued.elapsed()));
+        let out = s_client_quick(env.addr, flag, None, Some(&sess));
+        assert!(new_session(&out), "{flag}: a ticket older than tune.ssl.lifetime must not resume:\n{out}");
+    }
+}
+
+#[test]
+fn review_set_ssl_tls_key_takes_an_id_reference() {
+    let env = setup();
+    let _p = start(&env, true);
+    let raw = Command::new("openssl").arg("rand").arg("48").output().expect("openssl rand");
+    let new_key = b64(&raw.stdout);
+    let out = cli_cmd(&env.sock, &format!("set ssl tls-key #0 {new_key}"));
+    assert_eq!(out, "TLS ticket key updated!\n\n", "#0");
+    let out = cli_cmd(&env.sock, "show tls-keys #0");
+    assert!(out.contains(&format!("0.2 {new_key}\n")), "#0 not rotated in: {out}");
+    // A bare "#" is id 0 on the oracle (strtol of an empty string).
+    let out = cli_cmd(&env.sock, &format!("set ssl tls-key # {new_key}"));
+    assert_eq!(out, "TLS ticket key updated!\n\n", "#");
+    for bad in ["#9", "#0x", "#-1"] {
+        let out = cli_cmd(&env.sock, &format!("set ssl tls-key {bad} {new_key}"));
+        assert_eq!(out, "'set ssl tls-key' unable to locate referenced filename\n\n", "{bad}");
+    }
+}
+
+#[test]
+fn review_set_ssl_tls_key_ignores_words_after_the_key() {
+    let env = setup();
+    let _p = start(&env, true);
+    let raw = Command::new("openssl").arg("rand").arg("48").output().expect("openssl rand");
+    let new_key = b64(&raw.stdout);
+    let out = cli_cmd(&env.sock, &format!("set ssl tls-key {} {new_key} extra", env.keys.display()));
+    assert_eq!(out, "TLS ticket key updated!\n\n");
+}
