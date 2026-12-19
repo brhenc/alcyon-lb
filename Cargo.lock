@@ -70,6 +70,7 @@ dependencies = [
  "alcyon-regex",
  "nix",
  "thiserror 1.0.69",
+ "zeroize",
 ]
 
 [[package]]

@@ -3648,14 +3648,13 @@ impl CliApplet {
     /// dropped and the new key appended. The checks run in HAProxy's order: arguments, then
     /// the filename, then the base64, then the size.
     fn handle_set_ssl_tls_key(&mut self, rest: &str) {
-        let mut parts = rest.splitn(2, ' ');
-        let path = parts.next().unwrap_or("").trim();
-        let Some(b64) = parts.next().map(str::trim) else {
+        // args[3] and args[4]; words after the key are ignored, as HAProxy ignores them.
+        let mut words = rest.split_whitespace();
+        let (Some(reference), Some(b64)) = (words.next(), words.next()) else {
             self.finish_err("'set ssl tls-key' expects a filename and the new TLS key in base64 encoding.");
             return;
         };
-        let path = std::path::Path::new(path);
-        let Some(ring) = alcyon_tls::ticket_keys::ring_for(path) else {
+        let Some((_, _, ring)) = alcyon_tls::ticket_keys::ring_by_ref(reference) else {
             self.finish_err("'set ssl tls-key' unable to locate referenced filename");
             return;
         };

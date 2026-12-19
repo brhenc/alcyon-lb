@@ -545,10 +545,8 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     if plan.tls_tickets {
         if let Some(ring) = plan.ticket_keys.as_ref() {
             config.ticketer = Some(Arc::new(FileRingTicketer {
-                producer: crate::ticket_keys::RingTicketProducer::new(
-                    std::sync::Arc::clone(ring),
-                    Duration::from_secs(u64::from(crate::ticket_keys::TICKET_LIFETIME_DEFAULT)),
-                ),
+                // tune.ssl.lifetime: the hint, and the age past which a ticket is refused.
+                producer: crate::ticket_keys::RingTicketProducer::new(std::sync::Arc::clone(ring), plan.session_lifetime),
             }));
         } else {
             config.ticketer = Some(Arc::new(Hint {

@@ -1131,12 +1131,7 @@ mod ca_roots {
 /// The shared ring for a bind's `tls-ticket-keys <file>`, or `None` when the bind names no key file.
 pub(crate) fn ticket_keys_for(bind: &BindConfig) -> Result<Option<std::sync::Arc<TicketKeyRing>>, String> {
     let Some(path) = bind.tls_ticket_keys.as_deref() else { return Ok(None); };
-    let path = std::path::Path::new(path);
-    if let Some(ring) = crate::ticket_keys::ring_for(path) {
-        return Ok(Some(ring));
-    }
-    let keys = crate::ticket_keys::decode_key_file(path).ok_or_else(|| format!("cannot read tls-ticket-keys file {}", path.display()))?;
-    crate::ticket_keys::register_ring(path, &keys).map(Some).ok_or_else(|| format!("cannot read tls-ticket-keys file {}", path.display()))
+    crate::ticket_keys::ring_for_file(path).map(Some)
 }
 
 

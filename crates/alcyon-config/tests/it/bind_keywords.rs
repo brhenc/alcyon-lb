@@ -704,7 +704,8 @@ fn tls_ticket_keys_refuses_a_wrong_size_key() {
     let err = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
         .expect_err("wrong size must be refused")
         .to_string();
-    assert!(err.contains("not 48 or 80 bytes"), "{err}");
+    // The oracle's message (review 2026-12-19; the model asserted its own wording).
+    assert!(err.contains("wrong sized key on line 1"), "{err}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -718,6 +719,7 @@ fn tls_ticket_keys_refuses_invalid_base64() {
     let err = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
         .expect_err("invalid base64 must be refused")
         .to_string();
-    assert!(err.contains("invalid base64"), "{err}");
+    // The oracle's message (review 2026-12-19; the model asserted its own wording).
+    assert!(err.contains("unable to decode base64 key on line 1"), "{err}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
