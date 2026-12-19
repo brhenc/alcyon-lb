@@ -1690,6 +1690,7 @@ mod tests {
             rate_limit_sessions: 0,
             abortonclose: true,
             nolinger: false,
+            idle_close_on_response: false,
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),
             h1_lower: false,

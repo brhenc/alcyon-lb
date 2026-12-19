@@ -217,6 +217,8 @@ const IMPLEMENTED: &[&str] = &[
     "tcpka",
     // `option nolinger`: close sockets with SO_LINGER {1,0} instead of a FIN (T281).
     "nolinger",
+    // The soft-stop idle-close path in `Engine::begin_soft_stop` (T281).
+    "idle-close-on-response",
 ];
 
 fn find(name: &str) -> Option<&'static OptSpec> {
