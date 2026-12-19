@@ -89,6 +89,7 @@ mod bind_default_crt;
 mod bind_client_auth;
 mod bind_crl;
 mod bind_tls_tickets_alpn;
+mod tls_ticket_keys;
 mod bind_failure_messages;
 mod bind_maxconn;
 mod bind_name;

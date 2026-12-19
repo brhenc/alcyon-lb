@@ -114,6 +114,7 @@ pub(crate) use http_hardening::*;
 pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
+pub(crate) mod ticket_keys;
 pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
 pub(crate) mod rules_tcp;
@@ -1262,7 +1263,7 @@ fn resolve_server_ssl(ssl: &mut ServerSsl) {
 }
 
 /// Decodes one base64 block (ignoring ASCII whitespace) into DER bytes; `None` if malformed.
-fn decode_pem_base64(body: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_pem_base64(body: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u8> {
         match b {
             b'A'..=b'Z' => Some(b - b'A'),

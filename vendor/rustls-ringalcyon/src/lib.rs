@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 
 /// Using software keys for authentication.
 pub mod sign;
+pub mod ticket_keys;
 use sign::{EcdsaSigner, Ed25519Signer, RsaSigningKey};
 
 pub(crate) mod hash;

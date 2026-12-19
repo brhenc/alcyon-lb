@@ -95,6 +95,28 @@ impl TicketProducer for Hint {
     }
 }
 
+/// A ticketer over the file's ring: the key name selects the decryption key, the
+/// second-to-last encrypts (HAProxy's `ssl_tlsext_ticket_key_cb`). The ring is shared by
+/// every bind naming the file; nothing per connection.
+#[derive(Debug)]
+struct FileRingTicketer {
+    producer: crate::ticket_keys::RingTicketProducer,
+}
+
+impl rustls24::crypto::TicketProducer for FileRingTicketer {
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.producer.encrypt(plain)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        self.producer.decrypt(cipher)
+    }
+
+    fn lifetime(&self) -> Duration {
+        self.producer.lifetime()
+    }
+}
+
 /// The session-ID cache: at most `cap` entries, oldest evicted first, entries refused once the
 /// configured `lifetime` is reached. It grows as sessions are stored and every growth is
 /// fallible: when memory (`-m`, `RLIMIT_DATA`) is short a session is simply not cached, never an
@@ -521,11 +543,20 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     // The keys rotate every half lifetime, at least every second: a period of 0 would rotate on
     // every ticket and leave none decryptable (`tune.ssl.lifetime 1`).
     if plan.tls_tickets {
-    config.ticketer = Some(Arc::new(Hint {
-        rotator: rustls24::TicketRotator::new(Duration::from_secs(u64::from((plan.session_lifetime / 2).max(1))), ticket_key_of(kind))
-            .map_err(|e| format!("session ticket keys: {e}"))?,
-        lifetime: plan.session_lifetime,
-    }));
+        if let Some(ring) = plan.ticket_keys.as_ref() {
+            config.ticketer = Some(Arc::new(FileRingTicketer {
+                producer: crate::ticket_keys::RingTicketProducer::new(
+                    std::sync::Arc::clone(ring),
+                    Duration::from_secs(u64::from(crate::ticket_keys::TICKET_LIFETIME_DEFAULT)),
+                ),
+            }));
+        } else {
+            config.ticketer = Some(Arc::new(Hint {
+                rotator: rustls24::TicketRotator::new(Duration::from_secs(u64::from((plan.session_lifetime / 2).max(1))), ticket_key_of(kind))
+                    .map_err(|e| format!("session ticket keys: {e}"))?,
+                lifetime: plan.session_lifetime,
+            }));
+        }
     }
     let mut no_alpn = config.clone();
     no_alpn.alpn_protocols.clear();

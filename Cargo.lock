@@ -227,6 +227,7 @@ dependencies = [
  "alcyon-crypt",
  "alcyon-proto",
  "alcyon-sched",
+ "base64 0.22.1",
  "ebtree",
  "rcgen",
  "rustix 0.38.44",
@@ -238,6 +239,7 @@ dependencies = [
  "rustls-webpki 0.104.0-alpha.7",
  "tempfile",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

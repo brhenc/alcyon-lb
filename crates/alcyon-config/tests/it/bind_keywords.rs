@@ -614,3 +614,80 @@ fn bind_tcp_ss_parses_the_save_mode() {
         assert!(err.contains("'tcp-ss'"), "{bad}: {err}");
     }
 }
+
+#[test]
+fn tls_ticket_keys_is_accepted_and_stores_the_path() {
+    let tmp = std::env::temp_dir().join(format!("alcyon-tls-ticket-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let key_file = tmp.join("keys.pem");
+    std::fs::write(&key_file, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\nAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n").expect("write keys");
+    let cfg = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
+        .expect("tls-ticket-keys must be accepted");
+    assert_eq!(cfg.frontends[0].binds[0].tls_ticket_keys.as_deref(), Some(key_file.as_path()));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tls_ticket_keys_skips_blank_lines() {
+    let tmp = std::env::temp_dir().join(format!("alcyon-tls-ticket-keys-blank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let key_file = tmp.join("keys.pem");
+    std::fs::write(&key_file, "\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\nAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\nAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n").expect("write keys");
+    let cfg = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
+        .expect("blank lines must be skipped");
+    assert_eq!(cfg.frontends[0].binds[0].tls_ticket_keys.as_deref(), Some(key_file.as_path()));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tls_ticket_keys_refuses_a_missing_file() {
+    let err = in_frontend("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys /nonexistent/alcyon-keys.pem")
+        .expect_err("missing file must be refused")
+        .to_string();
+    assert!(err.contains("tls-ticket-keys"), "{err}");
+}
+
+#[test]
+fn tls_ticket_keys_refuses_too_few_keys() {
+    let tmp = std::env::temp_dir().join(format!("alcyon-tls-ticket-keys-few-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let key_file = tmp.join("keys.pem");
+    std::fs::write(&key_file, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\n").expect("write");
+    let err = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
+        .expect_err("two keys must be refused")
+        .to_string();
+    assert!(err.contains("at least 3 keys"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tls_ticket_keys_refuses_a_wrong_size_key() {
+    let tmp = std::env::temp_dir().join(format!("alcyon-tls-ticket-keys-size-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let key_file = tmp.join("keys.pem");
+    // 47 bytes: invalid.
+    std::fs::write(&key_file, "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\nBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\nBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n").expect("write");
+    let err = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
+        .expect_err("wrong size must be refused")
+        .to_string();
+    assert!(err.contains("not 48 or 80 bytes"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tls_ticket_keys_refuses_invalid_base64() {
+    let tmp = std::env::temp_dir().join(format!("alcyon-tls-ticket-keys-b64-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let key_file = tmp.join("keys.pem");
+    std::fs::write(&key_file, "not-base64\nnot-base64\nnot-base64\n").expect("write");
+    let err = in_frontend(&format!("bind 127.0.0.1:8443 ssl crt /tmp/c.pem tls-ticket-keys {}", key_file.display()))
+        .expect_err("invalid base64 must be refused")
+        .to_string();
+    assert!(err.contains("invalid base64"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

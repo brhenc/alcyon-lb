@@ -85,6 +85,7 @@ fn test_sni_multi_cert_dispatch() {
         min_ver: None,
         max_ver: None,
         tls_tickets: None,
+        tls_ticket_keys: None,
         no_alpn: false,
         ssl_maxrecord: 0,
         unix_mode: None,

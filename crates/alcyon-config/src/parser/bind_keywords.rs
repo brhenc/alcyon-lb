@@ -118,7 +118,6 @@ pub(crate) const BIND_KEYWORD_NAMES: &[&str] = &[
     "ssl-max-ver",
     "ssl-min-ver",
     "strict-sni",
-    "tls-ticket-keys",
     "tls-tickets",
     "verify",
     // QUIC build only.
@@ -158,7 +157,6 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("prefer-client-ciphers", 0),
     refuse!("sigalgs", 1),
     refuse!("strict-sni", 0),
-    refuse!("tls-ticket-keys", 1),
     refuse!("quic-cc-algo", 1),
     refuse!("quic-socket", 1),
 ];
