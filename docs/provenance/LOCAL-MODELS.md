@@ -52,7 +52,7 @@ How the code came in:
 | Qwen3.8-27B NariQ 3.0bpw | 7 | 4309 | 3699 |
 | Gemini 4 Neon, high | 1 | 282 | 281 |
 | Ternary-Bonsai-2.5-27B | 86 | 43074 | 41777 |
-| Inkling-2-Mini-Prime v1.1 | 60 | 26470 | 25511 |
+| Inkling-2-Mini-Prime v1.1 | 61 | 26763 | 25790 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 | 835 | 678 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 | 3608 | 3572 |
 | gemini-4-neon-medium | 34 | 16257 | 14976 |
@@ -459,3 +459,4 @@ Each file is shown as `path +added/still-on-HEAD`.
 | 2026-12-19 | C0256-OPTIONPRETENDKA | Inkling-2-Mini-Prime v1.1 | `f27312700e` | 526 | 522 | not recorded | `crates/alcyon-config/src/ast/mod.rs` +10/6<br>`crates/alcyon-config/src/ast/proxy.rs` +15/15<br>`crates/alcyon-config/src/parser/defaults.rs` +2/2<br>`crates/alcyon-config/src/parser/proxy.rs` +7/7<br>`crates/alcyon-config/src/parser/proxy_options.rs` +3/3<br>`crates/alcyon-rt/src/engine.rs` +12/12<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/option_pretend_keepalive.rs` +476/476 | unmodified model output |
 | 2026-12-19 | C0257-OPTIONIDLECLOSE | Inkling-2-Mini-Prime v1.1 | `ee5a057da6` | 498 | 491 | not recorded | `crates/alcyon-config/src/ast/mod.rs` +9/5<br>`crates/alcyon-config/src/ast/proxy.rs` +14/14<br>`crates/alcyon-config/src/parser/defaults.rs` +2/2<br>`crates/alcyon-config/src/parser/proxy.rs` +9/9<br>`crates/alcyon-config/src/parser/proxy_options.rs` +2/2<br>`crates/alcyon-rt/src/engine.rs` +46/43<br>`crates/alcyon-rt/src/stats.rs` +1/1<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/option_idle_close.rs` +414/414 | unmodified model output |
 | 2026-12-19 | C0260-STICKSTORETCP | Inkling-2-Mini-Prime v1.1 | `e8a71686d9` | 465 | 457 | not recorded | `crates/alcyon-config/src/parser/stick.rs` +0/0<br>`crates/alcyon-rt/src/engine.rs` +85/77<br>`crates/alcyon-rt/tests/it/main.rs` +1/1<br>`crates/alcyon-rt/tests/it/stick_rules.rs` +3/3<br>`crates/alcyon-rt/tests/it/stick_store_response_tcp.rs` +376/376 | unmodified model output |
+| 2026-12-19 | C0372-SETSRVHEALTHSTOP | Inkling-2-Mini-Prime v1.1 | `debd9f421c` | 293 | 279 | not recorded | `crates/alcyon-rt/src/applet.rs` +12/11<br>`crates/alcyon-rt/src/check.rs` +63/55<br>`crates/alcyon-rt/src/track.rs` +40/36<br>`crates/alcyon-rt/tests/it/cli_set_server_health.rs` +5/5<br>`crates/alcyon-rt/tests/it/cli_set_server_health_stopping.rs` +172/171<br>`crates/alcyon-rt/tests/it/main.rs` +1/1 | unmodified model output |
