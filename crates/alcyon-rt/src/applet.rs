@@ -31,21 +31,30 @@ use alcyon_config::LogLevel;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// The largest payload a CLI command takes (`tune.cli.max-payload-size`, 128 kB by
-/// default): measured on `HAProxy 3.5-dev8-885761-29`, 131070 bytes of lines with their
-/// LFs pass and 131071 are refused. Set once at load (`set_cli_max_payload_size`), read
-/// per payload.
-static CLI_MAX_PAYLOAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(131_070);
+/// `tune.cli.max-payload-size` (128 kB by default). Set once at load
+/// (`set_cli_max_payload_size`), read per payload by [`payload_too_big`].
+static CLI_MAX_PAYLOAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(131_072);
 
-/// The configured `tune.cli.max-payload-size` (default 131070). Called once at load.
+/// The configured `tune.cli.max-payload-size` (default 131072). Called once at load.
 pub fn set_cli_max_payload_size(v: usize) {
     CLI_MAX_PAYLOAD.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The configured `tune.cli.max-payload-size` (default 131070).
+/// The configured `tune.cli.max-payload-size` (default 131072).
 #[must_use]
 pub fn get_cli_max_payload_size() -> usize {
     CLI_MAX_PAYLOAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a payload of `body` bytes (lines with their LFs), after a command line of `head`
+/// bytes (its LF included), is refused. HAProxy (`cli_parse_request`, `src/cli.c`) reads the
+/// command line and its payload into one `tune.bufsize` buffer and only moves to the
+/// dedicated area, capped by `tune.cli.max-payload-size`, once that buffer is full; the cap
+/// is checked as `inbuf + buf + 1 > max`. Measured on HAProxy 3.5-dev11: a payload passes
+/// when `head + body` is at most `tune.bufsize` less two, whatever the cap (a cap of 0 too),
+/// and otherwise when `body` is at most the cap less two (131070 by default; 1022 for 1024).
+fn payload_too_big(head: usize, body: usize) -> bool {
+    body > get_cli_max_payload_size().saturating_sub(2) && head + body > crate::buf::get_bufsize().saturating_sub(2)
 }
 
 /// The refusal of a command line of more than one buffer (`tune.bufsize`), feed included,
@@ -609,6 +618,8 @@ pub struct CliApplet {
 /// (the empty one for a bare `<<`).
 struct Payload {
     cmd: String,
+    /// The command line's length, its LF included: it shares the buffer with the payload.
+    head: usize,
     body: String,
     end: String,
 }
@@ -744,7 +755,8 @@ impl CliApplet {
                             word.starts_with(b"<<")
                         });
                     if in_payload {
-                        if tail > get_cli_max_payload_size() {
+                        // The partial line alone: what came before it only adds to the total.
+                        if payload_too_big(0, tail) {
                             self.refuse_payload();
                             break;
                         }
@@ -848,7 +860,7 @@ impl CliApplet {
                 } else {
                     pl.body.push_str(line);
                     pl.body.push('\n');
-                    if pl.body.len() > get_cli_max_payload_size() {
+                    if payload_too_big(pl.head, pl.body.len()) {
                         self.refuse_payload();
                         return;
                     }
@@ -878,7 +890,9 @@ impl CliApplet {
                     }
                     return;
                 }
-                if self.payload.is_some() {
+                if let Some(pl) = self.payload.as_mut() {
+                    // The command line that opened the payload, as read here.
+                    pl.head = newline_pos + 1;
                     continue;
                 }
             }
@@ -893,7 +907,7 @@ impl CliApplet {
             }
         }
         // A payload line that has not ended yet counts as well.
-        if self.payload.as_ref().is_some_and(|pl| pl.body.len() + self.in_buf.len() > get_cli_max_payload_size()) {
+        if self.payload.as_ref().is_some_and(|pl| payload_too_big(pl.head, pl.body.len() + self.in_buf.len())) {
             self.refuse_payload();
         }
     }
@@ -1428,7 +1442,7 @@ impl CliApplet {
         } else if Self::is_patref_command(cmd) {
             if cmd.starts_with("add map ") {
                 if let Some((cmd, end)) = Self::payload_marker(cmd) {
-                    self.payload = Some(Payload { cmd, body: String::new(), end });
+                    self.payload = Some(Payload { cmd, head: 0, body: String::new(), end });
                 } else {
                     self.run_patref(cmd, None);
                 }
