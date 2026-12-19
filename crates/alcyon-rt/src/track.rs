@@ -711,7 +711,7 @@ pub fn apply_health(proxies: &(impl crate::table::ProxyList + ?Sized), checks: &
 }
 
 /// `set server health stopping` on server `s` of proxy `p` (not a tracker): the operational
-/// state becomes stopping (`NOLB`), the counter is kept, the admin state stays.
+/// state becomes stopping (`NOLB`), the counter goes to full health, the admin state stays.
 pub fn apply_health_stopping(proxies: &(impl crate::table::ProxyList + ?Sized), checks: &mut [crate::check::ServerCheckState], p: usize, s: usize, cause: Cause<'_>) {
     let Some(px) = proxies.get(p) else { return };
     let mut ops = lock_ops(px);
@@ -827,10 +827,10 @@ mod tests {
         assert!(l[0].starts_with("Server b/s1 is DOWN, changed from CLI."), "{l:?}");
     }
 
-    /// `set server health stopping` on a server whose check the caller holds: the counter is
-    /// kept, the operational state becomes stopping, and the published status is `NOLB`.
+    /// `set server health stopping` on a server whose check the caller holds: the counter goes
+    /// to full health, the operational state becomes stopping, and the published status is `NOLB`.
     #[test]
-    fn health_stopping_from_the_check_owner_keeps_the_counter() {
+    fn health_stopping_from_the_check_owner_sets_full_health() {
         let (proxies, mut check) = setup();
         let p = check.proxy();
         publish_check(&proxies, &mut check);

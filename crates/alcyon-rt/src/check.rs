@@ -110,7 +110,7 @@ pub fn health_transition(cur: u8, up: bool) -> u8 {
 
 /// The state of a server that is `cur` once `set server health stopping` moves its
 /// operational state: maintenance is kept, a drain is kept, anything else becomes stopping
-/// (`NOLB`). The counter is untouched.
+/// (`NOLB`). The counter is set by `ServerCheckState::set_stopping`.
 #[must_use]
 pub fn health_transition_stopping(cur: u8) -> u8 {
     if cur == DRAIN_DOWN {
@@ -784,10 +784,11 @@ impl ServerCheckState {
         }
     }
 
-    /// `set server health stopping`: the counter is kept and the operational state becomes
-    /// stopping (`NOLB`), unless the server is in maintenance or draining (measured: the
-    /// counter stays at full health, the operational state becomes `NOLB`).
+    /// `set server health stopping`: the counter goes to full health, as for `health up`
+    /// (`cli_parse_set_server`, `src/server.c`), and the operational state becomes stopping
+    /// (`NOLB`), unless the server is in maintenance or draining.
     pub fn set_stopping(&mut self) {
+        self.health = self.full_health();
         if self.admin != ServerStatus::Drain && self.status != ServerStatus::Maint && self.status != ServerStatus::Drain {
             self.status = ServerStatus::Nolb;
         }
@@ -5503,14 +5504,14 @@ mod tests {
         assert_eq!(health_transition_stopping(down), ServerStatus::Nolb as u8);
     }
 
-    /// `set_stopping` keeps the counter and moves the operational state to stopping, unless
-    /// the server is in maintenance or draining.
+    /// `set_stopping` sets the counter to full health and moves the operational state to
+    /// stopping, unless the server is in maintenance or draining.
     #[test]
-    fn set_stopping_keeps_the_counter_and_moves_the_state() {
+    fn set_stopping_sets_full_health_and_moves_the_state() {
         let config = ServerCheckConfig { rise: 2, fall: 2, ..ServerCheckConfig::default() };
         let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), config, Tick(0));
         s.status = ServerStatus::Up;
-        s.health = 3;
+        s.health = 0;
         s.set_stopping();
         assert_eq!(s.status, ServerStatus::Nolb);
         assert_eq!(s.health, 3);

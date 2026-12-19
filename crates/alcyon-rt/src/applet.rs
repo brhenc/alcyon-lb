@@ -4748,7 +4748,7 @@ impl CliApplet {
                 }
                 match parts.get(2).copied() {
                     Some("stopping") => {
-                        // The counter is kept and the operational state becomes stopping
+                        // The counter goes to full health and the operational state becomes stopping
                         // (`NOLB`); maintenance and drain are kept.
                         crate::track::apply_health_stopping(ctx.proxies, ctx.checks, p_idx, s_idx, crate::srvlog::Cause::Cli);
                     }
