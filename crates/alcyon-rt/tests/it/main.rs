@@ -196,6 +196,7 @@ mod t612a_stats_xss;
 mod cli_severity_output;
 mod cli_set_server;
 mod cli_set_server_health;
+mod cli_set_server_health_stopping;
 mod cli_show_events;
 mod cli_show_misc;
 mod cli_show_quic;

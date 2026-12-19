@@ -1148,6 +1148,7 @@ impl CliApplet {
                     // srv_op_state: 2 running, 0 stopped (a draining server still runs).
                     let op_state = match status {
                         Some(ServerStatus::Up | ServerStatus::Drain) => 2,
+                        Some(ServerStatus::Nolb) => 3,
                         _ => 0,
                     };
                     // srv_admin_state: SRV_ADMF_FMAINT 1, SRV_ADMF_FDRAIN 8.
@@ -4745,22 +4746,23 @@ impl CliApplet {
                     self.finish_msg("cannot change health on a tracking server.");
                     return;
                 }
-                let up = match parts.get(2).copied() {
-                    Some("up") => true,
-                    Some("down") => false,
-                    // `NOLB` is a state Alcyon does not have: refused, not taken for another.
+                match parts.get(2).copied() {
                     Some("stopping") => {
-                        self.finish_msg("'set server <srv> health stopping' is not supported: Alcyon has no stopping state.");
-                        return;
+                        // The counter is kept and the operational state becomes stopping
+                        // (`NOLB`); maintenance and drain are kept.
+                        crate::track::apply_health_stopping(ctx.proxies, ctx.checks, p_idx, s_idx, crate::srvlog::Cause::Cli);
+                    }
+                    Some("up") | Some("down") => {
+                        let up = parts.get(2).copied() == Some("up");
+                        // The operator's maintenance or drain is kept: the operational state moves
+                        // under it (`DRAIN` becomes `DOWN`, `MAINT` keeps only the counter).
+                        crate::track::apply_health(ctx.proxies, ctx.checks, p_idx, s_idx, up, crate::srvlog::Cause::Cli);
                     }
                     _ => {
                         self.finish_msg("'set server <srv> health' expects 'up', 'stopping', or 'down'.");
                         return;
                     }
-                };
-                // The operator's maintenance or drain is kept: the operational state moves
-                // under it (`DRAIN` becomes `DOWN`, `MAINT` keeps only the counter).
-                crate::track::apply_health(ctx.proxies, ctx.checks, p_idx, s_idx, up, crate::srvlog::Cause::Cli);
+                }
                 self.finish_msg("");
             }
             Some("addr") => {
