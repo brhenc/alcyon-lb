@@ -37,6 +37,11 @@ impl Drop for Alcyon {
 }
 
 fn start(limit: Option<usize>) -> Alcyon {
+    start_with(limit, Some(512))
+}
+
+/// As [`start`], with `tune.bufsize <bufsize>` (none: the default).
+fn start_with(limit: Option<usize>, bufsize: Option<usize>) -> Alcyon {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tag = format!("alcyon_t251_{}_{n}", std::process::id());
@@ -46,10 +51,11 @@ fn start(limit: Option<usize>) -> Alcyon {
     let fe = common::reserve_addr();
     let limit = limit.map(|n| format!("  tune.cli.max-payload-size {n}\n")).unwrap_or_default();
     let text = format!(
-        "global\n  stats socket {} mode 600 level admin\n  tune.bufsize 512\n{}\
+        "global\n  stats socket {} mode 600 level admin\n{}{}\
          defaults\n  mode http\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n\
          frontend f\n  bind {fe}\n  http-request return status 200 hdr x-m %[path,map({},none)]\n",
         sock.display(),
+        bufsize.map(|n| format!("  tune.bufsize {n}\n")).unwrap_or_default(),
         limit,
         map.display()
     );
@@ -133,4 +139,40 @@ fn the_default_limit_applies_to_the_same_payload() {
     let out = cli(&alcyon, &input);
     assert!(!out.contains("too big"), "{:?}", &out[..out.len().min(300)]);
     assert!(entries(&alcyon) > 1, "the payload is applied");
+}
+
+/// Send `add map <map> <<` with a payload of `total` bytes; whether it was refused, and the
+/// map's entry count after.
+fn add_payload(alcyon: &Alcyon, total: usize) -> (bool, usize) {
+    cli(alcyon, format!("clear map {}\n", alcyon.map).as_bytes());
+    let mut input = format!("add map {} <<\n", alcyon.map).into_bytes();
+    input.extend_from_slice(&payload(total));
+    input.push(b'\n');
+    let out = cli(alcyon, &input);
+    (out.contains("too big"), entries(alcyon))
+}
+
+/// The limit takes two bytes off the configured size (`b_data(inbuf) + b_data(buf) + 1 >
+/// max_payload_sz`, `src/cli.c`): measured on HAProxy 3.5-dev11 with `tune.bufsize 512` and
+/// `tune.cli.max-payload-size 1024`, 1022 bytes pass and 1023 are refused (and with no
+/// limit, 131070 pass and 131071 are refused: 128k less two).
+#[test]
+fn the_limit_is_two_bytes_under_the_configured_size() {
+    let alcyon = start(Some(1024));
+    assert_eq!(add_payload(&alcyon, 1022), (false, 34));
+    assert_eq!(add_payload(&alcyon, 1023), (true, 0));
+}
+
+/// A payload that fits in the command buffer with its command line (`tune.bufsize` less
+/// two) never reaches the dedicated area, so the limit does not apply to it: measured on
+/// HAProxy 3.5-dev11, a 1100-byte payload passes with `tune.cli.max-payload-size 1024` and
+/// the default buffer, and a 100-byte one with `tune.cli.max-payload-size 0` and
+/// `tune.bufsize 512` (where 600 bytes are refused).
+#[test]
+fn a_payload_that_fits_in_the_buffer_is_not_limited() {
+    let alcyon = start_with(Some(1024), None);
+    assert_eq!(add_payload(&alcyon, 1100), (false, 37));
+    let alcyon = start(Some(0));
+    assert_eq!(add_payload(&alcyon, 100), (false, 3));
+    assert_eq!(add_payload(&alcyon, 600), (true, 0));
 }
