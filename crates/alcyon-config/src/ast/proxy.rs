@@ -603,6 +603,10 @@ pub struct BindConfig {
     /// issues TLS 1.2 session tickets (RFC 5077). The last one given wins; `ssl-default-bind-options`
     /// fills in the `None` case in `apply_ssl_default_versions`.
     pub tls_tickets: Option<bool>,
+    /// `tls-ticket-keys <file>`: the file holding the TLS session-ticket keys (one base64
+    /// 48-byte key per line, at least 3). `None` when the bind does not name one. The file is
+    /// validated at parse time (as HAProxy does); the ring is loaded from it at bind-build.
+    pub tls_ticket_keys: Option<std::path::PathBuf>,
     /// `no-alpn` on the line: do not offer any ALPN on this bind, even when `alpn` is given
     /// (`alpn` resets this, the last one wins).
     pub no_alpn: bool,

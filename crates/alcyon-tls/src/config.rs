@@ -300,6 +300,7 @@ pub fn parse_server_name(name: &str) -> Result<ServerName<'static>, String> {
 }
 
 use alcyon_config::ast::{BindConfig, BindVerify, X509ErrMask};
+use crate::ticket_keys::KeyRing as TicketKeyRing;
 
 /// What a `bind ... ssl` line asks for, whichever rustls builds it: the ALPN list it advertises,
 /// the certificates of its `crt` files (loaded), and optional client verification settings.
@@ -330,6 +331,9 @@ pub(crate) struct BindPlan {
     /// the first `crt` when the SNI matches no certificate. `None`: the first `crt` is the
     /// default, as HAProxy does.
     pub(crate) default_crt_idx: Option<usize>,
+    /// The shared ring for the bind's `tls-ticket-keys <file>`, or `None` when the bind
+    /// names no key file (the default random ticketer).
+    pub(crate) ticket_keys: Option<std::sync::Arc<TicketKeyRing>>,
 }
 
 impl BindPlan {
@@ -354,6 +358,7 @@ impl BindPlan {
             session_lifetime: SESSION_LIFETIME,
             strict_sni: false,
             default_crt_idx: None,
+            ticket_keys: None,
         }
     }
 
@@ -479,6 +484,7 @@ impl BindPlan {
             session_lifetime,
             strict_sni: bind.strict_sni,
             default_crt_idx,
+            ticket_keys: ticket_keys_for(bind)?,
         })
     }
 
@@ -548,7 +554,7 @@ pub(crate) fn cert_names(certs: &[CertificateDer<'static>]) -> Vec<String> {
 pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     use std::fmt::Write as _;
     let mut k = format!(
-        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}",
+        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
         bind.crt,
         bind.alpn,
         bind.quic,
@@ -565,6 +571,7 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
         bind.no_alpn,
         bind.strict_sni,
         bind.default_crt,
+        bind.tls_ticket_keys,
     );
     for (tag, opt) in [
         ("ca", bind.ca_file()),
@@ -1250,5 +1257,88 @@ mod ca_roots {
         assert_eq!(roots_from(Some(p), &[]).len(), 1);
         assert_eq!(roots_from(Some("/nonexistent/alcyon-ca.pem"), &[p]).len(), 1);
         std::fs::remove_file(&path).ok();
+    }
+}
+
+/// The shared ring for a bind's `tls-ticket-keys <file>`, or `None` when the bind names no key file.
+pub(crate) fn ticket_keys_for(bind: &BindConfig) -> Result<Option<std::sync::Arc<TicketKeyRing>>, String> {
+    let Some(path) = bind.tls_ticket_keys.as_deref() else { return Ok(None); };
+    crate::ticket_keys::ring_for_file(path).map(Some)
+}
+
+
+#[cfg(test)]
+mod ticket_keys_for_tests {
+    use super::*;
+    use alcyon_config::ast::BindConfig;
+
+    fn bind_with_keys(path: &std::path::Path) -> BindConfig {
+        BindConfig {
+            line: 0,
+            sock: None,
+            client_auth: None,
+            addr: "127.0.0.1:443".parse().unwrap(),
+            unix: None,
+            abstract_bind: None,
+            quic: false, ssl: true,
+            crt: vec![],
+            issuers_chain_path: None,
+            skip_self_issued_ca: false,
+            alpn: vec![],
+            proto: None,
+            accept_proxy: false,
+            accept_proxy_v2: false,
+            accept_netscaler_cip: None,
+            name: None,
+            id: None,
+            min_ver: None,
+            max_ver: None,
+            tls_tickets: None,
+            tls_ticket_keys: Some(path.to_path_buf()),
+            strict_sni: false,
+            default_crt: None,
+            default_crt_pos: 0,
+            no_alpn: false,
+            ssl_maxrecord: 0,
+            unix_mode: None,
+            unix_uid: None,
+            unix_gid: None,
+            ssl_load_extra_files: None,
+            ssl_load_extra_del_ext: None,
+            guid: None,
+            http_hardening: 0,
+        }
+    }
+
+    fn key_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("alcyon-ticket-keys-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("keys.pem");
+        std::fs::write(&path, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\nAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n").expect("write");
+        path
+    }
+
+    #[test]
+    fn the_same_file_yields_the_same_ring_twice() {
+        let path = key_file("same");
+        let bind = bind_with_keys(&path);
+        let first = ticket_keys_for(&bind).expect("first").expect("ring");
+        let second = ticket_keys_for(&bind).expect("second").expect("ring");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_bind_without_a_file_has_no_ring() {
+        let mut bind = bind_with_keys(std::path::Path::new("/nonexistent/alcyon-keys.pem"));
+        bind.tls_ticket_keys = None;
+        assert!(ticket_keys_for(&bind).expect("ok").is_none());
+    }
+
+    #[test]
+    fn an_unreadable_file_is_an_error() {
+        let bind = bind_with_keys(std::path::Path::new("/nonexistent/alcyon-keys.pem"));
+        assert!(ticket_keys_for(&bind).is_err());
     }
 }

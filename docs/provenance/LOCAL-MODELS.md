@@ -52,7 +52,7 @@ How the code came in:
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
 | Ternary-Bonsai-2.5-27B | 88 |
-| Inkling-2-Mini-Prime v1.1 | 62 |
+| Inkling-2-Mini-Prime v1.1 | 63 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
@@ -454,6 +454,7 @@ How the code came in:
 | 2026-12-15 | C0399-E35B7R1 | Inkling-2-Mini-Prime v1.1 | `c2e8a536a4` | not recorded | unmodified model output |
 | 2026-12-19 | C0212-ADDSRVFAMILY | Ternary-Bonsai-2.5-27B | `cd14a1a4db` | not recorded | unmodified model output |
 | 2026-12-19 | C0216-PATREFIDS | Ternary-Bonsai-2.5-27B | `41328521e8` | not recorded | unmodified model output |
+| 2026-12-19 | C0234-TLSTICKETKEYS | Inkling-2-Mini-Prime v1.1 | `0bca4f0919` | not recorded | unmodified model output |
 | 2026-12-19 | C0237-MAXSSLCONN | Inkling-2-Mini-Prime v1.1 | `cec4a0fa98` | not recorded | unmodified model output |
 | 2026-12-19 | C0240-STRICTSNI | Inkling-2-Mini-Prime v1.1 | `6af5daa5b2` | not recorded | unmodified model output |
 | 2026-12-19 | C0256-OPTIONPRETENDKA | Inkling-2-Mini-Prime v1.1 | `f27312700e` | not recorded | unmodified model output |

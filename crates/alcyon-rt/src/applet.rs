@@ -1304,6 +1304,12 @@ impl CliApplet {
         } else if cmd == "set table" || cmd.starts_with("set table ") {
             let msg = Self::set_table(cmd, ctx);
             self.finish_msg(&msg);
+        } else if cmd == "show tls-keys" || cmd.starts_with("show tls-keys ") {
+            let target = cmd.strip_prefix("show tls-keys").map(str::trim).unwrap_or("");
+            self.handle_show_tls_keys(target);
+        } else if cmd == "set ssl tls-key" || cmd.starts_with("set ssl tls-key ") {
+            let rest = cmd.strip_prefix("set ssl tls-key").map(str::trim).unwrap_or("");
+            self.handle_set_ssl_tls_key(rest);
         } else if let Some(rest) = cmd.strip_prefix("set ssl crypto-provider").filter(|r| r.is_empty() || r.starts_with(' ')) {
             // T460 (Alcyon-only, admin): the provider of the handshakes from now on.
             let msg = crate::crypto_provider::set(rest);
@@ -3631,6 +3637,68 @@ impl CliApplet {
         let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
         ctx.mailboxes.broadcast(|| Msg::ShowQuic(Arc::clone(&g)));
         self.pending = Some(Pending::Quic(g, QuicShow { filter, acks, per_fe }));
+    }
+
+    /// `show tls-keys` lists the key files (`# id (file)`), or with a target the keys of
+    /// one file (`# id secret`, then `<id>.<i> <key>` per key, oldest first).
+    fn handle_show_tls_keys(&mut self, target: &str) {
+        if target.is_empty() {
+            let rings = alcyon_tls::ticket_keys::rings();
+            let mut out = String::from("# id (file)\n");
+            for (id, path, _ring) in &rings {
+                out.push_str(&id.to_string());
+                out.push_str(" (");
+                out.push_str(&path.display().to_string());
+                out.push(')');
+                out.push('\n');
+            }
+            self.finish_raw(out.trim_end_matches('\n'));
+            return;
+        }
+        let rings = if target == "*" {
+            alcyon_tls::ticket_keys::rings()
+        } else {
+            match alcyon_tls::ticket_keys::ring_by_ref(target) {
+                Some(r) => vec![r],
+                None => {
+                    self.finish_err("'show tls-keys' unable to locate referenced filename");
+                    return;
+                }
+            }
+        };
+        let mut out = String::from("# id secret\n");
+        for (id, path, ring) in &rings {
+            out.push_str(&format!("# {} ({})\n", id, path.display()));
+            for (i, key) in ring.printed_keys().iter().enumerate() {
+                out.push_str(&format!("{}.{} {}\n", id, i, alcyon_tls::ticket_keys::key_b64(key)));
+            }
+        }
+        self.finish_raw(out.trim_end_matches('\n'));
+    }
+
+    /// `set ssl tls-key <file> <key>` rotates a new key into the file's ring: the oldest is
+    /// dropped and the new key appended. The checks run in HAProxy's order: arguments, then
+    /// the filename, then the base64, then the size.
+    fn handle_set_ssl_tls_key(&mut self, rest: &str) {
+        // args[3] and args[4]; words after the key are ignored, as HAProxy ignores them.
+        let mut words = rest.split_whitespace();
+        let (Some(reference), Some(b64)) = (words.next(), words.next()) else {
+            self.finish_err("'set ssl tls-key' expects a filename and the new TLS key in base64 encoding.");
+            return;
+        };
+        let Some((_, _, ring)) = alcyon_tls::ticket_keys::ring_by_ref(reference) else {
+            self.finish_err("'set ssl tls-key' unable to locate referenced filename");
+            return;
+        };
+        let Some(key) = alcyon_tls::ticket_keys::decode_key(b64) else {
+            self.finish_err("'set ssl tls-key' received invalid base64 encoded TLS key.");
+            return;
+        };
+        if ring.rotate(key).is_err() {
+            self.finish_err("'set ssl tls-key' received a key of wrong size.");
+            return;
+        }
+        self.finish_msg("TLS ticket key updated!");
     }
 
     /// `show ssl cert` lists the certificate files a bind loaded (`# filename` plus one line

@@ -1375,6 +1375,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         min_ver: None,
         max_ver: None,
         tls_tickets: None,
+        tls_ticket_keys: None,
         no_alpn: false,
         ssl_maxrecord: 0,
         unix_mode: None,
@@ -1489,6 +1490,12 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             }
             "tls-tickets" => {
                 bind.tls_tickets = Some(true);
+            }
+            "tls-ticket-keys" => {
+                let a = arg(i, "missing ticket key file")?;
+                super::ticket_keys::validate_ticket_key_file(a.text.as_str(), &prefix, a.line, a.col)?;
+                bind.tls_ticket_keys = Some(std::path::PathBuf::from(a.text.as_str()));
+                i += 1;
             }
             "proto" => {
                 bind.proto = Some(arg(i, "missing protocol name")?.text.clone());
