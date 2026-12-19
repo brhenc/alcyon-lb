@@ -2038,6 +2038,10 @@ pub struct ProxyIdInfo {
     /// `option http-server-close`: the server connection carries one request. Read when a
     /// request goes to a server and when its response ends.
     pub http_mode: alcyon_config::ast::HttpMode,
+    /// `option http-pretend-keepalive`: the request to the server carries no `Connection: close`
+    /// even when `http-server-close`/`httpclose` would ask for one; the server connection is
+    /// still closed after the response.
+    pub http_pretend_keepalive: bool,
     /// `option persist`: a server named by a cookie or a stick table is used when it is down.
     pub persist: bool,
     /// `option checkcache`: a cacheable response that sets a cookie is answered 502
@@ -6406,6 +6410,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             bind_maxconn: bind_conn_limits(&listen.binds),
             li_rows: socket_stats_rows(listen.socket_stats, &listen.binds),
             http_mode: listen.http_mode,
+            http_pretend_keepalive: listen.http_pretend_keepalive.unwrap_or(false),
             persist: listen.persist,
             checkcache: listen.checkcache,
             retry_on: listen.retry_on,
@@ -6643,6 +6648,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             bind_maxconn: bind_conn_limits(&frontend_binds(fe)),
             li_rows: socket_stats_rows(fe.socket_stats, &frontend_binds(fe)),
             http_mode: fe.http_mode,
+            http_pretend_keepalive: fe.http_pretend_keepalive.unwrap_or(false),
             retry_on: alcyon_config::RE_CONN_FAILED,
             first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path().map(|p| p.display().to_string()).or_else(|| b.abstract_bind.as_deref().map(|a| format!("abns@{}", a.name())))).map(|s| s.into_boxed_str()),
             guid: fe.guid.clone(),
@@ -6827,6 +6833,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
             listener_act_conn: Vec::new(),
             bind_maxconn: Vec::new(),
             http_mode: be.http_mode,
+            http_pretend_keepalive: be.http_pretend_keepalive.unwrap_or(false),
             persist: be.persist,
             checkcache: be.checkcache,
             retry_on: be.retry_on,
@@ -19984,7 +19991,11 @@ impl EngineDispatcher<'_> {
             reply_error(entry, proxies, 500, step_emit);
             return None;
         }
-        rewrite_request_connection(&mut entry.sess, server_close(proxies, proxy_idx, be_idx));
+        rewrite_request_connection(
+            &mut entry.sess,
+            server_close(proxies, proxy_idx, be_idx)
+                && !proxies[be_idx].ids.http_pretend_keepalive,
+        );
 
         // `force-persist`/`ignore-persist`: the backend's rules, evaluated once per request,
         // after the backend is known. The result is one bit each in the cookie transaction;

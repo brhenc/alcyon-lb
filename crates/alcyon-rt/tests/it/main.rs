@@ -223,6 +223,7 @@ mod fs_id_fetch;
 mod connect_retry_fd_release;
 mod connect_target_validation;
 mod connection_tokens;
+mod option_pretend_keepalive;
 mod content_switching;
 mod converter_aes_language;
 mod converter_edge_cases;

@@ -215,6 +215,9 @@ const IMPLEMENTED: &[&str] = &[
     "tcpka",
     // `option nolinger`: close sockets with SO_LINGER {1,0} instead of a FIN (T281).
     "nolinger",
+    // `option http-pretend-keepalive`: pretend keep-alive on the server request while
+    // still closing the server connection after the response (T281).
+    "http-pretend-keepalive",
 ];
 
 fn find(name: &str) -> Option<&'static OptSpec> {
