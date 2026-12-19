@@ -20,6 +20,7 @@ mod common;
 mod address_prefixes;
 mod bind_abns;
 mod aborted_client_waiting_for_server;
+mod add_server_family;
 mod chunked_body_abort;
 mod common_helpers;
 mod abortonclose;
