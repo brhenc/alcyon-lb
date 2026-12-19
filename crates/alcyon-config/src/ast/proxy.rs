@@ -127,6 +127,9 @@ pub struct DefaultsSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-pretend-keepalive` (`Some(true)`), `no option http-pretend-keepalive`
+    /// (`Some(false)`), or neither (`None`).
+    pub http_pretend_keepalive: Option<bool>,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
@@ -833,6 +836,9 @@ pub struct ListenSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-pretend-keepalive` (`Some(true)`), `no option http-pretend-keepalive`
+    /// (`Some(false)`), or neither (`None`).
+    pub http_pretend_keepalive: Option<bool>,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
@@ -1155,6 +1161,7 @@ impl Default for ListenSection {
             nolinger: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
+            http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
             checkcache: false,
@@ -1314,6 +1321,9 @@ pub struct FrontendSection {
     pub use_proxy_header: bool,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-pretend-keepalive` (`Some(true)`), `no option http-pretend-keepalive`
+    /// (`Some(false)`), or neither (`None`).
+    pub http_pretend_keepalive: Option<bool>,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
@@ -1435,6 +1445,7 @@ impl Default for FrontendSection {
             buffer_request: false,
             use_proxy_header: false,
             http_mode: HttpMode::KeepAlive,
+            http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             dontlognull: false,
             socket_stats: false,
@@ -1514,6 +1525,9 @@ pub struct BackendSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-pretend-keepalive` (`Some(true)`), `no option http-pretend-keepalive`
+    /// (`Some(false)`), or neither (`None`).
+    pub http_pretend_keepalive: Option<bool>,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
@@ -1699,6 +1713,7 @@ impl Default for BackendSection {
             nolinger: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
+            http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
             checkcache: false,

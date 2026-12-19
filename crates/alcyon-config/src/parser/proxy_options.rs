@@ -219,6 +219,9 @@ const IMPLEMENTED: &[&str] = &[
     "nolinger",
     // The soft-stop idle-close path in `Engine::begin_soft_stop` (T281).
     "idle-close-on-response",
+    // `option http-pretend-keepalive`: pretend keep-alive on the server request while
+    // still closing the server connection after the response (T281).
+    "http-pretend-keepalive",
 ];
 
 fn find(name: &str) -> Option<&'static OptSpec> {
