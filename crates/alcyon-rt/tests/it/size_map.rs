@@ -68,8 +68,8 @@ fn print_struct(name: &str, total_size: usize, align: usize, mut fields: Vec<Fie
 fn print_size_map() {
     use alcyon_proto::mux_h2::{H2MuxContext, H2Stream, H2StreamCtx, StreamEntry, StreamMap};
     use alcyon_rt::buf::Buf;
-    use alcyon_rt::engine::{Proxy, ProxyIdInfo, RateCtr, SessionEntry};
-    use alcyon_rt::proxy::{H2Child, ReqText, TcpSession};
+    use alcyon_rt::engine::{Proxy, ProxyIdInfo, RateCtr, Route, SessionEntry};
+    use alcyon_rt::proxy::{ConnFacts, H2Child, ReqText, StreamLocal, TcpSession};
     use alcyon_rt::srv_rt::{ServerAddrs, ServerMaxconns, ServerNames, ServerWeights};
     use alcyon_rt::srv_set::{ServerArrays, ServerIdArrays};
     use alcyon_rt::stream::Stream;
@@ -83,74 +83,102 @@ fn print_size_map() {
         vec![
             field!(SessionEntry, sess),
             field!(SessionEntry, task),
-            field!(SessionEntry, proxy_idx),
-            field!(SessionEntry, backend_idx),
-            field!(SessionEntry, srv_backend_idx),
-            field!(SessionEntry, target_server_idx),
             field!(SessionEntry, cli_raw_fd),
-            field!(SessionEntry, srv_raw_fd),
             field!(SessionEntry, cli_interest),
-            field!(SessionEntry, srv_interest),
-            field!(SessionEntry, actconn_reclaimed),
-            field!(SessionEntry, stats_done),
-            field!(SessionEntry, be_counted),
             field!(SessionEntry, connect_log_due),
+            field!(SessionEntry, actconn_reclaimed),
             field!(SessionEntry, rate_max_due),
-            field!(SessionEntry, srv_served),
-            field!(SessionEntry, bs_id),
-            field!(SessionEntry, log_line),
-            field!(SessionEntry, log_err),
-            field!(SessionEntry, log_sd),
-            field!(SessionEntry, buf_wait),
+            field!(SessionEntry, stats_done),
+            field!(SessionEntry, route),
             field!(SessionEntry, parked),
         ],
     );
 
     print_struct(
-        "alcyon_rt::proxy::TcpSession (pub fields; private: cli: ClientSide)",
+        "alcyon_rt::engine::Route",
+        size_of::<Route>(),
+        align_of::<Route>(),
+        vec![
+            field!(Route, proxy_idx),
+            field!(Route, backend_idx),
+            field!(Route, srv_backend_idx),
+            field!(Route, target_server_idx),
+            field!(Route, srv_raw_fd),
+            field!(Route, srv_interest),
+            field!(Route, be_counted),
+            field!(Route, srv_served),
+            field!(Route, bs_id),
+            field!(Route, log_line),
+            field!(Route, log_err),
+            field!(Route, log_sd),
+            field!(Route, buf_wait),
+        ],
+    );
+
+    print_struct(
+        "alcyon_rt::proxy::TcpSession (pub fields; private: cli: ClientSide; facts and local below)",
         size_of::<TcpSession>(),
         align_of::<TcpSession>(),
         vec![
             field!(TcpSession, core),
-            field!(TcpSession, parser_kind),
+            field!(TcpSession, facts),
+            field!(TcpSession, local),
             field!(TcpSession, cli_xprt),
-            field!(TcpSession, mode),
-            field!(TcpSession, client_addr),
-            field!(TcpSession, so_name),
-            field!(TcpSession, so_id),
             field!(TcpSession, proxy_hdr_err),
             field!(TcpSession, cliexp),
             field!(TcpSession, srvexp),
-            field!(TcpSession, timeouts),
-            field!(TcpSession, cli_exp),
-            field!(TcpSession, http_request_ms),
             field!(TcpSession, keep_alive_ms),
             field!(TcpSession, req_exp),
             field!(TcpSession, bytes_in),
             field!(TcpSession, bytes_out),
-            field!(TcpSession, stick_acct_in),
             field!(TcpSession, glitches_credited),
-            field!(TcpSession, stick_out_pending),
             field!(TcpSession, accept_proxy),
-            field!(TcpSession, client_proto),
             field!(TcpSession, cli_cant_recv),
-            field!(TcpSession, passes_ran_out),
-            field!(TcpSession, is_first_req),
             field!(TcpSession, req_idle),
-            field!(TcpSession, accept_unsafe_request),
             field!(TcpSession, proxy_info),
-            field!(TcpSession, server_addr),
-            field!(TcpSession, created_at),
-            field!(TcpSession, fc_src),
-            field!(TcpSession, fc_dst),
             field!(TcpSession, sess_addr),
-            field!(TcpSession, inspect_exp),
-            field!(TcpSession, bufsize),
-            field!(TcpSession, maxrewrite),
             field!(TcpSession, h2_ctx),
             field!(TcpSession, h2_idle_start),
             field!(TcpSession, h2_role),
             field!(TcpSession, h2_flood_config),
+        ],
+    );
+
+    print_struct(
+        "alcyon_rt::proxy::ConnFacts",
+        size_of::<ConnFacts>(),
+        align_of::<ConnFacts>(),
+        vec![
+            field!(ConnFacts, parser_kind),
+            field!(ConnFacts, mode),
+            field!(ConnFacts, so_name),
+            field!(ConnFacts, so_id),
+            field!(ConnFacts, http_hardening),
+            field!(ConnFacts, http_request_ms),
+            field!(ConnFacts, client_proto),
+            field!(ConnFacts, accept_unsafe_request),
+            field!(ConnFacts, fc_src),
+            field!(ConnFacts, fc_dst),
+            field!(ConnFacts, bufsize),
+            field!(ConnFacts, maxrewrite),
+        ],
+    );
+
+    print_struct(
+        "alcyon_rt::proxy::StreamLocal",
+        size_of::<StreamLocal>(),
+        align_of::<StreamLocal>(),
+        vec![
+            field!(StreamLocal, client_addr),
+            field!(StreamLocal, server_addr),
+            field!(StreamLocal, timeouts),
+            field!(StreamLocal, cli_exp),
+            field!(StreamLocal, stick_acct_in),
+            field!(StreamLocal, stick_out_pending),
+            field!(StreamLocal, passes_ran_out),
+            field!(StreamLocal, is_first_req),
+            field!(StreamLocal, created_at),
+            field!(StreamLocal, inspect_exp),
         ],
     );
 
