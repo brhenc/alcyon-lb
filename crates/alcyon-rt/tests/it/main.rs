@@ -570,6 +570,7 @@ mod show_info_ssl;
 mod show_table;
 mod smtp_check_eof;
 mod smtp_check_partial_lines;
+mod option_idle_close;
 mod soft_stop;
 mod soft_stop_h2;
 mod soft_stop_h3;

@@ -2351,6 +2351,11 @@ pub struct Proxy {
     /// of a FIN, so the kernel sends a TCP RST (`PR_O_TCP_NOLING`). Off unless the section
     /// says so.
     pub nolinger: bool,
+    /// `option idle-close-on-response` (HTTP frontend/listen only): idle HTTP/1.1 keep-alive
+    /// connections are not closed on soft-stop; they stay open for one more request, whose
+    /// response carries `Connection: close`. Off (the default): idle connections are closed
+    /// immediately on soft-stop.
+    pub idle_close_on_response: bool,
     /// `option h1-case-adjust-bogus-client` / `-server` ([`alcyon_config::H1_ADJ_CLIENT`], `_SERVER`).
     pub h1_adjust: u8,
     /// The global `h1-case-adjust` table: lower-case name to the name to write. Set on every
@@ -6487,6 +6492,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         rate_limit_sessions: listen.rate_limit_sessions.unwrap_or(0),
         abortonclose: listen.abortonclose.unwrap_or(true),
         nolinger: listen.nolinger.unwrap_or(false),
+        idle_close_on_response: listen.idle_close_on_response.unwrap_or(false),
         h1_adjust: listen.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -6714,6 +6720,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         rate_limit_sessions: fe.rate_limit_sessions.unwrap_or(0),
         abortonclose: true,
         nolinger: fe.nolinger.unwrap_or(false),
+        idle_close_on_response: fe.idle_close_on_response.unwrap_or(false),
         h1_adjust: fe.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -6907,6 +6914,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         rate_limit_sessions: 0,
         abortonclose: be.abortonclose.unwrap_or(true),
         nolinger: be.nolinger.unwrap_or(false),
+        idle_close_on_response: false,
         h1_adjust: be.h1_adjust,
         h1_case: Arc::default(),
         h1_lower: false,
@@ -10338,38 +10346,49 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
     }
 
+    /// Whether a session is between requests: no transaction in flight, nothing buffered
+    /// on either side, and waiting for the next request (or a graceful GOAWAY on HTTP/2).
+    fn idle_http_session(e: &SessionEntry) -> bool {
+        e.sess.mode == Mode::Http
+            && e.sess.strm.txn.is_none()
+            && e.sess.req.is_empty()
+            && e.sess.rep.is_empty()
+            && e.sess.req_headers.is_none()
+            && !e.sess.has_htx
+            // Between requests a keep-alive client sits in `Ready`, not `Established`:
+            // T71 keeps it there across transactions. Matching only `Established` meant
+            // this closed nothing, and an idle client held the soft stop open until
+            // `timeout client` -- which a test missed for as long as the client
+            // connection was being closed after its first response anyway.
+            && matches!(e.sess.cli_state, ScState::Established | ScState::Ready)
+            // A connection that has not sent its first request yet is not between
+            // requests: its request may already be in the socket, unread. HAProxy
+            // releases only a connection waiting for its *next* request
+            // (`H1C_F_WAIT_NEXT_REQ`, `src/mux_h1.c`) and serves the first one with
+            // `connection: close`; closing it lost requests on every reload under
+            // load (T252). An HTTP/2 connection is told with a GOAWAY either way.
+            && (!e.sess.is_first_req || e.sess.h2_ctx.is_some())
+            // An HTTP/2 connection serving a stream is not idle (the stream is its child,
+            // T280).
+            && e.sess.h2_owner().is_none_or(|o| o.children.is_empty())
+            // An HTTP/3 connection drains itself (`step_h3_owner`): it closes once its
+            // FINs are acknowledged; shut here, it lost the response not yet received
+            // (T521).
+            && e.sess.h3_owner().is_none()
+    }
+
     fn close_idle_http_sessions(&mut self) {
         use alcyon_proto::h2::H2StreamState;
         use alcyon_proto::mux::Mux;
         let mut wake = Vec::new();
         for (_, e) in self.sessions.iter_mut() {
-            let idle = e.sess.mode == Mode::Http
-                && e.sess.strm.txn.is_none()
-                && e.sess.req.is_empty()
-                && e.sess.rep.is_empty()
-                && e.sess.req_headers.is_none()
-                && !e.sess.has_htx
-                // Between requests a keep-alive client sits in `Ready`, not `Established`:
-                // T71 keeps it there across transactions. Matching only `Established` meant
-                // this closed nothing, and an idle client held the soft stop open until
-                // `timeout client` -- which a test missed for as long as the client
-                // connection was being closed after its first response anyway.
-                && matches!(e.sess.cli_state, ScState::Established | ScState::Ready)
-                // A connection that has not sent its first request yet is not between
-                // requests: its request may already be in the socket, unread. HAProxy
-                // releases only a connection waiting for its *next* request
-                // (`H1C_F_WAIT_NEXT_REQ`, `src/mux_h1.c`) and serves the first one with
-                // `connection: close`; closing it lost requests on every reload under
-                // load (T252). An HTTP/2 connection is told with a GOAWAY either way.
-                && (!e.sess.is_first_req || e.sess.h2_ctx.is_some())
-                // An HTTP/2 connection serving a stream is not idle (the stream is its child,
-                // T280).
-                && e.sess.h2_owner().is_none_or(|o| o.children.is_empty())
-                // An HTTP/3 connection drains itself (`step_h3_owner`): it closes once its
-                // FINs are acknowledged; shut here, it lost the response not yet received
-                // (T521).
-                && e.sess.h3_owner().is_none();
-            if !idle {
+            // `option idle-close-on-response` (or `no option idle-close-on-response` off)
+            // keeps idle connections open: they are answered with `Connection: close` on
+            // the next request and close after it (T281).
+            if self.proxies[e.proxy_idx].idle_close_on_response {
+                continue;
+            }
+            if !Self::idle_http_session(e) {
                 continue;
             }
             match e.sess.h2_ctx.as_mut() {

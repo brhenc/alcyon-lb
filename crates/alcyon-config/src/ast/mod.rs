@@ -254,18 +254,18 @@ impl Config {
         let mut out = Vec::new();
         for (kind, i) in order {
             // (type word, name, disabled, mode, has frontend cap, has servers, timeouts, unused tcp-check rules, has a cookie capture, incomplete email-alert)
-            let (word, name, disabled, mode, fe, servers, t, unused_rules, cookie_capture, email_alert_incomplete) = match kind {
+            let (word, name, disabled, mode, fe, servers, t, unused_rules, cookie_capture, email_alert_incomplete, idle_close_on_response) = match kind {
                 ProxyKind::Listen => {
                     let l = &self.listens[i];
-                    ("proxy", &l.name, l.disabled, l.mode, !l.binds.is_empty(), !l.servers.is_empty(), l.timeouts, !l.tcp_checks.is_empty() && !l.tcp_check, l.cookie_capture.is_some(), l.email_alert.is_set() && !l.email_alert.is_complete())
+                    ("proxy", &l.name, l.disabled, l.mode, !l.binds.is_empty(), !l.servers.is_empty(), l.timeouts, !l.tcp_checks.is_empty() && !l.tcp_check, l.cookie_capture.is_some(), l.email_alert.is_set() && !l.email_alert.is_complete(), l.idle_close_on_response)
                 }
                 ProxyKind::Frontend => {
                     let f = &self.frontends[i];
-                    ("frontend", &f.name, f.disabled, f.mode, !f.binds.is_empty(), false, f.timeouts, false, f.cookie_capture.is_some(), f.email_alert.is_set() && !f.email_alert.is_complete())
+                    ("frontend", &f.name, f.disabled, f.mode, !f.binds.is_empty(), false, f.timeouts, false, f.cookie_capture.is_some(), f.email_alert.is_set() && !f.email_alert.is_complete(), f.idle_close_on_response)
                 }
                 ProxyKind::Backend => {
                     let b = &self.backends[i];
-                    ("backend", &b.name, b.disabled, b.mode, false, !b.servers.is_empty(), b.timeouts, !b.tcp_checks.is_empty() && !b.tcp_check, false, b.email_alert.is_set() && !b.email_alert.is_complete())
+                    ("backend", &b.name, b.disabled, b.mode, false, !b.servers.is_empty(), b.timeouts, !b.tcp_checks.is_empty() && !b.tcp_check, false, b.email_alert.is_set() && !b.email_alert.is_complete(), None)
                 }
             };
             if disabled {
@@ -292,6 +292,11 @@ impl Config {
             // does (`proxy_finalize`, `src/proxy.c`): the capture is kept but warned of.
             if has_fe_cap && cookie_capture && !matches!(mode, Mode::Http) {
                 out.push(format!("'capture' statement ignored for {word} '{name}' as it requires HTTP mode."));
+            }
+            // `option idle-close-on-response` only runs the HTTP idle-close path (`proxy_finalize`,
+            // `src/proxy.c`): kept but warned of.
+            if has_fe_cap && idle_close_on_response.unwrap_or(false) && !matches!(mode, Mode::Http) {
+                out.push(format!("'option idle-close-on-response' ignored for {word} '{name}' as it requires HTTP mode."));
             }
             // An `email-alert` that is not complete (`from`, `mailers` and `to` all present)
             // is ignored and warned of (`proxy_finalize`, `src/proxy.c`).

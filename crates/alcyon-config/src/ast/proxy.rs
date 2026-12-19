@@ -113,6 +113,10 @@ pub struct DefaultsSection {
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
+    /// `option idle-close-on-response` (`Some(true)`), `no option idle-close-on-response`
+    /// (`Some(false)`), or neither (`None`). Only meaningful in HTTP mode; a `mode tcp`
+    /// frontend/listen is warned about and the option is ignored.
+    pub idle_close_on_response: Option<bool>,
     /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
     /// neither (`None`): on for neither side, as `HAProxy` has it.
     pub nolinger: Option<bool>,
@@ -803,6 +807,10 @@ pub struct ListenSection {
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
+    /// `option idle-close-on-response` (`Some(true)`), `no option idle-close-on-response`
+    /// (`Some(false)`), or neither (`None`). Only meaningful in HTTP mode; a `mode tcp`
+    /// frontend/listen is warned about and the option is ignored.
+    pub idle_close_on_response: Option<bool>,
     /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
     /// neither (`None`): off, as `HAProxy` has it.
     pub nolinger: Option<bool>,
@@ -1125,6 +1133,7 @@ impl Default for ListenSection {
             buffer_request: false,
             use_proxy_header: false,
             abortonclose: None,
+            idle_close_on_response: None,
             nolinger: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
@@ -1304,6 +1313,10 @@ pub struct FrontendSection {
     /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
     /// neither (`None`): off, as `HAProxy` has it.
     pub nolinger: Option<bool>,
+    /// `option idle-close-on-response` (`Some(true)`), `no option idle-close-on-response`
+    /// (`Some(false)`), or neither (`None`). Only meaningful in HTTP mode; a `mode tcp`
+    /// frontend is warned about and the option is ignored.
+    pub idle_close_on_response: Option<bool>,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -1410,6 +1423,7 @@ impl Default for FrontendSection {
             disable_h2_upgrade: false,
             h1_adjust: 0,
             nolinger: None,
+            idle_close_on_response: None,
             log_opts: 0,
             stick_table: None,
             stick_rules: Vec::new(),
