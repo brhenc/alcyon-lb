@@ -32,9 +32,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// The largest payload a CLI command takes (`tune.cli.max-payload-size`, 128 kB by
-/// default, which Alcyon does not let the configuration change): measured on `HAProxy
-/// 3.5-dev8-885761-29`, 131070 bytes of lines with their LFs pass and 131071 are refused.
-const CLI_MAX_PAYLOAD: usize = 131_070;
+/// default): measured on `HAProxy 3.5-dev8-885761-29`, 131070 bytes of lines with their
+/// LFs pass and 131071 are refused. Set once at load (`set_cli_max_payload_size`), read
+/// per payload.
+static CLI_MAX_PAYLOAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(131_070);
+
+/// The configured `tune.cli.max-payload-size` (default 131070). Called once at load.
+pub fn set_cli_max_payload_size(v: usize) {
+    CLI_MAX_PAYLOAD.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The configured `tune.cli.max-payload-size` (default 131070).
+#[must_use]
+pub fn get_cli_max_payload_size() -> usize {
+    CLI_MAX_PAYLOAD.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The refusal of a command line of more than one buffer (`tune.bufsize`), feed included,
 /// byte-exact against `HAProxy 3.5-dev11` (reg-tests/cli/cmdline_full_buffer.vtc, T617).
@@ -732,7 +744,7 @@ impl CliApplet {
                             word.starts_with(b"<<")
                         });
                     if in_payload {
-                        if tail > CLI_MAX_PAYLOAD {
+                        if tail > get_cli_max_payload_size() {
                             self.refuse_payload();
                             break;
                         }
@@ -836,7 +848,7 @@ impl CliApplet {
                 } else {
                     pl.body.push_str(line);
                     pl.body.push('\n');
-                    if pl.body.len() > CLI_MAX_PAYLOAD {
+                    if pl.body.len() > get_cli_max_payload_size() {
                         self.refuse_payload();
                         return;
                     }
@@ -881,12 +893,12 @@ impl CliApplet {
             }
         }
         // A payload line that has not ended yet counts as well.
-        if self.payload.as_ref().is_some_and(|pl| pl.body.len() + self.in_buf.len() > CLI_MAX_PAYLOAD) {
+        if self.payload.as_ref().is_some_and(|pl| pl.body.len() + self.in_buf.len() > get_cli_max_payload_size()) {
             self.refuse_payload();
         }
     }
 
-    /// A payload over [`CLI_MAX_PAYLOAD`]: refused whole, and the connection closed, in
+    /// A payload over the configured limit: refused whole, and the connection closed, in
     /// `prompt` mode too.
     fn refuse_payload(&mut self) {
         self.payload = None;

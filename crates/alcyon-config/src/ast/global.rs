@@ -555,6 +555,9 @@ pub struct GlobalSection {
     pub bufsize_small: Option<usize>,
     /// Large buffer size in bytes (`tune.bufsize.large`).
     pub bufsize_large: Option<usize>,
+    /// The largest payload a CLI command may carry in its dedicated area
+    /// (`tune.cli.max-payload-size`, default 128 kB).
+    pub cli_max_payload_size: Option<usize>,
     /// `tune.rcvbuf.client`: the `SO_RCVBUF` of each accepted client connection (0 = unset).
     pub rcvbuf_client: Option<usize>,
     /// `tune.sndbuf.client`: the `SO_SNDBUF` of each accepted client connection (0 = unset).
@@ -889,6 +892,7 @@ impl Default for GlobalSection {
             bufsize: Default::default(),
             bufsize_small: Default::default(),
             bufsize_large: Default::default(),
+            cli_max_payload_size: Default::default(),
             rcvbuf_client: Default::default(),
             sndbuf_client: Default::default(),
             notsent_lowat_client: Default::default(),

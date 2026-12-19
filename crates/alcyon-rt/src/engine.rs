@@ -7673,6 +7673,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         alcyon_alloc::pool::set_fail_alloc(alcyon_alloc::pool::effective_fail_alloc(config.global.as_ref().and_then(|g| g.fail_alloc)));
         // A variable whose memory is refused collects and retries once (T445).
         alcyon_sample::vars::set_alloc_failure_hook(crate::pool_gc::pool_gc);
+        let cli_max_payload = config.global.as_ref().and_then(|g| g.cli_max_payload_size).unwrap_or(131_070);
+        crate::applet::set_cli_max_payload_size(cli_max_payload);
         let bufsize = config.global.as_ref().and_then(|g| g.bufsize).unwrap_or(16384);
         let bufsize_small = config.global.as_ref().and_then(|g| g.bufsize_small).unwrap_or(1024);
         let bufsize_large = config.global.as_ref().and_then(|g| g.bufsize_large);
