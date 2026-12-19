@@ -186,8 +186,9 @@ enum Read1 {
 pub struct TlsConn {
     ctx: TlsCtx,
     rx: TlsRx,
-    /// T320: this connection in `CurrSslConns` and `CumSslConns` while it exists.
-    _counted: crate::stats::SslConnCount,
+    /// T320: this connection in `CurrSslConns` and `CumSslConns` while it exists. `None`
+    /// when the `maxsslconn` cap rejected it: the connection is failed, not counted.
+    _counted: Option<crate::stats::SslConnCount>,
     /// T460: the crypto provider of the configuration this connection started with, whose
     /// handshake count (`show ssl crypto-provider`) it adds to once complete.
     provider: alcyon_tls::TlsCryptoProvider,
@@ -243,15 +244,17 @@ pub struct TlsConn {
 impl TlsConn {
     #[must_use]
     fn new(ctx: TlsCtx, provider: alcyon_tls::TlsCryptoProvider) -> Self {
+        let counted = crate::stats::SslConnCount::try_new();
+        let failed = counted.is_none();
         Self {
             ctx,
             // Its memory is taken at the first read (S5: one that cannot be had fails that
             // stream, not the process).
             rx: TlsRx { buf: Buf::unallocated(crate::buf::BufClass::Standard), eof: false, closed: false },
-            _counted: crate::stats::SslConnCount::new(),
+            _counted: counted,
             provider,
             truncated: false,
-            failed: false,
+            failed,
             fail: None,
             head: Vec::new(),
             rx_total: 0,
@@ -1007,11 +1010,14 @@ impl ServerXprt {
     }
 
     /// May carry another request as far as the transport knows: always, but for an h2
-    /// connection with a stream still open, a GOAWAY, or an error (T540).
+    /// connection with a stream still open, a GOAWAY, or an error (T540), and for a TLS
+    /// connection whose handshake already failed (`maxsslconn` rejection or a broken
+    /// handshake): the slot is not free for another request.
     #[must_use]
     pub fn reusable(&self) -> bool {
         match self {
             ServerXprt::H2(h) => h.reusable(),
+            ServerXprt::Tls(t) => !t.failed,
             _ => true,
         }
     }
@@ -1283,6 +1289,6 @@ pub fn connect_tls_on(
         _ => None,
     };
     let mut tls = TlsConn::new(TlsCtx::connect(&config, server_name, sni_str), provider);
-    tls.failed = tls.ctx.session.is_none();
+    tls.failed = tls.failed || tls.ctx.session.is_none();
     ServerXprt::Tls(Box::new(tls))
 }

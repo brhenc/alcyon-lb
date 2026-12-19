@@ -1842,8 +1842,8 @@ pub(crate) fn parse_global_directive(
             global.grace = Some(Duration::from_millis(ms.into()));
             Ok(())
         }
-        // `HAProxy` limits concurrent TLS connections with it; Alcyon has no such count, so a
-        // limit is refused (T240). 0 (`atol`, so also a word) is no limit and loads.
+        // `maxsslconn` (src/cfgparse-ssl.c, `ssl_parse_global_int`): `atol`, a negative value
+        // is refused, 0 (also a word, `atol == 0`) is no limit and loads.
         "maxsslconn" => {
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'maxsslconn' cannot handle unexpected argument '{}'.", extra.text)));
@@ -1852,13 +1852,15 @@ pub(crate) fn parse_global_directive(
                 return Err(ConfigError::new(kw.line, kw.col, "'maxsslconn' expects an integer argument."));
             };
             match super::server_keywords::atol(&arg.text) {
-                0 => Ok(()),
+                0 => {
+                    global.maxsslconn = None;
+                    Ok(())
+                }
                 n if n < 0 => Err(ConfigError::new(arg.line, arg.col, "'maxsslconn' expects a positive numeric value.")),
-                _ => Err(ConfigError::new(
-                    arg.line,
-                    arg.col,
-                    "'maxsslconn' is not implemented in Alcyon: TLS connections are limited by 'maxconn' only",
-                )),
+                n => {
+                    global.maxsslconn = Some(u32::try_from(n).unwrap_or(u32::MAX));
+                    Ok(())
+                }
             }
         }
         // `ssl_parse_global_capture_buffer` over `ssl_parse_global_int` (src/cfgparse-ssl.c):
