@@ -86,6 +86,7 @@ mod server_hash_key;
 mod balance_uri_map;
 mod bind_address_list;
 mod bind_default_crt;
+mod strict_sni;
 mod bind_client_auth;
 mod bind_crl;
 mod bind_tls_tickets_alpn;

@@ -130,6 +130,9 @@ fn openssl_error(e: &rustls24::Error, first: Option<u8>) -> Option<(&'static str
         // The client's first record is an alert: the handshake wanted a ClientHello.
         Error::AlertReceived(_) if first == Some(0x15) => Some(("error:0A0000F4:SSL routines::unexpected message", Some(10))),
         Error::InvalidMessage(InvalidMessage::UnknownProtocolVersion) => Some(("error:0A00010B:SSL routines::wrong version number", None)),
+        // `strict-sni` with no certificate for the SNI: the oracle answers with a fatal
+        // `unrecognized_name` alert (112) and logs `callback failed`.
+        Error::NoSuitableCertificate => Some(("error:0A0000EA:SSL routines::callback failed", Some(112))),
         _ => None,
     }
 }

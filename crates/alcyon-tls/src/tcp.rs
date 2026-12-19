@@ -200,16 +200,21 @@ impl CertResolver {
     /// The certificate a `ClientHello` gets: by its SNI, else the default.
     #[must_use]
     pub fn credentials_for(&self, hello: &ClientHello<'_>) -> Option<Arc<Credentials>> {
-        // `resolve_domain` falls back to the default itself.
-        hello.server_name().map_or_else(|| self.default_cert(), |name| self.resolve_domain(name.as_ref()))
+        match hello.server_name() {
+            Some(name) => self.resolve_domain(name.as_ref()),
+            // `strict-sni` refuses a handshake with no SNI; otherwise the default is served.
+            None => (!self.strict_sni()).then(|| self.default_cert()).flatten(),
+        }
     }
 
     /// The configured path/name of the certificate a `ClientHello` gets: by its SNI, else the
     /// default's. What `ssl_fc_crtname` reads.
     #[must_use]
     pub fn name_for(&self, hello: &ClientHello<'_>) -> Option<Arc<str>> {
-        // `path_for_domain` falls back to the default itself.
-        hello.server_name().map_or_else(|| self.default_path(), |name| self.path_for_domain(name.as_ref()))
+        match hello.server_name() {
+            Some(name) => self.path_for_domain(name.as_ref()),
+            None => (!self.strict_sni()).then(|| self.default_path()).flatten(),
+        }
     }
 }
 
@@ -432,8 +437,20 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     // whatever the suites.
     let keys = provider::of(kind, true, true);
     let mut resolver = CertResolver::empty();
-    let mut is_first = true;
-    for (certs, key, file_path) in &plan.pairs {
+    // The default certificate is the `default-crt` one when the bind names one, else the
+    // first `crt` (HAProxy's implicit default). HAProxy ranks the two candidates by signature
+    // priority (ECDSA > RSA > DSA), ties broken by insertion order, so the stronger of the two
+    // wins rather than the later one. It is registered in the SNI tree like any other
+    // certificate.
+    let default_idx = match plan.default_crt_idx {
+        Some(d) if d != 0 => {
+            let first = crate::config::cert_sig_priority(plan.pairs[0].0[0].as_ref());
+            let explicit = crate::config::cert_sig_priority(plan.pairs[d].0[0].as_ref());
+            if explicit > first { d } else { 0 }
+        }
+        _ => 0,
+    };
+    for (idx, (certs, key, file_path)) in plan.pairs.iter().enumerate() {
         let identity = Arc::new(Identity::from_cert_chain(certs.clone()).map_err(|_| wrong_tag(file_path))?);
         let signing = keys.key_provider.load_private_key(key.clone_key()).map_err(|e| format!("Invalid private key: {e:?}"))?;
         // rustls-ring's three signing keys (RSA, ECDSA, Ed25519) all know their public half, so
@@ -445,14 +462,14 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
         })?;
         let creds = Arc::new(creds);
         let path: Arc<str> = Arc::from(file_path.to_string_lossy().into_owned());
-        if is_first {
+        if idx == default_idx {
             resolver.set_default_cert_with_path(Arc::clone(&creds), Some(Arc::clone(&path)));
-            is_first = false;
         }
         for domain in cert_names(certs) {
             resolver.add_cert_with_path(&domain, Arc::clone(&creds), Some(Arc::clone(&path)));
         }
     }
+    resolver.set_strict_sni(plan.strict_sni);
     let resolver = Arc::new(resolver);
     let prov = provider::of(kind, tls12, tls13);
     let (builder_with_auth, client_verifier) = match plan.verify {

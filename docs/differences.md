@@ -267,9 +267,10 @@ Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/tls_ha
   sequential probes, run after run, so it is not a concurrency maximum there (it looks like a
   sum over threads). Alcyon reports the real maximum of concurrent sessions: 1 at most, since a
   failed handshake never makes a session.
-- `strict-sni` is refused at load (HAProxy answers a ClientHello with no or an unknown SNI with
-  alert `unrecognized_name` and logs `callback failed`). Implementing it needs the certificate
-  resolver to refuse instead of falling back to the default certificate: a feature, not scheduled.
+- `strict-sni` and `default-crt` are implemented as the oracle does (alert 112 + `callback failed`
+  for an unknown SNI, the `default-crt` certificate as the fallback, the `both 'default-crt' and
+  'strict-sni'` warning). One difference remains: `ssl_fc_sni` returns the SNI as the client sent
+  it (HAProxy) or lowercased (Alcyon, rustls normalizes it).
 - Whether a client that leaves mid-handshake is `Connection closed during SSL handshake` or a
   bare `SSL handshake failure` depends in HAProxy on whether the FIN came with the bytes or
   alone. Alcyon follows the same rule (a whole handshake record read, then a FIN in a read of its
@@ -1000,11 +1001,11 @@ them (the oracle checks and counts `cps_lim`/`sps_lim`/`ssl_lim` only in src/lis
 HAProxy hands these to OpenSSL. Alcyon refuses `ssl-default-{bind,server}-ciphers`,
 `-ciphersuites` and `-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
 only the version words (`ssl-min-ver`, `ssl-max-ver`, `force-tlsvN`, `no-tlsvN`); any other word
-(`strict-sni`, `no-tls-tickets`, `prefer-client-ciphers`, ...) is refused naming the word. Before this
-they were accepted and dropped: a `strict-sni` default served an unknown SNI. `strict-sni` returns as an
-implementation in a later T655 slice (S1). The oracle accepts all of them. Reg-tests that now fail at
-load: `ssl/ssl_ciphersuites.vtc`, `ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`,
-`quic/ssl_curves_selection.vtc`, `checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
+(`no-tls-tickets`, `prefer-client-ciphers`, ...) is refused naming the word. `strict-sni` is
+accepted and implemented on the `bind` line only; the `ssl-default-{bind,server}-options` form
+is refused naming the word. The oracle accepts all of them. Reg-tests that now fail at load: `ssl/ssl_ciphersuites.vtc`,
+`ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`, `quic/ssl_curves_selection.vtc`,
+`checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
 
 ## An idle process: what still wakes it (T659)
 

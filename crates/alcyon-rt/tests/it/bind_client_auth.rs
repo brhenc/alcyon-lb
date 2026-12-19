@@ -570,7 +570,6 @@ fn bind_client_auth_config_checks_match_oracle() {
     //    the five C1b keywords moved to `bind_crl.rs` once implemented.
     if !is_oracle() {
         for kw in [
-            format!("ssl crt {} strict-sni", srv_crt.display()),
             format!("ssl crt {} ciphers HIGH", srv_crt.display()),
             format!("ssl crt {} ca-sign-file {}", srv_crt.display(), ca_file.display()),
             format!("ssl crt {} generate-certificates", srv_crt.display()),
