@@ -56,6 +56,11 @@ fn live() -> SocketAddr {
 }
 
 fn start() -> Alcyon {
+    start_with("check inter 5s rise 1 fall 1")
+}
+
+/// As [`start`], with `server s1 <be> <s1_opts>`.
+fn start_with(s1_opts: &str) -> Alcyon {
     let fe = common::reserve_addr();
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -63,7 +68,7 @@ fn start() -> Alcyon {
     let be = live();
     let text = format!(
         "global\n  nbthread 1\n  stats socket {sock} mode 600 level admin\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
-         frontend f\n  bind {fe}\n  default_backend b\nbackend b\n  server s1 {be} check inter 5s rise 1 fall 1\n  server s2 {be} track b/s1\n",
+         frontend f\n  bind {fe}\n  default_backend b\nbackend b\n  server s1 {be} {s1_opts}\n  server s2 {be} track b/s1\n",
         sock = sock.display()
     );
     let mut f = NamedTempFile::new().expect("tmp");
@@ -93,6 +98,13 @@ fn op_state(alcyon: &Alcyon, name: &str) -> String {
     let out = cli(alcyon, "show servers state b");
     let line = out.lines().find(|l| l.split(' ').nth(3) == Some(name)).unwrap_or_else(|| panic!("no {name} in {out}"));
     line.split(' ').nth(5).unwrap_or("").to_string()
+}
+
+/// The `srv_check_health` column of server `name` in `show servers state b`.
+fn check_health(alcyon: &Alcyon, name: &str) -> String {
+    let out = cli(alcyon, "show servers state b");
+    let line = out.lines().find(|l| l.split(' ').nth(3) == Some(name)).unwrap_or_else(|| panic!("no {name} in {out}"));
+    line.split(' ').nth(12).unwrap_or("").to_string()
 }
 
 /// One request through the frontend; the status line of the answer.
@@ -169,4 +181,17 @@ fn a_tracking_server_refuses_health_changes() {
     assert_eq!(cli(&alcyon, "set server b/s2 health down"), "cannot change health on a tracking server.\n\n");
     assert_eq!(cli(&alcyon, "set server b/s2 health stopping"), "cannot change health on a tracking server.\n\n");
     assert_eq!(op_state(&alcyon, "s2"), "2");
+}
+
+/// `health stopping` sets the counter to full health (`rise + fall - 1`), as `health up`
+/// does (`cli_parse_set_server`, `src/server.c`): measured on HAProxy 3.5-dev11 with `rise 2
+/// fall 3`, `health down` then `health stopping` shows `srv_check_health` 4 and op state 3.
+#[test]
+fn stopping_after_down_sets_the_counter_to_full_health() {
+    let alcyon = start_with("check inter 1h rise 2 fall 3");
+    assert_eq!(cli(&alcyon, "set server b/s1 health down"), "\n");
+    assert_eq!(check_health(&alcyon, "s1"), "0");
+    assert_eq!(cli(&alcyon, "set server b/s1 health stopping"), "\n");
+    assert_eq!(op_state(&alcyon, "s1"), "3");
+    assert_eq!(check_health(&alcyon, "s1"), "4");
 }
