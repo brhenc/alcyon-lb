@@ -370,7 +370,7 @@ fn range_port(part: &str, elem: &str, line: usize, col: usize) -> Result<u32, Co
 }
 
 pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool), ConfigError> {
-    parse_addr(token, default_port, false, false).map(|(a, q, _, _, _, _)| (a, q))
+    parse_addr(token, default_port, false, false, false).map(|(a, q, _, _, _, _)| (a, q))
 }
 
 /// A `server` line's address: as [`parse_socket_addr`], and a host that is not an IP
@@ -380,15 +380,19 @@ pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Res
 /// `-` is a port offset (`PA_O_PORT_OFS`): the address is stored with port 0 and the
 /// offset is returned fourth; at connect time the proxy adds it to the port the client
 /// connected to (`SRV_F_MAPPORTS`).
-pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
-    parse_addr(token, default_port, true, true)
+pub(crate) fn parse_server_addr(
+    token: &Token,
+    default_port: Option<u16>,
+    dynamic: bool,
+) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
+    parse_addr(token, default_port, true, true, dynamic)
 }
 
 /// The address of a `socks4 <addr>:<port>` keyword: as [`parse_server_addr`], but
 /// `str2sa_range` without `PA_O_PORT_OFS` (`srv_parse_socks4`), so a port offset is
 /// refused with `port offset not permitted here`.
 pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool, Option<String>), ConfigError> {
-    parse_addr(token, None, true, false).map(|(a, q, n, _, _, _)| (a, q, n))
+    parse_addr(token, None, true, false, false).map(|(a, q, n, _, _, _)| (a, q, n))
 }
 
 /// The address (and optionally the port, or a port range on a `server` line) of a `source
@@ -474,6 +478,49 @@ fn parse_port_value(token: &Token, port_str: &str, full: &str) -> Result<u16, Co
     }
 }
 
+/// The family's zero address: `0.0.0.0` for IPv4, `::` for IPv6.
+fn family_zero(family: u8) -> IpAddr {
+    match family {
+        4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        _ => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    }
+}
+
+/// On the dynamic `add server` path, enforce the address family chosen by the `tcp4@`/
+/// `tcp6@`/`ipv4@`/`ipv6@` prefix, as HAProxy's `str2sa_range` does. When the prefix names a
+/// family and the address is not a literal of that family (a name, or a literal of the other
+/// family), HAProxy does not resolve it (there are no `resolvers` on this path): the text is
+/// kept as the server's FQDN and the address becomes the family's zero (`0.0.0.0` for `tcp4@`,
+/// `::` for `tcp6@`). The configuration `server` lines resolve their names at start and already
+/// follow the family, so they pass `dynamic = false` and are unchanged.
+fn enforce_dynamic_family(
+    dynamic: bool,
+    ip: IpAddr,
+    name: &mut Option<String>,
+    family: Option<u8>,
+) -> IpAddr {
+    if !dynamic {
+        return ip;
+    }
+    let Some(f) = family else {
+        return ip;
+    };
+    // A name (`host_ip` returned the zero placeholder and set `name`): keep the name as the
+    // FQDN and use the family's zero address.
+    if name.is_some() {
+        return family_zero(f);
+    }
+    // A literal: keep it when it matches the family, otherwise the family's zero address and
+    // the literal's text as the FQDN.
+    match (f, ip) {
+        (4, IpAddr::V4(_)) | (6, IpAddr::V6(_)) => ip,
+        _ => {
+            *name = Some(ip.to_string());
+            family_zero(f)
+        }
+    }
+}
+
 /// `localhost` is a name like any other on a server line (libc gives `::1` first on most
 /// hosts, A.t1f); elsewhere it is still `127.0.0.1`.
 fn host_ip(s: &str, allow_name: bool, name: &mut Option<String>, line: usize, col: usize) -> Result<IpAddr, ConfigError> {
@@ -541,6 +588,7 @@ fn parse_addr(
     default_port: Option<u16>,
     allow_name: bool,
     allow_offset: bool,
+    dynamic: bool,
 ) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
     let mut name = None;
     let expanded = expand_vars(token.text.as_str());
@@ -673,6 +721,7 @@ fn parse_addr(
                 ));
             };
             let ip = parse_ip(ip_str, token.line, token.col)?;
+            let ip = enforce_dynamic_family(dynamic, ip, &mut name, family);
             return Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp));
         }
     }
@@ -704,12 +753,15 @@ fn parse_addr(
             )
         };
         let ip = host_ip(host_part, allow_name, &mut name, token.line, token.col)?;
+        let ip = enforce_dynamic_family(dynamic, ip, &mut name, family);
         Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp))
     } else if let Some(port) = default_port {
         let ip = host_ip(s, allow_name, &mut name, token.line, token.col)?;
+        let ip = enforce_dynamic_family(dynamic, ip, &mut name, family);
         Ok((SocketAddr::new(ip, port), is_quic, name, 0, family, is_udp))
     } else if s.is_empty() {
         let ip = parse_ip(s, token.line, token.col)?;
+        let ip = enforce_dynamic_family(dynamic, ip, &mut name, family);
         Ok((SocketAddr::new(ip, 0), is_quic, name, 0, family, is_udp))
     } else {
         Err(ConfigError::new(

@@ -1909,7 +1909,10 @@ impl CliApplet {
             return;
         }
         // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use.
-        // (The dynamic path does not enforce the address family; HAProxy resolves it lazily.)
+        // The address family itself is enforced by `parse_dynamic_server` (see
+        // `enforce_dynamic_family` in `alcyon-config`): a name or a literal of the other family
+        // becomes the server's FQDN with the family's zero address; a name with no family prefix
+        // leaves the server with no address, so it stays in maintenance.
         if let Some(addr) = words.get(1) {
             if addr.starts_with("udp@") || addr.starts_with("udp4@") || addr.starts_with("udp6@") {
                 self.finish_msg(&format!(
