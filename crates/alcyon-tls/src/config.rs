@@ -324,6 +324,12 @@ pub(crate) struct BindPlan {
     pub(crate) session_cache_size: usize,
     /// `tune.ssl.lifetime`: how long a session (or ticket) can be resumed, in seconds.
     pub(crate) session_lifetime: u32,
+    /// `strict-sni`: an SNI that matches no certificate refuses the handshake.
+    pub(crate) strict_sni: bool,
+    /// The index into `pairs` of the `default-crt` certificate, which is served instead of
+    /// the first `crt` when the SNI matches no certificate. `None`: the first `crt` is the
+    /// default, as HAProxy does.
+    pub(crate) default_crt_idx: Option<usize>,
 }
 
 impl BindPlan {
@@ -346,6 +352,8 @@ impl BindPlan {
             maxrecord: 0,
             session_cache_size: SESSION_CACHE_SIZE,
             session_lifetime: SESSION_LIFETIME,
+            strict_sni: false,
+            default_crt_idx: None,
         }
     }
 
@@ -390,7 +398,11 @@ impl BindPlan {
         // `HAProxy` defaults when the global section did not set them.
         let extra_files = bind.ssl_load_extra_files.unwrap_or_default();
         let del_ext = bind.ssl_load_extra_del_ext.unwrap_or(false);
+        // Each `crt` keyword's pairs, in line order; the `default-crt` is inserted at the
+        // position its keyword had on the line (after the `crt` keywords that precede it),
+        // so the line order of the default candidates is preserved.
         let mut pairs = Vec::new();
+        let mut crt_pair_ends: Vec<usize> = Vec::new();
         for crt_path_str in &bind.crt {
             // A `crt-store` entry is looked up by its reference (e.g. `@web/e`). A `crt` path
             // with no matching store entry falls back to reading the file directly.
@@ -398,6 +410,40 @@ impl BindPlan {
                 pairs.push((entry.0.clone(), entry.1.clone_key(), entry.2.clone()));
             } else {
                 pairs.extend(load_certs_from_path(std::path::Path::new(crt_path_str), &extra_files, del_ext)?);
+            }
+            crt_pair_ends.push(pairs.len());
+        }
+        // `default-crt <file>`: the certificate served when the SNI matches no certificate,
+        // instead of the first `crt` (HAProxy loads it as the default and also registers it
+        // in the SNI tree, like a `crt` one). The first `default-crt` on the line wins.
+        let mut default_crt_idx = None;
+        if let Some(path) = bind.default_crt.as_deref() {
+            let insert_at = if bind.default_crt_pos == 0 {
+                0
+            } else {
+                crt_pair_ends[bind.default_crt_pos - 1]
+            };
+            let mut default_pairs = Vec::new();
+            if let Some(entry) = stores.get(path) {
+                default_pairs.push((entry.0.clone(), entry.1.clone_key(), entry.2.clone()));
+            } else {
+                default_pairs.extend(load_certs_from_path(std::path::Path::new(path), &extra_files, del_ext)?);
+            }
+            if default_pairs.is_empty() {
+                return Err(format!("No certificates loaded for default-crt '{path}'"));
+            }
+            default_crt_idx = Some(insert_at);
+            pairs.splice(insert_at..insert_at, default_pairs);
+            if bind.strict_sni {
+                // HAProxy warns that the two keywords together leave the certificates unused
+                // as a fallback: strict-sni refuses the handshake instead.
+                alcyon_config::stderr_line!(
+                    "[WARNING]  ({}) : bind {}: both 'default-crt' and 'strict-sni' keywords are used in bind '{}' at [<cfg>:{}], certificates won't be used as fallback (use 'crt' instead).",
+                    std::process::id(),
+                    bind.display_addr(),
+                    bind.display_addr(),
+                    bind.line
+                );
             }
         }
         if pairs.is_empty() {
@@ -431,6 +477,8 @@ impl BindPlan {
             maxrecord: bind.ssl_maxrecord,
             session_cache_size,
             session_lifetime,
+            strict_sni: bind.strict_sni,
+            default_crt_idx,
         })
     }
 
@@ -460,6 +508,28 @@ pub(crate) fn wrong_tag(file_path: &std::path::Path) -> String {
     format!("unable to load certificate from file '{}': wrong tag.", file_path.display())
 }
 
+/// The signature algorithm of a certificate, as HAProxy ranks default-certificate candidates:
+/// ECDSA (2) beats RSA (1) beats DSA (0) and anything unrecognised. The default certificate is
+/// chosen among the implicit default (the first `crt`) and the explicit `default-crt` by this
+/// priority, ties broken by insertion order.
+pub(crate) fn cert_sig_priority(der: &[u8]) -> u8 {
+    let Some(mut cert) = Der::new(der).child() else { return 0 };
+    let Some(_tbs) = cert.tlv() else { return 0 };
+    let Some(sig_alg) = cert.tlv() else { return 0 };
+    let Some(oid) = Der::new(sig_alg.value).tlv() else { return 0 };
+    if oid.tag != 0x06 { return 0; }
+    let v = oid.value;
+    if v.len() >= 5 && v[0] == 0x2a && v[1] == 0x86 && v[2] == 0x48 && v[3] == 0xce && v[4] == 0x3d {
+        // 1.2.840.10045 (ECDSA) or 1.2.840.10040 (DSA)
+        if v.len() >= 7 && v[5] == 0x04 && v[6] == 0x03 { return 2; }
+        return 0;
+    }
+    if v.len() >= 5 && v[0] == 0x2a && v[1] == 0x86 && v[2] == 0x48 && v[3] == 0x86 && v[4] == 0xf7 {
+        return 1; // RSA
+    }
+    0
+}
+
 /// The names a certificate is served for: its dNSName SANs, or its subject CN without any.
 pub(crate) fn cert_names(certs: &[CertificateDer<'static>]) -> Vec<String> {
     let Some(cert_der) = certs.first() else { return Vec::new() };
@@ -478,7 +548,7 @@ pub(crate) fn cert_names(certs: &[CertificateDer<'static>]) -> Vec<String> {
 pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     use std::fmt::Write as _;
     let mut k = format!(
-        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}",
+        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}",
         bind.crt,
         bind.alpn,
         bind.quic,
@@ -493,6 +563,8 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
         bind.no_ca_names(),
         bind.tls_tickets,
         bind.no_alpn,
+        bind.strict_sni,
+        bind.default_crt,
     );
     for (tag, opt) in [
         ("ca", bind.ca_file()),
@@ -504,6 +576,12 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
             let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
             let _ = write!(k, "|{tag}:{p}:{}:{}", m.len(), t.as_nanos());
         }
+    }
+    if let Some(dc) = bind.default_crt.as_deref() {
+        let path = std::path::Path::new(dc);
+        let m = std::fs::metadata(path).ok()?;
+        let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let _ = write!(k, "|default-crt:{dc}:{}:{}", m.len(), t.as_nanos());
     }
     for c in &bind.crt {
         let path = std::path::Path::new(c);
@@ -1097,6 +1175,60 @@ fn finish_chain(
         certs.insert(0, leaf);
     }
     chain_path
+}
+
+#[cfg(test)]
+mod sig_priority_tests {
+    use super::cert_sig_priority;
+
+    /// A minimal DER certificate whose signatureAlgorithm is the given OID, so the priority
+    /// walk can be exercised without a real certificate.
+    fn der_with_oid(oid: &[u8]) -> Vec<u8> {
+        let tbs = [0x30, 0x00]; // empty tbsCertificate
+        let mut sig_alg_content = vec![0x06, oid.len() as u8];
+        sig_alg_content.extend_from_slice(oid);
+        let mut sig_alg = vec![0x30, sig_alg_content.len() as u8];
+        sig_alg.extend_from_slice(&sig_alg_content);
+        let mut outer_content = tbs.to_vec();
+        outer_content.extend_from_slice(&sig_alg);
+        let mut outer = vec![0x30, outer_content.len() as u8];
+        outer.extend_from_slice(&outer_content);
+        outer
+    }
+
+    #[test]
+    fn p256_ecdsa_is_2() {
+        // 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
+        let der = der_with_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+        assert_eq!(cert_sig_priority(&der), 2);
+    }
+
+    #[test]
+    fn ecdsa_with_other_params_is_0() {
+        // 1.2.840.10045.4.1 (ecdsa-with-SHA224): ECDSA-like, but not the SHA-256 one
+        let der = der_with_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01]);
+        assert_eq!(cert_sig_priority(&der), 0);
+    }
+
+    #[test]
+    fn rsa_is_1() {
+        // 1.2.840.113549.1.1.1 (sha256WithRSAEncryption)
+        let der = der_with_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]);
+        assert_eq!(cert_sig_priority(&der), 1);
+    }
+
+    #[test]
+    fn unknown_oid_is_0() {
+        // 1.2.3.4
+        let der = der_with_oid(&[0x2a, 0x03, 0x04]);
+        assert_eq!(cert_sig_priority(&der), 0);
+    }
+
+    #[test]
+    fn garbage_is_0() {
+        assert_eq!(cert_sig_priority(&[]), 0);
+        assert_eq!(cert_sig_priority(&[0xff, 0xff]), 0);
+    }
 }
 
 #[cfg(test)]

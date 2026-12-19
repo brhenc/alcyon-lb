@@ -153,11 +153,13 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("ecdhe", 1),
     refuse!("generate-certificates", 0),
     refuse!("ktls", 1),
-    refuse!("no-strict-sni", 0),
+    // `no-strict-sni` is accepted (it clears the flag); the last of `strict-sni` /
+    // `no-strict-sni` on the line wins.
+    // `default-crt` is accepted; the last `strict-sni`/`no-strict-sni` pair wins.
     refuse!("npn", 1),
     refuse!("prefer-client-ciphers", 0),
     refuse!("sigalgs", 1),
-    refuse!("strict-sni", 0),
+    // `strict-sni` is accepted.
     refuse!("tls-ticket-keys", 1),
     refuse!("quic-cc-algo", 1),
     refuse!("quic-socket", 1),

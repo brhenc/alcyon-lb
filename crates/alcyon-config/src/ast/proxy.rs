@@ -561,6 +561,18 @@ pub struct BindConfig {
     pub quic: bool,
     pub ssl: bool,
     pub crt: Vec<String>,
+    /// `strict-sni`: refuse the handshake (alert 112) when the SNI matches no certificate.
+    /// The last of `strict-sni` / `no-strict-sni` on the line wins (`HAProxy`'s behaviour).
+    pub strict_sni: bool,
+    /// `default-crt <file>`: the certificate served when the SNI matches no certificate of
+    /// the bind (`None` when the line sets none). The first one given wins; the certificate is
+    /// also registered in the SNI tree, like a `crt` one.
+    pub default_crt: Option<String>,
+    /// How many `crt` keywords precede the `default-crt` on the line: where the default
+    /// certificate sits in the line order (the oracle ranks the two default candidates by
+    /// signature priority, ties broken by insertion order). 0 when the line sets no
+    /// `default-crt`.
+    pub default_crt_pos: usize,
     /// Global `issuers-chain-path <dir>` (carried over at load): the directory of issuer
     /// certificates used to complete this bind's chain when a `crt` file carries no chain.
     pub issuers_chain_path: Option<String>,

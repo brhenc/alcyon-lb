@@ -1357,6 +1357,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         quic: first.quic,
         ssl: false,
         crt: Vec::new(),
+        strict_sni: false,
+        default_crt: None,
+        default_crt_pos: 0,
         issuers_chain_path: None,
         skip_self_issued_ca: false,
         alpn: Vec::new(),
@@ -1401,13 +1404,20 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 i += 1;
             }
             // `default-crt` loads the certificate as the fallback for SNI that does not
-            // match (`bind_parse_crt` with `CKCH_INST_EXPL_DEFAULT`). The first certificate
-            // loaded on the line is the default fallback, so like `crt` it is pushed onto
-            // the same list in line order; the TLS build makes the first pair the default.
+            // match (`bind_parse_crt` with `CKCH_INST_EXPL_DEFAULT`). The certificate is
+            // also registered in the SNI tree, like a `crt` one; the TLS build makes it the
+            // default. The first `default-crt` on the line wins (the oracle loads the
+            // first and ignores the rest).
             "default-crt" => {
-                bind.crt.push(arg(i, "missing certificate location")?.text.clone());
+                let path = arg(i, "missing certificate location")?.text.clone();
+                if bind.default_crt.is_none() {
+                    bind.default_crt = Some(path);
+                    bind.default_crt_pos = bind.crt.len();
+                }
                 i += 1;
             }
+            "strict-sni" => bind.strict_sni = true,
+            "no-strict-sni" => bind.strict_sni = false,
             "verify" => {
                 let a = arg(i, "missing verify method")?;
                 let mode = match a.text.as_str() {
