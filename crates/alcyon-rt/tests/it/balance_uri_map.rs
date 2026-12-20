@@ -144,7 +144,7 @@ fn with_admin(balance: &str, weights: &[u32], run: impl FnOnce(u16, &Path) -> St
 }
 
 /// Sends `cmd` on the stats socket and reads the reply (the connection is closed after it).
-fn cli(sock: &Path, cmd: &str) -> String {
+pub(crate) fn cli(sock: &Path, cmd: &str) -> String {
     let mut s = UnixStream::connect(sock).expect("connect to the stats socket");
     s.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
     s.write_all(format!("{cmd}\n").as_bytes()).expect("send");

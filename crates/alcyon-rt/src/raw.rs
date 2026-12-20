@@ -413,3 +413,26 @@ pub fn silent_drop(fd: BorrowedFd<'_>, is_ipv6: bool, ttl: u8) {
     }
     let _ = net::sockopt::set_socket_linger(fd, Some(std::time::Duration::ZERO));
 }
+
+/// Connects a non-blocking `AF_UNIX` `SOCK_STREAM` socket to `path` (HAProxy's
+/// `sock_unix_connect_server`: `AF_UNIX`, `SOCK_STREAM`, non-blocking `connect(2)`).
+/// TCP-only socket options (`TCP_NODELAY`, `SO_KEEPALIVE`, `IP_TOS`) are skipped, as `AF_UNIX`
+/// sockets do not take them. `source` is not applied: a UNIX socket has no address to bind to.
+///
+/// # Errors
+/// Returns the `connect(2)` error.
+pub fn connect_unix_opts(path: &std::path::Path) -> io::Result<(OwnedFd, bool)> {
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    let addr = net::SocketAddrUnix::new(path)?;
+    // `AF_UNIX` connect is synchronous in practice (the kernel completes it in the call);
+    // any error fails the connect.
+    match net::connect_unix(&fd, &addr) {
+        Ok(()) => Ok((fd, true)),
+        Err(e) => Err(e.into()),
+    }
+}

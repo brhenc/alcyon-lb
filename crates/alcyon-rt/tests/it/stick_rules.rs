@@ -270,8 +270,9 @@ fn what_cannot_work_is_refused_at_load() {
     refused("http", &format!("{t}  stick on src foo\n"), "unknown keyword 'foo'");
     refused("http", &format!("{t}  stick on\n"), "expects a fetch method");
     refused("http", &format!("{t}  stick foo src\n"), "expects 'on', 'match', or 'store'");
-    // The response is not inspected in TCP mode, so a key from it could not be stored.
-    refused("tcp", &format!("{t}  stick store-response src\n"), "stick store-response");
+    // `stick store-response` is accepted in TCP mode (it is evaluated against the
+    // buffered response once `tcp-response` inspection completes).
+    check("tcp", &format!("{t}  stick store-response res.payload(0,4)\n")).expect("store-response in TCP mode refused");
     refused("http", &format!("{t}  stick\n"), "expects 'on', 'match', or 'store'");
     check("http", &format!("{t}  stick on src\n  stick store-response res.hdr(x)\n")).expect("valid rules refused");
     check("http", &format!("{t}  track-sc0 src\n  stick on src\n")).expect("track-sc0 beside stick refused");

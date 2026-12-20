@@ -440,6 +440,7 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
                                 ServerStatus::Up => total_up += 1,
                                 ServerStatus::Down => total_down += 1,
                                 ServerStatus::Drain => total_drain += 1,
+                                ServerStatus::Nolb => total_drain += 1,
                                 ServerStatus::Maint => total_maint += 1,
                             }
                         }
@@ -763,6 +764,7 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
                         ServerStatus::Up => "badge-up",
                         ServerStatus::Down => "badge-down",
                         ServerStatus::Drain => "badge-drain",
+                        ServerStatus::Nolb => "badge-drain",
                         ServerStatus::Maint => "badge-maint",
                     };
 
@@ -1267,6 +1269,7 @@ impl JsonCursor {
                             ServerStatus::Up => count_up += 1,
                             ServerStatus::Down => count_down += 1,
                             ServerStatus::Drain => count_drain += 1,
+                            ServerStatus::Nolb => count_drain += 1,
                             ServerStatus::Maint => count_maint += 1,
                         }
                     }

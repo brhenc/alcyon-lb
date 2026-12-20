@@ -15,8 +15,10 @@
 //! was created.
 
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -32,6 +34,15 @@ struct Store {
     data: VecDeque<u8>,
     /// The absolute offset (bytes ever stored) of `data[0]`.
     base: u64,
+    /// The absolute offset (bytes ever written) of the backing file.
+    file_pos: u64,
+}
+
+/// The fixed-size file a ring's storage is backed by: `size` bytes, written in place and
+/// wrapped around, never grown past `size`.
+struct Backing {
+    file: Mutex<File>,
+    size: u64,
 }
 
 /// One ring: a section's buffer, its description and where it is forwarded.
@@ -44,19 +55,26 @@ pub struct Ring {
     size: usize,
     store: Mutex<Store>,
     news: Condvar,
+    /// The file the ring's storage is backed by, if the section names one.
+    backing: Option<Backing>,
 }
 
 impl Ring {
-    fn new(section: &RingSection) -> Self {
-        Ring {
+    fn new(section: &RingSection) -> io::Result<Self> {
+        let backing = match &section.backing_file {
+            Some(path) => Some(open_backing(path, section.size)?),
+            None => None,
+        };
+        Ok(Ring {
             name: section.name.clone(),
             description: section.description.clone().unwrap_or_else(|| section.name.clone()),
             format: section.format,
             maxlen: section.maxlen.unwrap_or(usize::MAX),
             size: section.size,
-            store: Mutex::new(Store { data: VecDeque::with_capacity(section.size), base: 0 }),
+            store: Mutex::new(Store { data: VecDeque::with_capacity(section.size), base: 0, file_pos: 0 }),
             news: Condvar::new(),
-        }
+            backing,
+        })
     }
 
     /// The header the events are written under (`format`).
@@ -105,6 +123,9 @@ impl Ring {
         st.data.extend(prefix.to_le_bytes());
         st.data.extend(head.iter().copied());
         st.data.extend(text.iter().copied());
+        if let Some(backing) = &self.backing {
+            write_backing(backing, &mut st, &prefix, head, text);
+        }
         drop(st);
         self.news.notify_all();
     }
@@ -165,6 +186,38 @@ impl Ring {
     }
 }
 
+/// Opens the backing file for `section`: created if missing, truncated to the ring's size
+/// (rounded up to the next 4 KiB, as `HAProxy` does).
+fn open_backing(path: &str, size: usize) -> io::Result<Backing> {
+    let file_size = (size.max(1) + 4095) & !4095;
+    let file = OpenOptions::new().read(true).write(true).create(true).open(path)?;
+    file.set_len(file_size as u64)?;
+    Ok(Backing { file: Mutex::new(file), size: file_size as u64 })
+}
+
+/// Writes one record (its length prefix and its bytes) into the backing file, wrapping in
+/// place: the file is never grown past its size.
+fn write_backing(backing: &Backing, st: &mut Store, prefix: &u32, head: &[u8], text: &[u8]) {
+    let mut record = [0u8; 4];
+    record.copy_from_slice(&prefix.to_le_bytes());
+    let mut f = backing.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pos = st.file_pos % backing.size;
+    let mut write = |bytes: &[u8]| {
+        let mut left = bytes;
+        while !left.is_empty() {
+            let room = (backing.size - pos) as usize;
+            let n = left.len().min(room);
+            let _ = f.write_all_at(&left[..n], pos);
+            pos = (pos + n as u64) % backing.size;
+            left = &left[n..];
+        }
+    };
+    write(&record);
+    write(head);
+    write(text);
+    st.file_pos += (4 + head.len() + text.len()) as u64;
+}
+
 type Registry = Mutex<Vec<(String, Arc<Ring>)>>;
 
 fn registry() -> &'static Registry {
@@ -192,10 +245,11 @@ fn builtin(name: &str) -> Option<&'static Arc<Ring>> {
                 format: RingFormat::Timed,
                 maxlen: None,
                 size: 16384,
+                backing_file: None,
                 timeout_connect: Duration::from_secs(5),
                 timeout_server: Duration::from_secs(5),
                 servers: Vec::new(),
-            }))
+            }).expect("in-memory ring"))
         };
         [make("buf0", "in-memory ring buffer"), make("dpapi", "DPAPI ring buffer")]
     });
@@ -242,14 +296,14 @@ pub fn all() -> Vec<Arc<Ring>> {
 /// Creates the ring of `section` and starts forwarding it to its servers. Called again with
 /// the same section (every worker builds its engine from the same configuration) it does
 /// nothing.
-pub fn start(section: &RingSection) {
+pub fn start(section: &RingSection) -> io::Result<()> {
     let key = format!("{section:?}");
     let ring = {
         let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if reg.iter().any(|(k, _)| *k == key) {
-            return;
+            return Ok(());
         }
-        let ring = Arc::new(Ring::new(section));
+        let ring = Arc::new(Ring::new(section)?);
         reg.retain(|(_, r)| r.name != section.name);
         reg.push((key, Arc::clone(&ring)));
         ring
@@ -261,6 +315,30 @@ pub fn start(section: &RingSection) {
         let spawned = std::thread::Builder::new().name(name.clone()).spawn(move || forward(&ring, &server, connect, write));
         spawned.map(|_| ()).unwrap_or_else(|e| crate::stderr_line!("[alcyon] {name}: cannot start the forwarder: {e}"));
     }
+    Ok(())
+}
+
+/// Validates that every ring's backing file can be opened, as `HAProxy` does at parse time.
+/// `-c` runs this without creating or truncating anything: a missing or unreadable path is
+/// refused with the same message.
+pub fn validate_backing_files(config: &alcyon_config::Config) -> io::Result<()> {
+    for ring in &config.rings {
+        let Some(path) = &ring.backing_file else { continue };
+        match OpenOptions::new().read(true).open(path) {
+            Ok(_) => {}
+            Err(e) => {
+                let text = match e.kind() {
+                    io::ErrorKind::NotFound => "No such file or directory".to_string(),
+                    _ => e.to_string(),
+                };
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot open backing-file '{path}' for ring '{}': {text}.", ring.name),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a forwarder writes to.
@@ -289,17 +367,37 @@ fn connect(server: &RingServer, connect_timeout: Duration, write_timeout: Durati
     if !server.ssl {
         return Ok(Box::new(sock));
     }
+    // The `sni` expression of the server line: a static `str(<name>)` is read once, here,
+    // and sent; anything else falls back to the address the connection was opened to.
+    let sni = server.sni.as_deref().and_then(static_sni).unwrap_or(sni);
     let name = alcyon_tls::parse_server_name(&sni).map_err(io::Error::other)?;
-    Ok(Box::new(client_tls(sock, name)?))
+    Ok(Box::new(client_tls(sock, name, server)?))
 }
 
-/// A TLS client over `sock`, on rustls 0.24 and the active provider (T461). The only
-/// verification a ring server offers is `verify none`.
+/// The static name of a `sni` expression (`str(logs.example)`), or `None` for anything else.
+fn static_sni(expr: &str) -> Option<String> {
+    let e = alcyon_sample::Expr::parse(expr).ok()?;
+    match e.constant(crate::engine::sample_registry()) {
+        Some(alcyon_sample::Sample::Str(s)) => Some(s.clone()),
+        Some(alcyon_sample::Sample::Bin(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+        _ => None,
+    }
+}
+
+/// A TLS client over `sock`, on rustls 0.24 and the active provider (T461). Verification is
+/// `verify none` (no verification) or `verify required` against the server's `ca-file`.
 fn client_tls<S: io::Read + Write + Send + 'static>(
     sock: S,
     name: rustls24::pki_types::ServerName<'static>,
+    server: &RingServer,
 ) -> io::Result<alcyon_tls::blocking::BlockingTls<S>> {
-    let opts = alcyon_tls::BackendTlsOptions { verify_required: false, ..alcyon_tls::BackendTlsOptions::default() };
+    let opts = alcyon_tls::BackendTlsOptions {
+        verify_required: server.verify_required,
+        ca_file: server.ca_file.as_deref().map(std::path::PathBuf::from),
+        min_ver: server.ssl_min_ver,
+        max_ver: server.ssl_max_ver,
+        ..alcyon_tls::BackendTlsOptions::default()
+    };
     let kind = alcyon_tls::provider::active();
     let cfg = alcyon_tls::tcp::build_backend_client_config_with(&opts, kind).map_err(io::Error::other)?;
     alcyon_tls::blocking::BlockingTls::connect(&cfg, kind, name, sock)
@@ -417,6 +515,7 @@ mod tests {
             format: RingFormat::Raw,
             maxlen: None,
             size,
+            backing_file: None,
             timeout_connect: Duration::from_secs(1),
             timeout_server: Duration::from_secs(1),
             servers: Vec::new(),
@@ -428,8 +527,17 @@ mod tests {
     }
 
     #[test]
+    fn a_static_str_sni_is_extracted_and_anything_else_is_not() {
+        assert_eq!(static_sni("str(logs.example)").as_deref(), Some("logs.example"));
+        assert_eq!(static_sni("bin(logs.example)").as_deref(), Some("logs.example"));
+        assert_eq!(static_sni("int(7)"), None);
+        assert_eq!(static_sni("req.hdr(host)"), None);
+        assert_eq!(static_sni("not an expression"), None);
+    }
+
+    #[test]
     fn the_newest_events_replace_the_oldest_when_the_ring_is_full() {
-        let r = Ring::new(&section(40));
+        let r = Ring::new(&section(40)).expect("ok");
         for t in [&b"aaaaaaaa"[..], b"bbbbbbbb", b"cccccccc", b"dddddddd"] {
             put(&r, t);
         }
@@ -441,24 +549,24 @@ mod tests {
     fn an_event_longer_than_the_ring_is_dropped_and_maxlen_cuts() {
         let mut s = section(64);
         s.maxlen = Some(5);
-        let r = Ring::new(&s);
+        let r = Ring::new(&s).expect("ok");
         put(&r, b"0123456789");
         assert_eq!(r.dump(b'\n', false), b"01234\n");
-        let tiny = Ring::new(&section(8));
+        let tiny = Ring::new(&section(8)).expect("ok");
         put(&tiny, b"0123456789");
         assert!(tiny.dump(b'\n', false).is_empty());
     }
 
     #[test]
     fn the_logger_len_keeps_a_byte_for_the_line_feed() {
-        let r = Ring::new(&section(256));
+        let r = Ring::new(&section(256)).expect("ok");
         r.write(16, 6, &Meta::default(), 8, b"0123456789");
         assert_eq!(r.dump(b'\n', false), b"0123456\n");
     }
 
     #[test]
     fn sanitizing_blanks_to_a_space_and_everything_else_to_a_question_mark() {
-        let r = Ring::new(&section(256));
+        let r = Ring::new(&section(256)).expect("ok");
         put(&r, b"A\x1b[2J\tB\nC\xaaD");
         assert_eq!(r.dump(b'\n', true), b"A?[2J B?C?D\n");
         assert_eq!(r.dump(0, false), b"A\x1b[2J\tB\nC\xaaD\0");
@@ -468,14 +576,14 @@ mod tests {
     fn a_header_is_built_by_the_ring_format() {
         let mut s = section(256);
         s.format = RingFormat::Short;
-        let r = Ring::new(&s);
+        let r = Ring::new(&s).expect("ok");
         put(&r, b"hi");
         assert_eq!(r.dump(b'\n', false), b"<6>hi\n");
     }
 
     #[test]
     fn a_reader_that_fell_behind_resumes_at_the_oldest_event_the_ring_has_left() {
-        let r = Ring::new(&section(40));
+        let r = Ring::new(&section(40)).expect("ok");
         for t in [&b"aaaaaaaa"[..], b"bbbbbbbb", b"cccccccc", b"dddddddd"] {
             put(&r, t);
         }

@@ -44,7 +44,10 @@ pub enum HttpCheckAction {
         body_lf: bool,
     },
     Expect {
-        pattern: HttpCheckExpectPattern,
+        /// `None` when the rule defers its `pattern not found` refusal to the load-time
+        /// validation (`rule_exprs`), because a `status-code`/`on-success`/`on-error` option
+        /// must be validated first.
+        pattern: Option<HttpCheckExpectPattern>,
         negate: bool,
         /// `min-recv`; -1 when not given.
         min_recv: i64,
@@ -65,15 +68,24 @@ pub enum HttpCheckAction {
         /// result, cast to an integer, overrides the reported status code, as `HAProxy`'s
         /// `tcpcheck_expect_on{success,error}_message` do.
         status_code: Option<String>,
+        /// The 1-based line of the `http-check expect` directive, for the load-time refusal.
+        line: usize,
     },
     Comment(String),
     SendState,
+    /// `http-check disable-on-404`: a ruleset flag (not a rule); a `404` health-check
+    /// response passes the check conditionally (`L7OKC`) and puts the server in `NOLB`.
+    DisableOn404,
     SetVar {
         var_name: String,
         expr: String,
     },
     UnsetVar {
         var_name: String,
+    },
+    SetVarFmt {
+        var_name: String,
+        fmt: String,
     },
 }
 
@@ -159,7 +171,10 @@ pub enum TcpCheckAction {
         comment: Option<String>,
     },
     Expect {
-        pattern: TcpCheckExpectPattern,
+        /// `None` when the rule defers its `pattern not found` refusal to the load-time
+        /// validation (`rule_exprs`), because a `status-code`/`on-success`/`on-error` option
+        /// must be validated first.
+        pattern: Option<TcpCheckExpectPattern>,
         negate: bool,
         min_recv: Option<i64>,
         comment: Option<String>,
@@ -182,8 +197,26 @@ pub enum TcpCheckAction {
         /// `on-error <fmt>`: the log-format string reported as the check's `info` when the
         /// check fails on this rule (a timeout keeps its own info).
         on_error: Option<String>,
+        /// The 1-based line of the `tcp-check expect` directive, for the load-time refusal.
+        line: usize,
     },
     Comment(String),
+    /// `set-var(check.<name>) <expr>`: the expression is evaluated at check time and
+    /// stored in the check's variable map.
+    SetVar {
+        var_name: String,
+        expr: String,
+    },
+    /// `set-var-fmt(check.<name>) <fmt>`: the log-format is rendered at check time and
+    /// stored in the check's variable map.
+    SetVarFmt {
+        var_name: String,
+        fmt: String,
+    },
+    /// `unset-var(check.<name>)`: the variable is removed from the check's variable map.
+    UnsetVar {
+        var_name: String,
+    },
 }
 
 /// Pattern to expect in a `tcp-check expect` rule.
@@ -291,6 +324,9 @@ pub struct ResolvedHttpCheck {
     /// The `ok-status` of the last rule the check completes on (`HAProxy` reports the
     /// success through its `ok_status`, or `L7OKD` for a default); `None` without it.
     pub ok_status: Option<&'static str>,
+    /// `http-check disable-on-404`: a `404` health-check response passes the check
+    /// conditionally (`L7OKC`) and puts the server in `NOLB`, instead of failing it.
+    pub disable_on_404: bool,
 }
 
 /// Single step in an HTTP health check sequence.
@@ -309,6 +345,10 @@ pub enum ResolvedHttpStep {
     },
     UnsetVar {
         var_name: String,
+    },
+    SetVarFmt {
+        var_name: String,
+        fmt: String,
     },
 }
 
@@ -376,6 +416,9 @@ pub enum ResolvedTcpStep {
         comment: Option<String>,
     },
     Expect {
+        /// The pattern is always present in a resolved step: a rule that defers its
+        /// `pattern not found` refusal to the load-time validation (`rule_exprs`) carries
+        /// a placeholder that is never evaluated, because that validation refuses it.
         pattern: ResolvedTcpExpectPattern,
         negate: bool,
         /// `min-recv`; -1 when not given: a mismatch is then never conclusive before the
@@ -402,6 +445,22 @@ pub enum ResolvedTcpStep {
         on_error: Option<String>,
     },
     Comment(String),
+    /// `set-var(check.<name>) <expr>`: evaluated at check time, stored in the check's
+    /// variable map.
+    SetVar {
+        var_name: String,
+        expr: String,
+    },
+    /// `set-var-fmt(check.<name>) <fmt>`: the log-format is rendered at check time and
+    /// stored in the check's variable map.
+    SetVarFmt {
+        var_name: String,
+        fmt: String,
+    },
+    /// `unset-var(check.<name>)`: the variable is removed from the check's variable map.
+    UnsetVar {
+        var_name: String,
+    },
 }
 
 /// Pattern to match against TCP received data in a TCP health check.
@@ -596,5 +655,18 @@ mod tests {
         let p = ResolvedTcpExpectPattern::BinaryLf("4f4b".into());
         let _ = p.matches(b"OK");
     }
+}
+
+/// A healthcheck section holds the same check-mode and http-check/tcp-check rule fields a backend already uses.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HealthcheckSection {
+    pub name: String,
+    /// The line of the `healthcheck <name>` line.
+    pub line: u32,
+    pub httpchk: Option<HttpChkConfig>,
+    pub proto_check: Option<ProtoCheckConfig>,
+    pub http_checks: Vec<HttpCheckAction>,
+    pub tcp_checks: Vec<TcpCheckAction>,
+    pub tcp_check: bool,
 }
 

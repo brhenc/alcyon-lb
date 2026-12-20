@@ -120,7 +120,7 @@ pub(crate) fn parse_stick_rule(
 
 /// A rule that looks keys up or stores them with a server: not `track-sc*`.
 fn is_sticking(r: &StickRule) -> bool {
-    !matches!(r.rule_type, StickRuleType::TrackSc0 | StickRuleType::TrackSc1 | StickRuleType::TrackSc2)
+    !matches!(r.rule_type, StickRuleType::TrackSc(_))
 }
 
 /// Checked when the configuration loads, as `HAProxy` checks it after parsing
@@ -145,16 +145,6 @@ pub(crate) fn validate_stick_rules(
             let table = r.table.as_deref().unwrap_or(name);
             if !has_table(table) {
                 return Err(ConfigError::alerts(vec![(0, format!("Proxy '{name}': unable to find stick-table '{table}'."))]));
-            }
-            if mode == Mode::Tcp && r.rule_type == StickRuleType::StickStoreResponse {
-                return Err(ConfigError::new(
-                    1,
-                    1,
-                    format!(
-                        "Proxy '{name}': 'stick store-response' is not supported in TCP mode: Alcyon does not \
-                         inspect the response there, so a key taken from it could not be stored."
-                    ),
-                ));
             }
         }
     }
@@ -205,9 +195,22 @@ pub(crate) fn parse_track_rule(
         ));
     }
     let rule_type = match kw.text.as_str() {
-        "track-sc1" => StickRuleType::TrackSc1,
-        "track-sc2" => StickRuleType::TrackSc2,
-        _ => StickRuleType::TrackSc0,
+        "track-sc0" => StickRuleType::TrackSc(0),
+        "track-sc1" => StickRuleType::TrackSc(1),
+        "track-sc2" => StickRuleType::TrackSc(2),
+        other => {
+            let slot = other.strip_prefix("track-sc").and_then(|n| n.parse::<u8>().ok());
+            match slot {
+                Some(n) => StickRuleType::TrackSc(n),
+                None => {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!("unknown keyword '{other}'"),
+                    ))
+                }
+            }
+        }
     };
     let expr_tokens: Vec<&str> = tokens[1..].iter().map(|t| t.text.as_str()).collect();
     let expr = expr_tokens.join(" ");

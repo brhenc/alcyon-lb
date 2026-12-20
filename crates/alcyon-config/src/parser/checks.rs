@@ -197,6 +197,26 @@ fn check_err(kw: &Token, msg: impl Into<String>) -> ConfigError {
     ConfigError::new(kw.line, kw.col, msg.into())
 }
 
+/// Parses the `set-var(<name>)` / `set-var-fmt(<name>)` / `unset-var(<name>)` token into
+/// `(is_fmt, is_set, <name>)`. The name is the variable name between the parentheses; the
+/// caller validates it (scope, emptiness). A token that is not one of the three forms, or
+/// that is missing the closing parenthesis, is refused.
+fn parse_var_token(kw: &Token, other: &str) -> Result<(bool, bool, String), ConfigError> {
+    // The caller has already matched one of the three prefixes.
+    let (is_fmt, is_set, prefix_len) = if other.starts_with("set-var-fmt(") {
+        (true, true, "set-var-fmt(".len())
+    } else if other.starts_with("set-var(") {
+        (false, true, "set-var(".len())
+    } else {
+        (false, false, "unset-var(".len())
+    };
+    let body = &other[prefix_len..];
+    let Some(name) = body.strip_suffix(')') else {
+        return Err(check_err(kw, format!("'{other}' : missing closing parenthesis")));
+    };
+    Ok((is_fmt, is_set, name.to_string()))
+}
+
 /// The named status of a `tcp-check expect` rule, as `HAProxy`'s parser accepts it: the
 /// values are compared in any letter case, and a value outside the list is refused with
 /// `HAProxy`'s own message (minus the final `.` its config printer adds).
@@ -325,8 +345,10 @@ fn http_check_rule_kind(rule: &HttpCheckAction) -> Option<HttpCheckRuleKind> {
         HttpCheckAction::Expect { .. } => Some(HttpCheckRuleKind::Expect),
         HttpCheckAction::Comment(_)
         | HttpCheckAction::SendState
+        | HttpCheckAction::DisableOn404
         | HttpCheckAction::SetVar { .. }
-        | HttpCheckAction::UnsetVar { .. } => None,
+        | HttpCheckAction::UnsetVar { .. }
+        | HttpCheckAction::SetVarFmt { .. } => None,
     }
 }
 
@@ -345,7 +367,7 @@ fn http_check_next_step(rules: &[HttpCheckAction], implicit_send: bool) -> usize
     let mut last: Option<usize> = None;
     for rule in rules {
         match http_check_rule_kind(rule) {
-            None if matches!(rule, HttpCheckAction::SendState) => {}
+            None if matches!(rule, HttpCheckAction::SendState | HttpCheckAction::DisableOn404) => {}
             Some(HttpCheckRuleKind::Send) if implicit => {
                 implicit = false;
                 last = Some(0);
@@ -537,6 +559,12 @@ pub(crate) fn parse_http_check_directive(
             let mut on_success = None;
             let mut on_error = None;
             let mut ok_status = None;
+            if tokens.len() < 3 {
+                return Err(check_err(
+                    kw,
+                    "'http-check expect' : expects at least a matching pattern as arguments.",
+                ));
+            }
             let mut err_status = None;
             let mut tout_status = None;
             let mut pattern = None;
@@ -564,15 +592,27 @@ pub(crate) fn parse_http_check_directive(
                     key = tokens.get(i).map_or("", |t| t.text.as_str());
                 }
                 let arg = |n: usize, what: &str| {
-                    tokens.get(i + n).ok_or_else(|| check_err(kw, format!("'{key}' expects {what} as argument")))
+                    tokens.get(i + n).ok_or_else(|| check_err(kw, format!("'http-check expect' : '{key}' expects {what} as argument.")))
                 };
                 match key {
-                    "min-recv" if !in_pattern => {
+                    "min-recv" if in_pattern => {
+                        return Err(check_err(
+                            kw,
+                            "'http-check expect' : [!] not supported with 'min-recv'.",
+                        ));
+                    }
+                    "min-recv" => {
                         let v = arg(1, "a integer")?;
                         min_recv = parse_min_recv(&v.text, kw)?;
                         i += 1;
                     }
-                    "comment" if !in_pattern => {
+                    "comment" if in_pattern => {
+                        return Err(check_err(
+                            kw,
+                            "'http-check expect' : [!] not supported with 'comment'.",
+                        ));
+                    }
+                    "comment" => {
                         comment = Some(arg(1, "a string")?.text.clone());
                         i += 1;
                     }
@@ -607,7 +647,7 @@ pub(crate) fn parse_http_check_directive(
                         if tokens.get(i + 2).is_none() || !matches!(name_kw, Some("name" | "name-lf")) {
                             return Err(check_err(
                                 kw,
-                                format!("'{what}' expects at the name keyword as first argument followed by a pattern"),
+                                format!("'http-check expect' : '{what}' expects at the name keyword as first argument followed by a pattern."),
                             ));
                         }
                         let (name, next) = parse_hdr_pattern(tokens, i + 2, what, name_kw == Some("name-lf"), kw)?;
@@ -723,11 +763,14 @@ pub(crate) fn parse_http_check_directive(
                 }
                 i += 1;
             }
-            let Some(pattern) = pattern else {
-                return Err(check_err(kw, "http-check expect requires pattern"));
-            };
+            if pattern.is_none() && status_code.is_none() && on_success.is_none() && on_error.is_none() {
+                return Err(check_err(
+                    kw,
+                    "'http-check expect' : pattern not found.",
+                ));
+            }
             http_check_add_check(rules, httpchk, httpchk_own, HttpCheckRuleKind::Expect, kw)?;
-            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment, on_success, on_error, ok_status, err_status, tout_status, status_code });
+            rules.push(HttpCheckAction::Expect { pattern, negate, min_recv, comment, on_success, on_error, ok_status, err_status, tout_status, status_code, line: kw.line });
             Ok(())
         }
         "connect" => {
@@ -797,29 +840,46 @@ pub(crate) fn parse_http_check_directive(
             rules.push(HttpCheckAction::SendState);
             Ok(())
         }
-        "disable-on-404" => Err(check_err(
-            kw,
-            "'http-check disable-on-404' is not supported: Alcyon does not implement it, and a 404 would fail the check",
-        )),
-        other if other.starts_with("set-var(") || other.starts_with("unset-var(") => {
-            let set = other.starts_with("set-var(");
+        "disable-on-404" => {
+            rules.push(HttpCheckAction::DisableOn404);
+            Ok(())
+        }
+        other if other.starts_with("set-var(") || other.starts_with("unset-var(") || other.starts_with("set-var-fmt(") => {
+            let set = other.starts_with("set-var(") || other.starts_with("set-var-fmt(");
+            let fmt_mode = other.starts_with("set-var-fmt(");
             let Some(var_name) = other
-                .strip_prefix(if set { "set-var(" } else { "unset-var(" })
+                .strip_prefix(if fmt_mode { "set-var-fmt(" } else if set { "set-var(" } else { "unset-var(" })
                 .and_then(|n| n.strip_suffix(')'))
             else {
                 return Err(check_err(kw, format!("'{other}' : missing closing parenthesis")));
             };
-            if !var_name.starts_with("check.") || var_name.contains(',') || var_name.len() == "check.".len() {
+            // `set-var-fmt` accepts any scope, like the oracle; `set-var` / `unset-var`
+            // are restricted to `check.`.
+            if !fmt_mode && (!var_name.starts_with("check.") || var_name.contains(',') || var_name.len() == "check.".len()) {
                 return Err(check_err(
                     kw,
                     format!("'{other}' : only variables of the 'check' scope are supported (check.<name>)"),
                 ));
             }
+            if fmt_mode && (var_name.contains(',') || var_name.is_empty()) {
+                return Err(check_err(
+                    kw,
+                    format!("'{other}' : invalid variable name '{var_name}'"),
+                ));
+            }
             if set {
-                let Some(expr) = tokens.get(2) else {
-                    return Err(check_err(kw, format!("'{other}' expects an expression")));
-                };
-                rules.push(HttpCheckAction::SetVar { var_name: var_name.to_string(), expr: expr.text.clone() });
+                if fmt_mode {
+                    let fmt = tokens.get(2).map(|t| t.text.as_str()).unwrap_or("");
+                    rules.push(HttpCheckAction::SetVarFmt {
+                        var_name: var_name.to_string(),
+                        fmt: fmt.to_string(),
+                    });
+                } else {
+                    let Some(expr) = tokens.get(2) else {
+                        return Err(check_err(kw, format!("'{other}' expects an expression")));
+                    };
+                    rules.push(HttpCheckAction::SetVar { var_name: var_name.to_string(), expr: expr.text.clone() });
+                }
             } else {
                 rules.push(HttpCheckAction::UnsetVar { var_name: var_name.to_string() });
             }
@@ -940,10 +1000,9 @@ pub(crate) fn parse_tcp_check_directive(
         }
         "expect" => {
             if tokens.len() < 3 {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    "tcp-check expect requires pattern",
+                return Err(check_err(
+                    kw,
+                    "'tcp-check expect' : expects at least a matching pattern as arguments.",
                 ));
             }
 
@@ -995,18 +1054,38 @@ pub(crate) fn parse_tcp_check_directive(
                     ));
                 }
                 if ptext == "min-recv" {
-                    i += 1;
-                    if i < tokens.len() {
-                        min_recv = Some(parse_min_recv(&tokens[i].text, kw)?);
+                    if in_pattern {
+                        return Err(check_err(
+                            kw,
+                            "'tcp-check expect' : [!] not supported with 'min-recv'.",
+                        ));
                     }
+                    i += 1;
+                    let Some(arg) = tokens.get(i) else {
+                        return Err(check_err(
+                            kw,
+                            "'tcp-check expect' : 'min-recv' expects a integer as argument.",
+                        ));
+                    };
+                    min_recv = Some(parse_min_recv(&arg.text, kw)?);
                     i += 1;
                     continue;
                 }
                 if ptext == "comment" {
-                    i += 1;
-                    if i < tokens.len() {
-                        comment = Some(tokens[i].text.clone());
+                    if in_pattern {
+                        return Err(check_err(
+                            kw,
+                            "'tcp-check expect' : [!] not supported with 'comment'.",
+                        ));
                     }
+                    i += 1;
+                    let Some(arg) = tokens.get(i) else {
+                        return Err(check_err(
+                            kw,
+                            "'tcp-check expect' : 'comment' expects a string as argument.",
+                        ));
+                    };
+                    comment = Some(arg.text.clone());
                     i += 1;
                     continue;
                 }
@@ -1041,53 +1120,72 @@ pub(crate) fn parse_tcp_check_directive(
                     }
                     "string" => {
                         i += 1;
-                        if i < tokens.len() {
-                            pattern = Some(TcpCheckExpectPattern::String(tokens[i].text.clone()));
-                        }
+                        let Some(arg) = tokens.get(i) else {
+                            return Err(check_err(
+                                kw,
+                                "'tcp-check expect' : 'string' expects a <pattern> as argument.",
+                            ));
+                        };
+                        pattern = Some(TcpCheckExpectPattern::String(arg.text.clone()));
                     }
                     // `string-lf` / `binary-lf`: the argument is a log-format, compiled at
                     // check time from the check's session (`parse_tcpcheck_expect`).
                     "string-lf" => {
                         i += 1;
-                        if i < tokens.len() {
-                            pattern = Some(TcpCheckExpectPattern::StringLf(tokens[i].text.clone()));
-                        }
+                        let Some(arg) = tokens.get(i) else {
+                            return Err(check_err(
+                                kw,
+                                "'tcp-check expect' : 'string-lf' expects a <pattern> as argument.",
+                            ));
+                        };
+                        pattern = Some(TcpCheckExpectPattern::StringLf(arg.text.clone()));
                     }
                     "binary-lf" => {
                         i += 1;
-                        if i < tokens.len() {
-                            pattern = Some(TcpCheckExpectPattern::BinaryLf(tokens[i].text.clone()));
-                        }
+                        let Some(arg) = tokens.get(i) else {
+                            return Err(check_err(
+                                kw,
+                                "'tcp-check expect' : 'binary-lf' expects a <pattern> as argument.",
+                            ));
+                        };
+                        pattern = Some(TcpCheckExpectPattern::BinaryLf(arg.text.clone()));
                     }
                     "binary" => {
                         i += 1;
-                        if i < tokens.len() {
-                            let b = parse_hex_binary(&tokens[i].text).map_err(|e| {
-                                ConfigError::new(kw.line, kw.col, format!("invalid hex pattern: {e}"))
-                            })?;
-                            pattern = Some(TcpCheckExpectPattern::Binary(b));
-                        }
+                        let Some(arg) = tokens.get(i) else {
+                            return Err(check_err(
+                                kw,
+                                "'tcp-check expect' : 'binary' expects a <pattern> as argument.",
+                            ));
+                        };
+                        let b = parse_hex_binary(&arg.text).map_err(|e| {
+                            ConfigError::new(kw.line, kw.col, format!("invalid hex pattern: {e}"))
+                        })?;
+                        pattern = Some(TcpCheckExpectPattern::Binary(b));
                     }
                     "rstring" => {
                         i += 1;
-                        if i < tokens.len() {
-                            validate_regex_nocapture(&tokens[i])?;
-                            pattern = Some(TcpCheckExpectPattern::RString(tokens[i].text.clone()));
-                        }
+                        let Some(arg) = tokens.get(i) else {
+                            return Err(check_err(
+                                kw,
+                                "'tcp-check expect' : 'rstring' expects a <pattern> as argument.",
+                            ));
+                        };
+                        validate_regex_nocapture(arg)?;
+                        pattern = Some(TcpCheckExpectPattern::RString(arg.text.clone()));
                     }
                     "rbinary" => {
                         // `HAProxy` compiles the pattern with `regex_comp` (`RE_NOCAPS`) and
                         // matches it against the reply dumped as uppercase hexadecimal.
                         i += 1;
-                        if i < tokens.len() {
-                            validate_regex_nocapture(&tokens[i])?;
-                            pattern = Some(TcpCheckExpectPattern::RBinary(tokens[i].text.clone()));
-                        } else {
+                        let Some(arg) = tokens.get(i) else {
                             return Err(check_err(
                                 kw,
                                 "'tcp-check expect' : 'rbinary' expects a <pattern> as argument.",
                             ));
-                        }
+                        };
+                        validate_regex_nocapture(arg)?;
+                        pattern = Some(TcpCheckExpectPattern::RBinary(arg.text.clone()));
                     }
                     "ok-status" | "error-status" | "tout-status" => {
                         if in_pattern {
@@ -1145,16 +1243,15 @@ pub(crate) fn parse_tcp_check_directive(
                 i += 1;
             }
 
-            let Some(pat) = pattern else {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    "tcp-check expect requires a pattern",
+            if pattern.is_none() && status_code.is_none() && on_success.is_none() && on_error.is_none() {
+                return Err(check_err(
+                    kw,
+                    "'tcp-check expect' : pattern not found.",
                 ));
-            };
+            }
 
             rules.push(TcpCheckAction::Expect {
-                pattern: pat,
+                pattern,
                 negate,
                 min_recv,
                 comment,
@@ -1164,6 +1261,7 @@ pub(crate) fn parse_tcp_check_directive(
                 status_code,
                 on_success,
                 on_error,
+                line: kw.line,
             });
             Ok(())
         }
@@ -1172,6 +1270,28 @@ pub(crate) fn parse_tcp_check_directive(
                 return Err(check_err(kw, "'comment' expects a string as argument"));
             };
             rules.push(TcpCheckAction::Comment(t.text.clone()));
+            Ok(())
+        }
+        other if other.starts_with("set-var(") || other.starts_with("set-var-fmt(") || other.starts_with("unset-var(") => {
+            let (is_fmt, is_set, var_name) = parse_var_token(kw, other)?;
+            if var_name.is_empty() || var_name.contains(',') {
+                return Err(check_err(
+                    kw,
+                    format!("'{other}' : only variables of the 'check' scope are supported (check.<name>)"),
+                ));
+            }
+            if is_set {
+                let Some(expr) = tokens.get(2) else {
+                    return Err(check_err(kw, format!("'{other}' expects an expression")));
+                };
+                if is_fmt {
+                    rules.push(TcpCheckAction::SetVarFmt { var_name, fmt: expr.text.clone() });
+                } else {
+                    rules.push(TcpCheckAction::SetVar { var_name, expr: expr.text.clone() });
+                }
+            } else {
+                rules.push(TcpCheckAction::UnsetVar { var_name });
+            }
             Ok(())
         }
         other => Err(ConfigError::new(
@@ -1205,6 +1325,9 @@ pub(crate) fn build_resolved_http_check(
 ) -> ResolvedHttpCheck {
     let mut steps = Vec::new();
     let mut send_state = false;
+    // `http-check disable-on-404` is a flag: a `404` health-check response passes the check
+    // conditionally (`L7OKC`) and puts the server in `NOLB` instead of `DOWN`.
+    let mut disable_on_404 = false;
     let mut pending_comment: Option<&String> = None;
     let server_send_proxy = server.send_proxy || server.send_proxy_v2;
 
@@ -1217,8 +1340,10 @@ pub(crate) fn build_resolved_http_check(
                 a,
                 HttpCheckAction::Comment(_)
                     | HttpCheckAction::SendState
+                    | HttpCheckAction::DisableOn404
                     | HttpCheckAction::SetVar { .. }
                     | HttpCheckAction::UnsetVar { .. }
+                    | HttpCheckAction::SetVarFmt { .. }
             )
         })
         .is_some_and(|a| matches!(a, HttpCheckAction::Connect { .. }));
@@ -1259,7 +1384,7 @@ pub(crate) fn build_resolved_http_check(
 
     for act in http_checks {
         let index = rule_index;
-        if !matches!(act, HttpCheckAction::SendState) {
+        if !matches!(act, HttpCheckAction::SendState | HttpCheckAction::DisableOn404) {
             rule_index += 1;
         }
         match act {
@@ -1303,9 +1428,13 @@ pub(crate) fn build_resolved_http_check(
                 err_status,
                 tout_status,
                 status_code,
+                ..
             } => {
                 steps.push(ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
-                    pattern: pattern.clone(),
+                    // `None` means the rule defers its `pattern not found` refusal to the
+                    // load-time validation (`rule_exprs`); that validation always refuses
+                    // the rule, so this placeholder is never evaluated.
+                    pattern: pattern.clone().unwrap_or(HttpCheckExpectPattern::Status(vec![(200, 399)])),
                     negate: *negate,
                     min_recv: *min_recv,
                     comment: comment.clone().or_else(|| pending_comment.cloned()),
@@ -1329,6 +1458,12 @@ pub(crate) fn build_resolved_http_check(
                     var_name: var_name.clone(),
                 });
             }
+            HttpCheckAction::SetVarFmt { var_name, fmt } => {
+                steps.push(ResolvedHttpStep::SetVarFmt {
+                    var_name: var_name.clone(),
+                    fmt: fmt.clone(),
+                });
+            }
             HttpCheckAction::Connect { addr, port, send_proxy: sp } => {
                 steps.push(ResolvedHttpStep::Connect {
                     addr: *addr,
@@ -1346,6 +1481,9 @@ pub(crate) fn build_resolved_http_check(
             }
             HttpCheckAction::SendState => {
                 send_state = true;
+            }
+            HttpCheckAction::DisableOn404 => {
+                disable_on_404 = true;
             }
         }
         pending_comment = None;
@@ -1387,7 +1525,12 @@ pub(crate) fn build_resolved_http_check(
             _ => None,
         });
 
-    ResolvedHttpCheck { send_state, steps, ok_status }
+    ResolvedHttpCheck {
+        send_state,
+        steps,
+        ok_status,
+        disable_on_404,
+    }
 }
 
 pub(crate) fn build_resolved_tcp_steps(
@@ -1395,10 +1538,19 @@ pub(crate) fn build_resolved_tcp_steps(
     server: &Server,
 ) -> Vec<ResolvedTcpStep> {
     let mut steps = Vec::new();
-    // HAProxy adds a connect only when the first rule is not one.
+    // HAProxy adds a connect only when the first rule is not one; variable rules and
+    // comments before it do not count as the first rule.
     let has_connect = tcp_checks
         .iter()
-        .find(|a| !matches!(a, TcpCheckAction::Comment(_)))
+        .find(|a| {
+            !matches!(
+                a,
+                TcpCheckAction::Comment(_)
+                    | TcpCheckAction::SetVar { .. }
+                    | TcpCheckAction::SetVarFmt { .. }
+                    | TcpCheckAction::UnsetVar { .. }
+            )
+        })
         .is_some_and(|a| matches!(a, TcpCheckAction::Connect { .. }));
 
     if !has_connect {
@@ -1456,9 +1608,13 @@ pub(crate) fn build_resolved_tcp_steps(
                 status_code,
                 on_success,
                 on_error,
+                ..
             } => {
                 steps.push(ResolvedTcpStep::Expect {
-                    pattern: pattern.into(),
+                    // `None` means the rule defers its `pattern not found` refusal to the
+                    // load-time validation (`rule_exprs`); that validation always refuses
+                    // the rule, so this placeholder is never evaluated.
+                    pattern: pattern.as_ref().map(ResolvedTcpExpectPattern::from).unwrap_or(ResolvedTcpExpectPattern::String(String::new())),
                     negate: *negate,
                     min_recv: min_recv.unwrap_or(-1),
                     comment: comment.clone(),
@@ -1472,6 +1628,15 @@ pub(crate) fn build_resolved_tcp_steps(
             }
             TcpCheckAction::Comment(c) => {
                 steps.push(ResolvedTcpStep::Comment(c.clone()));
+            }
+            TcpCheckAction::SetVar { var_name, expr } => {
+                steps.push(ResolvedTcpStep::SetVar { var_name: var_name.clone(), expr: expr.clone() });
+            }
+            TcpCheckAction::SetVarFmt { var_name, fmt } => {
+                steps.push(ResolvedTcpStep::SetVarFmt { var_name: var_name.clone(), fmt: fmt.clone() });
+            }
+            TcpCheckAction::UnsetVar { var_name } => {
+                steps.push(ResolvedTcpStep::UnsetVar { var_name: var_name.clone() });
             }
         }
     }
@@ -1492,6 +1657,9 @@ pub(crate) fn register_checks_from_config(config: &Config) {
             &listen.tcp_checks,
             listen.tcp_check,
             &listen.servers,
+            &listen.server_extras,
+            &config.healthchecks,
+            listen.default_server.as_ref().and_then(|d| d.healthcheck.as_deref()),
         );
         proxy_idx += 1;
     }
@@ -1505,6 +1673,9 @@ pub(crate) fn register_checks_from_config(config: &Config) {
             &backend.tcp_checks,
             backend.tcp_check,
             &backend.servers,
+            &backend.server_extras,
+            &config.healthchecks,
+            backend.default_server.as_ref().and_then(|d| d.healthcheck.as_deref()),
         );
         proxy_idx += 1;
     }
@@ -1581,6 +1752,9 @@ pub(crate) fn register_section_checks(
     tcp_checks: &[TcpCheckAction],
     tcp_check: bool,
     servers: &[Server],
+    extras: &crate::ast::server::ServerExtras,
+    healthchecks: &[crate::ast::HealthcheckSection],
+    default_healthcheck: Option<&str>,
 ) {
     // The servers of a section mostly resolve to the same check (the server's `port` is
     // folded in, so not always): they share the previous one's when it is equal.
@@ -1589,14 +1763,34 @@ pub(crate) fn register_section_checks(
         if !server.check {
             continue;
         }
-        let resolved = resolve_section_check_parts(
-            httpchk,
-            proto_check,
-            http_checks,
-            tcp_checks,
-            tcp_check,
-            server,
-        );
+        // A server with a named healthcheck resolves against the section's check parts,
+        // not the backend's (`srv_parse_healthcheck`); the rest resolve against the
+        // section's own template.
+        let own = extras
+            .healthcheck
+            .iter()
+            .find(|(i, _)| *i == server_idx as u32)
+            .map(|(_, h)| h.as_ref());
+        let name = own.or(default_healthcheck);
+        let named = name.and_then(|n| healthchecks.iter().find(|h| h.name == n));
+        let resolved = match named {
+            Some(hc) => resolve_section_check_parts(
+                hc.httpchk.as_ref(),
+                hc.proto_check.as_ref(),
+                &hc.http_checks,
+                &hc.tcp_checks,
+                hc.tcp_check,
+                server,
+            ),
+            None => resolve_section_check_parts(
+                httpchk,
+                proto_check,
+                http_checks,
+                tcp_checks,
+                tcp_check,
+                server,
+            ),
+        };
 
         let resolved = match shared.take() {
             Some(prev) if *prev == resolved => prev,
@@ -1624,7 +1818,7 @@ mod tests {
     fn an_ok_status_does_not_apply_when_the_check_completes_on_another_rule() {
         let server = Server::default();
         let expect = |ok_status| HttpCheckAction::Expect {
-            pattern: HttpCheckExpectPattern::Status(vec![(200, 399)]),
+            pattern: Some(HttpCheckExpectPattern::Status(vec![(200, 399)])),
             negate: false,
             min_recv: -1,
             comment: None,
@@ -1634,6 +1828,7 @@ mod tests {
             err_status: None,
             tout_status: None,
             status_code: None,
+            line: 1,
         };
         let last_rule_is_connect = build_resolved_http_check(
             None,

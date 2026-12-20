@@ -53,6 +53,9 @@ pub struct Listener {
     addr: SocketAddr,
     /// Path for a UNIX domain stream bind (`bind unix@<path>` or `/<path>`); `None` on inet.
     unix_path: Option<Box<PathBuf>>,
+    /// Name of a Linux abstract `AF_UNIX` bind (`abns@<name>` / `abnsz@<name>`); `None` on
+    /// inet and path binds. Abstract sockets have no file: nothing to unlink, chmod or chown.
+    abstract_name: Option<Box<str>>,
     /// Index of the proxy configuration this listener belongs to.
     pub proxy: u32,
     /// Per-listener connection cap. Zero means unlimited. Shared with the proxy's
@@ -74,6 +77,11 @@ pub struct Listener {
     pub name: Option<Arc<str>>,
     /// The listener's numeric id (`luid`), what `so_id` reads; 0 until the engine sets it.
     pub luid: u32,
+    /// NEW-IN-3.5 The `http-hardening` profile of this bind (`bind ... http-hardening
+    /// <name>`): the index into the in-memory registry, or `None` when the bind applies no
+    /// profile (or the profile is `trusted`/`auto` from a local address). The request parser
+    /// gets a copy of the mask per session, read from the registry at accept time.
+    pub http_hardening_profile: Option<u32>,
     /// `bind ... accept-proxy` (or `accept-proxy-v2`): connections this bind accepts start
     /// with a PROXY header. Per bind, as in `HAProxy` (`BC_O_ACC_PROXY`).
     pub accept_proxy: bool,
@@ -104,6 +112,11 @@ pub struct Listener {
     /// `bind ... nice <n>`: the task nice of the sessions this listener accepts. 0 (the
     /// default) leaves the accepted task's nice alone.
     pub nice: i16,
+    /// True for a freshly bound socket that has not been `listen()`ed yet: the engine
+    /// listens on every listener once all workers have bound (T281), so the first bind
+    /// accepts only after every bind accepts. False for an adopted socket, which is
+    /// already listening.
+    fresh: bool,
 }
 
 /// `tcp-ut` and `cc` of a `bind` line. A refusal by the kernel (an algorithm that is not
@@ -204,6 +217,28 @@ impl Listener {
     /// # Errors
     /// Propagates socket creation, bind or listen failure.
     pub fn bind_tuned(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
+        let mut listener = Self::bind_common(addr, backlog, proxy, tuning)?;
+        listener.listen()?;
+        Ok(listener)
+    }
+
+    /// Binds a TCP listener without `listen()`ing it: the engine listens on every
+    /// listener once all workers have bound (T281), so the first bind accepts only
+    /// after every bind accepts.
+    ///
+    /// # Errors
+    /// Propagates a failure to create the socket, set options, bind, or read the bound address.
+    pub fn bind_tuned_no_listen(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
+        let mut listener = Self::bind_common(addr, backlog, proxy, tuning)?;
+        listener.fresh = true;
+        Ok(listener)
+    }
+
+    /// Binds a socket without `listen()`ing it, shared by both entry points.
+    ///
+    /// # Errors
+    /// Propagates a failure to create the socket, set options, bind, or read the bound address.
+    fn bind_common(addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
         let family = match addr {
             SocketAddr::V4(_) => AddressFamily::INET,
             SocketAddr::V6(_) => AddressFamily::INET6,
@@ -233,7 +268,6 @@ impl Listener {
         // `defer-accept` and `tfo` must be set before the `listen()` (see
         // `apply_listen_options`).
         apply_listen_options(&fd, tuning, backlog);
-        net::listen(&fd, backlog)?;
 
         let bound_addr = if addr.port() == 0 {
             net::getsockname(&fd)
@@ -264,6 +298,7 @@ impl Listener {
             fd,
             addr: bound_addr,
             unix_path: None,
+            abstract_name: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
             bind_maxconn: crate::srv_rt::ConnLimit::default(),
@@ -275,11 +310,26 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
+            http_hardening_profile: None,
             backlog,
             rate_paused: false,
             stopped: false,
             nice: 0,
+            fresh: true,
         })
+    }
+
+    /// `listen()`s a freshly bound socket. A no-op on an adopted one (already listening).
+    ///
+    /// # Errors
+    /// Propagates a failure to listen.
+    pub fn listen(&mut self) -> io::Result<()> {
+        if !self.fresh {
+            return Ok(());
+        }
+        net::listen(&self.fd, self.backlog)?;
+        self.fresh = false;
+        Ok(())
     }
 
     /// Takes over a listening socket inherited from the previous process through
@@ -304,7 +354,8 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        if !net::sockopt::get_socket_acceptconn(&fd)? {
+        let listening = net::sockopt::get_socket_acceptconn(&fd)?;
+        if !listening {
             return Err(bad("not listening"));
         }
         let local = match net::getsockname(&fd)? {
@@ -326,6 +377,7 @@ impl Listener {
             fd,
             addr,
             unix_path: None,
+            abstract_name: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
             bind_maxconn: crate::srv_rt::ConnLimit::default(),
@@ -337,10 +389,12 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
+            http_hardening_profile: None,
             backlog: 1024,
             rate_paused: false,
             stopped: false,
             nice: 0,
+            fresh: false,
         })
     }
 
@@ -447,6 +501,60 @@ impl Listener {
             fd,
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: Some(Box::new(path.to_path_buf())),
+            abstract_name: None,
+            proxy,
+            maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
+            tls: None,
+            name: None,
+            accept_proxy: false,
+            accept_proxy_v2: false,
+            accept_netscaler_cip: None,
+            proto_h2: false,
+            tcp_save_syn: 0,
+            luid: 0,
+            http_hardening_profile: None,
+            backlog,
+            rate_paused: false,
+            stopped: false,
+            nice: 0,
+            fresh: false,
+        })
+    }
+
+    /// Binds a UNIX domain stream listening socket at `path` with no explicit ownership or
+    /// permission settings (the socket keeps the default `0777 & ~umask` mode and current
+    /// owner). Thin wrapper over [`Listener::bind_unix_with_opts`].
+    pub fn bind_unix(path: &Path, backlog: i32, proxy: u32) -> io::Result<Self> {
+        Self::bind_unix_with_opts(path, backlog, proxy, None, None, None)
+    }
+
+    /// Binds a Linux abstract `AF_UNIX` stream socket: `name` zero-padded to the whole
+    /// `sun_path` when `padded` (`abns@`, `HAProxy`'s `AF_CUST_ABNS`), as written otherwise
+    /// (`abnsz@`). Abstract sockets have no file: nothing to unlink, no `mode` to apply.
+    ///
+    /// # Errors
+    /// The name is too long, or bind/listen fails (`EADDRINUSE` while another process holds
+    /// the name).
+    pub fn bind_abstract(name: &str, padded: bool, backlog: i32, proxy: u32) -> io::Result<Self> {
+        use std::os::linux::net::SocketAddrExt;
+        let mut bytes = name.as_bytes().to_vec();
+        if padded {
+            bytes.resize(107, 0);
+        }
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&bytes)?;
+        let l = std::os::unix::net::UnixListener::bind_addr(&addr)?;
+        l.set_nonblocking(true)?;
+        // bind_addr listens with the default backlog; re-apply the bind's backlog.
+        let fd: OwnedFd = l.into();
+        net::listen(&fd, backlog)?;
+        Ok(Listener {
+            fd,
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            unix_path: None,
+            abstract_name: Some(Box::from(name)),
+            http_hardening_profile: None,
+            fresh: false,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
             bind_maxconn: crate::srv_rt::ConnLimit::default(),
@@ -465,11 +573,52 @@ impl Listener {
         })
     }
 
-    /// Binds a UNIX domain stream listening socket at `path` with no explicit ownership or
-    /// permission settings (the socket keeps the default `0777 & ~umask` mode and current
-    /// owner). Thin wrapper over [`Listener::bind_unix_with_opts`].
-    pub fn bind_unix(path: &Path, backlog: i32, proxy: u32) -> io::Result<Self> {
-        Self::bind_unix_with_opts(path, backlog, proxy, None, None, None)
+    /// Adopts an existing listening abstract `AF_UNIX` socket (shared across worker threads
+    /// from prebinding). Verifies the descriptor is a listening `AF_UNIX` `SOCK_STREAM`
+    /// socket before trusting it.
+    ///
+    /// # Errors
+    /// Refuses descriptors that are not listening UNIX stream sockets.
+    pub fn adopt_abstract(fd: OwnedFd, name: &str, backlog: i32, proxy: u32) -> io::Result<Self> {
+        let bad = |why: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("inherited abstract unix socket for {name}: {why}"),
+            )
+        };
+        if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
+            return Err(bad("not a stream socket"));
+        }
+        if !net::sockopt::get_socket_acceptconn(&fd)? {
+            return Err(bad("not listening"));
+        }
+        if !matches!(net::getsockname(&fd)?, rustix::net::SocketAddrAny::Unix(_)) {
+            return Err(bad("not a unix socket"));
+        }
+        rustix::io::ioctl_fionbio(&fd, true)?;
+        Ok(Listener {
+            fd,
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            unix_path: None,
+            abstract_name: Some(Box::from(name)),
+            http_hardening_profile: None,
+            fresh: false,
+            proxy,
+            maxconn: crate::srv_rt::ConnLimit::default(),
+            bind_maxconn: crate::srv_rt::ConnLimit::default(),
+            tls: None,
+            name: None,
+            accept_proxy: false,
+            accept_proxy_v2: false,
+            accept_netscaler_cip: None,
+            proto_h2: false,
+            tcp_save_syn: 0,
+            luid: 0,
+            backlog,
+            rate_paused: false,
+            stopped: false,
+            nice: 0,
+        })
     }
 
     /// Adopts an existing listening UNIX stream socket (shared across worker threads from
@@ -499,6 +648,7 @@ impl Listener {
             fd,
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: Some(Box::new(path.to_path_buf())),
+            abstract_name: None,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
             bind_maxconn: crate::srv_rt::ConnLimit::default(),
@@ -510,10 +660,12 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: 0,
             luid: 0,
+            http_hardening_profile: None,
             backlog,
             rate_paused: false,
             stopped: false,
             nice: 0,
+            fresh: false,
         })
     }
 
@@ -556,13 +708,20 @@ impl Listener {
     /// True when this listener is bound to a UNIX domain stream socket.
     #[must_use]
     pub const fn is_unix(&self) -> bool {
-        self.unix_path.is_some()
+        self.unix_path.is_some() || self.abstract_name.is_some()
     }
 
-    /// The bound filesystem path of a UNIX domain listener, or `None` on inet.
+    /// The bound filesystem path of a UNIX domain listener, or `None` on inet and on
+    /// abstract binds.
     #[must_use]
     pub fn unix_path(&self) -> Option<&Path> {
         self.unix_path.as_deref().map(PathBuf::as_path)
+    }
+
+    /// The abstract socket name of this listener, or `None` on inet and path binds.
+    #[must_use]
+    pub fn abstract_name(&self) -> Option<&str> {
+        self.abstract_name.as_deref()
     }
 
     /// True when this listener has reached its connection cap and should stop
@@ -680,7 +839,7 @@ impl Listener {
 /// # Errors
 /// Returns an `io::Error` with message `cannot change UNIX socket ownership (<reason>)` where
 /// `<reason>` is the OS error text, matching `HAProxy`'s wording (the caller appends the path).
-fn apply_unix_socket_owner_mode(path: &Path, mode: Option<u32>, uid: Option<i32>, gid: Option<i32>) -> io::Result<()> {
+pub(crate) fn apply_unix_socket_owner_mode(path: &Path, mode: Option<u32>, uid: Option<i32>, gid: Option<i32>) -> io::Result<()> {
     if uid.is_some() || gid.is_some() {
         // `chown` leaves a component unchanged when given `None`, so only the requested
         // owner/group is changed, as `HAProxy` does (it only chowns when a uid or gid is set).
@@ -916,6 +1075,7 @@ mod tests {
                 .expect("unlistening unix"),
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: Some(Box::new(sock.clone())),
+            abstract_name: None,
             proxy: 0,
             maxconn: crate::srv_rt::ConnLimit::default(),
             bind_maxconn: crate::srv_rt::ConnLimit::default(),
@@ -931,6 +1091,8 @@ mod tests {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            fresh: false,
+            http_hardening_profile: None,
         };
         assert!(unlistening.accept_unix().is_err());
 
@@ -960,5 +1122,55 @@ mod tests {
             let _g = TempSocketGuard(&reg, true);
         }
         assert!(reg.exists(), "TempSocketGuard must not unlink a regular file");
+    }
+
+    #[test]
+    fn abstract_bind_accept_adopt_and_fail_closed_checks() {
+        use std::os::unix::net::UnixStream;
+        use std::os::linux::net::SocketAddrExt;
+
+        let name = format!("alcyon-test-abstract-{}", std::process::id());
+
+        // Fresh exact-length bind, idle accept, active accept, adopt_abstract.
+        let l = Listener::bind_abstract(&name, false, 16, 3).expect("bind_abstract");
+        assert!(l.is_unix());
+        assert_eq!(l.abstract_name(), Some(name.as_str()));
+        assert!(l.unix_path().is_none());
+        assert!(l.accept_unix().expect("idle").is_none());
+
+        let dup = l.borrowed_fd().try_clone_to_owned().expect("dup");
+        let adopted = Listener::adopt_abstract(dup, &name, 16, 3).expect("adopt_abstract");
+        assert!(adopted.is_unix());
+        assert_eq!(adopted.abstract_name(), Some(name.as_str()));
+        let _c = UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&name).expect("addr")).expect("connect");
+        assert!(adopted.accept_unix().expect("accept_unix").is_some(), "abstract listener must accept");
+        drop(adopted);
+        drop(l);
+
+        // Padded bind: the name is NUL-padded to the whole sun_path, so a padded connect
+        // succeeds and an exact-length one is refused.
+        let padded_name = format!("alcyon-test-abstract-padded-{}", std::process::id());
+        let p = Listener::bind_abstract(&padded_name, true, 16, 3).expect("bind_abstract padded");
+        assert!(p.is_unix());
+        let mut padded_bytes = padded_name.as_bytes().to_vec();
+        padded_bytes.resize(107, 0);
+        let padded_addr = std::os::unix::net::SocketAddr::from_abstract_name(&padded_bytes).expect("padded addr");
+        let _c = std::os::unix::net::UnixStream::connect_addr(&padded_addr).expect("padded connect");
+        assert!(p.accept_unix().expect("accept").is_some(), "padded listener must accept");
+        let _exact = UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&padded_name).expect("addr"));
+        drop(p);
+
+        // adopt_abstract refuses datagram, non-listening, and inet sockets.
+        let dgram = net::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
+        assert!(Listener::adopt_abstract(dgram, &name, 16, 0).is_err());
+        let idle_ux = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
+        assert!(Listener::adopt_abstract(idle_ux, &name, 16, 0).is_err());
+        let tcp = Listener::bind(loopback0(), 16, 0).expect("tcp");
+        let tcp_dup = tcp.borrowed_fd().try_clone_to_owned().expect("dup tcp");
+        assert!(Listener::adopt_abstract(tcp_dup, &name, 16, 0).is_err());
+
+        // A second listener on the same abstract name is refused (EADDRINUSE).
+        let _held = Listener::bind_abstract(&name, false, 16, 0).expect("first bind");
+        assert!(Listener::bind_abstract(&name, false, 16, 0).is_err());
     }
 }

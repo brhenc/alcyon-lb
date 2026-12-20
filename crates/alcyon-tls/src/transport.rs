@@ -24,12 +24,29 @@ pub struct RustlsTlsInfo {
     /// The DER of the certificate the client presented (its CN feeds the `cert-cn` PROXY v2
     /// sub-TLV). `None` when the client sent no certificate.
     pub client_cert: Option<Vec<u8>>,
+    /// The DER of the chain the peer sent, as OpenSSL's `SSL_get_peer_cert_chain` gives it:
+    /// on a bind, every certificate the client sent after its leaf (`ssl_c_chain_der`), `None`
+    /// when it sent only the leaf; towards a server, the whole chain, leaf first
+    /// (`ssl_s_chain_der`). `None` when the peer sent no certificate.
+    pub client_chain: Option<Vec<u8>>,
+    /// The negotiated key-exchange group name, OpenSSL/IANA style (`ssl_bc_curve`).
+    pub curve: Option<&'static str>,
+    /// The negotiated cipher's symmetric key size in bits (`ssl_bc_use_keysize`,
+    /// `ssl_bc_alg_keysize`).
+    pub keysize: Option<u16>,
+    /// The DER of the subject DN of the root CA the client certificate chain verified to
+    /// (`ssl_c_r_dn`). `None` when no client certificate was verified.
+    pub client_root_dn: Option<Vec<u8>>,
     /// The certificate this side presented (server side: the one the resolver picked for the
     /// `ClientHello`), for the `ssl_f_*` fetches. A shared handle: nothing is copied per connection.
     pub local_cert: Option<LocalCert>,
     /// The `ClientHello` as `tune.ssl.capture-buffer-size` keeps it (server side only); `None`
     /// when the size is 0 or the hello was too short to reach its cipher suites.
     pub capture: Option<crate::capture::SslCapture>,
+    /// The configured path/name of the certificate this side presented (server side: the one
+    /// the resolver picked for the `ClientHello`), for the `ssl_fc_crtname` fetch. A shared
+    /// handle into the bind's resolver: nothing is copied per connection.
+    pub crt_name: Option<std::sync::Arc<str>>,
 }
 
 /// The certificate a connection presented: a shared handle into its bind's resolver
@@ -65,8 +82,13 @@ impl Default for RustlsTlsInfo {
             peer_not_after: None,
             peer_has_cert: false,
             client_cert: None,
+            client_chain: None,
+            curve: None,
+            keysize: None,
+            client_root_dn: None,
             local_cert: None,
             capture: None,
+            crt_name: None,
         }
     }
 }

@@ -104,7 +104,23 @@ fn start(socket_stats: bool, soname: bool) -> Proxy {
         .expect("spawn proxy");
     let p = Proxy { child, sock, cfg, p1, p2 };
     wait_sock(&p.sock);
+    // The stats socket can listen before the frontend's binds do (ECONNREFUSED on `p1`
+    // under a parallel run). Wait for both without connecting: a probe connection would
+    // count in the very `conn_tot`/`stot` the tests read.
+    for port in [p1, p2] {
+        wait_bound(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
     p
+}
+
+/// Waits until something listens on `addr`, without connecting to it: a `SO_REUSEADDR` bind
+/// fails only while a socket listens there (`common::bindable`).
+fn wait_bound(addr: SocketAddr) {
+    let t0 = std::time::Instant::now();
+    while common::bindable(addr) {
+        assert!(t0.elapsed() < Duration::from_secs(10), "{addr} never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn wait_sock(sock: &PathBuf) {

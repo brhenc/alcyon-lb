@@ -84,9 +84,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("log-proto", Arg::Word, Ignore("log servers only")),
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),
     kw!("namespace", Arg::Word, ROUTE),
-    kw!("pool-conn-name", Arg::Word, Refuse(
-        "Alcyon does not implement it; requests it should keep apart would share server connections",
-    )),
     kw!("shard", Arg::Word, Ignore("peers only")),
     kw!("slowstart", Arg::Delay, Ignore("the warm-up of a server coming back up")),
     // `source` is implemented in `server.rs` (T281); `usesrc` and `interface` stay refused here.
@@ -95,11 +92,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     // `interface` is `SO_BINDTODEVICE`; it needs privileges and Alcyon has no equivalent.
     kw!("interface", Arg::Word, Refuse("Alcyon does not implement SO_BINDTODEVICE; connections would be made on the wrong interface")),
     // src/check.c
-    kw!("agent-addr", Arg::Word, CHECK),
-    kw!("agent-check", Arg::None, CHECK),
-    kw!("agent-inter", Arg::Delay, CHECK),
-    kw!("agent-port", Arg::Word, CHECK),
-    kw!("agent-send", Arg::Word, CHECK),
     kw!("check-pool-conn-name", Arg::Word, Ignore("health checks reusing idle connections")),
     kw!("check-reuse-pool", Arg::None, Ignore("health checks reusing idle connections")),
     // `check-send-proxy` / `no-check-send-proxy` are read in `server.rs` (T305).
@@ -111,7 +103,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("ciphers", Arg::Word, TLS),
     kw!("ciphersuites", Arg::Word, TLS),
     kw!("client-sigalgs", Arg::Word, TLS),
-    kw!("curves", Arg::Word, TLS),
     kw!("ktls", Arg::Word, TLS),
     kw!("no-renegotiate", Arg::None, TLS),
     kw!("no-tls-tickets", Arg::None, TLS),

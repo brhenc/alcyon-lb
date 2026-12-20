@@ -33,13 +33,13 @@ fn a_stats_word_haproxy_refuses_is_refused() {
     }
 }
 
-/// `HAProxy` accepts these; Alcyon does not act on them and says so, rather than dropping them.
+/// `HAProxy` accepts these; Alcyon now acts on `calculate-max-counters` (both `on` and
+/// `off`), so nothing is left in this list.
 #[test]
 fn a_stats_word_alcyon_does_not_act_on_is_refused_as_such() {
     for line in ["stats calculate-max-counters off"] {
         let (ok, err) = check(line);
-        assert!(!ok, "`{line}` was accepted and dropped");
-        assert!(err.contains("is not supported by Alcyon"), "`{line}`: {err}");
+        assert!(ok, "`{line}` was refused: {err}");
     }
 }
 
@@ -53,7 +53,7 @@ fn stats_maxconn_with_a_positive_value_is_accepted() {
 /// `on` is what `HAProxy` does without the line.
 #[test]
 fn calculate_max_counters_on_is_accepted() {
-    for line in ["stats calculate-max-counters on", "stats calculate-max-counters ON"] {
+    for line in ["stats calculate-max-counters on", "stats calculate-max-counters ON", "stats calculate-max-counters off", "stats calculate-max-counters OFF"] {
         let (ok, err) = check(line);
         assert!(ok, "`{line}`: {err}");
     }

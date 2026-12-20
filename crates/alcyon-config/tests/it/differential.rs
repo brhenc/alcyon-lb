@@ -33,7 +33,13 @@ fn run_oracle(oracle: &Path, config_path: &Path) -> (Verdict, String) {
         Err(e) => panic!("Failed to execute oracle binary at {}: {e}", oracle.display()),
     };
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if output.status.success() {
+    // Since 3.5-dev13 `-c` exits 2 on a configuration with no error that has nothing to
+    // listen on ("... has no error but will not start (no listener) => exit(2)."). That is
+    // a verdict on starting, not on parsing, which is what this compares; the binary's
+    // exit status is case C0400.
+    let will_not_start = output.status.code() == Some(2)
+        && String::from_utf8_lossy(&output.stdout).contains("has no error but will not start");
+    if output.status.success() || will_not_start {
         (Verdict::Accept, stderr)
     } else {
         (Verdict::Reject, stderr)
@@ -169,7 +175,7 @@ backend be
     // track-sc variants
     assert_eq!(
         fe_rules[4].action,
-        TcpReqContentAction::TrackSc0 {
+        TcpReqContentAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: None,
         }
@@ -178,7 +184,7 @@ backend be
 
     assert_eq!(
         fe_rules[5].action,
-        TcpReqContentAction::TrackSc1 {
+        TcpReqContentAction::TrackSc { slot: 1,
             expr: "src".to_string(),
             table: Some("t1".to_string()),
         }
@@ -187,7 +193,7 @@ backend be
 
     assert_eq!(
         fe_rules[6].action,
-        TcpReqContentAction::TrackSc2 {
+        TcpReqContentAction::TrackSc { slot: 2,
             expr: "src".to_string(),
             table: None,
         }
@@ -297,7 +303,7 @@ backend be
     assert_eq!(be_rules.len(), 2);
     assert_eq!(
         be_rules[0].action,
-        TcpReqContentAction::TrackSc0 {
+        TcpReqContentAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: Some("t_backend".to_string()),
         }
@@ -354,7 +360,7 @@ listen li
     // track-sc variants
     assert_eq!(
         fe_rules[0].action,
-        TcpReqSessionAction::TrackSc0 {
+        TcpReqSessionAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: None,
         }
@@ -363,7 +369,7 @@ listen li
 
     assert_eq!(
         fe_rules[1].action,
-        TcpReqSessionAction::TrackSc1 {
+        TcpReqSessionAction::TrackSc { slot: 1,
             expr: "src".to_string(),
             table: Some("t1".to_string()),
         }
@@ -372,7 +378,7 @@ listen li
 
     assert_eq!(
         fe_rules[2].action,
-        TcpReqSessionAction::TrackSc2 {
+        TcpReqSessionAction::TrackSc { slot: 2,
             expr: "src".to_string(),
             table: None,
         }
@@ -465,7 +471,7 @@ listen li
     assert_eq!(li_rules.len(), 2);
     assert_eq!(
         li_rules[0].action,
-        TcpReqSessionAction::TrackSc0 {
+        TcpReqSessionAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: Some("t_listen".to_string()),
         }
@@ -516,7 +522,7 @@ listen li
     // track-sc variants
     assert_eq!(
         fe_rules[0].action,
-        TcpReqConnAction::TrackSc0 {
+        TcpReqConnAction::TrackSc { slot: 0,
             expr: "src".to_string(),
             table: None,
         }
@@ -525,7 +531,7 @@ listen li
 
     assert_eq!(
         fe_rules[1].action,
-        TcpReqConnAction::TrackSc1 {
+        TcpReqConnAction::TrackSc { slot: 1,
             expr: "src".to_string(),
             table: Some("t1".to_string()),
         }
@@ -534,7 +540,7 @@ listen li
 
     assert_eq!(
         fe_rules[2].action,
-        TcpReqConnAction::TrackSc2 {
+        TcpReqConnAction::TrackSc { slot: 2,
             expr: "src".to_string(),
             table: None,
         }
@@ -600,7 +606,7 @@ listen li
     assert_eq!(li_rules.len(), 2);
     assert_eq!(
         li_rules[0].action,
-        TcpReqConnAction::TrackSc1 {
+        TcpReqConnAction::TrackSc { slot: 1,
             expr: "src".to_string(),
             table: Some("t_listen".to_string()),
         }
@@ -855,13 +861,8 @@ frontend fe
         err_cpu.message
     );
 
-    let unsupp_rst = "global\n\ttune.h2.fe.max-rst-at-once 20\n";
-    let err_rst = parse_config(unsupp_rst).unwrap_err();
-    assert!(
-        err_rst.message.contains("tune.h2.fe.max-rst-at-once"),
-        "expected max-rst-at-once refusal, got: {}",
-        err_rst.message
-    );
+    let rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").expect("max-rst-at-once parses");
+    assert_eq!(rst.global.as_ref().unwrap().h2_max_rst_at_once, Some(20));
 }
 
 #[test]
@@ -926,12 +927,12 @@ global
     let unsupp_cpu = parse_config("global\n\ttune.glitches.kill.cpu-usage 80\n").unwrap_err();
     assert!(unsupp_cpu.message.contains("tune.glitches.kill.cpu-usage"));
 
-    let unsupp_rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").unwrap_err();
-    assert!(unsupp_rst.message.contains("tune.h2.fe.max-rst-at-once"));
+    let rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").expect("max-rst-at-once parses");
+    assert_eq!(rst.global.as_ref().unwrap().h2_max_rst_at_once, Some(20));
 
     // `log-format` is implemented since T53, `log-format-sd` since T303.
     let sd = parse_config("frontend fe\n\tbind 127.0.0.1:80\n\tlog-format-sd %ci:%cp\n").expect("log-format-sd loads");
-    assert_eq!(sd.frontends[0].log_format_sd.as_deref(), Some("%ci:%cp"));
+    assert_eq!(sd.frontends[0].log_format_sd.as_deref().map(String::as_str), Some("%ci:%cp"));
 }
 
 

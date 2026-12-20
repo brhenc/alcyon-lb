@@ -1,5 +1,14 @@
 [
   {
+    "keyword": "curve2name",
+    "process": "sample_conv_curve2name",
+    "arg_mask": "ARG1(1,STR)",
+    "in_type": "SMP_T_ANY",
+    "out_type": "SMP_T_STR",
+    "file": "src/ssl_utils.c",
+    "line": 1233
+  },
+  {
     "keyword": "nbsrv",
     "process": "sample_conv_nbsrv",
     "arg_mask": "0",
@@ -1447,6 +1456,15 @@
     "out_type": "SMP_T_SINT",
     "file": "src/sample.c",
     "line": 6078
+  },
+  {
+    "keyword": "jwt_verify_secret",
+    "process": "sample_conv_jwt_verify_secret",
+    "arg_mask": "ARG2(2,STR,STR)",
+    "in_type": "SMP_T_BIN",
+    "out_type": "SMP_T_SINT",
+    "file": "src/sample.c",
+    "line": 6487
   },
   {
     "keyword": "when",

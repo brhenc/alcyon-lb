@@ -87,6 +87,9 @@ pub enum Kind {
     Housekeeping = 7,
     /// An auxiliary agent check (`agent-check`).
     AgentCheck = 8,
+    /// A stream of an HTTP/2 or HTTP/3 connection, in the worker's stream arena (E3-5): its
+    /// index is a stream-arena slot, never a session-arena one.
+    MuxStream = 9,
 }
 
 impl Kind {
@@ -103,6 +106,7 @@ impl Kind {
             6 => Some(Kind::Resolver),
             7 => Some(Kind::Housekeeping),
             8 => Some(Kind::AgentCheck),
+            9 => Some(Kind::MuxStream),
             _ => None,
         }
     }
@@ -467,6 +471,7 @@ mod tests {
             (Kind::Applet, MAX_KIND_INDEX),
             (Kind::Synthetic, 1),
             (Kind::Resolver, 3),
+            (Kind::MuxStream, 7),
         ] {
             let w = WorkKind::new(k, i);
             assert_eq!(w.kind(), Some(k), "tag lost for {k:?}");

@@ -1515,8 +1515,19 @@ fn known_pseudo(name: &[u8]) -> bool {
 /// of a known pseudo-header excepted.
 fn name_ok(name: &[u8]) -> bool {
     let skip = usize::from(known_pseudo(name));
-    !name.is_empty() && name.iter().skip(skip).all(|&b| !b.is_ascii_uppercase() && crate::h1::is_tchar(b))
+    !name.is_empty() && name.iter().skip(skip).all(|&b| LOWER_TCHAR[usize::from(b)])
 }
+
+/// A token byte that is not an uppercase letter, by byte (H3-C: one load per byte).
+static LOWER_TCHAR: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = crate::h1::is_tchar(b as u8) && !(b as u8).is_ascii_uppercase();
+        b += 1;
+    }
+    t
+};
 
 /// `http_header_has_forbidden_char`: NUL, CR and LF are refused in any value, since an
 /// HTTP/1 head written from it would carry them as line ends (RFC 9113 section 8.2.1).
@@ -1882,7 +1893,7 @@ pub fn write_request_htx_with(fields: &DecodedFields, out: &mut crate::htx::HtxS
         count += 1;
         field_bytes += "host".len() + a.len();
     }
-    let mut host_seen = false;
+    let (mut host_seen, mut cookie_seen) = (false, false);
     for (n, v) in fields.iter().filter(|(n, _)| !n.starts_with(b":")) {
         // A second `host` is dropped, the cookies are merged after the others.
         if n.eq_ignore_ascii_case(b"host") {
@@ -1891,6 +1902,7 @@ pub fn write_request_htx_with(fields: &DecodedFields, out: &mut crate::htx::HtxS
             }
             host_seen = true;
         } else if n == b"cookie" {
+            cookie_seen = true;
             continue;
         }
         // A value's leading and trailing blanks go (RFC 9113 section 8.2.1).
@@ -1913,7 +1925,8 @@ pub fn write_request_htx_with(fields: &DecodedFields, out: &mut crate::htx::HtxS
     }
     // RFC 9113 section 8.2.3: the cookie fields are one line, their values joined with "; "
     // and their blanks kept (`h2_make_htx_request`; measured, T506).
-    let mut cookies = fields.iter().filter(|(n, _)| *n == b"cookie").map(|(_, v)| v);
+    // Walked again only for a head with a cookie (H3-C).
+    let mut cookies = fields.iter().take(if cookie_seen { usize::MAX } else { 0 }).filter(|(n, _)| *n == b"cookie").map(|(_, v)| v);
     if let Some(first) = cookies.next() {
         scan.add(out.num_blocks(), b"cookie", first);
         out.push_header_joined("cookie", first, cookies.clone()).map_err(oom)?;

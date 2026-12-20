@@ -10,6 +10,7 @@ autotests = false
 alcyon-alloc = { workspace = true }
 alcyon-crypt = { path = "../alcyon-crypt" }
 alcyon-proto = { path = "../alcyon-proto" }
+alcyon-config = { path = "../alcyon-config" }
 alcyon-tls = { path = "../alcyon-tls" }
 getrandom = "0.2"
 alcyon-regex = { workspace = true }

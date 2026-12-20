@@ -135,3 +135,63 @@ fn a_server_connection_closed_after_its_response_is_not_the_next_streams() {
     }
 }
 }
+
+/// E3-1, the HTTP/3 twin of `h2_concurrent_streams::a_session_variable_set_by_a_stream_is_seen_by_a_concurrent_one`:
+/// two streams of one QUIC connection (curl `--parallel`), `/slow` (its server answers after
+/// 300 ms) and `/set`, which sets `sess.x` and answers at once. `/slow` reads `sess.x` in its
+/// response rules: `<set>`, its connection's variable as the other stream left it. Measured
+/// on `HAProxy` 3.5-dev7 with QUIC (`reference/haproxy-quic`): `<set>`, one connection.
+#[test]
+fn a_session_variable_set_by_a_stream_is_seen_by_a_concurrent_one() {
+    common::on_h3_path("mux", || {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let be = l.local_addr().expect("addr");
+        thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                thread::spawn(move || {
+                    let (mut buf, mut got) = ([0u8; 4096], Vec::new());
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+                });
+            }
+        });
+        let tcp = common::reserve_addr();
+        let quic = common::reserve_addr();
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = format!(
+            "global\n  nbthread 1\n\
+             defaults\n  mode http\n  timeout connect 2s\n  timeout client 10s\n  timeout server 10s\n\
+             frontend fe\n  bind {tcp}\n  bind quic4@{quic} ssl crt {crt} alpn h3\n\
+             \x20 http-request set-var(txn.slow) bool(true) if {{ path_beg /slow }}\n\
+             \x20 http-request set-var(sess.x) str(set) if {{ path /set }}\n\
+             \x20 http-request return status 200 content-type text/plain lf-string done if {{ path /set }}\n\
+             \x20 http-response return status 200 content-type text/plain lf-string \"<%[var(sess.x)]>\" if {{ var(txn.slow) -m bool }}\n\
+             \x20 default_backend be\n\
+             backend be\n  server s1 {be}\n"
+        );
+        let mut f = tempfile::NamedTempFile::new().expect("tmp");
+        f.write_all(cfg.as_bytes()).expect("write cfg");
+        let mut child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(f.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
+        assert!(common::wait_listening(tcp), "alcyon never started listening on {tcp}");
+        let port = quic.port();
+        let out = Command::new("curl")
+            .args(["-sS", "--http3-only", "-k", "--parallel", "--max-time", "4", "-w", " %{url} %{num_connects}\n", "--resolve"])
+            .arg(format!("localhost:{port}:127.0.0.1"))
+            .arg(format!("https://localhost:{port}/slow"))
+            .arg(format!("https://localhost:{port}/set"))
+            .output()
+            .expect("curl");
+        common::stop(&mut child);
+        let got = String::from_utf8_lossy(&out.stdout);
+        let conns: u32 = got.lines().filter_map(|l| l.rsplit(' ').next()?.parse::<u32>().ok()).sum();
+        assert_eq!(conns, 1, "both streams on one connection: {got:?} {}", String::from_utf8_lossy(&out.stderr));
+        assert!(got.contains(&format!("<set> https://localhost:{port}/slow")), "{got:?}");
+    });
+}

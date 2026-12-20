@@ -64,8 +64,6 @@ pub(crate) static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms =
     };
 
 /// An array of all the verification algorithms exported by this crate.
-///
-/// This will be empty if the crate is built without the `ring` and `aws-lc-rs` features.
 pub static ALL_VERIFICATION_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
     ECDSA_P256_SHA256,
     ECDSA_P256_SHA384,
@@ -232,7 +230,7 @@ pub static RSA_PKCS1_3072_8192_SHA384: &dyn SignatureVerificationAlgorithm = &Ri
 /// RSA PSS signatures using SHA-256 for keys of 2048-8192 bits and of
 /// type rsaEncryption; see [RFC 4055 Section 1.2].
 ///
-/// [RFC 4055 Section 1.2]: https://tools.ietf.org/html/rfc4055#section-1.2
+/// [RFC 4055 Section 1.2]: https://www.rfc-editor.org/info/rfc4055#section-1.2
 pub static RSA_PSS_2048_8192_SHA256_LEGACY_KEY: &dyn SignatureVerificationAlgorithm =
     &RingAlgorithm {
         public_key_alg_id: alg_id::RSA_ENCRYPTION,
@@ -243,7 +241,7 @@ pub static RSA_PSS_2048_8192_SHA256_LEGACY_KEY: &dyn SignatureVerificationAlgori
 /// RSA PSS signatures using SHA-384 for keys of 2048-8192 bits and of
 /// type rsaEncryption; see [RFC 4055 Section 1.2].
 ///
-/// [RFC 4055 Section 1.2]: https://tools.ietf.org/html/rfc4055#section-1.2
+/// [RFC 4055 Section 1.2]: https://www.rfc-editor.org/info/rfc4055#section-1.2
 pub static RSA_PSS_2048_8192_SHA384_LEGACY_KEY: &dyn SignatureVerificationAlgorithm =
     &RingAlgorithm {
         public_key_alg_id: alg_id::RSA_ENCRYPTION,
@@ -254,7 +252,7 @@ pub static RSA_PSS_2048_8192_SHA384_LEGACY_KEY: &dyn SignatureVerificationAlgori
 /// RSA PSS signatures using SHA-512 for keys of 2048-8192 bits and of
 /// type rsaEncryption; see [RFC 4055 Section 1.2].
 ///
-/// [RFC 4055 Section 1.2]: https://tools.ietf.org/html/rfc4055#section-1.2
+/// [RFC 4055 Section 1.2]: https://www.rfc-editor.org/info/rfc4055#section-1.2
 pub static RSA_PSS_2048_8192_SHA512_LEGACY_KEY: &dyn SignatureVerificationAlgorithm =
     &RingAlgorithm {
         public_key_alg_id: alg_id::RSA_ENCRYPTION,
@@ -268,3 +266,60 @@ pub static ED25519: &dyn SignatureVerificationAlgorithm = &RingAlgorithm {
     signature_alg_id: alg_id::ED25519,
     verification_alg: &signature::ED25519,
 };
+/// ECDSA signatures using the P-256 curve and SHA-256, in the fixed-length (PKCS#11)
+/// encoding of RFC 7518 section 3.4: the direct concatenation of the r and s values.
+///
+/// This is not a `SignatureVerificationAlgorithm`: it is exported for JWS signature
+/// verification only, and is not listed in `ALL_VERIFICATION_ALGS`.
+pub static ECDSA_P256_SHA256_FIXED: &dyn signature::VerificationAlgorithm =
+    &signature::ECDSA_P256_SHA256_FIXED;
+
+/// ECDSA signatures using the P-384 curve and SHA-384, in the fixed-length (PKCS#11)
+/// encoding of RFC 7518 section 3.4. Not in `ALL_VERIFICATION_ALGS`.
+pub static ECDSA_P384_SHA384_FIXED: &dyn signature::VerificationAlgorithm =
+    &signature::ECDSA_P384_SHA384_FIXED;
+
+/// RSA PKCS#1 1.5 signatures using SHA-256 for keys of 2048-8192 bits, with the raw
+/// (JWS) encoding. The underlying verification algorithm is the same as the TLS one.
+pub static RSA_PKCS1_2048_8192_SHA256_RAW: &dyn signature::VerificationAlgorithm =
+    &signature::RSA_PKCS1_2048_8192_SHA256;
+
+/// RSA PKCS#1 1.5 signatures using SHA-384 for keys of 2048-8192 bits, with the raw
+/// (JWS) encoding.
+pub static RSA_PKCS1_2048_8192_SHA384_RAW: &dyn signature::VerificationAlgorithm =
+    &signature::RSA_PKCS1_2048_8192_SHA384;
+
+/// RSA PKCS#1 1.5 signatures using SHA-512 for keys of 2048-8192 bits, with the raw
+/// (JWS) encoding.
+pub static RSA_PKCS1_2048_8192_SHA512_RAW: &dyn signature::VerificationAlgorithm =
+    &signature::RSA_PKCS1_2048_8192_SHA512;
+
+/// RSA PSS signatures using SHA-256 for keys of 2048-8192 bits, with the raw (JWS)
+/// encoding.
+pub static RSA_PSS_2048_8192_SHA256_RAW: &dyn signature::VerificationAlgorithm =
+    &signature::RSA_PSS_2048_8192_SHA256;
+
+/// RSA PSS signatures using SHA-384 for keys of 2048-8192 bits, with the raw (JWS)
+/// encoding.
+pub static RSA_PSS_2048_8192_SHA384_RAW: &dyn signature::VerificationAlgorithm =
+    &signature::RSA_PSS_2048_8192_SHA384;
+
+/// RSA PSS signatures using SHA-512 for keys of 2048-8192 bits, with the raw (JWS)
+/// encoding.
+pub static RSA_PSS_2048_8192_SHA512_RAW: &dyn signature::VerificationAlgorithm =
+    &signature::RSA_PSS_2048_8192_SHA512;
+
+/// Verify a JWS signature (Compact Serialization) against the raw public key bytes of a
+/// certificate. Returns `true` on success, `false` on any failure: a signature of the
+/// wrong length, a public key the algorithm cannot parse, or a signature that does not
+/// match.
+pub fn verify_jws_signature(
+    verification_alg: &'static dyn signature::VerificationAlgorithm,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    signature::UnparsedPublicKey::new(verification_alg, public_key)
+        .verify(message, signature)
+        .is_ok()
+}

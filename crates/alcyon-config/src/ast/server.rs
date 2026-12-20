@@ -169,6 +169,9 @@ pub struct DefaultServerConfig {
     /// `redir <prefix>`: `GET`/`HEAD` requests to the servers become a `302` to
     /// `<prefix><path>` instead of reaching them.
     pub redir: Option<String>,
+    /// `pool-conn-name <expr>`: idle backend connections are partitioned by the evaluated
+    /// sample expression (see `srv_parse_pool_conn_name` / `be_calculate_conn_hash`).
+    pub pool_conn_name: Option<String>,
     /// `disabled` / `enabled`: servers declared after start in maintenance.
     pub disabled: bool,
     /// `on-marked-down shutdown-sessions`: the server's streams end the moment it is marked
@@ -201,6 +204,9 @@ pub struct DefaultServerConfig {
     /// the servers (HAProxy marks it as supported on `default-server` lines, so a
     /// `default-server` sets it for all of them unless a server overrides it).
     pub hash_key: Option<HashKey>,
+    /// `healthcheck <name>`: the named healthcheck section this line attaches to, inherited
+    /// by the servers (as `HAProxy`'s `srv_parse_healthcheck` on `default-server` lines).
+    pub healthcheck: Option<Box<str>>,
 }
 
 /// `resolve-prefer`, `resolve-net` and `resolve-opts` (`struct resolv_options`): how a server
@@ -355,6 +361,9 @@ pub struct ServerSsl {
     pub check_ssl: Option<bool>,
     /// `check-sni <name>`.
     pub check_sni: Option<String>,
+    /// `curves <list>`: the key-exchange groups this server offers, as canonical IANA
+    /// names, in the order the list gave them. `None` when the server line names none.
+    pub curves: Option<Vec<&'static str>>,
     /// `check-alpn <protos>`.
     pub check_alpn: Vec<String>,
     /// `no-check-sni-auto`: without `check-sni`, do not send the `http-check` Host header.
@@ -394,6 +403,9 @@ pub enum Mode {
     Http,
     /// Health check responder (replies OK and closes).
     Health,
+    /// Syslog log target: accepts only `udp@` servers and is reached through
+    /// `log backend@<name>`, never through HTTP/TCP request routing.
+    Log,
 }
 
 impl Mode {
@@ -405,6 +417,7 @@ impl Mode {
             Mode::Tcp => "tcp",
             Mode::Http => "http",
             Mode::Health => "health",
+            Mode::Log => "log",
         }
     }
 }
@@ -418,6 +431,7 @@ mod tests {
         assert_eq!(Mode::Tcp.name(), "tcp");
         assert_eq!(Mode::Http.name(), "http");
         assert_eq!(Mode::Health.name(), "health");
+        assert_eq!(Mode::Log.name(), "log");
     }
 }
 
@@ -514,6 +528,10 @@ pub enum HashPreserveAffinity {
     /// Preserve affinity until the hashed server reaches `maxconn`, then
     /// move on to the next server on the ring.
     MaxConn,
+    /// Preserve affinity while the hashed server has room in its `maxconn` or in
+    /// its per-server queue (`maxqueue`); move on to the next server on the ring
+    /// only once both are full.
+    MaxQueue,
 }
 
 /// Dynamic backend switching rule.
@@ -597,6 +615,12 @@ pub struct ServerExtras {
     /// before `connect` (`TCP_CONGESTION`). Sparse, as most servers have none: kept here, not
     /// in `Server`, whose size is bounded in `struct_sizes.rs`.
     pub cc: Vec<(u32, Box<str>)>,
+    /// The effective `pool-conn-name <expr>` of each server that has one (its own or
+    /// inherited from `default-server`): the sample expression that partitions the server's
+    /// idle connection pool (`srv_parse_pool_conn_name` / `be_calculate_conn_hash`). The
+    /// expression is stored as text and validated + compiled at load; sparse, as most servers
+    /// have none: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub pool_conn_name: Vec<(u32, Box<str>)>,
     /// The `tcp-ut <delay>` of each server that has one: the TCP user timeout (milliseconds)
     /// set on the outgoing socket before `connect` (`TCP_USER_TIMEOUT`). A `default-server`
     /// line's `tcp-ut` is accepted but dropped (it has no address), so only the server's own
@@ -642,10 +666,18 @@ pub struct ServerExtras {
     pub check_via_socks4: Vec<u32>,
     /// `guid <val>` on a `server` line, sparse so servers without a GUID pay zero heap bytes.
     pub guid: Vec<(u32, Box<str>)>,
+    /// The servers whose address is a UNIX socket path (`unix@<path>` or bare `/<path>`),
+    /// sparse: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub unix: Vec<(u32, Box<str>)>,
     /// The servers with `non-stick` (`SRV_F_NON_STICK`): a request they serve is never written
     /// to a stick table, so the next one is load-balanced again. Sparse, as most servers are
     /// sticky: kept here, not in `Server`, whose size is bounded in `struct_sizes.rs`.
     pub non_stick: Vec<u32>,
+    /// The `healthcheck <name>` of each server that has one (its own, or inherited from
+    /// `default-server`): the name of the named `healthcheck` section to run. Sparse, as
+    /// most servers have none: kept here, not in `Server`, whose size is bounded in
+    /// `struct_sizes.rs`.
+    pub healthcheck: Vec<(u32, Box<str>)>,
 }
 
 impl ServerExtras {
@@ -864,6 +896,7 @@ impl Server {
             cookie: self.cookie.as_deref().map(|s| s.to_string()),
             redir: extras.redir.iter().find(|(i, _)| at(*i)).map(|(_, r)| r.to_string()),
             cc: extras.cc.iter().find(|(i, _)| at(*i)).map(|(_, c)| c.to_string()),
+            pool_conn_name: extras.pool_conn_name.iter().find(|(i, _)| at(*i)).map(|(_, e)| e.to_string()),
             disabled: self.disabled,
             on_marked_down_shutdown: self.on_marked_down_shutdown,
             on_marked_up_shutdown_backup: self.on_marked_up_shutdown_backup,
@@ -877,6 +910,7 @@ impl Server {
             resolve: name.map(|n| n.resolve.clone()).unwrap_or_default(),
             agent: extras.agent_checks.iter().find(|(i, _)| at(*i)).map(|(_, a)| a.clone()).unwrap_or_default(),
             hash_key: extras.hash_key.iter().find(|(i, _)| at(*i)).map(|(_, h)| *h),
+            healthcheck: extras.healthcheck.iter().find(|(i, _)| at(*i)).map(|(_, h)| h.clone()),
         }
     }
 }

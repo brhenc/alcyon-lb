@@ -71,6 +71,18 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# E1 (12-13): one place runs this, ./tools/gate.sh, which takes a gate slot, its own target and
+# the load lock. A bare run beside a gate halved both (12-13, load 600). gate.sh exports
+# ALCYON_VIA_GATE; ALCYON_GATE_SLOT alone does not count (the local-model queue sets it). Runs that
+# cannot go through gate.sh (the local-model harness) set ALCYON_CHECKIN_UNGATED=<why>.
+if [ "$MODE" != list ] && [ -z "${ALCYON_VIA_GATE:-}" ]; then
+  if [ -z "${ALCYON_CHECKIN_UNGATED:-}" ]; then
+    echo "checkin: REFUSED: run ./tools/gate.sh [--log FILE] [args] (it takes the gate lock and its own target)," >&2
+    echo "         or set ALCYON_CHECKIN_UNGATED=<reason> for a run that cannot go through it." >&2
+    exit 4
+  fi
+  echo "checkin: ungated run: $ALCYON_CHECKIN_UNGATED" >&2
+fi
 if [ "$MODE" = only ]; then
   for id in ${ONLY//,/ }; do
     [ -n "${TITLE[$id]:-}" ] || { echo "checkin: no stage '$id' (see tools/checkin.sh --list)" >&2; exit 2; }
@@ -259,15 +271,52 @@ stage_tripwire() {
 
 stage_harness-tests() {
   # The gate's verdicts come from harness/*.py; their tests ran only when someone remembered
-  # (T254 found test_covercheck.py half-skipped). A few seconds.
-  python3 -m unittest discover -s harness -p 'test_*.py' 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
-  check "${PIPESTATUS[0]}" "harness tests"
-  (cd tools/measure && python3 -m unittest test_measure 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"; exit "${PIPESTATUS[0]}")
-  check "$?" "measure.py tests"
+  # (T254 found test_covercheck.py half-skipped).
+  # Always run test_layout.py (checks the REAL repo: AGENTS rule 6 undeclared tests/it/*.rs
+  # files and data/suite_baseline.json entries) and findings.py --check (~1s total).
+  python3 -m unittest harness.test_layout 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
+  check "${PIPESTATUS[0]}" "harness layout tests (rule 6 / baseline)"
   # The findings ledger (T292): a malformed data/findings.csv or verification_runs.csv fails the
   # gate; an open finding does not.
   python3 tools/findings.py --check
   check "$?" "findings ledger parses"
+
+  # The remaining harness + measure unit tests test fixtures and tools/ scripts. Skip them
+  # only on a non-main branch (never when HEAD == main, whatever the env says, and never on
+  # --only harness-tests) when none of the harness/tools/ledger paths changed since base.
+  local skip_fixtures=0
+  local head_sha main_sha hbase=""
+  head_sha=$(git rev-parse HEAD 2>/dev/null || true)
+  main_sha=$(git rev-parse --verify -q main 2>/dev/null || true)
+  if [ "$MODE" != only ] && [ -n "$head_sha" ] && [ "$head_sha" != "$main_sha" ]; then
+    hbase=${ALCYON_COVERCHECK_BASE:-${ALCYON_MEASURE_REF:-}}
+    if [ -z "$hbase" ] && [ -n "$main_sha" ]; then
+      hbase=$(git merge-base main HEAD 2>/dev/null || true)
+    fi
+    if [ -n "$hbase" ] && git rev-parse --verify -q "$hbase^{commit}" >/dev/null 2>&1; then
+      local hpaths=(
+        harness
+        tools/measure
+        tools/findings.py
+        tools/checkin.sh
+        tools/gate.sh
+        tools/model_provenance.py
+        data/findings.csv
+        data/verification_runs.csv
+      )
+      if git diff --quiet "$hbase" -- "${hpaths[@]}" && \
+         [ -z "$(git ls-files --others --exclude-standard -- "${hpaths[@]}")" ]; then
+        echo "fixture tests skipped: no harness/measure/tools/ledger changes since ${hbase:0:8} (test_layout + findings ran)"
+        skip_fixtures=1
+      fi
+    fi
+  fi
+  if [ "$skip_fixtures" = 0 ]; then
+    python3 -m unittest discover -s harness -p 'test_*.py' 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
+    check "${PIPESTATUS[0]}" "harness tests"
+    (cd tools/measure && python3 -m unittest test_measure 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"; exit "${PIPESTATUS[0]}")
+    check "$?" "measure.py tests"
+  fi
 }
 
 stage_findings() {

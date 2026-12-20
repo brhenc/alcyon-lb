@@ -67,17 +67,23 @@ fn send(engine: &mut Engine, addr: SocketAddr, req: &[u8]) -> String {
 
 /// A stream past `tune.buffers.limit` waits in a queue; when the queue cannot grow to take it
 /// (S6, `buf_wait::enter`), that stream fails as in S5, and the next stream is served once the
-/// holders are gone. Since S6b the queues are lists through arrays indexed by session slot,
-/// reserved for the engine's sessions at start: only a slot past them makes them grow. The
-/// engine is presized for three sessions: the holders take slots 0-2 and the stream slot 3,
-/// whose entry grows the first array from 3 to 4 `u32`s (16 bytes), refused. The stream's
-/// failure answer (500) itself waits for a buffer as any local reply (S6b) and comes once the
-/// holders are gone: it used to wait for `timeout client`, nothing waking it (T473).
+/// holders are gone. Since S6b the queues are lists through arrays indexed by the waiter's slot,
+/// reserved at start for the sessions (T673: keyed by the session's arena index, an h2/h3
+/// stream's apart, not by its task, which the task arena's health checks and listeners push past
+/// the reservation), and a queue past it grows by doubling, as the session arena does. The engine
+/// is presized for three sessions; as many connections as the queues have room hold a buffer
+/// each, the limit, so the next stream's session is past that room: its entry doubles the
+/// queue's array, refused. The stream's failure answer (500) itself waits for a buffer as any local reply (S6b)
+/// and comes once the holders are gone: it used to wait for `timeout client`, nothing waking it
+/// (T473).
 #[test]
 fn a_stream_whose_wait_queue_cannot_grow_fails_as_without_a_buffer() {
-    let (mut engine, addr) = engine_sized("global\n  tune.buffers.limit 3\n  tune.buffers.reserve 0\n", "  http-request return status 200 content-type text/plain string ok\n", 3);
-    // Three connections each holding a buffer for a partial head: the limit.
-    let mut held: Vec<TcpStream> = (0..3)
+    let (mut engine, addr) = engine_sized("global\n  tune.buffers.reserve 0\n", "  http-request return status 200 content-type text/plain string ok\n", 3);
+    let room = alcyon_rt::buf_wait::room();
+    assert!(room >= 3, "the queues have room for the sessions reserved: {room}");
+    alcyon_rt::buf::set_buffers_limit(room);
+    // `room` connections each holding a buffer for a partial head: the limit.
+    let mut held: Vec<TcpStream> = (0..room)
         .map(|_| {
             let mut c = TcpStream::connect(addr).expect("connect");
             c.write_all(b"GET /held HTTP/1.1\r\nHost: x\r\n").expect("partial head");
@@ -88,7 +94,9 @@ fn a_stream_whose_wait_queue_cannot_grow_fails_as_without_a_buffer() {
         let _ = engine.run_once();
         thread::sleep(Duration::from_millis(2));
     }
-    refuse_allocs_here(4 * std::mem::size_of::<u32>(), 0, 1);
+    assert_eq!(alcyon_rt::buf_wait::room(), room, "the holders do not wait: the queues did not grow");
+    // A queue slot is three `u32`s: no arena's free list (one `u32` a slot) grows by that size.
+    refuse_allocs_here(2 * room * 3 * std::mem::size_of::<u32>(), 0, 1);
     let mut c4 = TcpStream::connect(addr).expect("connect");
     c4.write_all(GET).expect("write");
     c4.set_nonblocking(true).expect("nonblocking");

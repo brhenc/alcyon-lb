@@ -15,9 +15,16 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct AlcyonCertResolver<K> {
     certs: Vec<Arc<K>>,
+    /// The configured path/name of each cert, parallel to `certs` (`None` when the entry was
+    /// added without one). What `ssl_fc_crtname` reads.
+    paths: Vec<Option<Arc<str>>>,
     exact_tree: EbMbTree,
     wildcard_tree: EbMbTree,
     default_cert: Option<Arc<K>>,
+    default_path: Option<Arc<str>>,
+    /// `strict-sni`: an SNI that matches no certificate refuses the handshake instead of
+    /// falling back to the default.
+    strict_sni: bool,
 }
 
 impl<K> Default for AlcyonCertResolver<K> {
@@ -39,15 +46,41 @@ impl<K> AlcyonCertResolver<K> {
     pub fn empty() -> Self {
         Self {
             certs: Vec::new(),
+            paths: Vec::new(),
             exact_tree: EbMbTree::new_unique(),
             wildcard_tree: EbMbTree::new_unique(),
             default_cert: None,
+            default_path: None,
+            strict_sni: false,
         }
     }
 
     /// Sets the default fallback certificate returned when SNI is absent or matches no entry.
     pub fn set_default_cert(&mut self, cert: Arc<K>) {
+        self.set_default_cert_with_path(cert, None);
+    }
+
+    /// Sets `strict-sni`: an SNI that matches no certificate refuses the handshake.
+    pub fn set_strict_sni(&mut self, strict_sni: bool) {
+        self.strict_sni = strict_sni;
+    }
+
+    /// Whether `strict-sni` is set.
+    #[must_use]
+    pub fn strict_sni(&self) -> bool {
+        self.strict_sni
+    }
+
+    /// As [`Self::set_default_cert`], with the configured path/name of the certificate.
+    pub fn set_default_cert_with_path(&mut self, cert: Arc<K>, path: Option<Arc<str>>) {
         self.default_cert = Some(cert);
+        self.default_path = path;
+    }
+
+    /// The configured path/name of the default certificate, if it has one.
+    #[must_use]
+    pub fn default_path(&self) -> Option<Arc<str>> {
+        self.default_path.clone()
     }
 
     /// Returns the default fallback certificate, if configured.
@@ -58,29 +91,41 @@ impl<K> AlcyonCertResolver<K> {
 
     /// Adds a certificate for an exact domain name (e.g. `"example.com"`, `"api.example.com"`).
     pub fn add_exact(&mut self, domain: &str, cert: Arc<K>) {
+        self.add_exact_with_path(domain, cert, None);
+    }
+
+    /// As [`Self::add_exact`], with the configured path/name of the certificate.
+    pub fn add_exact_with_path(&mut self, domain: &str, cert: Arc<K>, path: Option<Arc<str>>) {
         let cert_idx = u32::try_from(self.certs.len()).unwrap_or(u32::MAX);
         self.certs.push(cert);
+        self.paths.push(path);
         let domain_lower = domain.to_ascii_lowercase();
         self.exact_tree.insert(domain_lower.as_bytes(), cert_idx);
     }
 
     /// Adds a certificate for a wildcard domain pattern (e.g. `"*.example.com"` or `"example.com"`).
     pub fn add_wildcard(&mut self, wildcard_domain: &str, cert: Arc<K>) {
+        self.add_wildcard_with_path(wildcard_domain, cert, None);
+    }
+
+    /// As [`Self::add_wildcard`], with the configured path/name of the certificate.
+    pub fn add_wildcard_with_path(&mut self, wildcard_domain: &str, cert: Arc<K>, path: Option<Arc<str>>) {
         let cert_idx = u32::try_from(self.certs.len()).unwrap_or(u32::MAX);
         self.certs.push(cert);
+        self.paths.push(path);
         let domain_lower = wildcard_domain.to_ascii_lowercase();
         let suffix = domain_lower.strip_prefix("*.").unwrap_or(&domain_lower);
         self.wildcard_tree.insert(suffix.as_bytes(), cert_idx);
     }
 
-    /// Automatically registers a domain or wildcard certificate.
-    /// If `domain_pattern` starts with `*.`, it is registered as a wildcard,
+    /// Registers a domain or wildcard certificate, with the configured path/name of the
+    /// certificate. If `domain_pattern` starts with `*.`, it is registered as a wildcard,
     /// otherwise as an exact match.
-    pub fn add_cert(&mut self, domain_pattern: &str, cert: Arc<K>) {
+    pub fn add_cert_with_path(&mut self, domain_pattern: &str, cert: Arc<K>, path: Option<Arc<str>>) {
         if domain_pattern.starts_with("*.") {
-            self.add_wildcard(domain_pattern, cert);
+            self.add_wildcard_with_path(domain_pattern, cert, path);
         } else {
-            self.add_exact(domain_pattern, cert);
+            self.add_exact_with_path(domain_pattern, cert, path);
         }
     }
 
@@ -103,7 +148,32 @@ impl<K> AlcyonCertResolver<K> {
             }
         }
 
-        // 3. Fallback to default cert
+        // 3. Fallback to default cert, unless `strict-sni` refuses the handshake.
+        if self.strict_sni {
+            return None;
+        }
         self.default_cert.clone()
+    }
+
+    /// The configured path/name of the certificate a domain name resolves to, or the
+    /// default's, if the default has one.
+    #[must_use]
+    pub fn path_for_domain(&self, sni: &str) -> Option<Arc<str>> {
+        let sni_lower = sni.to_ascii_lowercase();
+        let sni_bytes = sni_lower.as_bytes();
+
+        if let Some(idx) = self.exact_tree.lookup(sni_bytes) {
+            return self.paths.get(idx as usize).and_then(|p| p.clone());
+        }
+        if let Some(dot_pos) = sni_lower.find('.') {
+            let parent_suffix = &sni_lower[dot_pos + 1..];
+            if let Some(idx) = self.wildcard_tree.lookup(parent_suffix.as_bytes()) {
+                return self.paths.get(idx as usize).and_then(|p| p.clone());
+            }
+        }
+        if self.strict_sni {
+            return None;
+        }
+        self.default_path.clone()
     }
 }

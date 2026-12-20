@@ -502,34 +502,33 @@ fn an_h2_stream_is_not_a_session() {
     let _ = be.join();
 }
 
-/// CP3: `StreamLog::clone_from` makes a log a copy of another, whatever the target held: captures
-/// (values and empty slots), the request line, the unique id and the plain fields, in the memory
-/// the target has (a target with more slots than the source ends with the source's).
+/// E3-3 (replaces CP3 `clone_from`): `StreamLog::init_from_conn` copies only the owner
+/// connection's timing/counter/id fields and resets all per-stream fields (captures, request
+/// line, unique id, status, prio) in place without cloning per-stream state.
 #[test]
-fn a_stream_log_copied_from_another_is_equal_to_it() {
+fn a_stream_log_init_from_conn_copies_conn_fields_and_resets_per_stream() {
     use alcyon_rt::txnlog::{set_capture, StreamLog};
     let mut from = StreamLog::start(7, 9);
-    from.req_captures = vec![None, None, None];
-    set_capture(&mut from.req_captures[1], b"one");
-    from.res_captures = vec![None];
-    set_capture(&mut from.res_captures[0], b"two");
-    from.request_line.set("GET / HTTP/1.1");
-    from.unique_id = Some("id".into());
-    from.status = Some(400);
-    from.prio_class = -3;
+    from.t_handshake = 42;
+    from.first_byte_now();
     let mut to = StreamLog::start(0, 0);
     to.req_captures = vec![None; 5];
     set_capture(&mut to.req_captures[4], b"stale");
+    to.res_captures = vec![None; 2];
+    set_capture(&mut to.res_captures[0], b"stale_res");
     to.request_line.set("stale line");
     to.unique_id = Some("stale".into());
-    to.clone_from(&from);
-    assert_eq!(to.req_captures, from.req_captures);
-    assert_eq!(to.res_captures, from.res_captures);
-    assert_eq!(to.request_line.as_deref(), Some("GET / HTTP/1.1"));
-    assert_eq!((to.unique_id.as_deref(), to.status, to.prio_class), (Some("id"), Some(400), -3));
-    assert_eq!((to.bytes_in_at_start, to.bytes_out_at_start, to.uniq_id), (7, 9, from.uniq_id));
-    to.clone_from(&StreamLog::start(1, 2));
-    assert!(to.req_captures.is_empty() && to.request_line.as_deref().is_none() && to.unique_id.is_none());
+    to.status = Some(400);
+    to.prio_class = -3;
+    to.init_from_conn(&from);
+    assert!(to.req_captures.is_empty() && to.res_captures.is_empty());
+    assert!(to.request_line.as_deref().is_none() && to.unique_id.is_none());
+    assert_eq!((to.status, to.prio_class), (None, 0));
+    assert_eq!(
+        (to.bytes_in_at_start, to.bytes_out_at_start, to.t_handshake, to.first_byte),
+        (7, 9, 42, from.first_byte)
+    );
+    assert_ne!(to.uniq_id, from.uniq_id, "each child stream gets a fresh %rt uniq_id");
 }
 
 /// CP3: the session of an HTTP/2 stream that ends is parked where it stands: its entry is not
@@ -677,10 +676,10 @@ fn parked_h2_sessions_fall_back_when_idle_and_go_with_pool_gc() {
         std::mem::size_of::<alcyon_rt::engine::SessionEntry>(),
         std::mem::size_of::<alcyon_rt::proxy::H2Role>()
     );
-    assert!(engine.sessions.parked() <= 1, "{} sessions parked by an idle connection", engine.sessions.parked());
+    assert!(engine.streams.parked() <= 1, "{} sessions parked by an idle connection", engine.streams.parked());
     alcyon_rt::pool_gc::request();
     let _ = engine.run_once();
-    assert_eq!(engine.sessions.parked(), 0, "pool_gc frees the parked sessions");
+    assert_eq!(engine.streams.parked(), 0, "pool_gc frees the parked sessions");
     // The connection still serves.
     h2_get(&mut engine, &mut client, &mut rx, 1 + 2 * N);
     running.store(false, Ordering::Relaxed);
@@ -759,4 +758,84 @@ fn added_server_idle_connection_reuse_takes_no_lock_and_hashes_nothing() {
     let _ = be1.join();
     let _ = be2.join();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+/// A backend with no servers dispatches the request to its dispatch address, exercising
+/// the `Some((None, addr))` arm of the pick in `route_to_server`.
+#[test]
+fn a_backend_without_servers_dispatches_to_its_dispatch_address() {
+    let dispatch_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dispatch_addr = dispatch_listener.local_addr().expect("addr");
+    let running = Arc::new(AtomicBool::new(true));
+    let dispatch_thread = thread::spawn({
+        let running = Arc::clone(&running);
+        move || {
+            dispatch_listener.set_nonblocking(true).expect("nonblocking");
+            let mut conns: Vec<(TcpStream, Vec<u8>)> = Vec::new();
+            while running.load(Ordering::Relaxed) {
+                if let Ok((s, _)) = dispatch_listener.accept() {
+                    s.set_nonblocking(true).expect("nonblocking");
+                    conns.push((s, Vec::new()));
+                }
+                let mut buf = [0u8; 4096];
+                conns.retain_mut(|(s, pending)| {
+                    match s.read(&mut buf) {
+                        Ok(0) => return false,
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        Err(_) => {}
+                    }
+                    while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        pending.drain(..end + 4);
+                        let _ = s.write_all(RESPONSE);
+                    }
+                    true
+                });
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+    });
+    let fe_addr = common::reserve_addr();
+    let config = Config {
+        frontends: vec![FrontendSection {
+            name: "fe".into(),
+            bind: Some(fe_addr),
+            mode: Mode::Http,
+            default_backend: Some("be".into()),
+            clitimeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        }],
+        backends: vec![BackendSection {
+            name: "be".into(),
+            mode: Mode::Http,
+            dispatch: Some(dispatch_addr),
+            contimeout: Some(Duration::from_secs(5)),
+            srvtimeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut engine = Engine::new(&config, 64).expect("Engine::new");
+    let mut client = TcpStream::connect(fe_addr).expect("connect");
+    client.set_nonblocking(true).expect("nonblocking");
+    client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = Vec::new();
+    let mut buf = [0u8; 512];
+    while got.len() < RESPONSE.len() {
+        assert!(Instant::now() < deadline, "no response: {:?}", String::from_utf8_lossy(&got));
+        let _ = engine.run_once();
+        if let Ok(n) = client.read(&mut buf) {
+            if n > 0 {
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+    assert!(got.starts_with(b"HTTP/1.1 200"));
+    drop(client);
+    for _ in 0..5 {
+        let _ = engine.run_once();
+    }
+    running.store(false, Ordering::Relaxed);
+    let _ = dispatch_thread.join();
 }

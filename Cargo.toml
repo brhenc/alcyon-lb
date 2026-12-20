@@ -70,8 +70,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 # T440: the TCP TLS path (alcyon-tls transport, alcyon-rt xprt) on the 0.24 pre-release, whose
 # connections decrypt and encrypt in buffers the caller owns. Pinned exactly: a pre-release
 # (tradeoff.md 6.21).
-rustls24 = { package = "rustls", version = "=0.24.0-dev.2", default-features = false, features = ["webpki"] }
-rustls24-ring = { package = "rustls-ring", version = "=0.24.0-dev.2" }
+rustls24 = { package = "rustls", version = "=0.24.0-dev.3", default-features = false, features = ["webpki"] }
+rustls24-ring = { package = "rustls-ring", version = "=0.24.0-dev.3" }
 # T460: `tune.alcyon.crypto-provider ring-alcyon`: the zeroizing ring fork (vendor/README.md). Its own
 # `links` value and C symbol prefix, so it links next to upstream ring.
 rustls24-ringalcyon = { package = "rustls-ringalcyon", path = "vendor/rustls-ringalcyon" }

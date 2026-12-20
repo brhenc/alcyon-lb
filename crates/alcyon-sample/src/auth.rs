@@ -67,7 +67,11 @@ impl Credentials {
 /// a scheme, one or more spaces (not a tab), then for `Basic` the base64 of `user:password`.
 /// The scheme is compared without regard to case. Anything else is no credentials.
 fn credentials(ctx: &SampleContext) -> Option<Credentials> {
-    let value = crate::registry::request_header(ctx, "authorization")?;
+    // `http_fetch.c` `get_http_auth`: with `TX_USE_PX_CONN` (`option http-use-proxy-header`
+    // and an absolute-URI/CONNECT target) the credentials are read from
+    // `Proxy-Authorization`, not `Authorization`.
+    let header = if ctx.phase.use_proxy_header { "proxy-authorization" } else { "authorization" };
+    let value = crate::registry::request_header(ctx, header)?;
     let value = value.trim_end_matches(' ');
     let (scheme, rest) = value.split_once(' ')?;
     let rest = rest.trim_start_matches(' ');

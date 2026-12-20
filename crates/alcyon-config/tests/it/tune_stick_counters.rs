@@ -8,8 +8,7 @@
 //!
 //! Every message below is what `HAProxy` 3.5-dev11-ce79f339c printed for the same lines on
 //! 2026-11-24 (`haproxy -c`, the rule inside a frontend, the `global` line above it).
-//! `HAProxy` takes up to 100 counters; Alcyon implements the three slots
-//! (`MAX_SESS_STKCTR`) and refuses a larger count with its own message.
+//! `HAProxy` takes up to 100 counters; Alcyon implements all of them.
 
 use alcyon_config::parse_config;
 
@@ -25,7 +24,7 @@ fn load(global: Option<&str>, rules: &[&str]) -> Result<alcyon_config::Config, S
 }
 
 /// The `global` line alone: `strtol`-like parsing, `0..=100` accepted (the message says
-/// `1 and 100` all the same), then Alcyon's own ceiling.
+/// `1 and 100` all the same).
 #[test]
 fn tune_stick_counters_value_is_checked() {
     let cases: &[(&str, Option<&str>)] = &[
@@ -39,9 +38,9 @@ fn tune_stick_counters_value_is_checked() {
         ("3.5", Some("tune.stick-counters: '3.5' is an invalid number")),
         ("9223372036854775808", Some("tune.stick-counters: the number of stick-counters must be between 1 and 100 (was -1)")),
         ("4294967295", Some("tune.stick-counters: the number of stick-counters must be between 1 and 100 (was -1)")),
-        ("5", Some("'tune.stick-counters' > 3 is not implemented in Alcyon (got 5)")),
-        ("100", Some("'tune.stick-counters' > 3 is not implemented in Alcyon (got 100)")),
-        ("007", Some("'tune.stick-counters' > 3 is not implemented in Alcyon (got 7)")),
+        ("5", None),
+        ("100", None),
+        ("007", None),
     ];
     let mut wrong = Vec::new();
     for (value, want) in cases {
@@ -218,4 +217,41 @@ fn default_ceiling_and_fetches() {
     // Sample fetches do not check the ceiling at parse time.
     assert!(load(Some("tune.stick-counters 1"), &["http-request deny if { sc1_conn_cnt gt 0 }"]).is_ok());
     assert!(load(Some("tune.stick-counters 0"), &["http-request deny if { sc2_conn_cnt gt 0 }"]).is_ok());
+}
+
+
+/// A bare `track-sc<n>` line: the `other` arm of `parse_track_rule`, which is the
+/// only way a slot past 2 reaches the stick rules.
+#[test]
+fn stick_track_sc_any_slot_parses() {
+    let cases: &[(&str, u8)] = &[
+        ("track-sc0", 0),
+        ("track-sc1", 1),
+        ("track-sc2", 2),
+        ("track-sc3", 3),
+        ("track-sc9", 9),
+        ("track-sc100", 100),
+    ];
+    for (kw, slot) in cases {
+        let rule = format!("{kw} src");
+        let cfg = load(Some("tune.stick-counters 100"), &[&rule])
+            .unwrap_or_else(|e| panic!("{kw}: {e}"));
+        let frontend = &cfg.frontends[0];
+        let found = frontend.stick_rules.iter().any(|r| match r.rule_type {
+            alcyon_config::ast::stick::StickRuleType::TrackSc(n) => n == *slot,
+            _ => false,
+        });
+        assert!(found, "{kw}: no stick rule with slot {slot} in {cfg:?}");
+    }
+}
+
+
+/// A `track-sc` keyword that is not a number is refused, like HAProxy's `unknown keyword`.
+#[test]
+fn garbage_track_sc_keyword_is_refused() {
+    for kw in ["track-sc", "track-scabc", "track-sc3x"] {
+        let rule = format!("{kw} src");
+        let err = load(Some("tune.stick-counters 100"), &[&rule]).unwrap_err();
+        assert!(err.contains(&format!("unknown keyword '{kw}'")), "{kw}: {err}");
+    }
 }

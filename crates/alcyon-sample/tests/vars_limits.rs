@@ -77,6 +77,35 @@ fn limits_refuse_what_does_not_fit_and_leave_the_old_value_as_a_bool() {
     assert_eq!(vars::var_arg_bin("proc.nothing"), None);
 
     a_text_stored_from_bytes_obeys_the_limits();
+    a_stream_and_its_connection_count_in_one_session_total();
+}
+
+/// E3-1: an HTTP/2 or HTTP/3 stream keeps its `sess.` variables in its connection's store
+/// (`vars::enter_sess`) and the others in its own; `sess-max-size` counts both, as
+/// `HAProxy`'s session counter does, whichever store the new variable goes to. Run by the test
+/// above, which owns the process-wide limits while it runs.
+fn a_stream_and_its_connection_count_in_one_session_total() {
+    // sess-max-size 200: two variables of 88 bytes fit, a third does not.
+    vars::set_limits(0, 0, 200, 0, 0, 0);
+    let (mut own, mut conn) = (VarStore::new(), VarStore::new());
+    vars::enter(&mut own);
+    vars::enter_sess(&mut conn);
+    vars::set("sess.e31a", Sample::Sint(1));
+    vars::set("txn.e31b", Sample::Sint(1));
+    vars::set("txn.e31c", Sample::Sint(1));
+    vars::set("sess.e31d", Sample::Sint(1));
+    // `proc.` counts the running stream's session, both stores: a generous limit takes it.
+    vars::set_limits(0, 100_000, 0, 0, 0, 0);
+    vars::set_proc("proc.e31", Sample::Sint(1));
+    vars::leave_sess(Some(&mut conn));
+    vars::leave(Some(&mut own));
+    vars::set_limits(0, 0, 0, 0, 0, 0);
+    assert!(conn.contains_key("sess.e31a"), "the connection's store has the stream's sess. variable");
+    assert!(!conn.contains_key("sess.e31d"), "a third variable of the session does not fit 200");
+    assert!(own.contains_key("txn.e31b") && !own.contains_key("sess.e31a"), "the stream's own store has its txn. one only");
+    assert!(!own.contains_key("txn.e31c"), "the connection's sess. variable counts against the stream's txn. one");
+    assert_eq!(vars::get_proc("proc.e31"), Some(Sample::Sint(1)));
+    vars::unset_proc_var("proc.e31");
 }
 
 /// R4: a text stored from its bytes (`VarRef::store_smp`) is counted as the text stored from a

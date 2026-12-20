@@ -27,6 +27,7 @@ pub mod version {
 }
 
 pub mod applet;
+pub mod http_hardening;
 pub mod cli_unknown;
 pub mod buf;
 pub mod buf_wait;
@@ -117,6 +118,7 @@ pub use poller::{Event, Poller};
 pub use proxy::{find_eoh, Ending, TcpSession, Timeouts, Want, Which};
 pub use raw::Io;
 pub use rule_exprs::validate_rule_exprs;
+pub use rule_exprs::cond_warnings;
 pub use xprt::{accept_tls, connect_tls, ClientXprt, ServerXprt, TlsConn};
 pub use stats::{
     format_show_info, format_show_stat, format_show_stat_as, format_show_stat_filtered, stats_csv_header, StatRow,

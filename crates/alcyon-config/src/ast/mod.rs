@@ -49,11 +49,67 @@ pub use ring::*;
 
 pub mod resolvers;
 pub use resolvers::*;
+pub mod http_hardening;
+pub use http_hardening::*;
 
 pub mod crt_store;
 pub use crt_store::*;
 pub mod mailers;
 pub use mailers::*;
+
+/// A parsed rule paired with the 1-based configuration line it was written on.
+///
+/// Using [`std::num::NonZeroU32`] eliminates the `line: 0` sentinel: a rule cannot be
+/// constructed without a line, and the outer rule parser is the only place that wraps a
+/// rule in `Located` from the directive keyword's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located<T> {
+    /// 1-based configuration line the rule was written on.
+    pub line: std::num::NonZeroU32,
+    pub rule: T,
+}
+
+impl<T> Located<T> {
+    #[must_use]
+    pub const fn new(line: std::num::NonZeroU32, rule: T) -> Self {
+        Self { line, rule }
+    }
+
+    /// Wraps `rule` with a 1-based `usize` line number, rejecting `0` or lines that
+    /// overflow `u32`.
+    ///
+    /// # Errors
+    /// Returns a [`crate::ConfigError`] when `line` is `0` or exceeds `u32::MAX`.
+    pub fn at(line: usize, rule: T) -> Result<Self, crate::ConfigError> {
+        let n = u32::try_from(line)
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .ok_or_else(|| {
+                crate::ConfigError::new(
+                    line,
+                    1,
+                    format!("rule line number {line} is out of range (must be 1..={})", u32::MAX),
+                )
+            })?;
+        Ok(Self { line: n, rule })
+    }
+}
+
+impl<T> std::ops::Deref for Located<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.rule
+    }
+}
+
+impl<T> std::ops::DerefMut for Located<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.rule
+    }
+}
 
 /// Full `HAProxy` configuration containing one or more proxy sections.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -106,6 +162,10 @@ pub struct Config {
     /// Warnings of the proxy sections' keywords (`stats show-desc` without text), printed
     /// by the caller as `HAProxy` prints them while it loads.
     pub proxy_warnings: Vec<crate::ast::global::LoadWarning>,
+    /// The `healthcheck <name>` sections, in the order written.
+    pub healthchecks: Vec<crate::ast::HealthcheckSection>,
+    /// The `http-hardening <name>` sections, in the order written.
+    pub http_hardening_profiles: Vec<crate::ast::HttpHardeningProfile>,
 }
 
 /// A `.warning` or `.notice` directive that was in force.
@@ -196,18 +256,18 @@ impl Config {
         let mut out = Vec::new();
         for (kind, i) in order {
             // (type word, name, disabled, mode, has frontend cap, has servers, timeouts, unused tcp-check rules, has a cookie capture, incomplete email-alert)
-            let (word, name, disabled, mode, fe, servers, t, unused_rules, cookie_capture, email_alert_incomplete) = match kind {
+            let (word, name, disabled, mode, fe, servers, t, unused_rules, cookie_capture, email_alert_incomplete, idle_close_on_response, http_pretend_keepalive) = match kind {
                 ProxyKind::Listen => {
                     let l = &self.listens[i];
-                    ("proxy", &l.name, l.disabled, l.mode, !l.binds.is_empty(), !l.servers.is_empty(), l.timeouts, !l.tcp_checks.is_empty() && !l.tcp_check, l.cookie_capture.is_some(), l.email_alert.is_set() && !l.email_alert.is_complete())
+                    ("proxy", &l.name, l.disabled, l.mode, !l.binds.is_empty(), !l.servers.is_empty(), l.timeouts, !l.tcp_checks.is_empty() && !l.tcp_check, l.cookie_capture.is_some(), l.email_alert.is_set() && !l.email_alert.is_complete(), l.idle_close_on_response, l.http_pretend_keepalive.unwrap_or(false))
                 }
                 ProxyKind::Frontend => {
                     let f = &self.frontends[i];
-                    ("frontend", &f.name, f.disabled, f.mode, !f.binds.is_empty(), false, f.timeouts, false, f.cookie_capture.is_some(), f.email_alert.is_set() && !f.email_alert.is_complete())
+                    ("frontend", &f.name, f.disabled, f.mode, !f.binds.is_empty(), false, f.timeouts, false, f.cookie_capture.is_some(), f.email_alert.is_set() && !f.email_alert.is_complete(), f.idle_close_on_response, f.http_pretend_keepalive.unwrap_or(false))
                 }
                 ProxyKind::Backend => {
                     let b = &self.backends[i];
-                    ("backend", &b.name, b.disabled, b.mode, false, !b.servers.is_empty(), b.timeouts, !b.tcp_checks.is_empty() && !b.tcp_check, false, b.email_alert.is_set() && !b.email_alert.is_complete())
+                    ("backend", &b.name, b.disabled, b.mode, false, !b.servers.is_empty(), b.timeouts, !b.tcp_checks.is_empty() && !b.tcp_check, false, b.email_alert.is_set() && !b.email_alert.is_complete(), None, b.http_pretend_keepalive.unwrap_or(false))
                 }
             };
             if disabled {
@@ -234,6 +294,17 @@ impl Config {
             // does (`proxy_finalize`, `src/proxy.c`): the capture is kept but warned of.
             if has_fe_cap && cookie_capture && !matches!(mode, Mode::Http) {
                 out.push(format!("'capture' statement ignored for {word} '{name}' as it requires HTTP mode."));
+            }
+            // `option idle-close-on-response` only runs the HTTP idle-close path (`proxy_finalize`,
+            // `src/proxy.c`): kept but warned of.
+            if has_fe_cap && idle_close_on_response.unwrap_or(false) && !matches!(mode, Mode::Http) {
+                out.push(format!("'option idle-close-on-response' ignored for {word} '{name}' as it requires HTTP mode."));
+            }
+            // `option http-pretend-keepalive` only rewrites the HTTP/1.1 server request, which
+            // a non-HTTP proxy never sends: it is kept but warned of (`proxy_finalize`,
+            // `src/proxy.c`).
+            if has_be_cap && http_pretend_keepalive && !matches!(mode, Mode::Http) {
+                out.push(format!("'option http-pretend-keepalive' ignored for {word} '{name}' as it requires HTTP mode."));
             }
             // An `email-alert` that is not complete (`from`, `mailers` and `to` all present)
             // is ignored and warned of (`proxy_finalize`, `src/proxy.c`).

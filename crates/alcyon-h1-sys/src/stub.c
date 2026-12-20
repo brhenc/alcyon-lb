@@ -24,6 +24,8 @@ void applet_reserve_svcctx(void) { abort(); }
 /* data symbols the http-hardening code references; never read by the h1/http parsers under test */
 char global[65536];
 char trash[64];
+/* 3.6: COUNT_IF() in h1.c reads it; 0 = counters off */
+unsigned int debug_enable_counters;
 void cebuis_ofs_next(void) { abort(); }
 void cebuis_ofs_first(void) { abort(); }
 void cebuis_ofs_insert(void) { abort(); }

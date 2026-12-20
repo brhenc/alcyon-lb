@@ -73,7 +73,13 @@ pub fn connect_opts(
     source: Option<SocketAddr>,
     cc: Option<&str>,
     tcp_ut: Option<u32>,
+    unix: Option<&str>,
 ) -> std::io::Result<(std::os::unix::io::OwnedFd, bool)> {
+    if let Some(path) = unix {
+        // A UNIX backend socket: no TCP-only options, no SOCKS4 tunnel (a UNIX target has no
+        // address to carry in a request), no `source` to bind to.
+        return crate::raw::connect_unix_opts(std::path::Path::new(path));
+    }
     let dst = match proxy {
         Some(p) => {
             if family_mismatch(p, target) {
@@ -267,7 +273,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_v4 = listener.local_addr().unwrap();
-        let err = connect_opts(v6, Some(proxy_v4), false, None, None, None, None).unwrap_err();
+        let err = connect_opts(v6, Some(proxy_v4), false, None, None, None, None, None).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(rustix::io::Errno::INVAL.raw_os_error()));
     }
 

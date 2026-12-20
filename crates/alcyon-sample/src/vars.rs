@@ -584,38 +584,14 @@ impl VarStore {
             .collect()
     }
 
-    /// Makes this store's `scope` variables those of `from` (an H2 stream starts with its
-    /// connection's `sess.` variables).
+    /// Makes this store's `scope` variables those of `from` (an H2 stream whose connection
+    /// is gone keeps a copy of its `sess.` variables; a session adopts its connection rules').
     pub fn copy_scope_from(&mut self, from: &VarStore, scope: Scope) {
         self.clear_scope(scope);
         for (i, s) in from.slots.iter().enumerate() {
             if s.scope == scope && s.val != Val::Absent {
                 let Some(()) = grow_to(&mut self.slots, i + 1) else { return };
                 self.slots[i].clone_from(s);
-            }
-        }
-    }
-
-    /// What an H2 stream `child` changed of its connection's `sess.` variables (from
-    /// `at_start`, which it was given) comes back to this, the connection's store: a variable
-    /// it removed is removed, one it set differently is set. The others stay as other
-    /// streams made them.
-    pub fn merge_sess_from(&mut self, child: &VarStore, at_start: &VarStore) {
-        let n = child.slots.len().max(at_start.slots.len());
-        for i in 0..n {
-            let c = child.slots.get(i).filter(|s| s.scope == Scope::Sess && s.val != Val::Absent);
-            let a = at_start.slots.get(i).filter(|s| s.scope == Scope::Sess && s.val != Val::Absent);
-            match (c, a) {
-                (None, Some(_)) => {
-                    if let Some(s) = self.slots.get_mut(i) {
-                        s.clear();
-                    }
-                }
-                (Some(c), a) if !a.is_some_and(|a| a.same_value(c)) => {
-                    let Some(()) = grow_to(&mut self.slots, i + 1) else { return };
-                    self.slots[i].clone_from(c);
-                }
-                _ => {}
             }
         }
     }
@@ -681,6 +657,120 @@ thread_local! {
     /// The variables of the stream running on this thread, for the fetches and converters,
     /// which get no stream. [`enter`] swaps a stream's store in for each run, [`leave`] back.
     pub static CURRENT_VARS: RefCell<VarStore> = const { RefCell::new(VarStore::empty()) };
+    /// The `sess.` variables of the stream running on this thread when they are its
+    /// connection's, not its own: an HTTP/2 or HTTP/3 stream's ([`enter_sess`]). Its streams
+    /// read and write the connection's one store, live, as `HAProxy`'s read `sess->vars`
+    /// (E3-1): what one sets, another still served sees at once. An HTTP/1 stream's session
+    /// is its own: its `sess.` variables stay in [`CURRENT_VARS`] and this is not used.
+    pub static SESS_VARS: RefCell<VarStore> = const { RefCell::new(VarStore::empty()) };
+    /// Whether [`SESS_VARS`] holds the running stream's connection's store.
+    static SESS_BOUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the running stream's `sess.` variables are in [`SESS_VARS`].
+fn sess_bound() -> bool {
+    SESS_BOUND.try_with(Cell::get).unwrap_or(false)
+}
+
+/// The thread's store that holds the running stream's variables of `scope`: [`SESS_VARS`]
+/// for `sess.` ones while it is bound, else [`CURRENT_VARS`]. Only a `sess.` name looks at
+/// the flag: an HTTP/1 stream's `txn.` variables cost what they did.
+fn store_of(scope: Scope) -> &'static std::thread::LocalKey<RefCell<VarStore>> {
+    if scope == Scope::Sess && sess_bound() {
+        &SESS_VARS
+    } else {
+        &CURRENT_VARS
+    }
+}
+
+/// [`with_current`] for the store of `scope` ([`store_of`]).
+fn with_scope<R>(scope: Scope, f: impl FnOnce(&VarStore) -> R) -> Option<R> {
+    store_of(scope).try_with(|v| v.try_borrow().ok().map(|m| f(&m))).ok().flatten()
+}
+
+/// [`with_current_mut`] for the store of `scope` ([`store_of`]).
+fn with_scope_mut<R>(scope: Scope, f: impl FnOnce(&mut VarStore) -> R) -> Option<R> {
+    store_of(scope).try_with(|v| v.try_borrow_mut().ok().map(|mut m| f(&mut m))).ok().flatten()
+}
+
+/// [`with_stream`] for the variables of `scope`: those of the stream's connection for a
+/// `sess.` one while an HTTP/2 or HTTP/3 stream runs ([`enter_sess`]).
+pub fn with_stream_scope<R>(own: &mut VarStore, scope: Scope, f: impl FnOnce(&mut VarStore) -> R) -> Option<R> {
+    if RUNNING.try_with(Cell::get).unwrap_or(false) {
+        with_scope_mut(scope, f)
+    } else {
+        Some(f(own))
+    }
+}
+
+/// The accounting sizes of the running stream's store that is not `scope`'s, while the
+/// `sess.` one is bound: the session's total counts both (`var_accounting_add`).
+fn other_sizes(scope: Scope) -> Sizes {
+    if !sess_bound() {
+        return Sizes::default();
+    }
+    let other = if scope == Scope::Sess { &CURRENT_VARS } else { &SESS_VARS };
+    other.try_with(|v| v.try_borrow().ok().map(|m| m.sizes())).ok().flatten().unwrap_or_default()
+}
+
+/// An HTTP/2 or HTTP/3 stream's run starts ([`enter`] first): `conn`, its connection's
+/// store, becomes the thread's [`SESS_VARS`] (a swap: `conn` holds the thread's empty one
+/// until [`leave_sess`]), where every `sess.` variable of the run is read and written.
+pub fn enter_sess(conn: &mut VarStore) {
+    let _ = SESS_VARS.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            std::mem::swap(&mut *c, conn);
+            conn.clear();
+        }
+    });
+    let _ = SESS_BOUND.try_with(|b| b.set(true));
+}
+
+/// The run of [`enter_sess`] ends: the connection's store goes back to `conn`, or, for a
+/// connection that is gone (`None`), is emptied. Nothing to do when none was bound.
+pub fn leave_sess(conn: Option<&mut VarStore>) {
+    if !sess_bound() {
+        return;
+    }
+    let _ = SESS_VARS.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            if let Some(conn) = conn {
+                std::mem::swap(&mut *c, conn);
+            }
+            c.clear();
+        }
+    });
+    let _ = SESS_BOUND.try_with(|b| b.set(false));
+}
+
+/// A copy of the running stream's variables, its connection's `sess.` ones included when
+/// they are bound ([`enter_sess`]): what a `do-log` line sent later prints.
+#[must_use]
+pub fn snapshot_running() -> VarStore {
+    let mut s = with_current(VarStore::snapshot).unwrap_or_default();
+    if sess_bound() {
+        let _ = SESS_VARS.try_with(|v| v.try_borrow().map(|m| s.copy_scope_from(&m, Scope::Sess)));
+    }
+    s
+}
+
+/// Sets whether the running stream's `sess.` variables are read in [`SESS_VARS`], and says
+/// whether they were: a `do-log` line sent from a [`snapshot_running`], which holds them,
+/// reads them there and not in the live store.
+#[must_use]
+pub fn set_sess_bound(bound: bool) -> bool {
+    SESS_BOUND.try_with(|b| b.replace(bound)).unwrap_or(false)
+}
+
+/// Every variable of the running stream, named: its own and, while they are bound, its
+/// connection's `sess.` ones (for `dump_all_vars`).
+#[must_use]
+pub fn running_entries() -> Vec<(String, Sample)> {
+    let mut e = with_current(VarStore::entries).unwrap_or_default();
+    if sess_bound() {
+        e.extend(with_scope(Scope::Sess, VarStore::entries).unwrap_or_default());
+    }
+    e
 }
 
 /// The `proc.` variables, shared by every thread.
@@ -755,7 +845,7 @@ pub fn set_proc(name: &str, smp: Sample) {
 
 fn set_proc_in(name: &str, v: In<'_>) {
     // The running stream's variables count in the process total too (see [`admit`]).
-    let stream = if limits_set() { with_current(|m| m.sizes().sess).unwrap_or(0) } else { 0 };
+    let stream = if limits_set() { with_current(|m| m.sizes().sess).unwrap_or(0) + other_sizes(Scope::Txn).sess } else { 0 };
     if let Ok(mut lock) = GLOBAL_PROC_VARS.write() {
         put(&mut lock, name, v, stream);
     }
@@ -774,7 +864,7 @@ pub fn get(name: &str) -> Option<Sample> {
     if is_proc(name) {
         return get_proc(name);
     }
-    with_current(|m| m.get(name)).flatten()
+    with_scope(Scope::of(name), |m| m.get(name)).flatten()
 }
 
 /// Whether the variable `name` has a value.
@@ -783,7 +873,7 @@ pub fn is_set(name: &str) -> bool {
     if is_proc(name) {
         return GLOBAL_PROC_VARS.read().is_ok_and(|m| m.contains_key(name));
     }
-    with_current(|m| m.contains_key(name)).unwrap_or(false)
+    with_scope(Scope::of(name), |m| m.contains_key(name)).unwrap_or(false)
 }
 
 /// Sets the variable `name` to `smp`, with no condition, in the running stream's store.
@@ -793,7 +883,7 @@ pub fn set(name: &str, smp: Sample) {
         return;
     }
     let procs = if limits_set() { proc_size() } else { 0 };
-    with_current_mut(|m| put(m, name, In::Owned(smp), procs));
+    with_scope_mut(Scope::of(name), |m| put(m, name, In::Owned(smp), procs));
 }
 
 /// Sets the variable `name` of the stream store `vars` (or of the process, for `proc.`),
@@ -877,7 +967,7 @@ impl VarRef {
     #[must_use]
     pub fn get(&self, own: Option<&VarStore>) -> Option<Sample> {
         match self.id {
-            Some(id) => own.and_then(|m| m.get_id(id)).or_else(|| with_current(|m| m.get_id(id)).flatten()),
+            Some(id) => own.and_then(|m| m.get_id(id)).or_else(|| with_scope(self.scope, |m| m.get_id(id)).flatten()),
             None => get(self.name()),
         }
     }
@@ -891,13 +981,13 @@ impl VarRef {
                 In::Ref(s) => *s,
             };
             // Only an integer is compared (`ifgt`/`iflt`): the stored value is not copied to look at it.
-            let (is_set, stored) = with_stream(vars, |m| (m.contains_id(id), m.int_id(id).map(Sample::Sint))).unwrap_or((false, None));
+            let (is_set, stored) = with_stream_scope(vars, self.scope, |m| (m.contains_id(id), m.int_id(id).map(Sample::Sint))).unwrap_or((false, None));
             if !conds_hold(&self.spec, is_set, is_set, stored.as_ref(), new) {
                 return;
             }
         }
         let procs = if limits_set() { proc_size() } else { 0 };
-        with_stream(vars, |m| put_id(m, id, self.scope, val, procs));
+        with_stream_scope(vars, self.scope, |m| put_id(m, id, self.scope, val, procs));
     }
 
     /// [`Self::store`] of a sample in its bytes form. An ASCII text with no condition goes
@@ -907,7 +997,7 @@ impl VarRef {
         if let (Some(id), false, Smp::Str(b)) = (self.id, self.conds, &smp) {
             if b.is_ascii() {
                 let procs = if limits_set() { proc_size() } else { 0 };
-                with_stream(vars, |m| put_ascii(m, id, self.scope, b, procs));
+                with_stream_scope(vars, self.scope, |m| put_ascii(m, id, self.scope, b, procs));
                 // An owned text is a spare string's buffer, usually: given back for the next fetch.
                 if let Smp::Str(Cow::Owned(v)) = smp {
                     if let Ok(t) = String::from_utf8(v) {
@@ -924,7 +1014,7 @@ impl VarRef {
     pub fn unset(&self, vars: &mut VarStore) {
         match self.id {
             Some(id) => {
-                with_stream(vars, |m| m.remove_id(id));
+                with_stream_scope(vars, self.scope, |m| m.remove_id(id));
             }
             None => unset_in(vars, self.name()),
         }
@@ -937,7 +1027,7 @@ pub fn unset_in(vars: &mut VarStore, name: &str) {
         unset(name);
         return;
     }
-    with_stream(vars, |m| m.remove(name));
+    with_stream_scope(vars, Scope::of(name), |m| m.remove(name));
 }
 
 /// [`VarRef::store`] by name: `spec` is `name[,<cond>...]`.
@@ -951,13 +1041,13 @@ pub fn store_by_name(vars: &mut VarStore, spec: &str, val: In<'_>) {
     let (is_set, stored) = if is_proc(name) {
         (is_set(name), get_proc(name).filter(|s| matches!(s, Sample::Sint(_))))
     } else {
-        with_stream(vars, |m| (m.contains_key(name), m.int(name).map(Sample::Sint))).unwrap_or((false, None))
+        with_stream_scope(vars, Scope::of(name), |m| (m.contains_key(name), m.int(name).map(Sample::Sint))).unwrap_or((false, None))
     };
     let exists = is_proc(name) || is_set;
     if !conds_hold(spec, exists, is_set, stored.as_ref(), new) {
         return;
     }
-    with_stream(vars, |m| set_in(m, name, val));
+    with_stream_scope(vars, Scope::of(name), |m| set_in(m, name, val));
 }
 
 // Accounting: `var_accounting_add` / `var_accounting_diff` (src/vars.c).
@@ -975,6 +1065,19 @@ pub fn set_limits(global: u32, proc_: u32, sess: u32, txn: u32, reqres: u32, che
     for (a, v) in LIMITS.iter().zip([global, proc_, sess, txn, reqres, check]) {
         a.store(v, Ordering::Relaxed);
     }
+}
+
+static SVFM_MAX: AtomicU32 = AtomicU32::new(100);
+
+/// Sets `tune.vars.from-map.max` (default 100).
+pub fn set_from_map_max(max: u32) {
+    SVFM_MAX.store(max, Ordering::Relaxed);
+}
+
+/// The `tune.vars.from-map.max` limit.
+#[must_use]
+pub fn from_map_max() -> u32 {
+    SVFM_MAX.load(Ordering::Relaxed)
 }
 
 fn limit(i: usize) -> u64 {
@@ -1028,7 +1131,9 @@ fn admit(store: &VarStore, procs: u64, id: u32, scope: Scope, new_bytes: Option<
         return Admit::Store;
     }
     let old = store.slots.get(id as usize).filter(|s| s.val != Val::Absent);
-    let z = store.sizes();
+    let mut z = store.sizes();
+    // An HTTP/2 or HTTP/3 stream's session total counts its connection's store and its own.
+    z.sess += other_sizes(scope).sess;
     let proc_total = procs + if scope == Scope::Proc { z.all } else { z.sess };
     // Whether `size - minus + add` fits every limit `scope` counts in.
     let fits = |add: u64, minus: u64| {
@@ -1064,7 +1169,7 @@ pub fn unset(name: &str) {
         }
         return;
     }
-    with_current_mut(|m| m.remove(name));
+    with_scope_mut(Scope::of(name), |m| m.remove(name));
 }
 
 /// Whether a sample is empty for `ifempty`/`ifnotempty` (`var_set`, src/vars.c): only a
@@ -1114,7 +1219,7 @@ pub fn set_cond(spec: &str, smp: Sample) -> bool {
     let stored = if is_proc(name) {
         GLOBAL_PROC_VARS.read().ok().and_then(|m| m.int(name))
     } else {
-        with_current(|m| m.int(name)).flatten()
+        with_scope(Scope::of(name), |m| m.int(name)).flatten()
     }
     .map(Sample::Sint);
     if !conds_hold(spec, is_proc(name) || set_now, set_now, stored.as_ref(), &smp) {
@@ -1188,6 +1293,72 @@ pub fn set_current_vars(vars: HashMap<String, String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E3-1: while an h2/h3 stream runs with its connection's store bound (`enter_sess`),
+    /// every `sess.` read and write goes to that store, live, and every other one to the
+    /// stream's own; unbound, everything is the stream's own, as for HTTP/1.
+    #[test]
+    fn a_bound_connection_store_holds_the_sess_variables_of_the_run() {
+        let (mut own, mut conn) = (VarStore::new(), VarStore::new());
+        conn.insert("sess.e31old", Sample::Sint(7));
+        // Not running: the stream's own store, whatever the scope.
+        assert_eq!(with_stream_scope(&mut own, Scope::Sess, |m| m.is_empty()), Some(true));
+        enter(&mut own);
+        enter_sess(&mut conn);
+        assert!(conn.is_empty(), "the connection's store is the thread's while bound");
+        assert_eq!(get("sess.e31old"), Some(Sample::Sint(7)));
+        set("sess.e31a", Sample::Str("a".into()));
+        set("txn.e31t", Sample::Sint(1));
+        let a = VarRef::resolve("sess.e31b");
+        a.store(&mut own, In::Owned(Sample::Sint(2)));
+        assert_eq!(a.get(None), Some(Sample::Sint(2)));
+        assert!(is_set("sess.e31b"));
+        assert!(set_cond("sess.e31c,ifnotexists", Sample::Sint(3)));
+        assert!(!set_cond("sess.e31c,ifnotexists", Sample::Sint(4)));
+        store_by_name(&mut own, "sess.e31d,ifnotexists", In::Owned(Sample::Sint(5)));
+        set_from_map(&mut own, "sess", [("e31m", "9")].into_iter(), "int", 10);
+        unset("sess.e31old");
+        unset_in(&mut own, "sess.e31a");
+        VarRef::resolve("sess.e31d").unset(&mut own);
+        // A `do-log` snapshot and `dump_all_vars` see both stores.
+        let snap = snapshot_running();
+        assert_eq!((snap.get("sess.e31b"), snap.get("txn.e31t")), (Some(Sample::Sint(2)), Some(Sample::Sint(1))));
+        let names: Vec<String> = running_entries().into_iter().map(|e| e.0).collect();
+        assert!(names.iter().any(|n| n == "sess.e31m") && names.iter().any(|n| n == "txn.e31t"), "{names:?}");
+        // Unbound for a while, `sess.` reads go to the stream's own store.
+        assert!(set_sess_bound(false));
+        assert_eq!(get("sess.e31b"), None);
+        assert!(!set_sess_bound(true));
+        leave_sess(Some(&mut conn));
+        leave(Some(&mut own));
+        assert_eq!(conn.get("sess.e31b"), Some(Sample::Sint(2)));
+        assert_eq!(conn.get("sess.e31c"), Some(Sample::Sint(3)));
+        assert_eq!(conn.get("sess.e31m"), Some(Sample::Sint(9)));
+        assert!(!conn.contains_key("sess.e31old") && !conn.contains_key("sess.e31a") && !conn.contains_key("sess.e31d"));
+        assert!(!conn.contains_key("txn.e31t"));
+        assert_eq!(own.get("txn.e31t"), Some(Sample::Sint(1)));
+        assert!(!own.contains_key("sess.e31b"), "no sess. variable in the stream's own store");
+        // Nothing bound: leaving changes nothing.
+        leave_sess(Some(&mut conn));
+        assert_eq!(conn.get("sess.e31b"), Some(Sample::Sint(2)));
+    }
+
+    /// A connection gone in the run (`leave_sess(None)`): its store is emptied, not kept for
+    /// the next stream of the thread.
+    #[test]
+    fn a_connection_gone_in_the_run_leaves_no_variable_behind() {
+        let (mut own, mut conn) = (VarStore::new(), VarStore::new());
+        conn.insert("sess.e31g", Sample::Sint(1));
+        enter(&mut own);
+        enter_sess(&mut conn);
+        leave_sess(None);
+        assert_eq!(get("sess.e31g"), None);
+        leave(Some(&mut own));
+        let mut next = VarStore::new();
+        enter_sess(&mut next);
+        assert!(SESS_VARS.with(|v| v.borrow().is_empty()));
+        leave_sess(Some(&mut next));
+    }
 
     #[test]
     fn a_variable_keeps_its_type_and_an_argument_casts_from_it() {
@@ -1391,5 +1562,130 @@ mod tests {
         assert!(set_in(&mut s, "txn.t363ref2", In::Ref(&Sample::Meth(HttpMethod::Other("PURGE".to_string())))));
         let z = s.sizes();
         assert_eq!(z.all, 2 * VAR_STRUCT_COST + 5);
+    }
+}
+
+
+// -------------------------------------------------------------------------------------------------
+// `set-vars-from-map`
+
+/// `HAProxy`'s `var_name_is_valid`: the part following the scope, `[A-Za-z0-9_.]`, non-empty.
+fn valid_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+/// `HAProxy`'s `read_uint64`/`read_int64` with full-string consumption: optional `-`/`+`, then
+/// decimal digits, all of them consumed.
+fn parse_int_strict(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let neg = if bytes.first() == Some(&b'-') {
+        i = 1;
+        true
+    } else if bytes.first() == Some(&b'+') {
+        i = 1;
+        false
+    } else {
+        false
+    };
+    let mut value: u64 = 0;
+    while i < bytes.len() {
+        let j = bytes[i].wrapping_sub(b'0');
+        if j > 9 {
+            return None;
+        }
+        let tmp = value.saturating_mul(10);
+        if tmp / 10 != value || u64::MAX - tmp < u64::from(j) {
+            value = u64::MAX;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            break;
+        }
+        value = tmp + u64::from(j);
+        i += 1;
+    }
+    if neg {
+        if value >= 0x8000_0000_0000_0000u64 {
+            return Some(i64::MIN);
+        }
+        return Some(-(value as i64));
+    }
+    if value > 0x7fff_ffff_ffff_ffffu64 {
+        return Some(i64::MAX);
+    }
+    Some(value as i64)
+}
+
+/// `HAProxy`'s `c_str2bool`: `true`/`false` (any case), else a strict integer that is 0 or 1.
+fn parse_bool_strict(s: &str) -> Option<bool> {
+    if s.eq_ignore_ascii_case("true") {
+        return Some(true);
+    }
+    if s.eq_ignore_ascii_case("false") {
+        return Some(false);
+    }
+    let i = parse_int_strict(s)?;
+    if i != 0 && i != 1 {
+        return None;
+    }
+    Some(i == 1)
+}
+
+/// `set-vars-from-map(<scope>,<file>[,<type>])`: stores one variable per entry, in `scope`,
+/// with the value converted as `type_` (`str` default, `int`, `bool`), up to `max` entries.
+/// Entries with an invalid variable name and entries whose value does not parse are silently
+/// skipped, as `HAProxy` does, and the count is taken before the validity check.
+pub fn set_from_map<'a>(
+    vars: &mut VarStore,
+    scope: &str,
+    entries: impl Iterator<Item = (&'a str, &'a str)>,
+    type_: &str,
+    max: u32,
+) {
+    let mut count = 0u32;
+    let mut buf = [0u8; 256];
+    for (key, val) in entries {
+        if count >= max {
+            break;
+        }
+        count += 1;
+        if !valid_var_name(key) {
+            continue;
+        }
+        let total = scope.len() + 1 + key.len();
+        let name: Cow<'_, str> = if total <= buf.len() {
+            buf[..scope.len()].copy_from_slice(scope.as_bytes());
+            buf[scope.len()] = b'.';
+            buf[scope.len() + 1..total].copy_from_slice(key.as_bytes());
+            // Scope and key are both ASCII by construction, so the bytes are valid UTF-8.
+            String::from_utf8_lossy(&buf[..total])
+        } else {
+            Cow::Owned(format!("{scope}.{key}"))
+        };
+        let Some(id) = intern(&name) else { continue };
+        let scope_enum = Scope::of(&name);
+        let procs = if limits_set() { proc_size() } else { 0 };
+        match type_ {
+            "int" => {
+                let Some(i) = parse_int_strict(val) else { continue };
+                with_stream_scope(vars, scope_enum, |m| put_id(m, id, scope_enum, In::Owned(Sample::Sint(i)), procs));
+            }
+            "bool" => {
+                let Some(b) = parse_bool_strict(val) else { continue };
+                with_stream_scope(vars, scope_enum, |m| put_id(m, id, scope_enum, In::Owned(Sample::Bool(b)), procs));
+            }
+            _ => {
+                if val.is_ascii() {
+                    with_stream_scope(vars, scope_enum, |m| put_ascii(m, id, scope_enum, val.as_bytes(), procs));
+                } else {
+                    with_stream_scope(vars, scope_enum, |m| put_id(m, id, scope_enum, In::Owned(Sample::Str(val.to_string())), procs));
+                }
+            }
+        }
     }
 }

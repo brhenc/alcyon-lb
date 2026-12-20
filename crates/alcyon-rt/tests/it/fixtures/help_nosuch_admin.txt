@@ -1,0 +1,10 @@
+The following commands are valid at this level:
+  echo <text>                             : print text to the output
+  show anon                               : display the current state of anonymized mode
+  show env [var]                          : dump environment variables known to the process
+  show fd [-!plcfbs]* [num]               : dump list of file descriptors in use or a specific one
+  user                                    : lower the level of the current CLI session to user
+  help [<command>]                        : list matching or all commands
+  prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt
+  quit                                    : disconnect
+
