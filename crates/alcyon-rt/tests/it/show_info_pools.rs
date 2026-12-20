@@ -128,3 +128,41 @@ fn show_info_pools() {
 
     drop(alcyon);
 }
+
+/// The `used` count of `pool` in a `show pools` answer.
+fn pool_used(out: &str, pool: &str) -> u64 {
+    let line = out.lines().find(|l| l.contains(&format!("- Pool {pool} ("))).unwrap_or_else(|| panic!("show pools has no {pool} pool:\n{out}"));
+    line.split(", ").nth(1).and_then(|s| s.split(" used").next()).and_then(|s| s.trim().parse().ok()).unwrap_or_else(|| panic!("no used count in {line:?}"))
+}
+
+/// T-Loop: the engine's arenas publish their counts at most every 10 ms, as the pools do, and a
+/// CLI connection's accept publishes its thread's counts at once. `show pools` on a connection
+/// opened right after two requests counts their sessions, still open (keep-alive), without
+/// waiting for the next publish.
+#[test]
+fn show_pools_counts_sessions_opened_just_before() {
+    let a = common::reserve_addr();
+    let cfg = http_cfg("  nbthread 1\n", &format!("frontend fe\n  bind {a}\n  http-request return status 200 content-type text/plain string 0123456789\n"));
+    let (alcyon, sock) = start("pools_fresh", &cfg, &[a]);
+    let before = pool_used(&cli(&sock, "show pools"), "session");
+    std::thread::sleep(Duration::from_millis(100));
+    let mut conns = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect_timeout(&a, Duration::from_secs(2)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 512];
+        while !got.ends_with(b"0123456789") {
+            let n = s.read(&mut buf).expect("read");
+            assert!(n > 0, "closed before the answer: {:?}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        }
+        conns.push(s);
+    }
+    let after = pool_used(&cli(&sock, "show pools"), "session");
+    // `used` counts the slots kept warm too (the readiness probe's): two open sessions, at least.
+    assert!(after >= 2, "show pools counted {after} sessions in use with two open ({before} before them)");
+    drop(conns);
+    drop(alcyon);
+}

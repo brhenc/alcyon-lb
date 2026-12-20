@@ -153,6 +153,9 @@ pub enum TcpReqContentAction {
     /// `set-log-level <level>|silent`: the stream's log level from the next line on, as
     /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name.
     SetLogLevel(i8),
+    /// `set-nice <n>`: the stream's task nice, clamped to -1024..=1024 at load, as
+    /// `s->task->nice`.
+    SetNice(i16),
     UseService { service: String },
     Lua { name: String },
 }
@@ -188,6 +191,9 @@ pub enum TcpResAction {
     SetMark { expr: String },
     /// Send the stream's line for the `tcp-res-cont` step.
     DoLog,
+    /// `set-nice <n>`: the stream's task nice, clamped to -1024..=1024 at load, as
+    /// `s->task->nice`.
+    SetNice(i16),
     ScIncGpc0 { sc: u8 },
     ScIncGpc1 { sc: u8 },
     ScSetGpt0 { sc: u8, expr: String },

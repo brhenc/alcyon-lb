@@ -453,6 +453,9 @@ pub struct GlobalSection {
     /// `tune.alcyon.quic-ack-frequency-max-delay`: milliseconds (1 to 16383) the peer may delay
     /// an acknowledgement; `None` is 25.
     pub quic_ack_frequency_max_delay_ms: Option<u32>,
+    /// `tune.alcyon.quic-transport quinn|fused` (Alcyon-only, Q-2/Q-6): which QUIC transport drives
+    /// frontend listeners; `None` is `Fused` (or `Quinn` when `tune.alcyon.h3-path relay`).
+    pub quic_transport: Option<QuicTransportMode>,
     /// `tune.quic.listen off`: `quic4@`/`quic6@` binds get no UDP socket. T525.
     pub quic_listen: Option<bool>,
     /// `alcyon.debug.panic <request|response> <path-prefix>`: a test-only fault (T447), accepted
@@ -546,6 +549,21 @@ pub struct GlobalSection {
     /// session arenas to what `maxconn` implies at start, and keep the buffer pool there. Needs
     /// an explicit `maxconn` or `-m` (checked at load). Off when unset.
     pub memory_prealloc: Option<bool>,
+    /// `busy-polling`: busy-poll the event loop. Alcyon has no such knob, so the keyword is
+    /// accepted with a warning and this value is never read.
+    pub busy_polling: Option<bool>,
+    /// `tune.maxpollevents <n>`: the most events a poll call returns. Alcyon has no such knob,
+    /// so the keyword is accepted with a warning and this value is never read.
+    pub maxpollevents: Option<i64>,
+    /// `tune.events.max-events-at-once <n>`: the most events processed at once (1..=10000).
+    /// Alcyon has no such knob, so the keyword is accepted with a warning and this value is never read.
+    pub max_events_at_once: Option<i64>,
+    /// `tune.recv_enough <n>`: the read threshold (a short read is below it). Alcyon has no such
+    /// knob, so the keyword is accepted with a warning and this value is never read.
+    pub recv_enough: Option<usize>,
+    /// `tune.idletimer <ms>`: the idle-detection timer (0 disables it). Alcyon has no such knob,
+    /// so the keyword is accepted with a warning and this value is never read.
+    pub idletimer: Option<u16>,
     /// `tune.alcyon.crypto-provider ring|ring-alcyon` (Alcyon-only, T460): the rustls crypto provider
     /// of every TCP TLS configuration. Vanilla ring when unset.
     pub crypto_provider: Option<TlsCryptoProvider>,
@@ -555,6 +573,9 @@ pub struct GlobalSection {
     pub bufsize_small: Option<usize>,
     /// Large buffer size in bytes (`tune.bufsize.large`).
     pub bufsize_large: Option<usize>,
+    /// The largest payload a CLI command may carry in its dedicated area
+    /// (`tune.cli.max-payload-size`, default 128 kB).
+    pub cli_max_payload_size: Option<usize>,
     /// `tune.rcvbuf.client`: the `SO_RCVBUF` of each accepted client connection (0 = unset).
     pub rcvbuf_client: Option<usize>,
     /// `tune.sndbuf.client`: the `SO_SNDBUF` of each accepted client connection (0 = unset).
@@ -578,6 +599,9 @@ pub struct GlobalSection {
     pub h2_max_total_streams: Option<usize>,
     /// Glitches threshold before graceful GOAWAY and hard close (`tune.h2.fe.glitches-threshold`). Default: 0 (disabled).
     pub h2_glitches_threshold: Option<usize>,
+    /// `tune.h2.fe.max-rst-at-once`: the number of RST_STREAM frames the demux handles in one
+    /// pass before yielding (`atoi`, stored as `u32`; 0 is no limit). Default: 0 (no limit).
+    pub h2_max_rst_at_once: Option<u32>,
     /// `tune.h2.header-table-size`: the HPACK dynamic table size (4096..=65536). Default: 4096.
     pub h2_header_table_size: Option<u32>,
     /// `tune.h2.initial-window-size`: the common initial window size (default: 16384).
@@ -600,6 +624,9 @@ pub struct GlobalSection {
     pub h1_be_glitches_threshold: Option<u16>,
     /// Global maximum connection limit.
     pub maxconn: Option<u32>,
+    /// `maxsslconn <n>`: the cap on concurrent TLS connections (front + back), `0` (or
+    /// unset) = unlimited.
+    pub maxsslconn: Option<u32>,
     /// `maxconnrate`: the per-process connection rate ceiling per second (`global.cps_lim`).
     /// `HAProxy` accepts any integer (no range check) and keeps the 32-bit truncated value
     /// in its `int`; a negative one reads huge through the unsigned `freq` of
@@ -677,6 +704,10 @@ pub struct GlobalSection {
     pub ssl_default_bind_versions: TlsRange,
     /// The version bounds `ssl-default-server-options` sets, for `server` lines.
     pub ssl_default_server_versions: TlsRange,
+    /// `ssl-default-server-curves`: the curves a `server` line that names none gets, as
+    /// canonical IANA names, in the order the list gave them. `None` when the global section
+    /// did not set it.
+    pub ssl_default_server_curves: Option<Vec<&'static str>>,
     /// `ssl-default-bind-options no-tls-tickets`: binds that name neither `tls-tickets` nor
     /// `no-tls-tickets` issue no TLS 1.2 session tickets (RFC 5077); session-ID resumption
     /// still works.
@@ -688,6 +719,11 @@ pub struct GlobalSection {
     /// `tune.ssl.hard-maxrecord` (`global_ssl.hard_max_record`): the maximum number of bytes of
     /// plaintext in a TLS record that is never exceeded; 0 means no limit.
     pub tune_ssl_hard_maxrecord: usize,
+    /// `tune.ssl.keyupdate-rate-limit` (`global_ssl.keyupdate_rate_limit`): the number of TLS 1.3
+    /// KeyUpdate messages a connection may send per second; 0 disables the limit. Default 100.
+    /// Alcyon's TLS layer (rustls) exposes no KeyUpdate event, so the value is accepted and
+    /// carried but not enforced; a load warning says so.
+    pub tune_ssl_keyupdate_rate_limit: usize,
     /// Syslog targets declared here. Proxy sections inherit these with `log global`,
     /// which is how the canonical `HAProxy` configuration declares logging.
     pub logs: Vec<LogConfig>,
@@ -777,6 +813,32 @@ pub enum WarnStyle {
     Bare,
     /// As `Bare`, printed as a `[NOTICE]` (`could not resolve address 'x', disabling server.`).
     Notice,
+    /// `config : parsing [file:line] : 'text'.` -- the HTTP-rule warning frame: `HAProxy`
+    /// wraps the message in single quotes with a trailing period for `http-request`,
+    /// `http-response` and `http-after-response` rules (`http_rules.c`'s `warnif_cond_conflicts`).
+    SpacedQuote,
+}
+
+/// The QUIC transport driving frontend listeners (`tune.alcyon.quic-transport`, Q-2/Q-6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum QuicTransportMode {
+    /// `quinn-proto` fallback transport.
+    Quinn,
+    /// Alcyon's own fused QUIC transport (`alcyon_quic::fused::FusedEndpoint`, default since Q-6).
+    #[default]
+    Fused,
+}
+
+impl QuicTransportMode {
+    /// The transport a configuration name means.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "quinn" => Some(Self::Quinn),
+            "fused" => Some(Self::Fused),
+            _ => None,
+        }
+    }
 }
 
 /// The rustls crypto provider TLS over TCP runs on (`tune.alcyon.crypto-provider`, T460).
@@ -885,10 +947,17 @@ impl Default for GlobalSection {
             buffers_limit: Default::default(),
             buffers_reserve: Default::default(),
             memory_prealloc: Default::default(),
+            quic_transport: Default::default(),
+            busy_polling: Default::default(),
+            maxpollevents: Default::default(),
+            max_events_at_once: Default::default(),
+            recv_enough: Default::default(),
+            idletimer: Default::default(),
             crypto_provider: Default::default(),
             bufsize: Default::default(),
             bufsize_small: Default::default(),
             bufsize_large: Default::default(),
+            cli_max_payload_size: Default::default(),
             rcvbuf_client: Default::default(),
             sndbuf_client: Default::default(),
             notsent_lowat_client: Default::default(),
@@ -900,6 +969,7 @@ impl Default for GlobalSection {
             h2_fe_rxbuf: Default::default(),
             h2_max_total_streams: Default::default(),
             h2_glitches_threshold: Default::default(),
+            h2_max_rst_at_once: Default::default(),
             h2_header_table_size: Default::default(),
             h2_initial_window_size: Default::default(),
             h2_fe_initial_window_size: Default::default(),
@@ -908,6 +978,7 @@ impl Default for GlobalSection {
             h1_fe_glitches_threshold: Default::default(),
             h1_be_glitches_threshold: Default::default(),
             maxconn: Default::default(),
+            maxsslconn: Default::default(),
             maxconnrate: Default::default(),
             maxsessrate: Default::default(),
             maxsslrate: Default::default(),
@@ -937,9 +1008,11 @@ impl Default for GlobalSection {
             alcyon_ja4_compat_configured: Default::default(),
             ssl_default_bind_versions: Default::default(),
             ssl_default_server_versions: Default::default(),
+            ssl_default_server_curves: Default::default(),
             no_tls_tickets: Default::default(),
             tune_ssl_maxrecord: Default::default(),
             tune_ssl_hard_maxrecord: Default::default(),
+            tune_ssl_keyupdate_rate_limit: 100,
             logs: Default::default(),
             set_vars: Default::default(),
             crt_base: Default::default(),

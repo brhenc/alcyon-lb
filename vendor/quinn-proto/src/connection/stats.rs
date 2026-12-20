@@ -58,6 +58,7 @@ pub struct FrameStats {
 }
 
 impl FrameStats {
+    #[inline]
     pub(crate) fn record(&mut self, frame: &Frame) {
         match frame {
             Frame::Padding => {}

@@ -877,6 +877,7 @@ mod tests {
             "jwt_header_query: alcyon Str->Any, haproxy Bin->Any",
             "jwt_payload_query: alcyon Str->Any, haproxy Bin->Any",
             "jwt_verify: alcyon Str->Sint, haproxy Bin->Sint",
+            "jwt_verify_secret: alcyon Str->Sint, haproxy Bin->Sint",
             "length: alcyon Any->Sint, haproxy Str->Sint",
             "mqtt_field_value: alcyon Bin->Any, haproxy Bin->Str",
             "protobuf: alcyon Bin->Any, haproxy Bin->Bin",

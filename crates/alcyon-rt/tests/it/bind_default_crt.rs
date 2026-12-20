@@ -12,7 +12,8 @@
 //! * V2: same config, client SNI `other.example` -> body `fallback.example`
 //! * V3: same config, no SNI -> body `fallback.example`
 //! * V4: reversed order `bind ... ssl crt <alpha.pem> default-crt <fallback.pem>`, client SNI
-//!   `other.example` -> body `alpha.example` (first loaded cert stays the fallback)
+//!   `other.example` -> body `alpha.example` (both certs are ECDSA; the tie is broken by
+//!   insertion order, so the first `crt` wins)
 //! * L1: `bind ... ssl default-crt <fallback.pem> crt <alpha.pem>` -> `-c -f` rc=0
 //! * L2: `bind ... ssl default-crt` (missing filename) -> `-c -f` rc=1
 //!
@@ -206,7 +207,9 @@ fn v4_reversed_order_first_crt_stays_default() {
     let _alcyon = start(&format!("{addr} ssl crt {alpha} default-crt {fallback}"));
     let resp = get(addr, Some("other.example"));
     assert!(resp.starts_with("HTTP/1.1 200"), "must serve, got {resp:?}");
-    assert_eq!(body_of(&resp), "alpha.example", "first loaded cert must remain the fallback");
+    // Both certificates are ECDSA: the tie is broken by insertion order, so the first
+    // `crt` wins (the oracle serves alpha.example here).
+    assert_eq!(body_of(&resp), "alpha.example", "first-loaded certificate must win the tie");
 }
 
 #[test]

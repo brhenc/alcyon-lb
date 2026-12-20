@@ -12,7 +12,8 @@
 //!   health counter 0; `up` makes it 2 (running) and the counter `rise + fall - 1` (4 here);
 //! * a server that tracks another answers `cannot change health on a tracking server.`, and
 //!   follows the one it tracks when that one changes;
-//! * `stopping` (`NOLB`) is accepted by HAProxy; Alcyon has no such state and refuses it.
+//! * `health stopping` (`NOLB`) is accepted by HAProxy; it keeps the counter and makes the
+//!   operational state 3 (`NOLB`), and a tracker follows it.
 
 use crate::common;
 
@@ -136,9 +137,9 @@ fn a_tracking_server_refuses_it_and_follows_its_target() {
 }
 
 #[test]
-fn stopping_is_refused_not_ignored() {
+fn stopping_takes_a_server_out_of_the_pool() {
     let alcyon = start();
     let out = cli(&alcyon, "set server b/s2 health stopping");
-    assert!(out.contains("not supported"), "{out}");
-    assert_eq!(state(&alcyon, "s2").0, "2");
+    assert_eq!(out, "\n", "{out}");
+    assert_eq!(state(&alcyon, "s2").0, "3");
 }
