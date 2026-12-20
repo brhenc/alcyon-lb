@@ -598,6 +598,11 @@ fn tcp_content(a: &TcpReqContentAction) -> Exprs<'_> {
         TcpReqContentAction::SetBcMark { expr } => vec![("set-bc-mark".into(), expr, true)],
         TcpReqContentAction::SetTos { expr } => vec![("set-fc-tos".into(), expr, true)],
         TcpReqContentAction::SetMark { expr } => vec![("set-fc-mark".into(), expr, true)],
+        TcpReqContentAction::SetPriorityClass { expr } => vec![("set-priority-class".into(), expr, false)],
+        TcpReqContentAction::SetPriorityOffset { expr } => vec![("set-priority-offset".into(), expr, false)],
+        TcpReqContentAction::SetRetries { value: alcyon_config::RetriesValue::Expr(expr) } => {
+            vec![("set-retries".into(), expr, false)]
+        }
         _ => Vec::new(),
     }
 }

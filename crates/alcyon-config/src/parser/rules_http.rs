@@ -476,7 +476,7 @@ fn parse_headers_bin(
 
 /// `strtol(s, &end, 0)` with `*end == '\0'`: decimal, `0x` hex or leading-`0` octal, with
 /// an optional sign; `None` if anything is left over.
-fn strtol0(s: &str) -> Option<i64> {
+pub(crate) fn strtol0(s: &str) -> Option<i64> {
     let (neg, digits) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
         Some(b'+') => (false, &s[1..]),

@@ -156,6 +156,20 @@ pub enum TcpReqContentAction {
     /// `set-nice <n>`: the stream's task nice, clamped to -1024..=1024 at load, as
     /// `s->task->nice`.
     SetNice(i16),
+    /// `set-priority-class <expr>`: the stream's queue class, clamped to +-2047, as
+    /// [`HttpReqAction::SetPriorityClass`].
+    SetPriorityClass {
+        expr: String,
+    },
+    /// `set-priority-offset <expr>`: the stream's queue offset, clamped to +-524287, as
+    /// [`HttpReqAction::SetPriorityOffset`].
+    SetPriorityOffset {
+        expr: String,
+    },
+    /// Replaces the stream's retry budget, as [`HttpReqAction::SetRetries`].
+    SetRetries {
+        value: RetriesValue,
+    },
     UseService { service: String },
     Lua { name: String },
 }

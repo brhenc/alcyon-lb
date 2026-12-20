@@ -683,6 +683,7 @@ mod tcp_raw_fetches;
 mod fetch_distcc;
 mod tcp_request_reject;
 mod tcp_request_rules;
+mod tcp_req_sched;
 mod tcp_request_tracking;
 mod tcp_set_nice;
 mod tcp_check_expect_status_code;

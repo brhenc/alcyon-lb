@@ -752,6 +752,46 @@ fn parse_tcp_req_content_at(
                 let (nice, cond) = super::rules_http::parse_set_nice_arg(side, tokens, act_tok, true)?;
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::SetNice(nice), cond });
             }
+            "set-priority-class" | "set-priority-offset" => {
+                // `tcp_action_set_priority` (src/tcp_act.c): one fetch, then the condition.
+                // A missing fetch is refused here; an unknown one is refused when the
+                // expression is compiled, as for the other TCP actions.
+                let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+                if expr.is_empty() {
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "missing fetch method"));
+                }
+                let action = if act_str == "set-priority-class" {
+                    TcpReqContentAction::SetPriorityClass { expr }
+                } else {
+                    TcpReqContentAction::SetPriorityOffset { expr }
+                };
+                return Ok(TcpReqContentRule { action, cond });
+            }
+            "set-retries" => {
+                // `stream_parse_set_retries` (src/stream.c): an integer as `strtol(.., 0)`
+                // reads it, in 0..=100, else an expression. The section checks are where
+                // the section is known: `parse_frontend_section`, `parse_defaults_section`.
+                let Some(arg) = tokens.get(3).filter(|t| !matches!(t.text.as_str(), "" | "if" | "unless")) else {
+                    return Err(ConfigError::new(
+                        act_tok.line,
+                        act_tok.col,
+                        "expects exactly 1 argument (an expression or an integer between 1 and 100)",
+                    ));
+                };
+                let value = match strtol0(&arg.text) {
+                    Some(n) if (0..=100).contains(&n) => RetriesValue::Fixed(u16::try_from(n).unwrap_or(0)),
+                    Some(_) => {
+                        return Err(ConfigError::new(
+                            arg.line,
+                            arg.col,
+                            "expects an expression or an integer between 1 and 100",
+                        ))
+                    }
+                    None => RetriesValue::Expr(arg.text.clone()),
+                };
+                let (_, cond) = parse_rule_condition(tokens, 4)?;
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetRetries { value }, cond });
+            }
             other => {
                 return Err(ConfigError::new(
                     act_tok.line,

@@ -12054,6 +12054,43 @@ fn eval_tcp_req_content_rules(
                     crate::stream::store_bc_mark(&mut sess.core.strm.bc_opts, mark);
                 }
             }
+            alcyon_config::TcpReqContentAction::SetPriorityClass { .. } | alcyon_config::TcpReqContentAction::SetPriorityOffset { .. } => {
+                // `tcp_action_set_priority` (src/tcp_act.c), as the HTTP twin: the sample
+                // as an integer, clamped; a sample that cannot be fetched changes nothing.
+                // The queue reads `strm.log.prio_class` / `prio_offset`.
+                let value = rc.expr.as_ref()
+                    .and_then(|e| e.eval_sample(registry, &ctx.as_ctx()))
+                    .map(|smp| sample_as_sint(&smp));
+                if let Some(v) = value {
+                    if matches!(rule.action, alcyon_config::TcpReqContentAction::SetPriorityClass { .. }) {
+                        sess.core.strm.log.prio_class = v.clamp(-2047, 2047) as i32;
+                    } else {
+                        sess.core.strm.log.prio_offset = v.clamp(-524_287, 524_287) as i32;
+                    }
+                }
+            }
+            alcyon_config::TcpReqContentAction::SetRetries { value } => {
+                // `stream_action_set_retries` (src/stream.c), as the HTTP twin: an
+                // expression's value is used only in 0..=100. Field writes, not
+                // `sess.set_retries`: `ctx` borrows fields of `sess` while this runs.
+                let n: Option<u16> = match value {
+                    alcyon_config::RetriesValue::Fixed(n) => Some(*n),
+                    alcyon_config::RetriesValue::Expr(_) => {
+                        let n = rc.expr.as_ref()
+                            .and_then(|e| e.eval_sample(registry, &ctx.as_ctx()))
+                            .and_then(|smp| alcyon_sample::cast::cast(smp, alcyon_sample::SampleType::Sint));
+                        match n {
+                            Some(alcyon_sample::Sample::Sint(n @ 0..=100)) => u16::try_from(n).ok(),
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(n) = n {
+                    sess.core.conn_retries = n;
+                    sess.core.max_retries = n;
+                    sess.core.flags.clear(sess_flags::REDISPATCHED);
+                }
+            }
             _ => {}
         }
     }
