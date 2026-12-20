@@ -504,6 +504,10 @@ pub struct PhaseCtx<'a> {
     /// The backend server's leaf certificate DER (`ssl_s_*`), read from the transport's own
     /// rustls state; `None` for plaintext or a peer that presented no certificate.
     pub ssl_s_leaf: Option<&'a [u8]>,
+    /// The DER of every certificate in the chain the backend server presented, in the order it
+    /// was sent (`ssl_s_chain_der`). `None` for a plaintext connection or a peer that sent no
+    /// certificate.
+    pub ssl_s_chain: Option<&'a [u8]>,
     /// T569: the QUIC connection's acknowledgement counts, on an HTTP/3 stream; `None`
     /// elsewhere, and the `alcyon_fc_quic_ack_*` fetches then give no sample.
     pub quic_acks: Option<QuicAckFacts>,
@@ -609,6 +613,7 @@ impl PhaseCtx<'_> {
         ssl_fc_crt_name: None,
         ssl_bc: None,
         ssl_s_leaf: None,
+        ssl_s_chain: None,
         quic_acks: None,
         proxies: None,
         stick: None,
@@ -4741,6 +4746,11 @@ impl Registry {
             name: "ssl_s_der",
             out_type: SampleType::Bin,
             func: |ctx, _args| server_cert(ctx).map(|(der, _)| Sample::Bin(der.to_vec())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_chain_der",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| ctx.ssl_s_chain.map(|der| Sample::Bin(der.to_vec())),
         });
         self.register_fetch(FetchDesc {
             name: "ssl_s_sha1",

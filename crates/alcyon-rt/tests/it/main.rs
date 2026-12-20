@@ -713,6 +713,7 @@ mod ssl_c_san;
 mod ssl_c_leaf;
 mod ssl_f_fetches;
 mod ssl_s_leaf;
+mod ssl_s_chain_der;
 mod ssl_c_dn;
 mod zero_on_free;
 mod memory_prealloc;
