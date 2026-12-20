@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 //! `help` and `help <words>` on the stats socket: the oracle's output, byte for byte
-//! (T281). Every expected text below was measured on HAProxy 3.5-dev11 (see the fixtures
+//! (T281). Every expected text below was measured on HAProxy 3.6-dev1 (see the fixtures
 //! next to this test). Run against HAProxy itself with `T281_ORACLE=<path>`.
+//! 3.6 help lines: `kill <target>` (new command), `show events [-0hnrswu]*` (new `u` flag),
+//! `wait {-h|[-u] <delay_ms>}` (uninterruptible mode).
 
 use crate::common;
 
