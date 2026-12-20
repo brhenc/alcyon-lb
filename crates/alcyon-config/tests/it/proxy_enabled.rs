@@ -77,3 +77,31 @@ fn enabled_then_disabled_in_same_section_is_disabled() {
     let c = parse_str(&cfg("", "  enabled\n  disabled\n", "")).expect("parses");
     assert!(c.frontends[0].disabled);
 }
+
+fn refused_message(cfg: &str) -> String {
+    parse_str(cfg).expect_err("refused").message
+}
+
+#[test]
+fn disabled_with_trailing_argument_is_refused() {
+    let msg = refused_message(&cfg("  disabled foo\n", "", ""));
+    assert_eq!(msg, "'disabled' cannot handle unexpected argument 'foo'.");
+    let msg = refused_message(&cfg("", "  disabled foo\n", ""));
+    assert_eq!(msg, "'disabled' cannot handle unexpected argument 'foo'.");
+    let msg = refused_message(&cfg("", "", "  disabled foo\n"));
+    assert_eq!(msg, "'disabled' cannot handle unexpected argument 'foo'.");
+    let msg = refused_message("defaults\n  mode http\nlisten li\n  bind 127.0.0.1:18763\n  disabled foo\n  server s1 127.0.0.1:18762\n");
+    assert_eq!(msg, "'disabled' cannot handle unexpected argument 'foo'.");
+}
+
+#[test]
+fn enabled_with_trailing_argument_is_refused() {
+    let msg = refused_message(&cfg("  enabled foo\n", "", ""));
+    assert_eq!(msg, "'enabled' cannot handle unexpected argument 'foo'.");
+    let msg = refused_message(&cfg("", "  enabled foo\n", ""));
+    assert_eq!(msg, "'enabled' cannot handle unexpected argument 'foo'.");
+    let msg = refused_message(&cfg("", "", "  enabled foo\n"));
+    assert_eq!(msg, "'enabled' cannot handle unexpected argument 'foo'.");
+    let msg = refused_message("defaults\n  mode http\nlisten li\n  bind 127.0.0.1:18763\n  enabled foo\n  server s1 127.0.0.1:18762\n");
+    assert_eq!(msg, "'enabled' cannot handle unexpected argument 'foo'.");
+}

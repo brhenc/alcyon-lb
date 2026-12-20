@@ -552,10 +552,16 @@ pub(crate) fn parse_listen_directive(
             Ok(())
         }
         "disabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'disabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             proxy.disabled = true;
             Ok(())
         }
         "enabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'enabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             proxy.disabled = false;
             Ok(())
         }
@@ -882,10 +888,16 @@ pub(crate) fn parse_frontend_directive(
         "id" => parse_proxy_id(&mut fe.id, tokens, kw),
         "guid" => parse_proxy_guid(&mut fe.guid, tokens, kw),
         "disabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'disabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             fe.disabled = true;
             Ok(())
         }
         "enabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'enabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             fe.disabled = false;
             Ok(())
         }
@@ -1040,10 +1052,16 @@ pub(crate) fn parse_backend_directive(
         "id" => parse_proxy_id(&mut be.id, tokens, kw),
         "guid" => parse_proxy_guid(&mut be.guid, tokens, kw),
         "disabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'disabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             be.disabled = true;
             Ok(())
         }
         "enabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'enabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             be.disabled = false;
             Ok(())
         }
