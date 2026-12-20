@@ -372,3 +372,19 @@ fn a_malformed_spki_is_minus_five() {
     let path = path.to_str().unwrap().to_string();
     assert_eq!(eval_token_with_alg(TOKEN_ES384, &path, "ES384"), Some(Sample::Sint(-5)));
 }
+
+// Review (C0350): the order of the checks, measured 2026-12-20 on 3.5-dev11 and 3.5-dev14
+// with a variable algorithm: an unknown name (-1) and "none" (-2) are answered before the
+// token is parsed, a malformed token (-3) before an HMAC name is refused (-2).
+#[test]
+fn var_alg_order_against_a_malformed_token() {
+    for (alg, want) in [("XX999", -1), ("none", -2), ("HS256", -3), ("ES256", -3)] {
+        let mut vars = HashMap::new();
+        vars.insert("txn.jwt_alg".to_string(), alg.to_string());
+        assert_eq!(
+            eval_with_vars("abc", "txn.jwt_alg", &cert_path_str(), vars),
+            Some(Sample::Sint(want)),
+            "alg {alg}"
+        );
+    }
+}

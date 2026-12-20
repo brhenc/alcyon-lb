@@ -9937,21 +9937,21 @@ fn jwt_verify_cert_eval(smp: Sample, args: &[String], state: &JwtCertState) -> O
         (!v.is_empty()).then_some(v)
     };
     let alg = resolve(args.first()?)?;
+    // A variable that names an algorithm the oracle refuses: an unknown name (-1) and "none"
+    // (-2) are answered before the token is parsed, an HMAC name (-2) only after it, so a
+    // malformed token with an HMAC name is -3 (measured on 3.5-dev11 and dev14, review).
     let alg = match JwtAlg::from_name(&alg) {
-        Some(a) => a,
-        None => {
-            // A variable that names an algorithm the oracle refuses, or that cannot be
-            // resolved: the same codes as jwt_verify.
-            return Some(Sample::Sint(match alg.as_str() {
-                "none" => -2,
-                "HS256" | "HS384" | "HS512" => -2,
-                _ => -1,
-            }));
-        }
+        Some(a) => Some(a),
+        None if alg == "none" => return Some(Sample::Sint(-2)),
+        None if matches!(alg.as_str(), "HS256" | "HS384" | "HS512") => None,
+        None => return Some(Sample::Sint(-1)),
     };
     let mut parts = token.split('.');
     let (Some(jose), Some(claims), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return Some(Sample::Sint(-3));
+    };
+    let Some(alg) = alg else {
+        return Some(Sample::Sint(-2));
     };
     // HAProxy's base64url table maps '=' to the same value as '_', and nothing else is skipped.
     let sig = sig.replace('=', "_");
@@ -9986,7 +9986,6 @@ fn jwt_verify_cert_eval(smp: Sample, args: &[String], state: &JwtCertState) -> O
 }
 
 /// The digest and block size `hmac` computes for an `OpenSSL` message digest name
-
 /// (`EVP_get_digestbyname`: case-insensitive, with the `SHA-256` and `SHA2-256` aliases).
 fn hmac_digest(alg: &str) -> Option<(fn(&[u8]) -> Vec<u8>, usize)> {
     Some(match alg.to_ascii_lowercase().as_str() {
