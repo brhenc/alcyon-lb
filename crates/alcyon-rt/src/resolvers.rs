@@ -761,13 +761,16 @@ impl Section {
                     sock.connect(ns.addr)?;
                     sock.set_nonblocking(true)?;
                     let fd = sock.as_raw_fd();
-                    fdtab.insert(fd, crate::fdtab::FdState::Resolver { section: idx }, crate::fdtab::Interest::READ);
+                    // Registered in the fd table only once the poller has it: a failed
+                    // `add` drops (closes) the socket, and an implicit section carries on,
+                    // so an entry made first would name a closed fd number.
                     poller.add(std::os::fd::AsFd::as_fd(&sock), u64::try_from(fd).unwrap_or(0), true, false)?;
+                    fdtab.insert(fd, crate::fdtab::FdState::Resolver { section: idx }, crate::fdtab::Interest::READ);
                     Ok::<_, io::Error>(sock)
                 })();
                 match built {
                     Ok(sock) => Some(sock),
-                    Err(e) if cfg.implicit => None,
+                    Err(_) if cfg.implicit => None,
                     Err(e) => return Err(e),
                 }
             };
