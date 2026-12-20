@@ -935,6 +935,10 @@ pub struct SslFacts<'a> {
     /// The DER of the certificate the client presented (`cert-cn` PROXY v2 sub-TLV, derived
     /// zero-copy); `None` when the client sent no certificate.
     pub client_cert: Option<&'a [u8]>,
+    /// The DER of every certificate the client sent after the leaf, in the order it sent
+    /// them (`ssl_c_chain_der`); `None` when the client sent no certificate or sent only the
+    /// leaf.
+    pub client_chain: Option<&'a [u8]>,
     /// The DER of the subject DN of the root CA the client certificate chain verified to
     /// (`ssl_c_r_dn`); `None` when no client certificate was verified.
     pub client_root_dn: Option<&'a [u8]>,
@@ -964,6 +968,7 @@ impl SslFacts<'_> {
         alpn: None,
         has_crt: false,
         client_cert: None,
+        client_chain: None,
         client_root_dn: None,
         c_verify: 0,
         c_err: 0,
@@ -1175,7 +1180,13 @@ pub struct CtxConvDesc {
 /// missing. They are not registered, and the configuration is refused where they appear
 /// (`alcyon-rt`'s load-time checks), rather than evaluated to a constant: each of these used
 /// to load and return 0 or 1, which an ACL then compared as if it were the state.
-pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[];
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
+    // `ssl_c_ca_err_depth`: HAProxy reads the depth at which the client certificate's CA
+    // verification failed from `X509_STORE_CTX_get_error_depth`, which is not recorded by
+    // Alcyon's verifier (`ClientVerifyCodes` carries the `X509_V_ERR` codes only). Refusing
+    // at load rather than reporting a depth the verifier never computed.
+    ("ssl_c_ca_err_depth", "the verifier does not record the depth at which the CA verification failed"),
+];
 
 /// Why `name` -- a fetch or a converter -- is in [`NOT_IMPLEMENTED`].
 #[must_use]
@@ -4651,6 +4662,14 @@ impl Registry {
             name: "ssl_c_sha1",
             out_type: SampleType::Bin,
             func: |ctx, _args| client_cert(ctx).map(|(der, _)| Sample::Bin(sha1_digest(der).to_vec())),
+        });
+        // `ssl_c_chain_der`: every certificate the client sent after the leaf, in the order it
+        // sent them (`SSL_get_peer_cert_chain`, leaf excluded). No sample when the client sent
+        // no certificate or only the leaf.
+        self.register_fetch(FetchDesc {
+            name: "ssl_c_chain_der",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| ctx.ssl_fc().client_chain.map(|chain| Sample::Bin(chain.to_vec())),
         });
         self.register_fetch(FetchDesc {
             name: "ssl_c_serial",

@@ -618,6 +618,16 @@ impl TlsCtx {
         if let Some(identity) = outputs.peer_identity() {
             if let rustls24::crypto::Identity::X509(x) = identity.identity() {
                 info.client_cert = Some(x.end_entity.as_ref().to_vec());
+                // `ssl_c_chain_der`: every certificate the client sent after the leaf, in the
+                // order it sent them (the DER of the whole chain, leaf excluded).
+                if !x.intermediates.is_empty() {
+                    let total: usize = x.intermediates.iter().map(|c| c.as_ref().len()).sum();
+                    let mut chain = Vec::with_capacity(total);
+                    for c in &x.intermediates {
+                        chain.extend_from_slice(c.as_ref());
+                    }
+                    info.client_chain = Some(chain);
+                }
             }
         }
         if info.peer_verify == VerifyResult::NotRequested {

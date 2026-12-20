@@ -24,6 +24,10 @@ pub struct RustlsTlsInfo {
     /// The DER of the certificate the client presented (its CN feeds the `cert-cn` PROXY v2
     /// sub-TLV). `None` when the client sent no certificate.
     pub client_cert: Option<Vec<u8>>,
+    /// The DER of every certificate the client sent after the leaf, in the order it sent
+    /// them (`ssl_c_chain_der`). `None` when the client sent no certificate or sent only the
+    /// leaf.
+    pub client_chain: Option<Vec<u8>>,
     /// The negotiated key-exchange group name, OpenSSL/IANA style (`ssl_bc_curve`).
     pub curve: Option<&'static str>,
     /// The negotiated cipher's symmetric key size in bits (`ssl_bc_use_keysize`,
@@ -77,6 +81,7 @@ impl Default for RustlsTlsInfo {
             peer_not_after: None,
             peer_has_cert: false,
             client_cert: None,
+            client_chain: None,
             curve: None,
             keysize: None,
             client_root_dn: None,
