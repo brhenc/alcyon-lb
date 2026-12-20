@@ -225,6 +225,8 @@ pub enum HttpReqAction {
         var_name: String,
         expr: String,
     },
+    /// `do-ocsp-request status-var <var> [reason-var <var>]` (C0385, `ocsp_action_do_ocsp_request`).
+    DoOcspRequest(crate::ast::DoOcspRequest),
     /// `do-resolve(<var>,<resolvers>[,ipv4|ipv6]) <expr>` (T489, `resolv_action_do_resolve`).
     DoResolve(crate::ast::DoResolve),
     SetVarFmt {

@@ -1003,6 +1003,12 @@ impl<'a> Der<'a> {
 /// id-ce-subjectAltName, 2.5.29.17.
 pub(crate) const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 
+/// id-ce-authorityInfoAccess, 1.3.6.1.5.5.7.1.1.
+pub(crate) const OID_AUTHORITY_INFO_ACCESS: &[u8] = &[0x2a, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01];
+
+/// id-ad-ocsp, 1.3.6.1.5.5.7.48.1.
+pub(crate) const OID_OCSP: &[u8] = &[0x2a, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+
 /// The DNS names a certificate is valid for, from its subjectAltName extension.
 ///
 /// These are what a client sends in SNI, and what `AlcyonCertResolver` matches on, so they

@@ -12016,6 +12016,15 @@ fn eval_tcp_req_content_rules(
                 sess.facts.mode = Mode::Http;
                 sess.core.cli_state = ScState::Ready;
             }
+            alcyon_config::TcpReqContentAction::DoOcspRequest(conf) => {
+                // `ocsp_action_do_ocsp_request` (`src/ssl_ocsp.c`): as the `http-request`
+                // twin, the OCSP status of the client's certificate into `status_var`.
+                let (status, reason) = ocsp_check_status(ctx.ssl_fc.client_cert);
+                store_var_in(&mut sess.core.strm.vars, &rc.var(&conf.status_var), alcyon_sample::vars::In::Owned(alcyon_sample::Sample::Str(status.to_string())));
+                if let Some(reason_var) = &conf.reason_var {
+                    store_var_in(&mut sess.core.strm.vars, &rc.var(reason_var), alcyon_sample::vars::In::Owned(alcyon_sample::Sample::Sint(reason)));
+                }
+            }
             alcyon_config::TcpReqContentAction::DoLog => {
                 if let Some(emit) = step_emit {
                     emit_tcp_req_cont_do_log(&proxies[fe_idx], proxy, *emit, &sess.live(), &mut ctx);
@@ -12395,6 +12404,25 @@ fn tcp_set_var(vars: &mut VarStore, rc: &crate::rule_compiled::Rule, var_name: &
     } else if let Some(val) = e.and_then(|e| e.eval_smp(registry, sc)) {
         rc.var(var_name).store_smp(vars, val);
     }
+}
+
+/// `ocsp_action_do_ocsp_request` (`src/ssl_ocsp.c`): the OCSP status of the client's
+/// certificate, as `(status, reason)`.
+///
+/// The applicability gate, exactly as `ssl_ocsp_send_request` runs it: no client
+/// certificate, or a certificate with no OCSP responder URI, is `OCSP_CLT_NO_OCSP` --
+/// `inapplicable`, reason 0. A certificate that names a responder is applicable, but
+/// Alcyon has no issuer-chain support, so the check cannot be carried out: it reports
+/// the same `unknown` / `OCSP_CHECK_ERR_UNABLE_TO_GET_ISSUER_CERT` (8) that HAProxy
+/// reports when it cannot get the issuer. The responder query itself is not implemented.
+fn ocsp_check_status(client_cert: Option<&[u8]>) -> (&'static str, i64) {
+    let Some(der) = client_cert else {
+        return ("inapplicable", 0);
+    };
+    if alcyon_tls::x509::ocsp_uri(der).is_none() {
+        return ("inapplicable", 0);
+    }
+    ("unknown", 8)
 }
 
 fn store_var_in(vars: &mut VarStore, var: &alcyon_sample::vars::VarRef, val: alcyon_sample::vars::In<'_>) {
@@ -20625,6 +20653,16 @@ impl EngineDispatcher<'_> {
                         // As the rule fires: the stream's lines from here on (later
                         // `do-log`s, the end line) are at this level (`s->logs.level`).
                         entry.sess.strm.log.log_level = *l;
+                    }
+                    alcyon_config::HttpReqAction::DoOcspRequest(conf) => {
+                        // `ocsp_action_do_ocsp_request` (`src/ssl_ocsp.c`): the OCSP
+                        // status of the client's certificate into `status_var`, the
+                        // check's error reason into `reason_var` when given.
+                        let (status, reason) = ocsp_check_status(make_ctx!(&entry.sess).phase.ssl_fc.client_cert);
+                        store_var_in(&mut entry.sess.core.strm.vars, &rc.var(&conf.status_var), alcyon_sample::vars::In::Owned(alcyon_sample::Sample::Str(status.to_string())));
+                        if let Some(reason_var) = &conf.reason_var {
+                            store_var_in(&mut entry.sess.core.strm.vars, &rc.var(reason_var), alcyon_sample::vars::In::Owned(alcyon_sample::Sample::Sint(reason)));
+                        }
                     }
                     alcyon_config::HttpReqAction::SetNice(n) => {
                         // Applied once the pass is over; the scheduler reads it on the
