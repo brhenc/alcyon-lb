@@ -1405,6 +1405,7 @@ mod ticket_keys_for_tests {
             ciphers: None,
             ciphersuites: None,
             prefer_client_ciphers: false,
+            nice: 0,
             no_alpn: false,
             ssl_maxrecord: 0,
             unix_mode: None,

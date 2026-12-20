@@ -96,6 +96,7 @@ fn test_sni_multi_cert_dispatch() {
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        nice: 0,
         guid: None,
         http_hardening: None,
         ciphers: None,

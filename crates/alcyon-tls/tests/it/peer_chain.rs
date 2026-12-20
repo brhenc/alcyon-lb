@@ -51,6 +51,7 @@ fn bind_config(crt: String, ca_file: String) -> BindConfig {
         ciphers: None,
         ciphersuites: None,
         prefer_client_ciphers: false,
+        nice: 0,
     }
 }
 

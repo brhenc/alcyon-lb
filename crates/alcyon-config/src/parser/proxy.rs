@@ -1383,6 +1383,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        nice: 0,
         guid: None,
         http_hardening: None,
         ciphers: None,
@@ -1583,6 +1584,21 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                     ));
                 }
                 bind.sock.get_or_insert_with(Default::default).maxconn = Some(val as u32);
+                i += 1;
+            }
+            // `bind_parse_nice`: `atoi`, then the -1024..=1024 range check. The accepted
+            // session's task nice is initialized from the listener's `nice` at accept time.
+            "nice" => {
+                let a = arg(i, "missing value")?;
+                let val = super::server_keywords::atol(&a.text);
+                if !(-1024..=1024).contains(&val) {
+                    return Err(ConfigError::new(
+                        a.line,
+                        a.col,
+                        format!("{prefix} : 'nice' : invalid value {val}, allowed range is -1024..1024"),
+                    ));
+                }
+                bind.nice = val as i16;
                 i += 1;
             }
             // `bind_parse_quic_force_retry`: a flag, on any bind; the QUIC listener reads it.

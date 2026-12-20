@@ -98,6 +98,7 @@ mod bind_shards;
 mod bind_maxconn;
 mod bind_name;
 mod bind_options_per_bind;
+mod bind_nice;
 mod bind_socket_options;
 mod bind_all_first;
 mod listen_backlog;

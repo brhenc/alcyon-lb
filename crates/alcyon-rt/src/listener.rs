@@ -109,6 +109,9 @@ pub struct Listener {
     /// Stopped by `shutdown frontend`: the listening socket is disconnected and never
     /// re-armed, so `enable frontend` (and the signal/resume paths) can never open it again.
     pub stopped: bool,
+    /// `bind ... nice <n>`: the task nice of the sessions this listener accepts. 0 (the
+    /// default) leaves the accepted task's nice alone.
+    pub nice: i16,
     /// True for a freshly bound socket that has not been `listen()`ed yet: the engine
     /// listens on every listener once all workers have bound (T281), so the first bind
     /// accepts only after every bind accepts. False for an adopted socket, which is
@@ -311,6 +314,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            nice: 0,
             fresh: true,
         })
     }
@@ -389,6 +393,7 @@ impl Listener {
             backlog: 1024,
             rate_paused: false,
             stopped: false,
+            nice: 0,
             fresh: false,
         })
     }
@@ -512,6 +517,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            nice: 0,
             fresh: false,
         })
     }
@@ -563,6 +569,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            nice: 0,
         })
     }
 
@@ -610,6 +617,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            nice: 0,
         })
     }
 
@@ -656,6 +664,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            nice: 0,
             fresh: false,
         })
     }
@@ -1081,6 +1090,7 @@ mod tests {
             backlog: 16,
             rate_paused: false,
             stopped: false,
+            nice: 0,
             fresh: false,
             http_hardening_profile: None,
         };
