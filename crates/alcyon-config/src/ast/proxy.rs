@@ -638,6 +638,17 @@ pub struct BindConfig {
     /// NEW-IN-3.5 The `http-hardening` profile mask of this bind (`bind ... http-hardening
     /// <name>`); 0 when the bind applies no profile.
     pub http_hardening: u32,
+    /// `ciphers <list>`: the TLS 1.2 cipher suites this bind offers, in the order given
+    /// (`HAProxy`'s OpenSSL names, `,`/`:`-separated). `None` when the bind sets none
+    /// (the provider's default). The raw string is kept verbatim, as HAProxy does.
+    pub ciphers: Option<String>,
+    /// `ciphersuites <list>`: the TLS 1.3 cipher suites this bind offers, in the order given
+    /// (IANA names, `,`/`:`-separated). `None` when the bind sets none (the provider's
+    /// default). The raw string is kept verbatim, as HAProxy does.
+    pub ciphersuites: Option<String>,
+    /// `prefer-client-ciphers`: the server chooses the suite by the client's order instead of
+    /// its own.
+    pub prefer_client_ciphers: bool,
 }
 
 impl BindConfig {

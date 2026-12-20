@@ -21,11 +21,14 @@ use crate::config::{
     cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, shared_key, spoken_versions, unix_now,
     versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
+use crate::cipher_names::openssl_cipher_id_by_name;
 use crate::provider;
 use crate::resolver::AlcyonCertResolver;
 use crate::TlsCryptoProvider;
 use alcyon_config::ast::{BindConfig, BindVerify};
 use rustls24::crypto::{CryptoProvider, Credentials, Identity, SelectedCredential, TicketProducer};
+use rustls24::server::{PreferClientOrder, PreferServerOrder};
+use std::borrow::Cow;
 use rustls24::pki_types::ServerName;
 use rustls24::server::danger::ClientVerifier;
 use rustls24::server::{ClientHello, ServerCredentialResolver, ServerSessionKey, StoresServerSessions};
@@ -34,6 +37,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use rustls24;
+
+/// The two selectors, as `'static` references for `ServerConfig::cipher_suite_selector`. The
+/// server picks by the client's order only when the bind asks for it (`prefer-client-ciphers`);
+/// otherwise it picks by its own order, which is what HAProxy does.
+static PREFER_SERVER_ORDER: PreferServerOrder = PreferServerOrder;
+static PREFER_CLIENT_ORDER: PreferClientOrder = PreferClientOrder;
 
 /// The provider of a version range (`ssl-min-ver` / `ssl-max-ver`); `None` when it rules out
 /// every version this build speaks.
@@ -477,6 +486,51 @@ fn max_fragment_size_for(plaintext_limit: usize) -> Option<usize> {
     }
 }
 
+/// The provider for this bind: the provider's own suite lists, restricted to the names the
+/// bind asked for (`ciphers` for TLS 1.2, `ciphersuites` for TLS 1.3), in the bind's order.
+/// Names are validated against the provider at load, so the lookups here cannot fail.
+fn provider_with_ciphers(kind: TlsCryptoProvider, tls12: bool, tls13: bool, plan: &BindPlan) -> Result<Arc<CryptoProvider>, String> {
+    let prov = provider::of(kind, tls12, tls13);
+    if plan.ciphers.is_none() && plan.ciphersuites.is_none() {
+        return Ok(prov);
+    }
+    let mut p = (*prov).clone();
+    if let Some(raw) = &plan.ciphers {
+        let names: Vec<&str> = raw.split([',', ':']).map(str::trim).filter(|t| !t.is_empty()).collect();
+        if names.is_empty() {
+            return Err(format!("unable to set SSL cipher list to '{raw}'"));
+        }
+        let mut v: Vec<&'static rustls24::Tls12CipherSuite> = Vec::with_capacity(names.len());
+        for name in names {
+            // OpenSSL also takes cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, ...): Alcyon
+            // does not, and says so.
+            let id = openssl_cipher_id_by_name(name).ok_or_else(|| {
+                format!("unable to set SSL cipher list to '{raw}' (Alcyon takes suite names only, and '{name}' is none; OpenSSL cipher strings such as 'HIGH' or '!aNULL' are not supported)")
+            })?;
+            let suite = p.tls12_cipher_suites.iter().find(|s| s.common.suite.0 == id).cloned()
+                .ok_or_else(|| format!("unable to set SSL cipher list to '{raw}'"))?;
+            v.push(suite);
+        }
+        p.tls12_cipher_suites = Cow::Owned(v);
+    }
+    if let Some(raw) = &plan.ciphersuites {
+        let names: Vec<&str> = raw.split(':').map(str::trim).filter(|t| !t.is_empty()).collect();
+        if names.is_empty() {
+            return Err(format!("unable to set TLS 1.3 cipher suites to '{raw}'"));
+        }
+        let mut v: Vec<&'static rustls24::Tls13CipherSuite> = Vec::with_capacity(names.len());
+        for name in names {
+            let id = openssl_cipher_id_by_name(name)
+                .ok_or_else(|| format!("unable to set TLS 1.3 cipher suites to '{raw}'"))?;
+            let suite = p.tls13_cipher_suites.iter().find(|s| s.common.suite.0 == id).cloned()
+                .ok_or_else(|| format!("unable to set TLS 1.3 cipher suites to '{raw}'"))?;
+            v.push(suite);
+        }
+        p.tls13_cipher_suites = Cow::Owned(v);
+    }
+    Ok(Arc::new(p))
+}
+
 fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> Result<BindTls, String> {
     // The keys are loaded by the provider that signs with them; its key provider is the same
     // whatever the suites.
@@ -516,7 +570,7 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     }
     resolver.set_strict_sni(plan.strict_sni);
     let resolver = Arc::new(resolver);
-    let prov = provider::of(kind, tls12, tls13);
+    let prov = provider_with_ciphers(kind, tls12, tls13, plan)?;
     let (builder_with_auth, client_verifier) = match plan.verify {
         BindVerify::None => (ServerConfig::builder(prov).with_no_client_auth(), None),
         BindVerify::Optional | BindVerify::Required => {
@@ -566,6 +620,11 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     let mut config = builder_with_auth
         .with_server_credential_resolver(Arc::clone(&resolver) as Arc<dyn ServerCredentialResolver>)
         .map_err(|e| format!("Protocol version error: {e:?}"))?;
+    config.cipher_suite_selector = if plan.prefer_client_ciphers {
+        &PREFER_CLIENT_ORDER
+    } else {
+        &PREFER_SERVER_ORDER
+    };
     config.alpn_protocols = plan.alpn.iter().map(|p| p.clone().into()).collect();
     // Cap the size of the records the server sends (and thus of the plaintext each carries),
     // from the global `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.

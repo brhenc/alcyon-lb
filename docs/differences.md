@@ -1014,6 +1014,18 @@ names none of its own (the server line's `curves` overrides it), filtered throug
 so a list naming one of those is refused here where the oracle negotiates it). `curves` on a `server`
 line is implemented the same way; `curves` on a `listen` line and `ssl-default-bind-curves` stay refused.
 
+## `bind ... ssl`: `ciphers`, `ciphersuites` and `prefer-client-ciphers` (C0354)
+
+`ciphers` restricts the TLS 1.2 suites a bind offers (OpenSSL names, comma or colon separated,
+in the bind's order), `ciphersuites` the TLS 1.3 ones (IANA names, colon separated), and
+`prefer-client-ciphers` makes the server pick by the client's order; without it the server picks
+by its own order, as HAProxy does. The names are validated against the rustls provider at load:
+a name the provider lacks is refused naming the raw list (`unable to set SSL cipher list to '<raw>'`,
+`unable to set TLS 1.3 cipher suites to '<raw>'`), and a list with no name is refused the same way.
+OpenSSL cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, `DEFAULT`, `@SECLEVEL=2`, ...), which the
+oracle accepts, are refused: `ciphers` takes suite names only, and the refusal says so.
+The `add server` and `ssl-default-*-ciphers`/`-ciphersuites` refusals above are unchanged.
+
 ## An idle process: what still wakes it (T659)
 
 HAProxy 3.5-dev11 makes no context switch while idle (nbthread 1, 4 and 16, with a stats socket,

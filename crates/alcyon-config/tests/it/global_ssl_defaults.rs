@@ -88,10 +88,14 @@ fn cipher_curve_globals_are_refused_by_keyword() {
 #[test]
 fn per_line_cipher_keywords_are_refused() {
     let bind = |kw: &str| parse_str(&format!("{TAIL}  bind 127.0.0.1:2 ssl crt /tmp/c.pem {kw} NOPE\n"));
-    for kw in ["ciphers", "ciphersuites", "curves", "ecdhe"] {
+    for kw in ["curves", "ecdhe"] {
         let e = bind(kw).expect_err(kw).to_string();
         assert!(e.contains(&format!("'{kw}'")), "{kw}: {e}");
     }
+    // `ciphers` / `ciphersuites` are accepted on a bind line now; an unknown name is refused at
+    // the TLS build, not at the parser.
+    assert!(bind("ciphers").is_ok());
+    assert!(bind("ciphersuites").is_ok());
     for kw in ["ciphers", "ciphersuites"] {
         let e = parse_str(&format!("{TAIL}backend b\n  server s 127.0.0.1:3 ssl {kw} NOPE\n")).expect_err(kw).to_string();
         assert!(e.contains(&format!("'{kw}'")), "server {kw}: {e}");

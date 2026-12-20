@@ -48,6 +48,9 @@ fn bind_config(crt: String, ca_file: String) -> BindConfig {
         default_crt: None,
         default_crt_pos: 0,
         tls_ticket_keys: None,
+        ciphers: None,
+        ciphersuites: None,
+        prefer_client_ciphers: false,
     }
 }
 

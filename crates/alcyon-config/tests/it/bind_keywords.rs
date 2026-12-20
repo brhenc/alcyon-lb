@@ -128,7 +128,6 @@ fn bind_keywords_missing_their_argument_are_refused() {
 #[test]
 fn unimplemented_security_keywords_are_refused_in_both_sections() {
     let refused = [
-        "ssl crt /tmp/c.pem ciphers HIGH",
         "ssl crt-list /tmp/l",
     ];
     for b in refused {

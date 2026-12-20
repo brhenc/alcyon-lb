@@ -144,8 +144,6 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("allow-0rtt", 0),
     refuse!("ca-sign-file", 1),
     refuse!("ca-sign-pass", 1),
-    refuse!("ciphers", 1),
-    refuse!("ciphersuites", 1),
     refuse!("client-sigalgs", 1),
     refuse!("crt-list", 1),
     refuse!("curves", 1),
@@ -156,7 +154,6 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     // `no-strict-sni` on the line wins.
     // `default-crt` is accepted; the last `strict-sni`/`no-strict-sni` pair wins.
     refuse!("npn", 1),
-    refuse!("prefer-client-ciphers", 0),
     refuse!("sigalgs", 1),
     // `strict-sni` and `tls-ticket-keys` are accepted.
     refuse!("quic-cc-algo", 1),

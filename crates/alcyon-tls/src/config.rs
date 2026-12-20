@@ -338,6 +338,14 @@ pub(crate) struct BindPlan {
     /// The shared ring for the bind's `tls-ticket-keys <file>`, or `None` when the bind
     /// names no key file (the default random ticketer).
     pub(crate) ticket_keys: Option<std::sync::Arc<TicketKeyRing>>,
+    /// `ciphers`: restrict the TLS 1.2 suites the bind offers, in the given order. `None`
+    /// means the provider's default list.
+    pub(crate) ciphers: Option<String>,
+    /// `ciphersuites`: restrict the TLS 1.3 suites the bind offers, in the given order.
+    /// `None` means the provider's default list.
+    pub(crate) ciphersuites: Option<String>,
+    /// `prefer-client-ciphers`: the server picks the suite by the client's order.
+    pub(crate) prefer_client_ciphers: bool,
 }
 
 impl BindPlan {
@@ -363,6 +371,9 @@ impl BindPlan {
             strict_sni: false,
             default_crt_idx: None,
             ticket_keys: None,
+            ciphers: None,
+            ciphersuites: None,
+            prefer_client_ciphers: false,
         }
     }
 
@@ -489,6 +500,9 @@ impl BindPlan {
             strict_sni: bind.strict_sni,
             default_crt_idx,
             ticket_keys: ticket_keys_for(bind)?,
+            ciphers: bind.ciphers.clone(),
+            ciphersuites: bind.ciphersuites.clone(),
+            prefer_client_ciphers: bind.prefer_client_ciphers,
         })
     }
 
@@ -1302,6 +1316,9 @@ mod ticket_keys_for_tests {
             strict_sni: false,
             default_crt: None,
             default_crt_pos: 0,
+            ciphers: None,
+            ciphersuites: None,
+            prefer_client_ciphers: false,
             no_alpn: false,
             ssl_maxrecord: 0,
             unix_mode: None,

@@ -570,7 +570,6 @@ fn bind_client_auth_config_checks_match_oracle() {
     //    the five C1b keywords moved to `bind_crl.rs` once implemented.
     if !is_oracle() {
         for kw in [
-            format!("ssl crt {} ciphers HIGH", srv_crt.display()),
             format!("ssl crt {} ca-sign-file {}", srv_crt.display(), ca_file.display()),
             format!("ssl crt {} generate-certificates", srv_crt.display()),
             format!("ssl crt {} allow-0rtt", srv_crt.display()),
@@ -579,6 +578,10 @@ fn bind_client_auth_config_checks_match_oracle() {
             assert_eq!(code, 1, "unimplemented TLS keyword must stay refused ({kw}):\n{text}");
             assert!(text.contains("not supported"), "unimplemented TLS keyword refusal must explain why ({kw}):\n{text}");
         }
+        // `ciphers` is implemented now; an unknown name is refused with the oracle's text.
+        let (code, text, _) = run_check("ciphers_unknown", &format!("ssl crt {} ciphers HIGH", srv_crt.display()));
+        assert_eq!(code, 1, "unknown cipher must stay refused:\n{text}");
+        assert!(text.contains("unable to set SSL cipher list to 'HIGH'"), "{text}");
     }
 
     let _ = std::fs::remove_dir_all(&dir);
