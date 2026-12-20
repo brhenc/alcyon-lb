@@ -647,6 +647,7 @@ pub(super) static CONVERTERS: &[KwSpec] = &[
     KwSpec { name: "jwt_payload_query", min: 0, args: &[A::Str, A::Str], val: Some("sample_conv_jwt_query_check"), in_type: T::Bin, out_type: T::Any }, // sample.c
     KwSpec { name: "jwt_verify", min: 2, args: &[A::Str, A::Str], val: Some("sample_conv_jwt_verify_check"), in_type: T::Bin, out_type: T::Sint }, // sample.c
     KwSpec { name: "jwt_verify_cert", min: 2, args: &[A::Str, A::Str], val: Some("sample_conv_jwt_verify_cert_check"), in_type: T::Bin, out_type: T::Sint }, // sample.c
+    KwSpec { name: "jwt_verify_secret", min: 2, args: &[A::Str, A::Str], val: Some("sample_conv_jwt_verify_secret_check"), in_type: T::Bin, out_type: T::Sint }, // jwt.c
     KwSpec { name: "language", min: 1, args: &[A::Str, A::Str], val: None, in_type: T::Str, out_type: T::Str }, // http_conv.c
     KwSpec { name: "le2dec", min: 1, args: &[A::Str, A::Sint, A::Sint], val: Some("sample_conv_2dec_check"), in_type: T::Bin, out_type: T::Str }, // sample.c
     KwSpec { name: "length", min: 0, args: &[], val: None, in_type: T::Str, out_type: T::Sint }, // sample.c
