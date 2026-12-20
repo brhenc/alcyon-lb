@@ -1561,21 +1561,16 @@ impl Mux for MuxH2 {
             let was_rst = matches!(frame, Frame::RstStream { .. });
             Self::handle_frame(ctx, frame)?;
             // `h2_process_demux`: the budgets are spent after a frame is fully handled,
-            // and only when more data remains; the RST budget first (bulk class), else
-            // the frames budget, and the loop breaks when one is spent.
+            // and only when more data remains. `rst && rst_budget && !--rst_budget` yields
+            // (bulk class); otherwise, an RST_STREAM that did not spend the RST budget
+            // included, `frames_budget && !--frames_budget` yields.
             if ctx.rx_buf.len() > consumed {
-                if was_rst && rst_budget > 0 {
-                    rst_budget -= 1;
-                    if rst_budget == 0 {
-                        ctx.rst_yielded = true;
-                        break;
-                    }
-                } else if frames_budget > 0 {
-                    frames_budget -= 1;
-                    if frames_budget == 0 {
-                        ctx.frames_yielded = true;
-                        break;
-                    }
+                if was_rst && rst_budget > 0 && { rst_budget -= 1; rst_budget == 0 } {
+                    ctx.rst_yielded = true;
+                    break;
+                } else if frames_budget > 0 && { frames_budget -= 1; frames_budget == 0 } {
+                    ctx.frames_yielded = true;
+                    break;
                 }
             }
         }
@@ -2192,20 +2187,25 @@ impl MuxH2 {
                     if ctx.streams.contains_key(&stream_id) {
                         ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
                         // `h2c_report_glitch` (mux_h2.c): a zero increment on an open
-                        // stream is a glitch. The handler ignores its return value, so
-                        // the hard close never fires here; the 75% graceful GOAWAY does.
+                        // stream is a glitch. At 75% of the threshold a graceful GOAWAY;
+                        // at 100% `h2c_error(ENHANCE_YOUR_CALM)` kills the connection
+                        // (`glitch_kill_maxidle` defaults to 100, so always), whatever the
+                        // handler does with the return value.
                         ctx.glitch_count = ctx.glitch_count.saturating_add(1);
-                        if ctx.flood_config.glitches_threshold > 0
-                            && ctx.glitch_count >= (ctx.flood_config.glitches_threshold * 3 + 1) / 4
-                            && !ctx.graceful_goaway_sent
-                        {
-                            ctx.graceful_goaway_sent = true;
-                            ctx.goaway_sent = Some((0x7fff_ffff, H2Error::NoError));
-                            ctx.enqueue_frame(&Frame::GoAway {
-                                last_stream_id: 0x7fff_ffff,
-                                error_code: H2Error::NoError,
-                                debug_data: b"graceful shutdown (glitches threshold 75%)".to_vec(),
-                            });
+                        let th = ctx.flood_config.glitches_threshold;
+                        if th > 0 && ctx.glitch_count >= (th * 3 + 1) / 4 {
+                            if !ctx.graceful_goaway_sent {
+                                ctx.graceful_goaway_sent = true;
+                                ctx.goaway_sent = Some((0x7fff_ffff, H2Error::NoError));
+                                ctx.enqueue_frame(&Frame::GoAway {
+                                    last_stream_id: 0x7fff_ffff,
+                                    error_code: H2Error::NoError,
+                                    debug_data: b"graceful shutdown (glitches threshold 75%)".to_vec(),
+                                });
+                            }
+                            if ctx.glitch_count >= th {
+                                ctx.send_goaway(ctx.last_client_stream_id, H2Error::EnhanceYourCalm, b"glitches-threshold exceeded");
+                            }
                         }
                     }
                     return Ok(());
@@ -3697,6 +3697,49 @@ mod tests {
         assert_eq!(total, 5, "all five RST_STREAMs handled");
         assert!(ctx.streams.contains_key(&11), "the HEADERS was processed");
         assert!(!ctx.frames_yielded, "nothing left, no yield");
+    }
+
+    /// `h2_process_demux` (mux_h2.c): an RST_STREAM that does not spend the RST budget falls
+    /// through to the frames budget (`else if`), so with both set the frames budget is spent by
+    /// RST_STREAM frames too: RST budget 3 and frames budget 2 yield after two frames.
+    #[test]
+    fn an_rst_that_does_not_spend_the_rst_budget_spends_the_frames_budget() {
+        let mux = MuxH2;
+        let mut ctx = mux.init(ConnId(1), true).expect("init");
+        ctx.flood_config.max_rst_at_once = 3;
+        ctx.flood_config.max_frames_at_once = 2;
+        let mut handshake = Vec::new();
+        handshake.extend_from_slice(H2_CONN_PREFACE);
+        handshake.extend_from_slice(&Frame::Settings { flags: 0, settings: vec![] }.encode());
+        mux.parse(&mut ctx, &handshake).expect("handshake");
+        let mut input = Vec::new();
+        for i in 0..5u32 {
+            input.extend_from_slice(&Frame::RstStream { stream_id: 1 + 2 * i, error_code: H2Error::Cancel }.encode());
+        }
+        let before = ctx.reset_count;
+        mux.parse(&mut ctx, &input).expect("first pass");
+        assert_eq!(ctx.reset_count - before, 2, "two frames in the first pass");
+        assert!(ctx.frames_yielded && !ctx.rst_yielded, "yielded on the frames budget");
+    }
+
+    /// `_h2c_report_glitch` (mux_h2.c): a stream WINDOW_UPDATE with a zero increment is a
+    /// glitch; at 75% of `tune.h2.fe.glitches-threshold` a graceful GOAWAY, at 100% the
+    /// connection is killed with ENHANCE_YOUR_CALM (`tune.glitches.kill.cpu-usage` defaults to
+    /// always, `glitch_kill_maxidle` 100), although the handler ignores the return value.
+    #[test]
+    fn zero_increment_window_updates_kill_the_connection_at_the_glitches_threshold() {
+        let (mux, mut ctx) = open_conn();
+        ctx.flood_config.glitches_threshold = 4;
+        for sid in [1u32, 3, 5, 7] {
+            ctx.streams.insert(sid, H2StreamCtx::pooled(sid, 65535, 100).expect("h2s"));
+        }
+        let wu = |sid| Frame::WindowUpdate { stream_id: sid, increment: 0 }.encode();
+        for sid in [1u32, 3, 5] {
+            let _ = mux.parse(&mut ctx, &wu(sid));
+        }
+        assert_eq!(ctx.goaway_sent.map(|g| g.1), Some(H2Error::NoError), "graceful GOAWAY at 75%");
+        let _ = mux.parse(&mut ctx, &wu(7));
+        assert_eq!(ctx.goaway_sent.map(|g| g.1), Some(H2Error::EnhanceYourCalm), "killed at 100%");
     }
 
     /// A demux that yielded on the RST budget and then went away (a connection error queued
