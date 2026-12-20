@@ -863,6 +863,35 @@ frontend fe
 
     let rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").expect("max-rst-at-once parses");
     assert_eq!(rst.global.as_ref().unwrap().h2_max_rst_at_once, Some(20));
+
+    // `tune.h2.be.glitches-threshold` and `tune.h2.{fe,be}.max-frames-at-once` (3.6):
+    // parsed and stored (the backend values have no H2 backend path yet).
+    let be = parse_config(
+        "global\n\ttune.h2.be.glitches-threshold 100\n\ttune.h2.fe.max-frames-at-once 10\n\ttune.h2.be.max-frames-at-once 20\n",
+    )
+    .expect("be glitches / max-frames-at-once parse");
+    let global = be.global.as_ref().unwrap();
+    assert_eq!(global.h2_be_glitches_threshold, Some(100));
+    assert_eq!(global.h2_fe_max_frames_at_once, Some(10));
+    assert_eq!(global.h2_be_max_frames_at_once, Some(20));
+
+    for bad in [
+        "global\n\ttune.h2.fe.glitches-threshold 5 6\n",
+        "global\n\ttune.h2.fe.glitches-threshold -1\n",
+        "global\n\ttune.h2.fe.glitches-threshold abc\n",
+        "global\n\ttune.h2.fe.glitches-threshold 4294967296\n",
+        "global\n\ttune.h2.be.glitches-threshold -1\n",
+        "global\n\ttune.h2.fe.max-frames-at-once 4294967296\n",
+        "global\n\ttune.h2.fe.max-frames-at-once 5x\n",
+        "global\n\ttune.h2.fe.max-frames-at-once -1\n",
+        "global\n\ttune.h2.be.max-frames-at-once 5 6\n",
+    ] {
+        let err = parse_config(bad).unwrap_err();
+        assert!(
+            err.message.contains("expects a positive numeric value.") || err.message.contains("cannot handle unexpected argument"),
+            "{bad:?}: {err:?}"
+        );
+    }
 }
 
 #[test]
