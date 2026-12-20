@@ -33,7 +33,13 @@ fn run_oracle(oracle: &Path, config_path: &Path) -> (Verdict, String) {
         Err(e) => panic!("Failed to execute oracle binary at {}: {e}", oracle.display()),
     };
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if output.status.success() {
+    // Since 3.5-dev13 `-c` exits 2 on a configuration with no error that has nothing to
+    // listen on ("... has no error but will not start (no listener) => exit(2)."). That is
+    // a verdict on starting, not on parsing, which is what this compares; the binary's
+    // exit status is case C0400.
+    let will_not_start = output.status.code() == Some(2)
+        && String::from_utf8_lossy(&output.stdout).contains("has no error but will not start");
+    if output.status.success() || will_not_start {
         (Verdict::Accept, stderr)
     } else {
         (Verdict::Reject, stderr)
