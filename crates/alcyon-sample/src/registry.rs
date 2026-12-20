@@ -1208,6 +1208,92 @@ fn tcp_info_rtt(ctx: &SampleContext, args: &[String], fd: Option<i32>, val: u8) 
     Some(Sample::Sint(v))
 }
 
+/// `smp_fetch_fs_debug_str` / `smp_fetch_bs_debug_str` (`src/stconn.c`): the stream connection's
+/// state as a debug string. The optional bitmap argument selects which components to render
+/// (bit 0: HTTP major, bit 1: aborted, bit 2: RST code, bit 3: termination state / backend
+/// error, bit 4: stream id / reused); absent, all are rendered. Alcyon renders its own state
+/// string; the characters are not HAProxy's. `bs` reads the backend connection: no sample
+/// where there is no server-side connection, as `bs.id` gives none.
+fn debug_str(ctx: &SampleContext, args: &[String], bs: bool) -> Option<Sample> {
+    use std::fmt::Write as _;
+    let bitmap = match args.first() {
+        None => None,
+        Some(s) => Some(s.trim().parse::<u32>().ok()?),
+    };
+    let want = |bit: u32| bitmap.is_none_or(|b| b & bit != 0);
+    let mut out = String::new();
+    let mut push = |key: &str, value: &str| {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let _ = write!(out, "{key}={value}");
+    };
+    if bs {
+        if want(1) {
+            match ctx.bc_http_major {
+                Some(m) => push("http", &m.to_string()),
+                None => push("http", "-"),
+            }
+        }
+        if want(2) {
+            push("aborted", if ctx.bs_aborted.unwrap_or(false) { "1" } else { "0" });
+        }
+        if want(4) {
+            match ctx.bs_rst_code {
+                Some(c) => push("rst_code", &c.to_string()),
+                None => push("rst_code", "-"),
+            }
+        }
+        if want(8) {
+            match ctx.bc_err {
+                Some(e) => push("err", &e.code.to_string()),
+                None => push("err", "-"),
+            }
+        }
+        if want(16) {
+            match ctx.bc_reused {
+                Some(r) => push("reused", if r { "1" } else { "0" }),
+                None => push("reused", "-"),
+            }
+        }
+    } else {
+        if want(1) {
+            match ctx.fc_http_major {
+                Some(m) => push("http", &m.to_string()),
+                None => push("http", "-"),
+            }
+        }
+        if want(2) {
+            push("aborted", if ctx.fs_aborted.unwrap_or(false) { "1" } else { "0" });
+        }
+        if want(4) {
+            match ctx.fs_rst_code {
+                Some(c) => push("rst_code", &c.to_string()),
+                None => push("rst_code", "-"),
+            }
+        }
+        if want(8) {
+            match ctx.term_state {
+                Some(t) => push("term", &format!("{:02X}{:02X}", t[0], t[1])),
+                None => push("term", "-"),
+            }
+        }
+        if want(16) {
+            match ctx.sid {
+                Some(s) => push("sid", &s.to_string()),
+                None => push("sid", "-"),
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if bs && ctx.bc_http_major.is_none() && ctx.bs_aborted.is_none() && ctx.bs_rst_code.is_none() && ctx.bc_err.is_none() && ctx.bc_reused.is_none() {
+        return None;
+    }
+    Some(Sample::Str(out))
+}
+
 /// A `fc_*` counter fetch (`fc_unacked`, ...): one `tcp_info` field as a sint
 /// (`var_fc_counter`); `HAProxy` accepts an argument there, warns, and ignores it.
 fn tcp_info_counter(ctx: &SampleContext, _args: &[String], fd: Option<i32>, val: u8) -> Option<Sample> {
@@ -2768,6 +2854,21 @@ impl Registry {
             name: "bs.rst_code",
             out_type: SampleType::Sint,
             func: |ctx, _args| ctx.bs_rst_code.map(|c| Sample::Sint(i64::from(c))),
+        });
+        // `smp_fetch_fs_debug_str` / `smp_fetch_bs_debug_str` (`src/stconn.c`): the stream
+        // connection's state as a debug string. The optional bitmap argument selects which
+        // components to render (bit 0: HTTP major, bit 1: aborted, bit 2: RST code, bit 3:
+        // termination state / backend error, bit 4: stream id / reused); absent, all are
+        // rendered. Alcyon renders its own state string; the characters are not HAProxy's.
+        self.register_fetch(FetchDesc {
+            name: "fs.debug_str",
+            out_type: SampleType::Str,
+            func: |ctx, args| debug_str(ctx, args, false),
+        });
+        self.register_fetch(FetchDesc {
+            name: "bs.debug_str",
+            out_type: SampleType::Str,
+            func: |ctx, args| debug_str(ctx, args, true),
         });
 
         // `smp_fetch_bc_nb_streams` (src/connection.c): the stream's server connection

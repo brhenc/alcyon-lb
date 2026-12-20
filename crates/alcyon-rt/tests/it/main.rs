@@ -281,6 +281,7 @@ mod timeout_client_hs;
 mod h2_buffering;
 mod h2_early_response_rst;
 mod fs_bs_aborted;
+mod fs_debug_str;
 mod h2_extended_connect;
 mod head_size_normalised;
 mod h2_backend_dies_under_streams;
