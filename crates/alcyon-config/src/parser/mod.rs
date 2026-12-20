@@ -1570,7 +1570,7 @@ fn apply_ssl_default_versions(
         ssl.min_ver = range.min;
         ssl.max_ver = range.max;
     }
-    // The global curves default: a server that names no  gets it.
+    // The global curves default: a server that names no `curves` of its own gets it.
     if let Some(default_curves) = &global.ssl_default_server_curves {
         for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
             if ssl.curves.is_none() {
