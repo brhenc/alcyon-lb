@@ -18,6 +18,7 @@ use crate::common;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -164,6 +165,10 @@ fn run_and_query(line: &str, dir: &std::path::Path, sock: &std::path::Path) -> S
     let mut out = String::new();
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
     s.read_to_string(&mut out).expect("read");
+    // Close the CLI socket before the soft stop: HAProxy waits for open CLI
+    // connections and the 5 s stop deadline would expire with it held.
+    let _ = s.shutdown(Shutdown::Both);
+    drop(s);
     common::stop(&mut child);
     out
 }
