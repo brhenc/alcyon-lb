@@ -4725,6 +4725,24 @@ impl Registry {
             out_type: SampleType::Str,
             func: |ctx, _args| ctx.ssl_fc().cipher.map(|v| Sample::Str(v.to_string())),
         });
+        // The negotiated group name and the symmetric cipher key size in bits of the frontend
+        // TLS connection (`smp_fetch_ssl_fc_ec`, `smp_fetch_ssl_fc_use_keysize`,
+        // `smp_fetch_ssl_fc_alg_keysize`): the same `RustlsTlsInfo` mapping `ssl_bc_*` reads.
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_curve",
+            out_type: SampleType::Str,
+            func: |ctx, _args| ctx.ssl_fc().tls_info.and_then(|i| i.curve).map(|v| Sample::Str(v.to_string())),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_use_keysize",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.ssl_fc().tls_info.and_then(|i| i.keysize).map(|v| Sample::Sint(i64::from(v))),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_alg_keysize",
+            out_type: SampleType::Sint,
+            func: |ctx, _args| ctx.ssl_fc().tls_info.and_then(|i| i.keysize).map(|v| Sample::Sint(i64::from(v))),
+        });
         self.register_fetch(FetchDesc {
             name: "ssl_fc_protocol",
             out_type: SampleType::Str,

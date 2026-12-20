@@ -57,7 +57,7 @@ How the code came in:
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
 | gemini-4-carbon-medium | 2 |
-| Inkling-2-Mini UD-Q4_K_M | 2 |
+| Inkling-2-Mini UD-Q4_K_M | 3 |
 
 ## Commits
 
@@ -466,6 +466,7 @@ How the code came in:
 | 2026-12-20 | C0196-FLAKYSMAXBECONN | Inkling-2-Mini-Prime v1.1 | `ac1c0d6b19` | not recorded | unmodified model output |
 | 2026-12-20 | C0217-SSLCAFILE | Ternary-Bonsai-2.5-27B | `7f5c298854` | not recorded | unmodified model output |
 | 2026-12-20 | C0297-SSLSDN | Inkling-2-Mini UD-Q4_K_M | `618b5ce342` | not recorded | unmodified model output |
+| 2026-12-20 | C0299-SSLFCCURVEKEY | Inkling-2-Mini UD-Q4_K_M | `06e2bc54ec` | not recorded | unmodified model output |
 | 2026-12-20 | C0329-TUNEH2NUM | Inkling-2-Mini-Prime v1.1 | `b544f85870` | not recorded | unmodified model output |
 | 2026-12-20 | C0330-RESOLVERSTIMEOUT | Inkling-2-Mini-Prime v1.1 | `57eff679f4` | not recorded | unmodified model output |
 | 2026-12-20 | C0331-REDIRSLASH | Inkling-2-Mini-Prime v1.1 | `ee17e86232` | not recorded | unmodified model output |
