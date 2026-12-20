@@ -18,8 +18,9 @@
 
 use crate::client_verify::{BindClientVerifier, BindClientVerifyOpts};
 use crate::config::{
-    cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, shared_key, spoken_versions, unix_now,
-    versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, SESSION_CACHE_SIZE, SESSION_LIFETIME,
+    cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, register_ca_file, shared_key,
+    spoken_versions, unix_now, versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap,
+    SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
 use crate::cipher_names::openssl_cipher_id_by_name;
 use crate::provider;
@@ -586,6 +587,9 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
                     hint_subjects = ca_roots.subjects();
                 }
                 roots.roots.extend(ca_roots.roots);
+                // Record the CA file for `show ssl ca-file`: a bind uses it, so the oracle
+                // reports it `Used`.
+                register_ca_file(ca_path.to_path_buf(), true);
             }
             if let Some(cv_path) = plan.ca_verify_file.as_deref() {
                 let cv_roots = load_server_ca(cv_path)
@@ -829,6 +833,11 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
     } else {
         Arc::new(NoServerAuth { provider: Arc::clone(&provider) })
     };
+    // Record the CA file for `show ssl ca-file`, with `verify none` too (the oracle lists it then
+    // as well): only a server uses it, so the oracle reports it `Unused` (review, C0217).
+    if let Some(ca_path) = options.ca_file.as_deref() {
+        register_ca_file(ca_path.to_path_buf(), false);
+    }
     let builder = ClientConfig::builder(provider).dangerous().with_custom_certificate_verifier(verifier);
     let mut config = if let Some(ref crt_path) = options.client_crt {
         let extra_files = options.ssl_load_extra_files.unwrap_or_default();
