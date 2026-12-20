@@ -1384,7 +1384,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
         guid: None,
-        http_hardening: 0,
+        http_hardening: None,
         ciphers: None,
         ciphersuites: None,
         prefer_client_ciphers: false,
@@ -1732,10 +1732,10 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             // that is not yet declared is refused (`L11`).
             "http-hardening" => {
                 let a = arg(i, "expects a profile name as argument")?;
-                let mask = crate::ast::http_hardening::resolve_profile_mask(&a.text, true).map_err(|e| {
-                    ConfigError::new(a.line, a.col, format!("{prefix} : 'http-hardening' : {e}"))
+                let idx = crate::ast::http_hardening::profile_index(&a.text).ok_or_else(|| {
+                    ConfigError::new(a.line, a.col, format!("{prefix} : 'http-hardening' : unknown http-hardening profile '{}' (it must be declared before)", a.text))
                 })?;
-                bind.http_hardening = mask;
+                bind.http_hardening = Some(idx);
                 i += 1;
             }
             "ciphers" => {

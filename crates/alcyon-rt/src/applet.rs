@@ -1365,6 +1365,8 @@ impl CliApplet {
             // shows one of them. The details come from the in-memory certificates loaded at
             // load time, not a re-read of the disk.
             self.handle_show_ssl_cert(cmd["show ssl cert".len()..].trim());
+        } else if cmd == "show http-hardening" || cmd.starts_with("show http-hardening ") {
+            self.handle_show_http_hardening(cmd["show http-hardening".len()..].trim());
         } else if cmd == "show resolvers" || cmd.starts_with("show resolvers ") {
             // The section counters worker 0's resolver tasks publish (`crate::resolvers`).
             let id = cmd["show resolvers".len()..].split_whitespace().next();
@@ -1417,6 +1419,8 @@ impl CliApplet {
             self.handle_enable_server(target.trim(), ctx);
         } else if let Some(target) = cmd.strip_prefix("disable server ") {
             self.handle_disable_server(target.trim(), ctx);
+        } else if let Some(rest) = cmd.strip_prefix("set http-hardening").filter(|r| r.is_empty() || r.starts_with(' ')) {
+            self.handle_set_http_hardening(rest.trim(), ctx);
         } else if let Some(rest) = cmd.strip_prefix("set server").filter(|r| r.is_empty() || r.starts_with(' ')) {
             self.handle_set_server(rest.trim(), ctx);
         } else if let Some(rest) = cmd.strip_prefix("get weight").filter(|r| r.is_empty() || r.starts_with(' ')) {
@@ -4511,6 +4515,93 @@ impl CliApplet {
             }
         }
         // A successful command has no feedback message: just the command separator.
+        self.finish_msg("");
+    }
+
+    /// `show http-hardening [<name>]` lists the profiles (`<name> (implicit)` for the two
+    /// implicit ones, `<name>` otherwise), or dumps one profile's rows. The rows come from the
+    /// in-memory registry, which `set http-hardening` mutates.
+    fn handle_show_http_hardening(&mut self, rest: &str) {
+        let registry = crate::http_hardening::registry().expect("the engine built the http-hardening registry");
+        // HAProxy ignores extra arguments to `show http-hardening` (it shows the profile
+        // named by the first token).
+        let arg = rest.split_whitespace().next().unwrap_or("");
+        if arg.is_empty() {
+            let mut out = String::new();
+            for e in registry.iter() {
+                out.push_str(&e.name);
+                if e.implicit.load(std::sync::atomic::Ordering::Relaxed) {
+                    out.push_str(" (implicit)");
+                }
+                out.push('\n');
+            }
+            self.finish_raw(&out);
+            return;
+        }
+        let Some(idx) = registry.iter().position(|e| e.name == arg) else {
+            self.finish_msg("Unknown http-hardening profile.");
+            return;
+        };
+        let rows = crate::http_hardening::options_at(idx as u32);
+        let mut out = String::new();
+        for (number, name, on) in rows {
+            out.push_str(&crate::http_hardening::row(number, name, on));
+            out.push('\n');
+        }
+        self.finish_raw(&out);
+    }
+
+    /// `set http-hardening <name> <opt> on|off` flips one option of one profile, live.
+    /// `<opt>` is a row number or a name; `all`, `all-reject` and `all-delete` are shorthands
+    /// for every option, every reject check and every delete check. The change is not
+    /// persistent (HAProxy re-derives the profiles from the config on reload).
+    fn handle_set_http_hardening(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let registry = crate::http_hardening::registry().expect("the engine built the http-hardening registry");
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() != 3 {
+            self.finish_msg("Usage: set http-hardening <name> <option> {on|off}");
+            return;
+        }
+        let name = parts[0];
+        let Some(idx) = registry.iter().position(|e| e.name == name) else {
+            self.finish_msg("Unknown http-hardening profile.");
+            return;
+        };
+        let opt = parts[1];
+        let on = match parts[2] {
+            "on" => true,
+            "off" => false,
+            _ => {
+                self.finish_msg("Expects 'on' or 'off'.");
+                return;
+            }
+        };
+        let idx = idx as u32;
+        let old_mask = crate::http_hardening::mask_at(idx);
+        let new_mask = match opt {
+            "all" => {
+                if on { old_mask | alcyon_proto::HTTP_HRD_ALL } else { old_mask & !alcyon_proto::HTTP_HRD_ALL }
+            }
+            "all-reject" => {
+                if on { old_mask | alcyon_proto::HTTP_HRD_ALL_REJECT } else { old_mask & !alcyon_proto::HTTP_HRD_ALL_REJECT }
+            }
+            "all-delete" => {
+                if on { old_mask | alcyon_proto::HTTP_HRD_ALL_DELETE } else { old_mask & !alcyon_proto::HTTP_HRD_ALL_DELETE }
+            }
+            _ => {
+                let bit = alcyon_proto::option_by_name(opt)
+                    .map(|o| o.bit)
+                    .or_else(|| alcyon_proto::option_by_number(opt.parse().unwrap_or(0)).map(|o| o.bit));
+                let Some(bit) = bit else {
+                    self.finish_msg("Unknown http-hardening option.");
+                    return;
+                };
+                if on { old_mask | bit } else { old_mask & !bit }
+            }
+        };
+        if new_mask != old_mask {
+            crate::http_hardening::set_mask(idx, new_mask);
+        }
         self.finish_msg("");
     }
 

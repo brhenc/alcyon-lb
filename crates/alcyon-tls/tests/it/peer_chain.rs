@@ -43,7 +43,7 @@ fn bind_config(crt: String, ca_file: String) -> BindConfig {
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
         guid: None,
-        http_hardening: 0,
+        http_hardening: None,
         strict_sni: false,
         default_crt: None,
         default_crt_pos: 0,

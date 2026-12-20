@@ -153,7 +153,7 @@ fn print_size_map() {
             field!(ConnFacts, mode),
             field!(ConnFacts, so_name),
             field!(ConnFacts, so_id),
-            field!(ConnFacts, http_hardening),
+            field!(ConnFacts, http_hardening_profile),
             field!(ConnFacts, http_request_ms),
             field!(ConnFacts, client_proto),
             field!(ConnFacts, accept_unsafe_request),

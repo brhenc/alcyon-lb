@@ -635,9 +635,11 @@ pub struct BindConfig {
     /// the listener's position on the line (one per address, so `bind a,b` has two). `None`
     /// when the line sets no prefix. Built once at parse time; the stats file writes it.
     pub guid: Option<Box<str>>,
-    /// NEW-IN-3.5 The `http-hardening` profile mask of this bind (`bind ... http-hardening
-    /// <name>`); 0 when the bind applies no profile.
-    pub http_hardening: u32,
+    /// NEW-IN-3.5 The `http-hardening` profile of this bind (`bind ... http-hardening
+    /// <name>`): the index into the in-memory registry, or `None` when the bind applies no
+    /// profile (or the profile is `trusted`/`auto` from a local address). The mask is read
+    /// from the registry at accept time, so `set http-hardening` can change it at run time.
+    pub http_hardening: Option<u32>,
     /// `ciphers <list>`: the TLS 1.2 cipher suites this bind offers, in the order given
     /// (`HAProxy`'s OpenSSL names, `,`/`:`-separated). `None` when the bind sets none
     /// (the provider's default). The raw string is kept verbatim, as HAProxy does.

@@ -1755,9 +1755,11 @@ pub struct ConnFacts {
     /// The id of the bind that accepted this connection (`so_id`); `0` means unset
     /// (`bind ... id` requires `> 0`, and auto-assigned listener ids start at `1`).
     pub so_id: u32,
-    /// The `http-hardening` mask of the bind that accepted this connection (0 = none), copied
-    /// from the listener at accept and handed to the H1 parser for every request head.
-    pub http_hardening: u32,
+    /// The `http-hardening` profile index of the bind that accepted this connection
+    /// (`crate::http_hardening::NO_PROFILE` = none). The H1 parser reads the profile's mask
+    /// from the registry for every request head, so a `set http-hardening` applies from the
+    /// next request of this connection.
+    pub http_hardening_profile: u32,
     /// `timeout http-request`, in ms (0: none), and when it ends for the request head now
     /// being received: from the connection for its first request, from the first byte of
     /// a later one. It ends with the head, and does not move with the client's progress.
@@ -1829,7 +1831,7 @@ impl ConnFacts {
         self.bufsize = owner.bufsize;
         self.maxrewrite = owner.maxrewrite;
         self.accept_unsafe_request = owner.accept_unsafe_request;
-        self.http_hardening = owner.http_hardening;
+        self.http_hardening_profile = owner.http_hardening_profile;
     }
 }
 
@@ -1992,7 +1994,7 @@ pub struct ConnRef<'a> {
     pub bufsize: usize,
     pub maxrewrite: usize,
     pub accept_unsafe_request: bool,
-    pub http_hardening: u32,
+    pub http_hardening_profile: u32,
     pub use_proxy_header: bool,
     pub is_first_req: bool,
     pub req_index: u32,
@@ -2031,7 +2033,7 @@ macro_rules! conn_ref_of {
             bufsize: $s.facts.bufsize,
             maxrewrite: $s.facts.maxrewrite,
             accept_unsafe_request: $s.facts.accept_unsafe_request,
-            http_hardening: $s.facts.http_hardening,
+            http_hardening_profile: $s.facts.http_hardening_profile,
             use_proxy_header: $s.use_proxy_header,
             is_first_req: $s.local.is_first_req,
             req_index: $s.req_index,
@@ -3296,7 +3298,7 @@ impl TcpSession {
                     so_id: _,
                     client_proto,
                     accept_unsafe_request: _,
-                    http_hardening: _,
+                    http_hardening_profile: _,
                     http_request_ms: _,
                     fc_src: _,
                     fc_dst: _,
@@ -3611,7 +3613,7 @@ impl TcpSession {
                 fc_src: None,
                 fc_dst: None,
                 so_id: 0,
-                http_hardening: 0,
+                http_hardening_profile: crate::http_hardening::NO_PROFILE,
                 http_request_ms: 0,
                 parser_kind: ParserKind::H1,
                 mode,
@@ -4679,7 +4681,10 @@ impl TcpSession {
             p.set_hardening(hardening);
             p
         };
-        let hardening = self.facts.http_hardening;
+        let hardening = match self.facts.http_hardening_profile {
+            crate::http_hardening::NO_PROFILE => 0,
+            idx => crate::http_hardening::mask_at(idx),
+        };
         let mut h1_parser = new_parser(self.facts.accept_unsafe_request, hardening);
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there
         // in place (`index_head_in_place`): its blocks are descriptors over those bytes, names
