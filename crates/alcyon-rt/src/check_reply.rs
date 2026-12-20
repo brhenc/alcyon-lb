@@ -270,7 +270,9 @@ pub fn spop(b: &[u8], eof: bool) -> Option<Verdict> {
         return eof.then(invalid);
     }
     let flen = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
-    if flen == 0 {
+    // The 7 header bytes after the length are part of the frame: a shorter frame
+    // is invalid (and would otherwise slice `b[11..4 + flen]` backwards).
+    if flen < 7 {
         return Some(invalid());
     }
     if b.len() < 4 + flen {
@@ -292,7 +294,7 @@ pub fn spop(b: &[u8], eof: bool) -> Option<Verdict> {
     let mut disc_msg: Option<String> = None;
     let mut off = 0usize;
     while off < body.len() {
-        let (key_len, next) = decode_varint(body, off)?;
+        let Some((key_len, next)) = decode_varint(body, off) else { return Some(invalid()) };
         let Ok(key_len) = usize::try_from(key_len) else {
             return Some(invalid());
         };
@@ -308,7 +310,7 @@ pub fn spop(b: &[u8], eof: bool) -> Option<Verdict> {
         off += 1;
         match key {
             b"version" if b[4] == 101 => {
-                let (value, next) = read_typed_str(body, off, type_byte)?;
+                let Some((value, next)) = read_typed_str(body, off, type_byte) else { return Some(invalid()) };
                 let Some(value) = value else { return Some(invalid()) };
                 off = next;
                 match spop_version(value) {
@@ -318,7 +320,7 @@ pub fn spop(b: &[u8], eof: bool) -> Option<Verdict> {
                 }
             }
             b"max-frame-size" if b[4] == 101 => {
-                let (value, next) = read_typed_int(body, off, type_byte)?;
+                let Some((value, next)) = read_typed_int(body, off, type_byte) else { return Some(invalid()) };
                 let Some(value) = value else { return Some(invalid()) };
                 off = next;
                 if !(256..=16_380).contains(&value) {
@@ -327,19 +329,19 @@ pub fn spop(b: &[u8], eof: bool) -> Option<Verdict> {
                 seen_frame_size = true;
             }
             b"capabilities" if b[4] == 101 => {
-                let (value, next) = read_typed_str(body, off, type_byte)?;
+                let Some((value, next)) = read_typed_str(body, off, type_byte) else { return Some(invalid()) };
                 let Some(_) = value else { return Some(invalid()) };
                 off = next;
                 seen_caps = true;
             }
             b"status-code" if b[4] == 102 => {
-                let (value, next) = read_typed_int(body, off, type_byte)?;
+                let Some((value, next)) = read_typed_int(body, off, type_byte) else { return Some(invalid()) };
                 let Some(value) = value else { return Some(invalid()) };
                 off = next;
                 disc_code = value.min(0x63);
             }
             b"message" if b[4] == 102 => {
-                let (value, next) = read_typed_str(body, off, type_byte)?;
+                let Some((value, next)) = read_typed_str(body, off, type_byte) else { return Some(invalid()) };
                 let Some(value) = value else { return Some(invalid()) };
                 off = next;
                 if value.len() > 255 {
@@ -415,8 +417,13 @@ fn decode_varint(buf: &[u8], mut off: usize) -> Option<(u64, usize)> {
     loop {
         b = *buf.get(off)?;
         off += 1;
+        // At most 10 bytes fit a u64 (4 + 7 * 9 bits): more is undecodable, and a
+        // shift past 63 would overflow.
+        if shift > 60 {
+            return None;
+        }
         val = val.checked_add(u64::from(b) << shift)?;
-        shift = shift.checked_add(7)?;
+        shift += 7;
         if b < 128 {
             return Some((val, off));
         }
@@ -687,6 +694,33 @@ mod tests {
         let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(&payload);
         frame
+    }
+
+    #[test]
+    fn spop_hostile_frames_fail_without_panicking() {
+        // The reply comes from the server: a frame length under the 7-byte header, a
+        // varint with too many continuation bytes, or an item truncated inside a
+        // complete frame is an invalid frame, decided now, never a panic or a wait.
+        for flen in 1u8..=6 {
+            let f = [0, 0, 0, flen, 101, 0, 0, 0, 1, 0, 0];
+            let v = spop(&f, false).expect("decided");
+            assert_eq!((v.ok, v.status), (false, "L7RSP"), "flen {flen}");
+        }
+        let mut long = vec![0xf0u8];
+        long.extend([0xffu8; 16]);
+        long.push(0x01);
+        let mut f = vec![0, 0, 0, 0, 101, 0, 0, 0, 1, 0, 0];
+        f.extend(&long);
+        let n = u32::try_from(f.len() - 4).unwrap().to_be_bytes();
+        f[..4].copy_from_slice(&n);
+        let v = spop(&f, false).expect("decided");
+        assert_eq!((v.ok, v.status), (false, "L7RSP"));
+        // Key length 7 ("version") with only 3 bytes of it in the frame.
+        let mut f = vec![0, 0, 0, 0, 101, 0, 0, 0, 1, 0, 0, 0xf5];
+        let n = u32::try_from(f.len() - 4).unwrap().to_be_bytes();
+        f[..4].copy_from_slice(&n);
+        let v = spop(&f, false).expect("decided");
+        assert_eq!((v.ok, v.status), (false, "L7RSP"));
     }
 
     #[test]
