@@ -17720,7 +17720,8 @@ impl EngineDispatcher<'_> {
                     // delivered either way. `n` of 0 (unset) is no limit. The check runs on
                     // the head as the server sent it, before the `rewrite` edits it.
                     let glitch_threshold = entry.sess.h1_be_glitches_threshold;
-                    if glitch_threshold != 0 {
+                    // Only a relaxed backend (`accept-unsafe`) lets a glitch through.
+                    if glitch_threshold != 0 && accept {
                         if alcyon_proto::response_head::head_has_glitch(&entry.sess.rep.readable()[..total_hdr_len], accept) {
                             let n = entry.sess.srv_glitches.saturating_add(1);
                             entry.sess.srv_glitches = n;

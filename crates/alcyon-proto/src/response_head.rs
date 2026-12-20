@@ -657,16 +657,14 @@ pub fn check_response_head_with(head: &[u8], accept_unsafe: bool, field: impl Fn
     count_head_scan();
     #[cfg(debug_assertions)]
     PARSES.with(|c| c.set(c.get() + 1));
-    let mut glitch = false;
-    fast_check(head, accept_unsafe, field).unwrap_or_else(|| full_check(head, accept_unsafe, &mut glitch))
+    fast_check(head, accept_unsafe, field).unwrap_or_else(|| full_check(head, accept_unsafe))
 }
 
 /// [`check_response_head`], not counted (what a debug build checks an index the h2 server
 /// codec made against, X3b-2).
 #[must_use]
 pub fn check_response_head_uncounted(head: &[u8], accept_unsafe: bool) -> ResponseHead {
-    let mut glitch = false;
-    fast_check(head, accept_unsafe, |_, _, _| {}).unwrap_or_else(|| full_check(head, accept_unsafe, &mut glitch))
+    fast_check(head, accept_unsafe, |_, _, _| {}).unwrap_or_else(|| full_check(head, accept_unsafe))
 }
 
 /// Whether the head carried a glitch the `accept_unsafe` let through (one glitch per head,
@@ -682,12 +680,11 @@ pub fn head_has_glitch(head: &[u8], accept_unsafe: bool) -> bool {
 /// `check_response_head` the long way, building the head written again when there is one.
 #[cold]
 #[inline(never)]
-fn full_check(head: &[u8], accept_unsafe: bool, glitch: &mut bool) -> ResponseHead {
+fn full_check(head: &[u8], accept_unsafe: bool) -> ResponseHead {
     let mut headers = Vec::new();
     let Some(p) = parse(head, accept_unsafe, |h| headers.push(h)) else {
         return ResponseHead::Invalid;
     };
-    *glitch = p.glitch;
     let (mut xfer_enc, mut te_chunked, mut chnk, mut te_other) = (false, false, false, false);
     let mut cl: Option<u64> = None;
     let mut dirty = !p.canonical_start;
@@ -1026,12 +1023,10 @@ mod tests {
                     if let ResponseHead::Valid { index, .. } = &mut fast {
                         *index = None;
                     }
-                    let mut g2 = false;
-                    assert_eq!(fast, full_check(head, accept, &mut g2), "{} accept={accept}", head.escape_ascii());
+                    assert_eq!(fast, full_check(head, accept), "{} accept={accept}", head.escape_ascii());
                     assert!(matches!(fast, ResponseHead::Valid { rewrite: None, .. }));
                 } else {
-                    let mut g = false;
-                    let left_as_it_came = matches!(full_check(head, accept, &mut g), ResponseHead::Valid { rewrite: None, .. });
+                    let left_as_it_came = matches!(full_check(head, accept), ResponseHead::Valid { rewrite: None, .. });
                     assert!(!left_as_it_came, "the fast path gave up on a head left as it came: {} accept={accept}", head.escape_ascii());
                 }
             }
