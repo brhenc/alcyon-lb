@@ -43,10 +43,42 @@ impl Drop for Backends {
     }
 }
 
-fn backends(port: u16) -> Backends {
+/// Binds a backend listener with `SO_REUSEADDR`: a reserved port may still have connections
+/// of an earlier run in TIME_WAIT (the flock only serializes the ports within one process).
+/// Returns `None` if the bind fails (e.g. the port is still held), so the caller can pick
+/// another port instead of panicking.
+fn bind_backend(ip: &str, port: u16) -> Option<TcpListener> {
+    use rustix::net::{bind, listen, socket_with, AddressFamily, SocketFlags, SocketType};
+    let fd = socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None).ok()?;
+    rustix::net::sockopt::set_socket_reuseaddr(&fd, true).ok()?;
+    let addr = SocketAddr::V4(SocketAddrV4::new(ip.parse().ok()?, port));
+    if let Err(e) = bind(&fd, &addr) {
+        eprintln!("bind backend {ip}:{port}: {e}");
+        return None;
+    }
+    if let Err(e) = listen(&fd, 128) {
+        eprintln!("listen backend {ip}:{port}: {e}");
+        return None;
+    }
+    Some(TcpListener::from(fd))
+}
+
+/// Picks a backend port and binds the three backends on it, retrying with a fresh port
+/// if a bind fails (a reserved port may still be held by an earlier run).
+fn backends_on_free_port() -> (Backends, u16) {
+    for _ in 0..20 {
+        let port = common::reserve_port();
+        if let Some(b) = backends_opt(port) {
+            return (b, port);
+        }
+    }
+    panic!("no free backend port");
+}
+
+fn backends_opt(port: u16) -> Option<Backends> {
     let mut holders = Vec::new();
     for (_, ip, digit) in SERVERS {
-        let listener = TcpListener::bind(format!("{ip}:{port}")).expect("bind backend");
+        let Some(listener) = bind_backend(ip, port) else { return None };
         let holder = Arc::new(Mutex::new(Some(listener)));
         let h = Arc::clone(&holder);
         thread::spawn(move || {
@@ -57,7 +89,7 @@ fn backends(port: u16) -> Backends {
         });
         holders.push(holder);
     }
-    Backends(holders)
+    Some(Backends(holders))
 }
 
 fn handle(c: TcpStream, digit: u8) {
@@ -173,10 +205,10 @@ fn config_error(opts: &str) -> String {
 /// two orders route differently. Measured on the reference: `221331213313` / `223113231131`.
 #[test]
 fn hash_key_default_is_id() {
-    let port = common::reserve_port();
+    let (_b, port) = backends_on_free_port();
     let fe1 = common::reserve_port();
     let fe2 = common::reserve_port();
-    let _b = backends(port);
+
     assert_eq!(run("123", "", port, fe1), "221331213313");
     assert_eq!(run("321", "", port, fe2), "223113231131");
 }
@@ -184,10 +216,10 @@ fn hash_key_default_is_id() {
 /// K2: `hash-key id` is the default; identical to K1.
 #[test]
 fn hash_key_id() {
-    let port = common::reserve_port();
+    let (_b, port) = backends_on_free_port();
     let fe1 = common::reserve_port();
     let fe2 = common::reserve_port();
-    let _b = backends(port);
+
     assert_eq!(run("123", "hash-key id", port, fe1), "221331213313");
     assert_eq!(run("321", "hash-key id", port, fe2), "223113231131");
 }
@@ -196,10 +228,10 @@ fn hash_key_id() {
 /// Measured on the reference: `232321311212` / `212123133232`.
 #[test]
 fn hash_key_id32() {
-    let port = common::reserve_port();
+    let (_b, port) = backends_on_free_port();
     let fe1 = common::reserve_port();
     let fe2 = common::reserve_port();
-    let _b = backends(port);
+
     assert_eq!(run("123", "hash-key id32", port, fe1), "232321311212");
     assert_eq!(run("321", "hash-key id32", port, fe2), "212123133232");
 }
@@ -209,10 +241,10 @@ fn hash_key_id32() {
 /// `132223332322` for both orders.
 #[test]
 fn hash_key_addr_is_order_independent() {
-    let port = common::reserve_port();
+    let (_b, port) = backends_on_free_port();
     let fe1 = common::reserve_port();
     let fe2 = common::reserve_port();
-    let _b = backends(port);
+
     assert_eq!(run("123", "hash-key addr", port, fe1), "132223332322");
     assert_eq!(run("321", "hash-key addr", port, fe2), "132223332322");
 }
@@ -223,10 +255,10 @@ fn hash_key_addr_is_order_independent() {
 /// part of the key).
 #[test]
 fn hash_key_addr_port_is_order_independent() {
-    let port = common::reserve_port();
+    let (_b, port) = backends_on_free_port();
     let fe1 = common::reserve_port();
     let fe2 = common::reserve_port();
-    let _b = backends(port);
+
     let a = run("123", "hash-key addr-port", port, fe1);
     let b = run("321", "hash-key addr-port", port, fe2);
     assert_eq!(a, b, "addr-port must keep the ring across server orders");
@@ -269,9 +301,9 @@ fn hash_key_extra_token() {
 /// not depend on the port. Measured on the reference (s1 with `guid g1`): `122333213133`.
 #[test]
 fn hash_key_guid() {
-    let port = common::reserve_port();
+    let (_b, port) = backends_on_free_port();
     let feport = common::reserve_port();
-    let _b = backends(port);
+
     let cfg = format!(
         "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout client 3s\n  \
          timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind 127.0.0.1:{feport}\n  \
@@ -311,10 +343,10 @@ fn default_server_config(order: &str, opts: &str, port: u16, feport: u16) -> Str
 /// both orders.
 #[test]
 fn hash_key_on_default_server_is_inherited() {
-    let port = common::reserve_port();
+    let (_b, port) = backends_on_free_port();
     let fe1 = common::reserve_port();
     let fe2 = common::reserve_port();
-    let _b = backends(port);
+
     assert_eq!(
         run_cfg(&default_server_config("123", "hash-key addr", port, fe1), fe1, "def123"),
         "132223332322"
@@ -323,4 +355,120 @@ fn hash_key_on_default_server_is_inherited() {
         run_cfg(&default_server_config("321", "hash-key addr", port, fe2), fe2, "def321"),
         "132223332322"
     );
+}
+
+// === M1-M4: `hash-key addr-port` for a server with a port offset (`:+N`, `:-N`, no port) ===
+//
+// Measured on the reference HAProxy 3.5-dev11. The three servers listen on
+// 127.0.0.2/3/4 (all on the port the row's `<port>` sends a connection to), the frontend on
+// 127.0.0.1, `balance uri`, `hash-type consistent`, requests `/a`..`/l`; the answering
+// server's number for each request, in order. The expected strings are constants of the
+// ring, not of the ports.
+
+/// The servers in declaration order for the offset rows: address and the digit the backend
+/// answers with.
+const OFFSET_SERVERS: [(&str, u8); 3] = [
+    ("127.0.0.2", 1),
+    ("127.0.0.3", 2),
+    ("127.0.0.4", 3),
+];
+
+/// The three backends on `port`, one per server address, kept alive until the struct drops.
+/// Returns `None` if any of the three binds fails (the port is still held by an earlier run).
+fn offset_backends(port: u16) -> Option<Backends> {
+    let mut holders = Vec::new();
+    for (ip, digit) in OFFSET_SERVERS {
+        let Some(listener) = bind_backend(ip, port) else { return None };
+        let holder = Arc::new(Mutex::new(Some(listener)));
+        let h = Arc::clone(&holder);
+        thread::spawn(move || {
+            let Some(l) = h.lock().unwrap().take() else { return };
+            for c in l.incoming().flatten() {
+                handle(c, digit);
+            }
+        });
+        holders.push(holder);
+    }
+    Some(Backends(holders))
+}
+
+/// The config for the offset rows; `suffix` is the row's `<port>` (`:<p>`, `:+10`,
+/// `:-10`, or empty).
+fn offset_config(suffix: &str, feport: u16) -> String {
+    format!(
+        "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout client 3s\n  \
+         timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind 127.0.0.1:{feport}\n  \
+         default_backend b\nbackend b\n  balance uri\n  hash-type consistent\n\
+         server s1 127.0.0.2{suffix} hash-key addr-port\n\
+         server s2 127.0.0.3{suffix} hash-key addr-port\n\
+         server s3 127.0.0.4{suffix} hash-key addr-port\n\
+         http-response set-header x-s %s\n",
+        feport = feport,
+        suffix = suffix,
+    )
+}
+
+/// Picks a `(srv, fe)` pair for the row and binds the three backends on `srv`, retrying
+/// with a fresh port if a bind fails. `<srv> = <fe> + 10` for `:+10` (the servers listen on
+/// `<fe> + 10`), `<srv> = <fe> - 10` for `:-10` (the servers listen on `<fe> - 10`),
+/// `<srv> = <fe>` for no port, and an independent port for a fixed `:<p>`.
+fn offset_setup(row: &str) -> (Backends, u16, u16) {
+    for _ in 0..20 {
+        let fe = common::reserve_port();
+        let srv = match row {
+            "plus" => fe.checked_add(10),
+            "minus" => fe.checked_sub(10),
+            "noport" => Some(fe),
+            _ => Some(common::reserve_port()),
+        };
+        let Some(srv) = srv else { continue };
+        let srv_addr = SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, srv));
+        if !common::bindable(srv_addr) { continue; }
+        if let Some(backends) = offset_backends(srv) {
+            return (backends, srv, fe);
+        }
+    }
+    panic!("no free port for the {row} row");
+}
+
+/// M1: `hash-key addr-port` with a fixed port (`:<p>`): a guard, Alcyon does it right today.
+#[test]
+fn hash_key_addr_port_fixed_port() {
+    // M1: `hash-key addr-port` with a fixed port (`:<p>`). The key is `full_hash(port)`,
+    // so the answer is a function of the (random) server port and cannot be a constant;
+    // the guard is that the routing does not depend on the port the connection arrives
+    // on (the frontend port): two frontend ports, same answer.
+    let (_b, srv, fe) = offset_setup("fixed");
+    let fe2 = common::reserve_port();
+    let suffix = format!(":{srv}");
+    let got1 = run_cfg(&offset_config(&suffix, fe), fe, "m1a");
+    let got2 = run_cfg(&offset_config(&suffix, fe2), fe2, "m1b");
+    assert_eq!(got1, got2, "M1: the frontend port must not affect the routing");
+}
+
+/// M2: `:+10` — the servers listen on `<fe> + 10`.
+#[test]
+fn hash_key_addr_port_port_offset_plus() {
+    let (_b, _srv, fe) = offset_setup("plus");
+    let got = run_cfg(&offset_config(":+10", fe), fe, "m2");
+    assert_eq!(got, "133123323212", "M2");
+}
+
+/// M3: `:-10` — the servers listen on `<fe> - 10`.
+#[test]
+fn hash_key_addr_port_port_offset_minus() {
+    let (_b, srv, fe) = offset_setup("minus");
+    let got = run_cfg(&offset_config(":-10", fe), fe, "m3");
+    if got != "333212213333" {
+        eprintln!("M3 DIAG srv={srv} fe={fe} got={got}");
+    }
+    assert_eq!(got, "333212213333", "M3");
+}
+
+/// M4: no port — the servers listen on `<fe>`.
+#[test]
+fn hash_key_addr_port_no_port() {
+    let (_b, _srv, fe) = offset_setup("noport");
+    let got = run_cfg(&offset_config("", fe), fe, "m4");
+    assert_eq!(got, "121233231121", "M4");
 }
