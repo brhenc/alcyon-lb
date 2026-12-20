@@ -420,6 +420,23 @@ fn strtoul0(s: &str) -> u64 {
     u64::from_str_radix(&digits[..end], radix).unwrap_or(if end == 0 { 0 } else { u64::MAX })
 }
 
+/// C's `strtoul(s, NULL, 0)` with the sign handled: a leading `+` or `-` is consumed, the
+/// magnitude is parsed, and a `-` negates it (wrapping to a huge unsigned value, as C does).
+fn strtoul0_signed(s: &str) -> u64 {
+    let t = s.trim_start();
+    let (neg, t) = match t.as_bytes().first() {
+        Some(b'+') => (false, &t[1..]),
+        Some(b'-') => (true, &t[1..]),
+        _ => (false, t),
+    };
+    let magnitude = strtoul0(t);
+    if neg {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    }
+}
+
 /// A timer of `show sess`: `HAProxy`'s `human_time(TICKS_TO_MS(exp - now_ms), 1000)`.
 fn sess_timer(ms: Option<i64>) -> String {
     match ms {
@@ -472,7 +489,7 @@ impl CliLevel {
             "show anon", "set anon on", "set anon off", "debug dev hash",
             // Checked by its handler: without `expert-mode on`, which only an admin can
             // set, it answers "restricted to expert mode only" whatever the level.
-            "debug dev loop",
+            "debug dev loop", "debug dev write",
         ] {
             if is(p) {
                 return Self::User;
@@ -611,6 +628,8 @@ pub struct CliApplet {
     table_dump: Option<TableDump>,
     /// A `show stat` being written, a buffer at a time (`pump_table`, T572).
     stat_dump: Option<crate::stats_stream::Dump>,
+    /// A `debug dev write` payload being written, a chunk at a time (`pump_table`).
+    write_dump: Option<WriteDump>,
 }
 
 /// An `add map <id> <<[pattern]` waiting for its payload: the command with the marker
@@ -622,6 +641,14 @@ struct Payload {
     head: usize,
     body: String,
     end: String,
+}
+
+/// A `debug dev write` payload being written, a chunk at a time (`pump_table`).
+struct WriteDump {
+    /// Total bytes of the payload (`tune.bufsize - 1` at most).
+    total: u64,
+    /// Bytes already written.
+    pos: u64,
 }
 
 /// Where a `show table` is: the filters, the proxy and the slot of its table to read next.
@@ -724,6 +751,7 @@ impl CliApplet {
             chain_left: 1,
             table_dump: None,
             stat_dump: None,
+            write_dump: None,
         }
     }
 
@@ -1419,6 +1447,8 @@ impl CliApplet {
                     self.finish_msg("");
                 }
             }
+        } else if cmd == "debug dev write" || cmd.starts_with("debug dev write ") {
+            self.handle_debug_dev_write(cmd);
         } else if cmd == "debug dev loop" || cmd.starts_with("debug dev loop ") {
             if !self.expert {
                 self.finish_msg("This command is restricted to expert mode only.");
@@ -2734,6 +2764,39 @@ impl CliApplet {
         self.stat_dump = Some(crate::stats_stream::Dump::new(crate::stats_stream::Page::Rows(rows), false, 0));
     }
 
+    /// Fills `out_buf` with the next chunk of a `debug dev write` payload: `.` everywhere
+    /// except a `\n` at every 64th byte below the total. The payload is `tune.bufsize - 1`
+    /// bytes at most; it is written in chunks of [`STAT_CHUNK`] so no buffer of the
+    /// payload's size is ever allocated. The last chunk ends the answer: the payload's
+    /// trailing `\n` (when it ends on one) is stripped by the message writer, so the
+    /// terminator below replaces it.
+    fn write_chunk(&mut self) {
+        let Some(mut d) = self.write_dump.take() else { return };
+        let budget = STAT_CHUNK as u64;
+        let start = d.pos;
+        let mut end = (start + budget).min(d.total);
+        // The payload's last byte is a `\n` when the total is 1 mod 64 (and >= 65); the
+        // message writer strips trailing newlines, so it is not written.
+        let strip = end == d.total && d.total >= 65 && d.total % 64 == 1;
+        if strip {
+            end -= 1;
+        }
+        self.out_buf.resize((end - start) as usize, 0);
+        for (i, b) in self.out_buf.iter_mut().enumerate() {
+            let idx = start + i as u64;
+            *b = if idx >= 64 && idx % 64 == 0 { b'\n' } else { b'.' };
+        }
+        if strip || end >= d.total {
+            // The payload is out: the terminator, then the finish newline.
+            self.out_buf.push(b'\n');
+            self.close_command();
+            self.write_dump = None;
+        } else {
+            d.pos = end;
+            self.write_dump = Some(d);
+        }
+    }
+
     /// Puts the next buffer of a running `show stat` in the (empty) output buffer; the
     /// answer's end once the rows are out.
     fn stat_chunk(&mut self, ctx: &AppletContext) {
@@ -3433,13 +3496,15 @@ impl CliApplet {
     /// is then due again at once, so that one dump does not hold the worker).
     pub fn pump_table(&mut self, ctx: &AppletContext) {
         let mut sent = 0usize;
-        let budget = if self.stat_dump.is_some() { STAT_CHUNK } else { PUMP_BUDGET };
+        let budget = if self.stat_dump.is_some() || self.write_dump.is_some() { STAT_CHUNK } else { PUMP_BUDGET };
         while self.table_pending() && sent < budget && !self.is_done {
             if self.out_buf.is_empty() {
                 self.out_offset = 0;
                 // The last chunk ends the answer, so it is never empty.
                 if self.stat_dump.is_some() {
                     self.stat_chunk(ctx);
+                } else if self.write_dump.is_some() {
+                    self.write_chunk();
                 } else {
                     self.table_chunk(ctx, TABLE_CHUNK);
                 }
@@ -3457,13 +3522,14 @@ impl CliApplet {
         if self.is_done {
             self.table_dump = None;
             self.stat_dump = None;
+            self.write_dump = None;
         }
     }
 
     /// Whether a `show table` or `show stat` has more to send once what is queued is written.
     #[must_use]
     pub fn table_pending(&self) -> bool {
-        self.table_dump.is_some() || self.stat_dump.is_some()
+        self.table_dump.is_some() || self.stat_dump.is_some() || self.write_dump.is_some()
     }
 
     /// `shutdown sessions server <be>/<srv>` (`cli_parse_shutdown_sessions_server`): every
@@ -4633,6 +4699,29 @@ impl CliApplet {
         } else {
             ""
         });
+    }
+
+    /// `debug dev write [size]` (src/debug.c:1497): writes `size` bytes of `.`, with a `\n`
+    /// written over the byte at index 64, 128, 192, ... below `size`, streamed in chunks
+    /// through the output path. Expert-mode only (the check runs before the size check);
+    /// the size is `strtoul(args[3], NULL, 0)` (the prefix decides the base, a non-number
+    /// parses as 0). A size at or above `tune.bufsize` is refused. Extra words are ignored.
+    fn handle_debug_dev_write(&mut self, cmd: &str) {
+        if !self.expert {
+            self.finish_msg("This command is restricted to expert mode only.");
+            return;
+        }
+        let size = cmd.split_whitespace().nth(3);
+        let Some(size) = size else {
+            self.finish_err("Missing output size.");
+            return;
+        };
+        let size = strtoul0_signed(size);
+        if size >= crate::buf::get_bufsize() as u64 {
+            self.finish_err("Output too large, must be <tune.bufsize.");
+            return;
+        }
+        self.write_dump = Some(WriteDump { total: size, pos: 0 });
     }
 
     /// Ends a command that answers `msg` (empty for success): HAProxy's CLI prints the message
