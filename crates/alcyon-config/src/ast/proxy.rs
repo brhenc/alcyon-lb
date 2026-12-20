@@ -737,6 +737,28 @@ impl BindConfig {
     }
 }
 
+/// Which way a `filter bwlim-*` filter throttles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BwlimDirection {
+    /// `bwlim-in`: bytes forwarded to the server.
+    In,
+    /// `bwlim-out`: bytes forwarded to the client.
+    Out,
+}
+
+/// A `filter bwlim-in|bwlim-out <name> default-limit <size> default-period <time>` line,
+/// in per-stream mode only (the shared `key`/`table` mode stays refused). A
+/// `set-bandwidth-limit` naming the filter takes its limits from the rule, falling back
+/// to these defaults for each of `limit` and `period` the rule omits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BwlimFilter {
+    pub direction: BwlimDirection,
+    pub name: String,
+    pub default_limit: u32,
+    /// Milliseconds.
+    pub default_period_ms: u32,
+}
+
 /// A `listen` proxy section combining frontend and backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -918,6 +940,8 @@ pub struct ListenSection {
     pub allbackups: bool,
     /// Stick table configuration.
     pub stick_table: Option<StickTableConfigAst>,
+    /// `filter bwlim-in|bwlim-out` lines, in per-stream mode.
+    pub bwlim_filters: Vec<BwlimFilter>,
     /// Stick rules.
     pub stick_rules: Vec<StickRule>,
     /// TCP-request inspect delay.
@@ -1208,6 +1232,7 @@ impl Default for ListenSection {
             balance_set: false,
             allbackups: false,
             stick_table: None,
+            bwlim_filters: Vec::new(),
             stick_rules: Vec::new(),
             tcp_req_inspect_delay: None,
             tcp_req_conn_rules: Vec::new(),
@@ -1372,6 +1397,8 @@ pub struct FrontendSection {
     pub log_opts: u8,
     /// Stick table configuration.
     pub stick_table: Option<StickTableConfigAst>,
+    /// `filter bwlim-in|bwlim-out` lines, in per-stream mode.
+    pub bwlim_filters: Vec<BwlimFilter>,
     /// Stick rules.
     pub stick_rules: Vec<StickRule>,
     /// TCP-request inspect delay.
@@ -1477,6 +1504,7 @@ impl Default for FrontendSection {
             idle_close_on_response: None,
             log_opts: 0,
             stick_table: None,
+            bwlim_filters: Vec::new(),
             stick_rules: Vec::new(),
             tcp_req_inspect_delay: None,
             tcp_req_conn_rules: Vec::new(),
@@ -1628,6 +1656,8 @@ pub struct BackendSection {
     pub acls: Vec<AclRule>,
     /// Stick table configuration.
     pub stick_table: Option<StickTableConfigAst>,
+    /// `filter bwlim-in|bwlim-out` lines, in per-stream mode.
+    pub bwlim_filters: Vec<BwlimFilter>,
     /// Stick rules.
     pub stick_rules: Vec<StickRule>,
     /// TCP-request inspect delay.
@@ -1770,6 +1800,7 @@ impl Default for BackendSection {
             srvexp: Vec::new(),
             acls: Vec::new(),
             stick_table: None,
+            bwlim_filters: Vec::new(),
             stick_rules: Vec::new(),
             tcp_req_inspect_delay: None,
             tcp_req_content_rules: Vec::new(),

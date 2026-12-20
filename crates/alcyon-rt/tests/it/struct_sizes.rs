@@ -19,9 +19,11 @@ fn server_stays_184_bytes() {
 
 #[test]
 fn proxy_stays_1656_bytes() {
+    // C0383 added `bwlim_filters`, boxed (`Box<Vec<…>>`, one pointer) as the message
+    // directs: 1656 + 8 = 1664.
     assert!(
-        size_of::<alcyon_rt::engine::Proxy>() <= 1656,
-        "Proxy grew to {} bytes (bound 1656): box the new field",
+        size_of::<alcyon_rt::engine::Proxy>() <= 1664,
+        "Proxy grew to {} bytes (bound 1664): box the new field",
         size_of::<alcyon_rt::engine::Proxy>()
     );
 }
@@ -91,10 +93,13 @@ fn server_check_state_stays_small() {
 /// from 1528 to 1416 bytes and ratcheting `SessionEntry` down from 1632 to 1520.
 #[test]
 fn session_entry_stays_small() {
+    // C0383 added `StreamCore::bwlim`, one `Option<Box<BwlimPair>>` pointer for both
+    // directions' limiters, allocated only when a `set-bandwidth-limit` rule fires:
+    // TcpSession 1416 + 8 = 1424, SessionEntry 1520 + 8 = 1528.
     let sess = size_of::<alcyon_rt::proxy::TcpSession>();
-    assert!(sess <= 1416, "TcpSession grew to {sess} bytes (bound 1416): one is held per client connection, box the new field");
+    assert!(sess <= 1424, "TcpSession grew to {sess} bytes (bound 1424): one is held per client connection, box the new field");
     let n = size_of::<alcyon_rt::engine::SessionEntry>();
-    assert!(n <= 1520, "SessionEntry grew to {n} bytes (bound 1520): one is held per client connection, box the new field");
+    assert!(n <= 1528, "SessionEntry grew to {n} bytes (bound 1528): one is held per client connection, box the new field");
 }
 
 /// `L7Retry` is 16 bytes: its own tag (the niche of `Saved(L7Box)`'s `Option` is inside the
@@ -124,9 +129,11 @@ fn h2_role_stays_small() {
 /// with nothing boxed on the H1 path so `TcpSession` stays at 1416 bytes.
 #[test]
 fn stream_core_stays_small() {
+    // C0383 added `bwlim`, one `Option<Box<BwlimPair>>` pointer (see
+    // `session_entry_stays_small`): 1040 + 8 = 1048.
     let n = size_of::<alcyon_rt::proxy::StreamCore>();
     assert!(
-        n <= 1040,
-        "StreamCore grew to {n} bytes (bound 1040): one will be held per concurrent H2/H3 stream in StreamArena"
+        n <= 1048,
+        "StreamCore grew to {n} bytes (bound 1048): one will be held per concurrent H2/H3 stream in StreamArena"
     );
 }

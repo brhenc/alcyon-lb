@@ -115,6 +115,10 @@ pub enum TcpReqContentAction {
     UnsetVar { var_name: String },
     /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
     SetVarsFromMap { scope: String, file: String, type_: String },
+    /// `set-bandwidth-limit <name> [limit <size>] [period <time>]`: throttle this stream
+    /// through the `filter bwlim-*` named `name`; each of `limit` and `period` omitted
+    /// takes the filter's `default-limit` / `default-period` (period in ms).
+    SetBandwidthLimit { name: String, limit: Option<u32>, period_ms: Option<u32> },
     SetSrc { expr: String },
     SetDst { expr: String },
     SetSrcPort { expr: String },

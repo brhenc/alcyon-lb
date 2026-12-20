@@ -1619,6 +1619,82 @@ pub const NOLINGER_CLI: u8 = 4;
 /// Bit 3 of `TcpSession::bc_flags`: the server side closes with RST (`option nolinger`).
 pub const NOLINGER_SRV: u8 = 8;
 
+/// A per-stream bandwidth limiter (`filter bwlim-in|bwlim-out`, C0383): a token bucket
+/// holding `limit` bytes per `period_ms`, refilled at that rate. A `set-bandwidth-limit`
+/// arms one on the stream, with the rule's values or the filter's defaults; a limit or
+/// period of 0 disables it. One is held per direction, only once a rule fires, so a
+/// stream that never sees the action pays nothing on the forward path.
+#[derive(Clone, Copy)]
+pub struct Bwlim {
+    pub limit: u32,
+    pub period_ms: u32,
+    /// Milli-bytes available, capped at `limit * 1000`.
+    tokens: u64,
+    /// Last accrual.
+    last: Tick,
+}
+
+impl Bwlim {
+    pub fn new(limit: u32, period_ms: u32, now: Tick) -> Self {
+        Bwlim { limit, period_ms, tokens: u64::from(limit) * 1000, last: now }
+    }
+
+    #[must_use]
+    pub fn unlimited(&self) -> bool {
+        self.limit == 0 || self.period_ms == 0
+    }
+
+    /// Accrues to `now` and returns how many of `n` bytes may go now, spending them.
+    pub fn allow(&mut self, now: Tick, n: usize) -> usize {
+        if self.unlimited() {
+            return n;
+        }
+        let elapsed = now.0.wrapping_sub(self.last.0) as u64;
+        if elapsed > 0 {
+            let gained = elapsed.saturating_mul(u64::from(self.limit) * 1000) / u64::from(self.period_ms);
+            self.tokens = self.tokens.saturating_add(gained).min(u64::from(self.limit) * 1000);
+            self.last = now;
+        }
+        let take = (n as u64).min(self.tokens / 1000);
+        self.tokens -= take * 1000;
+        take as usize
+    }
+
+    /// Milliseconds until at least one byte may go, when `allow` spent nothing.
+    #[must_use]
+    pub fn wait_ms(&self, now: Tick) -> u32 {
+        if self.unlimited() {
+            return 0;
+        }
+        let elapsed = now.0.wrapping_sub(self.last.0) as u64;
+        let gained = elapsed.saturating_mul(u64::from(self.limit) * 1000) / u64::from(self.period_ms);
+        if gained >= 1000 {
+            return 0;
+        }
+        let missing = 1000 - gained;
+        // ms for `missing` milli-bytes at limit*1000 per period_ms, rounded up.
+        u32::try_from(missing.saturating_mul(u64::from(self.period_ms)) / (u64::from(self.limit) * 1000) + 1).unwrap_or(u32::MAX)
+    }
+}
+
+/// Both directions' limiters on one stream, behind one pointer in [`StreamCore`]
+/// (C0383): a stream that never sees `set-bandwidth-limit` holds only the `None`.
+pub struct BwlimPair {
+    pub in_: Option<Bwlim>,
+    pub out: Option<Bwlim>,
+    /// When a throttled forward may go again, per side (set by the forward path, cleared
+    /// when it lets bytes through); merged into the side's deadline by `arm_client`/
+    /// `arm_server`.
+    pub cli_exp: Tick,
+    pub srv_exp: Tick,
+}
+
+impl BwlimPair {
+    pub(crate) fn new() -> Box<Self> {
+        Box::new(BwlimPair { in_: None, out: None, cli_exp: Tick::ETERNITY, srv_exp: Tick::ETERNITY })
+    }
+}
+
 /// Per-request / per-stream state factored out of [`TcpSession`] (E3-4).
 ///
 /// Embedded inline in [`TcpSession`] (`core`) so the HTTP/1 layout and access cost stay
@@ -1675,6 +1751,10 @@ pub struct StreamCore {
     pub max_retries: u16,
     pub srv_exp: Tick,
     pub conn_exp: Tick,
+    /// `filter bwlim-in` / `bwlim-out` armed by a `set-bandwidth-limit` rule (C0383),
+    /// held behind one pointer: `None` until a rule fires, and the forward path checks
+    /// the `None` only.
+    pub bwlim: Option<Box<BwlimPair>>,
     /// Earliest tick at which a failed connect may be retried.
     ///
     /// `HAProxy` calls this the turn-around state (`SC_ST_TAR`). After an asynchronous
@@ -2314,6 +2394,7 @@ impl StreamCore {
         // have, its connection none while streams are attached (T300).
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.client);
         local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        local.cli_exp = local.cli_exp.earliest(self.bwlim.as_ref().map_or(Tick::ETERNITY, |b| b.cli_exp));
     }
 
     /// [`Self::arm_client`] for a half-closed client, off the common pass.
@@ -2338,6 +2419,7 @@ impl StreamCore {
         }
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.server);
         self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        self.srv_exp = self.srv_exp.earliest(self.bwlim.as_ref().map_or(Tick::ETERNITY, |b| b.srv_exp));
     }
 
     /// [`Self::arm_server`] for a half-closed server, off the common pass.
@@ -2458,6 +2540,12 @@ impl StreamCore {
     #[inline]
     fn expire_server(&mut self, facts: &ConnFacts, now: Tick) -> bool {
         if self.srv_exp.is_expired(now) {
+            if self.bwlim.as_ref().is_some_and(|b| b.srv_exp.is_set() && b.srv_exp.is_expired(now) && !self.srv_exp.is_before(b.srv_exp)) {
+                // A `filter bwlim-in` wakeup, not `timeout server`: disarm and let the
+                // advance pass send what the bucket now allows and re-arm.
+                self.srv_exp = Tick::ETERNITY;
+                return false;
+            }
             if self.srv_timer_live(facts) {
                 self.srv_state = ScState::Error;
                 self.ending.get_or_insert(Ending::Timeout(Which::Server));
@@ -3272,6 +3360,7 @@ impl TcpSession {
                     max_retries: _,
                     srv_exp,
                     conn_exp,
+                    bwlim: _,
                     retry_after,
                     srv_park_exp,
                     target_addr,
@@ -3592,6 +3681,7 @@ impl TcpSession {
                 max_retries: retries,
                 srv_exp: Tick::ETERNITY,
                 conn_exp: Tick::ETERNITY,
+                bwlim: None,
                 retry_after: Tick::ETERNITY,
                 srv_park_exp: Tick::ETERNITY,
                 target_addr: None,
@@ -3920,6 +4010,18 @@ impl TcpSession {
         self.conn_retries = n;
         self.max_retries = n;
         self.flags.clear(sess_flags::REDISPATCHED);
+    }
+
+    /// `set-bandwidth-limit <name> [limit] [period]` (C0383): arms the stream's limiter
+    /// for the filter `name` declares, each of `limit`/`period_ms` omitted taking the
+    /// filter's defaults. A name no filter declares (the load refuses it) arms nothing.
+    pub fn set_bandwidth_limit(&mut self, filters: &[alcyon_config::BwlimFilter], name: &str, limit: Option<u32>, period_ms: Option<u32>, now: Tick) {
+        let Some(f) = filters.iter().find(|f| f.name == name) else { return };
+        let b = Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), now);
+        match f.direction {
+            alcyon_config::BwlimDirection::In => self.core.bwlim.get_or_insert_with(BwlimPair::new).in_ = Some(b),
+            alcyon_config::BwlimDirection::Out => self.core.bwlim.get_or_insert_with(BwlimPair::new).out = Some(b),
+        }
     }
 
     /// A retry on the server's answer (`do_l7_retry`): one retry is spent, the server
@@ -4817,14 +4919,14 @@ impl TcpSession {
     }
 
     /// Advances the client side. Returns `true` if anything changed.
-    fn process_cli(&mut self) -> bool {
+    fn process_cli(&mut self, now: Tick) -> bool {
         // Every error here is the client connection's: a TLS handshake that failed or
         // that the client left (T259), a TLS record that does not decrypt after it, a
         // socket error the transport does not map. It ends the client side now, as a
         // reset does, and as HAProxy does (EOF at once; `CR`, `CD` or `PR` by what was
         // under way, measured). Propagated, it ended nothing: the engine dropped it and
         // the session waited out a timeout (T261).
-        let changed_io = self.process_cli_io().unwrap_or_else(|e| {
+        let changed_io = self.process_cli_io(now).unwrap_or_else(|e| {
             if crate::buf::is_oom(&e) {
                 self.fail_alloc();
             } else {
@@ -5100,7 +5202,7 @@ impl TcpSession {
 
     #[allow(clippy::too_many_lines)]
     #[inline(always)]
-    fn process_cli_io(&mut self) -> io::Result<bool> {
+    fn process_cli_io(&mut self, now: Tick) -> io::Result<bool> {
         // A stream of an HTTP/2 connection has no socket: its owner moves its bytes (T280).
         if self.is_h2_child() {
             return Ok(false);
@@ -5760,6 +5862,17 @@ impl TcpSession {
         // be completed, so `HAProxy` sends nothing (measured on the oracle). An abandoned body
         // therefore contributes no send window, which the `window > 0` test below honors.
         let window = if self.req_body_abandoned() { 0 } else { self.rep_window() };
+        // `filter bwlim-out` (C0383): what the bucket lets go now; a throttle arms the
+        // client-side wake and leaves the rest in `rep` for the next pass.
+        let window = match self.core.bwlim.as_mut() {
+            Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {
+                let l = p.out.as_mut().unwrap();
+                let allowed = l.allow(now, window);
+                p.cli_exp = if allowed < window { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };
+                allowed
+            }
+            _ => window,
+        };
         if !self.is_h2() && self.cli_state.can_write() && window > 0 && !self.res_inspect_pending() {
             match self.cli.send(&mut self.cli_xprt, &self.core.rep.readable()[..window])? {
                 Io::Done(n) if n > 0 => {
@@ -5868,7 +5981,7 @@ impl TcpSession {
     /// Advances the server side. Returns `true` if anything changed.
     ///
     /// Mirrors 1.0's `process_srv()`.
-    fn process_srv(&mut self) -> io::Result<bool> {
+    fn process_srv(&mut self, now: Tick) -> io::Result<bool> {
         match self.srv_state {
             ScState::Init if self.facts.mode == Mode::Http => Ok(false),
             ScState::Init => {
@@ -5890,7 +6003,7 @@ impl TcpSession {
                     self.srv_state = ScState::Error;
                     return Ok(true);
                 }
-                self.process_srv_active()
+                self.process_srv_active(now)
             }
             _ => Ok(false),
         }
@@ -5954,8 +6067,8 @@ impl TcpSession {
         }
     }
 
-    fn process_srv_active(&mut self) -> io::Result<bool> {
-        let changed_io = self.process_srv_io()?;
+    fn process_srv_active(&mut self, now: Tick) -> io::Result<bool> {
+        let changed_io = self.process_srv_io(now)?;
 
         let changed_trans = self.process_srv_transitions();
         Ok(changed_io || changed_trans)
@@ -5963,7 +6076,18 @@ impl TcpSession {
 
     /// Writes the held request bytes to the server (the send half of [`Self::process_srv_io`]).
     /// `Ok(true)` when the request buffer or the server state moved.
-    fn send_req_to_server(&mut self, window: usize) -> io::Result<bool> {
+    fn send_req_to_server(&mut self, window: usize, now: Tick) -> io::Result<bool> {
+        // `filter bwlim-in` (C0383): what the bucket lets go now; a throttle arms the
+        // server-side wake and leaves the rest in `req` for the next pass.
+        let window = match self.core.bwlim.as_mut() {
+            Some(p) if p.in_.as_ref().is_some_and(|l| !l.unlimited()) => {
+                let l = p.in_.as_mut().unwrap();
+                let allowed = l.allow(now, window);
+                p.srv_exp = if allowed < window { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };
+                allowed
+            }
+            _ => window,
+        };
         let mut changed = false;
         let mut head_gone = false;
         if self.srv_state.can_write() && ((window > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()) {
@@ -6010,14 +6134,14 @@ impl TcpSession {
     /// src/stconn.c, run from `process_stream`/`back_establish` in src/stream.c) and the
     /// `AN_RES_INSPECT` verdict only follows, so a connect-time `reject` still delivers them.
     /// An error ends nothing here: the next `advance` meets it again.
-    pub fn flush_request_on_connect(&mut self) {
+    pub fn flush_request_on_connect(&mut self, now: Tick) {
         if self.facts.mode == Mode::Tcp && !self.socks4_active() && self.srv_xprt.is_ready() {
             let window = self.req_window();
-            let _ = self.send_req_to_server(window);
+            let _ = self.send_req_to_server(window, now);
         }
     }
 
-    fn process_srv_io(&mut self) -> io::Result<bool> {
+    fn process_srv_io(&mut self, now: Tick) -> io::Result<bool> {
         let mut changed = false;
 
         // A `socks4` tunnel completes before any traffic: the 16-byte request goes out,
@@ -6133,7 +6257,7 @@ impl TcpSession {
         // session without HTX, a head not whole in the window or no h2 layer, none of which a
         // deferred head on a writable h2 layer (not blocked, else written above) can be.
         debug_assert!(self.req_head_deferred.is_none() || window == 0 || !self.srv_state.can_write(), "a deferred head the h2 layer did not take");
-        if self.send_req_to_server(window)? {
+        if self.send_req_to_server(window, now)? {
             changed = true;
         }
 
@@ -6281,8 +6405,8 @@ impl TcpSession {
     pub fn advance(&mut self, now: Tick) {
         self.local.passes_ran_out = false;
         for pass in 0..16 {
-            let a = self.process_cli();
-            let b = self.process_srv().unwrap_or_else(|e| {
+            let a = self.process_cli(now);
+            let b = self.process_srv(now).unwrap_or_else(|e| {
                 if crate::buf::is_oom(&e) {
                     self.fail_alloc();
                 } else {
@@ -6339,7 +6463,11 @@ impl TcpSession {
             return true;
         }
         if self.local.cli_exp.is_expired(now) {
-            if self.cli_timer_live() {
+            if self.core.bwlim.as_ref().is_some_and(|b| b.cli_exp.is_set() && b.cli_exp.is_expired(now) && !self.local.cli_exp.is_before(b.cli_exp)) {
+                // A `filter bwlim-out` wakeup, not `timeout client`: disarm and let the
+                // advance pass send what the bucket now allows and re-arm.
+                self.local.cli_exp = Tick::ETERNITY;
+            } else if self.cli_timer_live() {
                 // An HTTP/2 connection that is idle gets a GOAWAY (`NO_ERROR`, the last
                 // stream it opened) at the end of `timeout client`, and the same again,
                 // with the close, at the end of the next one (measured on HAProxy 3.5,

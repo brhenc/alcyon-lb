@@ -102,6 +102,7 @@ mod stats_show_desc_node;
 mod stats_show_node_validation;
 mod stats_unknown_words;
 mod stick_table_keywords;
+mod bwlim;
 mod tcp_response_content;
 mod timeout_keywords;
 mod timer_overflow;

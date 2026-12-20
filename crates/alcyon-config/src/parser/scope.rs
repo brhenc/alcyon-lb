@@ -38,7 +38,7 @@ pub(crate) fn check(tokens: &[Token]) -> Result<(), ConfigError> {
     let name = kw.text.as_str();
     match name {
         "lua-load" | "lua-load-per-thread" | "lua-prepend-path" | "ssl-engine" | "ssl-mode-async" | "ssl-propquery"
-        | "ssl-provider" | "ssl-provider-path" | "tune.ssl.async" | "filter" | "compression" | "use-service"
+        | "ssl-provider" | "ssl-provider-path" | "tune.ssl.async" | "compression" | "use-service"
         | "use-fcgi-app" | "peers" | "cache" | "fcgi-app" => return Err(refuse(kw, name)),
         _ if name.starts_with("tune.lua.") => return Err(refuse(kw, name)),
         // an action of an HTTP rule (tcp-request already refuses `lua.*`: "lua actions require Lua support")

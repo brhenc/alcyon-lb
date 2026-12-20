@@ -70,6 +70,9 @@ thread_local! {
     static RES_HTX: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     /// Nice value set by `http-request`/`http-response set-nice`, read once `http_step` finishes.
     static PENDING_NICE: Cell<Option<i16>> = const { Cell::new(None) };
+    /// `set-bandwidth-limit` fired by a `http-response` rule: (filter name, limit, period),
+    /// applied by `apply_http_response_rules_in` once the rule list is done, as `set-nice` is.
+    static PENDING_BWLIM: std::cell::RefCell<Option<(Box<str>, Option<u32>, Option<u32>)>> = const { std::cell::RefCell::new(None) };
     /// Active stream log level during response-rule evaluation (`set-log-level`), and
     /// captured levels for `do-log` in `http-response` / `http-after-response`.
     static RES_LOG_LEVEL: Cell<i8> = const { Cell::new(0) };
@@ -2367,6 +2370,9 @@ pub struct Proxy {
     pub monitor: Option<Box<Monitor>>,
     pub acls: alcyon_sample::Acls,
     pub stick_table: Option<Arc<StickTable>>,
+    /// `filter bwlim-in|bwlim-out` declarations (C0383): what `set-bandwidth-limit`
+    /// looks a filter's defaults up in.
+    pub bwlim_filters: Box<Vec<alcyon_config::BwlimFilter>>,
     pub stick_rules: Vec<StickRule>,
     pub tcp_req_conn_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqConnRule>>,
     pub tcp_req_session_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqSessionRule>>,
@@ -7146,6 +7152,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         acls,
         stick_table,
         stick_rules: listen.stick_rules.clone(),
+        bwlim_filters: Box::new(listen.bwlim_filters.clone()),
         tcp_req_conn_rules: listen.tcp_req_conn_rules.clone(),
         tcp_req_session_rules: listen.tcp_req_session_rules.clone(),
         tcp_req_content_rules,
@@ -7377,6 +7384,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         acls,
         stick_table,
         stick_rules: fe.stick_rules.clone(),
+        bwlim_filters: Box::new(fe.bwlim_filters.clone()),
         tcp_req_conn_rules: fe.tcp_req_conn_rules.clone(),
         tcp_req_session_rules: fe.tcp_req_session_rules.clone(),
         tcp_req_content_rules,
@@ -7574,6 +7582,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         acls,
         stick_table,
         stick_rules: be.stick_rules.clone(),
+        bwlim_filters: Box::new(be.bwlim_filters.clone()),
         tcp_req_conn_rules: Vec::new(),
         tcp_req_session_rules: Vec::new(),
         tcp_req_content_rules: be.tcp_req_content_rules.clone(),
@@ -12054,6 +12063,18 @@ fn eval_tcp_req_content_rules(
                     crate::stream::store_bc_mark(&mut sess.core.strm.bc_opts, mark);
                 }
             }
+            alcyon_config::TcpReqContentAction::SetBandwidthLimit { name, limit, period_ms } => {
+                // Disjoint field writes: `ctx` borrows `sess.core.req`, so a whole-`&mut
+                // sess` `set_bandwidth_limit` call cannot be made here.
+                if let Some(f) = proxy.bwlim_filters.iter().find(|f| &f.name == name) {
+                    let b = crate::proxy::Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), now);
+                    let pair = sess.core.bwlim.get_or_insert_with(crate::proxy::BwlimPair::new);
+                    match f.direction {
+                        alcyon_config::BwlimDirection::In => pair.in_ = Some(b),
+                        alcyon_config::BwlimDirection::Out => pair.out = Some(b),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -14782,7 +14803,7 @@ fn check_srv_connect(
                     // where `back_establish` starts the `AN_RES_INSPECT` analyser.
                     if entry.sess.res_inspect_pending() {
                         // The request the client already sent goes first, as in `HAProxy`.
-                        entry.sess.flush_request_on_connect();
+                        entry.sess.flush_request_on_connect(now);
                         res_inspect_pass(entry, proxies, now, step_emit);
                     }
                     if has_observe {
@@ -18635,6 +18656,19 @@ impl EngineDispatcher<'_> {
                 } else {
                     run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, None, sc)
                 };
+                let pending = PENDING_BWLIM.with(|c| c.borrow_mut().take());
+                // Disjoint field writes: `htx` still borrows `core.rep`, so a whole-`&mut
+                // sess` `set_bandwidth_limit` call cannot be made here.
+                if let Some((name, limit, period_ms)) = pending {
+                    if let Some(f) = proxies[px].bwlim_filters.iter().find(|f| f.name == name.as_ref()) {
+                        let b = crate::proxy::Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), now);
+                        let pair = entry.sess.core.bwlim.get_or_insert_with(crate::proxy::BwlimPair::new);
+                        match f.direction {
+                            alcyon_config::BwlimDirection::In => pair.in_ = Some(b),
+                            alcyon_config::BwlimDirection::Out => pair.out = Some(b),
+                        }
+                    }
+                }
                 match flow {
                     Err(stop) => {
                         stopped = Some(stop);
@@ -20232,6 +20266,9 @@ impl EngineDispatcher<'_> {
                                 }
                             }
                         }
+                    }
+                    alcyon_config::HttpReqAction::SetBandwidthLimit { name, limit, period_ms } => {
+                        entry.sess.set_bandwidth_limit(&proxies[proxy_idx].bwlim_filters, name, *limit, *period_ms, now);
                     }
                     alcyon_config::HttpReqAction::SetDst { expr: _ } => {
                         let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
@@ -24139,6 +24176,9 @@ enum ResRule<'a> {
     SetLogLevel(i8),
     /// `set-nice <n>`: the caller sets the session task's nice when the list is done.
     SetNice(i16),
+    /// `set-bandwidth-limit <name> [limit] [period]`: the caller arms the stream's limiter
+    /// once the list is done, as for `set-nice`.
+    SetBandwidthLimit(&'a str, Option<u32>, Option<u32>),
     /// `set-timeout <type> <time|expr>`: the type's name, the value's text, the value as an
     /// expression (`rc.expr`); `run_res_rules_in` applies it to the stream's timeouts when
     /// it fires (`stream_set_timeout`).
@@ -24200,6 +24240,7 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
+            alcyon_config::HttpResAction::SetBandwidthLimit { name, limit, period_ms } => return ResRule::SetBandwidthLimit(name, *limit, *period_ms),
             alcyon_config::HttpResAction::SetFcTos { expr } | alcyon_config::HttpResAction::SetTos { expr } => {
                 return ResRule::SetFcTos(expr, rc.expr.as_ref())
             }
@@ -25054,6 +25095,12 @@ fn run_res_rules_in<'a>(
                 // The caller sets the task's nice once the list is done; nothing in the
                 // list reads it, so the order does not show.
                 PENDING_NICE.set(Some(n));
+                continue;
+            }
+            ResRule::SetBandwidthLimit(name, limit, period_ms) => {
+                // The caller arms the stream's limiter once the list is done; nothing in
+                // the list reads it, so the order does not show.
+                PENDING_BWLIM.with(|c| *c.borrow_mut() = Some((Box::from(name), limit, period_ms)));
                 continue;
             }
             ResRule::SetFcTos(raw, expr) => {

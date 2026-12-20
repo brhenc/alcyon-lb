@@ -18,6 +18,15 @@ fn refused(cfg: &str, keyword: &str) {
     assert!(err.contains(&want), "{keyword}: got {err:?}");
 }
 
+/// A refusal whose message names the thing refused but is not the scope refusal above.
+fn refused_contains(cfg: &str, want: &str) {
+    let err = match parse_config(cfg) {
+        Ok(_) => panic!("{want}: accepted:\n{cfg}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains(want), "{want}: got {err:?}");
+}
+
 #[test]
 fn lua_is_refused() {
     refused(&format!("global\n  lua-load /tmp/x.lua\n{FE}"), "lua-load");
@@ -33,8 +42,10 @@ fn lua_is_refused() {
 
 #[test]
 fn spoe_compression_and_filters_are_refused() {
-    refused(&format!("{FE}  filter spoe engine e config /tmp/s.conf\n"), "filter");
-    refused(&format!("{FE}  filter compression\n"), "filter");
+    // `filter bwlim-*` in per-stream mode is implemented (C0383); other filter types are
+    // refused by name.
+    refused_contains(&format!("{FE}  filter spoe engine e config /tmp/s.conf\n"), "'filter spoe' is not supported by Alcyon");
+    refused_contains(&format!("{FE}  filter compression\n"), "'filter compression' is not supported by Alcyon");
     refused(&format!("{FE}  compression algo gzip\n"), "compression");
     refused(&format!("{BE}  compression type text/html\n"), "compression");
     refused("defaults\n  compression offload\n", "compression");

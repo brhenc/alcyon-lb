@@ -27,6 +27,7 @@ use crate::ast::{LogForwardSection, LogProfileSection, MailersSection, RingSecti
     StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern, TcpCheckExpectStatus, ResolvedTcpExpectPattern,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule,
     TcpReqSessionAction, TcpReqSessionRule, TimeoutConfig, UseBackendRule, UseServerRule,
+    BwlimDirection, BwlimFilter,
 };
 use crate::error::ConfigError;
 use crate::lexer::{lex, Token};
