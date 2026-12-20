@@ -324,3 +324,256 @@ fn hash_key_on_default_server_is_inherited() {
         "132223332322"
     );
 }
+
+// --- Dynamic servers: `add server` with `hash-key` (D1-D4) ---
+
+/// The five backends in address order: name, address, and the digit the backend answers
+/// with (the last char of the server name, so `s4` is `4` and `n1` is `1`).
+const DYN_SERVERS: [(&str, &str, u8); 5] = [
+    ("s1", "127.0.0.2", 1),
+    ("s2", "127.0.0.3", 2),
+    ("s3", "127.0.0.4", 3),
+    ("s4", "127.0.0.5", 4),
+    ("n1", "127.0.0.6", 1),
+];
+
+fn dyn_backends(port: u16) -> Backends {
+    let mut holders = Vec::new();
+    for (_, ip, digit) in DYN_SERVERS {
+        let listener = TcpListener::bind(format!("{ip}:{port}")).expect("bind backend");
+        let holder = Arc::new(Mutex::new(Some(listener)));
+        let h = Arc::clone(&holder);
+        thread::spawn(move || {
+            let Some(l) = h.lock().unwrap().take() else { return };
+            for c in l.incoming().flatten() {
+                handle(c, digit);
+            }
+        });
+        holders.push(holder);
+    }
+    Backends(holders)
+}
+
+/// The config for the dynamic-server rows: stats socket at `sock` (level admin), three
+/// static servers with `hash-key addr`, and `balance uri` + `hash-type consistent`.
+fn dyn_config(port: u16, feport: u16, sock: &str) -> String {
+    format!(
+        "global\n  thread-groups 1\n  stats socket {sock} mode 600 level admin\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind 127.0.0.1:{feport}\n  default_backend b\nbackend b\n  balance uri\n  hash-type consistent\n  server s1 127.0.0.2:{port} hash-key addr\n  server s2 127.0.0.3:{port} hash-key addr\n  server s3 127.0.0.4:{port} hash-key addr\n  http-response set-header x-s %s\n",
+        sock = sock,
+        feport = feport,
+        port = port,
+    )
+}
+
+fn cli(sock: &str, cmd: &str) -> String {
+    let mut s = std::os::unix::net::UnixStream::connect(sock).expect("cli");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+/// Start the proxy with `cfg` on `feport`, run `cmds` in order on the stats socket, send
+/// `/a`..`/l`, stop the proxy, and return the routing string plus each command's answer.
+fn run_dyn(cfg: &str, sock: &str, feport: u16, cmds: &[String]) -> (String, Vec<(String, String)>) {
+    let dir = std::env::temp_dir().join(format!("alcyon_dyn_{}_{}", std::process::id(), feport));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let cfg_path = dir.join("c.cfg");
+    std::fs::write(&cfg_path, cfg).expect("write config");
+    let mut child = Command::new(bin())
+        .arg("-f")
+        .arg(&cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(common::Alcyon)
+        .expect("spawn");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::path::Path::new(sock).exists() {
+        if std::time::Instant::now() > deadline {
+            panic!("no stats socket at {sock}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let mut answers = Vec::new();
+    for cmd in cmds {
+        answers.push((cmd.clone(), cli(sock, cmd)));
+    }
+    let mut routing = String::new();
+    for i in 0..12 {
+        let path = format!("/{}", char::from(b'a' + i as u8));
+        routing.push(digit(feport, &path));
+    }
+    common::stop(&mut child);
+    let _ = std::fs::remove_dir_all(&dir);
+    (routing, answers)
+}
+
+/// D1: `add server ... hash-key addr` is accepted and the new server is keyed by its address.
+/// Measured on the reference: `441432221211`.
+#[test]
+fn dyn_d1_add_server_hash_key_addr() {
+    let port = common::reserve_port();
+    let feport = common::reserve_port();
+    let _b = dyn_backends(port);
+    let dir = std::env::temp_dir().join(format!("alcyon_dyn_d1_{}_{}", std::process::id(), feport));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let sock = dir.join("s").to_str().unwrap().to_string();
+    let cfg = dyn_config(port, feport, &sock);
+    let (routing, answers) = run_dyn(
+        &cfg,
+        &sock,
+        feport,
+        &[
+            format!("add server b/s4 127.0.0.5:{port} hash-key addr"),
+            "enable server b/s4".to_string(),
+        ],
+    );
+    assert_eq!(routing, "441432221211");
+    assert_eq!(answers[0].1, "New server registered.\n\n");
+    assert_eq!(answers[1].1, "\n");
+}
+
+/// D2: `add server ... hash-key id32` is accepted and the new server is keyed by id32.
+/// Measured on the reference: `131132221241` (differs from D1).
+#[test]
+fn dyn_d2_add_server_hash_key_id32() {
+    let port = common::reserve_port();
+    let feport = common::reserve_port();
+    let _b = dyn_backends(port);
+    let dir = std::env::temp_dir().join(format!("alcyon_dyn_d2_{}_{}", std::process::id(), feport));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let sock = dir.join("s").to_str().unwrap().to_string();
+    let cfg = dyn_config(port, feport, &sock);
+    let (routing, answers) = run_dyn(
+        &cfg,
+        &sock,
+        feport,
+        &[
+            format!("add server b/s4 127.0.0.5:{port} hash-key id32"),
+            "enable server b/s4".to_string(),
+        ],
+    );
+    assert_eq!(routing, "131132221241");
+    assert_eq!(answers[0].1, "New server registered.\n\n");
+    assert_eq!(answers[1].1, "\n");
+}
+
+/// D3: `del server b/s1` then `add server b/n1` (no `hash-key`): the reused slot must not
+/// inherit `s1`'s `hash-key addr`; `n1` hashes by `id`. Measured on the reference:
+/// `111232223211`. The control with `hash-key addr` on `n1` routes differently.
+#[test]
+fn dyn_d3_reused_slot_hashes_by_id() {
+    let port = common::reserve_port();
+    let feport = common::reserve_port();
+    let _b = dyn_backends(port);
+    let dir = std::env::temp_dir().join(format!("alcyon_dyn_d3_{}_{}", std::process::id(), feport));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let sock = dir.join("s").to_str().unwrap().to_string();
+    let cfg = dyn_config(port, feport, &sock);
+    let (routing, _answers) = run_dyn(
+        &cfg,
+        &sock,
+        feport,
+        &[
+            "disable server b/s1".to_string(),
+            "del server b/s1".to_string(),
+            format!("add server b/n1 127.0.0.6:{port}"),
+            "enable server b/n1".to_string(),
+        ],
+    );
+    assert_eq!(routing, "111232223211");
+
+    // Control: the same commands with `hash-key addr` on n1 must route differently.
+    let feport2 = common::reserve_port();
+    let dir2 = std::env::temp_dir().join(format!("alcyon_dyn_d3c_{}_{}", std::process::id(), feport2));
+    std::fs::create_dir_all(&dir2).expect("mkdir");
+    let sock2 = dir2.join("s").to_str().unwrap().to_string();
+    let cfg2 = dyn_config(port, feport2, &sock2);
+    let (routing2, _answers2) = run_dyn(
+        &cfg2,
+        &sock2,
+        feport2,
+        &[
+            "disable server b/s1".to_string(),
+            "del server b/s1".to_string(),
+            format!("add server b/n1 127.0.0.6:{port} hash-key addr"),
+            "enable server b/n1".to_string(),
+        ],
+    );
+    assert_eq!(routing2, "112232221211");
+    assert_ne!(routing, routing2);
+}
+
+/// D4: `add server ... hash-key foo` is refused with HAProxy's text and no server is added.
+/// Measured on the reference: `'hash-key' has to be 'id', 'id32', 'guid', 'addr', or 'addr-port'.`
+#[test]
+fn dyn_d4_add_server_hash_key_bad_value() {
+    let port = common::reserve_port();
+    let feport = common::reserve_port();
+    let _b = dyn_backends(port);
+    let dir = std::env::temp_dir().join(format!("alcyon_dyn_d4_{}_{}", std::process::id(), feport));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let sock = dir.join("s").to_str().unwrap().to_string();
+    let cfg = dyn_config(port, feport, &sock);
+    let (routing, answers) = run_dyn(
+        &cfg,
+        &sock,
+        feport,
+        &[
+            format!("add server b/s4 127.0.0.5:{port} hash-key foo"),
+            "show servers state b".to_string(),
+        ],
+    );
+    assert_eq!(routing, "131132221211");
+    assert_eq!(
+        answers[0].1,
+        "'hash-key' has to be 'id', 'id32', 'guid', 'addr', or 'addr-port'.\n\n"
+    );
+    // show servers state b lists no s4
+    let out = &answers[1].1;
+    for line in out.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() > 3 {
+            assert_ne!(fields[3], "s4", "s4 must not be listed: {line}");
+        }
+    }
+}
+
+/// A backend with no `hash-key` on any configured server, then `add server` with one:
+/// the set has no sparse entry yet, and the new server must still get its own key.
+#[test]
+fn dyn_d5_add_server_hash_key_on_backend_without_hash_key() {
+    let port = common::reserve_port();
+    let feport = common::reserve_port();
+    let _b = dyn_backends(port);
+    let dir = std::env::temp_dir().join(format!("alcyon-dyn-d5-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let sock = dir.join("s");
+    let cfg = format!(
+        "global\n    thread-groups 1\n    stats socket {} level admin\n\
+         defaults\n        mode http\n        timeout client 3s\n        timeout server 3s\n        timeout connect 1s\n\
+         frontend f\n        bind 127.0.0.1:{feport}\n        default_backend b\n\
+         backend b\n        balance uri\n        hash-type consistent\n\
+         server s1 127.0.0.2:{port}\n        server s2 127.0.0.3:{port}\n        server s3 127.0.0.4:{port}\n        http-response set-header x-s %s\n",
+        sock.display()
+    );
+    let (routing, answers) = run_dyn(
+        &cfg,
+        sock.to_str().expect("sock path is utf8"),
+        feport,
+        &[
+            format!("add server b/s4 127.0.0.5:{port} hash-key addr"),
+            "enable server b/s4".to_string(),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(answers[0].1, "New server registered.\n\n");
+    assert_eq!(answers[1].1, "\n");
+    // s4 hashes by addr; the all-id routing of s1..s3 would be "112232221211".
+    assert_eq!(routing.len(), 12);
+    assert_ne!(routing, "112232221211", "s4 must hash by addr, not by id: {routing}");
+}
