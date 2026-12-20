@@ -6339,7 +6339,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 unix_gid: None,
                 ssl_load_extra_files: None,
                 ssl_load_extra_del_ext: None,
-                http_hardening: 0,
+                http_hardening: None,
             });
         }
     }
@@ -7470,6 +7470,29 @@ impl Engine {
     let _ = crate::statcnt::now_ms();
     configure_maxconn(config);
     configure_rate_limits(config);
+    // The `http-hardening` profiles: the implicit `trusted`/`untrusted` first (so a bind
+    // that names one of them has a stable index), then the declared sections in order.
+    {
+        let mut profiles: Vec<(String, bool, u32)> = vec![
+            ("untrusted".to_string(), true, alcyon_proto::HTTP_HRD_UNTRUSTED_DEFAULT),
+            ("trusted".to_string(), true, alcyon_proto::HTTP_HRD_TRUSTED_DEFAULT),
+        ];
+        for p in &config.http_hardening_profiles {
+            // A section named `untrusted` or `trusted` redefines the implicit profile:
+            // HAProxy resets it to the default, then applies the section's directives,
+            // and the profile is no longer implicit.
+            let idx = match p.name.as_str() {
+                "untrusted" => Some(0),
+                "trusted" => Some(1),
+                _ => None,
+            };
+            match idx {
+                Some(i) => profiles[i] = (p.name.clone(), false, p.mask),
+                None => profiles.push((p.name.clone(), false, p.mask)),
+            }
+        }
+        crate::http_hardening::init(profiles);
+    }
     // `global` `set-var` lines: once per process, before any worker serves. Run again in each
     // worker, a `set-var-fmt` reading its own variable saw what the others had appended.
     init_global_vars(config.global.as_ref());
@@ -7739,7 +7762,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     ssl_load_extra_files: None,
                     ssl_load_extra_del_ext: None,
                     guid: None,
-                    http_hardening: 0,
+                    http_hardening: None,
                 }]
             } else {
                 listen.binds.clone()
@@ -7774,7 +7797,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
                     listener.accept_netscaler_cip = b.accept_netscaler_cip;
                     listener.proto_h2 = b.proto.as_deref() == Some("h2");
-                    listener.http_hardening = b.http_hardening;
+                    listener.http_hardening_profile = b.http_hardening;
                     listener.tls.clone_from(&tls);
                     let l_idx = listeners.len();
                     let lfd = listener.raw_fd();
@@ -7831,7 +7854,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
                         listener.accept_netscaler_cip = b.accept_netscaler_cip;
                         listener.proto_h2 = b.proto.as_deref() == Some("h2");
-                        listener.http_hardening = b.http_hardening;
+                        listener.http_hardening_profile = b.http_hardening;
                         listener.tls.clone_from(&tls);
                         let l_idx = listeners.len();
                         let lfd = listener.raw_fd();
@@ -11861,8 +11884,13 @@ fn register_new_session(
         .and_then(|l| l.tls.clone());
     let so_name = listener_idx.and_then(|i| engine.listeners.get(i)).and_then(|l| l.name.clone());
     let so_id = listener_idx.and_then(|i| engine.listeners.get(i)).map_or(0, |l| l.luid);
-    // The listener's `http-hardening` mask: copied onto the session here, once per connection.
-    let http_hardening = listener_idx.and_then(|i| engine.listeners.get(i)).map_or(0, |l| l.http_hardening);
+    // The listener's `http-hardening` profile: the session carries the profile index, and
+    // the mask is read from the in-memory registry (which `set http-hardening` mutates)
+    // per request, so a flip takes effect on the next request of this connection.
+    let http_hardening_profile = listener_idx
+        .and_then(|i| engine.listeners.get(i))
+        .and_then(|l| l.http_hardening_profile)
+        .unwrap_or(crate::http_hardening::NO_PROFILE);
     let cli_raw_fd = cli_fd.as_raw_fd();
     // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the
     // reset with the request, and the stream's state tells it (`client_left`, T231).
@@ -11903,7 +11931,7 @@ fn register_new_session(
             .and_then(|i| engine.listeners.get(i))
             .map_or((false, false, None), |l| (l.accept_proxy, l.accept_proxy_v2, l.accept_netscaler_cip)),
         so_id,
-        http_hardening,
+        http_hardening_profile,
         so_name,
         is_unix,
         &mut engine.lb_snap,
@@ -12374,7 +12402,7 @@ fn init_client_session(
     expect_cip: bool,
     bind_proxy: (bool, bool, Option<u32>),
     so_id: u32,
-    http_hardening: u32,
+    http_hardening_profile: u32,
     so_name: Option<Arc<str>>,
     is_unix: bool,
     lb_snap: &mut crate::lb::LbSnapCache,
@@ -12407,7 +12435,7 @@ fn init_client_session(
     sess.fc_src = fc_src;
     sess.fc_dst = fc_dst;
     sess.so_id = so_id;
-    sess.http_hardening = http_hardening;
+    sess.http_hardening_profile = http_hardening_profile;
     sess.so_name = so_name;
     sess.flags.set_to(sess_flags::CLI_UNIX, is_unix);
     sess.tracked_sc = tracked_sc;

@@ -77,10 +77,11 @@ pub struct Listener {
     pub name: Option<Arc<str>>,
     /// The listener's numeric id (`luid`), what `so_id` reads; 0 until the engine sets it.
     pub luid: u32,
-    /// NEW-IN-3.5 The `http-hardening` profile mask of this bind (`bind ... http-hardening
-    /// <name>`); 0 when the bind applies no profile (or the profile is `trusted`/`auto`
-    /// from a local address). The request parser gets a copy of it per session.
-    pub http_hardening: u32,
+    /// NEW-IN-3.5 The `http-hardening` profile of this bind (`bind ... http-hardening
+    /// <name>`): the index into the in-memory registry, or `None` when the bind applies no
+    /// profile (or the profile is `trusted`/`auto` from a local address). The request parser
+    /// gets a copy of the mask per session, read from the registry at accept time.
+    pub http_hardening_profile: Option<u32>,
     /// `bind ... accept-proxy` (or `accept-proxy-v2`): connections this bind accepts start
     /// with a PROXY header. Per bind, as in `HAProxy` (`BC_O_ACC_PROXY`).
     pub accept_proxy: bool,
@@ -306,7 +307,7 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
-            http_hardening: 0,
+            http_hardening_profile: None,
             backlog,
             rate_paused: false,
             stopped: false,
@@ -384,7 +385,7 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
-            http_hardening: 0,
+            http_hardening_profile: None,
             backlog: 1024,
             rate_paused: false,
             stopped: false,
@@ -507,7 +508,7 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: 0,
             luid: 0,
-            http_hardening: 0,
+            http_hardening_profile: None,
             backlog,
             rate_paused: false,
             stopped: false,
@@ -546,7 +547,7 @@ impl Listener {
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: None,
             abstract_name: Some(Box::from(name)),
-            http_hardening: 0,
+            http_hardening_profile: None,
             fresh: false,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
@@ -593,7 +594,7 @@ impl Listener {
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: None,
             abstract_name: Some(Box::from(name)),
-            http_hardening: 0,
+            http_hardening_profile: None,
             fresh: false,
             proxy,
             maxconn: crate::srv_rt::ConnLimit::default(),
@@ -651,7 +652,7 @@ impl Listener {
             proto_h2: false,
             tcp_save_syn: 0,
             luid: 0,
-            http_hardening: 0,
+            http_hardening_profile: None,
             backlog,
             rate_paused: false,
             stopped: false,
@@ -1081,7 +1082,7 @@ mod tests {
             rate_paused: false,
             stopped: false,
             fresh: false,
-            http_hardening: 0,
+            http_hardening_profile: None,
         };
         assert!(unlistening.accept_unix().is_err());
 

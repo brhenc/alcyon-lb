@@ -846,6 +846,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
             proxy_warnings
         },
         healthchecks: healthchecks.clone(),
+        http_hardening_profiles: crate::ast::take_http_hardening_profiles(),
     };
     register_checks_from_config(&config);
 

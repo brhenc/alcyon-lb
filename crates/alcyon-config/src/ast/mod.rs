@@ -164,6 +164,8 @@ pub struct Config {
     pub proxy_warnings: Vec<crate::ast::global::LoadWarning>,
     /// The `healthcheck <name>` sections, in the order written.
     pub healthchecks: Vec<crate::ast::HealthcheckSection>,
+    /// The `http-hardening <name>` sections, in the order written.
+    pub http_hardening_profiles: Vec<crate::ast::HttpHardeningProfile>,
 }
 
 /// A `.warning` or `.notice` directive that was in force.

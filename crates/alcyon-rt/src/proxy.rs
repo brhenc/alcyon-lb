@@ -1522,9 +1522,11 @@ pub struct TcpSession {
     pub req_idle: bool,
     /// `option accept-unsafe-violations-in-http-request` on the frontend.
     pub accept_unsafe_request: bool,
-    /// The `http-hardening` mask of the bind that accepted this connection (0 = none), copied
-    /// from the listener at accept and handed to the H1 parser for every request head.
-    pub http_hardening: u32,
+    /// The `http-hardening` profile index of the bind that accepted this connection
+    /// (`crate::http_hardening::NO_PROFILE` = none). The mask is read from the registry
+    /// per request, so a `set http-hardening` flips it on the next request of this
+    /// connection.
+    pub http_hardening_profile: u32,
     /// `option http-drop-request-trailers` of the chosen backend.
     pub drop_req_trailers: bool,
     /// Kept server connection: bit 0 is idle between transactions, bit 1 means the last
@@ -2090,7 +2092,7 @@ impl TcpSession {
         c.bufsize = owner.bufsize;
         c.maxrewrite = owner.maxrewrite;
         c.accept_unsafe_request = owner.accept_unsafe_request;
-        c.http_hardening = owner.http_hardening;
+        c.http_hardening_profile = owner.http_hardening_profile;
         c.flags.set(owner.flags.0 & INHERIT_CONN_FLAGS);
         c.h2_child_init(owner, owner_ref, stream);
         c
@@ -2303,7 +2305,7 @@ impl TcpSession {
             req_index: _,
             req_idle,
             accept_unsafe_request: _,
-            http_hardening: _,
+            http_hardening_profile: _,
             drop_req_trailers,
             bc_flags,
             proxy_info: _,
@@ -2620,7 +2622,7 @@ impl TcpSession {
             req_index: 0,
             req_idle: false,
             accept_unsafe_request: false,
-            http_hardening: 0,
+            http_hardening_profile: crate::http_hardening::NO_PROFILE,
             drop_req_trailers: false,
             bc_flags: 0,
             proxy_info: None,
@@ -3918,7 +3920,10 @@ impl TcpSession {
             p.set_hardening(hardening);
             p
         };
-        let hardening = self.http_hardening;
+        let hardening = match self.http_hardening_profile {
+            crate::http_hardening::NO_PROFILE => 0,
+            idx => crate::http_hardening::mask_at(idx),
+        };
         let mut h1_parser = new_parser(self.accept_unsafe_request, hardening);
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there
         // in place (`index_head_in_place`): its blocks are descriptors over those bytes, names

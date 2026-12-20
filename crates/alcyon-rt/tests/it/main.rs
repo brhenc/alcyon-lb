@@ -368,6 +368,8 @@ mod http_check_set_var_fmt;
 mod http_check_status;
 mod http_close;
 mod http_encode_map;
+mod http_hardening_cli;
+mod http_hardening_cli_oracle;
 mod http_hardening_request;
 mod http_keep_alive_timeout;
 mod http_proxy;
