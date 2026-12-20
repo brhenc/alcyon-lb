@@ -1659,6 +1659,10 @@ enum ConvRef {
     View(ViewConvFn),
     /// Map converter with pre-resolved `PatRef` and default value (T662).
     Map(CompiledMap),
+    /// `jwt_verify_cert` with the certificate loaded once at load time (T-jwt_verify_cert):
+    /// the SPKI bytes of one certificate, or `None` when the certificate could not be loaded
+    /// (the converter then returns -5, as HAProxy does for a missing or garbage certificate).
+    Cert(Arc<JwtCertState>),
 }
 
 /// The fetch and converters of an expression resolved once to function pointers, so the
@@ -7847,6 +7851,24 @@ impl Registry {
             func: |smp, args| jwt_verify_impl(smp, args, -2),
         });
 
+        // `jwt_verify_cert(<alg>,<cert>)`: T-jwt_verify_cert. Like `jwt_verify`, but for the
+        // non-HMAC algorithms of RFC 7518 section 3.1 that Alcyon can check, against the
+        // certificate named by the second argument. The certificate is loaded once, at load
+        // time, by `compile_with` (the `ConvRef::Cert` state); this function is the by-name
+        // path, which loads it per eval. Only a literal path is accepted: a variable path is
+        // refused at load time (`check_converter_args`). The algorithm is taken from the
+        // first argument, as a literal or a variable, and the token's own "alg" is not
+        // compared, as in HAProxy.
+        self.register_converter(ConvDesc {
+            name: "jwt_verify_cert",
+            in_type: TypeSpec::Exact(SampleType::Bin),
+            out_type: TypeSpec::Exact(SampleType::Sint),
+            func: |smp, args| {
+                let cert_path = args.get(1).map(String::as_str).unwrap_or("");
+                jwt_verify_cert_eval(smp, args, &load_jwt_cert(cert_path))
+            },
+        });
+
         // `aes_cbc_enc(<bits>,<nonce>,<key>[,<aad>])`, `aes_cbc_dec` (same arguments),
         // `aes_gcm_enc(<bits>,<nonce>,<key>,<tag var>[,<aad>])` and
         // `aes_gcm_dec(<bits>,<nonce>,<key>,<tag>[,<aad>])`: `sample_conv_aes_cbc`
@@ -8169,6 +8191,7 @@ fn run_conv<'a>(ctx: &SampleContext, mut smp: Smp<'a>, in_type: TypeSpec, func: 
         ConvRef::Plain(f) => f(smp.into_sample(), c_args).map(Smp::from_sample),
         ConvRef::WithCtx(f) => f(ctx, smp.into_sample(), c_args).map(Smp::from_sample),
         ConvRef::Map(m) => eval_compiled_map(m, smp),
+        ConvRef::Cert(state) => jwt_verify_cert_eval(smp.into_sample(), c_args, state).map(Smp::from_sample),
     }
 }
 
@@ -8208,6 +8231,13 @@ impl Registry {
             if resolve_maps {
                 if let Some(m) = compile_map_conv(cname, args) {
                     cref = ConvRef::Map(m);
+                } else if cname == "jwt_verify_cert" {
+                    // The certificate is loaded once, here, from the literal path: the
+                    // converter then verifies with the SPKI bytes held by the compiled
+                    // expression (T-jwt_verify_cert). A variable certificate argument is
+                    // refused by `check_converter_args` at load time.
+                    let cert_path = args.get(1).map(String::as_str).unwrap_or("");
+                    cref = ConvRef::Cert(Arc::new(load_jwt_cert(cert_path)));
                 }
             }
             convs.push((in_type, cref));
@@ -10077,6 +10107,101 @@ pub fn has_ctl_mask(arg: &str) -> Option<u64> {
     }
 }
 
+/// The certificate a `jwt_verify_cert` converter holds: the SPKI public key bytes of one
+/// certificate, loaded once at load time (T-jwt_verify_cert). The algorithm is not here: it
+/// comes from the converter's first argument at eval time, as a literal or a variable.
+/// `spki` is `None` when the certificate could not be loaded: the converter then returns -5,
+/// as HAProxy does for a missing or garbage certificate.
+#[derive(Clone)]
+pub(crate) struct JwtCertState {
+    spki: Option<Vec<u8>>,
+}
+
+/// The algorithm a `jwt_verify_cert` converter verifies with. The variants are the
+/// non-HMAC algorithms of RFC 7518 section 3.1 that Alcyon can check; `ES512` is refused
+/// at load (P-521 is not implemented), so it has no variant. The verification itself is
+/// `alcyon_tls::jws::JwsAlg`.
+type JwtAlg = alcyon_tls::jws::JwsAlg;
+
+/// Loads the certificate a `jwt_verify_cert` converter names: a PEM (or DER) certificate,
+/// whose SPKI public key is kept. A certificate that cannot be read or parsed, or that is
+/// not a certificate, gives a state with no key: the converter then returns -5 at eval time,
+/// as HAProxy does for a missing or garbage certificate.
+pub(crate) fn load_jwt_cert(path: &str) -> JwtCertState {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let spki = alcyon_tls::x509::cert_der(&bytes)
+        .and_then(|der| alcyon_tls::x509::public_key_bytes(&der).map(<[u8]>::to_vec));
+    JwtCertState { spki }
+}
+
+/// The `jwt_verify_cert` converter: verify a JWS in Compact Serialization against the
+/// certificate held by the compiled state. Returns 1 on success, 0 on failure, and a
+/// negative code: -1 unknown algorithm, -2 HMAC or "none" algorithm, -3 invalid token,
+/// -5 the certificate could not be loaded.
+fn jwt_verify_cert_eval(smp: Sample, args: &[String], state: &JwtCertState) -> Option<Sample> {
+    let token = match smp {
+        Sample::Str(v) => v,
+        Sample::Bin(b) => String::from_utf8_lossy(&b).into_owned(),
+        _ => return None,
+    };
+    let resolve = |arg: &str| -> Option<String> {
+        let mut v = if is_var_ref(arg) {
+            crate::vars::var_arg_str(arg)
+        } else {
+            Some(arg.to_string())
+        }?;
+        v.truncate(v.find('\0').unwrap_or(v.len()));
+        (!v.is_empty()).then_some(v)
+    };
+    let alg = resolve(args.first()?)?;
+    // A variable that names an algorithm the oracle refuses: an unknown name (-1) and "none"
+    // (-2) are answered before the token is parsed, an HMAC name (-2) only after it, so a
+    // malformed token with an HMAC name is -3 (measured on 3.5-dev11 and dev14, review).
+    let alg = match JwtAlg::from_name(&alg) {
+        Some(a) => Some(a),
+        None if alg == "none" => return Some(Sample::Sint(-2)),
+        None if matches!(alg.as_str(), "HS256" | "HS384" | "HS512") => None,
+        None => return Some(Sample::Sint(-1)),
+    };
+    let mut parts = token.split('.');
+    let (Some(jose), Some(claims), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Some(Sample::Sint(-3));
+    };
+    let Some(alg) = alg else {
+        return Some(Sample::Sint(-2));
+    };
+    // HAProxy's base64url table maps '=' to the same value as '_', and nothing else is skipped.
+    let sig = sig.replace('=', "_");
+    let sig_ok = !sig.is_empty() && sig.len() % 4 != 1 && sig.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    let Some(sig_bytes) = base64_decode(&sig, true, false).filter(|_| sig_ok) else {
+        return Some(Sample::Sint(-3));
+    };
+    let mut message = String::with_capacity(jose.len() + 1 + claims.len());
+    message.push_str(jose);
+    message.push('.');
+    message.push_str(claims);
+    // The certificate could not be loaded: the converter refuses the token (-5), as HAProxy
+    // does for a missing or garbage certificate. This is checked after the algorithm and the
+    // token, as HAProxy does.
+    let Some(spki) = state.spki.as_deref() else {
+        return Some(Sample::Sint(-5));
+    };
+    // An ECDSA signature is the direct concatenation of (R, S), each exactly the size of the
+    // curve's order (section 3.4 of RFC 7518): anything else is an invalid token.
+    let expected_len = match alg {
+        JwtAlg::Es256 => Some(64),
+        JwtAlg::Es384 => Some(96),
+        _ => None,
+    };
+    if let Some(len) = expected_len {
+        if sig_bytes.len() != len {
+            return Some(Sample::Sint(-3));
+        }
+    }
+    let ok = alg.verify(spki, message.as_bytes(), &sig_bytes);
+    Some(Sample::Sint(i64::from(ok)))
+}
+
 /// The digest and block size `hmac` computes for an `OpenSSL` message digest name
 /// (`EVP_get_digestbyname`: case-insensitive, with the `SHA-256` and `SHA2-256` aliases).
 fn hmac_digest(alg: &str) -> Option<(fn(&[u8]) -> Vec<u8>, usize)> {
@@ -10418,6 +10543,30 @@ pub fn check_converter_args(name: &str, args: &[String]) -> Option<String> {
             } else {
                 format!("invalid args in converter 'jwt_verify_secret' : unknown JWT algorithm: {alg}.")
             })
+        }
+        // T-jwt_verify_cert: the certificate argument must be a literal path, loaded once at
+        // load time (a variable path cannot be loaded, so the converter is refused); the
+        // algorithm is checked as in HAProxy: HMAC is refused, "none" is accepted (it returns
+        // -2 at runtime), a literal that is not an algorithm is unknown, a variable is left
+        // to the runtime check. ES512 is refused: P-521 is not implemented by Alcyon.
+        "jwt_verify_cert" => {
+            let alg = args.first()?.as_str();
+            if matches!(alg, "HS256" | "HS384" | "HS512") {
+                return Some("invalid args in converter 'jwt_verify_cert' : HMAC-signed tokens can't be processed by this converter.".to_string());
+            }
+            if !is_var_ref(alg) {
+                if alg == "ES512" {
+                    return Some("invalid args in converter 'jwt_verify_cert' : algorithm ES512 is not implemented by Alcyon (P-521 is not implemented).".to_string());
+                }
+                if !matches!(alg, "none" | "ES256" | "ES384" | "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512") {
+                    return Some(format!("invalid args in converter 'jwt_verify_cert' : unknown JWT algorithm: {alg}."));
+                }
+            }
+            let cert = args.get(1).map(String::as_str).unwrap_or("");
+            if is_var_ref(cert) {
+                return Some("invalid args in converter 'jwt_verify_cert' : the certificate argument must be a literal path, not a variable.".to_string());
+            }
+            None
         }
         "set-var" if args.first().is_none_or(String::is_empty) => {
             Some("invalid args in converter 'set-var' : Empty variable name cannot be accepted.".to_string())
