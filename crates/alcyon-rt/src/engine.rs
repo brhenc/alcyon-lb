@@ -27223,10 +27223,14 @@ mod nice_updates_tests {
 
     #[test]
     fn tcp_request_content_set_nice_sets_task_nice() {
-        let cfg = alcyon_config::parse_str(
+        // A server that accepts and stays silent keeps the session live while it is checked.
+        let be_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind backend");
+        let be_addr = be_listener.local_addr().expect("be addr");
+        let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
-             frontend fe\n  bind 127.0.0.1:0\n  tcp-request content set-nice 5\n",
-        )
+             frontend fe\n  bind 127.0.0.1:0\n  tcp-request content set-nice 5\n  default_backend be\n\
+             backend be\n  server s1 {be_addr}\n"
+        ))
         .expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         let addr = engine.listeners[0].addr();
