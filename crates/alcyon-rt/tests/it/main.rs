@@ -26,6 +26,7 @@ mod common_helpers;
 mod fake_dns;
 mod abortonclose;
 mod h1_glitches;
+mod h1_glitches_be;
 mod h1_lowercase_headers;
 mod hash_balance_factor;
 mod hash_preserve_affinity_maxqueue;

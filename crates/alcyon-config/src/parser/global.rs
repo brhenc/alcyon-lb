@@ -1492,17 +1492,6 @@ pub(crate) fn parse_global_directive(
             let capped = if n >= u16::MAX as i64 { u16::MAX } else { n as u16 };
             if kw.text == "tune.h1.fe.glitches-threshold" {
                 global.h1_fe_glitches_threshold = Some(capped);
-            } else if n > 0 {
-                // Rule 5: Alcyon counts no glitches on server connections yet (H1GLITCHBE, part
-                // 2), so a backend threshold would be accepted and do nothing.
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    format!(
-                        "'{}' {n} is not implemented in Alcyon (Alcyon counts no HTTP/1 glitches on server connections yet; only 0 is accepted)",
-                        kw.text
-                    ),
-                ));
             } else {
                 global.h1_be_glitches_threshold = Some(capped);
             }

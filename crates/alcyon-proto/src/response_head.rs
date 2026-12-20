@@ -273,6 +273,8 @@ struct Parsed<'a> {
     /// The start line and its line end were `version SP code SP reason CRLF`, reason not
     /// empty, with nothing before it.
     canonical_start: bool,
+    /// A header line had a name the `accept_unsafe` let through (one glitch per head).
+    glitch: bool,
 }
 
 /// The value of a header line starting at `*i` (just after the colon), up to and past its
@@ -414,6 +416,7 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Hea
         _ => return None,
     }
     let mut lines = 0;
+    let mut glitch = false;
     loop {
         match h.get(i) {
             Some(b'\r') if h.get(i + 1) == Some(&b'\n') => break,
@@ -443,6 +446,9 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Hea
         if i == n0 {
             return None;
         }
+        if bad_name {
+            glitch = true;
+        }
         let name = &h[n0..i];
         let colon = i;
         i += 1;
@@ -453,7 +459,7 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, mut header: impl FnMut(Option<Hea
         }
         header(if bad_name { None } else { Some(Header { at: n0, colon, end: i, name, value, canonical }) });
     }
-    Some(Parsed { version, code, status: u16::try_from(status).ok()?, reason, canonical_start })
+    Some(Parsed { version, code, status: u16::try_from(status).ok()?, reason, canonical_start, glitch })
 }
 
 /// `http_find_hdr_value_end`: the next comma outside a quoted string, or the end.
@@ -659,6 +665,16 @@ pub fn check_response_head_with(head: &[u8], accept_unsafe: bool, field: impl Fn
 #[must_use]
 pub fn check_response_head_uncounted(head: &[u8], accept_unsafe: bool) -> ResponseHead {
     fast_check(head, accept_unsafe, |_, _, _| {}).unwrap_or_else(|| full_check(head, accept_unsafe))
+}
+
+/// Whether the head carried a glitch the `accept_unsafe` let through (one glitch per head,
+/// however many errors it has): the backend glitch threshold's count. A second walk of the
+/// head, so it is only called when the backend relaxed the checks (`accept_unsafe`).
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn head_has_glitch(head: &[u8], accept_unsafe: bool) -> bool {
+    parse(head, accept_unsafe, |_| {}).map_or(false, |p| p.glitch)
 }
 
 /// `check_response_head` the long way, building the head written again when there is one.

@@ -3481,6 +3481,9 @@ pub struct Engine {
     /// HTTP/1 frontend glitches threshold (`tune.h1.fe.glitches-threshold`), fixed at load;
     /// `0` means no limit.
     pub global_h1_fe_glitches_threshold: u16,
+    /// HTTP/1 backend glitches threshold (`tune.h1.be.glitches-threshold`), fixed at load;
+    /// `0` means no limit.
+    pub global_h1_be_glitches_threshold: u16,
     /// Shared idle backend connection pool across sessions (`http-reuse`).
     pub idle_backend_pool: IdlePool,
     /// The upkeep tasks (L1).
@@ -8698,6 +8701,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 .as_ref()
                 .and_then(|g| g.h1_fe_glitches_threshold)
                 .unwrap_or(0),
+            global_h1_be_glitches_threshold: config
+                .global
+                .as_ref()
+                .and_then(|g| g.h1_be_glitches_threshold)
+                .unwrap_or(0),
 
             idle_backend_pool: IdlePool::default(),
             housekeeping,
@@ -9324,6 +9332,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         maxrewrite,
                         flood,
                         h1_glitch_threshold,
+                        self.global_h1_be_glitches_threshold,
                         false,
                         false,
                         (false, false, None),
@@ -12703,6 +12712,7 @@ fn register_new_session(
         engine.global_maxrewrite,
         Arc::clone(&engine.global_h2_flood_config),
         engine.global_h1_fe_glitches_threshold,
+        engine.global_h1_be_glitches_threshold,
         expect_proxy,
         expect_cip,
         listener_idx
@@ -13210,6 +13220,7 @@ fn init_client_session(
     global_maxrewrite: usize,
     global_h2_flood_config: Arc<alcyon_proto::H2FloodConfig>,
     global_h1_fe_glitches_threshold: u16,
+    global_h1_be_glitches_threshold: u16,
     expect_proxy: bool,
     expect_cip: bool,
     bind_proxy: (bool, bool, Option<u32>),
@@ -13253,6 +13264,7 @@ fn init_client_session(
     sess.tracked_sc = tracked_sc;
     sess.h2_flood_config = Some(global_h2_flood_config);
     sess.h1_fe_glitches_threshold = global_h1_fe_glitches_threshold;
+    sess.h1_be_glitches_threshold = global_h1_be_glitches_threshold;
     let fe = &proxies[proxy_idx];
     sess.facts.accept_unsafe_request = fe.stats_config.accept_unsafe_request;
     sess.use_proxy_header = fe.use_proxy_header;
@@ -17699,6 +17711,25 @@ impl EngineDispatcher<'_> {
                     }
                     close_server = close;
                     index = ix;
+                    // The backend glitches threshold (`tune.h1.be.glitches-threshold`),
+                    // mirroring the frontend's `_h1_report_glitch`: the count survives across
+                    // responses on a reused server connection and starts at 0 on a new one
+                    // (`attach_server_with_xprt`). Close mode once the count reaches 75% of
+                    // `n`: the server connection is not kept for reuse after this response.
+                    // Killed (the count reaches `n`) is the same here, the response is
+                    // delivered either way. `n` of 0 (unset) is no limit. The check runs on
+                    // the head as the server sent it, before the `rewrite` edits it.
+                    let glitch_threshold = entry.sess.h1_be_glitches_threshold;
+                    // Only a relaxed backend (`accept-unsafe`) lets a glitch through.
+                    if glitch_threshold != 0 && accept {
+                        if alcyon_proto::response_head::head_has_glitch(&entry.sess.rep.readable()[..total_hdr_len], accept) {
+                            let n = entry.sess.srv_glitches.saturating_add(1);
+                            entry.sess.srv_glitches = n;
+                            if n as u32 >= (glitch_threshold as u32 * 3 + 1) / 4 {
+                                close_server = true;
+                            }
+                        }
+                    }
                     if let Some(r) = rewrite {
                         note_response_head_write();
                         entry.sess.rep.replace_prefix(total_hdr_len, &r.head);

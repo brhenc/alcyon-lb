@@ -1958,13 +1958,20 @@ pub struct TcpSession {
     /// matters for `fc_glitches` and is never expected to exceed 65535.
     pub h1_glitches: u16,
     /// The HTTP/1 frontend glitches threshold (`tune.h1.fe.glitches-threshold`), fixed at load.
-    /// `0` means no limit. The backend threshold (`tune.h1.be.glitches-threshold`) is not
-    /// carried here: it only gates the server connection, which Alcyon does not close.
+    /// `0` means no limit.
     pub h1_fe_glitches_threshold: u16,
     /// `option http-use-proxy-header` on the frontend: a request whose target is not origin-form
     /// (an absolute URI or a `CONNECT`) is treated as a forward-proxy request. Fixed at load;
     /// `HttpTxn::use_px_conn` is set once per request from the start line.
     pub use_proxy_header: bool,
+    /// The HTTP/1 glitches seen on the server connection's response heads (an
+    /// `accept-unsafe` violation let through): `tune.h1.be.glitches-threshold` counts these.
+    /// `0` on a new server connection, reset in `attach_server_with_xprt`; survives across
+    /// responses on a reused one.
+    pub srv_glitches: u16,
+    /// The HTTP/1 backend glitches threshold (`tune.h1.be.glitches-threshold`), fixed at load.
+    /// `0` means no limit.
+    pub h1_be_glitches_threshold: u16,
 }
 
 /// Borrowed, read-only view of the connection-only fields of a [`TcpSession`] (E3-4).
@@ -3345,6 +3352,8 @@ impl TcpSession {
             h2_flood_config: _,
             h1_glitches,
             h1_fe_glitches_threshold: _,
+            h1_be_glitches_threshold: _,
+            srv_glitches,
             use_proxy_header: _,
         } = self;
         *proxy_hdr_err = None;
@@ -3382,6 +3391,7 @@ impl TcpSession {
         *glitches_credited = 0;
         *stick_out_pending = 0;
         *h1_glitches = 0;
+        *srv_glitches = 0;
         *ending = None;
         *client_proto = ClientProto::Auto;
         flags.0 = (flags.0 & KEEP_ON_PARK) | sess_flags::RETRY_CONN;
@@ -3654,6 +3664,8 @@ impl TcpSession {
             h2_flood_config: None,
             h1_glitches: 0,
             h1_fe_glitches_threshold: 0,
+            srv_glitches: 0,
+            h1_be_glitches_threshold: 0,
             use_proxy_header: false,
         };
         // The client is not half-closed at the accept, so no `timeout client-fin` yet.
@@ -3890,6 +3902,9 @@ impl TcpSession {
     /// Attaches a server-side connection with a specific transport (`ServerXprt`).
     pub fn attach_server_with_xprt(&mut self, fd: OwnedFd, xprt: ServerXprt, now: Tick) {
         let src = crate::raw::local_addr(std::os::fd::AsFd::as_fd(&fd));
+        // A fresh server connection: the glitch count starts at 0. A reused one keeps the
+        // count of the responses it served (`attach_server_from`, the idle-pool path).
+        self.srv_glitches = 0;
         self.attach_server_from(fd, xprt, src, now);
     }
 
