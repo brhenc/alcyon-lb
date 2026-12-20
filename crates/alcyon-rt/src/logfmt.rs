@@ -227,7 +227,7 @@ EARLY_EXPORTER_SECRET %[ssl_bc_client_random,hex] %[ssl_bc_early_exporter_secret
 pub fn format_string(spec: &alcyon_config::LogFormatSpec, mode_http: bool) -> &str {
     use alcyon_config::LogFormatSpec;
     match spec {
-        LogFormatSpec::Custom(s) => s,
+        LogFormatSpec::Custom(s) => s.as_str(),
         LogFormatSpec::Http { clf: false } if mode_http => DEFAULT_HTTP_LOG_FORMAT,
         LogFormatSpec::Http { clf: true } if mode_http => CLF_HTTP_LOG_FORMAT,
         LogFormatSpec::Https if mode_http => DEFAULT_HTTPS_LOG_FORMAT,
@@ -586,6 +586,34 @@ impl LogFormat {
     /// As [`LogFormat::compile`].
     pub fn check(fmt: &str, registry: &Registry) -> Result<(), String> {
         Self::compile_with(fmt, registry, true, false).map(|_| ())
+    }
+
+    /// Validates a check rule's log-format (`on-success` / `on-error` of a `tcp-check expect`
+    /// or `http-check expect`): the same compile as [`LogFormat::check`], plus a refusal of a
+    /// fetch whose sources do not carry `SMP_VAL_BE_CHK_RUL` (`add_sample_to_logformat_list`,
+    /// `src/log.c`). `unavailable` answers the part name for a fetch the check rule cannot
+    /// read, or `None`.
+    ///
+    /// # Errors
+    /// As [`LogFormat::check`], or `sample fetch <name> may not be reliably used here because
+    /// it needs '<part>' which is not available here`.
+    pub fn check_check_rule(
+        fmt: &str,
+        registry: &Registry,
+        unavailable: impl Fn(&str) -> Option<&'static str>,
+    ) -> Result<(), String> {
+        let f = Self::compile_with(fmt, registry, true, false)?;
+        for n in &f.nodes {
+            if let Node::Expr(e, ..) = n {
+                if let Some(part) = unavailable(&e.fetch_name) {
+                    return Err(format!(
+                        "sample fetch <{}> may not be reliably used here because it needs '{}' which is not available here",
+                        e.fetch_name, part
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Validates a `set-proxy-v2-tlv-fmt` format without registering map references.
@@ -1601,7 +1629,9 @@ fn ip(out: &mut Out, a: Option<SocketAddr>, o: Opts) {
 fn port(out: &mut Out, a: Option<SocketAddr>, o: Opts) {
     match a {
         None => {
-            if o.mandatory {
+            if o.quote {
+                out.push_str("\"\"");
+            } else if o.mandatory {
                 out.push('-');
             }
         }

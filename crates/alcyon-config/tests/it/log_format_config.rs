@@ -21,7 +21,7 @@ fn the_last_format_directive_wins() {
     let c = fe("  log-format \"X %ci\"\n  option httplog\n").expect("parse");
     assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Http { clf: false }));
     let c = fe("  option httplog\n  log-format \"Y %ci\"\n").expect("parse");
-    assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Custom("Y %ci".to_string())));
+    assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Custom(alcyon_config::Located::at(6, "Y %ci".to_string()).unwrap())));
     let c = fe("  option tcplog clf\n").expect("parse");
     assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Tcp { clf: true }));
 }
@@ -34,7 +34,7 @@ fn defaults_are_inherited() {
     )
     .expect("parse");
     assert_eq!(c.frontends[0].log_format, Some(LogFormatSpec::Http { clf: false }));
-    assert_eq!(c.frontends[0].unique_id_format.as_deref(), Some("ID-%rt"));
+    assert_eq!(c.frontends[0].unique_id_format.as_deref().map(String::as_str), Some("ID-%rt"));
     assert_eq!(c.backends[0].unique_id_header.as_deref(), Some("X-ID"));
 }
 
@@ -169,7 +169,7 @@ fn unique_id_header_and_capture_errors_are_haproxy_s() {
 #[test]
 fn formats_in_defaults_listen_and_backend() {
     let cfg = parse_str("defaults\n  mode http\n  log-format \"D %ci\"\nlisten l\n  bind 127.0.0.1:1\n  option httplog clf\n  capture request header host len 3\n").expect("loads");
-    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.log_format.clone()), Some(LogFormatSpec::Custom("D %ci".into())));
+    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.log_format.clone()), Some(LogFormatSpec::Custom(alcyon_config::Located::at(3, "D %ci".to_string()).unwrap())));
     let l = &cfg.listens[0];
     assert_eq!(l.log_format, Some(LogFormatSpec::Http { clf: true }));
     assert_eq!(l.req_header_captures, [HeaderCapture { name: "host".into(), len: 3, slot: 0 }]);
@@ -232,7 +232,7 @@ fn listen_formats_and_log_option_errors_in_every_section() {
     let cfg = parse_str("listen l\n  mode http\n  bind 127.0.0.1:1\n  log-format \"L %ci\"\n  declare capture request len 4\n")
         .expect("loads");
     let l = &cfg.listens[0];
-    assert_eq!(l.log_format, Some(LogFormatSpec::Custom("L %ci".into())));
+    assert_eq!(l.log_format, Some(LogFormatSpec::Custom(alcyon_config::Located::at(4, "L %ci".to_string()).unwrap())));
     assert_eq!(l.req_header_captures, [HeaderCapture { name: String::new(), len: 4, slot: 0 }]);
     for cfg in [
         "defaults\n  mode http\n  option httplog foo\n",
@@ -270,10 +270,10 @@ fn error_log_format_is_kept_inherited_and_ignored_in_a_backend() {
          backend k\n  error-log-format \"K\"\n",
     )
     .expect("loads");
-    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.error_log_format.as_deref()), Some("D %ci"));
-    assert_eq!(cfg.frontends[0].error_log_format.as_deref(), Some("D %ci"));
-    assert_eq!(cfg.frontends[1].error_log_format.as_deref(), Some("B %ft"));
-    assert_eq!(cfg.listens[0].error_log_format.as_deref(), Some("D %ci"));
+    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.error_log_format.as_deref().map(String::as_str)), Some("D %ci"));
+    assert_eq!(cfg.frontends[0].error_log_format.as_deref().map(String::as_str), Some("D %ci"));
+    assert_eq!(cfg.frontends[1].error_log_format.as_deref().map(String::as_str), Some("B %ft"));
+    assert_eq!(cfg.listens[0].error_log_format.as_deref().map(String::as_str), Some("D %ci"));
     for (body, why) in [("  error-log-format\n", "expects an argument"), ("  error-log-format a b\n", "expects only one argument")] {
         let err = fe(body).expect_err(body);
         assert!(err.message.contains(why), "{body}: {}", err.message);
@@ -284,7 +284,7 @@ fn error_log_format_is_kept_inherited_and_ignored_in_a_backend() {
 #[test]
 fn a_listen_sections_own_error_log_format_is_kept() {
     let cfg = parse_str("defaults\n  mode http\n  error-log-format \"D\"\nlisten l\n  bind 127.0.0.1:3\n  error-log-format \"L %ci\"\n").expect("loads");
-    assert_eq!(cfg.listens[0].error_log_format.as_deref(), Some("L %ci"));
+    assert_eq!(cfg.listens[0].error_log_format.as_deref().map(String::as_str), Some("L %ci"));
     let err = parse_str("listen l\n  bind 127.0.0.1:3\n  error-log-format a b\n").expect_err("two args");
     assert!(err.message.contains("expects only one argument"), "{}", err.message);
 }
@@ -304,11 +304,11 @@ fn log_format_sd_is_kept_inherited_and_ignored_in_a_backend() {
     )
     .expect("loads");
     let d = Some("[d@1 f=\"%f\"]");
-    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.log_format_sd.as_deref()), d);
-    assert_eq!(cfg.frontends[0].log_format_sd.as_deref(), d);
-    assert_eq!(cfg.frontends[1].log_format_sd.as_deref(), Some("[b@1]"));
-    assert_eq!(cfg.listens[0].log_format_sd.as_deref(), d);
-    assert_eq!(cfg.listens[1].log_format_sd.as_deref(), Some("[m@1]"));
+    assert_eq!(cfg.defaults.as_ref().and_then(|d| d.log_format_sd.as_deref().map(String::as_str)), d);
+    assert_eq!(cfg.frontends[0].log_format_sd.as_deref().map(String::as_str), d);
+    assert_eq!(cfg.frontends[1].log_format_sd.as_deref().map(String::as_str), Some("[b@1]"));
+    assert_eq!(cfg.listens[0].log_format_sd.as_deref().map(String::as_str), d);
+    assert_eq!(cfg.listens[1].log_format_sd.as_deref().map(String::as_str), Some("[m@1]"));
     for (body, why) in [("  log-format-sd\n", "log-format-sd expects an argument."), ("  log-format-sd a b\n", "log-format-sd expects only one argument, don't forget to escape spaces!")] {
         let err = fe(body).expect_err(body);
         assert!(err.message.contains(why), "{body}: {}", err.message);

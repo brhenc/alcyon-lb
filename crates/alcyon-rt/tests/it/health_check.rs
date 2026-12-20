@@ -394,6 +394,7 @@ fn the_servers_that_share_a_resolved_check_share_its_send_formats() {
                 body_lf: false,
             })],
             ok_status: None,
+            disable_on_404: false,
         })))
     };
     let (shared, other) = (http("/a"), http("/b"));

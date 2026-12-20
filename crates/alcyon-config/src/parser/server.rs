@@ -13,6 +13,9 @@ pub(crate) enum ServerFrom {
     None,
     /// `from be:` / `from srv:`: the resolved settings; keywords start at 5.
     Base(DefaultServerConfig),
+    /// A `server-template` line: the `from` was already resolved and stripped, so the
+    /// constructed line starts its keywords at 3.
+    Template(Option<DefaultServerConfig>),
 }
 
 /// What a `from` value can name: the section being parsed, and the `backend` and `listen`
@@ -53,7 +56,7 @@ impl<'a> FromScope<'a> {
         if let Some(b) = self.backends.iter().find(|b| b.name == name) {
             return Some(Origin {
                 name: &b.name,
-                default_server: b.default_server.as_ref(),
+                default_server: b.default_server.as_deref(),
                 named: &b.named_default_servers,
                 servers: &b.servers,
                 extras: &b.server_extras,
@@ -212,15 +215,16 @@ pub(crate) fn parse_server(
     // No port is port 0: the server connects to the stream's destination port
     // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt). A `+`/`-` port is the same
     // thing with an offset, which `parse_server_addr` returns fourth.
-    let (addr, is_quic, fqdn, port_ofst, family, is_udp) = parse_server_addr(&tokens[2], Some(0))?;
+    let (addr, is_quic, fqdn, port_ofst, family, is_udp, unix_path) = parse_server_addr(&tokens[2], Some(0), false)?;
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
-    // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use.
+    // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use --
+    // except in a `mode log` backend, whose whole job is to be a syslog collector.
     // HAProxy reports this as a check that names its own place (one alert, its `[file:line]` in
     // the text) followed by the `Fatal errors found in configuration.` summary line. The parser
     // stops at the first such server, so the summary is emitted exactly once.
-    if is_udp {
+    if is_udp && mode != Mode::Log {
         return Err(ConfigError::alerts(vec![
             (kw.line, format!(
                 "{{at}} : unsupported transport for server address in '{}' backend.",
@@ -262,6 +266,7 @@ pub(crate) fn parse_server(
         ServerFrom::UnnamedDefault => default_server,
         ServerFrom::None => None,
         ServerFrom::Base(cfg) => Some(cfg),
+        ServerFrom::Template(cfg) => cfg.as_ref(),
     };
     let mut init_addr = base.and_then(|d| d.init_addr).unwrap_or_default();
     let mut resolvers = base.and_then(|d| d.resolvers.clone());
@@ -297,8 +302,10 @@ pub(crate) fn parse_server(
     let mut tfo = base.is_some_and(|d| d.tfo);
     let mut non_stick = base.is_some_and(|d| d.non_stick);
     let mut cc = base.and_then(|d| d.cc.clone());
+    let mut healthcheck = base.and_then(|d| d.healthcheck.clone());
     let mut cookie = base.and_then(|d| d.cookie.clone());
     let mut redir = base.and_then(|d| d.redir.clone());
+    let mut pool_conn_name = base.and_then(|d| d.pool_conn_name.clone());
     let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
     let mut ssl = base.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = base.is_some_and(|d| d.disabled);
@@ -325,6 +332,9 @@ pub(crate) fn parse_server(
     // server's own `hash-key` overrides it.
     let mut hash_key = base.and_then(|d| d.hash_key).unwrap_or(crate::ast::HashKey::Id);
     let index = u32::try_from(servers.len()).unwrap_or(u32::MAX);
+    if let Some(path) = unix_path {
+        extras.unix.push((index, path));
+    }
     // `srv_check_health` of a server nothing checks: the last `rise` given (`srv_settings_cpy`
     // copies the one of `default-server`, `srv_parse_check_rise` sets it again), 0 when there
     // is none, and for a server `disabled` after it.
@@ -335,6 +345,7 @@ pub(crate) fn parse_server(
     let mut i = match from {
         ServerFrom::UnnamedDefault => 3,
         ServerFrom::None | ServerFrom::Base(_) => 5,
+        ServerFrom::Template(_) => 3,
     };
     while i < tokens.len() {
         if let Some(last) = parse_server_ssl_keyword(&mut ssl, tokens, i, who)? {
@@ -516,6 +527,12 @@ pub(crate) fn parse_server(
                 redir = Some(server_kw_arg(tokens, i, who, "expects <prefix> as argument.")?.text.clone());
                 i += 1;
             }
+            "pool-conn-name" => {
+                // `srv_parse_pool_conn_name`: the sample expression is stored as text and
+                // validated + compiled at load (an unknown fetch fails then, as in HAProxy).
+                pool_conn_name = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
+                i += 1;
+            }
             "proxy-v2-options" => {
                 i += 1;
                 proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw)?;
@@ -615,6 +632,11 @@ pub(crate) fn parse_server(
                 track = Some(server_kw_arg(tokens, i, who, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
                 i += 1;
             }
+            "healthcheck" => {
+                let name = server_kw_arg(tokens, i, who, "expects a healthcheck section name.")?;
+                healthcheck = Some(name.text.as_str().into());
+                i += 1;
+            }
             "init-state" => {
                 init_state = parse_init_state(tokens, i, who)?;
                 i += 1;
@@ -669,6 +691,15 @@ pub(crate) fn parse_server(
         }
         i += 1;
     }
+    if agent.enabled && agent.port.or(check_port).is_none() {
+        // `server.c`: `if (srv->do_agent && !srv->agent.port)` — the agent check is
+        // disabled and the configuration is refused.
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("server {} does not have agent port. Agent check has been disabled.", tokens[1].text),
+        ));
+    }
     if let Some(prefix) = validate_server_ssl(&ssl, check_port, kw, who)? {
         // Whether this is an error waits for the global `ssl-server-verify` (`apply_ssl_server_verify`).
         extras.no_ca.push(crate::ast::NoCa {
@@ -716,6 +747,9 @@ pub(crate) fn parse_server(
     if let Some(algo) = cc {
         extras.cc.push((index, algo.into_boxed_str()));
     }
+    if let Some(expr) = pool_conn_name {
+        extras.pool_conn_name.push((index, expr.into_boxed_str()));
+    }
     if let Some(ms) = tcp_ut {
         extras.tcp_ut.push((index, ms));
     }
@@ -727,6 +761,15 @@ pub(crate) fn parse_server(
     }
     if hash_key != crate::ast::HashKey::Id {
         extras.hash_key.push((index, hash_key));
+    }
+    // The `healthcheck <name>` of this server: kept only when it differs from the inherited
+    // one (the unnamed default-server's), so a section of servers that inherits one keeps
+    // one entry, not one per server.
+    if let Some(name) = &healthcheck {
+        let inherited = base.and_then(|d| d.healthcheck.as_deref());
+        if inherited != Some(name.as_ref()) {
+            extras.healthcheck.push((index, name.clone()));
+        }
     }
     if !ppv2_tlvs.is_empty() {
         extras.ppv2_tlvs.push((index, ppv2_tlvs));
@@ -966,12 +1009,15 @@ fn atoi(s: &str) -> i64 {
 /// number, so each slot is a server of its own that shares the name (and, with `resolvers`, the
 /// resolution) with its siblings.
 ///
-/// `from none` ignores `default-server`. `from be:<backend>` and `from srv:<server>` copy the
-/// settings of another backend's default server or of a server, which Alcyon does not keep: refused.
+/// `from none` ignores `default-server`. `from be:<backend>` and `from srv:<backend>/<server>`
+/// copy the settings of another backend's default server or of a server (`resolve_from_value`).
 pub(crate) fn parse_server_template(
     servers: &mut Vec<Server>,
     extras: &mut ServerExtras,
     default_server: Option<&DefaultServerConfig>,
+    named: &std::collections::HashMap<String, DefaultServerConfig>,
+    backends: &[BackendSection],
+    listens: &[ListenSection],
     proxy: &str,
     mode: Mode,
     tokens: &[Token],
@@ -993,23 +1039,29 @@ pub(crate) fn parse_server_template(
     }
     let who = format!("'server-template {proxy}/{prefix}' : ");
     let mut rest = 4;
-    let mut default_server = default_server;
+    let mut from: Option<ServerFrom> = None;
     if tokens.get(4).is_some_and(|t| t.text == "from") {
-        let from = tokens.get(5).filter(|t| !t.text.is_empty());
-        let Some(from) = from else {
+        let from_tok = tokens.get(5).filter(|t| !t.text.is_empty());
+        let Some(from_tok) = from_tok else {
             return Err(ConfigError::new(tokens[4].line, tokens[4].col, format!("{who}from: missing value.")));
         };
-        if from.text == "none" {
-            default_server = None;
-        } else if from.text.starts_with("be:") || from.text.starts_with("srv:") {
-            return Err(ConfigError::new(
-                from.line,
-                from.col,
-                format!("{who}'from {}' is not supported: Alcyon settings come from default-server or 'from none' only.", from.text),
-            ));
-        } else {
-            return Err(ConfigError::new(from.line, from.col, format!("{who}invalid '{}' value for 'from' keyword.", from.text)));
+        let scope = FromScope {
+            name: proxy,
+            servers: &servers[..],
+            extras: &*extras,
+            named,
+            default_server,
+            backends,
+            listens,
+        };
+        let base = resolve_from_value(&who, &from_tok.text, &scope, kw)?;
+        if tokens.get(6).is_some_and(|t| t.text == "from") {
+            return Err(ConfigError::new(kw.line, kw.col, format!("{who}'from' keyword can only be specified once.")));
         }
+        from = Some(match base {
+            None => ServerFrom::Template(None),
+            Some(cfg) => ServerFrom::Template(Some(cfg)),
+        });
         rest = 6;
     }
     let mut line: Vec<Token> = Vec::with_capacity(tokens.len());
@@ -1028,9 +1080,10 @@ pub(crate) fn parse_server_template(
         line.push(tokens[3].clone());
         line.extend_from_slice(&tokens[rest.min(tokens.len())..]);
         let before = servers.len();
-        // The template stripped its own `from` (see above) and already reduced `default_server`
-        // to `None` for `from none`, so the per-server line starts at the usual keyword position.
-        parse_server(servers, extras, default_server, &ServerFrom::UnnamedDefault, proxy, mode, &line, kw)?;
+        // The template stripped its own `from` (see above) and already resolved it, so the
+        // per-server line starts at the usual keyword position.
+        let server_from = from.as_ref().unwrap_or(&ServerFrom::UnnamedDefault);
+        parse_server(servers, extras, default_server, server_from, proxy, mode, &line, kw)?;
         if n == low && extras.names.last().is_some_and(|e| e.index as usize == before) {
             if let Some(e) = extras.names.last_mut() {
                 e.template = Some(prefix.as_str().into());
@@ -1299,6 +1352,15 @@ fn parse_server_ssl_keyword(
         }
         // rustls never offers these: what the keyword asks for is already the case.
         "no-sslv3" | "no-tlsv10" | "no-tlsv11" => i,
+        "curves" => {
+            let v = arg(": missing the curves list.")?;
+            let list = crate::curve::parse_curves_list(&v.text).map_err(|e| {
+                let server = who.unwrap_or("");
+                ConfigError::new(kw.line, kw.col, format!("{prefix}{e} for server '{server}'."))
+            })?;
+            ssl.curves = Some(list);
+            i + 1
+        }
         "ssl-reuse" => {
             ssl.no_reuse = false;
             i
@@ -1518,17 +1580,17 @@ pub(crate) fn parse_source_arg(tokens: &[Token], server: Option<&str>, allow_ran
     }
 }
 
-/// Parses `socks4 <addr>:<port>`, refusing hostnames and QUIC prefixes because proxy
-/// addresses are not DNS-resolved.
+/// Parses `socks4 <addr>:<port>`: the proxy's name is resolved at load (`PA_O_RESOLVE`),
+/// and a QUIC (datagram) prefix is refused (`PA_O_STREAM`).
 fn parse_socks4_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<SocketAddr, ConfigError> {
     let tok = server_kw_arg(tokens, i, who, "expects <addr>:<port> as argument.")?;
-    let (addr, is_quic, name) = address::parse_socks4_addr(tok)?;
-    if is_quic || name.is_some() {
+    let (addr, is_quic) = address::parse_socks4_addr(tok)?;
+    if is_quic {
         let prefix = server_keywords::server_prefix(who);
         return Err(ConfigError::new(
             tok.line,
             tok.col,
-            format!("{prefix}'socks4' : the proxy must be a literal <addr>:<port>; resolving its name is not supported"),
+            format!("{prefix}'socks4' : stream-type address not acceptable in '{}'", tok.text),
         ));
     }
     // `PA_O_PORT_MAND` (`srv_parse_socks4`): an empty port (`stream+`, `127.0.0.1:`) is
@@ -1762,6 +1824,22 @@ fn parse_default_server_settings(
                     ));
                 }
             }
+            "pool-conn-name" => {
+                // `srv_parse_pool_conn_name`: the sample expression is stored as text and
+                // validated + compiled at load (an unknown fetch fails then, as in HAProxy).
+                let kw = &tokens[i];
+                if let Some(arg) = tokens.get(i + 1) {
+                    cfg.pool_conn_name = Some(arg.text.as_str().into());
+                    i += 1;
+                } else {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        // HAProxy: `'pool-conn-name' expects <value> as argument.`
+                        "'pool-conn-name' expects <value> as argument.",
+                    ));
+                }
+            }
             "tcp-ut" => {
                 // `default-server` has no address, so `srv_parse_tcp_ut` validates the
                 // value but stores nothing (HAProxy stores it only when the server has
@@ -1819,6 +1897,10 @@ fn parse_default_server_settings(
             // for all its servers; a server's own `hash-key` overrides it.
             "hash-key" => {
                 cfg.hash_key = Some(parse_hash_key(tokens, i, None)?);
+                i += 1;
+            }
+            "healthcheck" => {
+                cfg.healthcheck = Some(server_kw_arg(tokens, i, None, "expects a healthcheck section name.")?.text.as_str().into());
                 i += 1;
             }
             _ => i = unimplemented_server_keyword(tokens, i, None)?,
@@ -2234,15 +2316,7 @@ pub(crate) fn parse_hash_preserve_affinity(
     *mode = match tokens[1].text.as_str() {
         "always" => HashPreserveAffinity::Always,
         "maxconn" => HashPreserveAffinity::MaxConn,
-        "maxqueue" => {
-            return Err(ConfigError::new(
-                tokens[1].line,
-                tokens[1].col,
-                "'hash-preserve-affinity maxqueue' is not implemented: Alcyon has no per-server \
-                 request queue, so it cannot hold a request at a saturated server until that \
-                 server's queue fills. Use 'always' or 'maxconn'.",
-            ));
-        }
+        "maxqueue" => HashPreserveAffinity::MaxQueue,
         other => {
             return Err(ConfigError::new(
                 tokens[1].line,
@@ -2577,9 +2651,18 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     }
     let tok = |text: &str| Token { text: text.to_string(), line: 1, col: 1 };
     let addr_tok = tok(args[1]);
-    // `add server` does not enforce the address family (HAProxy resolves it lazily); the udp
-    // transport is rejected by the CLI handler, which knows the backend's mode.
-    let (addr, is_quic, fqdn, port_ofst, _family, _is_udp) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    // `add server` enforces the address family chosen by the `tcp4@`/`tcp6@`/`ipv4@`/`ipv6@`
+    // prefix (see `enforce_dynamic_family` in `address.rs`): a name, or a literal of the other
+    // family, is kept as the server's FQDN with the family's zero address, and a name with no
+    // family prefix leaves the server with no address. The udp transport is rejected by the CLI
+    // handler, which knows the backend's mode.
+    let (addr, is_quic, fqdn, port_ofst, family, _is_udp, unix) = parse_server_addr(&addr_tok, Some(0), true).map_err(|e| e.message)?;
+    // A UNIX socket path reaches the connect side only through the configuration load (the
+    // set's `server_unix`); refuse it here rather than register a server that would connect
+    // to its placeholder address.
+    if unix.is_some() {
+        return Err("UNIX socket address is not supported on a dynamic server in Alcyon.".to_string());
+    }
     if is_quic {
         return Err("QUIC not supported for backend servers".to_string());
     }
@@ -2901,12 +2984,16 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         extras.ppv2_tlvs.push((0, ppv2_tlvs));
     }
     if let Some(name) = fqdn {
+        // On the dynamic path a name is never resolved (there are no `resolvers`): with a family
+        // prefix the server keeps the family's zero address and is usable, so it is not
+        // unresolved; without a family it has no address at all and stays in maintenance, as
+        // `srv_get_addr` in HAProxy keeps it there (`SRV_ADMF_RMAINT`).
         extras.names.push(crate::ast::ServerName {
             index: 0,
             line: 1,
             fqdn: name.into_boxed_str(),
             init_addr: crate::ast::InitAddr::default(),
-            unresolved: false,
+            unresolved: family.is_none(),
             resolvers: None,
             resolve: crate::ast::ResolveOpts::default(),
             last_addr: None,

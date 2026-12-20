@@ -879,9 +879,10 @@ impl StreamsState {
         let mut queued = false;
         for dir in Dir::iter() {
             let diff = self.max_remote[dir as usize] - self.sent_max_remote[dir as usize];
-            // To reduce traffic, only announce updates if at least 1/8 of the flow control window
-            // has been consumed.
-            if diff > self.max_concurrent_remote_count[dir as usize] / 8 {
+            // To reduce traffic, only announce updates once more than half of the stream window
+            // has been freed, as HAProxy does (was 1/8: an ACK + MAX_STREAMS-only datagram every
+            // 13 requests on a 100-stream window, against HAProxy's every 51).
+            if diff > self.max_concurrent_remote_count[dir as usize] / 2 {
                 pending.max_stream_id[dir as usize] = true;
                 queued = true;
             }
@@ -1111,6 +1112,30 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    /// MAX_STREAMS is announced once more than half of the stream window has been freed, as
+    /// HAProxy does (mux_quic.c, `cl_bidi_r > ms_bidi_rel / 2`): with 100 streams, every 51 freed
+    /// streams, not every 13. Each early update was an ACK + MAX_STREAMS-only datagram.
+    #[test]
+    fn max_streams_waits_for_half_the_window() {
+        for dir in Dir::iter() {
+            let mut server = StreamsState::new(
+                Side::Server,
+                100u32.into(),
+                100u32.into(),
+                1024 * 1024,
+                (1024 * 1024u32).into(),
+                (1024 * 1024u32).into(),
+            );
+            let base = server.max_remote[dir as usize];
+            for (freed, queued) in [(13, false), (50, false), (51, true)] {
+                server.max_remote[dir as usize] = base + freed;
+                let mut pending = Retransmits::default();
+                assert_eq!(server.queue_max_stream_id(&mut pending), queued, "{dir:?} after {freed} freed");
+                assert_eq!(pending.max_stream_id[dir as usize], queued);
+            }
+        }
     }
 
     #[test]

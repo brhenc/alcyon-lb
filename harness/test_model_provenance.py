@@ -82,5 +82,42 @@ class TestSupervisorMessages(unittest.TestCase):
         self.assertEqual(case("trailer", "gemini-4-hydrogen-high (T644-33, r1)"), "T644")
 
 
+class TestLeanLedger(unittest.TestCase):
+    """12-19: the ledger lists the model commits; it does not count lines (`git blame` over every
+    file took ~40 s a run, and the counts are in the history anyway)."""
+
+    def test_the_ledger_has_no_line_counts(self) -> None:
+        text = model_provenance.render([dict(hash="a" * 40, date="2026-12-19", subject="x",
+                                             model=MODEL, case="C0001-X", note="", paths={},
+                                             supervisor="")])
+        self.assertNotIn("Lines on HEAD", text)
+        self.assertNotIn("Lines added", text)
+        self.assertIn(f"| 2026-12-19 | C0001-X | {MODEL} | `aaaaaaaaaa` | not recorded |", text)
+
+    def test_a_merge_in_progress_counts_the_merged_branch(self) -> None:
+        # Regenerating inside the merge: before the merge commit exists, the model's commit is
+        # reachable only from MERGE_HEAD.
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            g("init", "-q", "-b", "main")
+            g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+            g("checkout", "-q", "-b", "case")
+            open(os.path.join(d, "f"), "w").write("x\n")
+            g("add", "f")
+            g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m",
+              f"f, as written by {MODEL} (C0001-X case, unmodified)\n\nModel-Authored-By: {MODEL} (C0001-X, r)")
+            g("checkout", "-q", "main")
+            g("-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-commit", "case")
+            cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                found = model_provenance.model_commits()
+            finally:
+                os.chdir(cwd)
+            self.assertEqual([c["case"] for c in found], ["C0001-X"])
+
+
 if __name__ == "__main__":
     unittest.main()

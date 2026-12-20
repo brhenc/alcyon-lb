@@ -1,0 +1,6 @@
+The following commands are valid at this level:
+  set server <bk>/<srv> [opts]            : change a server's state, weight, address, name or ssl
+  help [<command>]                        : list matching or all commands
+  prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt
+  quit                                    : disconnect
+

@@ -187,10 +187,16 @@ def tree_binary() -> Path:
     return target / "release-perf" / "alcyon"
 
 
+def insreq_env(environ) -> Dict[str, str]:
+    """insreq.sh's environment: slot B's CPUs, and ALCYON_MEASURE_SLOT, without which it refuses
+    (E2). This gate holds slot B's lock itself (main, below)."""
+    return dict(environ, ALCYON_MEASURE_CPUS=slot_b_cpus(environ), ALCYON_MEASURE_SLOT="B")
+
+
 def measure_side(label: str, binary: Path, n: int, rounds: int, out: str) -> Dict[str, int]:
     res = {}
     insreq = REPO / "tools" / "measure" / "insreq.sh"
-    env = dict(os.environ, ALCYON_MEASURE_CPUS=slot_b_cpus(os.environ))
+    env = insreq_env(os.environ)
     for sc in SCENARIOS:
         body = REPO / "tools" / "measure" / "scenarios" / f"{sc}.body"
         p = subprocess.run(["bash", str(insreq), f"{sc}-{label}", str(binary), str(body), CLIENT,

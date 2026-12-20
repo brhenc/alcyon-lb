@@ -59,6 +59,7 @@ const HELP: &[(&str, &str)] = &[
 pub struct MasterSocket {
     pub path: PathBuf,
     pub mode: Option<u32>,
+    pub level: Level,
 }
 
 /// Parses `-S`'s argument. An option Alcyon would not apply is an error, as HAProxy's own
@@ -70,7 +71,11 @@ pub fn parse_socket(raw: &str) -> Result<MasterSocket, String> {
     if path.is_empty() || (path.contains('@') || (path.contains(':') && !path.contains('/'))) {
         return Err(format!("'{addr}' : the master CLI socket must be a unix socket path in Alcyon."));
     }
-    let mut sock = MasterSocket { path: PathBuf::from(path), mode: None };
+    let mut sock = MasterSocket {
+        path: PathBuf::from(path),
+        mode: None,
+        level: Level::Admin,
+    };
     while let Some(kw) = parts.next() {
         match kw {
             "mode" => {
@@ -80,7 +85,23 @@ pub fn parse_socket(raw: &str) -> Result<MasterSocket, String> {
                         .map_err(|_| format!("'{path} mode' : '{v}' is not an octal mode."))?,
                 );
             }
-            "level" | "user" | "group" | "uid" | "gid" | "expose-fd" | "maxconn" | "name" | "process"
+            "level" => {
+                let v = parts.next().unwrap_or_default();
+                if v.is_empty() {
+                    return Err(format!("'{path} level' : ''level' : missing level"));
+                }
+                match v {
+                    "admin" => sock.level = Level::Admin,
+                    "operator" => sock.level = Level::Operator,
+                    "user" => sock.level = Level::User,
+                    other => {
+                        return Err(format!(
+                            "'{path} level' : ''level' only supports 'user', 'operator', and 'admin' (got '{other}')"
+                        ));
+                    }
+                }
+            }
+            "user" | "group" | "uid" | "gid" | "expose-fd" | "maxconn" | "name" | "process"
             | "accept-netscaler-cip" | "accept-proxy" | "backlog" | "id" | "nice" | "severity-output" => {
                 return Err(format!("'{path} {kw}' : '{kw}' is not supported on the master CLI by Alcyon."));
             }
@@ -334,9 +355,10 @@ pub fn run(sock: Option<&MasterSocket>, args: &[String], start_dir: Option<PathB
             m.cleanup();
             process::exit(code);
         }
+        let initial_level = sock.map(|s| s.level).unwrap_or(Level::Admin);
         while let Some(Ok((stream, _))) = listener.as_ref().map(UnixListener::accept) {
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || session(&shared, stream));
+            std::thread::spawn(move || session(&shared, stream, initial_level));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -602,24 +624,66 @@ fn read_worker_stderr(shared: &Shared, pid: u32, err: process::ChildStderr) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 enum Level {
     User,
     Operator,
     Admin,
 }
 
+impl Level {
+    fn name(&self) -> &'static str {
+        match self {
+            Level::User => "user",
+            Level::Operator => "operator",
+            Level::Admin => "admin",
+        }
+    }
+}
+
+/// `set severity-output <fmt>`: the format the master's replies use.
+#[derive(Clone, Copy, PartialEq)]
+enum Severity {
+    None,
+    Number,
+    String,
+}
+
+impl Severity {
+    /// Parse the `<fmt>` of `set severity-output <fmt>`; `None` on a missing/invalid argument.
+    fn parse(fmt: &str) -> Option<Self> {
+        match fmt {
+            "none" => Some(Self::None),
+            "number" => Some(Self::Number),
+            "string" => Some(Self::String),
+            _ => None,
+        }
+    }
+}
+
 struct Session {
     level: Level,
     interactive: bool,
     done: bool,
+    target: Option<u32>,
+    expert: bool,
+    experimental: bool,
+    severity: Severity,
 }
 
-fn session(shared: &Shared, stream: UnixStream) {
+fn session(shared: &Shared, stream: UnixStream, initial_level: Level) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let Ok(mut out) = stream.try_clone() else { return };
     let mut reader = io::BufReader::new(stream);
-    let mut s = Session { level: Level::Admin, interactive: false, done: false };
+    let mut s = Session {
+        level: initial_level,
+        interactive: false,
+        done: false,
+        target: None,
+        expert: false,
+        experimental: false,
+        severity: Severity::None,
+    };
     let mut line = String::new();
     loop {
         line.clear();
@@ -631,13 +695,17 @@ fn session(shared: &Shared, stream: UnixStream) {
         let mut reply = String::new();
         // An empty command (an empty line, `a;;b`) answers an empty line, as HAProxy's.
         for cmd in alcyon_rt::applet::split_commands(text).into_iter().map(str::trim) {
-            reply.push_str(&if cmd.is_empty() { "\n".to_string() } else { command(shared, &mut s, cmd) });
+            if cmd.is_empty() {
+                reply.push_str("\n");
+            } else if !command(shared, &mut s, cmd, &mut reply) {
+                break;
+            }
             if s.done {
                 break;
             }
         }
         if s.interactive && !s.done {
-            reply.push_str(&prompt(shared));
+            reply.push_str(&prompt(shared, &s));
         }
         if out.write_all(reply.as_bytes()).is_err() || s.done || !s.interactive {
             return;
@@ -645,8 +713,30 @@ fn session(shared: &Shared, stream: UnixStream) {
     }
 }
 
-fn prompt(shared: &Shared) -> String {
-    if shared.lock().load_failed { "master[ReloadFailed]> ".into() } else { "master> ".into() }
+fn prompt(shared: &Shared, s: &Session) -> String {
+    // `master` for the master (no target or `@0`), the worker's PID otherwise, then
+    // the active modes as `(x)`/`(e)` (`experimental-mode` then `expert-mode`).
+    let mut out = String::new();
+    match s.target {
+        None | Some(0) => out.push_str("master"),
+        Some(pid) => out.push_str(&format!("{pid}")),
+    }
+    if s.experimental || s.expert {
+        out.push('(');
+        if s.experimental {
+            out.push('x');
+        }
+        if s.expert {
+            out.push('e');
+        }
+        out.push(')');
+    }
+    if shared.lock().load_failed {
+        out.push_str("[ReloadFailed]> ");
+    } else {
+        out.push_str("> ");
+    }
+    out
 }
 
 fn help_line(cmd: &str, what: &str) -> String {
@@ -667,33 +757,89 @@ fn help_list(head: &str, words: &[&str]) -> String {
     h
 }
 
-fn command(shared: &Shared, s: &mut Session, cmd: &str) -> String {
+/// The PID a `-S` target names: `None` is the master, `Some(pid)` a worker. An error means the
+/// target does not match any known process (`@99`, `@!9999`, ...).
+fn resolve_target(shared: &Shared, target: &str) -> Result<Option<u32>, String> {
+    // `@`, `@0`, `@master` all address the master itself.
+    if target.is_empty() || target == "master" || target == "0" {
+        return Ok(None);
+    }
+    if target == "1" {
+        // `@1`: the current worker (the one with the least reloads). With none serving, fall
+        // through to the error below, which formats the same message with `target` = "1".
+        if let Some(pid) = shared.lock().serving {
+            return Ok(Some(pid));
+        }
+    } else if let Some(pid) = target.strip_prefix('!') {
+        let p = pid.parse::<u32>().ok();
+        let st = shared.lock();
+        if p.map(|p| st.workers.iter().any(|w| w.pid == p)).unwrap_or(false) {
+            return Ok(Some(p.unwrap()));
+        }
+    }
+    Err(format!("Can't find the target PID matching the prefix '@{target}'\n"))
+}
+
+/// Run a command (no `@` prefix) on the master's own CLI, or forward it to the session's
+/// persistent target. Returns `false` when the rest of the line must not run (HAProxy closes the
+/// connection with a `pcli_error` for these).
+fn command(shared: &Shared, s: &mut Session, cmd: &str, reply: &mut String) -> bool {
     if let Some(rest) = cmd.strip_prefix('@') {
         let (target, sub) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let sub = sub.trim();
-        if target.is_empty() || target == "master" {
-            return if sub.is_empty() { String::new() } else { command(shared, s, sub) };
-        }
-        let pid = {
-            let st = shared.lock();
-            if let Some(p) = target.strip_prefix('!') {
-                p.parse::<u32>().ok().filter(|p| st.workers.iter().any(|w| w.pid == *p))
-            } else if target == "1" {
-                st.serving
-            } else {
-                None
+        match resolve_target(shared, target) {
+            Ok(None) => {
+                // `@`, `@0`, `@master`: the master itself.
+                if sub.is_empty() {
+                    s.target = None;
+                    true
+                } else {
+                    // Run on the master without changing the session's persistent target.
+                    command_master(shared, s, sub, reply)
+                }
             }
-        };
-        let Some(pid) = pid else {
-            return format!("Can't find the target PID matching the prefix '@{target}'\n");
-        };
-        if sub.is_empty() {
-            return String::new();
+            Ok(Some(pid)) => {
+                // A bare `@<target>` makes it the session's persistent target.
+                if sub.is_empty() {
+                    s.target = Some(pid);
+                    true
+                } else {
+                    forward(shared, pid, sub, s.level, s.expert, s.experimental, s.severity, reply);
+                    true
+                }
+            }
+            Err(msg) => {
+                reply.push_str(&msg);
+                false
+            }
         }
-        return forward(shared, pid, sub, s.level);
+    } else if is_session_op(cmd) {
+        // No `@` prefix and a session-level operation: it always applies to the master CLI
+        // session, even when a persistent target is set (`expert-mode off` after `@1`).
+        command_master(shared, s, cmd, reply)
+    } else if let Some(pid) = s.target {
+        // No `@` prefix: the command goes to the session's persistent target.
+        forward(shared, pid, cmd, s.level, s.expert, s.experimental, s.severity, reply);
+        true
+    } else {
+        command_master(shared, s, cmd, reply)
     }
+}
+
+/// A master-CLI session operation, which applies to the master session even when a persistent
+/// target is set (HAProxy's `pcli_find_and_exec_kw` consumes these before any target routing).
+fn is_session_op(cmd: &str) -> bool {
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    matches!(first, "prompt" | "quit" | "operator" | "user" | "expert-mode" | "experimental-mode")
+        || cmd.starts_with("set severity-output")
+}
+
+/// The master's own commands (no `@` prefix and no persistent target). Returns `false` when the
+/// rest of the line must not run.
+fn command_master(shared: &Shared, s: &mut Session, cmd: &str, reply: &mut String) -> bool {
     let words: Vec<&str> = cmd.split_whitespace().collect();
-    match words.as_slice() {
+    let mut stop = false;
+    let output = match words.as_slice() {
         ["help", rest @ ..] => help_list("The following commands are valid at this level:", rest),
         ["prompt", ..] => {
             s.interactive = !s.interactive;
@@ -717,14 +863,35 @@ fn command(shared: &Shared, s: &mut Session, cmd: &str) -> String {
             s.level = Level::Operator;
             String::new()
         }
-        ["show", "cli", "level"] => {
-            let l = match s.level {
-                Level::User => "user",
-                Level::Operator => "operator",
-                Level::Admin => "admin",
-            };
-            format!("{l}\n\n")
+        ["expert-mode", "on"] | ["expert-mode", "off"] => {
+            if s.level < Level::Admin {
+                stop = true;
+                "Permission denied!\n".into()
+            } else {
+                s.expert = words[1] == "on";
+                String::new()
+            }
         }
+        ["experimental-mode", "on"] | ["experimental-mode", "off"] => {
+            if s.level < Level::Admin {
+                stop = true;
+                "Permission denied!\n".into()
+            } else {
+                s.experimental = words[1] == "on";
+                String::new()
+            }
+        }
+        ["set", "severity-output", ..] => match words.get(2).copied().and_then(Severity::parse) {
+            Some(severity) => {
+                s.severity = severity;
+                String::new()
+            }
+            None => {
+                stop = true;
+                "one of 'none', 'number', 'string' is a required argument\n".into()
+            }
+        },
+        ["show", "cli", "level"] => format!("{}\n\n", s.level.name()),
         ["show", "cli", "sockets"] => "\n".into(),
         ["show", "version"] => format!("{VERSION}\n\n"),
         ["show", "env"] => std::env::vars().map(|(k, v)| format!("{k}={v}\n")).chain(["\n".into()]).collect(),
@@ -740,16 +907,19 @@ fn command(shared: &Shared, s: &mut Session, cmd: &str) -> String {
         }
         ["reload"] | ["hard-reload"] => {
             if s.level < Level::Operator {
-                return "Permission denied\n\n".into();
+                "Permission denied\n\n".into()
+            } else {
+                s.done = true;
+                reload(shared, words[0] == "hard-reload")
             }
-            s.done = true;
-            reload(shared, words[0] == "hard-reload")
         }
         _ => help_list(
             &format!("Unknown command: '{}', but maybe one of the following ones is a better match:", words[0]),
             &words[..1],
         ),
-    }
+    };
+    reply.push_str(&output);
+    !stop
 }
 
 fn show_proc(shared: &Shared) -> String {
@@ -793,20 +963,64 @@ fn reload(shared: &Shared, hard: bool) -> String {
 }
 
 /// `@<target> <cmd>`: the command on that worker's own CLI, at this session's level.
-fn forward(shared: &Shared, pid: u32, cmd: &str, level: Level) -> String {
-    let prefix = match level {
-        Level::Admin => "",
-        Level::Operator => "operator;",
-        Level::User => "user;",
-    };
+/// `@<target> <cmd>` (or a no-prefix command on the sticky target): the command on that worker's
+/// own CLI, at this session's level, modes and severity-output. The setup commands are prepended
+/// in the order HAProxy uses and each answers an empty line that is not relayed to the master CLI.
+fn forward(
+    shared: &Shared,
+    pid: u32,
+    cmd: &str,
+    level: Level,
+    expert: bool,
+    experimental: bool,
+    severity: Severity,
+    reply: &mut String,
+) {
+    let mut prefix = String::new();
+    let mut setup = 0usize;
+    if level == Level::Operator {
+        prefix.push_str("operator;");
+        setup += 1;
+    } else if level == Level::User {
+        prefix.push_str("user;");
+        setup += 1;
+    }
+    if expert {
+        prefix.push_str("expert-mode on;");
+        setup += 1;
+    }
+    if experimental {
+        prefix.push_str("experimental-mode on;");
+        setup += 1;
+    }
+    match severity {
+        Severity::String => {
+            prefix.push_str("set severity-output string;");
+            setup += 1;
+        }
+        Severity::Number => {
+            prefix.push_str("set severity-output number;");
+            setup += 1;
+        }
+        Severity::None => {}
+    }
     let answer = UnixStream::connect(shared.link(pid)).and_then(|mut s| {
         s.set_read_timeout(Some(Duration::from_secs(30)))?;
-        s.write_all(format!("{prefix}{cmd}\n").as_bytes())?;
+        s.write_all(prefix.as_bytes())?;
+        s.write_all(cmd.as_bytes())?;
+        s.write_all(b"\n")?;
         let mut out = Vec::new();
         s.read_to_end(&mut out).map(|_| out)
     });
-    let out = answer.unwrap_or_else(|_| format!("Can't connect to the target CLI ({pid})!\n").into_bytes());
-    let text = String::from_utf8_lossy(&out);
-    // The worker's answer to the level command itself is an empty line HAProxy does not send.
-    if prefix.is_empty() { text.into_owned() } else { text.strip_prefix('\n').unwrap_or(&text).to_string() }
+    // The worker CLI socket is gone (the worker restarted): report it and move on.
+    let err = format!("Can't connect to the target CLI ({pid})!\n");
+    let out = answer
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or(err);
+    let mut text: &str = &out;
+    // Strip the empty lines the worker answers to the setup commands (one per setup command).
+    for _ in 0..setup {
+        text = text.strip_prefix('\n').unwrap_or(text);
+    }
+    reply.push_str(text);
 }

@@ -59,6 +59,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -149,9 +150,83 @@ def run_bounded(cmd: list[str], cwd: str, env: dict | None) -> tuple[int, str]:
         out, _ = p.communicate(timeout=TARGET_TIMEOUT)
         return p.returncode, out
     except subprocess.TimeoutExpired:
+        dump_hung_group(p.pid)
         os.killpg(p.pid, 9)
         out, _ = p.communicate()
         return -9, out or ""
+
+
+def hang_dump_dir() -> str:
+    """Where a hung process group's stacks go: `$ALCYON_HANG_DUMP_DIR`, else the gate's state
+    directory (`~/.cache/alcyon/gate-state`)."""
+    return os.environ.get("ALCYON_HANG_DUMP_DIR") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "alcyon", "gate-state")
+
+
+def group_pids(pgid: int) -> list[int]:
+    """The processes of group `pgid`, from `/proc/<pid>/stat` (field 5, after the `(comm)`)."""
+    pids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as fh:
+                rest = fh.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(rest) > 2 and rest[2] == str(pgid):
+            pids.append(int(name))
+    return pids
+
+
+def dump_hung_group(pgid: int) -> str | None:
+    """A test target hit `TARGET_TIMEOUT`: before the group is killed, writes for every process
+    in it the stacks of all threads (`eu-stack`, else `gdb -batch`) and each thread's `wchan`
+    and `syscall`, to `hang-<time>-<pgid>.txt` in `hang_dump_dir()` (T660: a test hung 224 s
+    with every read bounded to 5 s, and nothing was left to say where). Never raises: the
+    dump is a courtesy and the group is killed either way. Returns the file's path."""
+    try:
+        d = hang_dump_dir()
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"hang-{time.strftime('%Y%m%d-%H%M%S')}-{pgid}.txt")
+        with open(path, "w") as out:
+            pids = group_pids(pgid)
+            # The cheap facts of every process first: the stack tools below can be slow.
+            for pid in pids:
+                try:
+                    comm = Path(f"/proc/{pid}/comm").read_text().strip()
+                except OSError:
+                    comm = "?"
+                out.write(f"==== pid {pid} ({comm})\n")
+                try:
+                    tasks = sorted(os.listdir(f"/proc/{pid}/task"), key=int)
+                except OSError:
+                    tasks = []
+                for tid in tasks:
+                    vals = []
+                    for what in ("wchan", "syscall"):
+                        try:
+                            vals.append(f"{what}={Path(f'/proc/{pid}/task/{tid}/{what}').read_text().strip()}")
+                        except OSError as e:
+                            vals.append(f"{what}=<{e.strerror}>")
+                    out.write(f"  tid {tid} {' '.join(vals)}\n")
+            out.flush()
+            # No debuginfod: a lookup over the network is what makes `eu-stack` hang.
+            env = dict(os.environ, DEBUGINFOD_URLS="")
+            for pid in pids:
+                out.write(f"==== stacks of pid {pid}\n")
+                for cmd in (["eu-stack", "-p", str(pid)], ["gdb", "-batch", "-p", str(pid), "-ex", "thread apply all bt"]):
+                    try:
+                        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=env)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    out.write(f"  -- {cmd[0]} rc={r.returncode}\n{r.stdout}{r.stderr}\n")
+                    out.flush()
+                    if r.returncode == 0:
+                        break
+        return path
+    except Exception:  # noqa: BLE001 - a failed dump must not keep the group alive
+        return None
 # Tests that measure the process or race the clock: run one at a time after the parallel
 # pool, on a machine as quiet as the serial suite left it. Each was seen failing only under
 # the pool's load and passing alone (2026-10-03); a name here is not an excuse -- a failure

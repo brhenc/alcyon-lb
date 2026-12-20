@@ -8,9 +8,8 @@ use super::*;
 /// Modern TCP-request connection action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpReqConnAction {
-    TrackSc0 { expr: String, table: Option<String> },
-    TrackSc1 { expr: String, table: Option<String> },
-    TrackSc2 { expr: String, table: Option<String> },
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc { slot: u8, expr: String, table: Option<String> },
     SilentDrop,
     /// `silent-drop rst-ttl <1-255>`: the RST is sent with that TTL (`SilentDrop` is a TTL of 1).
     SilentDropTtl(u8),
@@ -42,6 +41,9 @@ pub enum TcpReqConnAction {
     ScIncGpc { idx: usize, sc: u8 },
     ScAddGpc { idx: usize, sc: u8, expr: String },
     ScSetGpt { idx: usize, sc: u8, expr: String },
+    SetVar { var_name: String, expr: String },
+    SetVarFmt { var_name: String, fmt: String },
+    UnsetVar { var_name: String },
 }
 
 /// Rule pairing a TCP-request connection action with an optional condition.
@@ -54,12 +56,13 @@ pub struct TcpReqConnRule {
 /// Modern TCP-request session action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpReqSessionAction {
-    TrackSc0 { expr: String, table: Option<String> },
-    TrackSc1 { expr: String, table: Option<String> },
-    TrackSc2 { expr: String, table: Option<String> },
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc { slot: u8, expr: String, table: Option<String> },
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
     SetSrc { expr: String },
     SetDst { expr: String },
     SetSrcPort { expr: String },
@@ -103,14 +106,15 @@ pub struct TcpReqSessionRule {
 /// Modern TCP-request content action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpReqContentAction {
-    TrackSc0 { expr: String, table: Option<String> },
-    TrackSc1 { expr: String, table: Option<String> },
-    TrackSc2 { expr: String, table: Option<String> },
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc { slot: u8, expr: String, table: Option<String> },
     SetVar { var_name: String, expr: String },
     /// `do-resolve(<var>,<resolvers>[,ipv4|ipv6]) <expr>` (T489).
     DoResolve(crate::ast::DoResolve),
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
     SetSrc { expr: String },
     SetDst { expr: String },
     SetSrcPort { expr: String },
@@ -172,6 +176,8 @@ pub enum TcpResAction {
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
     /// `set-log-level <level>|silent`: the stream's log level from the next line on, as
     /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name.
     SetLogLevel(i8),
@@ -202,8 +208,6 @@ pub enum TcpResAction {
 pub struct TcpResContentRule {
     pub action: TcpResAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 
 /// Rule pairing a TCP-request content action with an optional condition.
@@ -211,7 +215,5 @@ pub struct TcpResContentRule {
 pub struct TcpReqContentRule {
     pub action: TcpReqContentAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 

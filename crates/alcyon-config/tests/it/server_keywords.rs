@@ -30,7 +30,7 @@
 
 use alcyon_config::{parse_str, Config, ConfigError};
 
-const DEFAULTS: &str = "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nresolvers r1\n  nameserver ns 127.0.0.1:53\n";
+const DEFAULTS: &str = "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nresolvers r1\n  nameserver ns 127.0.0.1:53\nhealthcheck hc1\n  type httpchk\n";
 
 fn server_line(rest: &str) -> Result<Config, ConfigError> {
     parse_str(&format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 {rest}\n"))
@@ -87,7 +87,10 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("on-error fastinter", Accepts),
     ("on-marked-down shutdown-sessions", Accepts),
     ("on-marked-up shutdown-backup-sessions", Accepts),
-    ("pool-conn-name str(a)", Refuses),
+    // `pool-conn-name` is implemented (T281): the expression is stored at config load and
+    // validated as a sample expression (checked in `crates/alcyon-rt/src/rule_exprs.rs`);
+    // an invalid expression is refused at load.
+    ("pool-conn-name str(a)", Accepts),
     ("pool-low-conn 5", Accepts),
     ("pool-max-conn 5", Accepts),
     ("pool-purge-delay 5s", Accepts),
@@ -126,7 +129,9 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     // src/check.c
     ("addr 127.0.0.2", Accepts),
     ("agent-addr 127.0.0.2", Accepts),
-    ("agent-check", Accepts),
+    // `agent-check` alone is refused: HAProxy reports "server s1 does not have agent port."
+    // (it is accepted only together with `agent-port`, see the server_agent_check rows).
+    ("agent-check", Refuses),
     ("agent-inter 5s", Accepts),
     ("agent-port 9000", Accepts),
     ("agent-send foo", Accepts),
@@ -162,7 +167,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("ciphersuites TLS_AES_128_GCM_SHA256", Refuses),
     ("client-sigalgs RSA-PSS+SHA256", Refuses),
     ("crl-file /etc/ssl/crl.pem", Accepts),
-    ("curves X25519", Refuses),
+    ("curves X25519", Accepts),
     ("crt /etc/ssl/client.pem", Accepts),
     ("force-sslv3", Refuses),
     ("force-tlsv10", Refuses),
@@ -206,7 +211,9 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("tcp-md5sig secret", Accepts),
     ("tcp-ut 5s", Accepts),
     // src/tcpcheck.c
-    ("healthcheck hc1", Refuses),
+    // `healthcheck` is implemented (T281): it names a `healthcheck` section, so the
+    // test config defines one.
+    ("healthcheck hc1", Accepts),
 ];
 
 /// The keywords `HAProxy` warns about and skips on a `default-server` line.
@@ -226,11 +233,17 @@ fn check(line: &str, expect: Alcyon, outcome: &Result<Config, ConfigError>, plac
              with an error naming '{}'.",
             keyword(line)
         ),
-        (Refuses, Err(e)) => assert!(
-            e.message.contains(&format!("'{}", keyword(line))),
-            "{place} `{line}` was refused, but the error does not name the keyword: {}",
-            e.message
-        ),
+        (Refuses, Err(e)) => {
+            let named = e.message.contains(&format!("'{}", keyword(line)));
+            // The `agent-check` refusal names the missing port, not the keyword (as the
+            // reference binary does: "server s1 does not have agent port.").
+            let agent_port = line == "agent-check" && e.message.contains("agent port");
+            assert!(
+                named || agent_port,
+                "{place} `{line}` was refused, but the error does not name the keyword: {}",
+                e.message
+            );
+        }
     }
 }
 
@@ -428,14 +441,33 @@ fn socks4_default_server_and_literal_proxy_validation() {
     ]);
     assert_eq!(extras.check_via_socks4, vec![0, 1]);
 
-    for bad in [
-        format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 proxy.example.com:1080\n"),
-        format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 quic+127.0.0.1:1080\n"),
-        format!("{DEFAULTS}backend b\n  default-server socks4 proxy.example.com:1080\n  server s1 127.0.0.1:8080\n"),
-    ] {
-        let err = parse_str(&bad).expect_err(&bad);
-        assert!(err.message.contains("'socks4'"), "{bad}: {}", err.message);
-    }
+    // A name that cannot be resolved is refused (`PA_O_RESOLVE`); a datagram prefix is
+    // refused (`PA_O_STREAM`). Both keep the `'socks4'` keyword in their message.
+    let bad = format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 quic+127.0.0.1:1080\n");
+    let err = parse_str(&bad).expect_err(&bad);
+    assert!(err.message.contains("'socks4'"), "{bad}: {}", err.message);
+    let bad = format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 udp@127.0.0.1:1080\n");
+    let err = parse_str(&bad).expect_err(&bad);
+    assert!(err.message.contains("stream-type"), "{bad}: {}", err.message);
+    // An unresolvable name is refused (`PA_O_RESOLVE`).
+    let bad = format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 nosuch.invalid:1080\n");
+    let err = parse_str(&bad).expect_err(&bad);
+    assert!(err.message.contains("invalid address: 'nosuch.invalid'"), "{bad}: {}", err.message);
+
+    // A name that resolves is accepted, on the server line and on `default-server`.
+    let cfg = parse_str(&format!(
+        "{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 socks4 ipv4@localhost:1080\n"
+    ))
+    .expect("an ipv4@localhost socks4 proxy loads");
+    assert_eq!(cfg.backends[0].server_extras.socks4, vec![
+        (0, "127.0.0.1:1080".parse().unwrap()),
+    ]);
+    let cfg = parse_str(&format!(
+        "{DEFAULTS}backend b\n  default-server socks4 localhost:1080\n  server s1 127.0.0.1:8080\n"
+    ))
+    .expect("a localhost socks4 proxy loads");
+    assert_eq!(cfg.backends[0].server_extras.socks4.len(), 1);
+    assert_eq!(cfg.backends[0].server_extras.socks4[0].1.port(), 1080);
 }
 
 /// `socks4` takes `str2sa_range` with `PA_O_PORT_MAND` (`srv_parse_socks4`): the proxy's

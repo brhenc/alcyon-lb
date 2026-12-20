@@ -86,12 +86,15 @@ fn server_check_state_stays_small() {
 /// `proto_h2`/`h3` into `ClientProto`, and converted `so_id` (`u32`, sentinel `0`) and
 /// `inspect_exp` (`Tick`, sentinel `Tick::ETERNITY`), shrinking `TcpSession` from 1560 to
 /// 1528 bytes and ratcheting `SessionEntry` down from 1664 to 1632.
+/// E3-2 moved `TcpSession::tracked_sc` (120 bytes inline) behind a `ColdBox<TrackedSc>` (8 bytes,
+/// allocated from `TRACKED_SC_POOL` only when a `track-sc*` rule fires), shrinking `TcpSession`
+/// from 1528 to 1416 bytes and ratcheting `SessionEntry` down from 1632 to 1520.
 #[test]
 fn session_entry_stays_small() {
     let sess = size_of::<alcyon_rt::proxy::TcpSession>();
-    assert!(sess <= 1528, "TcpSession grew to {sess} bytes (bound 1528): one is held per client connection, box the new field");
+    assert!(sess <= 1416, "TcpSession grew to {sess} bytes (bound 1416): one is held per client connection, box the new field");
     let n = size_of::<alcyon_rt::engine::SessionEntry>();
-    assert!(n <= 1632, "SessionEntry grew to {n} bytes (bound 1632): one is held per client connection, box the new field");
+    assert!(n <= 1520, "SessionEntry grew to {n} bytes (bound 1520): one is held per client connection, box the new field");
 }
 
 /// `L7Retry` is 16 bytes: its own tag (the niche of `Saved(L7Box)`'s `Option` is inside the
@@ -101,4 +104,29 @@ fn session_entry_stays_small() {
 fn l7_retry_stays_16_bytes() {
     let n = size_of::<alcyon_rt::txn::L7Retry>();
     assert_eq!(n, 16, "L7Retry is {n} bytes (bound 16): a dataless variant must not grow it");
+}
+
+/// E3-3 moved `H2Child::rsp_head` (~400 bytes inline) behind an `alcyon_alloc::PoolBox<Box<RspHead>>`,
+/// shrinking `H2Role` from ~664 bytes to <= 280 bytes.
+#[test]
+fn h2_role_stays_small() {
+    let n = size_of::<alcyon_rt::proxy::H2Role>();
+    assert!(
+        n <= 280,
+        "H2Role grew to {n} bytes (bound 280): one is boxed per H2/H3 stream, move large fields behind a pool box"
+    );
+}
+
+/// E3-4 factored per-request state out of `TcpSession` into an inline `StreamCore`
+/// (shared between H1 `TcpSession` and E3-5's `MuxStream`).
+/// Measured at 1040 bytes (`Stream` 568 B + 3×`Buf` 144 B + `req_uri`/`req_method` 64 B +
+/// `target_addr`/`bc_src` 64 B + `req_headers`/`send_proxy_header` 48 B + scalars/ptrs 152 B),
+/// with nothing boxed on the H1 path so `TcpSession` stays at 1416 bytes.
+#[test]
+fn stream_core_stays_small() {
+    let n = size_of::<alcyon_rt::proxy::StreamCore>();
+    assert!(
+        n <= 1040,
+        "StreamCore grew to {n} bytes (bound 1040): one will be held per concurrent H2/H3 stream in StreamArena"
+    );
 }

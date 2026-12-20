@@ -145,17 +145,25 @@ fn backend_scur_and_smax_count_held_streams_and_return_to_zero() {
 /// request both release the backend: `scur` returns to 0 and `smax` stays at what was held.
 #[test]
 fn backend_scur_returns_to_zero_after_an_error_page_and_an_abort() {
-    let dead = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    // Reserved, never bound: nothing listens on it, and no other test can take it.
+    let dead = common::reserve_addr();
     let fe = common::reserve_addr();
     let p = start("err", &format!("  server s0 {dead}\n"), fe);
     let mut c = TcpStream::connect(fe).unwrap();
     c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Wait for the 503 page to arrive, not for the connection to close: the 503 page
+    // keeps the connection open, so `read_to_end` would block until the read timeout.
     let mut got = Vec::new();
-    let _ = c.read_to_end(&mut got);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut b = [0u8; 256];
+    while !got.starts_with(b"HTTP/1.1 503") && std::time::Instant::now() < deadline {
+        match c.read(&mut b) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&b[..n]),
+            Err(_) => break,
+        }
+    }
     assert!(got.starts_with(b"HTTP/1.1 503"), "{:?}", String::from_utf8_lossy(&got));
     let r = settle(&p.sock, |r| get(r, "BACKEND").0 == 0);
     assert_eq!(get(&r, "BACKEND").0, 0);

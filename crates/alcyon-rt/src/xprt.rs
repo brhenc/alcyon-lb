@@ -130,6 +130,9 @@ fn openssl_error(e: &rustls24::Error, first: Option<u8>) -> Option<(&'static str
         // The client's first record is an alert: the handshake wanted a ClientHello.
         Error::AlertReceived(_) if first == Some(0x15) => Some(("error:0A0000F4:SSL routines::unexpected message", Some(10))),
         Error::InvalidMessage(InvalidMessage::UnknownProtocolVersion) => Some(("error:0A00010B:SSL routines::wrong version number", None)),
+        // `strict-sni` with no certificate for the SNI: the oracle answers with a fatal
+        // `unrecognized_name` alert (112) and logs `callback failed`.
+        Error::NoSuitableCertificate => Some(("error:0A0000EA:SSL routines::callback failed", Some(112))),
         _ => None,
     }
 }
@@ -186,8 +189,9 @@ enum Read1 {
 pub struct TlsConn {
     ctx: TlsCtx,
     rx: TlsRx,
-    /// T320: this connection in `CurrSslConns` and `CumSslConns` while it exists.
-    _counted: crate::stats::SslConnCount,
+    /// T320: this connection in `CurrSslConns` and `CumSslConns` while it exists. `None`
+    /// when the `maxsslconn` cap rejected it: the connection is failed, not counted.
+    _counted: Option<crate::stats::SslConnCount>,
     /// T460: the crypto provider of the configuration this connection started with, whose
     /// handshake count (`show ssl crypto-provider`) it adds to once complete.
     provider: alcyon_tls::TlsCryptoProvider,
@@ -243,15 +247,17 @@ pub struct TlsConn {
 impl TlsConn {
     #[must_use]
     fn new(ctx: TlsCtx, provider: alcyon_tls::TlsCryptoProvider) -> Self {
+        let counted = crate::stats::SslConnCount::try_new();
+        let failed = counted.is_none();
         Self {
             ctx,
             // Its memory is taken at the first read (S5: one that cannot be had fails that
             // stream, not the process).
             rx: TlsRx { buf: Buf::unallocated(crate::buf::BufClass::Standard), eof: false, closed: false },
-            _counted: crate::stats::SslConnCount::new(),
+            _counted: counted,
             provider,
             truncated: false,
-            failed: false,
+            failed,
             fail: None,
             head: Vec::new(),
             rx_total: 0,
@@ -653,15 +659,18 @@ fn openssl_cipher_name(iana: &str) -> &str {
     }
 }
 
-pub(crate) fn facts_of(info: &alcyon_tls::RustlsTlsInfo) -> alcyon_sample::SslFacts<'_> {
+pub(crate) fn facts_of<'a>(info: &'a alcyon_tls::RustlsTlsInfo) -> alcyon_sample::SslFacts<'a> {
     alcyon_sample::SslFacts {
         used: true,
         sni: info.sni.as_deref(),
         cipher: info.cipher.as_deref().map(openssl_cipher_name),
+        tls_info: Some(info),
         protocol: info.protocol_version.as_deref(),
         alpn: info.alpn.as_deref(),
         has_crt: info.peer_has_cert,
         client_cert: info.client_cert.as_deref(),
+        client_chain: info.client_chain.as_deref(),
+        client_root_dn: info.client_root_dn.as_deref(),
         c_verify: info.peer_verify_codes.verify,
         c_err: info.peer_verify_codes.crt_err,
         c_ca_err: info.peer_verify_codes.ca_err,
@@ -704,7 +713,7 @@ impl ClientXprt {
     #[must_use]
     pub fn ssl_facts(&self) -> alcyon_sample::SslFacts<'_> {
         match self {
-            ClientXprt::Plain => alcyon_sample::SslFacts::default(),
+            ClientXprt::Plain => alcyon_sample::SslFacts::NONE,
             ClientXprt::Tls(t) => facts_of(&t.ctx.tls_info),
         }
     }
@@ -1005,11 +1014,14 @@ impl ServerXprt {
     }
 
     /// May carry another request as far as the transport knows: always, but for an h2
-    /// connection with a stream still open, a GOAWAY, or an error (T540).
+    /// connection with a stream still open, a GOAWAY, or an error (T540), and for a TLS
+    /// connection whose handshake already failed (`maxsslconn` rejection or a broken
+    /// handshake): the slot is not free for another request.
     #[must_use]
     pub fn reusable(&self) -> bool {
         match self {
             ServerXprt::H2(h) => h.reusable(),
+            ServerXprt::Tls(t) => !t.failed,
             _ => true,
         }
     }
@@ -1038,6 +1050,32 @@ impl ServerXprt {
     pub fn take_late_trailers(&mut self) -> Option<alcyon_alloc::PoolBox<Vec<u8>>> {
         let ServerXprt::H2(h) = self else { return None };
         h.take_late_trailers()
+    }
+
+    /// The backend server's leaf certificate DER (`ssl_s_*`), the copy the handshake made
+    /// (`RustlsTlsInfo::client_cert`). `None` for a plaintext connection or a peer that
+    /// presented no certificate.
+    #[inline]
+    #[must_use]
+    pub fn peer_leaf(&self) -> Option<&[u8]> {
+        match self {
+            ServerXprt::Plain => None,
+            ServerXprt::Tls(t) => t.ctx.peer_leaf(),
+            ServerXprt::H2(h) => h.inner.peer_leaf(),
+        }
+    }
+
+    /// The DER of every certificate in the chain the backend server presented, in the order it
+    /// was sent (`ssl_s_chain_der`). `None` for a plaintext connection or a peer that presented
+    /// no certificate.
+    #[inline]
+    #[must_use]
+    pub fn peer_chain(&self) -> Option<&[u8]> {
+        match self {
+            ServerXprt::Plain => None,
+            ServerXprt::Tls(t) => t.ctx.peer_chain(),
+            ServerXprt::H2(h) => h.inner.peer_chain(),
+        }
     }
 
     /// What the `ssl_bc*` fetches read of the session; `None` for a plaintext connection.
@@ -1268,6 +1306,6 @@ pub fn connect_tls_on(
         _ => None,
     };
     let mut tls = TlsConn::new(TlsCtx::connect(&config, server_name, sni_str), provider);
-    tls.failed = tls.ctx.session.is_none();
+    tls.failed = tls.failed || tls.ctx.session.is_none();
     ServerXprt::Tls(Box::new(tls))
 }

@@ -2,11 +2,10 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 //! `tune.h2.{,fe.,be.}max-concurrent-streams` as `h2_parse_max_concurrent_streams`
-//! (`mux_h2.c`) reads them, measured with `haproxy -c` on 3.5-dev8-885761-29 (T299): the
-//! value is `atoi`'d (text is 0, 99999999999 wraps to 1215752191), a negative one (as an
-//! `int`) is refused, 0 means "use the other level", and the global and `be.` keywords take
-//! no further argument. The values reach the data path in `alcyon-rt`
-//! (`tests/it/h2_concurrent_streams.rs` drives them).
+//! (`mux_h2.c`) reads them, measured with `haproxy -c` on 3.5-dev14 (T281): the value is a
+//! run of ASCII digits (text, a leading `+`, or a value past `u32::MAX` is refused), 0 means
+//! "use the other level", and the global and `be.` keywords take no further argument. The
+//! values reach the data path in `alcyon-rt` (`tests/it/h2_concurrent_streams.rs` drives them).
 
 use alcyon_config::parse_str;
 
@@ -24,29 +23,44 @@ fn the_global_and_frontend_values_are_kept() {
 }
 
 #[test]
-fn the_value_is_read_as_atoi_does() {
-    assert_eq!(global("tune.h2.max-concurrent-streams abc"), Ok((Some(0), None)));
-    assert_eq!(global("tune.h2.max-concurrent-streams"), Ok((Some(0), None)));
-    assert_eq!(global("tune.h2.fe.max-concurrent-streams 12x"), Ok((None, Some(12))));
-    assert_eq!(global("tune.h2.max-concurrent-streams 99999999999"), Ok((Some(1_215_752_191), None)));
-}
-
-/// A leading `+` is part of `atoi`; `haproxy -c` accepts `+5` and `+-5` (the latter is 0).
-#[test]
-fn a_leading_plus_is_read_as_atoi_does() {
-    assert_eq!(global("tune.h2.max-concurrent-streams +5"), Ok((Some(5), None)));
-    assert_eq!(global("tune.h2.fe.max-concurrent-streams +5"), Ok((None, Some(5))));
-    assert_eq!(global("tune.h2.max-concurrent-streams +-5"), Ok((Some(0), None)));
-}
-
-#[test]
-fn a_negative_value_is_refused() {
-    for v in ["-1", "2147483648", "4294967295"] {
+fn a_non_numeric_value_is_refused() {
+    for v in ["abc", "12x", "99999999999"] {
         for kw in ["tune.h2.max-concurrent-streams", "tune.h2.fe.max-concurrent-streams"] {
             let e = global(&format!("{kw} {v}")).unwrap_err();
             assert!(e.contains(&format!("'{kw}' expects a positive numeric value.")), "{kw} {v}: {e}");
         }
     }
+    let e = global("tune.h2.max-concurrent-streams").unwrap_err();
+    assert!(e.contains("'tune.h2.max-concurrent-streams' expects a positive numeric value."), "{e}");
+}
+
+/// A leading `+` is not a digit; `haproxy -c` refuses `+5` and `+-5`.
+#[test]
+fn a_leading_plus_is_refused() {
+    for v in ["+5", "+-5"] {
+        for kw in ["tune.h2.max-concurrent-streams", "tune.h2.fe.max-concurrent-streams"] {
+            let e = global(&format!("{kw} {v}")).unwrap_err();
+            assert!(e.contains(&format!("'{kw}' expects a positive numeric value.")), "{kw} {v}: {e}");
+        }
+    }
+}
+
+#[test]
+fn a_negative_value_is_refused() {
+    for v in ["-1"] {
+        for kw in ["tune.h2.max-concurrent-streams", "tune.h2.fe.max-concurrent-streams"] {
+            let e = global(&format!("{kw} {v}")).unwrap_err();
+            assert!(e.contains(&format!("'{kw}' expects a positive numeric value.")), "{kw} {v}: {e}");
+        }
+    }
+}
+
+/// `u32::MAX` is a valid value (measured on 3.5-dev14).
+#[test]
+fn the_u32_max_is_accepted() {
+    assert_eq!(global("tune.h2.max-concurrent-streams 4294967295"), Ok((Some(4_294_967_295), None)));
+    assert_eq!(global("tune.h2.fe.max-concurrent-streams 4294967295"), Ok((None, Some(4_294_967_295))));
+    assert_eq!(global("tune.h2.max-concurrent-streams 2147483648"), Ok((Some(2_147_483_648), None)));
 }
 
 #[test]

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! `maxsslconn` (global) reaches no data path in Alcyon: there is no count of TLS
-//! connections to cap. It was accepted and dropped (T240 item 4); a limit is now refused,
-//! and 0 -- HAProxy's "no limit" (`atol`, so also a word) -- is accepted, since that is
-//! what Alcyon does. The syntax errors are HAProxy's (3.5-dev8, `haproxy -c`).
+//! `maxsslconn` (global) reaches the data path: `alcyon-rt` caps concurrent TLS
+//! connections (front + back) with it (`stats::MAX_SSL_CONNS`, checked in
+//! `SslConnCount::try_new`) and reports it in `show info`. 0 -- HAProxy's "no limit"
+//! (`atol`, so also a word) -- loads and is no limit. The syntax errors are HAProxy's
+//! (3.5-dev8, `haproxy -c`).
 //!
 //! `maxqueue` (server) reaches the data path: the queue a request the balancing assigned
 //! to the server takes when it is at its `maxconn` (`alcyon-rt`'s `pendconn_add`) is
@@ -20,11 +21,12 @@ fn refusal(cfg: &str) -> String {
 }
 
 #[test]
-fn maxsslconn_with_a_limit_is_refused() {
-    assert_eq!(
-        refusal("global\n maxsslconn 100\n"),
-        "'maxsslconn' is not implemented in Alcyon: TLS connections are limited by 'maxconn' only"
-    );
+fn maxsslconn_with_a_limit_loads() {
+    let cfg = parse_str("global\n maxsslconn 100\n").unwrap();
+    assert_eq!(cfg.global.as_ref().and_then(|g| g.maxsslconn), Some(100));
+    // The last value wins, as HAProxy's `global` keeps the last one.
+    let cfg = parse_str("global\n maxsslconn 10\n maxsslconn 2\n").unwrap();
+    assert_eq!(cfg.global.as_ref().and_then(|g| g.maxsslconn), Some(2));
 }
 
 #[test]

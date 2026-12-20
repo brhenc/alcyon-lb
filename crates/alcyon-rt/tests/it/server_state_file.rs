@@ -65,8 +65,7 @@ fn server(name: &'static str) -> SocketAddr {
 
 /// A port nothing listens on.
 fn dead_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr").port()
+    common::reserve_addr().port()
 }
 
 struct Run {

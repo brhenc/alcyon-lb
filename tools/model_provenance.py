@@ -3,9 +3,10 @@
 # Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 """Ledger of the code written by models other than the Claude models that maintain this tree.
 
-Finds every commit that carries a model's output in this repository's history, then counts how
-many of the lines it added are still on HEAD, line by line (`git blame`). The output is
-`docs/provenance/LOCAL-MODELS.md`. It is derived from git only, so it can be regenerated and
+Finds every commit that carries a model's output in this repository's history and lists them
+(`git log` only: no line counts, which are in the history and made a run take ~40 s). The output
+is `docs/provenance/LOCAL-MODELS.md`. During a merge it also reads MERGE_HEAD, so the ledger can
+be regenerated and staged before the merge commit is made. It is derived from git only, so it can be regenerated and
 checked in any clone (commit IDs differ between the full and the published history; the
 subjects do not).
 
@@ -58,12 +59,12 @@ MIXED = {
     "Refuse a track-sc in a defaults section that names a missing table": (
         "Qwen3.8-Flash-Next", "TRACKSC",
         "also has the supervisor's changes: an unreachable branch removed in `refs.rs`, and "
-        "`fetch_be_conn.rs` (the test) written by the supervisor; that file is not counted",
+        "`fetch_be_conn.rs` (the test) written by the supervisor",
         {"exclude": {"crates/alcyon-rt/tests/it/fetch_be_conn.rs"}}),
     "vtc_runner: hex strings as VTest reads them": (
         "Muse Glimmer 30B", "t363l",
         "Muse's `vtc_runner.py` hex fix, corrected by the maintainer in the same commit, together "
-        "with unrelated docs; only `harness/vtc_runner.py` is counted",
+        "with unrelated docs; only `harness/vtc_runner.py` traces to the model",
         {"only": {"harness/vtc_runner.py"}}),
 }
 
@@ -81,7 +82,7 @@ SQUASHED = {
 def squashed_commits():
     """Squashed commits that carry a model's code, in a history without the model's own commit."""
     found = []
-    for line in git("log", "--no-merges", "--format=%H%x1f%ad%x1f%s", "--date=short", "HEAD").splitlines():
+    for line in git("log", "--no-merges", "--format=%H%x1f%ad%x1f%s", "--date=short", *revs()).splitlines():
         h, date, subj = line.split("\x1f")
         for prefix, (model, case, orig) in SQUASHED.items():
             if subj.startswith(prefix) and subprocess.run(
@@ -90,12 +91,20 @@ def squashed_commits():
     return found
 
 
+def revs():
+    """HEAD, and MERGE_HEAD while a merge is in progress."""
+    out = ["HEAD"]
+    if subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], capture_output=True).returncode == 0:
+        out.append("MERGE_HEAD")
+    return out
+
+
 def git(*args):
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
 
 def model_commits():
-    log = git("log", f"--format=%H{SEP}%ad{SEP}%s{SEP}%B{SEP}%(trailers:key=Model-Authored-By,valueonly,separator=;){SEP}%(trailers:key=Supervisor-Messages,valueonly,separator=;){SEP}\x1d", "--date=short", "HEAD")
+    log = git("log", f"--format=%H{SEP}%ad{SEP}%s{SEP}%B{SEP}%(trailers:key=Model-Authored-By,valueonly,separator=;){SEP}%(trailers:key=Supervisor-Messages,valueonly,separator=;){SEP}\x1d", "--date=short", *revs())
     found = []
     for rec in log.split("\x1d"):
         rec = rec.strip("\n")
@@ -124,37 +133,6 @@ def model_commits():
     return found
 
 
-def current_path(path):
-    if os.path.exists(path):
-        return path
-    renamed = path.replace("ibex-", "alcyon-").replace("ibex_", "alcyon_")
-    return renamed if os.path.exists(renamed) else None
-
-
-def added_lines(h):
-    out = {}
-    for line in git("show", "--numstat", "--format=", h).splitlines():
-        a, _d, path = line.split("\t", 2)
-        if a != "-":
-            out[path] = int(a)
-    return out
-
-
-_blame = {}
-
-
-def blame_counts(path):
-    if path not in _blame:
-        counts = collections.Counter()
-        out = git("blame", "--line-porcelain", "HEAD", "--", path)
-        for line in out.splitlines():
-            m = re.match(r"^([0-9a-f]{40}) \d+ \d+", line)
-            if m:
-                counts[m.group(1)] += 1
-        _blame[path] = counts
-    return _blame[path]
-
-
 def supervisor_cell(value):
     """The Supervisor messages cell: the trailer's value, or "not recorded" without one."""
     value = value.strip()
@@ -163,25 +141,9 @@ def supervisor_cell(value):
 
 def render(commits):
     by_model = collections.OrderedDict()
-    rows = []
-    for c in sorted(commits, key=lambda c: (c["date"], c["case"])):
-        added = added_lines(c["hash"])
-        if "only" in c["paths"]:
-            added = {p: n for p, n in added.items() if p in c["paths"]["only"]}
-        added = {p: n for p, n in added.items() if p not in c["paths"].get("exclude", set())}
-        total_add = sum(added.values())
-        alive = 0
-        files = []
-        for path, n in sorted(added.items()):
-            cur = current_path(path)
-            left = blame_counts(cur).get(c["hash"], 0) if cur else 0
-            alive += left
-            files.append(f"`{cur or path}`{'' if cur else ' (gone)'} +{n}/{left}")
-        rows.append((c, total_add, alive, files))
-        s = by_model.setdefault(c["model"], [0, 0, 0])
-        s[0] += 1
-        s[1] += total_add
-        s[2] += alive
+    rows = sorted(commits, key=lambda c: (c["date"], c["case"]))
+    for c in rows:
+        by_model[c["model"]] = by_model.get(c["model"], 0) + 1
     lines = [
         "<!-- Generated by tools/model_provenance.py from git history. Do not edit by hand. -->",
         "# Code written by other models",
@@ -189,7 +151,7 @@ def render(commits):
         "Most of Alcyon is written by Claude models under one maintainer. Some code was written by other",
         "models as part of evaluations: local models (Qwen, Muse), and since 2026-11-15 Google's Gemini",
         "models through Antigravity. This file lists every such commit so",
-        "that the code can be audited. It is regenerated from `git log` and `git blame` by",
+        "that the code can be audited. It is regenerated from `git log` by",
         "`tools/model_provenance.py`; run it in any clone to check it.",
         "",
         "How the code came in:",
@@ -201,7 +163,7 @@ def render(commits):
         "- Every change passed review by a Claude model and the project's full gate (tests, oracle",
         "  comparison against HAProxy, fuzzing, lints) before it was merged.",
         "- Two early commits mix a model's code with the maintainers' changes; the Note column says",
-        "  which, and only the files that trace to the model are counted.",
+        "  which files trace to the model.",
         "- Two merge commits also contain a model's fixes, made while resolving the merge, and are",
         "  not in the table: `2fe7c94b` (QUEUEFETCH, Gemini 4 Hydrogen, xhigh: `proxy_state.rs`",
         "  connslots for a down server and `queue_fetches.rs` tests, +143/-7) and `831cac1b`",
@@ -213,27 +175,26 @@ def render(commits):
         "  effort high.",
         "- **Supervisor messages** counts the messages the supervisor (a Claude model) sent the model",
         "  during its run, from the commit's `Supervisor-Messages:` trailer (recorded since 2026-12-06).",
-        "- **Lines on HEAD** counts the model's lines that are still unchanged in the current tree",
-        "  (`git blame`). A line edited later is attributed to the later commit.",
+        "- What each commit changed, and how much of it is still in the tree, is in the history:",
+        "  `git show --stat <commit>`, `git blame`.",
         "",
         "## Summary",
         "",
-        "| Model | Commits | Lines added | Lines on HEAD |",
-        "|---|---:|---:|---:|",
+        "| Model | Commits |",
+        "|---|---:|",
     ]
-    for model, (n, add, alive) in by_model.items():
-        lines.append(f"| {model} | {n} | {add} | {alive} |")
+    for model, n in by_model.items():
+        lines.append(f"| {model} | {n} |")
     lines += ["", "## Commits", "",
-              "Each file is shown as `path +added/still-on-HEAD`.", "",
-              "| Date | Case | Model | Commit | Lines added | On HEAD | Supervisor messages | Files | Note |",
-              "|---|---|---|---|---:|---:|---:|---|---|"]
-    for c, add, alive, files in rows:
-        lines.append(f"| {c['date']} | {c['case']} | {c['model']} | `{c['hash'][:10]}` | {add} | {alive} | {supervisor_cell(c.get('supervisor', ''))} | {'<br>'.join(files)} | {c['note'] or 'unmodified model output'} |")
+              "| Date | Case | Model | Commit | Supervisor messages | Note |",
+              "|---|---|---|---|---:|---|"]
+    for c in rows:
+        lines.append(f"| {c['date']} | {c['case']} | {c['model']} | `{c['hash'][:10]}` | {supervisor_cell(c.get('supervisor', ''))} | {c['note'] or 'unmodified model output'} |")
     squashed = squashed_commits()
     if squashed:
         lines += ["", "## Squashed in this history", "",
                   "In this repository these merges arrived as one commit each, so the model's commit is not",
-                  "separate here and is not counted above. The model's unmodified commit is in the full",
+                  "separate here and is not listed above. The model's unmodified commit is in the full",
                   "history (the maintainer's repository) under the ID given; the squashed commit also",
                   "contains the review fixes and tests.", "",
                   "| Date | Case | Model | Squashed commit here | Model's commit in the full history |",

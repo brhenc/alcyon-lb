@@ -416,14 +416,10 @@ fn the_expect_status_load_time_rows_agree_with_haproxy() {
         assert!(out.contains(want), "`{rule}`:\n{out}\n(want a line containing `{want}`)");
     }
     // `tcp-check expect ok-status L4OK`: no pattern at all. HAProxy says `pattern not found`;
-    // Alcyon says its own `tcp-check expect requires a pattern`. Both must refuse it.
+    // Alcyon says the same. Both must refuse it.
     let (code, out) = config_check("tcp-check expect ok-status L4OK");
     assert_ne!(code, Some(0), "`tcp-check expect ok-status L4OK` was accepted");
-    if is_oracle() {
-        assert!(out.contains("pattern not found"), "{out}");
-    } else {
-        assert!(out.contains("tcp-check expect requires a pattern"), "{out}");
-    }
+    assert!(out.contains("pattern not found"), "{out}");
 }
 
 /// `L7OKC` puts the server in HAProxy's stopping (NOLB) state, which Alcyon has no notion

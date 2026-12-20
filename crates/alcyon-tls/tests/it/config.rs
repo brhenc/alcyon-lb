@@ -30,7 +30,11 @@ fn default_bind() -> BindConfig {
         client_auth: None,
         addr: "127.0.0.1:443".parse().unwrap(),
         unix: None,
+        abstract_bind: None,
         quic: false, ssl: true,
+        strict_sni: false,
+        default_crt: None,
+        default_crt_pos: 0,
         crt: vec![],
         issuers_chain_path: None,
         skip_self_issued_ca: false,
@@ -44,6 +48,7 @@ fn default_bind() -> BindConfig {
         min_ver: None,
         max_ver: None,
         tls_tickets: None,
+        tls_ticket_keys: None,
         no_alpn: false,
         ssl_maxrecord: 0,
         unix_mode: None,
@@ -51,6 +56,11 @@ fn default_bind() -> BindConfig {
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        guid: None,
+        http_hardening: None,
+        ciphers: None,
+        ciphersuites: None,
+        prefer_client_ciphers: false,
     }
 }
 
@@ -255,7 +265,11 @@ mod alpn {
             client_auth: None,
             addr: "127.0.0.1:8443".parse().expect("addr"),
             unix: None,
+        abstract_bind: None,
             quic: false, ssl: true,
+        strict_sni: false,
+        default_crt: None,
+        default_crt_pos: 0,
             crt: vec![crt],
             issuers_chain_path: None,
             skip_self_issued_ca: false,
@@ -269,6 +283,7 @@ mod alpn {
             min_ver: None,
             max_ver: None,
             tls_tickets: None,
+        tls_ticket_keys: None,
             no_alpn: false,
             ssl_maxrecord: 0,
             unix_mode: None,
@@ -276,6 +291,11 @@ mod alpn {
             unix_gid: None,
             ssl_load_extra_files: None,
             ssl_load_extra_del_ext: None,
+            guid: None,
+            http_hardening: None,
+            ciphers: None,
+            ciphersuites: None,
+            prefer_client_ciphers: false,
         }
     }
 
@@ -338,8 +358,12 @@ mod versions {
             client_auth: None,
             addr: "127.0.0.1:8443".parse().expect("addr"),
             unix: None,
+        abstract_bind: None,
             quic,
             ssl: true,
+        strict_sni: false,
+        default_crt: None,
+        default_crt_pos: 0,
             crt: vec![path.to_string_lossy().to_string()],
             issuers_chain_path: None,
             skip_self_issued_ca: false,
@@ -353,6 +377,7 @@ mod versions {
             min_ver: min,
             max_ver: max,
             tls_tickets: None,
+        tls_ticket_keys: None,
             no_alpn: false,
             ssl_maxrecord: 0,
             unix_mode: None,
@@ -360,6 +385,11 @@ mod versions {
             unix_gid: None,
             ssl_load_extra_files: None,
             ssl_load_extra_del_ext: None,
+            guid: None,
+            http_hardening: None,
+            ciphers: None,
+            ciphersuites: None,
+            prefer_client_ciphers: false,
         };
         (dir, b)
     }
@@ -482,4 +512,90 @@ fn a_test_cert() -> (tempfile::TempDir, String) {
 
 fn a_test_bind(crt: String) -> BindConfig {
     BindConfig { crt: vec![crt], ..default_bind() }
+}
+
+#[test]
+fn ciphers_restricts_the_tls12_list() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphers = Some("ECDHE-RSA-AES128-GCM-SHA256".to_string());
+    let cfg = from_bind_config(&bind).expect("valid ciphers");
+    let prov = cfg.config.provider();
+    let names: Vec<u16> = prov.tls12_cipher_suites.iter().map(|s| s.common.suite.0).collect();
+    assert_eq!(names, vec![0xc02f]);
+}
+
+#[test]
+fn ciphers_unknown_name_is_refused() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphers = Some("NOT-A-CIPHER".to_string());
+    let err = from_bind_config(&bind).expect_err("unknown cipher must be refused");
+    assert!(err.contains("unable to set SSL cipher list to 'NOT-A-CIPHER'"), "{err}");
+}
+
+#[test]
+fn ciphersuites_unknown_name_is_refused() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphersuites = Some("NOT-A-SUITE".to_string());
+    let err = from_bind_config(&bind).expect_err("unknown ciphersuite must be refused");
+    assert!(err.contains("unable to set TLS 1.3 cipher suites to 'NOT-A-SUITE'"), "{err}");
+}
+
+#[test]
+fn ciphers_valid_name_provider_lacks_suite_is_refused() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphers = Some("ECDHE-RSA-AES128-SHA".to_string());
+    let err = from_bind_config(&bind).expect_err("provider lacks the suite");
+    assert!(err.contains("unable to set SSL cipher list to 'ECDHE-RSA-AES128-SHA'"), "{err}");
+}
+
+#[test]
+fn ciphersuites_valid_name_provider_lacks_suite_is_refused() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphersuites = Some("TLS_AES_128_CCM_SHA256".to_string());
+    let err = from_bind_config(&bind).expect_err("provider lacks the suite");
+    assert!(err.contains("unable to set TLS 1.3 cipher suites to 'TLS_AES_128_CCM_SHA256'"), "{err}");
+}
+
+#[test]
+fn ciphers_empty_list_is_refused() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphers = Some(",".to_string());
+    let err = from_bind_config(&bind).expect_err("empty list must be refused");
+    assert!(err.contains("unable to set SSL cipher list to ','"), "{err}");
+}
+
+#[test]
+fn ciphersuites_empty_list_is_refused() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphersuites = Some(":".to_string());
+    let err = from_bind_config(&bind).expect_err("empty list must be refused");
+    assert!(err.contains("unable to set TLS 1.3 cipher suites to ':'"), "{err}");
+}
+
+#[test]
+fn ciphersuites_comma_separated_is_refused() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphersuites = Some("TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384".to_string());
+    let err = from_bind_config(&bind).expect_err("comma separator must be refused");
+    assert!(err.contains("unable to set TLS 1.3 cipher suites to 'TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384'"), "{err}");
+}
+
+/// An OpenSSL cipher string (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, ...) loads on the oracle; Alcyon
+/// takes a list of suite names only, and its refusal says so rather than calling the list wrong.
+#[test]
+fn ciphers_an_openssl_cipher_string_is_refused_saying_names_only() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphers = Some("HIGH:!aNULL".to_string());
+    let err = from_bind_config(&bind).expect_err("a cipher string is refused");
+    assert!(err.contains("unable to set SSL cipher list to 'HIGH:!aNULL'"), "{err}");
+    assert!(err.contains("suite names only"), "{err}");
 }

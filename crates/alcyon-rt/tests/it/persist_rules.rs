@@ -86,12 +86,10 @@ fn handle_origin(mut c: TcpStream, name: &'static str) {
     let _ = c.shutdown(std::net::Shutdown::Both);
 }
 
-/// A port nothing listens on (bind, capture, close): the health check's connect fails.
+/// A port nothing listens on: the health check's connect fails. Reserved, not bound and
+/// dropped, which would put it back in the ephemeral range for other tests to be given.
 fn closed_port() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = l.local_addr().expect("addr");
-    drop(l);
-    format!("127.0.0.1:{}", addr.port())
+    common::reserve_addr().to_string()
 }
 
 /// Starts the proxy (the oracle when `T281_ORACLE` is set) with `cfg`, `{fe}` replaced by the
@@ -791,10 +789,13 @@ fn force_persist_applies_to_a_stick_match() {
         );
         // Two proxies, one per backend, so the forced and the plain backend each see the
         // same history: the first request stores the key on s1.
-        // In `mode tcp` the listening probe is a connection too and takes a round-robin
-        // turn, so the first request's server is read, not assumed.
+        // In `mode tcp` the listening probe is a connection too: it takes a round-robin
+        // turn and stores `src` like any other, so the first request's server is read, not
+        // assumed, and the probe must be gone before that request: otherwise its
+        // store can land after the request's and point the key at the other server.
         for (be, forced) in [("b", false), ("bf", true)] {
             let p = start(&cfg.replace("default_backend b\n", &format!("default_backend {be}\n")));
+            wait_probe_done(&sock, "f", be);
             let (st, first, _) = get(&p, "/a", None, &[("x-k", "k")]);
             assert_eq!(st, "HTTP/1.1 200 OK", "{mode} {be}: first");
             let (sv, other) = if first == "o1" { ("s1", "o2") } else { ("s2", "o1") };
@@ -802,8 +803,54 @@ fn force_persist_applies_to_a_stick_match() {
             assert!(out.trim().is_empty(), "{mode} {be}: disable server answered {out:?}");
             let want = if forced { first.as_str() } else { other };
             let (st, srv, _) = get(&p, "/a", None, &[("x-k", "k"), ("x-force", "1")]);
-            assert_eq!((st.as_str(), srv.as_str()), ("HTTP/1.1 200 OK", want), "{mode} {be}: after");
+            assert_eq!(
+                (st.as_str(), srv.as_str()),
+                ("HTTP/1.1 200 OK", want),
+                "{mode} {be}: after, first={first}, table: {}",
+                cli(&sock, &format!("show table {be}"))
+            );
             drop(p);
         }
+    }
+}
+
+/// Waits until the stats socket `sock` answers and the listening probe has come and gone:
+/// frontend `fe` has accepted a session (`stot`) and neither it nor backend `be` holds one
+/// (`scur`), at most five seconds. `show sess` is not enough: a connection still in the
+/// accept queue is no stream yet. The socket may appear after the frontend listens.
+fn wait_probe_done(sock: &std::path::Path, fe: &str, be: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut idle_since: Option<std::time::Instant> = None;
+    loop {
+        let out = match std::os::unix::net::UnixStream::connect(sock) {
+            Ok(mut s) => {
+                s.write_all(b"show stat\n").expect("send");
+                let mut out = String::new();
+                let _ = s.read_to_string(&mut out);
+                out
+            }
+            Err(e) => format!("stats socket: {e}"),
+        };
+        // `pxname,svname,qcur,qmax,scur,smax,slim,stot,...`
+        let row = |px: &str, sv: &str| {
+            out.lines()
+                .map(|l| l.split(',').collect::<Vec<_>>())
+                .find(|f| f.len() > 7 && f[0] == px && f[1] == sv)
+                .map(|f| (f[4].parse::<u64>().unwrap_or(1), f[7].parse::<u64>().unwrap_or(0)))
+        };
+        match (row(fe, "FRONTEND"), row(be, "BACKEND")) {
+            (Some((0, ftot)), Some((0, _))) if ftot >= 1 => return,
+            // `alcyon` may count nothing for a connection its client closed at once (HAProxy
+            // counts it in `stot`): when nothing shows for half a second, the probe is gone.
+            (Some((0, 0)), Some((0, _))) => {
+                let idle = *idle_since.get_or_insert_with(std::time::Instant::now);
+                if idle.elapsed() >= std::time::Duration::from_millis(500) {
+                    return;
+                }
+            }
+            _ => idle_since = None,
+        }
+        assert!(std::time::Instant::now() < deadline, "the probe never ended:\n{out}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

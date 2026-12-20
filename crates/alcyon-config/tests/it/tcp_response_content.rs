@@ -89,7 +89,7 @@ fn response_actions_haproxy_refuses_or_alcyon_does_not_run_are_refused() {
         assert!(backend_rule(action).is_err(), "HAProxy refuses tcp-response content {action}");
     }
     // HAProxy accepts these; Alcyon does not run them on the response yet.
-    for action in ["set-bandwidth-limit", "set-vars-from-map", "send-spoe-group"] {
+    for action in ["set-bandwidth-limit", "send-spoe-group"] {
         let err = backend_rule(action).expect_err(action);
         assert!(err.message.contains("not implemented"), "{action}: {}", err.message);
     }

@@ -549,6 +549,27 @@ fn a_client_ssl_status_code_fetch_is_refused() {
     );
 }
 
+/// Every client-side connection fetch (`SMP_USE_L5CLI`) Alcyon knows, not only `ssl_fc_*`:
+/// HAProxy 3.5-dev11 refuses each of the 92 such fetches here (measured 12-06).
+#[test]
+fn every_client_side_status_code_fetch_is_refused() {
+    for f in [
+        "fc_settings_streams_limit", "ssl_c_ca_err", "ssl_c_err", "ssl_c_used", "ssl_c_verify", "ssl_fc",
+        "ssl_f_der", "ssl_f_i_dn", "ssl_f_key_alg", "ssl_f_notafter", "ssl_f_notbefore", "ssl_f_s_dn",
+        "ssl_f_serial", "ssl_f_sha1", "ssl_f_sig_alg", "ssl_f_version",
+    ] {
+        let (code, text) = check_load(&format!(
+            "  option tcp-check\n  tcp-check expect string OK status-code {f}\n  \
+             server s 127.0.0.1:1 check inter 300ms rise 1 fall 1"
+        ));
+        assert_eq!(code, Some(1), "{f}: {text}");
+        assert!(
+            text.contains(&format!("fetch method '{f}' extracts information from 'client-side connection', none of which is available here.")),
+            "{f}: {text}"
+        );
+    }
+}
+
 /// A `tcp-check comment` after the last expect rule is not a rule that decides the check:
 /// the expect rule's `status-code` still sets the code (measured on 3.5-dev11: `code: 11`).
 #[test]

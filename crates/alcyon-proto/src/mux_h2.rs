@@ -29,6 +29,7 @@ use crate::hpack::{DecodedFields, DEFAULT_DYNAMIC_TABLE_MAX_SIZE, HpackDecoder, 
 use crate::h2::TextHead;
 use crate::htx::{HeaderField, HttpVersion, Htx, HtxBlock, RxHead};
 use crate::mux::{mux_flags, Mux, MuxFlags, MuxOps, ShutMode};
+use alcyon_alloc::{PoolBox, Poolable};
 use std::io;
 
 /// Output waiting for the client past which the demux stops: what a client that reads
@@ -105,6 +106,17 @@ pub struct H2StreamCtx {
     pub no_memory: bool,
 }
 
+alcyon_alloc::declare_pool!(
+    /// `show pools` `h2s`: HTTP/2 streams (HAProxy's `h2s`), boxed so that a stream's context
+    /// stays where it was taken while the connection's [`StreamMap`] opens and lets go of
+    /// others (H2-S), and goes back whole with the room of its HTX for the next stream.
+    static H2S: Pool<Box<H2StreamCtx>> = alcyon_alloc::PoolSpec::new("h2s").size(std::mem::size_of::<H2StreamCtx>());
+);
+
+/// A connection's stream, as [`H2MuxContext::streams`] holds it: a 16-byte handle on its
+/// context in the [`H2S`] pool, which goes back to the pool when dropped.
+pub type H2Stream = PoolBox<Box<H2StreamCtx>>;
+
 /// The request head of a server connection's stream from its decoded `fields` (CP2): the HTX
 /// blocks [`crate::h2::write_request_htx_with`] writes into memory from `take_rx` (the buffer the
 /// stream's transaction adopts, `H2StreamCtx::rx_head`), then `scheme://authority` after
@@ -176,7 +188,9 @@ pub(crate) enum HeadOut {
 pub(crate) fn write_head(fields: &DecodedFields, hooks: HeadHooks, relaxed: bool) -> HeadOut {
     let mut need = rx_head_need(fields);
     // Only an extended CONNECT to a websocket without a key of its own gets one (`ReqWs::of`).
-    let ws = fields.iter().any(|(n, v)| n == b":protocol" && v.split(|&b| b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(b"websocket")));
+    // A `:protocol` after a regular field is refused by the writer (`scan_request`), so only the
+    // pseudo-headers in front are read (H3-C).
+    let ws = fields.iter().take_while(|(n, _)| n.starts_with(b":")).any(|(n, v)| n == b":protocol" && v.split(|&b| b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(b"websocket")));
     let key = (ws && !fields.iter().any(|(n, _)| n.eq_ignore_ascii_case(b"sec-websocket-key"))).then(hooks.ws_key);
     let extra = key.as_deref().map(|k| ("sec-websocket-key", k));
     for _ in 0..2 {
@@ -290,7 +304,7 @@ impl H2StreamCtx {
 /// the stream and its id (T503): `H2StreamCtx` by `u32` for HTTP/2, the h3 mux's streams by
 /// QUIC stream id.
 #[derive(Debug, Clone)]
-pub struct StreamMap<S = H2StreamCtx, K = u32> {
+pub struct StreamMap<S = H2Stream, K = u32> {
     v: Vec<(K, S)>,
 }
 
@@ -386,7 +400,7 @@ impl<S, K: Ord + Copy> StreamMap<S, K> {
 }
 
 /// [`StreamMap::entry`].
-pub struct StreamEntry<'a, S = H2StreamCtx, K = u32> {
+pub struct StreamEntry<'a, S = H2Stream, K = u32> {
     map: &'a mut StreamMap<S, K>,
     id: K,
 }
@@ -409,6 +423,19 @@ impl<'a, S, K: Ord + Copy> StreamEntry<'a, S, K> {
             }
         };
         &mut self.map.v[i].1
+    }
+
+    /// [`Self::or_insert_with`] for a stream `f` may fail to make: `None` then, nothing
+    /// inserted.
+    pub fn or_try_insert_with(self, f: impl FnOnce() -> Option<S>) -> Option<&'a mut S> {
+        let i = match self.map.pos(self.id) {
+            Ok(i) => i,
+            Err(i) => {
+                self.map.v.insert(i, (self.id, f()?));
+                i
+            }
+        };
+        Some(&mut self.map.v[i].1)
     }
 }
 
@@ -450,6 +477,102 @@ impl H2StreamCtx {
             no_memory: false,
         }
     }
+
+    /// [`Self::new`] from the [`H2S`] pool: the context a stream that is over left, with the
+    /// room of its HTX; `None` when the pool refuses (`tune.fail-alloc`).
+    #[must_use]
+    pub fn pooled(id: u32, initial_send_window: i32, initial_recv_window: i32) -> Option<H2Stream> {
+        let mut s = H2S.take()?;
+        (s.id, s.send_window, s.recv_window) = (id, initial_send_window, initial_recv_window);
+        Some(s)
+    }
+
+    /// Zeroes the request and response bytes the stream holds, in place: its body and field
+    /// blocks, its text head (`tune.alcyon.zero-buffers`). Its head's memory (`rx_head`) is
+    /// its pool's, which wipes it.
+    fn wipe_held(&mut self) {
+        for b in self.rx_htx.blocks_mut() {
+            match b {
+                HtxBlock::Data(v) | HtxBlock::RawData(v) => alcyon_alloc::wipe_bytes(v),
+                HtxBlock::Header(f) | HtxBlock::Trailer(f) => {
+                    alcyon_alloc::wipe_string(&mut f.name);
+                    alcyon_alloc::wipe_string(&mut f.value);
+                }
+                HtxBlock::ReqLine(_) | HtxBlock::ResLine(_) | HtxBlock::Eoh | HtxBlock::Eot | HtxBlock::Eom => {}
+            }
+        }
+        if let Some(t) = self.text_head.as_mut() {
+            alcyon_alloc::wipe_bytes(&mut t.wire);
+            alcyon_alloc::wipe_string(&mut t.abs);
+            alcyon_alloc::wipe_string(&mut t.uri);
+        }
+    }
+
+    /// The stream as [`Self::new`]`(0, 0, 0)` makes it, in place, keeping the room of its
+    /// HTX; wiped first when `wipe`. Every field is named (no `..`): a new one does not
+    /// compile until it is reset here.
+    fn reset_in_place(&mut self, wipe: bool) {
+        if wipe {
+            self.wipe_held();
+        }
+        let Self {
+            id,
+            state,
+            rx_htx,
+            send_window,
+            recv_window,
+            reset_reason,
+            is_shut,
+            dispatched,
+            rx_buffered,
+            rx_fill,
+            rx_limit,
+            bad_request,
+            text_head,
+            req_content_length,
+            ext_connect,
+            rx_head,
+            head_facts,
+            abs_len,
+            no_memory,
+        } = self;
+        rx_htx.clear();
+        *text_head = None;
+        *rx_head = None;
+        *id = 0;
+        *state = H2StreamState::Idle;
+        *send_window = 0;
+        *recv_window = 0;
+        *reset_reason = None;
+        *is_shut = false;
+        *dispatched = false;
+        *rx_buffered = 0;
+        *rx_fill = 0;
+        *rx_limit = 0;
+        *bad_request = false;
+        *req_content_length = None;
+        *ext_connect = false;
+        *head_facts = crate::h2::HeadFacts::default();
+        *abs_len = 0;
+        *no_memory = false;
+    }
+}
+
+impl Poolable for Box<H2StreamCtx> {
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<H2StreamCtx>()
+            + self.rx_htx.capacity() * std::mem::size_of::<HtxBlock>()
+            + self.text_head.as_ref().map_or(0, |t| t.wire.capacity())
+            + self.rx_head.as_ref().map_or(0, RxHead::len)
+    }
+
+    fn reset(&mut self, wipe: bool) {
+        self.reset_in_place(wipe);
+    }
+
+    fn try_new() -> Option<Self> {
+        Some(Box::new(H2StreamCtx::new(0, 0, 0)))
+    }
 }
 
 /// Configuration for HTTP/2 flood mitigation knobs matching HAProxy.
@@ -476,6 +599,9 @@ pub struct H2FloodConfig {
     /// `tune.bufsize`. Default: 16384 (the protocol default; Alcyon does not change the
     /// announcement with `tune.bufsize`).
     pub max_frame_size: u32,
+    /// `tune.h2.fe.max-rst-at-once`: how many RST_STREAM frames the demux handles in one
+    /// pass before yielding (the bulk class). 0 is no limit (the default).
+    pub max_rst_at_once: u32,
 }
 
 impl Default for H2FloodConfig {
@@ -488,6 +614,7 @@ impl Default for H2FloodConfig {
             header_table_size: 4096,
             initial_window_size: 16384,
             max_frame_size: 16384,
+            max_rst_at_once: 0,
         }
     }
 }
@@ -571,9 +698,10 @@ pub struct H2MuxContext {
     /// after it is handled and the client is not read, until [`Self::retry_head`] writes it.
     /// The block is decoded once (the HPACK table has moved with it); its fields wait here.
     head_wait: Option<(u32, u8)>,
-    /// The memory of the HTX of streams that are over, for the next (at most
-    /// [`SPARE_STREAMS`]).
-    pub spare_htx: Vec<Htx>,
+    /// The demux yielded because the RST budget was spent (`tune.h2.fe.max-rst-at-once`):
+    /// frames remain in `rx_buf` and the connection must run again (Bulk class). Cleared by
+    /// the next `parse`.
+    pub rst_yielded: bool,
     /// Where a server connection's request heads are written (CP2, [`H2StreamCtx::rx_head`]):
     /// memory for a head of an estimated `need` bytes of HTX, `None` when there is none (the
     /// head is kept as its fields). The data path's pool (`Buf::take_rx_head`);
@@ -601,15 +729,6 @@ pub(crate) fn heap_ws_key() -> String {
 fn rx_head_need(decoded: &DecodedFields) -> usize {
     decoded.byte_len() + (crate::htx::HTX_DESC_SIZE + 4) * decoded.len() + 64 + 3 * crate::htx::HTX_DESC_SIZE
 }
-
-/// How many spare heads and HTX a connection keeps while it serves streams; an idle one
-/// keeps [`IDLE_SPARES`] of each ([`H2MuxContext::trim_idle`]).
-pub const SPARE_STREAMS: usize = 4;
-
-/// The spares an idle connection keeps: two, as a client sending one request after the
-/// other has two streams at once for a moment (the next one opens before the last one's
-/// end has been seen); with one, every other stream allocated again.
-pub const IDLE_SPARES: usize = 2;
 
 /// `status` as its decimal digits in `buf`.
 pub(crate) fn status_text(status: u16, buf: &mut [u8; 5]) -> &str {
@@ -679,9 +798,9 @@ impl H2MuxContext {
             decoded: DecodedFields::default(),
             block_scratch: Vec::new(),
             head_wait: None,
-            spare_htx: Vec::new(),
             take_rx_head: heap_rx_head,
             ws_key: heap_ws_key,
+            rst_yielded: false,
         }
     }
 
@@ -691,22 +810,11 @@ impl H2MuxContext {
         frame.encode_into(&mut self.tx_buf);
     }
 
-    /// A stream that is over gives its memory back for the next ones (T437).
-    pub fn recycle_stream(&mut self, s: &mut H2StreamCtx) {
-        // (Its head, if it had one, is the data path's: `dispatch_next` took it. A stream
-        // reset before that is let go by `stream_reset`, not here.)
-        if self.spare_htx.len() < SPARE_STREAMS {
-            let mut htx = std::mem::take(&mut s.rx_htx);
-            htx.clear();
-            self.spare_htx.push(htx);
-        }
-    }
-
     /// The connection serves no stream: it keeps the memory a client sending one request
-    /// after the other needs, not what the busiest moment needed ([`IDLE_SPARES`], a small
-    /// body stage).
+    /// after the other needs, not what the busiest moment needed (a small body stage). A
+    /// stream's own memory, its context and the room of its HTX, went back to the [`H2S`]
+    /// pool with it.
     pub fn trim_idle(&mut self) {
-        self.spare_htx.truncate(IDLE_SPARES);
         if self.body_scratch.capacity() > 4096 {
             self.body_scratch = Vec::new();
         }
@@ -844,7 +952,7 @@ impl H2MuxContext {
         if st.request_content_length().is_some_and(|l| l <= initial) {
             return;
         }
-        let open = |s: &&H2StreamCtx| !matches!(s.state, H2StreamState::Closed | H2StreamState::Reset(_));
+        let open = |s: &&H2Stream| !matches!(s.state, H2StreamState::Closed | H2StreamState::Reset(_));
         let nb_sc = self.streams.values().filter(open).count();
         let receiving = self.streams.values().filter(|s| s.state == H2StreamState::Open).count().max(1);
         let bufs = self.rx_budget() / RX_BUF;
@@ -867,14 +975,26 @@ impl H2MuxContext {
     /// as HAProxy stops reading while its demux is blocked. The client is held by TCP.
     #[must_use]
     pub fn wants_input(&self) -> bool {
-        self.head_wait.is_none() && self.rx_buf.len() < FRAME_HEADER_LEN + DEFAULT_MAX_FRAME_SIZE as usize
+        self.head_wait.is_none() && !self.rst_yielded && self.rx_buf.len() < FRAME_HEADER_LEN + DEFAULT_MAX_FRAME_SIZE as usize
     }
 
     /// Demuxes what waits in `rx_buf` after what held it has drained.
     pub fn resume(&mut self) {
+        // A yield on the RST budget ends here: the parse below yields again if it must, and
+        // a connection that went away has nothing more to demux.
+        self.rst_yielded = false;
         if !self.rx_buf.is_empty() && self.conn_state != H2ConnState::GoAwaySent {
             let _ = MuxH2.parse(self, &[]).map_err(|_| self.ensure_goaway());
         }
+    }
+
+    /// Whether the demux yielded because the RST budget was spent (`tune.h2.fe.max-rst-at-once`):
+    /// frames remain in `rx_buf` and the connection must run again (Bulk class). Cleared by
+    /// the next `parse`.
+    #[must_use]
+    #[inline]
+    pub fn rst_yielded(&self) -> bool {
+        self.rst_yielded
     }
 
     /// Whether the demux waits for memory for a request head (T615, `H2_CF_DEM_SALLOC`): the
@@ -1149,11 +1269,11 @@ impl crate::htx_mux::HtxMux for H2MuxContext {
     type Stream = H2StreamCtx;
 
     fn stream(&self, id: u64) -> Option<&H2StreamCtx> {
-        self.streams.get(&u32::try_from(id).ok()?)
+        self.streams.get(&u32::try_from(id).ok()?).map(|b| &***b)
     }
 
     fn stream_mut(&mut self, id: u64) -> Option<&mut H2StreamCtx> {
-        self.streams.get_mut(&u32::try_from(id).ok()?)
+        self.streams.get_mut(&u32::try_from(id).ok()?).map(|b| &mut ***b)
     }
 
     /// As `h2_bridge::dispatch_next` picks: the lowest stream with its head that is
@@ -1276,6 +1396,7 @@ impl Mux for MuxH2 {
             // No frame is processed after a connection error: do not keep what follows.
             return Ok(input.len());
         }
+        ctx.rst_yielded = false;
 
         ctx.rx_buf.extend_from_slice(input);
         let mut consumed = 0;
@@ -1330,6 +1451,10 @@ impl Mux for MuxH2 {
         }
 
         // Step 2: Demultiplex incoming frames
+        // `tune.h2.fe.max-rst-at-once`: how many RST_STREAM frames one pass handles before
+        // yielding (the bulk class). 0 is no limit (`h2_process_demux`, mux_h2.c).
+        let mut rst_budget = ctx.flood_config.max_rst_at_once;
+        let mut last_was_rst = false;
         while ctx.rx_buf.len() >= consumed + FRAME_HEADER_LEN {
             // Closed, or waiting for a head's memory (T615): nothing more is demuxed.
             if ctx.conn_state == H2ConnState::GoAwaySent || ctx.head_wait.is_some() {
@@ -1376,6 +1501,7 @@ impl Mux for MuxH2 {
                 }
                 consumed += total_frame_len;
                 ctx.rx_frame_len = header.length;
+                last_was_rst = false;
                 let r = Self::handle_headers(ctx, header.flags, header.stream_id, &block);
                 ctx.block_scratch = block;
                 r?;
@@ -1397,7 +1523,18 @@ impl Mux for MuxH2 {
 
             consumed += total_frame_len;
             ctx.rx_frame_len = header.length;
+            last_was_rst = matches!(frame, Frame::RstStream { .. });
             Self::handle_frame(ctx, frame)?;
+            // `h2_process_demux`: the budget is spent after an RST_STREAM is fully handled,
+            // and only when more data remains; the tasklet is woken into the bulk class and
+            // the loop breaks.
+            if last_was_rst && rst_budget > 0 && ctx.rx_buf.len() > consumed {
+                rst_budget -= 1;
+                if rst_budget == 0 {
+                    ctx.rst_yielded = true;
+                    break;
+                }
+            }
         }
 
         // Compact consumed bytes from rx_buf
@@ -1695,18 +1832,13 @@ impl MuxH2 {
         } else {
             None
         };
-        let spare_htx = ctx.spare_htx.pop();
-        let stream = ctx.streams.entry(stream_id).or_insert_with(|| {
-            let mut s = H2StreamCtx::new(
-                stream_id,
-                ctx.remote_initial_window,
-                ctx.local_initial_window,
-            );
-            if let Some(htx) = spare_htx {
-                s.rx_htx = htx;
-            }
-            s
-        });
+        let (send, recv) = (ctx.remote_initial_window, ctx.local_initial_window);
+        let Some(stream) = ctx.streams.entry(stream_id).or_try_insert_with(|| H2StreamCtx::pooled(stream_id, send, recv)) else {
+            // No `h2s` to be had (`tune.fail-alloc`): HAProxy refuses the stream
+            // (`h2c_frt_handle_headers`, `h2_refused_stream`).
+            ctx.send_rst_stream(stream_id, H2Error::RefusedStream);
+            return;
+        };
 
         stream.state = H2StreamState::Open;
         ctx.highest_opened = ctx.highest_opened.max(stream_id);
@@ -2251,7 +2383,7 @@ mod tests {
     fn response_data_stops_at_the_windows_and_resumes_after_a_window_update() {
         let mux = MuxH2;
         let mut ctx = mux.init(ConnId(1), true).expect("init");
-        ctx.streams.insert(1, H2StreamCtx::new(1, 10, 100));
+        ctx.streams.insert(1, H2StreamCtx::pooled(1, 10, 100).expect("h2s"));
         assert!(!ctx.send_h1_head(1, b"garbage", false));
         assert!(!ctx.send_h1_head(1, b"", false));
         assert!(!ctx.send_h1_head(1, b"HTTP/1.1 abc", false));
@@ -2267,7 +2399,7 @@ mod tests {
         // A stream that is gone takes and discards anything; an empty END_STREAM needs no window.
         assert_eq!(ctx.data_budget(3), usize::MAX);
         assert_eq!(ctx.send_data(3, &[1; 5], true), 5);
-        ctx.streams.insert(5, H2StreamCtx::new(5, 0, 0));
+        ctx.streams.insert(5, H2StreamCtx::pooled(5, 0, 0).expect("h2s"));
         ctx.streams.get_mut(&5).unwrap().state = H2StreamState::HalfClosedRemote;
         assert_eq!(ctx.send_data(5, &[], true), 0);
         assert_eq!(ctx.streams.get(&5).unwrap().state, H2StreamState::Closed);
@@ -2278,7 +2410,7 @@ mod tests {
     #[test]
     fn send_data_with_a_zero_max_frame_size_sends_nothing() {
         let mut ctx = MuxH2.init(ConnId(1), true).expect("init");
-        ctx.streams.insert(1, H2StreamCtx::new(1, 100, 100));
+        ctx.streams.insert(1, H2StreamCtx::pooled(1, 100, 100).expect("h2s"));
         ctx.max_frame_size = 0;
         let before = ctx.tx_buf.len();
         assert_eq!(ctx.send_data(1, &[7; 25], true), 0);
@@ -2408,7 +2540,7 @@ mod tests {
     #[test]
     fn output_read_in_part_does_not_keep_what_was_read() {
         let mut ctx = MuxH2.init(ConnId(1), true).expect("init");
-        ctx.streams.insert(1, H2StreamCtx::new(1, i32::MAX, 100));
+        ctx.streams.insert(1, H2StreamCtx::pooled(1, i32::MAX, 100).expect("h2s"));
         ctx.conn_send_window = i32::MAX;
         for k in 0..20_000u32 {
             let byte = u8::try_from(k % 251).unwrap();
@@ -2457,7 +2589,7 @@ mod tests {
         assert_eq!(ctx.goaway_sent.map(|g| g.1), Some(H2Error::FlowControlError));
 
         let (mux, mut ctx) = open_conn();
-        ctx.streams.insert(1, H2StreamCtx::new(1, i32::MAX - 5, 100));
+        ctx.streams.insert(1, H2StreamCtx::pooled(1, i32::MAX - 5, 100).expect("h2s"));
         mux.parse(&mut ctx, &wu(1, 5)).expect("exactly the maximum");
         assert_eq!(ctx.streams.get(&1).map(|s| s.send_window), Some(i32::MAX));
         let before = ctx.tx_buf.len();
@@ -3230,7 +3362,7 @@ mod tests {
             let (ctx, s) = answer(&headers(frame_flags::END_HEADERS | frame_flags::END_STREAM, 1, block));
             assert_eq!(s, vec![], "the request was refused");
             // CP2a: written as the blocks of `GET / HTTP/1.1` and `host: a`.
-            let head = ctx.streams.get(&1).and_then(H2StreamCtx::request_htx).expect("a head");
+            let head = ctx.streams.get(&1).and_then(|s| s.request_htx()).expect("a head");
             assert_eq!(head.req_line().map(|l| (l.method, l.uri)), Some(("GET", "/")));
             let fields: Vec<(String, String)> = head.header_blocks_where(|_| true).map(|(_, n, v)| (n.to_string(), v.to_string())).collect();
             assert_eq!(fields, [("host".to_string(), "a".to_string())]);
@@ -3312,11 +3444,175 @@ mod tests {
         assert_eq!(sent(&ctx, from), vec![], "acknowledged, no error");
     }
 
+    /// H2-S: a stream's context stays where the `h2s` pool gave it (HAProxy's `h2s`, one
+    /// `pool_alloc` per stream, never moved): the map holds a 16-byte handle, so
+    /// opening or letting go of another stream shifts no context (232-byte `memmove`s per
+    /// request before), and a stream that is over goes back to the pool whole, so the next
+    /// one gets the same memory with the room of its HTX (what `spare_htx` kept, T437) and
+    /// nothing else of the last one.
+    #[test]
+    fn h2s_contexts_stay_in_place_across_the_stream_map_and_the_pool() {
+        use crate::htx_mux::HtxMux;
+        alcyon_alloc::drain_local_pools();
+        let (mux, mut ctx) = open_conn();
+        let get = |id| headers(frame_flags::END_HEADERS | frame_flags::END_STREAM, id, [&[0x82u8, 0x86, 0x84][..], &lit(b":authority", b"a")].concat());
+        let snap = |s: &H2StreamCtx| {
+            format!(
+                "{:?} {:?}",
+                (s.state, s.send_window, s.recv_window, s.reset_reason, s.is_shut, s.dispatched, s.rx_buffered, s.rx_fill, s.rx_limit),
+                (s.bad_request, s.text_head.is_none(), s.req_content_length, s.ext_connect, s.request_uri(), &s.head_facts, s.abs_len, s.no_memory, s.rx_htx.blocks())
+            )
+        };
+        mux.parse(&mut ctx, &[get(1), get(3)].concat()).expect("streams 1 and 3");
+        let fresh = snap(HtxMux::stream(&ctx, 1).expect("stream 1"));
+        let at = |ctx: &H2MuxContext, id: u64| std::ptr::from_ref(HtxMux::stream(ctx, id).expect("the stream")) as usize;
+        let addr3 = at(&ctx, 3);
+        let handle = std::mem::size_of_val(ctx.streams.get(&3).expect("stream 3"));
+        ctx.streams.remove(&1);
+        assert_eq!((handle <= 16, at(&ctx, 3)), (true, addr3), "a {handle}-byte handle; stream 3 moved when stream 1 was let go");
+
+        let cap = {
+            let s = HtxMux::stream_mut(&mut ctx, 3).expect("stream 3");
+            (0..64).for_each(|_| s.rx_htx.push(HtxBlock::Eoh));
+            (s.send_window, s.recv_window, s.reset_reason, s.is_shut, s.dispatched) = (1, 2, Some(H2Error::Cancel), true, true);
+            (s.rx_buffered, s.rx_fill, s.rx_limit, s.bad_request, s.req_content_length, s.ext_connect) = (3, 4, 5, true, Some(6), true);
+            (s.abs_len, s.no_memory) = (7, true);
+            s.rx_htx.capacity()
+        };
+        ctx.streams.remove(&3);
+        mux.parse(&mut ctx, &get(5)).expect("stream 5");
+        let s5 = HtxMux::stream(&ctx, 5).expect("stream 5");
+        assert_eq!(at(&ctx, 5), addr3, "stream 5 got stream 3's memory back from the pool");
+        assert_eq!(s5.rx_htx.capacity(), cap, "and the room of its HTX");
+        assert_eq!((s5.id, snap(s5)), (5, fresh), "and nothing else of stream 3");
+    }
+
+    /// H2-S: under `tune.alcyon.zero-buffers` a stream given back to the `h2s` pool has the
+    /// bytes it held zeroed before they are let go (body and field blocks, text head), keeps
+    /// the room of its HTX, and is in every other field what [`H2StreamCtx::new`] makes: the
+    /// in-place reset is the constructor's.
+    #[test]
+    fn an_h2s_given_back_wiped_holds_no_request_bytes_and_keeps_its_room() {
+        let mut st = Box::new(H2StreamCtx::new(9, 1, 2));
+        st.rx_htx.push(HtxBlock::Data(b"secret body".to_vec()));
+        st.rx_htx.push(HtxBlock::RawData(b"tunnel".to_vec()));
+        st.rx_htx.push(HtxBlock::Header(HeaderField { name: "x-secret".into(), value: "a long secret value past sixteen bytes".into() }));
+        st.rx_htx.push(HtxBlock::Trailer(HeaderField { name: "x-t".into(), value: "t".into() }));
+        st.rx_htx.push(HtxBlock::Eom);
+        st.text_head = Some(Box::new(TextHead { wire: b"GET /secret HTTP/1.1\r\n\r\n".to_vec(), facts: crate::h2::HeadFacts::default(), abs: "https://a".into(), uri: "/secret".into(), add_len: None }));
+        st.rx_head = heap_rx_head(16);
+        let before = Poolable::footprint(&st);
+        assert!(before >= std::mem::size_of::<H2StreamCtx>() + 5 * std::mem::size_of::<HtxBlock>() + 26 + 1024, "{before}");
+        st.wipe_held();
+        let zero = |b: &[u8]| b.iter().all(|&c| c == 0);
+        for b in st.rx_htx.blocks() {
+            match b {
+                HtxBlock::Data(v) | HtxBlock::RawData(v) => assert!(zero(v), "{v:?}"),
+                HtxBlock::Header(f) | HtxBlock::Trailer(f) => assert!(f.name.is_empty() && f.value.is_empty(), "{f:?}"),
+                _ => {}
+            }
+        }
+        let t = st.text_head.as_ref().expect("the text head");
+        assert!(zero(&t.wire) && t.abs.is_empty() && t.uri.is_empty());
+        let cap = st.rx_htx.capacity();
+        Poolable::reset(&mut st, true);
+        assert_eq!(st.rx_htx.capacity(), cap, "the room of the HTX is kept");
+        assert_eq!(format!("{st:?}"), format!("{:?}", H2StreamCtx::new(0, 0, 0)), "nothing else is");
+        st.rx_htx.push(HtxBlock::Data(b"kept".to_vec()));
+        Poolable::reset(&mut st, false);
+        assert_eq!(format!("{st:?}"), format!("{:?}", H2StreamCtx::new(0, 0, 0)));
+        assert_eq!(Poolable::footprint(&st), std::mem::size_of::<H2StreamCtx>() + cap * std::mem::size_of::<HtxBlock>());
+        assert_eq!(alcyon_alloc::PoolDyn::head(&H2S).size, std::mem::size_of::<H2StreamCtx>(), "show pools gives the context's size");
+    }
+
+    /// `tune.h2.fe.max-rst-at-once` (`h2_process_demux`, mux_h2.c): the demux handles at most
+    /// N RST_STREAM frames per pass and yields, with the rest left in `rx_buf`; each resume
+    /// handles at most N more, and the final HEADERS is processed in the end.
+    #[test]
+    fn the_demux_yields_after_the_rst_budget() {
+        let mux = MuxH2;
+        let mut ctx = mux.init(ConnId(1), true).expect("init");
+        ctx.flood_config.max_rst_at_once = 2;
+
+        // Handshake, as the other tests.
+        let mut handshake = Vec::new();
+        handshake.extend_from_slice(H2_CONN_PREFACE);
+        handshake.extend_from_slice(&Frame::Settings { flags: 0, settings: vec![] }.encode());
+        mux.parse(&mut ctx, &handshake).expect("handshake");
+
+        // Five RST_STREAMs (streams 1, 3, 5, 7, 9) and a HEADERS with END_HEADERS|END_STREAM
+        // on stream 11.
+        let mut input = Vec::new();
+        for i in 0..5u32 {
+            input.extend_from_slice(&Frame::RstStream {
+                stream_id: 1 + 2 * i,
+                error_code: H2Error::Cancel,
+            }
+            .encode());
+        }
+        let block = [0x82u8, 0x86, 0x84, 0x41, 0x01, 0x61];
+        input.extend_from_slice(&Frame::Headers {
+            flags: frame_flags::END_HEADERS | frame_flags::END_STREAM,
+            stream_id: 11,
+            header_block: block.to_vec(),
+        }
+        .encode());
+
+        // The first pass stops with frames left and at most two RST_STREAMs handled.
+        let before = ctx.reset_count;
+        mux.parse(&mut ctx, &input).expect("first pass");
+        assert!(!ctx.rx_buf.is_empty(), "the demux yielded with frames left");
+        assert!(ctx.rst_yielded, "the demux yielded");
+        assert_eq!(ctx.reset_count - before, 2, "at most two RST_STREAMs in the first pass");
+
+        // Each resume handles at most two RST_STREAMs, and the HEADERS is processed in the end.
+        let mut total = ctx.reset_count - before;
+        let mut guard = 0;
+        loop {
+            let before = ctx.reset_count;
+            ctx.resume();
+            let n = ctx.reset_count - before;
+            total += n;
+            assert!(n <= 2, "a resume handled {n} RST_STREAMs");
+            guard += 1;
+            if ctx.rx_buf.is_empty() {
+                break;
+            }
+            assert!(guard < 10, "the demux never drains");
+        }
+        assert_eq!(total, 5, "all five RST_STREAMs handled");
+        assert!(ctx.streams.contains_key(&11), "the HEADERS was processed");
+        assert!(!ctx.rst_yielded, "nothing left, no yield");
+    }
+
+    /// A demux that yielded on the RST budget and then went away (a connection error queued
+    /// GOAWAY) has nothing more to demux: the yield is over, or the session is asked to run
+    /// again, pass after pass, for frames nothing will read.
+    #[test]
+    fn a_yield_ends_when_the_connection_goes_away() {
+        let mux = MuxH2;
+        let mut ctx = mux.init(ConnId(1), true).expect("init");
+        ctx.flood_config.max_rst_at_once = 1;
+        let mut input = Vec::new();
+        input.extend_from_slice(H2_CONN_PREFACE);
+        input.extend_from_slice(&Frame::Settings { flags: 0, settings: vec![] }.encode());
+        mux.parse(&mut ctx, &input).expect("handshake");
+        let mut input = Vec::new();
+        for i in 0..3u32 {
+            input.extend_from_slice(&Frame::RstStream { stream_id: 1 + 2 * i, error_code: H2Error::Cancel }.encode());
+        }
+        mux.parse(&mut ctx, &input).expect("first pass");
+        assert!(ctx.rst_yielded(), "the demux yielded");
+        ctx.ensure_goaway();
+        ctx.resume();
+        assert!(!ctx.rst_yielded(), "still yielded after GOAWAY: the session would run again forever");
+    }
+
     /// The stream map answers as the `BTreeMap` it replaced (T437): an insert over a stream
     /// gives the old one back, `entry` finds the stream it has.
     #[test]
     fn the_stream_map_replaces_and_finds_as_a_btreemap() {
-        let mut m = StreamMap::new();
+        let mut m: StreamMap<H2StreamCtx> = StreamMap::new();
         assert!(m.insert(3, H2StreamCtx::new(3, 1, 1)).is_none());
         assert!(m.insert(1, H2StreamCtx::new(1, 1, 1)).is_none());
         let old = m.insert(3, H2StreamCtx::new(3, 2, 2)).expect("the stream it replaced");
@@ -3324,5 +3620,8 @@ mod tests {
         m.entry(3).or_insert_with(|| H2StreamCtx::new(3, 9, 9)).recv_window = 7;
         assert_eq!(m.get(&3).map(|s| (s.send_window, s.recv_window)), Some((2, 7)), "or_insert_with made a new stream");
         assert_eq!(m.keys().copied().collect::<Vec<_>>(), vec![1, 3]);
+        assert!(m.entry(5).or_try_insert_with(|| None).is_none() && !m.contains_key(&5), "a stream that could not be made is not inserted");
+        assert_eq!(m.entry(3).or_try_insert_with(|| None).map(|s| s.recv_window), Some(7), "the stream it has");
+        assert_eq!(m.entry(5).or_try_insert_with(|| Some(H2StreamCtx::new(5, 8, 8))).map(|s| s.recv_window), Some(8));
     }
 }

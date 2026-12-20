@@ -113,7 +113,9 @@ fn check_line(body: &str) -> String {
         .spawn()
         .expect("spawn");
     let _p = Proxy { child, dir: Some(dir) };
-    assert!(common::wait_listening(front), "never listened:\n{cfg}");
+    // 30 s, not 5: the 8 MiB renders below make a config that takes over 5 s to load in a
+    // debug build on a slower host (5.3 s measured, 12-12).
+    assert!(common::wait_listening_for(front, Duration::from_secs(30)), "never listened:\n{cfg}");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = [0u8; 2048];
     while Instant::now() < deadline {

@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use super::{BindConfig, LogConfig};
+use super::{BindConfig, LogConfig, TlsVersion};
 
 /// The header a ring puts in front of each message (`log_formats` in `src/log.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,12 +52,28 @@ pub enum RingServerAddr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingServer {
     pub name: String,
+    /// The line the `server` line was read on.
+    pub line: usize,
     pub addr: RingServerAddr,
-    /// `ssl`: the connection is TLS (`verify none` is the only verification supported).
+    /// `ssl`: the connection is TLS.
     pub ssl: bool,
+    /// `verify required`: the server's certificate is verified against `ca_file`; `verify none`:
+    /// no verification. A line that names neither takes the global `ssl-server-verify`
+    /// (`required` unless the global section says `none`), resolved once the whole file is read.
+    pub verify_required: bool,
+    /// The line named `verify` itself (otherwise `verify_required` is the global default).
+    pub verify_explicit: bool,
+    /// `ca-file <path>`: the PEM bundle the certificate is verified against.
+    pub ca_file: Option<String>,
     /// `log-proto octet-count`: each event is sent as `<len> <event>` (RFC 6587) instead of
     /// being terminated by a line feed.
     pub octet_count: bool,
+    /// `sni <expr>`: the name to send in the TLS handshake (`str(<name>)` is the static form).
+    pub sni: Option<String>,
+    /// `ssl-min-ver <v>`: the lowest TLS version the handshake may use.
+    pub ssl_min_ver: Option<TlsVersion>,
+    /// `ssl-max-ver <v>`: the highest TLS version the handshake may use.
+    pub ssl_max_ver: Option<TlsVersion>,
 }
 
 /// A `ring` section: an in-memory buffer of log events, readable with `show events` and
@@ -71,6 +87,8 @@ pub struct RingSection {
     pub maxlen: Option<usize>,
     /// `size`: the storage in bytes (`BUFSIZE`, 16384, by default).
     pub size: usize,
+    /// `backing-file <path>`: the fixed-size file the ring's storage is backed by.
+    pub backing_file: Option<String>,
     pub timeout_connect: Duration,
     pub timeout_server: Duration,
     pub servers: Vec<RingServer>,
@@ -81,8 +99,8 @@ pub struct RingSection {
 pub enum LogForwardBind {
     /// A TCP listener, plain or `ssl crt ...`.
     Tcp(BindConfig),
-    /// A UNIX stream listener, with its `mode`.
-    Unix { path: String, mode: Option<u32> },
+    /// A UNIX stream listener, with its `mode` and ownership.
+    Unix { path: String, mode: Option<u32>, uid: Option<u32>, gid: Option<u32> },
 }
 
 /// A `log-forward` section: it receives syslog messages and sends each to its `log` targets.
@@ -103,6 +121,8 @@ pub struct LogForwardSection {
     pub assume_ntf: bool,
     /// `option dont-parse-log`: messages are relayed without being parsed.
     pub dont_parse: bool,
+    /// `backlog <n>`: the listen backlog of the stream listeners (`listener_backlog`).
+    pub backlog: Option<u32>,
     /// `option host`.
     pub host: LogForwardHost,
 }

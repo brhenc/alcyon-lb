@@ -8,7 +8,7 @@
 
 use super::ConfigError;
 use crate::ast::{
-    BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, ListenSection, MailersSection,
+    BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, ListenSection, Located, MailersSection,
     ProxyKind,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, UseBackendRule,
 };
@@ -33,11 +33,11 @@ struct View<'a> {
 }
 
 fn tracks<'a>(
-    conn: &'a [TcpReqConnRule],
-    session: &'a [TcpReqSessionRule],
-    content: &'a [TcpReqContentRule],
-    http: &'a [HttpReqRule],
-    http_res: &'a [HttpResRule],
+    conn: &'a [Located<TcpReqConnRule>],
+    session: &'a [Located<TcpReqSessionRule>],
+    content: &'a [Located<TcpReqContentRule>],
+    http: &'a [Located<HttpReqRule>],
+    http_res: &'a [Located<HttpResRule>],
 ) -> Vec<(u8, Option<&'a str>, Option<u32>)> {
     // The line tells a rule written here from a copy of one written in a `defaults`, which
     // the `defaults` is answerable for. A `tcp-request connection` or `session` rule keeps
@@ -45,41 +45,31 @@ fn tracks<'a>(
     let mut out = Vec::new();
     for r in conn {
         match &r.action {
-            TcpReqConnAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), None)),
-            TcpReqConnAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), None)),
-            TcpReqConnAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), None)),
+            TcpReqConnAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), None)),
             _ => {}
         }
     }
     for r in session {
         match &r.action {
-            TcpReqSessionAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), None)),
-            TcpReqSessionAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), None)),
-            TcpReqSessionAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), None)),
+            TcpReqSessionAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), None)),
             _ => {}
         }
     }
     for r in content {
         match &r.action {
-            TcpReqContentAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), Some(r.line))),
-            TcpReqContentAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), Some(r.line))),
-            TcpReqContentAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), Some(r.line))),
+            TcpReqContentAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), Some(r.line.get()))),
             _ => {}
         }
     }
     for r in http {
         match &r.action {
-            HttpReqAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), Some(r.line))),
-            HttpReqAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), Some(r.line))),
-            HttpReqAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), Some(r.line))),
+            HttpReqAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), Some(r.line.get()))),
             _ => {}
         }
     }
     for r in http_res {
         match &r.action {
-            HttpResAction::TrackSc0 { table, .. } => out.push((0, table.as_deref(), Some(r.line))),
-            HttpResAction::TrackSc1 { table, .. } => out.push((1, table.as_deref(), Some(r.line))),
-            HttpResAction::TrackSc2 { table, .. } => out.push((2, table.as_deref(), Some(r.line))),
+            HttpResAction::TrackSc { slot, table, .. } => out.push((*slot, table.as_deref(), Some(r.line.get()))),
             _ => {}
         }
     }

@@ -49,6 +49,8 @@ pub(crate) struct ParsedBindAddr {
     pub addr: SocketAddr,
     pub quic: bool,
     pub unix: Option<std::path::PathBuf>,
+    /// A Linux abstract `AF_UNIX` socket (`abns@` / `abnsz@`); `None` for inet and path binds.
+    pub abstract_bind: Option<crate::ast::AbstractBind>,
     /// End of a `<port>-<end>` element: `Some(end)` listens on `addr.port()..=end`, one
     /// listener per port in increasing order (`create_listeners`, `HAProxy` `src/listener.c`);
     /// `None` for a single port or a unix path.
@@ -112,6 +114,7 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str) -> Res
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
                 quic: false,
                 unix: None,
+                abstract_bind: None,
                 port_end: None,
             });
         }
@@ -147,6 +150,16 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str) -> Res
             token.col,
             "address prefix 'unix@@' is not implemented".to_string(),
         ));
+    }
+
+    // `abns@<name>` / `abnsz@<name>`: a Linux abstract `AF_UNIX` socket. `abns@` binds the
+    // name NUL-padded to the whole `sun_path` (`addrlen = sizeof(sockaddr_un)`), `abnsz@` the
+    // exact-length form (`addrlen = 2 + len`); no file, nothing to unlink or chmod.
+    if let Some(name) = s.strip_prefix("abns@") {
+        return Ok(abstract_bind(name, true, s0, token)?);
+    }
+    if let Some(name) = s.strip_prefix("abnsz@") {
+        return Ok(abstract_bind(name, false, s0, token)?);
     }
 
     if let Some(path) = s.strip_prefix("unix@").or_else(|| s.starts_with('/').then_some(s)) {
@@ -191,11 +204,45 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str) -> Res
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             quic: false,
             unix: Some(std::path::PathBuf::from(path)),
+            abstract_bind: None,
             port_end: None,
         });
     }
 
     parse_bind_inet(s0, token, is_quic_proto)
+}
+
+/// One `abns@`/`abnsz@` element: the name is the whole abstract socket name, no NUL byte,
+/// at most `sizeof(sun_path) - 1` bytes (`str2sa_range` in `HAProxy` `src/tools.c`).
+fn abstract_bind(name: &str, padded: bool, s0: &str, token: &Token) -> Result<ParsedBindAddr, ConfigError> {
+    if name.is_empty() {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("'bind' : empty abstract socket name in '{s0}'"),
+        ));
+    }
+    if name.as_bytes().contains(&0) {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("'bind' : invalid NUL byte in abstract socket name '{s0}'"),
+        ));
+    }
+    if name.len() > 107 {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("'bind' : abstract socket name '{s0}' too long (max 107)"),
+        ));
+    }
+    Ok(ParsedBindAddr {
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        quic: false,
+        unix: None,
+        abstract_bind: Some(crate::ast::AbstractBind { name: name.into(), padded }),
+        port_end: None,
+    })
 }
 
 /// The inet part of one `bind` element: the `quic+`/`quic4@`/`quic6@` prefixes, the
@@ -244,7 +291,7 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
 
     let unsupported_prefixes = [
         "dgram+", "quic4+", "quic6+", "backend@", "ring@",
-        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@",
+        "fd@", "unix@", "uxdg@", "uxst@",
         "mptcp4@", "mptcp6@", "mptcp@", "sockpair@", "rhttp@",
     ];
     for prefix in unsupported_prefixes {
@@ -289,7 +336,7 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
             };
             let ip = parse_ip(ip_str, token.line, token.col)?;
             family_ok(ip, &format!("[{ip_str}]"))?;
-            return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, port_end });
+            return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, abstract_bind: None, port_end });
         }
     }
 
@@ -299,13 +346,14 @@ fn parse_bind_inet(s0: &str, token: &Token, is_quic_proto: bool) -> Result<Parse
         let (port, port_end) = bind_port_part(port_part, s0, token.line, token.col + colon_pos + 1)?;
         let ip = parse_ip(host_part, token.line, token.col)?;
         family_ok(ip, host_part)?;
-        return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, port_end });
+        return Ok(ParsedBindAddr { addr: SocketAddr::new(ip, port), quic, unix: None, abstract_bind: None, port_end });
     }
     if s.is_empty() {
         Ok(ParsedBindAddr {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             quic,
             unix: None,
+            abstract_bind: None,
             port_end: None,
         })
     } else {
@@ -370,7 +418,7 @@ fn range_port(part: &str, elem: &str, line: usize, col: usize) -> Result<u32, Co
 }
 
 pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool), ConfigError> {
-    parse_addr(token, default_port, false, false).map(|(a, q, _, _, _, _)| (a, q))
+    parse_addr(token, default_port, false, false, false).map(|(a, q, _, _, _, _, _)| (a, q))
 }
 
 /// A `server` line's address: as [`parse_socket_addr`], and a host that is not an IP
@@ -380,15 +428,39 @@ pub(crate) fn parse_socket_addr(token: &Token, default_port: Option<u16>) -> Res
 /// `-` is a port offset (`PA_O_PORT_OFS`): the address is stored with port 0 and the
 /// offset is returned fourth; at connect time the proxy adds it to the port the client
 /// connected to (`SRV_F_MAPPORTS`).
-pub(crate) fn parse_server_addr(token: &Token, default_port: Option<u16>) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
-    parse_addr(token, default_port, true, true)
+pub(crate) fn parse_server_addr(
+    token: &Token,
+    default_port: Option<u16>,
+    dynamic: bool,
+) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool, Option<Box<str>>), ConfigError> {
+    parse_addr(token, default_port, true, true, dynamic)
 }
 
 /// The address of a `socks4 <addr>:<port>` keyword: as [`parse_server_addr`], but
 /// `str2sa_range` without `PA_O_PORT_OFS` (`srv_parse_socks4`), so a port offset is
-/// refused with `port offset not permitted here`.
-pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool, Option<String>), ConfigError> {
-    parse_addr(token, None, true, false).map(|(a, q, n, _, _, _)| (a, q, n))
+/// refused with `port offset not permitted here`. A host name is resolved at once
+/// (`PA_O_RESOLVE`), limited to the family a `tcp4@`/`tcp6@`/`ipv4@`/`ipv6@` prefix forces;
+/// a datagram prefix is refused (`PA_O_STREAM`).
+pub(crate) fn parse_socks4_addr(token: &Token) -> Result<(SocketAddr, bool), ConfigError> {
+    let (addr, is_quic, name, _, family, is_udp, _) = parse_addr(token, None, true, false, false)?;
+    if is_udp {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("stream-type address not acceptable in '{}'", token.text),
+        ));
+    }
+    let Some(name) = name else {
+        return Ok((addr, is_quic));
+    };
+    let Some(ip) = libc_resolve_family(&name, family) else {
+        return Err(ConfigError::new(
+            token.line,
+            token.col,
+            format!("invalid address: '{name}' in '{}'", token.text),
+        ));
+    };
+    Ok((SocketAddr::new(ip, addr.port()), is_quic))
 }
 
 /// The address (and optionally the port, or a port range on a `server` line) of a `source
@@ -474,6 +546,49 @@ fn parse_port_value(token: &Token, port_str: &str, full: &str) -> Result<u16, Co
     }
 }
 
+/// The family's zero address: `0.0.0.0` for IPv4, `::` for IPv6.
+fn family_zero(family: u8) -> IpAddr {
+    match family {
+        4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        _ => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    }
+}
+
+/// On the dynamic `add server` path, enforce the address family chosen by the `tcp4@`/
+/// `tcp6@`/`ipv4@`/`ipv6@` prefix, as HAProxy's `str2sa_range` does. When the prefix names a
+/// family and the address is not a literal of that family (a name, or a literal of the other
+/// family), HAProxy does not resolve it (there are no `resolvers` on this path): the text is
+/// kept as the server's FQDN and the address becomes the family's zero (`0.0.0.0` for `tcp4@`,
+/// `::` for `tcp6@`). The configuration `server` lines resolve their names at start and already
+/// follow the family, so they pass `dynamic = false` and are unchanged.
+fn enforce_dynamic_family(
+    dynamic: bool,
+    ip: IpAddr,
+    name: &mut Option<String>,
+    family: Option<u8>,
+) -> IpAddr {
+    if !dynamic {
+        return ip;
+    }
+    let Some(f) = family else {
+        return ip;
+    };
+    // A name (`host_ip` returned the zero placeholder and set `name`): keep the name as the
+    // FQDN and use the family's zero address.
+    if name.is_some() {
+        return family_zero(f);
+    }
+    // A literal: keep it when it matches the family, otherwise the family's zero address and
+    // the literal's text as the FQDN.
+    match (f, ip) {
+        (4, IpAddr::V4(_)) | (6, IpAddr::V6(_)) => ip,
+        _ => {
+            *name = Some(ip.to_string());
+            family_zero(f)
+        }
+    }
+}
+
 /// `localhost` is a name like any other on a server line (libc gives `::1` first on most
 /// hosts, A.t1f); elsewhere it is still `127.0.0.1`.
 fn host_ip(s: &str, allow_name: bool, name: &mut Option<String>, line: usize, col: usize) -> Result<IpAddr, ConfigError> {
@@ -541,7 +656,8 @@ fn parse_addr(
     default_port: Option<u16>,
     allow_name: bool,
     allow_offset: bool,
-) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool), ConfigError> {
+    dynamic: bool,
+) -> Result<(SocketAddr, bool, Option<String>, i32, Option<u8>, bool, Option<Box<str>>), ConfigError> {
     let mut name = None;
     let expanded = expand_vars(token.text.as_str());
 
@@ -614,7 +730,7 @@ fn parse_addr(
 
     let unsupported_prefixes = [
         "dgram+", "quic4+", "quic6+", "backend@", "ring@",
-        "fd@", "unix@", "uxdg@", "uxst@", "abns@", "abnsz@",
+        "fd@", "uxdg@", "uxst@", "abns@", "abnsz@",
         "mptcp4@", "mptcp6@", "mptcp@",
         "sockpair@", "rhttp@",
     ];
@@ -628,11 +744,52 @@ fn parse_addr(
         }
     }
 
-    if !is_inet_quic && s.starts_with('/') {
-        return Err(ConfigError::new(
-            token.line,
-            token.col,
-            "address prefix 'unix@' is not implemented".to_string(),
+    // `unix@<path>` and a bare `/<path>` are `AF_UNIX` stream sockets (`str2sa_range`,
+    // `src/tools.c`). The path is everything after the prefix; no port is taken from it.
+    let unix = if let Some(path) = s.strip_prefix("unix@") {
+        Some(path.to_string())
+    } else if !is_inet_quic && s.starts_with('/') {
+        Some(s.to_string())
+    } else {
+        None
+    };
+    if let Some(path) = unix {
+        if is_quic {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("'server' : unsupported stream protocol for datagram family 1 address '{s}'"),
+            ));
+        }
+        if path.is_empty() {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("'server' : empty unix socket path in '{s}'"),
+            ));
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("'server' : invalid NUL byte in socket path '{s}'"),
+            ));
+        }
+        if path.len() > UNIX_BIND_MAX_PATH {
+            return Err(ConfigError::new(
+                token.line,
+                token.col,
+                format!("'server' : socket path '{s}' too long (max {UNIX_BIND_MAX_PATH})"),
+            ));
+        }
+        return Ok((
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            is_quic,
+            None,
+            0,
+            None,
+            is_udp,
+            Some(path.into_boxed_str()),
         ));
     }
 
@@ -673,7 +830,8 @@ fn parse_addr(
                 ));
             };
             let ip = parse_ip(ip_str, token.line, token.col)?;
-            return Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp));
+            let ip = enforce_dynamic_family(dynamic, ip, &mut name, family);
+            return Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp, None));
         }
     }
 
@@ -704,13 +862,16 @@ fn parse_addr(
             )
         };
         let ip = host_ip(host_part, allow_name, &mut name, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp))
+        let ip = enforce_dynamic_family(dynamic, ip, &mut name, family);
+        Ok((SocketAddr::new(ip, port), is_quic, name, ofst, family, is_udp, None))
     } else if let Some(port) = default_port {
         let ip = host_ip(s, allow_name, &mut name, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, port), is_quic, name, 0, family, is_udp))
+        let ip = enforce_dynamic_family(dynamic, ip, &mut name, family);
+        Ok((SocketAddr::new(ip, port), is_quic, name, 0, family, is_udp, None))
     } else if s.is_empty() {
         let ip = parse_ip(s, token.line, token.col)?;
-        Ok((SocketAddr::new(ip, 0), is_quic, name, 0, family, is_udp))
+        let ip = enforce_dynamic_family(dynamic, ip, &mut name, family);
+        Ok((SocketAddr::new(ip, 0), is_quic, name, 0, family, is_udp, None))
     } else {
         Err(ConfigError::new(
             token.line,
@@ -747,7 +908,7 @@ pub(crate) fn parse_check_addr_kw(token: &Token) -> Result<(IpAddr, u16), Config
     let mut s = expanded.as_str();
     // What the prefix forced: datagram (refused below) and the address family an
     // `ipv4@`/`ipv6@` forces (0 when none). `HAProxy`'s `str2sa_range` reads more
-    // prefixes than this, but these are all a check address needs: a unix or abstract
+    // prefixes than this, but these are all a check address needs: a unix or abstract_bind
     // socket (Alcyon cannot run a check against one), a file descriptor and a datagram
     // (never acceptable here), and the family a prefix forces.
     let mut dgram = false;

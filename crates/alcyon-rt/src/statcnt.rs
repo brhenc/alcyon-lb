@@ -582,6 +582,10 @@ impl LiCounters {
 pub struct LiRow {
     /// The listener's luid (the `sid` column, and the `show stat` id filter).
     pub luid: u32,
+    /// The listener's `guid-prefix` GUID (`<prefix>-<n>`), or `None` when the `bind` line
+    /// carries no `guid-prefix`. Built once at parse time; the stats file preload keys
+    /// its listener lines by it.
+    pub guid: Option<Box<str>>,
     pub name: String,
     pub addr: String,
     pub proto: String,

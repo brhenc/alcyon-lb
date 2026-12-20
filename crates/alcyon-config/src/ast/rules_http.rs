@@ -75,15 +75,9 @@ impl HeadersBinOp {
 /// Modern HTTP-request action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpReqAction {
-    TrackSc0 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc1 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc2 {
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc {
+        slot: u8,
         expr: String,
         table: Option<String>,
     },
@@ -240,6 +234,14 @@ pub enum HttpReqAction {
     UnsetVar {
         var_name: String,
     },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`: load the two-column map file and set one
+    /// variable per entry, in `<scope>`, with the value converted as `str` (default), `int`
+    /// or `bool`.
+    SetVarsFromMap {
+        scope: String,
+        file: String,
+        type_: String,
+    },
     NormalizeUri {
         normalizer: String,
         full: bool,
@@ -292,6 +294,7 @@ pub enum HttpReqAction {
     WaitForBody {
         time_ms: Option<u32>,
         at_least: u32,
+        no_fail: bool,
     },
     /// `pause <time|expr>`: the rules after this one wait `time_ms` (or, with `expr`, the
     /// milliseconds it gives; none when it has no value or is not above 0).
@@ -364,8 +367,6 @@ pub enum RetriesValue {
 pub struct HttpReqRule {
     pub action: HttpReqAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 
 /// Modern HTTP-response action.
@@ -383,7 +384,7 @@ pub enum HttpResAction {
     /// `http-response wait-for-body time <t> [at-least <bytes>]`: the rules after this one
     /// run once the response body is complete, or `at_least` bytes of it are here, or the
     /// buffer is full; after `time_ms` the client gets a 504.
-    WaitForBody { time_ms: u32, at_least: u32 },
+    WaitForBody { time_ms: u32, at_least: u32, no_fail: bool },
     /// `pause <time|expr>`, as for `http-request`.
     Pause { time_ms: u32, expr: Option<String> },
     /// `http-response redirect location <fmt> [code <c>] [set-cookie <c>|clear-cookie <n>]
@@ -431,6 +432,12 @@ pub enum HttpResAction {
     SetTos { expr: String },
     /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
     SetMark { expr: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap {
+        scope: String,
+        file: String,
+        type_: String,
+    },
     /// `http-response set-timeout <timeout-type> <delay>`: as [`HttpReqAction::SetTimeout`],
     /// once the response head is in; a `server` one then governs reading the rest of the body.
     SetTimeout {
@@ -439,15 +446,9 @@ pub enum HttpResAction {
     },
     /// `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`, as the [`HttpReqAction`]
     /// variants of the same name, run when the response arrives.
-    TrackSc0 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc1 {
-        expr: String,
-        table: Option<String>,
-    },
-    TrackSc2 {
+    /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
+    TrackSc {
+        slot: u8,
         expr: String,
         table: Option<String>,
     },
@@ -529,8 +530,6 @@ pub enum RedirectCookie {
 pub struct HttpResRule {
     pub action: HttpResAction,
     pub cond: Option<AclCondition>,
-    /// The configuration line the rule was written on, for `last_rule_line`.
-    pub line: u32,
 }
 
 /// Modern HTTP-after-response action.

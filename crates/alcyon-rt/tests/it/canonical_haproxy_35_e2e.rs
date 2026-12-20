@@ -317,7 +317,7 @@ fn test_canonical_haproxy_35_config_parse() {
     // Verify `fe_main` L4 & L7 rules
     assert!(matches!(
         fe.tcp_req_conn_rules[0].action,
-        TcpReqConnAction::TrackSc0 { .. }
+        TcpReqConnAction::TrackSc { slot: 0, .. }
     ));
     assert!(matches!(
         fe.tcp_req_conn_rules[1].action,
@@ -325,7 +325,7 @@ fn test_canonical_haproxy_35_config_parse() {
     ));
     assert!(matches!(
         fe.http_req_rules[0].action,
-        HttpReqAction::TrackSc0 { .. }
+        HttpReqAction::TrackSc { slot: 0, .. }
     ));
     assert!(matches!(
         fe.http_req_rules[1].action,

@@ -158,7 +158,7 @@ impl QuicServerConfig {
 /// The TLS state of a session.
 enum State {
     /// Waiting for more of the client's flight.
-    Hs(rq::NeedsInput),
+    Hs(rq::NeedsInput<ServerSide>),
     /// The handshake is complete.
     Done(Connection<ServerSide, rq::Quic>),
     /// The handshake failed; the connection is being closed.
@@ -607,6 +607,14 @@ impl ResetKey {
     fn tag(&self, data: &[u8]) -> OkmBlock {
         self.0.on_active().expand_block(&[data])
     }
+
+    /// Derives a 16-byte stateless reset token for `cid` (RFC 9000 §10.3.2).
+    pub(crate) fn reset_token(&self, cid: &[u8]) -> [u8; 16] {
+        let tag = self.tag(cid);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&tag.as_ref()[..16]);
+        out
+    }
 }
 
 impl qc::HmacKey for ResetKey {
@@ -643,6 +651,17 @@ impl TokenKey {
     /// The provider has no random bytes.
     pub fn new() -> Result<Self, String> {
         Keyed::new(|hkdf, secret| hkdf.extract_from_secret(None, secret)).map(Self)
+    }
+
+    /// Derives a one-shot AES-256-GCM packet key for sealing/opening an address validation token.
+    pub(crate) fn packet_key(&self, salt: &[u8]) -> Box<dyn rq::PacketKey> {
+        let mut key = [0u8; 32];
+        let _ = self.0.on_active().expand_slice(&[salt], &mut key);
+        let suite = provider::quic_token_suite(provider::active());
+        let alg = Suite::try_from(suite).unwrap_or_else(|_| unreachable_suite()).quic;
+        let packet = alg.packet_key(AeadKey::from(key), Iv::from([0u8; 12]));
+        key.zeroize();
+        packet
     }
 }
 

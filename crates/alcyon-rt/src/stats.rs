@@ -437,6 +437,21 @@ pub fn description() -> Option<String> {
 
 pub static NBTHREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
+/// `global maxsslconn <n>`: the cap on concurrent TLS connections (front + back), 0 = unlimited.
+/// Set once at startup from the config; read on the TLS connection path.
+pub static MAX_SSL_CONNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the `maxsslconn` cap (`0` = unlimited). Called once at startup.
+pub fn set_max_ssl_conns(n: u32) {
+    MAX_SSL_CONNS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `maxsslconn` cap (`0` = unlimited).
+#[must_use]
+pub fn max_ssl_conns() -> u32 {
+    MAX_SSL_CONNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// T320: TLS connections open now, client and server side (`CurrSslConns`).
 pub static SSL_CURR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// T320: TLS connections set up since start, client and server side (`CumSslConns`).
@@ -448,13 +463,15 @@ pub static SSL_RATE: std::sync::Mutex<crate::engine::RateCtr> = std::sync::Mutex
 
 /// T320: a connection was accepted on an `ssl` bind: counts it in the rate, raising the
 /// maximum (`listener_accept`).
-pub fn ssl_conn_accepted() {
+pub fn ssl_conn_accepted(calculate_max: bool) {
     let rate = {
         let r = SSL_RATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         r.tick();
         r.rate()
     };
-    SSL_MAX.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
+    if calculate_max {
+        SSL_MAX.fetch_max(u32::try_from(rate).unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// T320: one TLS connection, client or server side, in `CurrSslConns` from the moment its TLS
@@ -470,6 +487,28 @@ impl SslConnCount {
         SSL_CURR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SSL_CUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(())
+    }
+
+    /// `HAProxy`'s `increment_sslconn`: the cap is checked with a CAS on the live count, so
+    /// at the limit the connection is rejected without bumping `CurrSslConns` or
+    /// `CumSslConns`. `None` means rejected.
+    pub fn try_new() -> Option<Self> {
+        let max = MAX_SSL_CONNS.load(std::sync::atomic::Ordering::Relaxed);
+        if max == 0 {
+            return Some(Self::new());
+        }
+        let max = u64::from(max);
+        match SSL_CURR.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |curr| (curr < max).then_some(curr + 1),
+        ) {
+            Ok(_) => {
+                SSL_CUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(Self(()))
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -763,7 +802,7 @@ fn fill_info_pairs(
     p.put("CurrConns", format_args!("{}", active_conns));
     p.put("CumConns", format_args!("{}", cum_conns));
     p.put("CumReq", format_args!("{}", cum_reqs));
-    p.put("MaxSslConns", format_args!("{}", "0"));
+    p.put("MaxSslConns", format_args!("{}", max_ssl_conns()));
     p.put("CurrSslConns", format_args!("{}", SSL_CURR.load(std::sync::atomic::Ordering::Relaxed)));
     p.put("CumSslConns", format_args!("{}", SSL_CUM.load(std::sync::atomic::Ordering::Relaxed)));
     p.put("Maxpipes", format_args!("{}", "0"));
@@ -828,6 +867,7 @@ fn fill_info_pairs(
     p.put("PatternsFreed", format_args!("{}", "0"));
     p.put("NbThreadGroups", format_args!("{}", "1"));
     p.put("Worker_id", format_args!("{}", worker_id()));
+    p.put("FipsMode", format_args!("{}", "0"));
 }
 
 /// Generates the full `show stat` CSV text for all configured proxies and servers.
@@ -940,7 +980,7 @@ pub(crate) fn write_frontend_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     let rate: u64 = proxy.stats.iter().map(|s| s.fe_sess_rate.rate()).sum();
     let rate_max = n.rate_max;
     r.set("rate", rate);
-    r.set("rate_lim", 0);
+    r.set("rate_lim", proxy.rate_limit_sessions);
     r.set("rate_max", rate_max);
     r.set("conn_rate", proxy.stats.iter().map(|s| s.fe_conn_rate.rate()).sum::<u64>());
     r.set("conn_rate_max", u64::from(c.conn_rate_max.load(std::sync::atomic::Ordering::Relaxed)));
@@ -1009,6 +1049,7 @@ pub(crate) fn write_listener_row(out: &mut String, fmt: StatFormat, proxy: &Prox
     r.set("wrew", 0);
     r.set("eint", li.internal_errors.load(rel));
     r.set("proto", &l.proto);
+    r.set("rate_lim", proxy.rate_limit_sessions);
     let http = proxy.mode == alcyon_config::Mode::Http;
     r.default_untracked('L', http, "");
     r.emit(out, fmt, desc);
@@ -1091,6 +1132,7 @@ pub(crate) fn write_server_row(
             ServerStatus::Down => Word(None, "DOWN", ""),
             ServerStatus::Drain if has_agent => Word(None, "DRAIN (agent)", ""),
             ServerStatus::Drain => Word(None, "DRAIN", ""),
+            ServerStatus::Nolb => Word(None, "NOLB", ""),
             // The maintenance of a tracker's target says where it comes from.
             ServerStatus::Maint if crate::track::inherited(proxy, s_idx) => Word(None, "", crate::track::tracked_label(proxy, s_idx)),
             ServerStatus::Maint => Word(None, "MAINT", ""),
@@ -1129,7 +1171,10 @@ pub(crate) fn write_server_row(
     r.set("qcur", 0);
     r.set("qmax", 0);
     r.set("scur", scur);
-    r.set("smax", c.smax.load(std::sync::atomic::Ordering::Relaxed).max(scur));
+    r.set("smax", {
+        let m = c.smax.load(std::sync::atomic::Ordering::Relaxed);
+        if proxy.calculate_max_counters { m.max(scur) } else { m }
+    });
     r.set("slim", slim);
     r.set("stot", n.stot);
     // `http-response deny` counts in the hot row, `tcp-response reject` in the transaction counters.
@@ -1182,6 +1227,11 @@ pub(crate) fn write_server_row(
         r.set("agent_rise", 1);
         r.set("agent_fall", 1);
         r.set("agent_health", a.health);
+    }
+    if let Some(c) = &check_state {
+        r.set("check_rise", c.rise);
+        r.set("check_fall", c.fall);
+        r.set("check_health", c.health);
     }
     // No address: the column is empty, as `HAProxy`'s for `AF_UNSPEC`.
     // The stats page gives the address only under `stats show-legends` (`STAT_F_SHLGNDS`);
@@ -1236,7 +1286,10 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     r.set("qcur", proxy.stats[0].queue_cur.load(Relaxed));
     r.set("qmax", proxy.stats[0].queue_max.load(Relaxed));
     r.set("scur", scur);
-    r.set("smax", c.smax.load(Relaxed).max(scur));
+    r.set("smax", {
+        let m = c.smax.load(Relaxed);
+        if proxy.calculate_max_counters { m.max(scur) } else { m }
+    });
     // The backend's `fullconn`; a proxy that is not a dynamic backend (a listen) keeps its
     // static `maxconn`.
     r.set("slim", if proxy.srv_set().fullconn() > 0 { proxy.srv_set().fullconn() } else { proxy.maxconn.get() });
@@ -1619,8 +1672,9 @@ mod tests {
         let proxy = Proxy {
             id: 0,
             ids: Box::new(crate::engine::ProxyIdInfo { iid: 2, ..Default::default() }),
-            srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None, 0),
+            srv: crate::srv_set::ServerArrays::build(&[alcyon_config::Server { addr, id: "srv1".into(), ..Default::default() }], &Default::default(), None, 0, None, false),
             log_target_idx: Vec::new(),
+            calculate_max_counters: true,
             log_health_checks: false,
             name: "test_proxy".into(),
             has_frontend: true,
@@ -1635,6 +1689,8 @@ mod tests {
             maxconn: 1000.into(),
             dispatch: None,
             cookie: None,
+            dynamic_cookie_key: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            dynamic_cookie_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cliexp: Vec::new(),
             srvexp: Vec::new(),
             next_server_idx: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1644,6 +1700,7 @@ mod tests {
             desc: None,
             balance: alcyon_config::BalanceAlgorithm::RoundRobin,
             balance_set: true,
+            allbackups: false,
             default_backend: None,
             use_backends: Vec::new(),
             use_servers: Vec::new(),
@@ -1667,7 +1724,10 @@ mod tests {
             http_reuse: alcyon_config::HttpReuse::default(),
             prefer_last_server: false,
             max_ka_queue: 0,
+            rate_limit_sessions: 0,
             abortonclose: true,
+            nolinger: false,
+            idle_close_on_response: false,
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),
             h1_lower: false,
@@ -1705,7 +1765,12 @@ mod tests {
             req_capture_slots: std::sync::Arc::new([]),
             res_capture_slots: std::sync::Arc::new([]),
             log_count: std::sync::Arc::default(),
+            use_proxy_header: false,
         };
+
+        // A NOLB server with no active check renders `NOLB` from the raw status (the check
+        // normally carries it, but the raw-status fallback must agree).
+        proxy.srv_set().at(0).expect("srv1").store_status(ServerStatus::Nolb as u8);
 
         let csv = format_show_stat(&crate::table::Table::new(vec![proxy]), &[], 9999);
         let lines: Vec<&str> = csv.lines().collect();
@@ -1724,6 +1789,11 @@ mod tests {
                 "line {i} has {comma_count} commas (< 51): {line}"
             );
         }
+
+        assert!(
+            lines.iter().any(|l| l.contains("NOLB")),
+            "expected a server row showing NOLB: {lines:?}"
+        );
     }
 
     fn host_name_for_test() -> String {

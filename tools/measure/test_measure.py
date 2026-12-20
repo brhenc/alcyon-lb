@@ -290,7 +290,7 @@ while True:
                     except OSError:
                         pass
 
-    def run_insreq(self, out, bench, cpus=None):
+    def run_insreq(self, out, bench, cpus=None, slot="test"):
         """insreq.sh with small N and rounds, bounded at 30 s; the fake stand-in proxy is
         its proxy binary. A hang is a failure: that is the T639 defect."""
         here = os.path.dirname(os.path.abspath(__file__))
@@ -299,12 +299,15 @@ while True:
             f.write(self.FAKE_PROXY)
         os.chmod(fake, 0o755)
         self.fakes.append(fake)
-        env = {k: v for k, v in os.environ.items() if k not in ("MEASURE_BENCH", "ALCYON_MEASURE_CPUS")}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MEASURE_BENCH", "ALCYON_MEASURE_CPUS", "ALCYON_MEASURE_SLOT")}
         env["MEASURE_BENCH"] = bench
         # Three CPUs (proxy, client, backend) even on a host with fewer: a short list leaves
         # `taskset -c ""` to fail, and the test would pass on that failure, not on the fix.
         n = os.cpu_count() or 1
         env["ALCYON_MEASURE_CPUS"] = cpus or ",".join(str(i % n) for i in range(3))
+        if slot is not None:
+            env["ALCYON_MEASURE_SLOT"] = slot
         p = subprocess.Popen([os.path.join(here, "insreq.sh"), "t", fake,
                               os.path.join(here, "scenarios", "keepalive.body"), "ab1", "1", "1", out],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -317,6 +320,16 @@ while True:
             p.stdout.close(); p.stderr.close()
             self.fail(f"insreq.sh hung with MEASURE_BENCH={bench} (T639: expected a fail-fast error)")
         return p.returncode, stdout + stderr
+
+    def test_without_a_slot_it_refuses_before_measuring(self):
+        # E2 (12-13): counts taken beside a gate or a second measurement are noise. insreq.sh
+        # runs only under tools/measure/slot.sh (which exports ALCYON_MEASURE_SLOT), the gate's
+        # insreq-quick (slot B) or the local-model harness's cpu-coop slots.
+        with tempfile.TemporaryDirectory() as out:
+            rc, output = self.run_insreq(out, "/nonexistent/measure-bench", slot=None)
+        self.assertEqual(rc, 4, output)
+        self.assertIn("slot.sh", output)
+        self.assertNotIn("measure-bench not found", output)
 
     def test_missing_measure_bench_fails_fast_with_the_path(self):
         # The caller named the binary (MEASURE_BENCH), so the script must not build it; it
@@ -476,6 +489,14 @@ class TestInsreqGateRef(unittest.TestCase):
         self.assertEqual(default_budget({"ALCYON_INSREQ_BUDGET": "0.1"}), 0.1)
         with self.assertRaises(SystemExit):
             default_budget({"ALCYON_INSREQ_BUDGET": "a lot"})
+
+    def test_insreq_quick_runs_insreq_sh_marked_as_slot_b(self):
+        """E2 (12-13): insreq.sh refuses without ALCYON_MEASURE_SLOT; the gate's insreq-quick
+        holds slot B's lock itself, so it says so."""
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from insreq_gate import insreq_env
+        e = insreq_env({"PATH": "/bin", "ALCYON_SLOT_B_CPUS": "9,10,11"})
+        self.assertEqual((e["ALCYON_MEASURE_SLOT"], e["ALCYON_MEASURE_CPUS"], e["PATH"]), ("B", "9,10,11", "/bin"))
 
     def test_slot_b_cpus_come_from_the_environment_on_a_smaller_host(self):
         # 11-29: beatrice has CPUs 0-11, slot B's 12-14 do not exist there; the queue host sets

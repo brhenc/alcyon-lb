@@ -2309,6 +2309,10 @@ pub struct HttpTxn {
     pub wait_client_gone: bool,
     /// A retry on the server's answer (`retry-on <status>`): the request as it was sent.
     pub l7: L7Retry,
+    /// `option http-use-proxy-header` (`TX_USE_PX_CONN`): the request's target is not
+    /// origin-form (an absolute URI, or `CONNECT x:443`), so it is treated as a
+    /// forward-proxy request. Set once per request, from the start line.
+    pub use_px_conn: bool,
 }
 
 /// `HttpTxn::req_htx`/`rsp_htx` until their head has been measured (an HTTP/2 client's
@@ -2457,6 +2461,7 @@ impl HttpTxn {
             rsp_dechunk: None,
             wait_client_gone: false,
             l7: L7Retry::Off,
+            use_px_conn: false,
         }
     }
 

@@ -1,0 +1,21 @@
+global
+    nbthread 1
+defaults
+    mode http
+    timeout client 10s
+    timeout server 10s
+    timeout connect 5s
+frontend fe
+    bind 127.0.0.1:@FE@
+    http-request track-sc0 src table st_src
+    http-request track-sc1 path table st_path
+    http-request track-sc2 req.hdr(host) table st_host
+    default_backend be
+backend be
+    server s1 127.0.0.1:@BE@
+backend st_src
+    stick-table type ip size 1k expire 60s store http_req_cnt,http_req_rate(10s),bytes_in_cnt,bytes_out_cnt
+backend st_path
+    stick-table type string len 64 size 1k expire 60s store http_req_cnt,http_req_rate(10s),bytes_in_cnt,bytes_out_cnt
+backend st_host
+    stick-table type string len 64 size 1k expire 60s store http_req_cnt,http_req_rate(10s),bytes_in_cnt,bytes_out_cnt

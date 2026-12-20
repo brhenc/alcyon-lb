@@ -54,12 +54,12 @@ fn cur_sess(p: &Proxy, i: usize) -> u32 {
     p.srv_set().at(i).map_or(0, |s| s.actconn())
 }
 
-/// The usable active servers, and the first usable backup (`lbprm.fbck`: Alcyon has no
-/// `option allbackups`, so the first one is the one that takes traffic).
+/// The usable active servers, and the first usable backup (`lbprm.fbck`, `recount_servers`:
+/// the one that takes the traffic alone; none with `option allbackups`, where they all do).
 fn recount(p: &Proxy) -> (usize, Option<usize>) {
     let n = p.srv_set().len();
     let act = (0..n).filter(|&i| !is_backup(p, i) && usable(p, i)).count();
-    let fbck = (0..n).find(|&i| is_backup(p, i) && usable(p, i));
+    let fbck = if p.allbackups { None } else { (0..n).find(|&i| is_backup(p, i) && usable(p, i)) };
     (act, fbck)
 }
 
@@ -76,6 +76,9 @@ impl<'a> ProxiesView<'a> {
 pub fn usable_servers(p: &Proxy) -> i64 {
     match recount(p) {
         (0, Some(_)) => 1,
+        // No usable active server and no `fbck`: the usable backups (`srv_bck`), 0 without any.
+        (0, None) => i64::try_from((0..p.srv_set().len()).filter(|&i| is_backup(p, i) && usable(p, i)).count())
+            .unwrap_or(i64::MAX),
         (act, _) => i64::try_from(act).unwrap_or(i64::MAX),
     }
 }
@@ -87,7 +90,8 @@ pub fn total_weight(p: &Proxy) -> u32 {
     let weight = |i: usize| p.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1);
     match recount(p) {
         (0, Some(b)) => weight(b),
-        (0, None) => 0,
+        // `tot_wbck`: all the usable backups, 0 when there is none (`update_backend_weight`).
+        (0, None) => (0..p.srv_set().len()).filter(|&i| is_backup(p, i) && usable(p, i)).map(weight).sum(),
         _ => (0..p.srv_set().len()).filter(|&i| !is_backup(p, i) && usable(p, i)).map(weight).sum(),
     }
 }
@@ -144,7 +148,7 @@ impl ProxyState for ProxiesView<'_> {
         let (act, fbck) = recount(p);
         let mut free = 0i64;
         for i in 0..p.srv_set().len() {
-            if !usable(p, i) || (is_backup(p, i) && (act > 0 || fbck != Some(i))) {
+            if !usable(p, i) || (is_backup(p, i) && (act > 0 || (fbck != Some(i) && !p.allbackups))) {
                 continue;
             }
             match p.srv_set().at(i).and_then(|s| s.maxconn()) {
@@ -249,22 +253,48 @@ fn to_i64(v: u64) -> i64 {
 #[derive(Debug)]
 pub struct StickView<'a> {
     proxies: &'a crate::table::Table,
-    tracked: std::cell::RefCell<[Option<(usize, StickKey)>; 3]>,
+    /// `None` when nothing is tracked on the stream itself (the usual case): no `RefCell`, no
+    /// clone, no zero-fill. `track` initializes it on the first write; reads fall back to the
+    /// live owner connection's slots (`proxy::with_owner_sc`, E3-2).
+    tracked: std::cell::OnceCell<std::cell::RefCell<crate::proxy::TrackedScInner>>,
 }
 
 impl<'a> StickView<'a> {
     #[must_use]
-    pub fn new(proxies: &'a crate::table::Table, tracked: &[Option<(usize, StickKey)>; 3]) -> Self {
-        // Nothing tracked (the usual case): no key to clone.
-        let tracked = if tracked.iter().all(Option::is_none) { [None, None, None] } else { tracked.clone() };
-        Self { proxies, tracked: std::cell::RefCell::new(tracked) }
+    pub fn new(proxies: &'a crate::table::Table, tracked: &crate::proxy::TrackedSc) -> Self {
+        // Nothing tracked on this stream (the usual case): no key to clone.
+        let cell = std::cell::OnceCell::new();
+        if let Some(inner) = tracked.as_inner().filter(|t| !t.is_empty()) {
+            let _ = cell.set(std::cell::RefCell::new(inner.clone()));
+        }
+        Self { proxies, tracked: cell }
     }
 
     /// Slot `slot` now tracks `key` in the table of proxy `t_idx`.
     pub fn track(&self, slot: usize, t_idx: usize, key: &StickKey) {
-        if let Some(s) = self.tracked.borrow_mut().get_mut(slot) {
-            *s = Some((t_idx, key.clone()));
+        let r = self.tracked.get_or_init(|| std::cell::RefCell::new(crate::proxy::TrackedScInner::default()));
+        r.borrow_mut().set(slot, Some((t_idx, key.clone())));
+    }
+
+    /// The stream's own slots, or `None` when nothing is tracked on the stream itself.
+    #[inline]
+    fn slots(&self) -> Option<std::cell::Ref<'_, crate::proxy::TrackedScInner>> {
+        self.tracked.get().map(|r| r.borrow())
+    }
+
+    /// Run `f` with the `(table_idx, key)` tracked in `slot`: the stream's own slot first,
+    /// falling back to the connection's owner slot (E3-2).
+    #[inline]
+    fn with_slot<R>(&self, slot: usize, f: impl FnOnce(usize, &StickKey) -> Option<R>) -> Option<R> {
+        if let Some(slots) = self.slots() {
+            if let Some((t_idx, key)) = slots.get(slot) {
+                return f(*t_idx, key);
+            }
         }
+        crate::proxy::with_owner_sc(|owner| {
+            let (t_idx, key) = owner.get(slot)?;
+            f(*t_idx, key)
+        })?
     }
 }
 
@@ -320,32 +350,32 @@ fn entry_value(table: &StickTable, key: &StickKey, data: StickData) -> Option<i6
 impl StickState for StickView<'_> {
     /// `smp_fetch_sc_stkctr`.
     fn tracked(&self, slot: usize, table: Option<&str>, data: StickData) -> Option<i64> {
-        let slots = self.tracked.borrow();
-        let (t_idx, key) = slots.get(slot)?.as_ref()?;
-        let px = self.proxies.get(*t_idx)?;
-        let tracked = px.stick_table.as_ref()?;
-        let Some(name) = table else { return entry_value(tracked, key, data) };
-        // An alternate table: the same key, looked up there, unless its key type differs.
-        let alt_px = self.proxies.iter().find(|p| p.name == name)?;
-        let alt = alt_px.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        entry_value(alt, key, data)
+        self.with_slot(slot, |t_idx, key| {
+            let px = self.proxies.get(t_idx)?;
+            let tracked = px.stick_table.as_ref()?;
+            let Some(name) = table else { return entry_value(tracked, key, data) };
+            // An alternate table: the same key, looked up there, unless its key type differs.
+            let alt_px = self.proxies.iter().find(|p| p.name == name)?;
+            let alt = alt_px.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            entry_value(alt, key, data)
+        })
     }
 
     /// `smp_fetch_sc_key` and `smp_fetch_sc_tracked`.
     fn tracked_key(&self, slot: usize, table: Option<&str>) -> Option<Sample> {
-        let slots = self.tracked.borrow();
-        let (t_idx, key) = slots.get(slot)?.as_ref()?;
-        let tracked = self.proxies.get(*t_idx)?.stick_table.as_ref()?;
-        let Some(name) = table else { return Some(key_sample(key)) };
-        // An alternate table of the same key type: tracked there whether or not the entry exists.
-        let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        Some(key_sample(key))
+        self.with_slot(slot, |t_idx, key| {
+            let tracked = self.proxies.get(t_idx)?.stick_table.as_ref()?;
+            let Some(name) = table else { return Some(key_sample(key)) };
+            // An alternate table of the same key type: tracked there whether or not the entry exists.
+            let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            Some(key_sample(key))
+        })
     }
 
     /// `smp_fetch_src_stkctr`, which looks the entry up and never creates it.
@@ -372,15 +402,15 @@ impl StickState for StickView<'_> {
     /// `smp_fetch_sc_inc_gpc0` and its siblings: the tracked entry, or the one of the same
     /// key in an alternate table, which is looked up and not created.
     fn write_tracked(&self, slot: usize, table: Option<&str>, op: StickOp) -> Option<i64> {
-        let slots = self.tracked.borrow();
-        let (t_idx, key) = slots.get(slot)?.as_ref()?;
-        let tracked = self.proxies.get(*t_idx)?.stick_table.as_ref()?;
-        let Some(name) = table else { return apply_op(tracked, key, true, op) };
-        let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        apply_op(alt, key, false, op)
+        self.with_slot(slot, |t_idx, key| {
+            let tracked = self.proxies.get(t_idx)?.stick_table.as_ref()?;
+            let Some(name) = table else { return apply_op(tracked, key, true, op) };
+            let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            apply_op(alt, key, false, op)
+        })
     }
 }
 
@@ -809,30 +839,61 @@ pub fn check_expr(config: &Config, registry: &Registry, at: Where<'_>, expr: &st
     Ok(())
 }
 
+/// `HAProxy`'s `parse_logformat_string` names a failed expression with the format's closing
+/// `]` inside the brackets (`<nosuchfetch]>`); `LogFormat::check` does not, so a refusal that
+/// quotes it adds it.
+pub(crate) fn close_failed_expr(e: String) -> String {
+    e.strip_prefix("failed to parse sample expression <")
+        .and_then(|rest| rest.split_once("> :"))
+        .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
+        .unwrap_or(e)
+}
+
+/// A rule's format refusal in `HAProxy`'s words: an `http-*` rule's parser wraps it
+/// (`error detected in frontend 'f' while parsing 'http-request set-header' rule : <why>.`),
+/// a `tcp-*` rule's prints it as it is.
+fn rule_refusal(r: &alcyon_config::SampleRef, why: String) -> String {
+    if matches!(r.directive.as_str(), "tcp-request" | "tcp-response") {
+        return why;
+    }
+    let kind = match r.section {
+        SectionKind::Frontend => "frontend",
+        SectionKind::Backend => "backend",
+        SectionKind::Listen => "proxy",
+        SectionKind::Defaults => "defaults",
+    };
+    let what = r.proxy.as_deref().map_or_else(|| format!("{kind} section"), |n| format!("{kind} '{n}'"));
+    let stop = if why.ends_with('.') { "" } else { "." };
+    format!("error detected in {what} while parsing '{} {}' rule : {why}{stop}", r.directive, r.action)
+}
+
 /// [`check_expr`] over every ACL and log-format expression the parser recorded
 /// ([`Config::sample_refs`]).
 ///
 /// # Errors
 /// The first that fails, with its line.
-pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), String> {
+pub fn check_sample_refs(
+    config: &Config,
+    registry: &Registry,
+    line: &std::cell::Cell<Option<std::num::NonZeroU32>>,
+) -> Result<(), String> {
     // `set-var` in the global section: an expression that does not parse is refused at load
     // (`parsing [g.cfg:2] : unknown fetch method 'x'` on `HAProxy`), and is not stored as text.
     for v in config.global.iter().flat_map(|g| g.set_vars.iter()).filter(|v| !v.is_fmt) {
         crate::rule_exprs::check_sample_expr(&v.expr, registry).map_err(|e| format!("parsing [line {}]: {e}", v.line))?;
     }
     for r in &config.sample_refs {
-        let in_line = |e: String| format!("parsing [line {}]: {e}", r.line);
+        let in_line = |e: String| {
+            line.set(u32::try_from(r.line).ok().and_then(std::num::NonZeroU32::new));
+            e
+        };
         // The `on-success` / `on-error` formats of an `expect` rule, refused in `HAProxy`'s own
         // words (src/tcpcheck.c `parse_tcpcheck_expect`).
         if r.whole_format && matches!(r.directive.as_str(), "tcp-check" | "http-check") && r.action.as_str() == "expect" {
             if let Err(e) = crate::logfmt::LogFormat::check(&r.expr, registry) {
                 // `HAProxy`'s `parse_logformat_string` error names the sample with a stray
                 // closing bracket (`<...]>`) of its own.
-                let inner = e
-                    .strip_prefix("failed to parse sample expression <")
-                    .and_then(|rest| rest.split_once("> :"))
-                    .map(|(sample, tail)| format!("failed to parse sample expression <{sample}]> :{tail}"))
-                    .unwrap_or(e);
+                let inner = close_failed_expr(e);
                 return Err(in_line(format!(
                     "'{} expect' : '{}' invalid log-format string ({inner}).",
                     r.directive, r.expr
@@ -845,44 +906,20 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
             // alias that does not exist, or that Alcyon cannot render, is refused here and not
             // printed as text per request. (Its expressions were checked by their own refs.)
             if let Err(e) = crate::logfmt::LogFormat::check(&r.expr, registry) {
+                // The log-format parser reports a failed expression with its closing `]`
+                // (`<nosuchfetch]>`), and the rule refusal wraps it as HAProxy does.
+                let inner = close_failed_expr(e);
                 if r.directive == "tcp-check" {
                     // `parse_tcpcheck_send` reports the format's error in its own words, and
                     // the failed expression named with its closing `]` (the log-format parser
                     // passes the expression text through it).
-                    let inner = e.strip_prefix("failed to parse sample expression <").map_or_else(
-                        || e.clone(),
-                        |p| {
-                            let at = p.find('>').unwrap_or(p.len());
-                            let mut inner = String::from("failed to parse sample expression <");
-                            inner.push_str(&p[..at]);
-                            inner.push(']');
-                            inner.push_str(&p[at..]);
-                            inner
-                        },
-                    );
                     let msg = format!(
                         "'{} {}' : '{}' invalid log-format string ({}).",
                         r.directive, r.action, r.expr, inner
                     );
                     return Err(in_line(msg));
                 }
-                if e.starts_with("failed to parse sample expression") {
-                    continue;
-                }
-                let msg = match r.directive.as_str() {
-                    "tcp-request" | "tcp-response" => e,
-                    _ => {
-                        let kind = match r.section {
-                            SectionKind::Frontend => "frontend",
-                            SectionKind::Backend => "backend",
-                            SectionKind::Listen => "proxy",
-                            SectionKind::Defaults => "defaults",
-                        };
-                        let what = r.proxy.as_deref().map_or_else(|| format!("{kind} section"), |n| format!("{kind} '{n}'"));
-                        format!("error detected in {what} while parsing '{} {}' rule : {e}.", r.directive, r.action)
-                    }
-                };
-                return Err(in_line(msg));
+                return Err(in_line(rule_refusal(r, inner)));
             }
             continue;
         }
@@ -919,7 +956,10 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
             let trailing = r.expr.ends_with(',').then(|| Err("unknown converter ''".to_string()));
             trailing
                 .unwrap_or_else(|| crate::rule_exprs::check_sample_expr(&r.expr, registry))
-                .map_err(|e| in_line(format!("failed to parse sample expression <{}> : {e}", r.expr)))?;
+                // `HAProxy` names the failed expression with its closing `]` and wraps the
+                // refusal in the rule's own words (`parse_logformat_string`'s error is reported
+                // by the rule's parser).
+                .map_err(|e| in_line(rule_refusal(r, format!("failed to parse sample expression <{}]> : {e}", r.expr))))?;
         }
         crate::rule_exprs::check_fc_glitches(config, r.section, r.proxy.as_deref(), &r.directive, crate::rule_exprs::leading_fetch(&r.expr))
             .map_err(&in_line)?;
@@ -962,14 +1002,25 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
         let in_log = matches!(r.directive.as_str(), "log-format" | "error-log-format" | "log-format-sd");
         let part_missing = |fetch: &str| match r.directive.as_str() {
             "http-response" | "http-after-response" => crate::rule_exprs::request_part(fetch, false),
+            // A `set-var-fmt`'s format is compiled against the checkpoint's flags
+            // (`parse_store` in `HAProxy`'s `vars.c`): the matrix `Section::check` applies to
+            // the rule's bare expression.
+            "tcp-request" | "tcp-response" => crate::rule_exprs::checkpoint_part(
+                &format!("{} {}", r.directive, r.action),
+                "set-var-fmt",
+                fetch,
+                r.section.has_backend(),
+            ),
             _ if in_log && fetch == "hdr" => Some("HTTP request headers,HTTP response headers"),
             _ if in_log => crate::rule_exprs::request_part(fetch, false)
                 .filter(|p| p.ends_with("headers"))
                 .or_else(|| crate::rule_exprs::response_part(fetch)),
-            // A frontend's request rules run before a backend is chosen (T455): `be_id` and
-            // `be_name` are `SMP_USE_BKEND`.
+            // A section without backend capability (a frontend) runs its request rules before a
+            // backend is chosen (T455): the `SMP_USE_BKEND` fetches (`be_id`, `be_name`, the
+            // `be_*_timeout`/`be_max_retries` and `cur_*_timeout`/`cur_max_retries` fetches) are
+            // refused there; a backend and a listen have the capability and accept them.
             _ => crate::rule_exprs::response_part(fetch).or_else(|| crate::rule_exprs::server_part(fetch)).or_else(|| {
-                (matches!(r.section, SectionKind::Frontend | SectionKind::Listen) && matches!(fetch, "be_id" | "be_name")).then_some("backend")
+                if r.section.has_backend() { None } else { crate::rule_exprs::backend_part(fetch) }
             }),
         };
         if let Some(part) = (!r.acl).then(|| part_missing(crate::rule_exprs::leading_fetch(&r.expr))).flatten() {
@@ -987,6 +1038,11 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
                     let what = r.proxy.as_deref().map_or_else(|| format!("{kind} section"), |n| format!("{kind} '{n}'"));
                     Some(format!("error detected in {what} while parsing '{} {}' rule : {why}", r.directive, r.action))
                 }
+                // The `set-var-fmt` format of a `tcp-request`/`tcp-response` rule: the bare
+                // `log.c` words, as the timer fetches above get.
+                "tcp-request" | "tcp-response" => Some(format!(
+                    "sample fetch <{fetch}> may not be reliably used here because it needs '{part}' which is not available here"
+                )),
                 "log-format" | "error-log-format" | "log-format-sd" if headers => Some(format!("failed to parse {} : {why}", r.directive)),
                 // The unique id is made from the request: neither the response nor the server
                 // is there yet (T341).
@@ -1007,6 +1063,81 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
         let at = Where { section: r.section, proxy: r.proxy.as_deref() };
         check_expr(config, registry, at, &r.expr, r.acl).map_err(in_line)?;
     }
+    check_set_vars_from_map(config)?;
+    Ok(())
+}
+
+/// The load-time check of `set-vars-from-map(<scope>,<file>[,<type>])`: the file must open
+/// (`HAProxy`'s `parse_set_vars_from_map` refuses a file it cannot open with
+/// `failed to open pattern file <path>`).
+fn check_set_vars_from_map(config: &Config) -> Result<(), String> {
+    let mut check = |line: u32, file: &str| -> Result<(), String> {
+        if alcyon_sample::patref::resolve_map(file, alcyon_sample::patref::MapKeys::Str, alcyon_sample::patref::MapVals::Str).is_none() {
+            return Err(format!("parsing [line {line}]: failed to open pattern file <{file}>"));
+        }
+        Ok(())
+    };
+    for fe in &config.frontends {
+        for r in &fe.http_req_rules {
+            if let alcyon_config::HttpReqAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &fe.http_res_rules {
+            if let alcyon_config::HttpResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &fe.tcp_req_session_rules {
+            if let alcyon_config::TcpReqSessionAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &fe.tcp_req_content_rules {
+            if let alcyon_config::TcpReqContentAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+    }
+    for be in &config.backends {
+        for r in &be.http_req_rules {
+            if let alcyon_config::HttpReqAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &be.http_res_rules {
+            if let alcyon_config::HttpResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &be.tcp_req_content_rules {
+            if let alcyon_config::TcpReqContentAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &be.tcp_res_content_rules {
+            if let alcyon_config::TcpResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+    }
+    for li in &config.listens {
+        for r in &li.http_req_rules {
+            if let alcyon_config::HttpReqAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &li.tcp_req_session_rules {
+            if let alcyon_config::TcpReqSessionAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &li.tcp_req_content_rules {
+            if let alcyon_config::TcpReqContentAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1015,8 +1146,11 @@ pub fn check_sample_refs(config: &Config, registry: &Registry) -> Result<(), Str
 fn format_users<'c>(config: &'c Config, directive: &str, expr: &str) -> Vec<(SectionKind, &'c str)> {
     let uses = |fmt: &str| alcyon_config::parser::log_format_exprs(fmt).contains(&expr);
     let custom = |spec: &Option<alcyon_config::LogFormatSpec>| matches!(spec, Some(alcyon_config::LogFormatSpec::Custom(f)) if uses(f));
-    let of = |fmt: &Option<String>| fmt.as_deref().is_some_and(uses);
-    let pick = |spec: &Option<alcyon_config::LogFormatSpec>, elf: &Option<String>, sd: &Option<String>, uid: &Option<String>| match directive {
+    let of = |fmt: &Option<alcyon_config::Located<String>>| fmt.as_deref().is_some_and(|f| uses(f));
+    let pick = |spec: &Option<alcyon_config::LogFormatSpec>,
+                elf: &Option<alcyon_config::Located<String>>,
+                sd: &Option<alcyon_config::Located<String>>,
+                uid: &Option<alcyon_config::Located<String>>| match directive {
         "log-format" => custom(spec),
         "error-log-format" => of(elf),
         "log-format-sd" => of(sd),
@@ -1024,7 +1158,7 @@ fn format_users<'c>(config: &'c Config, directive: &str, expr: &str) -> Vec<(Sec
     };
     let fes = config.frontends.iter().filter(|f| pick(&f.log_format, &f.error_log_format, &f.log_format_sd, &f.unique_id_format));
     let lis = config.listens.iter().filter(|l| pick(&l.log_format, &l.error_log_format, &l.log_format_sd, &l.unique_id_format));
-    let bes = config.backends.iter().filter(|b| directive == "unique-id-format" && b.unique_id_format.as_deref().is_some_and(uses));
+    let bes = config.backends.iter().filter(|b| directive == "unique-id-format" && b.unique_id_format.as_deref().is_some_and(|f| uses(f)));
     fes.map(|f| (SectionKind::Frontend, f.name.as_str()))
         .chain(lis.map(|l| (SectionKind::Listen, l.name.as_str())))
         .chain(bes.map(|b| (SectionKind::Backend, b.name.as_str())))
