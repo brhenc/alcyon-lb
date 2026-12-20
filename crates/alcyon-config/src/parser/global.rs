@@ -6,6 +6,17 @@ use crate::ast::LoadWarning;
 use crate::default_path::{DefaultPath, DefaultPathMode, set_default_path};
 
 #[allow(clippy::too_many_lines)]
+/// The named warning for a keyword `HAProxy` accepts that Alcyon has no equivalent for: it is
+/// accepted, the value is stored in the global section, and the warning says it has no effect.
+fn warn_no_effect(global: &mut GlobalSection, kw: &Token, name: &str) {
+    global.load_warnings.push(LoadWarning {
+        line: kw.line,
+        alert: false,
+        text: format!("'{name}' has no effect: Alcyon does not read it."),
+        style: crate::ast::global::WarnStyle::Spaced,
+    });
+}
+
 pub(crate) fn parse_global_directive(
     global: &mut GlobalSection,
     tokens: &[Token],
@@ -789,6 +800,93 @@ pub(crate) fn parse_global_directive(
                 return Ok(());
             }
             global.buffers_limit = Some(if n == 0 { 0 } else { n.max(3) });
+            Ok(())
+        }
+        "busy-polling" => {
+            // `cfg_parse_busy_polling` (src/cfgparse-global.c): no argument; any one is refused.
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'busy-polling' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            global.busy_polling = Some(true);
+            warn_no_effect(global, kw, "busy-polling");
+            Ok(())
+        }
+        "tune.maxpollevents" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): one argument, `atol`
+            // (a non-numeric word reads 0, a sign is taken), no range check below 1000000.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.maxpollevents' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.maxpollevents' expects an integer argument."));
+            };
+            let n = super::server_keywords::atol(&arg.text);
+            if n > 1000000 {
+                return Err(ConfigError::new(arg.line, arg.col, "'tune.maxpollevents' expects an integer value lower than or equal to 1000000."));
+            }
+            global.maxpollevents = Some(n);
+            warn_no_effect(global, kw, "tune.maxpollevents");
+            Ok(())
+        }
+        "tune.events.max-events-at-once" => {
+            // `event_hdl_parse_max_events_at_once` (src/event_hdl.c): one argument, `atoi`,
+            // 1..=10000.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.events.max-events-at-once' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let arg = tokens.get(1).map_or("", |t| t.text.as_str());
+            let n = super::server_keywords::atol(arg);
+            if !(1..=10000).contains(&n) {
+                let at = tokens.get(1).unwrap_or(kw);
+                return Err(ConfigError::new(at.line, at.col, "'tune.events.max-events-at-once' expects an integer argument between 1 and 10000."));
+            }
+            global.max_events_at_once = Some(n);
+            warn_no_effect(global, kw, "tune.events.max-events-at-once");
+            Ok(())
+        }
+        "tune.recv_enough" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): one argument, a size read
+            // by `parse_size_ui` (leading digits, one `k`/`m`/`g` multiplier, no sign), at most
+            // INT_MAX.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.recv_enough' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.recv_enough' expects an integer argument."));
+            };
+            let n = parse_tune_size(&arg.text, "tune.recv_enough", arg.line, arg.col)?;
+            if n > i32::MAX as usize {
+                return Err(ConfigError::new(arg.line, arg.col, format!("'tune.recv_enough' expects a size in bytes from 0 to {}.", i32::MAX)));
+            }
+            global.recv_enough = Some(n);
+            warn_no_effect(global, kw, "tune.recv_enough");
+            Ok(())
+        }
+        "tune.idletimer" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): one argument, a timer
+            // value 0..=65535 ms read by `parse_time_err(.., TIME_UNIT_MS)`.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.idletimer' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.idletimer' expects a timer value between 0 and 65535 ms."));
+            };
+            let text = arg.text.trim_start();
+            match parse_time_ms_err(text) {
+                Ok(ms) => {
+                    if ms > 65535 {
+                        return Err(ConfigError::new(arg.line, arg.col, "'tune.idletimer' expects a timer value between 0 and 65535 ms."));
+                    }
+                    global.idletimer = Some(ms as u16);
+                }
+                Err(TimeMsErr::Over) => {
+                    return Err(ConfigError::new(arg.line, arg.col, format!("timer overflow in argument <{text}> to <tune.idletimer>, maximum value is 65535 ms.")));
+                }
+                Err(TimeMsErr::Char(c)) => {
+                    return Err(ConfigError::new(arg.line, arg.col, format!("unexpected character '{c}' in argument to <tune.idletimer>.")));
+                }
+            }
+            warn_no_effect(global, kw, "tune.idletimer");
             Ok(())
         }
         "tune.memory.prealloc" => {
