@@ -2012,6 +2012,7 @@ impl<'a> ServerSet<'a> {
     /// as `dyn_cookie_value` says.
     #[must_use]
     pub fn set_addr_at(&self, i: usize, a: SocketAddr) -> bool {
+        let old = self.addr_get(i);
         let ok = if i < self.base_len() {
             self.0.srv.servers.set(i, a)
         } else {
@@ -2022,6 +2023,12 @@ impl<'a> ServerSet<'a> {
             let enabled = self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire);
             let val = dyn_cookie_value(key.as_deref(), enabled, a, self.own_cookie_at(i).is_some());
             self.0.srv.server_dyn_cookies.set(i, val.as_deref());
+            // The consistent-hash ring keys off the address (`hash-key addr`/`addr-port`):
+            // any address change, from the CLI, DNS or anywhere else, must mark the ring
+            // stale so the next pick rebuilds it from the new address.
+            if old != Some(a) {
+                self.0.chash.changed();
+            }
         }
         ok
     }

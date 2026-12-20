@@ -324,3 +324,191 @@ fn hash_key_on_default_server_is_inherited() {
         "132223332322"
     );
 }
+
+
+// --- DNS-moved server (N1-N4): the ring must be rebuilt when a DNS answer moves a server. ---
+
+use crate::fake_dns::{FakeDns, Zone};
+use std::net::Ipv4Addr;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Backends on `ips` (all on `port`), each answering with the digit for its position.
+fn dns_backends(ips: &[&str], port: u16) -> Backends {
+    let mut holders = Vec::new();
+    for (i, ip) in ips.iter().enumerate() {
+        let digit = b'0' + i as u8 + 1;
+        let listener = TcpListener::bind(format!("{ip}:{port}")).expect("bind backend");
+        let holder = Arc::new(Mutex::new(Some(listener)));
+        let h = Arc::clone(&holder);
+        thread::spawn(move || {
+            let Some(l) = h.lock().unwrap().take() else { return };
+            for c in l.incoming().flatten() {
+                handle(c, digit);
+            }
+        });
+        holders.push(holder);
+    }
+    Backends(holders)
+}
+
+/// The DNS configuration: `s1` resolves `a.test`, `s2`/`s3` are static. `opts` is the
+/// `hash-key` line appended to every server.
+fn dns_config(ns: SocketAddr, port: u16, feport: u16, opts: &str, sock: &Path) -> String {
+    format!(
+        "global\n  thread-groups 1\n  stats socket {sock} level admin\nresolvers dns\n  nameserver ns {ns}\n  hold valid 1s\n  timeout resolve 200ms\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind 127.0.0.1:{feport}\n  default_backend b\nbackend b\n  balance uri\n  hash-type consistent\n  server s1 a.test:{port} resolvers dns init-addr none {opts}\n  server s2 127.0.0.3:{port} {opts}\n  server s3 127.0.0.4:{port} {opts}\n  http-response set-header x-s %s\n",
+        sock = sock.display(),
+        ns = ns,
+        opts = opts,
+        feport = feport,
+        port = port,
+    )
+}
+
+/// The static configuration: `s1` written with a literal address, no resolver.
+fn static_config(ip: Ipv4Addr, port: u16, feport: u16, opts: &str) -> String {
+    format!(
+        "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind 127.0.0.1:{feport}\n  default_backend b\nbackend b\n  balance uri\n  hash-type consistent\n  server s1 {ip}:{port} {opts}\n  server s2 127.0.0.3:{port} {opts}\n  server s3 127.0.0.4:{port} {opts}\n  http-response set-header x-s %s\n",
+        ip = ip,
+        opts = opts,
+        feport = feport,
+        port = port,
+    )
+}
+
+/// The `srv_addr` column of `show servers state b` for `srv`, or `None`.
+fn state_addr(sock: &Path, srv: &str) -> Option<String> {
+    let mut s = UnixStream::connect(sock).expect("connect to the stats socket");
+    s.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+    write!(s, "show servers state b\n").expect("send");
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    for line in out.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.get(3) == Some(&srv) {
+            return f.get(4).map(|s| s.to_string());
+        }
+    }
+    None
+}
+
+fn wait_addr(sock: &Path, srv: &str, want: &str, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if state_addr(sock, srv).as_deref() == Some(want) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{srv} never reached {want}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Start the proxy for `cfg` on `feport`; the caller stops it with [`common::stop`].
+fn start_dns(cfg: &str, feport: u16) -> std::process::Child {
+    let path = std::env::temp_dir()
+        .join(format!("alcyon_t281_dns_{}_{}", std::process::id(), feport));
+    std::fs::write(&path, cfg).expect("write config");
+    let child = Command::new(bin())
+        .arg("-f")
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let addr = SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, feport));
+    assert!(common::wait_listening(addr), "never listened on {feport}");
+    child
+}
+
+/// Send `/a`..`/l` and return the 12-digit answer string.
+fn send_12(feport: u16) -> String {
+    let mut got = String::new();
+    for i in 0..12 {
+        let path = format!("/{}", char::from(b'a' + i as u8));
+        got.push(digit(feport, &path));
+    }
+    got
+}
+
+/// The routing before and after a DNS answer moves `s1` from `first` to `second`.
+fn dns_routing(opts: &str, first: Ipv4Addr, second: Ipv4Addr, feport: u16, port: u16) -> (String, String) {
+    let dns = FakeDns::start();
+    dns.set("a.test", Zone::A(vec![first]));
+    let sock = std::env::temp_dir().join(format!("alcyon_t281_dns_{}_{}.sock", std::process::id(), feport));
+    let cfg = dns_config(dns.addr, port, feport, opts, &sock);
+    let mut child = start_dns(&cfg, feport);
+    wait_addr(&sock, "s1", &first.to_string(), 10);
+    let first_routing = send_12(feport);
+    dns.set("a.test", Zone::A(vec![second]));
+    wait_addr(&sock, "s1", &second.to_string(), 10);
+    let second_routing = send_12(feport);
+    common::stop(&mut child);
+    let _ = std::fs::remove_file(&sock);
+    (first_routing, second_routing)
+}
+
+/// The static routing for `ip`: the same configuration with `s1` written as a literal
+/// address and no resolver.
+fn static_routing(ip: Ipv4Addr, port: u16, feport: u16, opts: &str) -> String {
+    let cfg = static_config(ip, port, feport, opts);
+    run_cfg(&cfg, feport, &format!("static {ip}"))
+}
+
+const DNS_FIRST: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+const DNS_SECOND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 5);
+
+/// The static routings of `DNS_FIRST` and `DNS_SECOND` must differ, otherwise N2 proves
+/// nothing.
+fn static_routings_differ(opts: &str, port: u16, fe1: u16, fe2: u16) -> (String, String) {
+    let r1 = static_routing(DNS_FIRST, port, fe1, opts);
+    let r2 = static_routing(DNS_SECOND, port, fe2, opts);
+    assert_ne!(r1, r2, "static routings of {DNS_FIRST} and {DNS_SECOND} are identical");
+    (r1, r2)
+}
+
+/// N1: the first 12 answers of the DNS configuration route like the static `127.0.0.2`
+/// configuration.
+#[test]
+fn dns_answer_moves_server_ring_rebuilds_n1() {
+    let port = common::reserve_port();
+    let fe = common::reserve_port();
+    let _b = dns_backends(&["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"], port);
+    let (first, _second) = dns_routing("hash-key addr", DNS_FIRST, DNS_SECOND, fe, port);
+    let (r1, _r2) = static_routings_differ("hash-key addr", port, common::reserve_port(), common::reserve_port());
+    assert_eq!(first, r1);
+}
+
+/// N2: after the DNS answer moves `s1` to `127.0.0.5`, the routing is the static
+/// `127.0.0.5` routing.
+#[test]
+fn dns_answer_moves_server_ring_rebuilds_n2() {
+    let port = common::reserve_port();
+    let fe = common::reserve_port();
+    let _b = dns_backends(&["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"], port);
+    let (_first, second) = dns_routing("hash-key addr", DNS_FIRST, DNS_SECOND, fe, port);
+    let (_r1, r2) = static_routings_differ("hash-key addr", port, common::reserve_port(), common::reserve_port());
+    assert_eq!(second, r2);
+}
+
+/// N3: as N2, with `hash-key addr-port` on all three servers.
+#[test]
+fn dns_answer_moves_server_ring_rebuilds_n3() {
+    let port = common::reserve_port();
+    let fe = common::reserve_port();
+    let _b = dns_backends(&["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"], port);
+    let (_first, second) = dns_routing("hash-key addr-port", DNS_FIRST, DNS_SECOND, fe, port);
+    let (_r1, r2) = static_routings_differ("hash-key addr-port", port, common::reserve_port(), common::reserve_port());
+    assert_eq!(second, r2);
+}
+
+/// N4: as N2, with `hash-key id` on all three servers: the routing is the same before and
+/// after the change (`id` does not depend on the address).
+#[test]
+fn dns_answer_moves_server_ring_rebuilds_n4() {
+    let port = common::reserve_port();
+    let fe = common::reserve_port();
+    let _b = dns_backends(&["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"], port);
+    let (first, second) = dns_routing("hash-key id", DNS_FIRST, DNS_SECOND, fe, port);
+    assert_eq!(first, second);
+}
