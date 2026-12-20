@@ -309,15 +309,9 @@ fn l2() {
 
 #[test]
 fn l3() {
-    // The backend threshold loads on HAProxy. Alcyon counts no glitches on server connections
-    // yet (H1GLITCHBE, part 2), so it refuses a non-zero one rather than ignore it (rule 5).
+    // The backend threshold loads on both.
     let (code, text) = check_config("tune.h1.be.glitches-threshold 5", "");
-    if std::env::var_os("T281_ORACLE").is_some() {
-        assert_eq!(code, Some(0), "{text}");
-    } else {
-        assert_eq!(code, Some(1), "{text}");
-        assert!(text.contains("'tune.h1.be.glitches-threshold' 5 is not implemented in Alcyon"), "{text}");
-    }
+    assert_eq!(code, Some(0), "{text}");
 }
 
 #[test]
