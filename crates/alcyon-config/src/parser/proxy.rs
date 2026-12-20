@@ -841,6 +841,10 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'hash-balance-factor' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
+        // `stream_parse_set_retries`: as the `http-request` twin below.
+        "tcp-request" if tokens.get(1).is_some_and(|t| t.text == "content") && tokens.get(2).is_some_and(|t| t.text == "set-retries") => {
+            Err(ConfigError::new(kw.line, kw.col, "'tcp-request' only available in backend or listen section"))
+        }
         "tcp-request" => parse_frontend_tcp_request(fe, tokens, kw),
         "load-server-state-from-file" | "server-state-file-name" => super::server_state::in_frontend(tokens, kw, &fe.name),
         // `stream_parse_set_retries`: a retry budget belongs to a backend.

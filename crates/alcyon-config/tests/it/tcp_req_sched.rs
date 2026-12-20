@@ -60,3 +60,23 @@ fn the_scheduling_actions_are_not_response_actions() {
         assert!(err.contains("tcp-response content"), "{line}: {err}");
     }
 }
+
+/// `stream_parse_set_retries` (src/stream.c) wants a backend: `tcp-request content
+/// set-retries` in a frontend or a named defaults section is refused, as its HTTP twin is.
+/// Measured on HAProxy `3.6-dev1-c28e778eb`: rc=1 with "'tcp-request' only available in
+/// backend or listen section" (frontend) and "'tcp-request' is not allowed in 'defaults'
+/// sections" (named defaults). The priority actions stay accepted in a frontend (rc=0).
+#[test]
+fn set_retries_is_refused_outside_a_backend() {
+    let base = "defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n";
+    let fe = format!("{base}frontend f\n  bind 127.0.0.1:18302\n  tcp-request content set-retries 3\n  default_backend b\nbackend b\n  server s 127.0.0.1:9\n");
+    let err = parse_config(&fe).expect_err("frontend set-retries").to_string();
+    assert!(err.contains("only available in backend or listen section"), "{err}");
+    let nd = "defaults d\n  mode tcp\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n  tcp-request content set-retries 3\nlisten l from d\n  bind 127.0.0.1:18303\n  server s 127.0.0.1:9\n";
+    let err = parse_config(nd).expect_err("defaults set-retries").to_string();
+    assert!(err.contains("not allowed in 'defaults' sections"), "{err}");
+    for act in ["set-priority-class int(1)", "set-priority-offset int(1)"] {
+        let fe = format!("{base}frontend f\n  bind 127.0.0.1:18302\n  tcp-request content {act}\n  default_backend b\nbackend b\n  server s 127.0.0.1:9\n");
+        parse_config(&fe).expect(act);
+    }
+}
