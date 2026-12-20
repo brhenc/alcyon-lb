@@ -181,6 +181,7 @@ mod cli_answer_delivery;
 mod cli_semicolon_chain;
 mod cli_anon;
 mod devwrite;
+mod devdelay;
 mod cli_anon_show_sess;
 mod cli_batch_coverage;
 mod cli_changes_all_workers;

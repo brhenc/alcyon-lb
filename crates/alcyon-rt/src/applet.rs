@@ -489,7 +489,7 @@ impl CliLevel {
             "show anon", "set anon on", "set anon off", "debug dev hash",
             // Checked by its handler: without `expert-mode on`, which only an admin can
             // set, it answers "restricted to expert mode only" whatever the level.
-            "debug dev loop", "debug dev write",
+            "debug dev loop", "debug dev write", "debug dev delay",
         ] {
             if is(p) {
                 return Self::User;
@@ -1465,6 +1465,13 @@ impl CliApplet {
                 self.finish_msg("'debug dev loop ... isolated' is not supported: Alcyon has no thread isolation.");
             } else {
                 Self::debug_dev_loop(cmd);
+                self.finish_msg("");
+            }
+        } else if cmd == "debug dev delay" || cmd.starts_with("debug dev delay ") {
+            if !self.expert {
+                self.finish_msg("This command is restricted to expert mode only.");
+            } else {
+                Self::debug_dev_delay(cmd);
                 self.finish_msg("");
             }
         } else if cmd == "experimental-mode on" || cmd == "experimental-mode off" {
@@ -4751,6 +4758,17 @@ impl CliApplet {
                 crate::watchdog::under_control();
             }
         }
+    }
+
+    /// `debug dev delay <ms>` (src/debug.c:1248): sleeps this thread for `<ms>` of wall time,
+    /// as HAProxy's `usleep` does. The value is parsed with `atoi` (a non-number is 0, extra
+    /// words are ignored); a value so large that the microsecond count overflows is clamped
+    /// rather than panicking.
+    fn debug_dev_delay(cmd: &str) {
+        let mut words = cmd.split_whitespace().skip(3);
+        let ms = words.next().map_or(0, atoi);
+        let micros = u64::try_from(ms.max(0)).unwrap_or(u64::MAX).saturating_mul(1000);
+        std::thread::sleep(std::time::Duration::from_micros(micros));
     }
 
     /// The severity tag for a feedback message under this session's `severity-output` format
