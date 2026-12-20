@@ -3407,6 +3407,29 @@ mod tests {
         assert!(!ctx.rst_yielded, "nothing left, no yield");
     }
 
+    /// A demux that yielded on the RST budget and then went away (a connection error queued
+    /// GOAWAY) has nothing more to demux: the yield is over, or the session is asked to run
+    /// again, pass after pass, for frames nothing will read.
+    #[test]
+    fn a_yield_ends_when_the_connection_goes_away() {
+        let mux = MuxH2;
+        let mut ctx = mux.init(ConnId(1), true).expect("init");
+        ctx.flood_config.max_rst_at_once = 1;
+        let mut input = Vec::new();
+        input.extend_from_slice(H2_CONN_PREFACE);
+        input.extend_from_slice(&Frame::Settings { flags: 0, settings: vec![] }.encode());
+        mux.parse(&mut ctx, &input).expect("handshake");
+        let mut input = Vec::new();
+        for i in 0..3u32 {
+            input.extend_from_slice(&Frame::RstStream { stream_id: 1 + 2 * i, error_code: H2Error::Cancel }.encode());
+        }
+        mux.parse(&mut ctx, &input).expect("first pass");
+        assert!(ctx.rst_yielded(), "the demux yielded");
+        ctx.ensure_goaway();
+        ctx.resume();
+        assert!(!ctx.rst_yielded(), "still yielded after GOAWAY: the session would run again forever");
+    }
+
     /// The stream map answers as the `BTreeMap` it replaced (T437): an insert over a stream
     /// gives the old one back, `entry` finds the stream it has.
     #[test]
