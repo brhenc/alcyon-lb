@@ -6,9 +6,9 @@
 //! refused connection, an exhausted retry and a request that timed out in the queue all logged
 //! the full request size.
 //!
-//! Measured on the HAProxy 3.5-dev11 oracle with
+//! Measured on the HAProxy 3.6-dev1 oracle with
 //! `log-format "bo=%[req.bytes_out] bi=%[req.bytes_in] rbo=%[res.bytes_out] st=%ST ts=%ts"`;
-//! run with `T281_ORACLE=/var/tmp/qwen-next-eval/oracle/haproxy` to re-verify. The oracle is
+//! run with `T281_ORACLE=/var/tmp/ibex-oracles/dev36-1/haproxy` to re-verify. The oracle is
 //! the judge: a row it does not pass is a wrong row, not a pass.
 //!
 //! The client sends `GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n` (38 bytes) or
@@ -155,7 +155,7 @@ fn b2_refused_server_counts_no_bytes_out() {
         &[(GET, Duration::ZERO)],
         1,
     );
-    assert_eq!(lines, vec!["bo=0 bi=38 rbo=434 st=503 ts=SC"], "{lines:?}");
+    assert_eq!(lines, vec!["bo=0 bi=38 rbo=217 st=503 ts=SC"], "{lines:?}");
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn b3_retries_exhausted_count_no_bytes_out() {
         &[(GET, Duration::ZERO)],
         1,
     );
-    assert_eq!(lines, vec!["bo=0 bi=38 rbo=434 st=503 ts=SC"], "{lines:?}");
+    assert_eq!(lines, vec!["bo=0 bi=38 rbo=217 st=503 ts=SC"], "{lines:?}");
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn b5_queue_timeout_counts_no_bytes_out() {
     sorted.sort();
     assert_eq!(
         sorted,
-        vec!["bo=0 bi=38 rbo=434 st=503 ts=sQ", "bo=38 bi=38 rbo=51 st=200 ts=--"],
+        vec!["bo=0 bi=38 rbo=217 st=503 ts=sQ", "bo=38 bi=38 rbo=51 st=200 ts=--"],
         "{lines:?}"
     );
 }
@@ -214,5 +214,5 @@ fn b6_refused_post_counts_no_bytes_out() {
         &[(POST, Duration::ZERO)],
         1,
     );
-    assert_eq!(lines, vec!["bo=0 bi=59 rbo=434 st=503 ts=SC"], "{lines:?}");
+    assert_eq!(lines, vec!["bo=0 bi=59 rbo=217 st=503 ts=SC"], "{lines:?}");
 }
