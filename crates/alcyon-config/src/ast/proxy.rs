@@ -638,7 +638,8 @@ pub struct BindConfig {
     /// NEW-IN-3.5 The `http-hardening` profile of this bind (`bind ... http-hardening
     /// <name>`): the index into the in-memory registry, or `None` when the bind applies no
     /// profile (or the profile is `trusted`/`auto` from a local address). The mask is read
-    /// from the registry at accept time, so `set http-hardening` can change it at run time.
+    /// from the registry for every request head, so `set http-hardening` changes it at run
+    /// time, from the next request of a connection.
     pub http_hardening: Option<u32>,
     /// `ciphers <list>`: the TLS 1.2 cipher suites this bind offers, in the order given
     /// (`HAProxy`'s OpenSSL names, `,`/`:`-separated). `None` when the bind sets none
