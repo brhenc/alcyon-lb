@@ -3446,6 +3446,9 @@ pub struct Engine {
     /// Every syslog target the config declared, global and per-proxy. Proxies reference
     /// these by index through `Proxy::log_target_idx`.
     log_targets: Vec<SyslogTarget>,
+    /// The indices into [`Engine::log_targets`] of the targets the global `log` lines
+    /// made (`debug dev log` sends to these).
+    global_log_targets: Vec<usize>,
     /// Named `defaults` sections retained on worker 0 (`show defaults`, `add backend`, T637 S6b).
     defaults_sections: Arc<[alcyon_config::DefaultsSection]>,
     /// Value for the syslog TAG field. `HAProxy` uses the program name.
@@ -5899,6 +5902,37 @@ fn target_admits(
         }
 }
 
+/// Sends one line to the GLOBAL log targets (`log` lines outside a proxy), as
+/// `debug dev log` does (`src/debug.c` `debug_parse_cli_log`, `send_log(NULL, ...)`).
+/// `msg` is cut to `global.max_syslog_len` bytes by the caller's buffer.
+pub(crate) fn send_global_log(
+    targets: &[SyslogTarget],
+    global: &[usize],
+    tag: &str,
+    hostname: &str,
+    msg: &[u8],
+) {
+    // `send_log`'s format is `"%s\n"`: the line is the message plus a newline, cut to
+    // `global.max_syslog_len` bytes (`src/log.c`).
+    let mut line = [0u8; 1024];
+    let mut len = msg.len().min(1023);
+    line[..len].copy_from_slice(&msg[..len]);
+    if len < 1023 {
+        line[len] = b'\n';
+        len += 1;
+    }
+    let line = &line[..len];
+    for &idx in global {
+        let Some(target) = targets.get(idx) else { continue };
+        if !target_admits(target, LogLevel::Info, None) {
+            continue;
+        }
+        // `HAProxy` sends a `debug dev log` line with no STRUCTURED-DATA, so an
+        // rfc5424 target carries `-` (`send_log`, `src/log.c`).
+        let _ = target.send_sd(LogLevel::Info, tag, hostname, b"", line);
+    }
+}
+
 fn send_log_targets(
     proxy: &Proxy,
     emit: LogEmit<'_>,
@@ -6359,6 +6393,14 @@ fn syslog_tag(tag: &str) -> Arc<str> {
     format!("{tag}[{}]", std::process::id()).into()
 }
 
+/// The syslog targets a config declared: every target, and the indices of the ones the
+/// global `log` lines made (`global`). A proxy's own `log` lines are resolved into
+/// `Proxy::log_target_idx`; the global ones are what `debug dev log` sends to.
+struct ResolvedLogTargets {
+    targets: Vec<SyslogTarget>,
+    global: Vec<usize>,
+}
+
 /// Builds the syslog targets and points every proxy at the ones its section resolved to.
 ///
 /// `HAProxy` resolves logging per proxy: a section's own `log <addr>` lines apply, `log
@@ -6374,7 +6416,7 @@ fn resolve_log_targets(
     config: &Config,
     proxies: &mut [Proxy],
     table: Option<std::sync::Arc<crate::table::Table>>,
-) -> Vec<SyslogTarget> {
+) -> ResolvedLogTargets {
     let mut targets: Vec<SyslogTarget> = Vec::new();
     let intern = |cfg: &alcyon_config::LogConfig, targets: &mut Vec<SyslogTarget>| -> usize {
         // Interned by target and facility, so two sections naming the same collector
@@ -6507,7 +6549,7 @@ fn resolve_log_targets(
         }
     }
 
-    targets
+    ResolvedLogTargets { targets, global }
 }
 
 /// Loads every TLS bind in the config without binding a port.
@@ -8168,7 +8210,7 @@ impl Engine {
     crate::track::attach(&mut proxies, config);
     link_declaration_order(&mut proxies);
     crate::logfwd::start(config)?;
-    let _ = resolve_log_targets(config, &mut proxies, None);
+    let _ = resolve_log_targets(config, &mut proxies, None).targets;
     Ok(Proxies::with_next_dyn_id(proxies, ids.next_dyn_id))
 }
 
@@ -8436,7 +8478,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         crate::logfwd::start(config)?;
         // The sockets are this worker's; the proxies' indices into them were resolved once,
         // by `build_shared_state`, and interning gives the same order here.
-        let log_targets = resolve_log_targets(config, &mut [], Some(proxies.arc()));
+        let resolved_log_targets = resolve_log_targets(config, &mut [], Some(proxies.arc()));
+        let log_targets = resolved_log_targets.targets;
 
         let start_time = Instant::now();
         crate::stats::note_process_start(start_time);
@@ -8548,6 +8591,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             h2_spawn_scratch: Vec::new(),
             arena_publish_at: Instant::now(),
             log_targets,
+            global_log_targets: resolved_log_targets.global,
             defaults_sections: if worker_id == 0 {
                 Arc::from(config.defaults_sections.as_slice())
             } else {
@@ -9964,6 +10008,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             heavy: Vec::new(),
             h2_spawn: &mut self.h2_spawn_scratch,
             log_targets: &self.log_targets,
+            global_log_targets: &self.global_log_targets,
             defaults_sections: &self.defaults_sections,
             log_tag: &self.log_tag,
             log_send_hostname: &self.log_send_hostname,
@@ -13644,6 +13689,7 @@ struct EngineDispatcher<'a> {
     h2_spawn: &'a mut Vec<(u32, TaskRef)>,
     /// Shared read-only: the sockets live on the `Engine`, proxies index into this.
     log_targets: &'a [SyslogTarget],
+    global_log_targets: &'a [usize],
     defaults_sections: &'a [alcyon_config::DefaultsSection],
     log_tag: &'a str,
     log_send_hostname: &'a str,
@@ -21905,6 +21951,12 @@ impl EngineDispatcher<'_> {
             worker_id: self.worker_id,
             task: applet.task,
             idle_pools: Some(&self.idle_backend_pool.pools),
+            global_log: Some(crate::applet::GlobalLogCtx {
+                targets: self.log_targets,
+                global: &self.global_log_targets,
+                tag: self.log_tag,
+                hostname: self.log_send_hostname,
+            }),
         };
 
         applet.process_commands(&mut applet_ctx);
