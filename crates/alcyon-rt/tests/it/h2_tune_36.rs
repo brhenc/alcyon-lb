@@ -20,8 +20,8 @@
 //!   is still fully processed (the demux yields and resumes). The yield itself is not
 //!   externally distinguishable from unlimited processing, so this asserts the knob is
 //!   accepted and the connection completes; the discriminating part is config acceptance.
-//! - `be.*` variants: no HTTP/2 backend exists in this harness (Alcyon speaks only
-//!   HTTP/1.1 to servers), so the backend keywords are covered by load checks only.
+//! - `be.*` variants: Alcyon speaks only HTTP/1.1 to servers, so it refuses the backend
+//!   keywords (rule 5) where 3.6 accepts them; the load checks expect each side's answer.
 //!
 //! Load-check expectations follow 3.6's parsers (`h2_parse_glitches_threshold`,
 //! `h2_parse_max_frames_at_once`): one numeric argument, extra arguments refused,
@@ -72,14 +72,25 @@ fn l1_fe_max_frames_at_once_loads() {
     assert_loads("tune.h2.fe.max-frames-at-once 10");
 }
 
-#[test]
-fn l2_be_max_frames_at_once_loads() {
-    assert_loads("tune.h2.be.max-frames-at-once 10");
+/// The `be.` keywords: 3.6 accepts them; Alcyon refuses them, as it refuses
+/// `tune.h2.be.max-concurrent-streams`, because it opens no HTTP/2 connection to a server
+/// (AGENTS.md rule 5: a keyword nothing would read is refused, not dropped).
+fn assert_be_keyword(line: &str) {
+    if std::env::var_os("T281_ORACLE").is_some() {
+        assert_loads(line);
+    } else {
+        assert_refused(line, "is not supported");
+    }
 }
 
 #[test]
-fn l3_be_glitches_threshold_loads() {
-    assert_loads("tune.h2.be.glitches-threshold 100");
+fn l2_be_max_frames_at_once_loads_on_the_oracle_refused_on_alcyon() {
+    assert_be_keyword("tune.h2.be.max-frames-at-once 10");
+}
+
+#[test]
+fn l3_be_glitches_threshold_loads_on_the_oracle_refused_on_alcyon() {
+    assert_be_keyword("tune.h2.be.glitches-threshold 100");
 }
 
 #[test]
@@ -104,12 +115,14 @@ fn l7_fe_max_frames_at_once_extra_argument_refused() {
 
 #[test]
 fn l8_be_glitches_threshold_negative_refused() {
-    assert_refused("tune.h2.be.glitches-threshold -1", "expects a positive numeric value.");
+    let needle = if std::env::var_os("T281_ORACLE").is_some() { "expects a positive numeric value." } else { "is not supported" };
+    assert_refused("tune.h2.be.glitches-threshold -1", needle);
 }
 
 #[test]
 fn l9_be_glitches_threshold_garbage_refused() {
-    assert_refused("tune.h2.be.glitches-threshold abc", "expects a positive numeric value.");
+    let needle = if std::env::var_os("T281_ORACLE").is_some() { "expects a positive numeric value." } else { "is not supported" };
+    assert_refused("tune.h2.be.glitches-threshold abc", needle);
 }
 
 #[test]

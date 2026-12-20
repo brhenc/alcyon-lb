@@ -8677,8 +8677,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // `tune.h2.fe.max-rst-at-once`: the demux's RST_STREAM budget per pass.
                 max_rst_at_once: config.global.as_ref().and_then(|g| g.h2_max_rst_at_once).unwrap_or(0),
                 // `tune.h2.fe.max-frames-at-once`: the demux's budget, in frames of any
-                // type, per pass. (`tune.h2.be.max-frames-at-once` is parsed and stored
-                // only: no HTTP/2 backend connection exists yet.)
+                // type, per pass.
                 max_frames_at_once: config.global.as_ref().and_then(|g| g.h2_fe_max_frames_at_once).unwrap_or(0),
                 // `tune.h2.header-table-size`: default 4096 (the protocol default).
                 header_table_size: config.global.as_ref().and_then(|g| g.h2_header_table_size).unwrap_or(4096),
