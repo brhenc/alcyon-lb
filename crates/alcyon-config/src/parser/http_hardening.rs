@@ -13,18 +13,25 @@ use crate::ast::{
     HTTP_HRD_ALL,
     HTTP_HRD_ALL_DELETE,
     HTTP_HRD_ALL_REJECT,
+    HTTP_HRD_BASIC_WEB_DEFAULT,
     HTTP_HRD_DEFAULT,
     HTTP_HRD_DEL_ALL_TLR,
     HTTP_HRD_DEL_UNREG_HDR,
     HTTP_HRD_DEL_UNREG_TLR,
     HTTP_HRD_DEL_USCORE_HDR_NAM,
     HTTP_HRD_DEL_USCORE_TLR_NAM,
+    HTTP_HRD_REJ_ADV_METH,
+    HTTP_HRD_REJ_CL_DUP,
     HTTP_HRD_REJ_CL_LEAD_ZERO,
     HTTP_HRD_REJ_CL_TE,
     HTTP_HRD_REJ_CTL_IN_HDR,
     HTTP_HRD_REJ_DUP_HOST_HDR,
+    HTTP_HRD_REJ_FORB_PAYLOAD,
     HTTP_HRD_REJ_HDR_FOLD,
     HTTP_HRD_REJ_LCASE_METHOD,
+    HTTP_HRD_REJ_OOR_STATUS,
+    HTTP_HRD_REJ_UNEXP_REQ_PLD,
+    HTTP_HRD_REJ_UNEXP_REQ_UPG,
     HTTP_HRD_REJ_USCORE_HDR_NAM,
     HTTP_HRD_REJ_USCORE_TLR_NAM,
     HTTP_HRD_TRUSTED_DEFAULT,
@@ -53,6 +60,12 @@ fn hardening_keyword_mask(name: &str) -> Option<u32> {
         "reject-ctl-in-header-trailer" => Some(HTTP_HRD_REJ_CTL_IN_HDR),
         "reject-content-length-with-te" => Some(HTTP_HRD_REJ_CL_TE),
         "reject-content-length-leading-zero" => Some(HTTP_HRD_REJ_CL_LEAD_ZERO),
+        "reject-duplicate-content-length" => Some(HTTP_HRD_REJ_CL_DUP),
+        "reject-forbidden-payload" => Some(HTTP_HRD_REJ_FORB_PAYLOAD),
+        "reject-out-of-range-status" => Some(HTTP_HRD_REJ_OOR_STATUS),
+        "reject-advanced-methods" => Some(HTTP_HRD_REJ_ADV_METH),
+        "reject-unexpected-request-payload" => Some(HTTP_HRD_REJ_UNEXP_REQ_PLD),
+        "reject-unexpected-request-upgrade" => Some(HTTP_HRD_REJ_UNEXP_REQ_UPG),
         "all-reject" => Some(HTTP_HRD_ALL_REJECT),
         "all-delete" => Some(HTTP_HRD_ALL_DELETE),
         "all" => Some(HTTP_HRD_ALL),
@@ -60,12 +73,13 @@ fn hardening_keyword_mask(name: &str) -> Option<u32> {
     }
 }
 
-/// The implicit profile the name refers to, if any (`trusted`/`untrusted`), for the
-/// self-inheritance check.
+/// The implicit profile the name refers to, if any (`basic-web`/`trusted`/`untrusted`), for
+/// the self-inheritance check.
 fn implicit_mask_for(name: &str) -> Option<u32> {
     match name {
         "untrusted" => Some(HTTP_HRD_UNTRUSTED_DEFAULT),
         "trusted" => Some(HTTP_HRD_TRUSTED_DEFAULT),
+        "basic-web" => Some(HTTP_HRD_BASIC_WEB_DEFAULT),
         _ => None,
     }
 }
@@ -163,6 +177,7 @@ pub(crate) fn parse_http_hardening_header(
         None => match name {
             "untrusted" => HTTP_HRD_UNTRUSTED_DEFAULT,
             "trusted" => HTTP_HRD_TRUSTED_DEFAULT,
+            "basic-web" => HTTP_HRD_BASIC_WEB_DEFAULT,
             _ => HTTP_HRD_DEFAULT,
         },
     };

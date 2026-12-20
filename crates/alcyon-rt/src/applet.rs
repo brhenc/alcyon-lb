@@ -4618,7 +4618,7 @@ impl CliApplet {
         self.finish_msg("");
     }
 
-    /// `show http-hardening [<name>]` lists the profiles (`<name> (implicit)` for the two
+    /// `show http-hardening [<name>]` lists the profiles (`<name> (implicit)` for the three
     /// implicit ones, `<name>` otherwise), or dumps one profile's rows. The rows come from the
     /// in-memory registry, which `set http-hardening` mutates.
     fn handle_show_http_hardening(&mut self, rest: &str) {
@@ -4644,8 +4644,8 @@ impl CliApplet {
         };
         let rows = crate::http_hardening::options_at(idx as u32);
         let mut out = String::new();
-        for (number, name, on) in rows {
-            out.push_str(&crate::http_hardening::row(number, name, on));
+        for (number, name, dir, on) in rows {
+            out.push_str(&crate::http_hardening::row(number, name, dir, on));
             out.push('\n');
         }
         self.finish_raw(&out);

@@ -23,14 +23,21 @@ pub use alcyon_proto::http_hardening::{
     HTTP_HRD_DEL_UNREG_TLR,
     HTTP_HRD_DEL_USCORE_HDR_NAM,
     HTTP_HRD_DEL_USCORE_TLR_NAM,
+    HTTP_HRD_REJ_ADV_METH,
+    HTTP_HRD_REJ_CL_DUP,
     HTTP_HRD_REJ_CL_LEAD_ZERO,
     HTTP_HRD_REJ_CL_TE,
     HTTP_HRD_REJ_CTL_IN_HDR,
     HTTP_HRD_REJ_DUP_HOST_HDR,
+    HTTP_HRD_REJ_FORB_PAYLOAD,
     HTTP_HRD_REJ_HDR_FOLD,
     HTTP_HRD_REJ_LCASE_METHOD,
+    HTTP_HRD_REJ_OOR_STATUS,
+    HTTP_HRD_REJ_UNEXP_REQ_PLD,
+    HTTP_HRD_REJ_UNEXP_REQ_UPG,
     HTTP_HRD_REJ_USCORE_HDR_NAM,
     HTTP_HRD_REJ_USCORE_TLR_NAM,
+    HTTP_HRD_BASIC_WEB_DEFAULT,
     HTTP_HRD_TRUSTED_DEFAULT,
     HTTP_HRD_UNTRUSTED_DEFAULT,
 };
@@ -85,10 +92,10 @@ pub fn lookup_http_hardening_profile(name: &str) -> Option<u32> {
 }
 
 /// The index of the profile named `name` in the registry, or `None` when it is not declared
-/// (the implicit `trusted`/`untrusted` profiles are not in the registry).
+/// (the implicit `basic-web`/`trusted`/`untrusted` profiles are not in the registry).
 pub fn profile_index(name: &str) -> Option<u32> {
-    // The implicit `trusted`/`untrusted` profiles come first in the runtime registry, so a
-    // bind that names one of them gets index 0 or 1; a declared profile gets 2 + its position.
+    // The implicit profiles come first in the runtime registry, so a bind that names one
+    // of them gets index 0, 1 or 2; a declared profile gets 3 + its position.
     // `auto` is only valid on a `bind` line and resolves to `trusted` here (the known gap:
     // HAProxy picks `trusted` only for local clients, which needs the client address).
     if name == "untrusted" {
@@ -97,8 +104,11 @@ pub fn profile_index(name: &str) -> Option<u32> {
     if name == "trusted" || name == "auto" {
         return Some(1);
     }
+    if name == "basic-web" {
+        return Some(2);
+    }
     HTTP_HARDENING_PROFILES.with_borrow(|all| {
-        all.iter().position(|p| p.name == name).map(|i| 2 + i as u32)
+        all.iter().position(|p| p.name == name).map(|i| 3 + i as u32)
     })
 }
 
@@ -110,8 +120,8 @@ pub fn lookup_http_hardening_profile_full(name: &str) -> Option<HttpHardeningPro
 
 /// The mask of a profile referenced by `name` from a `from <name>` clause or a
 /// `bind ... http-hardening <name>` line. A profile declared in the user's sections is
-/// used as-is; otherwise the implicit `trusted`/`untrusted` profiles are used; `auto` is
-/// only valid on a `bind` line.
+/// used as-is; otherwise the implicit `basic-web`/`trusted`/`untrusted` profiles are used;
+/// `auto` is only valid on a `bind` line.
 ///
 /// KNOWN GAP (part 2): `auto` resolves to `trusted` for EVERY client here, at parse time.
 /// HAProxy picks `trusted` only for local clients and `untrusted` for the others, which
@@ -123,6 +133,7 @@ pub fn resolve_profile_mask(name: &str, for_bind: bool) -> Result<u32, String> {
     match name {
         "untrusted" => Ok(HTTP_HRD_UNTRUSTED_DEFAULT),
         "trusted" => Ok(HTTP_HRD_TRUSTED_DEFAULT),
+        "basic-web" => Ok(HTTP_HRD_BASIC_WEB_DEFAULT),
         "auto" if for_bind => Ok(HTTP_HRD_TRUSTED_DEFAULT),
         _ => Err(format!("unknown http-hardening profile '{name}' (it must be declared before)")),
     }

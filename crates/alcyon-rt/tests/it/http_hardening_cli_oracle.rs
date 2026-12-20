@@ -5,7 +5,9 @@
 //!
 //! The CLI commands are one line each and are sent over the stats socket; each line goes
 //! on its own connection (two lines on one connection made the oracle's second `set` not
-//! apply). Every expected text was measured on `HAProxy` 3.5-dev11-ce79f339c (12-12).
+//! apply). Every expected text was measured on `HAProxy` 3.6-dev1-c28e778eb (12-20):
+//! 19 rows, the `basic-web` implicit profile, and `untrusted` with rows 5, 6, 14, 15,
+//! 16 on.
 //! Set `T281_ORACLE=/path/to/haproxy` to run these tests against `HAProxy`: it passes all.
 
 use crate::common;
@@ -165,7 +167,10 @@ fn status_of(fe: SocketAddr) -> String {
 fn show_lists_profiles_and_options() {
     let h = Harness::start();
     let _ = h.cli("expert-mode on");
-    assert_eq!(h.cli("show http-hardening"), "untrusted (implicit)\ntrusted (implicit)\n\n");
+    assert_eq!(
+        h.cli("show http-hardening"),
+        "untrusted (implicit)\ntrusted (implicit)\nbasic-web (implicit)\n\n"
+    );
 }
 
 #[test]
@@ -174,14 +179,14 @@ fn show_one_profile_lists_rows() {
     let _ = h.cli("expert-mode on");
     let rows = h.cli("show http-hardening untrusted");
     let lines: Vec<&str> = rows.lines().filter(|l| !l.is_empty()).collect();
-    assert_eq!(lines.len(), 13, "expected 13 rows, got {rows:?}");
+    assert_eq!(lines.len(), 19, "expected 19 rows, got {rows:?}");
     let expected = [
         (1, "reject-duplicate-host-header", "req", "off"),
         (2, "reject-lowercase-method", "req", "on"),
         (3, "reject-underscore-in-header-name", "-", "off"),
         (4, "reject-underscore-in-trailer-name", "-", "off"),
-        (5, "delete-underscore-in-header-name", "-", "off"),
-        (6, "delete-underscore-in-trailer-name", "-", "off"),
+        (5, "delete-underscore-in-header-name", "-", "on"),
+        (6, "delete-underscore-in-trailer-name", "-", "on"),
         (7, "delete-unregistered-header-fields", "-", "off"),
         (8, "delete-unregistered-trailer-fields", "-", "off"),
         (9, "delete-all-trailer-fields", "-", "off"),
@@ -189,6 +194,12 @@ fn show_one_profile_lists_rows() {
         (11, "reject-ctl-in-header-trailer", "-", "on"),
         (12, "reject-content-length-with-te", "-", "on"),
         (13, "reject-content-length-leading-zero", "-", "on"),
+        (14, "reject-duplicate-content-length", "-", "on"),
+        (15, "reject-forbidden-payload", "res", "on"),
+        (16, "reject-out-of-range-status", "res", "on"),
+        (17, "reject-advanced-methods", "req", "off"),
+        (18, "reject-unexpected-request-payload", "req", "off"),
+        (19, "reject-unexpected-request-upgrade", "req", "off"),
     ];
     for (i, (n, name, dir, state)) in expected.iter().enumerate() {
         let label = format!("{n:2} {name}");
@@ -219,7 +230,7 @@ fn set_all_off_and_all_on() {
     assert_eq!(h.cli("set http-hardening untrusted all off"), "\n");
     let rows = h.cli("show http-hardening untrusted");
     let lines: Vec<&str> = rows.lines().filter(|l| !l.is_empty()).collect();
-    assert_eq!(lines.len(), 13, "expected 13 rows, got {rows:?}");
+    assert_eq!(lines.len(), 19, "expected 19 rows, got {rows:?}");
     for line in &lines {
         assert!(line.trim_end().ends_with("off"), "every row must be off: {line:?}");
     }

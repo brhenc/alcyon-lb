@@ -8098,20 +8098,23 @@ impl Engine {
     let _ = crate::statcnt::now_ms();
     configure_maxconn(config);
     configure_rate_limits(config);
-    // The `http-hardening` profiles: the implicit `trusted`/`untrusted` first (so a bind
-    // that names one of them has a stable index), then the declared sections in order.
+    // The `http-hardening` profiles: the implicit `untrusted`, `trusted` and `basic-web`
+    // first (so a bind that names one of them has a stable index), then the declared
+    // sections in order.
     {
         let mut profiles: Vec<(String, bool, u32)> = vec![
             ("untrusted".to_string(), true, alcyon_proto::HTTP_HRD_UNTRUSTED_DEFAULT),
             ("trusted".to_string(), true, alcyon_proto::HTTP_HRD_TRUSTED_DEFAULT),
+            ("basic-web".to_string(), true, alcyon_proto::HTTP_HRD_BASIC_WEB_DEFAULT),
         ];
         for p in &config.http_hardening_profiles {
-            // A section named `untrusted` or `trusted` redefines the implicit profile:
-            // HAProxy resets it to the default, then applies the section's directives,
-            // and the profile is no longer implicit.
+            // A section named `untrusted`, `trusted` or `basic-web` redefines the implicit
+            // profile: HAProxy resets it to the default, then applies the section's
+            // directives, and the profile is no longer implicit.
             let idx = match p.name.as_str() {
                 "untrusted" => Some(0),
                 "trusted" => Some(1),
+                "basic-web" => Some(2),
                 _ => None,
             };
             match idx {

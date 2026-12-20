@@ -4,7 +4,8 @@
 //! mask of options each one currently has on.
 //!
 //! Built once at engine start (`build_shared_state`) from the config's
-//! `http-hardening` sections plus the two implicit profiles (`trusted`/`untrusted`), and
+//! `http-hardening` sections plus the three implicit profiles (`basic-web`, `trusted`,
+//! `untrusted`), and
 //! read per request by the H1 parser through the listener's index. `set http-hardening`
 //! flips a bit of a profile's mask at run time; the next request on a bind that uses the
 //! profile sees the new mask. Reads are a plain (write-free) atomic load, writes are a
@@ -86,23 +87,20 @@ pub fn set_mask(idx: u32, mask: u32) {
     entry.mask.store(mask, Ordering::Relaxed);
 }
 
-/// The options of profile `idx`, as `(number, name, on)` rows in option order.
-pub fn options_at(idx: u32) -> Vec<(u32, &'static str, bool)> {
+/// The options of profile `idx`, as `(number, name, dir, on)` rows in option order.
+pub fn options_at(idx: u32) -> Vec<(u32, &'static str, &'static str, bool)> {
     let entry = registry().and_then(|reg| reg.get(idx as usize)).expect("profile index is in range");
     let mask = entry.mask.load(Ordering::Relaxed);
     let mut rows = Vec::new();
     for opt in alcyon_proto::HTTP_HARDENING_OPTIONS.iter() {
-        rows.push((opt.number, opt.name, mask & opt.bit != 0));
+        rows.push((opt.number, opt.name, opt.dir, mask & opt.bit != 0));
     }
     rows
 }
 
-
 /// The `show http-hardening <name>` row for one option: `"<n> <name>"` padded to column 44,
-/// then the direction (`req` for the two request-direction reject checks, `-` for the rest),
-/// then the state.
-pub fn row(number: u32, name: &str, on: bool) -> String {
-    let dir = if number <= 2 { "req" } else { "-" };
+/// then the direction (`req`/`res`/`-`, from the option table), then the state.
+pub fn row(number: u32, name: &str, dir: &str, on: bool) -> String {
     let label = format!("{number:2} {name}");
     let mut out = String::with_capacity(64);
     out.push_str(&label);
