@@ -10323,7 +10323,7 @@ pub fn check_converter_args(name: &str, args: &[String]) -> Option<String> {
         // to the runtime check. ES512 is refused: P-521 is not implemented by Alcyon.
         "jwt_verify_cert" => {
             let alg = args.first()?.as_str();
-            if hmac_key_is_var(alg) || matches!(alg, "HS256" | "HS384" | "HS512") {
+            if matches!(alg, "HS256" | "HS384" | "HS512") {
                 return Some("invalid args in converter 'jwt_verify_cert' : HMAC-signed tokens can't be processed by this converter.".to_string());
             }
             if !is_var_ref(alg) {

@@ -388,3 +388,11 @@ fn var_alg_order_against_a_malformed_token() {
         );
     }
 }
+
+// Review (C0350): A1, the doc example, names the algorithm with a variable; the oracle loads
+// it (rc=0 on 3.5-dev11, 2026-12-20). The model's load check took a variable first argument
+// for an HMAC key, as jwt_verify's second argument is, and refused the converter.
+#[test]
+fn a1_variable_algorithm_is_accepted_at_load() {
+    assert_eq!(check_typed_expr("str(a),jwt_verify_cert(txn.jwt_alg,c2VjcmV0)", false), Ok(()));
+}
