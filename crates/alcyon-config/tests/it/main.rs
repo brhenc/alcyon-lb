@@ -25,6 +25,7 @@ mod address_prefixes;
 mod balance_options;
 mod be_unpublished;
 mod bind_keywords;
+mod check_pool_conn_name;
 mod check_rules_parse;
 mod cond_enabled;
 mod http_check_expect_status_code;
