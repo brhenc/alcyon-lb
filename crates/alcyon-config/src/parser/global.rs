@@ -655,6 +655,86 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        "tune.max-rules-at-once" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): `too_many_args(1)`, then
+            // `atol`; a negative value is refused, anything else (including `abc`, which is 0)
+            // is accepted. Alcyon has no yielding ruleset, so the value is read and warned of.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.max-rules-at-once' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            if word.is_empty() {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.max-rules-at-once' expects a positive numeric value"));
+            }
+            let n = super::server_keywords::atol(word);
+            if n < 0 {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.max-rules-at-once' expects a positive numeric value"));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.max-rules-at-once' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
+        "tune.streams-elasticity" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): `too_many_args(1)`, then
+            // `strtol(args[1], &stop, 10)`; the whole word must parse, and it must be 0 or a
+            // percentage of 100 or above. Alcyon has no multiplexed-connection setup target,
+            // so the value is read and warned of.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.streams-elasticity' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            let value = super::strtol_word(word);
+            let ok = match value {
+                Some(v) if !word.is_empty() => v == 0 || v >= 100,
+                _ => false,
+            };
+            if !ok {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.streams-elasticity' expects 0 or a positive percentage value of 100 or above"));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.streams-elasticity' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
+        "tune.ring.queues" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): `too_many_args(1)`, then
+            // `atoi`; 0..=16 (`RING_WAIT_QUEUES`). Alcyon has no ring-buffer write queues, so
+            // the value is read and warned of.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ring.queues' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            let n = super::server_keywords::atol(word);
+            if n < 0 || n > 16 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ring.queues' expects a number between 0 and 16 but got '{}'.", word)));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.ring.queues' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
+        "tune.ssl.ssl-ctx-cache-size" => {
+            // `ssl_parse_global_int` (src/cfgparse-ssl.c): `too_many_args(1)`, then `atoi`;
+            // a negative value is refused. Alcyon has no generated-certificate cache, so the
+            // value is read and warned of.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ssl.ssl-ctx-cache-size' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(v) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.ssl.ssl-ctx-cache-size' expects an integer argument."));
+            };
+            let n = super::server_keywords::atol(&v.text);
+            if n < 0 {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.ssl.ssl-ctx-cache-size' expects a positive numeric value."));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.ssl.ssl-ctx-cache-size' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
+        "tune.ssl.force-private-cache" => {
+            // `ssl_parse_global_int` (src/cfgparse-ssl.c): `too_many_args(0)`, then sets
+            // `global_ssl.private_cache = 1`. Alcyon has no shared session cache, so the
+            // keyword is read and warned of.
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ssl.force-private-cache' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.ssl.force-private-cache' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
         "tune.renice.startup" | "tune.renice.runtime" => {
             // `cfg_parse_tune_renice` (src/cfgparse-global.c): `too_many_args(1)`, then
             // `strtol(args[1], &stop, 10)`; the whole word must parse and lie in -20..=19, and
