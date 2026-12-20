@@ -1296,7 +1296,6 @@ fn section_cond_warnings(
 /// `<kind> http-request header rule` / `<kind> http-response header rule`.
 fn http_section_cond_warnings(
     kind: &str,
-    res_kind: &str,
     acls: &[AclRule],
     has_backend: bool,
     req: &[Located<HttpReqRule>],
@@ -1419,7 +1418,6 @@ pub fn cond_warnings(config: &Config) -> Vec<(u32, String, WarnStyle)> {
         ));
         out.extend(http_section_cond_warnings(
             "frontend",
-            "frontend",
             &f.acls,
             false,
             &f.http_req_rules,
@@ -1438,7 +1436,6 @@ pub fn cond_warnings(config: &Config) -> Vec<(u32, String, WarnStyle)> {
             &b.tcp_res_content_rules,
         ));
         out.extend(http_section_cond_warnings(
-            "backend",
             "backend",
             &b.acls,
             true,
@@ -1459,7 +1456,6 @@ pub fn cond_warnings(config: &Config) -> Vec<(u32, String, WarnStyle)> {
         ));
         out.extend(http_section_cond_warnings(
             "listen",
-            "backend",
             &l.acls,
             true,
             &l.http_req_rules,
