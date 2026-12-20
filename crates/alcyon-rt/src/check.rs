@@ -245,6 +245,11 @@ pub enum CheckSubState {
         send_offset: usize,
         recv_buf: Vec<u8>,
     },
+    SpopRunning {
+        phase: u8,
+        send_offset: usize,
+        recv_buf: Vec<u8>,
+    },
 }
 
 /// Dynamic health check runtime state for a backend server.
@@ -2234,6 +2239,7 @@ pub fn step_check(
                 | CheckSubState::MysqlRunning { .. }
                 | CheckSubState::PgsqlRunning { .. } => ("L7TOUT", "Layer7 timeout", None),
                 CheckSubState::SslHelloRunning { .. } => ("L6TOUT", "Layer6 timeout", None),
+                CheckSubState::SpopRunning { .. } => ("L7TOUT", "Layer7 timeout", None),
                 CheckSubState::TcpRunning { step_idx, .. } => {
                     tcp_timeout_status(tcp_steps_of(check), *step_idx)
                 }
@@ -2400,6 +2406,14 @@ pub fn step_check(
                             };
                             progress_ssl_hello_check(check, fdtab, poller, now, duration)
                         }
+                        Some(ResolvedCheckConfig::Spop) => {
+                            check.run.sub_state = CheckSubState::SpopRunning {
+                                phase: 0,
+                                send_offset: 0,
+                                recv_buf: Vec::new(),
+                            };
+                            progress_spop_check(check, fdtab, poller, now, duration)
+                        }
                         _ => {
                             cleanup_check_socket(check, fdtab, poller);
                             let next = check.schedule_next(now);
@@ -2451,6 +2465,9 @@ pub fn step_check(
             }
             CheckSubState::SslHelloRunning { .. } => {
                 progress_ssl_hello_check(check, fdtab, poller, now, duration)
+            }
+            CheckSubState::SpopRunning { .. } => {
+                progress_spop_check(check, fdtab, poller, now, duration)
             }
             CheckSubState::Idle => {
                 cleanup_check_socket(check, fdtab, poller);
@@ -2512,7 +2529,8 @@ pub fn step_check(
             | ResolvedCheckConfig::Ldap
             | ResolvedCheckConfig::Mysql { .. }
             | ResolvedCheckConfig::Pgsql { .. }
-            | ResolvedCheckConfig::SslHello => {
+            | ResolvedCheckConfig::SslHello
+            | ResolvedCheckConfig::Spop => {
                 match connect_check(proxies, check, None, true) {
                     Ok((sock, _)) => {
                         let raw_fd = sock.as_raw_fd();
@@ -5002,6 +5020,111 @@ fn progress_ssl_hello_check(
         let Some(v) = check_reply::ssl_hello(&recv_buf, eof) else {
             fdtab.clear_ready(raw_fd, true, false);
             check.run.sub_state = CheckSubState::SslHelloRunning { phase, send_offset, recv_buf };
+            return Ok(CheckStep::pending(Some(check.exp)));
+        };
+        return Ok(finish_reply(check, fdtab, poller, now, duration, v));
+    }
+
+    cleanup_check_socket(check, fdtab, poller);
+    let next = check.schedule_next(now);
+    Ok(CheckStep::pending(Some(next)))
+}
+
+/// The HAPROXY-HELLO frame `option spop-check` sends, byte for byte as
+/// `do_parse_spop_check_opt`'s `spop_req` (src/tcpcheck.c): length 78, type 1,
+/// FIN only, stream/frame ids 0, then `supported-versions="2.0"`,
+/// `max-frame-size=16380`, `capabilities=""`, `healthcheck=true`.
+const SPOP_HELLO: &[u8] = &[
+    0x00, 0x00, 0x00, 0x4e, // frame length
+    0x01, // HAPROXY-HELLO
+    0x00, 0x00, 0x00, 0x01, // flags: FIN
+    0x00, 0x00, // stream-id, frame-id
+    0x12, b's', b'u', b'p', b'p', b'o', b'r', b't', b'e', b'd', b'-', b'v', b'e', b'r', b's', b'i', b'o', b'n', b's',
+    0x08, 0x03, b'2', b'.', b'0',
+    0x0e, b'm', b'a', b'x', b'-', b'f', b'r', b'a', b'm', b'e', b'-', b's', b'i', b'z', b'e',
+    0x03, 0xfc, 0xf0, 0x06, // 16380 as a varint
+    0x0c, b'c', b'a', b'p', b'a', b'b', b'i', b'l', b'i', b't', b'i', b'e', b's',
+    0x08, 0x00,
+    0x0b, b'h', b'e', b'a', b'l', b't', b'h', b'c', b'h', b'e', b'c', b'k',
+    0x11, // T_BOOL with the true flag
+];
+
+#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+fn progress_spop_check(
+    check: &mut ServerCheckState,
+    fdtab: &mut FdTab,
+    poller: &mut Poller,
+    now: Tick,
+    duration: u32,
+) -> io::Result<CheckStep> {
+    let Some(raw_fd) = check.run.check_fd else {
+        cleanup_check_socket(check, fdtab, poller);
+        let next = check.schedule_next(now);
+        return Ok(CheckStep::pending(Some(next)));
+    };
+    let Some(sock) = check.sock.as_ref() else {
+        cleanup_check_socket(check, fdtab, poller);
+        let next = check.schedule_next(now);
+        return Ok(CheckStep::pending(Some(next)));
+    };
+
+    let CheckSubState::SpopRunning {
+        mut phase,
+        mut send_offset,
+        mut recv_buf,
+    } = check.run.sub_state.clone()
+    else {
+        cleanup_check_socket(check, fdtab, poller);
+        let next = check.schedule_next(now);
+        return Ok(CheckStep::pending(Some(next)));
+    };
+
+    if phase == 0 {
+        while send_offset < SPOP_HELLO.len() {
+            match check.xprt.send(sock.as_fd(), &SPOP_HELLO[send_offset..]) {
+                Ok(Io::Done(n)) => {
+                    send_offset += n;
+                }
+                Ok(Io::WouldBlock) => {
+                    fdtab.clear_ready(raw_fd, false, true);
+                    check.run.sub_state = CheckSubState::SpopRunning {
+                        phase,
+                        send_offset,
+                        recv_buf,
+                    };
+                    return Ok(CheckStep::pending(Some(check.exp)));
+                }
+                Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    cleanup_check_socket(check, fdtab, poller);
+                    let event = check.on_failure_full(
+                        "L7RSP",
+                        "Layer7 invalid response",
+                        duration,
+                        None,
+                        None,
+                    );
+                    let next = check.schedule_next(now);
+                    check.next_check = next;
+                    return Ok(CheckStep {
+                        next: Some(next),
+                        event,
+                    });
+                }
+            }
+        }
+        phase = 1;
+        send_offset = 0;
+        fdtab.set_interest(raw_fd, Interest::READ);
+        let _ = poller.modify(sock.as_fd(), u64::try_from(raw_fd).unwrap_or(0), true, false);
+    }
+
+    if phase == 1 {
+        // True once nothing more is coming: the server closed, or one buffer is full.
+        let eof = recv_check_reply(&mut check.xprt, sock.as_fd(), &mut recv_buf);
+
+        let Some(v) = check_reply::spop(&recv_buf, eof) else {
+            fdtab.clear_ready(raw_fd, true, false);
+            check.run.sub_state = CheckSubState::SpopRunning { phase, send_offset, recv_buf };
             return Ok(CheckStep::pending(Some(check.exp)));
         };
         return Ok(finish_reply(check, fdtab, poller, now, duration, v));

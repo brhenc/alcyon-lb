@@ -59,7 +59,7 @@ pub(crate) fn parse_healthcheck_directive(
                     Ok(())
                 }
                 "httpchk" => parse_httpchk_option(&mut section.httpchk, tokens, kw),
-                "ssl-hello-chk" | "smtpchk" | "pgsql-check" | "redis-check" | "mysql-check" | "ldap-check" => {
+                "ssl-hello-chk" | "smtpchk" | "pgsql-check" | "redis-check" | "mysql-check" | "ldap-check" | "spop-check" => {
                     parse_proto_check_option(&mut section.proto_check, tokens, kw)?;
                     Ok(())
                 }

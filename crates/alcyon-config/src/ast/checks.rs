@@ -259,6 +259,7 @@ pub enum ProtoCheckConfig {
         user: String,
     },
     SslHello,
+    Spop,
 }
 
 /// The PROXY protocol header a check's connect sends, resolved at load time
@@ -314,6 +315,7 @@ pub enum ResolvedCheckConfig {
         user: String,
     },
     SslHello,
+    Spop,
 }
 
 /// Resolved HTTP health check parameters.
