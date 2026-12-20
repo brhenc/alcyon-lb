@@ -52,7 +52,7 @@ How the code came in:
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
 | Ternary-Bonsai-2.5-27B | 89 |
-| Inkling-2-Mini-Prime v1.1 | 91 |
+| Inkling-2-Mini-Prime v1.1 | 92 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
@@ -494,5 +494,6 @@ How the code came in:
 | 2026-12-20 | C0367-SSLFCRAND | Inkling-2-Mini-Prime v1.1 | `5b9b10a6e0` | not recorded | unmodified model output |
 | 2026-12-20 | C0371-SETHARDEN | Inkling-2-Mini-Prime v1.1 | `56870837c4` | not recorded | unmodified model output |
 | 2026-12-20 | C0378-LOGFMTQPORT | Inkling-2-Mini UD-Q4_K_M | `7434300724` | not recorded | unmodified model output |
+| 2026-12-20 | HASHKEYDNS | Inkling-2-Mini-Prime v1.1 | `3be4f5c451` | not recorded | unmodified model output |
 | 2026-12-20 | HASHKEYDYN | Inkling-2-Mini-Prime v1.1 | `1efec327ee` | not recorded | unmodified model output |
 | 2026-12-20 | HASHKEYMAP | Inkling-2-Mini-Prime v1.1 | `8bb129a61e` | not recorded | unmodified model output |

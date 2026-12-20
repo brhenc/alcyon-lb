@@ -5257,11 +5257,6 @@ impl CliApplet {
                 if let Some(check) = ctx.checks.iter_mut().find(|c| c.proxy() == p_idx && c.server() == s_idx) {
                     check.addr = new;
                 }
-                // `set server addr` changes the address the consistent-hash ring keys off
-                // (`hash-key addr`/`addr-port`): HAProxy rebuilds it via the balancer's
-                // `update_server_eweight` op, so bump the generation to keep the ring in
-                // step (recomputed from the new address on the next pick).
-                ctx.proxies[p_idx].chash.changed();
                 self.finish_msg(&msg);
             }
             Some("fqdn") => {
