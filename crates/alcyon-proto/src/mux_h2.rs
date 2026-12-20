@@ -881,6 +881,9 @@ impl H2MuxContext {
 
     /// Demuxes what waits in `rx_buf` after what held it has drained.
     pub fn resume(&mut self) {
+        // A yield on the RST budget ends here: the parse below yields again if it must, and
+        // a connection that went away has nothing more to demux.
+        self.rst_yielded = false;
         if !self.rx_buf.is_empty() && self.conn_state != H2ConnState::GoAwaySent {
             let _ = MuxH2.parse(self, &[]).map_err(|_| self.ensure_goaway());
         }
