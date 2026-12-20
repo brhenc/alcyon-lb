@@ -119,20 +119,30 @@ impl Expr {
     /// # Errors
     /// Returns an error if the expression syntax or matcher compilation fails.
     pub fn parse(input: &str) -> Result<Self, String> {
-        Self::parse_with(input, true)
+        Self::parse_with(input, true, true)
     }
 
     /// Parses an expression for configuration validation without registering map files into
-    /// [`crate::patref`] before `patref::scan_config` numbers them in configuration order.
+    /// [`crate::patref`] before `patref::scan_config` numbers them in configuration order,
+    /// and without giving its inline patterns a live reference of their own.
     ///
     /// # Errors
     /// As [`Self::parse`].
     pub fn parse_syntax(input: &str) -> Result<Self, String> {
-        Self::parse_with(input, false)
+        Self::parse_with(input, false, false)
+    }
+
+    /// Parses a predefined ACL: maps resolve, but its inline patterns keep the compiled
+    /// copy, as they are process-wide and `scan_config` never numbers them.
+    ///
+    /// # Errors
+    /// As [`Self::parse`].
+    pub(crate) fn parse_shared(input: &str) -> Result<Self, String> {
+        Self::parse_with(input, true, false)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn parse_with(input: &str, resolve_maps: bool) -> Result<Self, String> {
+    fn parse_with(input: &str, resolve_maps: bool, inline_refs: bool) -> Result<Self, String> {
         PARSES.with(|n| n.set(n.get() + 1));
         let mut input = input.trim();
         if input.starts_with('{') && input.ends_with('}') {
@@ -308,13 +318,22 @@ impl Expr {
             Some(Matcher::compile_with_flags(match_method, "", case_insensitive)?)
         } else {
             // The patterns of a `-f` file are read where they are, so that `add acl` and
-            // `del acl` on the stats socket change what the next request matches.
-            let mut list = Vec::with_capacity(patterns.len() + acl_files.len());
+            // `del acl` on the stats socket change what the next request matches. So are
+            // the inline patterns: a live reference of their own, bound to a reader, is
+            // the one copy of them, and `scan_config` numbers it with the others. A
+            // file-only expression gets one too, empty: `HAProxy` gives every expression
+            // its own reference, and `add acl` on it takes effect there.
+            let mut list = Vec::with_capacity(patterns.len() + acl_files.len() + 1);
             for file in acl_files {
                 list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new(file, match_method, case_insensitive)?)));
             }
-            for pattern in &patterns {
-                list.push(Matcher::compile_with_flags(match_method, pattern, case_insensitive)?);
+            if inline_refs {
+                let pat = crate::patref::inline_ref(&patterns);
+                list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new(pat, match_method, case_insensitive)?)));
+            } else {
+                for pattern in &patterns {
+                    list.push(Matcher::compile_with_flags(match_method, pattern, case_insensitive)?);
+                }
             }
             if list.len() == 1 {
                 list.pop()
@@ -421,7 +440,7 @@ impl Expr {
 /// The ACL keywords that are a fetch with a default match method, as `haproxy -dKacl`
 /// lists them: `<family>[_<beg|end|sub|dir|dom|reg|len>]` for the string families, and a
 /// handful of one-off names.
-fn acl_keyword(name: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn acl_keyword(name: &str) -> Option<(&'static str, &'static str)> {
     const FAMILIES: &[(&str, &str)] = &[
         ("base", "base"),
         ("cook", "req.cook"),
@@ -462,7 +481,7 @@ fn acl_keyword(name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// A bare `HAProxy` fetch name whose implementation Alcyon registers under the dotted one.
-fn fetch_alias(name: &str) -> Option<&'static str> {
+pub(crate) fn fetch_alias(name: &str) -> Option<&'static str> {
     let canonical = match name {
         "hdr_val" => "req.hdr_val",
         "hdr_ip" => "req.hdr_ip",
@@ -483,7 +502,7 @@ fn fetch_alias(name: &str) -> Option<&'static str> {
 /// The match method a fetch takes when none is given (`parse_acl_expr` picks it from the
 /// type of the sample): integers for numbers, addresses for IPs, strings otherwise. With
 /// converters, it is the type the last one leaves.
-fn default_match_method(fetch_name: &str, converters: &[(String, Vec<String>)]) -> &'static str {
+pub(crate) fn default_match_method(fetch_name: &str, converters: &[(String, Vec<String>)]) -> &'static str {
     use crate::sample::{SampleType, TypeSpec};
     let reg = crate::registry::sample_registry();
     if let Some((name, _)) = converters.last() {
@@ -515,7 +534,7 @@ fn default_match_method(fetch_name: &str, converters: &[(String, Vec<String>)]) 
 
 /// `pat_parse_dotted_ver`: the patterns of `req.ssl_ver` are `<major>[.<minor>]` numbers, alone
 /// or around a `:` or `-` of a range, each standing for `major << 16 | minor`.
-fn dotted_ver(word: &str) -> Result<String, String> {
+pub(crate) fn dotted_ver(word: &str) -> Result<String, String> {
     let one = |t: &str| -> Result<String, String> {
         let (major, minor) = t.split_once('.').unwrap_or((t, ""));
         let major: i64 = major.parse().map_err(|_| format!("'{word}' is not a dotted number"))?;
@@ -536,7 +555,7 @@ fn dotted_ver(word: &str) -> Result<String, String> {
 
 /// An integer pattern under the operator in force: `gt 5` is the range `6:`, `le 5` is
 /// `:5`; with `eq`, or a value that is a range already, it is taken as is.
-fn int_pattern_with_op(op: &str, value: &str) -> Result<String, String> {
+pub(crate) fn int_pattern_with_op(op: &str, value: &str) -> Result<String, String> {
     if op == "eq" || value.contains([':', '-']) {
         return Ok(value.to_string());
     }
@@ -740,7 +759,7 @@ fn tokenize_matcher_part(input: &str) -> Vec<String> {
     tokens
 }
 
-fn unescape_pattern(s: &str) -> String {
+pub(crate) fn unescape_pattern(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -987,9 +1006,10 @@ mod tests {
                 assert!(!holds(expr, s(m)), "{expr} should not match {m}");
             }
         }
-        // one pattern stays a bare matcher, several make a list
-        assert!(!matches!(Expr::parse("path /a").unwrap().matcher, Some(Matcher::Any(_))));
-        assert!(matches!(Expr::parse("path /a /b").unwrap().matcher, Some(Matcher::Any(_))));
+        // The inline patterns are one live reference, however many there are
+        // (a `-f` file next to them is a second element of the list).
+        assert!(matches!(Expr::parse("path /a").unwrap().matcher, Some(Matcher::File(_))));
+        assert!(matches!(Expr::parse("path /a /b").unwrap().matcher, Some(Matcher::File(_))));
     }
 
     #[test]

@@ -5,10 +5,9 @@
 //! and how the flags of such an expression are listed (C0216 review).
 //!
 //! HAProxy changes the expression's patterns: `add acl #0 /z` makes `/z` match. Alcyon's
-//! inline patterns are compiled into the matcher at load, so the CLI must refuse the change
-//! rather than answer success and drop it (AGENTS.md rule 5). The tests accept either a
-//! refusal or a change that takes effect, so they pass on both binaries; an answer of
-//! success with no effect fails them.
+//! inline patterns live in a reference of their own, read by the matcher, so the change
+//! takes effect (case C0228). The tests accept either a refusal or a change that takes
+//! effect, so they pass on both binaries; an answer of success with no effect fails them.
 //!
 //! Oracle-switchable via `T281_ORACLE=/path/to/haproxy`.
 

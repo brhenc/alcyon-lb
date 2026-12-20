@@ -4129,8 +4129,12 @@ fn socket_file_ident(path: &Path) -> Option<(u64, u64)> {
 /// A proxy's ACLs by name: its own, then the predefined ones, shared by every proxy
 /// (`find_acl_by_name` is searched before `find_acl_default`, so an ACL of the same name
 /// replaces one). T175: compiling the predefined ACLs into each proxy took 20 KB a backend.
-fn compile_acls(acl_rules: &[alcyon_config::AclRule]) -> alcyon_sample::Acls {
-    alcyon_sample::Acls::compile(acl_rules.iter().map(|r| (r.name.as_str(), r.expr.as_str())))
+fn compile_acls(name: &str, acl_rules: &[alcyon_config::AclRule]) -> alcyon_sample::Acls {
+    // The proxy name stamps the inline references the parse makes, so `scan_config`
+    // adopts each proxy's own when two proxies write the same expression (C0228).
+    alcyon_sample::patref::with_build_proxy(name, || {
+        alcyon_sample::Acls::compile(acl_rules.iter().map(|r| (r.name.as_str(), r.expr.as_str())))
+    })
 }
 
 fn init_stick_table(ast: &alcyon_config::StickTableConfigAst, name: &str) -> StickTable {
@@ -7026,7 +7030,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         .map(|ast| Arc::new(init_stick_table(ast, &listen.name)));
 
 
-    let acls = compile_acls(&listen.acls);
+    let acls = compile_acls(&listen.name, &listen.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
         http_res: crate::rule_compiled::http_res(&listen.http_res_rules, &acls),
@@ -7269,7 +7273,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         .as_ref()
         .map(|ast| Arc::new(init_stick_table(ast, &fe.name)));
 
-    let acls = compile_acls(&fe.acls);
+    let acls = compile_acls(&fe.name, &fe.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
         http_res: crate::rule_compiled::http_res(&fe.http_res_rules, &acls),
@@ -7457,7 +7461,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         .map(|ast| Arc::new(init_stick_table(ast, &be.name)));
 
 
-    let acls = compile_acls(&be.acls);
+    let acls = compile_acls(&be.name, &be.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
         http_res: crate::rule_compiled::http_res(&be.http_res_rules, &acls),
