@@ -76,6 +76,7 @@ fuzz_target!(|data: &[u8]| {
         worker_id: 0,
         task: TaskRef::NONE,
         idle_pools: None,
+        global_log: None,
     };
     applet.process_commands(&mut ctx);
 });

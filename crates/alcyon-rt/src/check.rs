@@ -108,6 +108,21 @@ pub fn health_transition(cur: u8, up: bool) -> u8 {
     }
 }
 
+/// The state of a server that is `cur` once `set server health stopping` moves its
+/// operational state: maintenance is kept, a drain is kept, anything else becomes stopping
+/// (`NOLB`). The counter is set by `ServerCheckState::set_stopping`.
+#[must_use]
+pub fn health_transition_stopping(cur: u8) -> u8 {
+    if cur == DRAIN_DOWN {
+        return cur;
+    }
+    match ServerStatus::from(cur) {
+        ServerStatus::Maint => cur,
+        ServerStatus::Drain => cur,
+        _ => ServerStatus::Nolb as u8,
+    }
+}
+
 impl From<u8> for ServerStatus {
     fn from(v: u8) -> Self {
         match v {
@@ -766,6 +781,16 @@ impl ServerCheckState {
         self.health = if up { self.full_health() } else { 0 };
         if self.status != ServerStatus::Maint {
             self.status = if up { self.running() } else { ServerStatus::Down };
+        }
+    }
+
+    /// `set server health stopping`: the counter goes to full health, as for `health up`
+    /// (`cli_parse_set_server`, `src/server.c`), and the operational state becomes stopping
+    /// (`NOLB`), unless the server is in maintenance or draining.
+    pub fn set_stopping(&mut self) {
+        self.health = self.full_health();
+        if self.admin != ServerStatus::Drain && self.status != ServerStatus::Maint && self.status != ServerStatus::Drain {
+            self.status = ServerStatus::Nolb;
         }
     }
 
@@ -5464,6 +5489,45 @@ mod tests {
         assert_eq!(health_transition(DRAIN_DOWN, true), drain);
         assert_eq!(health_transition(down, true), up);
         assert_eq!(health_transition(up, false), down);
+    }
+
+    /// `set server health stopping` on a server that is up, down, draining or in maintenance
+    /// (`health_transition_stopping`): maintenance and drain are kept, anything else becomes
+    /// stopping.
+    #[test]
+    fn health_transition_stopping_keeps_drain_and_maintenance() {
+        let (up, drain, down) = (ServerStatus::Up as u8, ServerStatus::Drain as u8, ServerStatus::Down as u8);
+        assert_eq!(health_transition_stopping(ServerStatus::Maint as u8), ServerStatus::Maint as u8);
+        assert_eq!(health_transition_stopping(drain), drain);
+        assert_eq!(health_transition_stopping(DRAIN_DOWN), DRAIN_DOWN);
+        assert_eq!(health_transition_stopping(up), ServerStatus::Nolb as u8);
+        assert_eq!(health_transition_stopping(down), ServerStatus::Nolb as u8);
+    }
+
+    /// `set_stopping` sets the counter to full health and moves the operational state to
+    /// stopping, unless the server is in maintenance or draining.
+    #[test]
+    fn set_stopping_sets_full_health_and_moves_the_state() {
+        let config = ServerCheckConfig { rise: 2, fall: 2, ..ServerCheckConfig::default() };
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), config, Tick(0));
+        s.status = ServerStatus::Up;
+        s.health = 0;
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Nolb);
+        assert_eq!(s.health, 3);
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Nolb);
+        s.status = ServerStatus::Drain;
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Drain);
+        s.status = ServerStatus::Maint;
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Maint);
+        s.status = ServerStatus::Down;
+        s.admin = ServerStatus::Drain;
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Down);
+        assert_eq!(s.published(), DRAIN_DOWN);
     }
 
     /// The `status` column of a server whose check is off but which runs: `no check`.

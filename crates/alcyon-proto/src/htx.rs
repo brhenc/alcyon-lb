@@ -2896,6 +2896,13 @@ impl Htx {
         self.blocks.clear();
     }
 
+    /// The blocks the list holds room for without growing (T437: what a stream keeps for the
+    /// next one).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.blocks.capacity()
+    }
+
     #[must_use]
     pub fn blocks(&self) -> &[HtxBlock] {
         &self.blocks

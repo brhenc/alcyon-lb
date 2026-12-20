@@ -75,6 +75,9 @@ pub struct DefaultsSection {
     pub balance: Option<BalanceAlgorithm>,
     /// The options of a `balance uri` line (none after any other `balance`).
     pub balance_uri: UriHash,
+    /// `option allbackups`: when every active server is down, balance across all usable
+    /// backups instead of the first one.
+    pub allbackups: bool,
     /// The `cookie` line, inherited by the backends and listens that have none.
     pub cookie: Option<CookieConfig>,
     /// Default server options.
@@ -113,6 +116,10 @@ pub struct DefaultsSection {
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
+    /// `option idle-close-on-response` (`Some(true)`), `no option idle-close-on-response`
+    /// (`Some(false)`), or neither (`None`). Only meaningful in HTTP mode; a `mode tcp`
+    /// frontend/listen is warned about and the option is ignored.
+    pub idle_close_on_response: Option<bool>,
     /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
     /// neither (`None`): on for neither side, as `HAProxy` has it.
     pub nolinger: Option<bool>,
@@ -120,6 +127,9 @@ pub struct DefaultsSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-pretend-keepalive` (`Some(true)`), `no option http-pretend-keepalive`
+    /// (`Some(false)`), or neither (`None`).
+    pub http_pretend_keepalive: Option<bool>,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
@@ -554,6 +564,18 @@ pub struct BindConfig {
     pub quic: bool,
     pub ssl: bool,
     pub crt: Vec<String>,
+    /// `strict-sni`: refuse the handshake (alert 112) when the SNI matches no certificate.
+    /// The last of `strict-sni` / `no-strict-sni` on the line wins (`HAProxy`'s behaviour).
+    pub strict_sni: bool,
+    /// `default-crt <file>`: the certificate served when the SNI matches no certificate of
+    /// the bind (`None` when the line sets none). The first one given wins; the certificate is
+    /// also registered in the SNI tree, like a `crt` one.
+    pub default_crt: Option<String>,
+    /// How many `crt` keywords precede the `default-crt` on the line: where the default
+    /// certificate sits in the line order (the oracle ranks the two default candidates by
+    /// signature priority, ties broken by insertion order). 0 when the line sets no
+    /// `default-crt`.
+    pub default_crt_pos: usize,
     /// Global `issuers-chain-path <dir>` (carried over at load): the directory of issuer
     /// certificates used to complete this bind's chain when a `crt` file carries no chain.
     pub issuers_chain_path: Option<String>,
@@ -581,6 +603,10 @@ pub struct BindConfig {
     /// issues TLS 1.2 session tickets (RFC 5077). The last one given wins; `ssl-default-bind-options`
     /// fills in the `None` case in `apply_ssl_default_versions`.
     pub tls_tickets: Option<bool>,
+    /// `tls-ticket-keys <file>`: the file holding the TLS session-ticket keys (one base64
+    /// 48-byte key per line, at least 3). `None` when the bind does not name one. The file is
+    /// validated at parse time (as HAProxy does); the ring is loaded from it at bind-build.
+    pub tls_ticket_keys: Option<std::path::PathBuf>,
     /// `no-alpn` on the line: do not offer any ALPN on this bind, even when `alpn` is given
     /// (`alpn` resets this, the last one wins).
     pub no_alpn: bool,
@@ -598,6 +624,9 @@ pub struct BindConfig {
     /// `unix` binds only: `bind <path> gid <gid>` or `group <group>`, the UNIX socket
     /// file's owner gid, applied with `chown`. `None` when the bind sets none.
     pub unix_gid: Option<i32>,
+    /// `bind ... nice <n>`: the task nice of the sessions this bind accepts (`-1024..=1024`).
+    /// 0 when the bind sets none, which is the default: the accepted task is left alone.
+    pub nice: i16,
     /// `ssl-load-extra-files` (global): which extra files are looked for when a `crt` PEM
     /// has no private key. `None` when the global section did not set it (the loader then
     /// uses the `HAProxy` default of `all`).
@@ -609,9 +638,23 @@ pub struct BindConfig {
     /// the listener's position on the line (one per address, so `bind a,b` has two). `None`
     /// when the line sets no prefix. Built once at parse time; the stats file writes it.
     pub guid: Option<Box<str>>,
-    /// NEW-IN-3.5 The `http-hardening` profile mask of this bind (`bind ... http-hardening
-    /// <name>`); 0 when the bind applies no profile.
-    pub http_hardening: u32,
+    /// NEW-IN-3.5 The `http-hardening` profile of this bind (`bind ... http-hardening
+    /// <name>`): the index into the in-memory registry, or `None` when the bind applies no
+    /// profile (or the profile is `trusted`/`auto` from a local address). The mask is read
+    /// from the registry for every request head, so `set http-hardening` changes it at run
+    /// time, from the next request of a connection.
+    pub http_hardening: Option<u32>,
+    /// `ciphers <list>`: the TLS 1.2 cipher suites this bind offers, in the order given
+    /// (`HAProxy`'s OpenSSL names, `,`/`:`-separated). `None` when the bind sets none
+    /// (the provider's default). The raw string is kept verbatim, as HAProxy does.
+    pub ciphers: Option<String>,
+    /// `ciphersuites <list>`: the TLS 1.3 cipher suites this bind offers, in the order given
+    /// (IANA names, `,`/`:`-separated). `None` when the bind sets none (the provider's
+    /// default). The raw string is kept verbatim, as HAProxy does.
+    pub ciphersuites: Option<String>,
+    /// `prefer-client-ciphers`: the server chooses the suite by the client's order instead of
+    /// its own.
+    pub prefer_client_ciphers: bool,
 }
 
 impl BindConfig {
@@ -803,6 +846,10 @@ pub struct ListenSection {
     /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
     /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
     pub abortonclose: Option<bool>,
+    /// `option idle-close-on-response` (`Some(true)`), `no option idle-close-on-response`
+    /// (`Some(false)`), or neither (`None`). Only meaningful in HTTP mode; a `mode tcp`
+    /// frontend/listen is warned about and the option is ignored.
+    pub idle_close_on_response: Option<bool>,
     /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
     /// neither (`None`): off, as `HAProxy` has it.
     pub nolinger: Option<bool>,
@@ -810,6 +857,9 @@ pub struct ListenSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-pretend-keepalive` (`Some(true)`), `no option http-pretend-keepalive`
+    /// (`Some(false)`), or neither (`None`).
+    pub http_pretend_keepalive: Option<bool>,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
@@ -863,6 +913,9 @@ pub struct ListenSection {
     pub balance_uri: UriHash,
     /// A `balance` line (own or from `defaults`) was given: `show stat`'s `algo` is `unknown` without one.
     pub balance_set: bool,
+    /// `option allbackups`: when every active server is down, balance across all usable
+    /// backups instead of the first one.
+    pub allbackups: bool,
     /// Stick table configuration.
     pub stick_table: Option<StickTableConfigAst>,
     /// Stick rules.
@@ -1125,9 +1178,11 @@ impl Default for ListenSection {
             buffer_request: false,
             use_proxy_header: false,
             abortonclose: None,
+            idle_close_on_response: None,
             nolinger: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
+            http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
             checkcache: false,
@@ -1151,6 +1206,7 @@ impl Default for ListenSection {
             balance: BalanceAlgorithm::RoundRobin,
             balance_uri: UriHash::default(),
             balance_set: false,
+            allbackups: false,
             stick_table: None,
             stick_rules: Vec::new(),
             tcp_req_inspect_delay: None,
@@ -1286,6 +1342,9 @@ pub struct FrontendSection {
     pub use_proxy_header: bool,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-pretend-keepalive` (`Some(true)`), `no option http-pretend-keepalive`
+    /// (`Some(false)`), or neither (`None`).
+    pub http_pretend_keepalive: Option<bool>,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
@@ -1304,6 +1363,10 @@ pub struct FrontendSection {
     /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
     /// neither (`None`): off, as `HAProxy` has it.
     pub nolinger: Option<bool>,
+    /// `option idle-close-on-response` (`Some(true)`), `no option idle-close-on-response`
+    /// (`Some(false)`), or neither (`None`). Only meaningful in HTTP mode; a `mode tcp`
+    /// frontend is warned about and the option is ignored.
+    pub idle_close_on_response: Option<bool>,
     /// `option dontlog-normal`, `option log-separate-errors` and `option logasap`, as the
     /// `LOG_OPT_*` bits.
     pub log_opts: u8,
@@ -1403,6 +1466,7 @@ impl Default for FrontendSection {
             buffer_request: false,
             use_proxy_header: false,
             http_mode: HttpMode::KeepAlive,
+            http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             dontlognull: false,
             socket_stats: false,
@@ -1410,6 +1474,7 @@ impl Default for FrontendSection {
             disable_h2_upgrade: false,
             h1_adjust: 0,
             nolinger: None,
+            idle_close_on_response: None,
             log_opts: 0,
             stick_table: None,
             stick_rules: Vec::new(),
@@ -1481,6 +1546,9 @@ pub struct BackendSection {
     pub h1_adjust: u8,
     /// The last of `option http-keep-alive`, `http-server-close` and `httpclose`.
     pub http_mode: HttpMode,
+    /// `option http-pretend-keepalive` (`Some(true)`), `no option http-pretend-keepalive`
+    /// (`Some(false)`), or neither (`None`).
+    pub http_pretend_keepalive: Option<bool>,
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
@@ -1511,6 +1579,9 @@ pub struct BackendSection {
     pub balance_uri: UriHash,
     /// A `balance` line (own or from `defaults`) was given: `show stat`'s `algo` is `unknown` without one.
     pub balance_set: bool,
+    /// `option allbackups`: when every active server is down, balance across all usable
+    /// backups instead of the first one.
+    pub allbackups: bool,
     /// The `cookie` line: HTTP session persistence.
     pub cookie: Option<CookieConfig>,
     /// `force-persist` / `ignore-persist` rules, in order.
@@ -1663,6 +1734,7 @@ impl Default for BackendSection {
             nolinger: None,
             h1_adjust: 0,
             http_mode: HttpMode::KeepAlive,
+            http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
             checkcache: false,
@@ -1676,6 +1748,7 @@ impl Default for BackendSection {
             balance: BalanceAlgorithm::RoundRobin,
             balance_uri: UriHash::default(),
             balance_set: false,
+            allbackups: false,
             cookie: None,
             persist_rules: Vec::new(),
             contimeout: None,

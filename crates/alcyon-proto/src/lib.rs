@@ -122,6 +122,10 @@ pub use http_hardening::{
     HTTP_HRD_REJ_USCORE_TLR_NAM,
     HTTP_HRD_TRUSTED_DEFAULT,
     HTTP_HRD_UNTRUSTED_DEFAULT,
+    HTTP_HARDENING_OPTIONS,
+    HttpHardeningOption,
+    option_by_name,
+    option_by_number,
 };
 pub use parser::{
     available, build, Differential, DifferentialStream, HttpParser, HttpStream, Mismatch,

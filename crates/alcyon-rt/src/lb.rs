@@ -145,7 +145,7 @@ pub fn any_full(proxy: &Proxy) -> bool {
 
 /// The backup that takes the traffic when no active server is usable: the first one in
 /// declaration order that is UP and under its `maxconn` (`lbprm.fbck`, set by
-/// `recount_servers`; Alcyon refuses `option allbackups`, which would use them all).
+/// `recount_servers`). With `option allbackups` [`round_robin`] balances over all of them.
 #[must_use]
 pub fn first_backup(proxy: &Proxy) -> Option<usize> {
     (0..proxy.srv_set().len()).find(|&idx| proxy.srv_set().backup_at(idx) && is_selectable(proxy, idx))
@@ -169,7 +169,16 @@ pub fn first_backup(proxy: &Proxy) -> Option<usize> {
 /// a handful of `eb32` operations, here pops and inserts on small sorted vectors whose
 /// capacity is reserved at the rebuild: no allocation either.
 #[derive(Debug, Default)]
-pub struct Fwrr(std::sync::Mutex<Option<Box<FwrrState>>>, std::sync::atomic::AtomicU32);
+pub struct Fwrr(std::sync::Mutex<Option<Box<FwrrPair>>>, std::sync::atomic::AtomicU32);
+
+/// `lbprm.fwrr.act` and `lbprm.fwrr.bck`: the active servers' trees and the backups' ones.
+/// The backups' are only built and synced under `option allbackups`; without it they stay
+/// empty (no allocation).
+#[derive(Debug, Default)]
+struct FwrrPair {
+    act: FwrrState,
+    bck: FwrrState,
+}
 
 impl Fwrr {
     /// A server's weight or state changed: the next pick moves it in the trees
@@ -229,27 +238,28 @@ fn tree_insert(tree: &mut Vec<(u32, usize)>, key: u32, idx: usize) {
 }
 
 impl FwrrState {
-    /// The weight server `idx` counts for in the window.
-    fn eweight(proxy: &Proxy, idx: usize) -> u32 {
-        let backup = proxy.srv_set().backup_at(idx);
+    /// The weight server `idx` counts for in the window of the group `backup` (the backups'
+    /// or the actives'): 0 for a server of the other group.
+    fn eweight(proxy: &Proxy, idx: usize, backup: bool) -> u32 {
+        let is_backup = proxy.srv_set().backup_at(idx);
         let up = proxy.srv_set().status_cell(idx).is_some_and(|s| s.load(Ordering::Relaxed) == ServerStatus::Up as u8);
         let w = proxy.srv_set().weight_at(idx).unwrap_or(1).min(256);
-        if backup || !up { 0 } else { w * BE_WEIGHT_SCALE }
+        if is_backup != backup || !up { 0 } else { w * BE_WEIGHT_SCALE }
     }
 
     /// Rebuild when a server's effective weight is not the one the trees were built with
     /// (`fwrr_init_server_groups`: every usable server in `init`, in declaration order).
-    fn sync(&mut self, proxy: &Proxy) {
+    fn sync(&mut self, proxy: &Proxy, backup: bool) {
         alcyon_sample::work::note(alcyon_sample::work::Op::LbSync, 1);
         let n = proxy.srv_set().len();
         if self.built_from.len() != n {
-            self.rebuild((0..n).map(|i| Self::eweight(proxy, i)));
+            self.rebuild((0..n).map(|i| Self::eweight(proxy, i, backup)));
             return;
         }
         // A server whose weight or state changed is moved where `HAProxy` moves it, and the
         // window goes on (`fwrr_update_server_weight`, `fwrr_set_server_status_up/down`).
         for i in 0..n {
-            let new = Self::eweight(proxy, i);
+            let new = Self::eweight(proxy, i, backup);
             let old = self.built_from[i];
             match (old > 0, new > 0) {
                 (false, false) => self.built_from[i] = new,
@@ -440,19 +450,30 @@ impl FwrrState {
 }
 
 /// The server `balance roundrobin` picks: the next of the active ones in the weighted
-/// order, else the first usable backup alone.
+/// order, else the first usable backup alone, or, with `option allbackups`, the next of the
+/// backups in their own weighted order (`fwrr_get_next_server` on `fwrr.bck`).
 #[must_use]
 pub fn round_robin(proxy: &Proxy) -> Option<usize> {
     let mut guard = proxy.fwrr.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Built on first use: a configuration of tens of thousands of backends pays for the
     // ones that balance only.
-    let st = guard.get_or_insert_with(Box::default);
+    let pair = guard.get_or_insert_with(Box::default);
     let generation = proxy.fwrr.1.load(Ordering::Acquire);
-    if st.generation != generation || st.built_from.len() != proxy.srv_set().len() {
-        st.generation = generation;
-        st.sync(proxy);
+    if pair.act.generation != generation || pair.act.built_from.len() != proxy.srv_set().len() {
+        pair.act.generation = generation;
+        pair.act.sync(proxy, false);
     }
-    st.pick(|i| is_server_available(proxy, i)).or_else(|| first_backup(proxy))
+    if let Some(i) = pair.act.pick(|i| is_server_available(proxy, i)) {
+        return Some(i);
+    }
+    if !proxy.allbackups {
+        return first_backup(proxy);
+    }
+    if pair.bck.generation != generation || pair.bck.built_from.len() != proxy.srv_set().len() {
+        pair.bck.generation = generation;
+        pair.bck.sync(proxy, true);
+    }
+    pair.bck.pick(|i| is_server_available(proxy, i))
 }
 
 /// First Available Server (`balance first`).

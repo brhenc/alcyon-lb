@@ -103,7 +103,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("ciphers", Arg::Word, TLS),
     kw!("ciphersuites", Arg::Word, TLS),
     kw!("client-sigalgs", Arg::Word, TLS),
-    kw!("curves", Arg::Word, TLS),
     kw!("ktls", Arg::Word, TLS),
     kw!("no-renegotiate", Arg::None, TLS),
     kw!("no-tls-tickets", Arg::None, TLS),

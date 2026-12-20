@@ -151,7 +151,9 @@ pub(crate) fn parse_listen_header(
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         use_proxy_header: defaults.is_some_and(|d| d.use_proxy_header),
         abortonclose: defaults.and_then(|d| d.abortonclose),
+        idle_close_on_response: defaults.and_then(|d| d.idle_close_on_response),
         nolinger: defaults.and_then(|d| d.nolinger),
+        http_pretend_keepalive: defaults.and_then(|d| d.http_pretend_keepalive),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
@@ -177,6 +179,7 @@ pub(crate) fn parse_listen_header(
         balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
         balance_set: defaults.is_some_and(|d| d.balance.is_some()),
+        allbackups: defaults.is_some_and(|d| d.allbackups),
         stick_table: None,
         stick_rules: Vec::new(),
         tcp_req_inspect_delay: defaults.and_then(|d| d.tcp_req_inspect_delay),
@@ -288,12 +291,14 @@ pub(crate) fn parse_frontend_header(
         use_proxy_header: defaults.is_some_and(|d| d.use_proxy_header),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
+        idle_close_on_response: defaults.and_then(|d| d.idle_close_on_response),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
         nolinger: defaults.and_then(|d| d.nolinger),
+        http_pretend_keepalive: defaults.and_then(|d| d.http_pretend_keepalive),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         stick_table: None,
         stick_rules: Vec::new(),
@@ -410,6 +415,7 @@ fn backend_from_parts(
         buffer_request: defaults.is_some_and(|d| d.buffer_request),
         abortonclose: defaults.and_then(|d| d.abortonclose),
         nolinger: defaults.and_then(|d| d.nolinger),
+        http_pretend_keepalive: defaults.and_then(|d| d.http_pretend_keepalive),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_SERVER | crate::ast::H1_DROP_REQ_TRAILERS)),
         http_mode: defaults.map_or(HttpMode::KeepAlive, |d| d.http_mode),
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
@@ -424,6 +430,7 @@ fn backend_from_parts(
         balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
         balance_set: defaults.is_some_and(|d| d.balance.is_some()),
+        allbackups: defaults.is_some_and(|d| d.allbackups),
         fullconn: defaults.and_then(|d| d.fullconn),
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
@@ -1353,6 +1360,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         quic: first.quic,
         ssl: false,
         crt: Vec::new(),
+        strict_sni: false,
+        default_crt: None,
+        default_crt_pos: 0,
         issuers_chain_path: None,
         skip_self_issued_ca: false,
         alpn: Vec::new(),
@@ -1365,6 +1375,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         min_ver: None,
         max_ver: None,
         tls_tickets: None,
+        tls_ticket_keys: None,
         no_alpn: false,
         ssl_maxrecord: 0,
         unix_mode: None,
@@ -1372,8 +1383,12 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        nice: 0,
         guid: None,
-        http_hardening: 0,
+        http_hardening: None,
+        ciphers: None,
+        ciphersuites: None,
+        prefer_client_ciphers: false,
     };
     let mut guid_prefix: Option<String> = None;
     let prefix = format!("'bind {}' in section '{section}'", tokens[1].text);
@@ -1397,13 +1412,20 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 i += 1;
             }
             // `default-crt` loads the certificate as the fallback for SNI that does not
-            // match (`bind_parse_crt` with `CKCH_INST_EXPL_DEFAULT`). The first certificate
-            // loaded on the line is the default fallback, so like `crt` it is pushed onto
-            // the same list in line order; the TLS build makes the first pair the default.
+            // match (`bind_parse_crt` with `CKCH_INST_EXPL_DEFAULT`). The certificate is
+            // also registered in the SNI tree, like a `crt` one; the TLS build makes it the
+            // default. The first `default-crt` on the line wins (the oracle loads the
+            // first and ignores the rest).
             "default-crt" => {
-                bind.crt.push(arg(i, "missing certificate location")?.text.clone());
+                let path = arg(i, "missing certificate location")?.text.clone();
+                if bind.default_crt.is_none() {
+                    bind.default_crt = Some(path);
+                    bind.default_crt_pos = bind.crt.len();
+                }
                 i += 1;
             }
+            "strict-sni" => bind.strict_sni = true,
+            "no-strict-sni" => bind.strict_sni = false,
             "verify" => {
                 let a = arg(i, "missing verify method")?;
                 let mode = match a.text.as_str() {
@@ -1472,6 +1494,12 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             }
             "tls-tickets" => {
                 bind.tls_tickets = Some(true);
+            }
+            "tls-ticket-keys" => {
+                let a = arg(i, "missing ticket key file")?;
+                super::ticket_keys::validate_ticket_key_file(a.text.as_str(), &prefix, a.line, a.col)?;
+                bind.tls_ticket_keys = Some(std::path::PathBuf::from(a.text.as_str()));
+                i += 1;
             }
             "proto" => {
                 bind.proto = Some(arg(i, "missing protocol name")?.text.clone());
@@ -1556,6 +1584,21 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                     ));
                 }
                 bind.sock.get_or_insert_with(Default::default).maxconn = Some(val as u32);
+                i += 1;
+            }
+            // `bind_parse_nice`: `atoi`, then the -1024..=1024 range check. The accepted
+            // session's task nice is initialized from the listener's `nice` at accept time.
+            "nice" => {
+                let a = arg(i, "missing value")?;
+                let val = super::server_keywords::atol(&a.text);
+                if !(-1024..=1024).contains(&val) {
+                    return Err(ConfigError::new(
+                        a.line,
+                        a.col,
+                        format!("{prefix} : 'nice' : invalid value {val}, allowed range is -1024..1024"),
+                    ));
+                }
+                bind.nice = val as i16;
                 i += 1;
             }
             // `bind_parse_quic_force_retry`: a flag, on any bind; the QUIC listener reads it.
@@ -1705,10 +1748,24 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             // that is not yet declared is refused (`L11`).
             "http-hardening" => {
                 let a = arg(i, "expects a profile name as argument")?;
-                let mask = crate::ast::http_hardening::resolve_profile_mask(&a.text, true).map_err(|e| {
-                    ConfigError::new(a.line, a.col, format!("{prefix} : 'http-hardening' : {e}"))
+                let idx = crate::ast::http_hardening::profile_index(&a.text).ok_or_else(|| {
+                    ConfigError::new(a.line, a.col, format!("{prefix} : 'http-hardening' : unknown http-hardening profile '{}' (it must be declared before)", a.text))
                 })?;
-                bind.http_hardening = mask;
+                bind.http_hardening = Some(idx);
+                i += 1;
+            }
+            "ciphers" => {
+                let a = arg(i, "expects a cipher list as argument")?;
+                bind.ciphers = Some(a.text.clone());
+                i += 1;
+            }
+            "ciphersuites" => {
+                let a = arg(i, "expects a cipher suite list as argument")?;
+                bind.ciphersuites = Some(a.text.clone());
+                i += 1;
+            }
+            "prefer-client-ciphers" => {
+                bind.prefer_client_ciphers = true;
                 i += 1;
             }
             _ => return Err(super::bind_keywords::unimplemented_bind_keyword(tokens, i, section)),
@@ -1876,11 +1933,14 @@ pub(crate) fn parse_option_listen(
         "http-buffer-request" => proxy.buffer_request = true,
         "http-use-proxy-header" => proxy.use_proxy_header = true,
         "abortonclose" => proxy.abortonclose = Some(true),
+        "idle-close-on-response" => proxy.idle_close_on_response = Some(true),
         "nolinger" => proxy.nolinger = Some(true),
+        "http-pretend-keepalive" => proxy.http_pretend_keepalive = Some(true),
         "http-server-close" => proxy.http_mode = HttpMode::ServerClose,
         "httpclose" => proxy.http_mode = HttpMode::Close,
         "persist" => proxy.persist = true,
         "checkcache" => proxy.checkcache = true,
+        "allbackups" => proxy.allbackups = true,
         "prefer-last-server" => proxy.prefer_last_server = true,
         "http-keep-alive" => proxy.http_mode = HttpMode::KeepAlive,
         "dontlognull" => proxy.dontlognull = true,
@@ -1954,6 +2014,10 @@ pub(crate) fn parse_option_frontend(
     }
     if tokens[1].text == "nolinger" {
         fe.nolinger = Some(true);
+        return Ok(());
+    }
+    if tokens[1].text == "idle-close-on-response" {
+        fe.idle_close_on_response = Some(true);
         return Ok(());
     }
     if tokens[1].text == "abortonclose" {
@@ -2048,10 +2112,12 @@ pub(crate) fn parse_option_backend(
         "http-buffer-request" => be.buffer_request = true,
         "abortonclose" => be.abortonclose = Some(true),
         "nolinger" => be.nolinger = Some(true),
+        "http-pretend-keepalive" => be.http_pretend_keepalive = Some(true),
         "http-server-close" => be.http_mode = HttpMode::ServerClose,
         "httpclose" => be.http_mode = HttpMode::Close,
         "persist" => be.persist = true,
         "checkcache" => be.checkcache = true,
+        "allbackups" => be.allbackups = true,
         "prefer-last-server" => be.prefer_last_server = true,
         "h1-case-adjust-bogus-server" => be.h1_adjust |= crate::ast::H1_ADJ_SERVER,
         "http-drop-request-trailers" => be.h1_adjust |= crate::ast::H1_DROP_REQ_TRAILERS,
@@ -2092,11 +2158,14 @@ pub(crate) fn parse_no_listen(proxy: &mut ListenSection, tokens: &[Token], kw: &
         Some("http-buffer-request") => proxy.buffer_request = false,
         Some("http-use-proxy-header") => proxy.use_proxy_header = false,
         Some("abortonclose") => proxy.abortonclose = Some(false),
+        Some("idle-close-on-response") => proxy.idle_close_on_response = Some(false),
         Some("nolinger") => proxy.nolinger = Some(false),
+        Some("http-pretend-keepalive") => proxy.http_pretend_keepalive = Some(false),
         Some("http-server-close") if proxy.http_mode == HttpMode::ServerClose => proxy.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if proxy.http_mode == HttpMode::Close => proxy.http_mode = HttpMode::KeepAlive,
         Some("persist") => proxy.persist = false,
         Some("checkcache") => proxy.checkcache = false,
+        Some("allbackups") => proxy.allbackups = false,
         Some("prefer-last-server") => proxy.prefer_last_server = false,
         Some("dontlognull") => proxy.dontlognull = false,
         Some("socket-stats") => proxy.socket_stats = false,
@@ -2132,6 +2201,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("http-buffer-request") => fe.buffer_request = false,
         Some("http-use-proxy-header") => fe.use_proxy_header = false,
         Some("nolinger") => fe.nolinger = Some(false),
+        Some("idle-close-on-response") => fe.idle_close_on_response = Some(false),
         Some("http-server-close") if fe.http_mode == HttpMode::ServerClose => fe.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if fe.http_mode == HttpMode::Close => fe.http_mode = HttpMode::KeepAlive,
         Some("dontlognull") => fe.dontlognull = false,
@@ -2161,10 +2231,12 @@ pub(crate) fn parse_no_backend(be: &mut BackendSection, tokens: &[Token], kw: &T
         Some("http-buffer-request") => be.buffer_request = false,
         Some("abortonclose") => be.abortonclose = Some(false),
         Some("nolinger") => be.nolinger = Some(false),
+        Some("http-pretend-keepalive") => be.http_pretend_keepalive = Some(false),
         Some("http-server-close") if be.http_mode == HttpMode::ServerClose => be.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if be.http_mode == HttpMode::Close => be.http_mode = HttpMode::KeepAlive,
         Some("persist") => be.persist = false,
         Some("checkcache") => be.checkcache = false,
+        Some("allbackups") => be.allbackups = false,
         Some("prefer-last-server") => be.prefer_last_server = false,
         Some("h1-case-adjust-bogus-server") => be.h1_adjust &= !crate::ast::H1_ADJ_SERVER,
         Some("http-drop-request-trailers") => be.h1_adjust &= !crate::ast::H1_DROP_REQ_TRAILERS,

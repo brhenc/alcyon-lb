@@ -54,9 +54,16 @@ pub enum Op {
     /// An HTTP/3 owner woken for the pass it is in by its stream (run or release): counted in
     /// debug builds only (T614b). One of the two wakes was a pass late before L2.
     H3OwnerWakeNow = 15,
+    /// A step of an HTTP/3 owner (`step_h3_owner_links`): counted in debug builds only
+    /// (H3-E0).
+    H3OwnerStep = 16,
+    /// An HTTP/3 owner queued for the next pass by its own step, after a stream's request or
+    /// response moved: counted in debug builds only (H3-E0). Before H3-E0 one at least a
+    /// request, the response handed to quinn whole or not.
+    H3OwnerRequeue = 17,
 }
 
-const OPS: usize = 16;
+const OPS: usize = 18;
 
 thread_local! {
     static COUNTS: [Cell<u64>; OPS] = const { [const { Cell::new(0) }; OPS] };

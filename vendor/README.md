@@ -39,6 +39,11 @@ rustls 0.24 provider, a fork of `rustls-ring` 0.24.0-dev.3. What it wipes and wh
 3. `rustls-ringalcyon/src/lib.rs`: the provider's `Ring` value prints as `RingAlcyon` (`Debug`), so a
    `CryptoProvider` tells which of the two crates it comes from (`secure_random`); their
    `DEFAULT_PROVIDER`s are otherwise alike, and a `const` has no address to tell them by. Ported back to ring-alcyon as bc75ed8 (with the licence files); only change 2 is vendor-specific.
+4. `rustls-ringalcyon/src/verify.rs` and its re-exports in `src/lib.rs` (C0350, 2026-12-20): the
+   fixed-length ECDSA P-256/P-384 and the RSA PKCS#1/PSS `VerificationAlgorithm`s, and
+   `verify_jws_signature`, for `jwt_verify_cert` (`alcyon-tls/src/jws.rs`). Not
+   `SignatureVerificationAlgorithm`s and not in `ALL_VERIFICATION_ALGS`, so TLS is unchanged. Not
+   in ring-alcyon; changes 2 and 4 are vendor-specific.
 
 ### Running ring's own tests
 
@@ -49,7 +54,7 @@ From the fork, not from here (it has the test vectors):
 ### Updating
 
 `git -C ~/ring-ibex archive <commit> | tar -x -C /tmp/ringalcyon`, drop `tests/` and the
-`Cargo.lock`s, copy over `vendor/ringalcyon` and `vendor/rustls-ringalcyon`, apply the three changes
+`Cargo.lock`s, copy over `vendor/ringalcyon` and `vendor/rustls-ringalcyon`, apply the four changes
 above (or drop the ones the fork now carries), update the commit here, then
 `cargo build --offline -p alcyon-tls` and `cargo test -p alcyon-tls --test it crypto_provider::`.
 
@@ -115,6 +120,34 @@ The first vendor commit is the pristine 0.11.18; each change below is its own co
    only once a frame was acknowledged, so a connection without ACK_FREQUENCY pays two counter
    increments). Test: `crates/alcyon-rt/tests/it/quic_ack_frequency_compliance.rs`
    (quinn-proto's own end-to-end suite is not built here).
+9. `src/connection/streams/state.rs` `queue_max_stream_id` (upstreamable: yes): MAX_STREAMS is
+   announced once more than half of the stream window has been freed, as HAProxy does
+   (`mux_quic.c`, `cl_bidi_r > ms_bidi_rel / 2`), not 1/8. With 100 streams quinn sent an
+   ACK + MAX_STREAMS-only datagram every 13 requests (152 per 2000 at `-c1 -m1`, HAProxy 39):
+   0.057 server datagrams per request. Test: `streams::state::tests::max_streams_waits_for_half_the_window`.
+10. H3-B (upstreamable: yes): `src/connection/{mod,spaces,send_buffer,stats}.rs`, `src/frame.rs`,
+    `src/range_set/{array_range_set,tests}.rs`:
+    - `PacketSpace.sent_packets` is a packet-number-ordered `SentPackets` deque instead of a
+      `BTreeMap<u64, SentPacket>`, with O(1) `pop_front` (`take_first_in_range` / `remove`),
+      front/back hole trimming, and compaction when holes outnumber packets.
+    - `on_ack_received` walks single-range ACKs (`frame::Ack::single_range`) directly via
+      `PacketSpace::take_first_in_range` without building an `ArrayRangeSet` of newly acked
+      numbers or doing a second `lower_bound` lookup.
+    - `detect_lost_packets` returns early after clearing `loss_time` when
+      `!sent_packets.has_below(largest_acked_packet)`, skipping RTT/PTO/range-scan work on
+      in-order ACKs.
+    - `SendBuffer::ack` advances `unacked_segments` directly when `self.acks` is empty and
+      `range.start <= base_offset`, avoiding inserting into and immediately popping `self.acks`.
+    - `ArrayRangeSet::insert` contiguous-append fast path and `ArrayRangeSet::remove` single-range
+      `0..end` prefix fast path (`PendingAcks::subtract_below`).
+    - `poll_transmit` reuses `can_send.other` instead of recomputing `pending.is_empty` and
+      `can_send_1rtt`; `FrameStats::record` marked `#[inline]`.
+    Tests: `range_set::tests::array_range_set_appends_at_the_end_without_a_search`,
+    `range_set::tests::array_range_set_removes_prefix_fast`,
+    `connection::send_buffer::tests::in_order_ack_bypasses_acks_range_set`,
+    `connection::tests::an_in_order_ack_takes_the_fast_path`.
+    `h3fit` (release-perf, slot B, 5 interleaved runs): base `de7625e8` median 84,789 -> 83,581
+    (-1,208 ins/req, -1.42%, zero overlap); `h2s1` 52,265 -> 52,277 (+0.02%).
 
 ### Running quinn-proto's own tests
 

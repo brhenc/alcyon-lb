@@ -157,12 +157,14 @@ pub(crate) fn parse_http_hardening_header(
         }
     }
 
-    // Use the implicit profile's defaults, or inherit, or start empty.
-    let mask = match (name, base_mask) {
-        ("untrusted", _) => HTTP_HRD_UNTRUSTED_DEFAULT,
-        ("trusted", _) => HTTP_HRD_TRUSTED_DEFAULT,
-        (_, Some(mask)) => mask,
-        (_, None) => HTTP_HRD_DEFAULT,
+    // Use the implicit profile's defaults, inherit, or start empty.
+    let mask = match base_mask {
+        Some(mask) => mask,
+        None => match name {
+            "untrusted" => HTTP_HRD_UNTRUSTED_DEFAULT,
+            "trusted" => HTTP_HRD_TRUSTED_DEFAULT,
+            _ => HTTP_HRD_DEFAULT,
+        },
     };
 
     Ok(HttpHardeningProfile {

@@ -33,6 +33,9 @@ fn the_implemented_response_actions_load() {
         "set-log-level err",
         "set-log-level silent",
         "set-log-level alert if { res.len gt 0 }",
+        "set-nice 5",
+        "set-nice -5",
+        "set-nice 5 if { res.len gt 0 }",
         "do-log",
         "reject unless { res.payload(0,0),fix_is_valid }",
         // The stick-counter actions, as on the request side (the id-less `sc-inc-gpc0`
@@ -67,6 +70,16 @@ fn set_log_level_and_do_log_parse_to_their_variants() {
     ));
     let cfg = backend_rule("do-log").expect("do-log");
     assert!(matches!(cfg.backends[0].tcp_res_content_rules[0].action, TcpResAction::DoLog));
+    let cfg = backend_rule("set-nice 5").expect("set-nice 5");
+    assert!(matches!(
+        cfg.backends[0].tcp_res_content_rules[0].action,
+        TcpResAction::SetNice(5)
+    ));
+    let cfg = backend_rule("set-nice -5").expect("set-nice -5");
+    assert!(matches!(
+        cfg.backends[0].tcp_res_content_rules[0].action,
+        TcpResAction::SetNice(-5)
+    ));
 }
 
 #[test]
@@ -76,7 +89,7 @@ fn response_actions_haproxy_refuses_or_alcyon_does_not_run_are_refused() {
         assert!(backend_rule(action).is_err(), "HAProxy refuses tcp-response content {action}");
     }
     // HAProxy accepts these; Alcyon does not run them on the response yet.
-    for action in ["set-nice"] {
+    for action in ["set-bandwidth-limit", "send-spoe-group"] {
         let err = backend_rule(action).expect_err(action);
         assert!(err.message.contains("not implemented"), "{action}: {}", err.message);
     }

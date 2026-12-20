@@ -267,9 +267,10 @@ Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/tls_ha
   sequential probes, run after run, so it is not a concurrency maximum there (it looks like a
   sum over threads). Alcyon reports the real maximum of concurrent sessions: 1 at most, since a
   failed handshake never makes a session.
-- `strict-sni` is refused at load (HAProxy answers a ClientHello with no or an unknown SNI with
-  alert `unrecognized_name` and logs `callback failed`). Implementing it needs the certificate
-  resolver to refuse instead of falling back to the default certificate: a feature, not scheduled.
+- `strict-sni` and `default-crt` are implemented as the oracle does (alert 112 + `callback failed`
+  for an unknown SNI, the `default-crt` certificate as the fallback, the `both 'default-crt' and
+  'strict-sni'` warning). One difference remains: `ssl_fc_sni` returns the SNI as the client sent
+  it (HAProxy) or lowercased (Alcyon, rustls normalizes it).
 - Whether a client that leaves mid-handshake is `Connection closed during SSL handshake` or a
   bare `SSL handshake failure` depends in HAProxy on whether the FIN came with the bytes or
   alone. Alcyon follows the same rule (a whole handshake record read, then a FIN in a read of its
@@ -998,13 +999,32 @@ them (the oracle checks and counts `cps_lim`/`sps_lim`/`ssl_lim` only in src/lis
 ## `ssl-default-{bind,server}-{options,ciphers,ciphersuites,curves}`: refused at load (T655 T0, tradeoff 6.38)
 
 HAProxy hands these to OpenSSL. Alcyon refuses `ssl-default-{bind,server}-ciphers`,
-`-ciphersuites` and `-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
+`-ciphersuites` and `ssl-default-bind-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
 only the version words (`ssl-min-ver`, `ssl-max-ver`, `force-tlsvN`, `no-tlsvN`); any other word
-(`strict-sni`, `no-tls-tickets`, `prefer-client-ciphers`, ...) is refused naming the word. Before this
-they were accepted and dropped: a `strict-sni` default served an unknown SNI. `strict-sni` returns as an
-implementation in a later T655 slice (S1). The oracle accepts all of them. Reg-tests that now fail at
-load: `ssl/ssl_ciphersuites.vtc`, `ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`,
-`quic/ssl_curves_selection.vtc`, `checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
+(`no-tls-tickets`, `prefer-client-ciphers`, ...) is refused naming the word. `strict-sni` is
+accepted and implemented on the `bind` line only; the `ssl-default-{bind,server}-options` form
+is refused naming the word. The oracle accepts all of them. Reg-tests that now fail at load: `ssl/ssl_ciphersuites.vtc`,
+`ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`, `quic/ssl_curves_selection.vtc`,
+`checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
+
+`ssl-default-server-curves` is implemented: it sets the key-exchange groups of every `server` line that
+names none of its own (the server line's `curves` overrides it), filtered through the provider's
+`kx_groups`. A group the provider lacks is refused, naming the group (Alcyon's ring providers offer only
+`X25519`, `secp256r1` and `secp384r1`; OpenSSL also has `secp521r1`, `X448`, `X25519MLKEM768`, ...,
+so a list naming one of those is refused here where the oracle negotiates it). `curves` on a `server`
+line is implemented the same way; `curves` on a `listen` line and `ssl-default-bind-curves` stay refused.
+
+## `bind ... ssl`: `ciphers`, `ciphersuites` and `prefer-client-ciphers` (C0354)
+
+`ciphers` restricts the TLS 1.2 suites a bind offers (OpenSSL names, comma or colon separated,
+in the bind's order), `ciphersuites` the TLS 1.3 ones (IANA names, colon separated), and
+`prefer-client-ciphers` makes the server pick by the client's order; without it the server picks
+by its own order, as HAProxy does. The names are validated against the rustls provider at load:
+a name the provider lacks is refused naming the raw list (`unable to set SSL cipher list to '<raw>'`,
+`unable to set TLS 1.3 cipher suites to '<raw>'`), and a list with no name is refused the same way.
+OpenSSL cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, `DEFAULT`, `@SECLEVEL=2`, ...), which the
+oracle accepts, are refused: `ciphers` takes suite names only, and the refusal says so.
+The `add server` and `ssl-default-*-ciphers`/`-ciphersuites` refusals above are unchanged.
 
 ## An idle process: what still wakes it (T659)
 
@@ -1141,6 +1161,23 @@ Deliberate security difference at bind time (stricter than HAProxy):
   leaves any existing non-socket untouched. Existing stale or live UNIX sockets are replaced
   atomically.
 
+## `bind ... shards <n>|by-thread|by-group`: refused at load
+
+HAProxy 3.5-dev11 accepts `shards` on a `bind` line: `shards 2` creates two listeners on the
+same address, each serving a fair share of the threads attached to the bind (measured: 2
+listening sockets on the port with `nbthread 4`, `thread-groups 1`); `shards by-thread`
+creates one per thread (4 sockets, one per thread); `shards by-group` creates one per thread
+group (1 socket with `thread-groups 1`). `shards 0` is refused ("invalid value 0, allowed
+range is 1..1024 or 'by-thread'") and `shards` on a server line is refused ("unknown keyword
+'shards'").
+
+Alcyon does not implement sharded listeners. Its listener model is one `SO_REUSEPORT` socket
+per thread per bind (`crates/alcyon-rt/src/listener.rs`), not one socket per shard shared by a
+share of threads, which is what `shards` requires: implementing it would mean replacing the
+accept path with HAProxy's accept-ring model. The keyword is therefore refused at load with
+`'shards' is not supported: shards are not implemented.` (all three forms, and any argument).
+`shards` on a server line is refused as an unknown keyword, as on HAProxy.
+
 ## `mailers` sections and `email-alert`: accepted, and ignored (no Lua mailer)
 
 HAProxy 3.5 dropped the built-in mail sender. A `mailers` section and a proxy's
@@ -1206,3 +1243,14 @@ row: `dreq`, `ereq`, `eresp`, `wretr`, `wredis`, `srv_abrt`, `comp_*`, `conn_tot
 
 Alcyon preloads `stot`, `bin`, `bout`, `hrsp_*`, `lbtot`, `econ` and `cli_abrt`. The other
 columns are skipped without a warning and start at 0. Case C0197-STATSFILE-COLS wires them.
+
+## `option allbackups` is implemented for `balance roundrobin` only (ALLBKRR)
+
+With `option allbackups` (in the backend, or inherited from `defaults`), HAProxy balances over
+all usable backups when no active server is usable, using the backend's algorithm and the
+backups' weights. Alcyon does this for `balance roundrobin` (a second weighted round-robin
+state for the backups, and `be_conn_free`, `nbsrv` and the weights counting every usable
+backup). For any other `balance` algorithm the configuration is refused at load with
+"'option allbackups' on proxy '<name>' is only implemented for 'balance roundrobin' in
+Alcyon", because the option would be accepted and traffic would still go to the first backup
+only. Later cases lift the refusal one algorithm at a time.

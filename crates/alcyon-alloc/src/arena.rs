@@ -50,6 +50,14 @@ pub struct Published {
     live: usize,
 }
 
+impl Published {
+    /// The slots in use as last published.
+    #[must_use]
+    pub const fn live(&self) -> usize {
+        self.live
+    }
+}
+
 impl ArenaStats {
     #[must_use]
     pub const fn new(name: &'static str, size: usize, align: usize, file: &'static str, line: u32) -> Self {
