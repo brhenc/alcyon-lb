@@ -1033,7 +1033,10 @@ impl CliApplet {
             normalized = cli_words(cmd).join(" ");
             &normalized
         };
-        if self.level < CliLevel::required_for(cmd) {
+        if (cmd == "debug dev exit" || cmd.starts_with("debug dev exit ")) && !self.expert {
+            // The expert check comes before the level check (src/cli.c:907), whatever the level.
+            self.finish_msg("This command is restricted to expert mode only.");
+        } else if self.level < CliLevel::required_for(cmd) {
             self.finish_err("Permission denied");
         } else if cmd == "user" || cmd == "operator" {
             // The levels only go down.
@@ -1449,6 +1452,11 @@ impl CliApplet {
             }
         } else if cmd == "debug dev write" || cmd.starts_with("debug dev write ") {
             self.handle_debug_dev_write(cmd);
+        } else if cmd == "debug dev exit" || cmd.starts_with("debug dev exit ") {
+            // src/debug.c:1124: atoi of the word after the command, the low 8 bits of the
+            // result are the status. Exits at once: no reply is flushed, no shutdown runs.
+            let code = atoi(cmd.split_whitespace().nth(3).unwrap_or(""));
+            std::process::exit(i32::from(code as u8));
         } else if cmd == "debug dev loop" || cmd.starts_with("debug dev loop ") {
             if !self.expert {
                 self.finish_msg("This command is restricted to expert mode only.");

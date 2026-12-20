@@ -724,6 +724,7 @@ mod version_fetches;
 mod wait_for_body;
 mod wait_for_body_no_fail;
 mod watchdog;
+mod devexit;
 mod webstats_scope;
 mod websocket_handshake;
 mod when_applet;
