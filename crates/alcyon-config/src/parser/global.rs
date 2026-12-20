@@ -1905,6 +1905,32 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        // `ssl_parse_global_int` over `ssl_parse_global_keyupdate_rate_limit` (src/cfgparse-ssl.c):
+        // the argument is read `atoi`-style (a non-numeric word is 0), a missing argument and a
+        // negative value are refused; a second occurrence overwrites the value, like HAProxy.
+        "tune.ssl.keyupdate-rate-limit" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a number (KeyUpdates/s, 0 to disable).")));
+            };
+            let n = c_atoi(&arg.text);
+            if n < 0 {
+                return Err(ConfigError::new(arg.line, arg.col, format!("'{name}' expects a positive number.")));
+            }
+            global.tune_ssl_keyupdate_rate_limit = n as usize;
+            // Alcyon's TLS layer (rustls) exposes no KeyUpdate event, so the limit is carried
+            // but not enforced: say so, naming the keyword, never silently.
+            global.load_warnings.push(LoadWarning {
+                line: kw.line,
+                alert: false,
+                text: format!("'{name}' has no effect: Alcyon's TLS layer cannot count KeyUpdate messages."),
+                style: crate::ast::global::WarnStyle::Tight,
+            });
+            Ok(())
+        }
         // `ssl_parse_global_int` over `ssl_parse_global_cachesize` (src/cfgparse-ssl.c): the
         // argument is read `atoi`-style (a non-numeric word is 0), a missing argument and a
         // negative value are refused; a second occurrence overwrites the value, like HAProxy.
