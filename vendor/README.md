@@ -39,6 +39,11 @@ rustls 0.24 provider, a fork of `rustls-ring` 0.24.0-dev.3. What it wipes and wh
 3. `rustls-ringalcyon/src/lib.rs`: the provider's `Ring` value prints as `RingAlcyon` (`Debug`), so a
    `CryptoProvider` tells which of the two crates it comes from (`secure_random`); their
    `DEFAULT_PROVIDER`s are otherwise alike, and a `const` has no address to tell them by. Ported back to ring-alcyon as bc75ed8 (with the licence files); only change 2 is vendor-specific.
+4. `rustls-ringalcyon/src/verify.rs` and its re-exports in `src/lib.rs` (C0350, 2026-12-20): the
+   fixed-length ECDSA P-256/P-384 and the RSA PKCS#1/PSS `VerificationAlgorithm`s, and
+   `verify_jws_signature`, for `jwt_verify_cert` (`alcyon-tls/src/jws.rs`). Not
+   `SignatureVerificationAlgorithm`s and not in `ALL_VERIFICATION_ALGS`, so TLS is unchanged. Not
+   in ring-alcyon; changes 2 and 4 are vendor-specific.
 
 ### Running ring's own tests
 
@@ -49,7 +54,7 @@ From the fork, not from here (it has the test vectors):
 ### Updating
 
 `git -C ~/ring-ibex archive <commit> | tar -x -C /tmp/ringalcyon`, drop `tests/` and the
-`Cargo.lock`s, copy over `vendor/ringalcyon` and `vendor/rustls-ringalcyon`, apply the three changes
+`Cargo.lock`s, copy over `vendor/ringalcyon` and `vendor/rustls-ringalcyon`, apply the four changes
 above (or drop the ones the fork now carries), update the commit here, then
 `cargo build --offline -p alcyon-tls` and `cargo test -p alcyon-tls --test it crypto_provider::`.
 
