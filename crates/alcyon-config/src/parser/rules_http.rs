@@ -292,8 +292,12 @@ fn atoi_word(text: &str) -> i32 {
 
 /// The argument of `set-nice` (`stream_parse_set_nice`, `src/stream.c`): exactly one, an
 /// integer read `atoi`-style and clamped to -1024..=1024, then the optional condition.
-fn parse_set_nice_arg(list: &str, tokens: &[Token], act_token: &Token) -> Result<(i16, Option<AclCondition>), ConfigError> {
-    let Some(arg) = tokens.get(2) else {
+pub(crate) fn parse_set_nice_arg(list: &str, tokens: &[Token], act_token: &Token, tcp_trailing: bool) -> Result<(i16, Option<AclCondition>), ConfigError> {
+    // The argument follows the action keyword wherever it sits: `http-request|response`
+    // rules keep it at `tokens[2]`, `tcp-request|response content` rules one further along
+    // (`tokens[3]`).
+    let act_idx = tokens.iter().position(|t| std::ptr::eq(t, act_token)).unwrap_or(1);
+    let Some(arg) = tokens.get(act_idx + 1) else {
         return Err(ConfigError::new(
             act_token.line,
             act_token.col,
@@ -301,7 +305,12 @@ fn parse_set_nice_arg(list: &str, tokens: &[Token], act_token: &Token) -> Result
         ));
     };
     let nice = atoi_word(&arg.text).clamp(-1024, 1024);
-    Ok((nice as i16, expect_cond_in(list, tokens, 3, act_token)?))
+    let cond = if tcp_trailing {
+        super::parse_rule_condition(tokens, act_idx + 2).map(|(_, cond)| cond)?
+    } else {
+        expect_cond_in(list, tokens, act_idx + 2, act_token)?
+    };
+    Ok((nice as i16, cond))
 }
 
 /// The optional `rst-ttl <1-255>` of a `silent-drop` rule, `tokens[at]` on: the TTL and the
@@ -1354,7 +1363,7 @@ fn parse_http_req_rule_at(
     } else if act_str == "set-nice" {
         // `stream_parse_set_nice` (src/stream.c): the stream's task runs with the nice from
         // its next wakeup on.
-        let (nice, cond) = parse_set_nice_arg("http-request", tokens, act_token)?;
+        let (nice, cond) = parse_set_nice_arg("http-request", tokens, act_token, false)?;
         rules.push(HttpReqRule { action: HttpReqAction::SetNice(nice), cond, line: 0 });
     } else {
         return Err(ConfigError::new(
@@ -1655,7 +1664,7 @@ fn parse_http_res_rule_at(
         let (level, cond) = parse_set_log_level_arg("http-response", tokens, act_token, false)?;
         rules.push(HttpResRule { action: HttpResAction::SetLogLevel(level), cond, line: 0 });
     } else if act_str == "set-nice" {
-        let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token)?;
+        let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token, false)?;
         rules.push(HttpResRule { action: HttpResAction::SetNice(nice), cond, line: 0 });
     } else if act_str == "set-fc-tos" || act_str == "set-tos" {
         // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).

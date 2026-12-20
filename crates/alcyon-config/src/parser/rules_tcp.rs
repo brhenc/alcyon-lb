@@ -458,7 +458,7 @@ fn parse_tcp_res_content_at(
     let name = act.split('(').next().unwrap_or(act);
     if matches!(
         name,
-        "send-spoe-group" | "set-nice" | "set-vars-from-map" | "set-bandwidth-limit"
+        "send-spoe-group" | "set-vars-from-map" | "set-bandwidth-limit"
     ) {
         return Err(ConfigError::new(at.line, at.col, format!("'tcp-response content {name}' is not implemented")));
     }
@@ -483,6 +483,7 @@ fn parse_tcp_res_content_at(
             TcpReqContentAction::SetVarFmt { var_name, fmt } => TcpResAction::SetVarFmt { var_name, fmt },
             TcpReqContentAction::UnsetVar { var_name } => TcpResAction::UnsetVar { var_name },
             TcpReqContentAction::SetLogLevel(level) => TcpResAction::SetLogLevel(level),
+            TcpReqContentAction::SetNice(nice) => TcpResAction::SetNice(nice),
             TcpReqContentAction::DoLog => TcpResAction::DoLog,
             TcpReqContentAction::SetFcTos { expr } => TcpResAction::SetFcTos { expr },
             TcpReqContentAction::SetFcMark { expr } => TcpResAction::SetFcMark { expr },
@@ -511,7 +512,7 @@ fn parse_tcp_res_content_at(
                         "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'close', \
                          'set-var(*)', 'set-var-fmt(*)', 'unset-var(*)', 'sc-inc-gpc0(*)', \
                          'sc-inc-gpc1(*)', 'sc-set-gpt0(*)', 'sc-inc-gpc(*)', 'sc-add-gpc(*)', \
-                         'sc-set-gpt(*)', 'set-log-level' or 'do-log' (got '{act}')"
+                         'sc-set-gpt(*)', 'set-log-level', 'set-nice' or 'do-log' (got '{act}')"
                     ),
                 ))
             }
@@ -730,6 +731,17 @@ fn parse_tcp_req_content_at(
                 };
                 let (level, cond) = super::rules_http::parse_set_log_level_arg(side, tokens, act_tok, true)?;
                 rules.push(TcpReqContentRule { action: TcpReqContentAction::SetLogLevel(level), cond, line: 0 });
+            }
+            "set-nice" => {
+                // `stream_parse_set_nice` (src/stream.c): one integer, atoi-style, clamped
+                // to -1024..=1024, then the optional condition.
+                let side = if tokens.first().is_some_and(|t| t.text == "tcp-response") {
+                    "tcp-response content"
+                } else {
+                    "tcp-request content"
+                };
+                let (nice, cond) = super::rules_http::parse_set_nice_arg(side, tokens, act_tok, true)?;
+                rules.push(TcpReqContentRule { action: TcpReqContentAction::SetNice(nice), cond, line: 0 });
             }
             other => {
                 return Err(ConfigError::new(

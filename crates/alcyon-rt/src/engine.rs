@@ -4947,6 +4947,8 @@ fn any_proxy_set_nice(proxies: &crate::table::Table) -> bool {
     proxies.iter().any(|p| {
         p.rules.res_has_set_nice
             || p.http_req_rules.iter().any(|r| matches!(r.action, alcyon_config::HttpReqAction::SetNice(_)))
+            || p.tcp_req_content_rules.iter().any(|r| matches!(r.action, alcyon_config::TcpReqContentAction::SetNice(_)))
+            || p.tcp_res_content_rules.iter().any(|r| matches!(r.action, alcyon_config::TcpResAction::SetNice(_)))
     })
 }
 
@@ -10888,6 +10890,11 @@ fn eval_tcp_req_content_rules(
                 // The stream's log level from the next line on (`s->logs.level`).
                 sess.strm.log.log_level = *level;
             }
+            alcyon_config::TcpReqContentAction::SetNice(n) => {
+                // Applied once the pass is over; the scheduler reads it on the next wakeup
+                // (`task_set_nice`).
+                PENDING_NICE.set(Some(*n));
+            }
             alcyon_config::TcpReqContentAction::SetFcTos { expr } | alcyon_config::TcpReqContentAction::SetTos { expr } => {
                 if let Some(tos) = resolve_tos_mark_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx()) {
                     if let Some(fd) = sess.fc_tcp_fd() {
@@ -11071,6 +11078,11 @@ fn eval_tcp_res_content_rules(
             alcyon_config::TcpResAction::SetLogLevel(level) => {
                 // The stream's log level from the next line on (`s->logs.level`).
                 sess.strm.log.log_level = *level;
+            }
+            alcyon_config::TcpResAction::SetNice(n) => {
+                // Applied once the pass is over; the scheduler reads it on the next wakeup
+                // (`task_set_nice`).
+                PENDING_NICE.set(Some(*n));
             }
             alcyon_config::TcpResAction::DoLog => {
                 // One line at the `tcp-res-cont` step (`do_log_action`), at the level the
@@ -15531,9 +15543,9 @@ impl EngineDispatcher<'_> {
                     fc,
                     self.has_observe,
                 );
-                if self.any_set_nice {
-                    flush_pending_nice(self.nice_updates, entry.task);
-                }
+            }
+            if self.any_set_nice && !entry.sess.is_done() {
+                flush_pending_nice(self.nice_updates, entry.task);
             }
 
             let log_line = entry
@@ -16946,6 +16958,11 @@ impl EngineDispatcher<'_> {
                         if res_uses_log_level {
                             RES_LOG_LEVEL.set(*level);
                         }
+                    }
+                    alcyon_config::TcpResAction::SetNice(n) => {
+                        // Applied once the pass is over; the scheduler reads it on the next
+                        // wakeup (`task_set_nice`).
+                        PENDING_NICE.set(Some(*n));
                     }
                     alcyon_config::TcpResAction::DoLog => {
                         if let Some(points) = do_log.as_deref_mut() {
@@ -25355,6 +25372,163 @@ mod unpublished_tests {
 mod nice_updates_tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn tcp_request_content_set_nice_sets_task_nice() {
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
+             frontend fe\n  bind 127.0.0.1:0\n  tcp-request content set-nice 5\n",
+        )
+        .expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let addr = engine.listeners[0].addr();
+
+        fn step_until(engine: &mut Engine, tick: &mut u32, mut cond: impl FnMut(&mut Engine) -> bool) {
+            let mut done = false;
+            for _ in 0..200 {
+                *tick += 5;
+                let _ = engine.step(Tick(*tick));
+                done = cond(engine);
+                if done { break; }
+            }
+            assert!(done, "condition was not met");
+        }
+        let mut tick = 100u32;
+
+        let mut c1 = std::net::TcpStream::connect(addr).expect("connect c1");
+        c1.set_nonblocking(true).expect("nonblocking");
+        c1.write_all(b"hello").expect("write c1");
+
+        step_until(&mut engine, &mut tick, |e| {
+            e.sessions.entries.iter().flatten()
+                .find(|s| !s.parked)
+                .is_some_and(|s| e.scheduler.tasks.get(s.task).nice == 5)
+        });
+
+        let t1 = engine
+            .sessions
+            .entries
+            .iter()
+            .flatten()
+            .find(|e| !e.parked)
+            .map(|e| e.task)
+            .expect("live session");
+        assert_eq!(engine.scheduler.tasks.get(t1).nice, 5, "tcp-request content set-nice 5 must set the task nice");
+        assert!(engine.nice_updates.is_empty(), "nice_updates must be drained after pass");
+    }
+
+    #[test]
+    fn tcp_response_content_set_nice_sets_task_nice() {
+        let be_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind backend");
+        let be_addr = be_listener.local_addr().expect("be addr");
+        std::thread::spawn(move || {
+            for stream in be_listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"response");
+            }
+        });
+        let cfg = alcyon_config::parse_str(&format!(
+            "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
+             frontend fe\n  bind 127.0.0.1:0\n  default_backend be\n\
+             backend be\n  server s1 {be_addr}\n  tcp-response content set-nice -5\n"
+        ))
+        .expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let addr = engine.listeners[0].addr();
+
+        fn step_until(engine: &mut Engine, tick: &mut u32, mut cond: impl FnMut(&mut Engine) -> bool) {
+            let mut done = false;
+            for _ in 0..200 {
+                *tick += 5;
+                let _ = engine.step(Tick(*tick));
+                done = cond(engine);
+                if done { break; }
+            }
+            assert!(done, "condition was not met");
+        }
+        let mut tick = 100u32;
+
+        let mut c1 = std::net::TcpStream::connect(addr).expect("connect c1");
+        c1.set_nonblocking(true).expect("nonblocking");
+        c1.write_all(b"hello").expect("write c1");
+
+        step_until(&mut engine, &mut tick, |e| {
+            e.sessions.entries.iter().flatten()
+                .find(|s| !s.parked)
+                .is_some_and(|s| e.scheduler.tasks.get(s.task).nice == -5)
+        });
+
+        let t1 = engine
+            .sessions
+            .entries
+            .iter()
+            .flatten()
+            .find(|e| !e.parked)
+            .map(|e| e.task)
+            .expect("live session");
+        assert_eq!(engine.scheduler.tasks.get(t1).nice, -5, "tcp-response content set-nice -5 must set the task nice");
+        assert!(engine.nice_updates.is_empty(), "nice_updates must be drained after pass");
+    }
+
+    #[test]
+    fn http_mode_tcp_response_content_set_nice_sets_task_nice() {
+        let be_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind backend");
+        let be_addr = be_listener.local_addr().expect("backend addr");
+        std::thread::spawn(move || {
+            for stream in be_listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let cfg = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
+             frontend fe\n  bind 127.0.0.1:0\n  default_backend be\n\
+             backend be\n  server s1 {be_addr}\n  tcp-response content set-nice 5\n"
+        ))
+        .expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let addr = engine.listeners[0].addr();
+
+        fn step_until(engine: &mut Engine, tick: &mut u32, mut cond: impl FnMut(&mut Engine) -> bool) {
+            let mut done = false;
+            for _ in 0..200 {
+                *tick += 5;
+                let _ = engine.step(Tick(*tick));
+                done = cond(engine);
+                if done { break; }
+            }
+            assert!(done, "condition was not met");
+        }
+        let mut tick = 100u32;
+
+        let mut c1 = std::net::TcpStream::connect(addr).expect("connect c1");
+        c1.set_nonblocking(true).expect("nonblocking");
+        c1.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").expect("write c1");
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        step_until(&mut engine, &mut tick, |_| {
+            if let Ok(n) = c1.read(&mut tmp) {
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            buf.windows(12).any(|w| w == b"HTTP/1.1 200")
+        });
+
+        let t1 = engine
+            .sessions
+            .entries
+            .iter()
+            .flatten()
+            .find(|e| !e.parked)
+            .map(|e| e.task)
+            .expect("live session");
+        assert_eq!(engine.scheduler.tasks.get(t1).nice, 5, "HTTP-mode tcp-response content set-nice 5 must set the task nice");
+        assert!(engine.nice_updates.is_empty(), "nice_updates must be drained after pass");
+    }
 
     #[test]
     fn nice_updates_drained_and_does_not_overwrite_reused_task_ref() {
