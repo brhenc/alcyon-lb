@@ -2205,8 +2205,7 @@ pub(crate) fn parse_global_directive(
         | "ssl-default-server-ciphers"
         | "ssl-default-bind-ciphersuites"
         | "ssl-default-server-ciphersuites"
-        | "ssl-default-bind-curves"
-        | "ssl-default-server-curves" => Err(ConfigError::new(
+        | "ssl-default-bind-curves" => Err(ConfigError::new(
             kw.line,
             kw.col,
             format!(
@@ -2214,6 +2213,22 @@ pub(crate) fn parse_global_directive(
                 kw.text
             ),
         )),
+        // `ssl_parse_global_curves` (`src/cfgparse-ssl.c`): the list is validated here (a
+        // bogus name is refused where the global is parsed, as HAProxy refuses it via its
+        // internal httpclient server); the list is stored for `apply_ssl_default_curves`.
+        "ssl-default-server-curves" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, "global statement 'ssl-default-server-curves' expects a curves suite as an arguments."));
+            };
+            let text = arg.text.as_str();
+            let list = crate::curve::parse_curves_list(text).map_err(|e| ConfigError::new(arg.line, arg.col, e))?;
+            global.ssl_default_server_curves = Some(list);
+            Ok(())
+        }
         // The version words reach `apply_ssl_default_versions` (`mod.rs`) and from there every bind / server.
         "ssl-default-bind-options" => {
             let (range, no_tls_tickets) = super::tls_versions::default_options_range(tokens, "ssl-default-bind-options")?;

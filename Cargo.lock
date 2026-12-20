@@ -186,6 +186,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "alcyon-alloc",
+ "alcyon-config",
  "alcyon-crypt",
  "alcyon-proto",
  "alcyon-regex",
