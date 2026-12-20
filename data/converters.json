@@ -1458,6 +1458,15 @@
     "line": 6078
   },
   {
+    "keyword": "jwt_verify_secret",
+    "process": "sample_conv_jwt_verify_secret",
+    "arg_mask": "ARG2(2,STR,STR)",
+    "in_type": "SMP_T_BIN",
+    "out_type": "SMP_T_SINT",
+    "file": "src/jwt.c",
+    "line": 0
+  },
+  {
     "keyword": "when",
     "process": "sample_conv_when",
     "arg_mask": "ARG3(1,STR,STR,STR)",

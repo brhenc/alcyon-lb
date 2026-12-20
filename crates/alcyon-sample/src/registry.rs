@@ -104,6 +104,72 @@ fn worker_id() -> &'static str {
     WORKER_ID.get_or_init(generate_uuid_v7)
 }
 
+/// `jwt_verify` / `jwt_verify_secret` (T331, T281): verify an HMAC-signed JWT. The algorithm
+/// comes from the first argument alone (the token's own "alg" is not compared), names are case
+/// sensitive, and the result is 1, 0 or a negative code (-1 unknown algorithm, -2 unmanaged
+/// algorithm, -3 invalid token). `public_key_code` is the negative code a public-key algorithm
+/// answers: -5 for `jwt_verify` (which loads public keys), -2 for `jwt_verify_secret` (which
+/// never does).
+fn jwt_verify_impl(smp: Sample, args: &[String], public_key_code: i64) -> Option<Sample> {
+    let token = match smp {
+        Sample::Str(v) => v,
+        Sample::Bin(b) => String::from_utf8_lossy(&b).into_owned(),
+        _ => return None,
+    };
+    // As `chunk_printf("%.*s")` makes them in HAProxy: cut at the first NUL, and an
+    // empty one is no sample. The argument is taken as written, spaces included.
+    let resolve = |arg: &str| -> Option<String> {
+        let mut v = if hmac_key_is_var(arg) {
+            crate::vars::var_arg_str(arg)
+        } else {
+            Some(arg.to_string())
+        }?;
+        v.truncate(v.find('\0').unwrap_or(v.len()));
+        (!v.is_empty()).then_some(v)
+    };
+    let alg = resolve(args.first()?)?;
+    let key = resolve(args.get(1)?)?;
+    // jwt_verify(): the algorithm first (-1 unknown, -2 "none" without
+    // jwt.allow_none_alg), then the token (-3), and only then the key.
+    let digest_name = match alg.as_str() {
+        "HS256" => Some("sha256"),
+        "HS384" => Some("sha384"),
+        "HS512" => Some("sha512"),
+        "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512" => None,
+        "none" => return Some(Sample::Sint(-2)),
+        _ => return Some(Sample::Sint(-1)),
+    };
+    let mut parts = token.split('.');
+    let (Some(jose), Some(claims), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Some(Sample::Sint(-3));
+    };
+    // HAProxy's base64url table maps '=' to the same value as '_', and nothing else is skipped.
+    let sig = sig.replace('=', "_");
+    let sig_ok = !sig.is_empty() && sig.len() % 4 != 1 && sig.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    let Some(sig_bytes) = base64_decode(&sig, true, false).filter(|_| sig_ok) else {
+        return Some(Sample::Sint(-3));
+    };
+    let Some(digest_name) = digest_name else {
+        return Some(Sample::Sint(public_key_code));
+    };
+    let (digest, block) = hmac_digest(digest_name)?;
+    let mut key = key.into_bytes();
+    if key.len() > block {
+        key = digest(&key);
+    }
+    key.resize(block, 0);
+    let mut inner: Vec<u8> = key.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(jose.as_bytes());
+    inner.push(b'.');
+    inner.extend_from_slice(claims.as_bytes());
+    let mut outer: Vec<u8> = key.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&digest(&inner));
+    let expected = digest(&outer);
+    // Constant-time comparison of the signature.
+    let same = expected.len() == sig_bytes.len() && expected.iter().zip(&sig_bytes).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+    Some(Sample::Sint(i64::from(same)))
+}
+
 pub static SAMPLE_REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 
 #[must_use]
@@ -7552,66 +7618,15 @@ impl Registry {
             name: "jwt_verify",
             in_type: TypeSpec::Exact(SampleType::Str),
             out_type: TypeSpec::Exact(SampleType::Sint),
-            func: |smp, args| {
-                let token = match smp {
-                    Sample::Str(v) => v,
-                    Sample::Bin(b) => String::from_utf8_lossy(&b).into_owned(),
-                    _ => return None,
-                };
-                // As `chunk_printf("%.*s")` makes them in HAProxy: cut at the first NUL, and an
-                // empty one is no sample. The argument is taken as written, spaces included.
-                let resolve = |arg: &str| -> Option<String> {
-                    let mut v = if hmac_key_is_var(arg) {
-                        crate::vars::var_arg_str(arg)
-                    } else {
-                        Some(arg.to_string())
-                    }?;
-                    v.truncate(v.find('\0').unwrap_or(v.len()));
-                    (!v.is_empty()).then_some(v)
-                };
-                let alg = resolve(args.first()?)?;
-                let key = resolve(args.get(1)?)?;
-                // jwt_verify(): the algorithm first (-1 unknown, -2 "none" without
-                // jwt.allow_none_alg), then the token (-3), and only then the key (-5 for a public
-                // key, which Alcyon never loads).
-                let digest_name = match alg.as_str() {
-                    "HS256" => Some("sha256"),
-                    "HS384" => Some("sha384"),
-                    "HS512" => Some("sha512"),
-                    "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512" => None,
-                    "none" => return Some(Sample::Sint(-2)),
-                    _ => return Some(Sample::Sint(-1)),
-                };
-                let mut parts = token.split('.');
-                let (Some(jose), Some(claims), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
-                    return Some(Sample::Sint(-3));
-                };
-                // HAProxy's base64url table maps '=' to the same value as '_', and nothing else is skipped.
-                let sig = sig.replace('=', "_");
-                let sig_ok = !sig.is_empty() && sig.len() % 4 != 1 && sig.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
-                let Some(sig_bytes) = base64_decode(&sig, true, false).filter(|_| sig_ok) else {
-                    return Some(Sample::Sint(-3));
-                };
-                let Some(digest_name) = digest_name else {
-                    return Some(Sample::Sint(-5));
-                };
-                let (digest, block) = hmac_digest(digest_name)?;
-                let mut key = key.into_bytes();
-                if key.len() > block {
-                    key = digest(&key);
-                }
-                key.resize(block, 0);
-                let mut inner: Vec<u8> = key.iter().map(|b| b ^ 0x36).collect();
-                inner.extend_from_slice(jose.as_bytes());
-                inner.push(b'.');
-                inner.extend_from_slice(claims.as_bytes());
-                let mut outer: Vec<u8> = key.iter().map(|b| b ^ 0x5c).collect();
-                outer.extend_from_slice(&digest(&inner));
-                let expected = digest(&outer);
-                // Constant-time comparison of the signature.
-                let same = expected.len() == sig_bytes.len() && expected.iter().zip(&sig_bytes).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
-                Some(Sample::Sint(i64::from(same)))
-            },
+            func: |smp, args| jwt_verify_impl(smp, args, -5),
+        });
+        // `jwt_verify_secret(<alg>,<secret>)`: T281. The same HMAC verification as `jwt_verify`,
+        // but a public-key algorithm answers -2 (it never loads one).
+        self.register_converter(ConvDesc {
+            name: "jwt_verify_secret",
+            in_type: TypeSpec::Exact(SampleType::Str),
+            out_type: TypeSpec::Exact(SampleType::Sint),
+            func: |smp, args| jwt_verify_impl(smp, args, -2),
         });
 
         // `aes_cbc_enc(<bits>,<nonce>,<key>[,<aad>])`, `aes_cbc_dec` (same arguments),
@@ -10173,6 +10188,17 @@ pub fn check_converter_args(name: &str, args: &[String]) -> Option<String> {
                 format!("invalid args in converter 'jwt_verify' : algorithm {alg} is not implemented by Alcyon (only HS256, HS384 and HS512)")
             } else {
                 format!("invalid args in converter 'jwt_verify' : unknown JWT algorithm: {alg}.")
+            })
+        }
+        "jwt_verify_secret" => {
+            let alg = args.first()?.as_str();
+            if hmac_key_is_var(alg) || matches!(alg, "HS256" | "HS384" | "HS512" | "none") {
+                return None;
+            }
+            Some(if matches!(alg, "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512") {
+                format!("invalid args in converter 'jwt_verify_secret' : Can't use non-HMAC-based tokens with jwt_verify_secret converter.")
+            } else {
+                format!("invalid args in converter 'jwt_verify_secret' : unknown JWT algorithm: {alg}.")
             })
         }
         "set-var" if args.first().is_none_or(String::is_empty) => {

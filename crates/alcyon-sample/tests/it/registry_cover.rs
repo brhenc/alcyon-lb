@@ -319,3 +319,15 @@ fn a_converter_failing_on_one_occurrence_is_skipped_outside_an_acl_and_ends_an_a
     assert_eq!(reg.eval_all("req.hdr", &args, &conv, &ctx), [Sample::Str("1".into()), Sample::Str("3".into())]);
     assert_eq!(reg.eval_all_acl("req.hdr", &args, &conv, &ctx), [Sample::Str("1".into())]);
 }
+
+
+/// `jwt_verify_secret` refuses a non-HMAC algorithm and an unknown algorithm, the same way
+/// `jwt_verify` does (T281).
+#[test]
+fn jwt_verify_secret_check_refuses_non_hmac_and_unknown_algorithms() {
+    let refused = alcyon_sample::registry::check_converter_args("jwt_verify_secret", &["RS256".to_string(), "secret".to_string()]);
+    assert!(refused.as_deref().unwrap().contains("non-HMAC-based tokens"), "{refused:?}");
+    let refused = alcyon_sample::registry::check_converter_args("jwt_verify_secret", &["XX999".to_string(), "secret".to_string()]);
+    assert!(refused.as_deref().unwrap().contains("unknown JWT algorithm"), "{refused:?}");
+    assert!(alcyon_sample::registry::check_converter_args("jwt_verify_secret", &["HS256".to_string(), "secret".to_string()]).is_none());
+}
