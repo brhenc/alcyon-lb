@@ -2552,18 +2552,28 @@ pub(crate) fn validate_config(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
 ) -> Result<(), ConfigError> {
-    // `option allbackups` is implemented for `balance roundrobin` only: another algorithm
-    // would still send everything to the first backup, which the option exists to prevent.
+    // `option allbackups` is implemented for `roundrobin`, `static-rr`, `leastconn`,
+    // `first` and `random` (any `hash-type`): another algorithm would still send
+    // everything to the first backup, which the option exists to prevent.
     for (name, balance, allbackups) in listens
         .iter()
         .map(|l| (&l.name, l.balance, l.allbackups))
         .chain(backends.iter().map(|b| (&b.name, b.balance, b.allbackups)))
     {
-        if allbackups && balance != crate::ast::BalanceAlgorithm::RoundRobin {
+        if allbackups
+            && !matches!(
+                balance,
+                crate::ast::BalanceAlgorithm::RoundRobin
+                    | crate::ast::BalanceAlgorithm::StaticRr
+                    | crate::ast::BalanceAlgorithm::Leastconn
+                    | crate::ast::BalanceAlgorithm::First
+                    | crate::ast::BalanceAlgorithm::Random(_)
+            )
+        {
             return Err(ConfigError::new(
                 1,
                 1,
-                format!("'option allbackups' on proxy '{name}' is only implemented for 'balance roundrobin' in Alcyon"),
+                format!("'option allbackups' on proxy '{name}' is only implemented for 'balance roundrobin', 'static-rr', 'leastconn', 'first' and 'random' in Alcyon"),
             ));
         }
     }

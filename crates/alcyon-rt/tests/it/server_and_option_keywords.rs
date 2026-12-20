@@ -361,13 +361,14 @@ fn option_redispatch_in_defaults_is_inherited() {
 
 /// An option that changes what reaches the server is refused rather than ignored.
 /// `HAProxy` 3.5-dev8 accepts `option allbackups` in a backend and sends traffic to all the
-/// backup servers; Alcyon does that for `balance roundrobin` only and refuses the option
-/// with any other algorithm. (`option forwarded` was the example until T124 implemented
-/// it, `http-drop-request-trailers` until T381, `srvtcpka` and `tcpka` until TCPKA.) A
-/// tuning option is accepted with a warning.
+/// backup servers; Alcyon does that for `roundrobin`, `static-rr`, `leastconn`, `first`
+/// and `random` and refuses the option with a hash algorithm (the example used to be
+/// `leastconn`, until it was implemented). (`option forwarded` was the example until
+/// T124 implemented it, `http-drop-request-trailers` until T381, `srvtcpka` and `tcpka`
+/// until TCPKA.) A tuning option is accepted with a warning.
 #[test]
 fn alcyon_c_refuses_an_option_it_cannot_honour_and_warns_about_tuning() {
-    let (code, text) = check("trailers.cfg", &format!("{DEFAULTS}backend b\n  balance leastconn\n  option allbackups\n  server s1 127.0.0.1:8080\n"));
+    let (code, text) = check("trailers.cfg", &format!("{DEFAULTS}backend b\n  balance uri\n  option allbackups\n  server s1 127.0.0.1:8080\n"));
     assert_ne!(code, Some(0), "`option allbackups` was accepted and would do nothing:\n{text}");
     assert!(text.contains("allbackups"), "{text}");
 
