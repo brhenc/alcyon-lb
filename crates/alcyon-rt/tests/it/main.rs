@@ -599,6 +599,7 @@ mod stats_calculate_max_counters;
 mod stats_refresh;
 mod resolvers;
 mod resolvers_refused;
+mod resolvers_timeout_retries;
 mod no_directive;
 mod stats_parity;
 mod stats_other_methods;
