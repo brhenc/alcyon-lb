@@ -627,6 +627,9 @@ pub fn http_after_res(rules: &[alcyon_config::Located<alcyon_config::HttpAfterRe
             HttpAfterResAction::ScIncGpc0 { .. }
             | HttpAfterResAction::ScIncGpc1 { .. }
             | HttpAfterResAction::ScIncGpc { .. } => Rule::new(r.cond.as_ref(), acls, None, None),
+            // `set-vars-from-map` carries no sample or pattern: the action is read
+            // from the AST at run time.
+            HttpAfterResAction::SetVarsFromMap { .. } => Rule::new(r.cond.as_ref(), acls, None, None),
         })
         .collect()
 }

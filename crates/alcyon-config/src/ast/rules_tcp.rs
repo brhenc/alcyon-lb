@@ -44,6 +44,9 @@ pub enum TcpReqConnAction {
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as
+    /// [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
 }
 
 /// Rule pairing a TCP-request connection action with an optional condition.

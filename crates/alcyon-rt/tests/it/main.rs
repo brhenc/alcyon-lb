@@ -730,6 +730,7 @@ mod var_outputs;
 mod cli_set_var_refuses;
 mod vars_accounting;
 mod set_vars_from_map;
+mod setvars_map_rest;
 mod upgrade_log_bytes;
 mod url32;
 mod url_ip_port;

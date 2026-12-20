@@ -1088,6 +1088,16 @@ fn check_set_vars_from_map(config: &Config) -> Result<(), String> {
                 check(r.line.get(), &file)?;
             }
         }
+        for r in &fe.http_after_res_rules {
+            if let alcyon_config::HttpAfterResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &fe.tcp_req_conn_rules {
+            if let alcyon_config::TcpReqConnAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
         for r in &fe.tcp_req_session_rules {
             if let alcyon_config::TcpReqSessionAction::SetVarsFromMap { file, .. } = &r.rule.action {
                 check(r.line.get(), &file)?;
@@ -1110,6 +1120,11 @@ fn check_set_vars_from_map(config: &Config) -> Result<(), String> {
                 check(r.line.get(), &file)?;
             }
         }
+        for r in &be.http_after_res_rules {
+            if let alcyon_config::HttpAfterResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
         for r in &be.tcp_req_content_rules {
             if let alcyon_config::TcpReqContentAction::SetVarsFromMap { file, .. } = &r.rule.action {
                 check(r.line.get(), &file)?;
@@ -1124,6 +1139,16 @@ fn check_set_vars_from_map(config: &Config) -> Result<(), String> {
     for li in &config.listens {
         for r in &li.http_req_rules {
             if let alcyon_config::HttpReqAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &li.http_after_res_rules {
+            if let alcyon_config::HttpAfterResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &li.tcp_req_conn_rules {
+            if let alcyon_config::TcpReqConnAction::SetVarsFromMap { file, .. } = &r.rule.action {
                 check(r.line.get(), &file)?;
             }
         }

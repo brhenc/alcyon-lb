@@ -556,6 +556,8 @@ pub enum HttpAfterResAction {
         file: String,
         key: String,
     },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
     /// `do-log`: send the stream's log line for the `http-after-res` step, with no argument.
     DoLog,
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`]. `HAProxy` lists it
