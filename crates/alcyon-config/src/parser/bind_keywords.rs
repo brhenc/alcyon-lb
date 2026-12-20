@@ -118,7 +118,6 @@ pub(crate) const BIND_KEYWORD_NAMES: &[&str] = &[
     "ssl-max-ver",
     "ssl-min-ver",
     "strict-sni",
-    "tls-ticket-keys",
     "tls-tickets",
     "verify",
     // QUIC build only.
@@ -138,27 +137,24 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("level", 1),
     refuse!("namespace", 1),
     refuse!("nbconn", 1),
-    refuse!("nice", 1),
     refuse!("process", 1),
     refuse!("severity-output", 1),
     refuse!("shards", 1),
     refuse!("allow-0rtt", 0),
     refuse!("ca-sign-file", 1),
     refuse!("ca-sign-pass", 1),
-    refuse!("ciphers", 1),
-    refuse!("ciphersuites", 1),
     refuse!("client-sigalgs", 1),
     refuse!("crt-list", 1),
     refuse!("curves", 1),
     refuse!("ecdhe", 1),
     refuse!("generate-certificates", 0),
     refuse!("ktls", 1),
-    refuse!("no-strict-sni", 0),
+    // `no-strict-sni` is accepted (it clears the flag); the last of `strict-sni` /
+    // `no-strict-sni` on the line wins.
+    // `default-crt` is accepted; the last `strict-sni`/`no-strict-sni` pair wins.
     refuse!("npn", 1),
-    refuse!("prefer-client-ciphers", 0),
     refuse!("sigalgs", 1),
-    refuse!("strict-sni", 0),
-    refuse!("tls-ticket-keys", 1),
+    // `strict-sni` and `tls-ticket-keys` are accepted.
     refuse!("quic-cc-algo", 1),
     refuse!("quic-socket", 1),
 ];
@@ -177,6 +173,15 @@ pub(crate) fn unimplemented_bind_keyword(
     };
     if i + k.args >= tokens.len() {
         return ConfigError::new(tok.line, tok.col, format!("{prefix} : '{}' expects an argument.", k.name));
+    }
+    // `shards` is refused with a message that says so explicitly: the three forms
+    // (`<n>`, `by-thread`, `by-group`) are all refused at load, never served without it.
+    if k.name == "shards" {
+        return ConfigError::new(
+            tok.line,
+            tok.col,
+            format!("{prefix} : 'shards' is not supported: shards are not implemented."),
+        );
     }
     ConfigError::new(
         tok.line,

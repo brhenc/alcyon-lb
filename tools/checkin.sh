@@ -71,6 +71,18 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# E1 (12-13): one place runs this, ./tools/gate.sh, which takes a gate slot, its own target and
+# the load lock. A bare run beside a gate halved both (12-13, load 600). gate.sh exports
+# ALCYON_VIA_GATE; ALCYON_GATE_SLOT alone does not count (the local-model queue sets it). Runs that
+# cannot go through gate.sh (the local-model harness) set ALCYON_CHECKIN_UNGATED=<why>.
+if [ "$MODE" != list ] && [ -z "${ALCYON_VIA_GATE:-}" ]; then
+  if [ -z "${ALCYON_CHECKIN_UNGATED:-}" ]; then
+    echo "checkin: REFUSED: run ./tools/gate.sh [--log FILE] [args] (it takes the gate lock and its own target)," >&2
+    echo "         or set ALCYON_CHECKIN_UNGATED=<reason> for a run that cannot go through it." >&2
+    exit 4
+  fi
+  echo "checkin: ungated run: $ALCYON_CHECKIN_UNGATED" >&2
+fi
 if [ "$MODE" = only ]; then
   for id in ${ONLY//,/ }; do
     [ -n "${TITLE[$id]:-}" ] || { echo "checkin: no stage '$id' (see tools/checkin.sh --list)" >&2; exit 2; }

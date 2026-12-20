@@ -379,12 +379,18 @@ fn every_resolvers_keyword_reaches_the_section() {
         [h.valid, h.nx, h.other, h.refused, h.timeout, h.obsolete].map(|d| d.as_millis()),
         [1000, 2000, 3000, 4000, 5000, 6000]
     );
-    // `atoi`: p6 `512abc` is 512, q2 `abc` is 0, q3 -1 stays.
+    // `atoi`: p6 `512abc` is 512; q2 `abc` and q3 `-1` are refused (strictly positive).
     let n = |kw: &str| parse_str(&with_resolvers(kw)).expect("parses").resolvers[0].clone();
     assert_eq!(n("  accepted_payload_size 512abc").accepted_payload_size, 512);
-    assert_eq!(n("  resolve_retries abc").resolve_retries, 0);
-    assert_eq!(n("  resolve_retries -1").resolve_retries, -1);
-    // h5, t6: zero is accepted.
+    assert_eq!(
+        parse_str(&with_resolvers("  resolve_retries abc")).expect_err("refused").message,
+        "'resolve_retries' expects a strictly positive integer as argument (was 'abc')."
+    );
+    assert_eq!(
+        parse_str(&with_resolvers("  resolve_retries -1")).expect_err("refused").message,
+        "'resolve_retries' expects a strictly positive integer as argument (was '-1')."
+    );
+    // h5: zero is accepted.
     assert!(n("  hold nx 0").hold.nx.is_zero());
 }
 

@@ -36,7 +36,7 @@ pub use alcyon_proto::http_hardening::{
 };
 
 /// A parsed `http-hardening <name>` profile (NEW-IN-3.5).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpHardeningProfile {
     pub name: String,
     /// The line of the section header, for the duplicate-name error.
@@ -54,6 +54,12 @@ thread_local! {
 /// Forgets this thread's profiles. Called at the start of `parse_str`.
 pub fn clear_http_hardening_profiles() {
     HTTP_HARDENING_PROFILES.with_borrow_mut(|all| all.clear());
+}
+
+/// Takes the profiles of the parse in progress on this thread, leaving the thread-local
+/// empty. Called once, at the end of the parse, to hand the profiles to the `Config`.
+pub fn take_http_hardening_profiles() -> Vec<HttpHardeningProfile> {
+    HTTP_HARDENING_PROFILES.with_borrow_mut(|all| std::mem::take(&mut *all))
 }
 
 /// Keeps a parsed profile. Returns the previously-registered profile of the same name,
@@ -76,6 +82,24 @@ pub fn register_http_hardening_profile(
 /// The mask of the profile named `name` as declared in the user's sections, or `None`.
 pub fn lookup_http_hardening_profile(name: &str) -> Option<u32> {
     HTTP_HARDENING_PROFILES.with_borrow(|all| all.iter().find(|p| p.name == name).map(|p| p.mask))
+}
+
+/// The index of the profile named `name` in the registry, or `None` when it is not declared
+/// (the implicit `trusted`/`untrusted` profiles are not in the registry).
+pub fn profile_index(name: &str) -> Option<u32> {
+    // The implicit `trusted`/`untrusted` profiles come first in the runtime registry, so a
+    // bind that names one of them gets index 0 or 1; a declared profile gets 2 + its position.
+    // `auto` is only valid on a `bind` line and resolves to `trusted` here (the known gap:
+    // HAProxy picks `trusted` only for local clients, which needs the client address).
+    if name == "untrusted" {
+        return Some(0);
+    }
+    if name == "trusted" || name == "auto" {
+        return Some(1);
+    }
+    HTTP_HARDENING_PROFILES.with_borrow(|all| {
+        all.iter().position(|p| p.name == name).map(|i| 2 + i as u32)
+    })
 }
 
 /// The full profile named `name` as declared in the user's sections, or `None`. Used by

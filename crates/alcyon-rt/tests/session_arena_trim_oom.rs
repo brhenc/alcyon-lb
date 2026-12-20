@@ -16,7 +16,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 use alcyon_alloc::{fail_thread_allocs_from, Arena, CountingAllocator};
 
-use alcyon_rt::engine::{session_trims_skipped, SessionArena, SessionEntry};
+use alcyon_rt::engine::{session_trims_skipped, Route, SessionArena, SessionEntry};
 use alcyon_rt::proxy::{TcpSession, Timeouts};
 use alcyon_rt::Interest;
 use alcyon_sched::{TaskRef, Tick};
@@ -34,26 +34,28 @@ fn entry() -> SessionEntry {
     SessionEntry {
         sess: TcpSession::new(fd, Timeouts::default(), 3, Tick(1000)),
         task: TaskRef::NONE,
-        proxy_idx: 0,
-        backend_idx: 0,
-        srv_backend_idx: 0,
-        target_server_idx: None,
         cli_raw_fd: raw,
-        srv_raw_fd: None,
         cli_interest: Interest::NONE,
-        srv_interest: Interest::NONE,
         actconn_reclaimed: false,
         stats_done: false,
-        be_counted: Cell::new(u32::MAX),
         connect_log_due: false,
         rate_max_due: false,
-        srv_served: 0,
-        bs_id: 0,
-        log_line: None,
-        log_err: false,
-        log_level: alcyon_config::LogLevel::Info,
-        log_sd: 0,
-        buf_wait: alcyon_rt::buf_wait::WaitState::default(),
+        route: Route {
+            proxy_idx: 0,
+            backend_idx: 0,
+            srv_backend_idx: 0,
+            target_server_idx: None,
+            srv_raw_fd: None,
+            srv_interest: Interest::NONE,
+            be_counted: Cell::new(u32::MAX),
+            srv_served: 0,
+            bs_id: 0,
+            log_line: None,
+            log_err: false,
+            log_level: alcyon_config::LogLevel::Info,
+            log_sd: 0,
+            buf_wait: alcyon_rt::buf_wait::WaitState::default(),
+        },
         parked: false,
     }
 }

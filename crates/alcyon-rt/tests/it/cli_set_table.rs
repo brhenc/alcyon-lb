@@ -3,7 +3,7 @@
 
 //! `set table <table> key <key> [data.<type> <value>]*` on the stats socket.
 //!
-//! Measured on `HAProxy` 3.5-dev11 (with `T281_ORACLE=<haproxy>` this file runs against it). The
+//! Measured on `HAProxy` 3.5-dev11, the no-key rows on 3.6-dev1 (with `T281_ORACLE=<haproxy>` this file runs against it). The
 //! command creates the entry for `<key>` when it does not exist, stores each `data.<type> <value>`
 //! pair in order (stopping at the first error), and refreshes the entry's expiration. The `ptr`
 //! form is out of scope: it answers the same text `clear table` gives for `ptr`. One test per row,
@@ -369,10 +369,30 @@ fn ptr_form() {
     assert_eq!(cli(&sock, "set table b ptr 0x1 data.gpc0 1"), "No entry can be found matching ptr.\n\n");
 }
 
+/// `set` needs a key or a ptr (3.5-dev13 "BUG/MEDIUM: stick-tables/cli: "set table" without key
+/// must not clear the table"): with neither, the usage text, and the table keeps its entries.
 #[test]
 fn no_key_after_table() {
     let (_p, sock, _fe) = start("nokey");
-    assert_eq!(cli(&sock, "set table b"), "\n");
+    assert_eq!(cli(&sock, "set table b key 1.2.3.4 data.gpc0 5"), "\n");
+    assert_eq!(
+        cli(&sock, "set table b"),
+        "Required arguments: <table> key <key> [data.<store_data_type> <value>]* or <table> ptr <ptr> [data.<store_data_type> <value>]*\n\n"
+    );
+    assert!(entry_line(&sock, "b", "1.2.3.4").is_some(), "the entry was cleared");
+}
+
+/// A `data.` filter is the content-based lookup of `show`/`clear` (`table_prepare_data_request`).
+#[test]
+fn data_filter_after_table() {
+    let (_p, sock, _fe) = start("nokeydata");
+    assert_eq!(cli(&sock, "set table b key 1.2.3.4 data.gpc0 5"), "\n");
+    assert_eq!(
+        cli(&sock, "set table b data.gpc0 7"),
+        "content-based lookup is only supported with the \"show\" and \"clear\" actions\n\n"
+    );
+    let line = entry_line(&sock, "b", "1.2.3.4").expect("entry");
+    assert_eq!(fields(&line).get("gpc0").map(String::as_str), Some("5"), "line: {line}");
 }
 
 #[test]

@@ -799,10 +799,10 @@ fn main() {
     // goes out with the load ones, in the order of the lines, and `zero-warning` refuses it.
     let cond_msgs: Vec<alcyon_config::ast::global::LoadWarning> = alcyon_rt::cond_warnings(&config)
         .into_iter()
-        .map(|(line, text)| alcyon_config::ast::global::LoadWarning {
+        .map(|(line, text, style)| alcyon_config::ast::global::LoadWarning {
             line: line as usize,
             text,
-            style: alcyon_config::ast::global::WarnStyle::Spaced,
+            style,
             alert: false,
         })
         .collect();
@@ -831,6 +831,7 @@ fn main() {
                 alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
             }
             WarnStyle::Spaced => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
+            WarnStyle::SpacedQuote => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : '{}'.", w.text),
             WarnStyle::SpacedBlank => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
             WarnStyle::Tight => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
             WarnStyle::At => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
@@ -1129,6 +1130,7 @@ fn main() {
         config.global.as_ref().and_then(|g| g.description.as_deref()),
     );
     alcyon_rt::stats::NBTHREAD.store(nbthread as u32, std::sync::atomic::Ordering::Relaxed);
+    alcyon_rt::stats::set_max_ssl_conns(config.global.as_ref().and_then(|g| g.maxsslconn).unwrap_or(0));
 
     // The soft limit on open files goes up to `maxsock` before any socket is opened;
     // `maxsock` counts `maxconn`, settled first.

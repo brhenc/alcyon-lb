@@ -27,6 +27,7 @@ mod handshake;
 mod resolver;
 mod server_verify;
 mod stack_scrub;
+mod peer_chain;
 mod tcp_ctx;
 mod tokio_integration;
 mod t612a_tx_done;

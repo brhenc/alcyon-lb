@@ -17,8 +17,8 @@ use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
 use alcyon_proto::h3::H3Error;
 use alcyon_proto::mux_h3;
 use alcyon_quic::{
-    ConnHandle, QuicConfig, QuicEndpoint, QuicTransport, StreamDirection, StreamId,
-    TransportEvent,
+    AckTotals, ConnHandle, ConnInfo, FusedEndpoint, QuicConfig, QuicEndpoint, QuicTransport,
+    ReadStreamResult, StreamDirection, StreamId, TransportEvent, Transmit,
 };
 
 /// Batch size for datagram I/O.
@@ -110,12 +110,247 @@ struct RxMeta {
     truncated: bool,
 }
 
+/// Metadata of one datagram written into `send_raw_bufs[i]` during `send_batch`.
+#[derive(Clone, Copy)]
+struct TxHead {
+    size: usize,
+    dst: SocketAddr,
+    src: Option<std::net::IpAddr>,
+}
+
+/// Listener-side QUIC transport backend (`tune.alcyon.quic-transport`, Q-2).
+pub enum QuicBackend {
+    /// `quinn-proto` (default).
+    Quinn(QuicEndpoint),
+    /// Alcyon's own fused QUIC endpoint (`alcyon_quic::FusedEndpoint`).
+    Fused(FusedEndpoint),
+}
+
+impl QuicBackend {
+    /// Returns `true` when this listener is driven by `FusedEndpoint`.
+    #[must_use]
+    pub const fn is_fused(&self) -> bool {
+        matches!(self, Self::Fused(_))
+    }
+
+    fn defer_accepts(&mut self) {
+        match self {
+            Self::Quinn(e) => e.defer_accepts(),
+            Self::Fused(e) => e.defer_accepts(),
+        }
+    }
+
+    #[must_use]
+    pub fn has_deferred(&self) -> bool {
+        match self {
+            Self::Quinn(e) => e.has_deferred(),
+            Self::Fused(e) => e.has_deferred(),
+        }
+    }
+
+    pub fn accept_deferred(&mut self, now: Instant) -> bool {
+        match self {
+            Self::Quinn(e) => e.accept_deferred(now),
+            Self::Fused(e) => e.accept_deferred(now),
+        }
+    }
+
+    pub fn serve_pinned_peer(&mut self, on: bool) {
+        match self {
+            Self::Quinn(e) => e.serve_pinned_peer(on),
+            Self::Fused(e) => e.serve_pinned_peer(on),
+        }
+    }
+
+    pub fn stop_accepting(&mut self) {
+        match self {
+            Self::Quinn(e) => e.stop_accepting(),
+            Self::Fused(e) => e.stop_accepting(),
+        }
+    }
+
+    #[must_use]
+    pub fn local_ip_of(&self, conn: ConnHandle) -> Option<std::net::IpAddr> {
+        match self {
+            Self::Quinn(e) => e.local_ip_of(conn),
+            Self::Fused(e) => e.local_ip_of(conn),
+        }
+    }
+
+    pub fn update_next_timeout(&mut self) {
+        match self {
+            Self::Quinn(e) => e.update_next_timeout(),
+            Self::Fused(e) => e.update_next_timeout(),
+        }
+    }
+
+    #[must_use]
+    pub fn connection_infos(&self) -> Vec<ConnInfo> {
+        match self {
+            Self::Quinn(e) => e.connection_infos(),
+            Self::Fused(e) => e.connection_infos(),
+        }
+    }
+
+    pub fn set_ack_sink(&mut self, sink: Arc<AckTotals>) {
+        match self {
+            Self::Quinn(e) => e.set_ack_sink(sink),
+            Self::Fused(e) => e.set_ack_sink(sink),
+        }
+    }
+
+    #[must_use]
+    pub fn ack_stats(&self, conn: ConnHandle) -> Option<alcyon_quic::quinn_proto::AckStats> {
+        match self {
+            Self::Quinn(e) => e.ack_stats(conn),
+            Self::Fused(e) => e.ack_stats(conn),
+        }
+    }
+
+    #[must_use]
+    pub fn transmit_polls(&self) -> u64 {
+        match self {
+            Self::Quinn(e) => e.transmit_polls(),
+            Self::Fused(e) => e.transmit_polls(),
+        }
+    }
+
+    pub fn stop_sending(&mut self, conn: ConnHandle, stream_id: StreamId, error_code: u64) {
+        match self {
+            Self::Quinn(e) => e.stop_sending(conn, stream_id, error_code),
+            Self::Fused(e) => e.stop_sending(conn, stream_id, error_code),
+        }
+    }
+}
+
+impl QuicTransport for QuicBackend {
+    fn handle_datagram(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        local_ip: Option<std::net::IpAddr>,
+        data: &[u8],
+    ) -> alcyon_quic::Result<alcyon_quic::DatagramOutcome> {
+        match self {
+            Self::Quinn(e) => e.handle_datagram(now, remote, local_ip, data),
+            Self::Fused(e) => e.handle_datagram(now, remote, local_ip, data),
+        }
+    }
+
+    fn poll_transmit(&mut self, now: Instant, buf: &mut [u8]) -> Option<Transmit> {
+        match self {
+            Self::Quinn(e) => e.poll_transmit(now, buf),
+            Self::Fused(e) => e.poll_transmit(now, buf),
+        }
+    }
+
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        match self {
+            Self::Quinn(e) => e.poll_timeout(),
+            Self::Fused(e) => e.poll_timeout(),
+        }
+    }
+
+    fn handle_timeout(&mut self, now: Instant) {
+        match self {
+            Self::Quinn(e) => e.handle_timeout(now),
+            Self::Fused(e) => e.handle_timeout(now),
+        }
+    }
+
+    fn poll_event(&mut self) -> Option<TransportEvent> {
+        match self {
+            Self::Quinn(e) => e.poll_event(),
+            Self::Fused(e) => e.poll_event(),
+        }
+    }
+
+    fn open_stream(&mut self, conn: ConnHandle, dir: StreamDirection) -> alcyon_quic::Result<StreamId> {
+        match self {
+            Self::Quinn(e) => e.open_stream(conn, dir),
+            Self::Fused(e) => e.open_stream(conn, dir),
+        }
+    }
+
+    fn read_stream(
+        &mut self,
+        conn: ConnHandle,
+        stream_id: StreamId,
+        buf: &mut [u8],
+    ) -> alcyon_quic::Result<ReadStreamResult> {
+        match self {
+            Self::Quinn(e) => e.read_stream(conn, stream_id, buf),
+            Self::Fused(e) => e.read_stream(conn, stream_id, buf),
+        }
+    }
+
+    fn write_stream(
+        &mut self,
+        conn: ConnHandle,
+        stream_id: StreamId,
+        buf: &[u8],
+        fin: bool,
+    ) -> alcyon_quic::Result<usize> {
+        match self {
+            Self::Quinn(e) => e.write_stream(conn, stream_id, buf, fin),
+            Self::Fused(e) => e.write_stream(conn, stream_id, buf, fin),
+        }
+    }
+
+    fn finish_stream(&mut self, conn: ConnHandle, stream_id: StreamId) -> alcyon_quic::Result<()> {
+        match self {
+            Self::Quinn(e) => e.finish_stream(conn, stream_id),
+            Self::Fused(e) => e.finish_stream(conn, stream_id),
+        }
+    }
+
+    fn reset_stream(
+        &mut self,
+        conn: ConnHandle,
+        stream_id: StreamId,
+        error_code: u64,
+    ) -> alcyon_quic::Result<()> {
+        match self {
+            Self::Quinn(e) => e.reset_stream(conn, stream_id, error_code),
+            Self::Fused(e) => e.reset_stream(conn, stream_id, error_code),
+        }
+    }
+
+    fn close_connection(&mut self, conn: ConnHandle, error_code: u64, reason: &[u8]) {
+        match self {
+            Self::Quinn(e) => e.close_connection(conn, error_code, reason),
+            Self::Fused(e) => e.close_connection(conn, error_code, reason),
+        }
+    }
+
+    fn connection_count(&self) -> usize {
+        match self {
+            Self::Quinn(e) => e.connection_count(),
+            Self::Fused(e) => e.connection_count(),
+        }
+    }
+
+    fn alpn(&self, conn: ConnHandle) -> Option<Vec<u8>> {
+        match self {
+            Self::Quinn(e) => e.alpn(conn),
+            Self::Fused(e) => e.alpn(conn),
+        }
+    }
+
+    fn server_name(&self, conn: ConnHandle) -> Option<String> {
+        match self {
+            Self::Quinn(e) => e.server_name(conn),
+            Self::Fused(e) => e.server_name(conn),
+        }
+    }
+}
+
 /// A QUIC listener managing datagram I/O on a nonblocking UDP socket and driving the QUIC transport.
 pub struct QuicListener {
     /// The poller saw the socket readable this pass ([`QuicListener::mark_ready`]).
     ready: bool,
     socket: DgramSocket,
-    endpoint: QuicEndpoint,
+    endpoint: QuicBackend,
     addr: SocketAddr,
     /// The receive ring (T560): `RX_RING` datagram buffers, `rx_len` of them read and not
     /// yet served, from `rx_head` on.
@@ -125,6 +360,7 @@ pub struct QuicListener {
     rx_head: usize,
     rx_len: usize,
     send_raw_bufs: Vec<Vec<u8>>,
+    tx_heads: Vec<TxHead>,
     /// Each connection's state, in the slot of its handle's index (Q1, design
     /// `quic-transport-2026-11-01.md` §5 (i)): no hashing on the request path. A slot whose
     /// handle has another generation belongs to a connection that is gone.
@@ -133,6 +369,9 @@ pub struct QuicListener {
     frontend: Option<usize>,
     /// `stats calculate-max-counters` of the frontend this listener hands requests to.
     calculate_max_counters: bool,
+    /// Whether the configuration reads the `alcyon_fc_quic_ack_*` fetches: without them a
+    /// stream takes no acknowledgement counts of its connection (H3-E0).
+    ack_fetches: bool,
     /// Request streams handed to the engine, one per socket pair.
     relays: Vec<Relay>,
     /// Engine ends of socket pairs created since the engine last took them.
@@ -217,6 +456,15 @@ fn h3_of(conns: &mut [Option<ConnSlot>], conn: ConnHandle) -> Option<&mut H3Stat
 /// The owned state of `conn`, if an owner session serves it.
 fn owned_of(conns: &mut [Option<ConnSlot>], conn: ConnHandle) -> Option<&mut OwnedConn> {
     slot_of(conns, conn)?.owned.as_mut()
+}
+
+/// Coalesces consecutive wakeups of `task` in O(1) so multiple events on one connection in a
+/// single `serve` pass do not push its owner repeatedly.
+#[inline]
+fn push_wake(wake: &mut Vec<alcyon_sched::TaskRef>, task: alcyon_sched::TaskRef) {
+    if wake.last() != Some(&task) {
+        wake.push(task);
+    }
 }
 
 /// A connection an owner session serves (T509): what the transport said of it since the
@@ -336,22 +584,53 @@ impl QuicListener {
         quic_config: Option<QuicConfig>,
         worker: Option<usize>,
     ) -> io::Result<Self> {
+        Self::bind_for_worker_with_mode(
+            addr,
+            tls,
+            quic_config,
+            worker,
+            alcyon_config::QuicTransportMode::Quinn,
+        )
+    }
+
+    /// [`QuicListener::bind_for_worker`] selecting the listener-side QUIC transport backend
+    /// (`tune.alcyon.quic-transport`, Q-2).
+    ///
+    /// # Errors
+    /// As [`QuicListener::bind`].
+    pub fn bind_for_worker_with_mode(
+        addr: SocketAddr,
+        tls: &Arc<alcyon_tls::tcp::BindTls>,
+        quic_config: Option<QuicConfig>,
+        worker: Option<usize>,
+        mode: alcyon_config::QuicTransportMode,
+    ) -> io::Result<Self> {
         let config = quic_config.unwrap_or_default();
-        let server_config = config
-            .build_server_config(tls)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        // The whole config has to reach the endpoint, not just its TLS half. Routing through
-        // `bind_with_server_config` dropped `require_retry`, the Retry threshold and
-        // `anti_amplification_factor`, so a stricter factor an operator asked for was
-        // silently ignored.
-        let mut endpoint = QuicEndpoint::from_config(
-            Arc::new(config.build_endpoint_config().map_err(|e| io::Error::other(e.to_string()))?),
-            server_config,
-            &config,
-        );
-        if worker.is_some() {
-            endpoint.share_half_open(shared_half_open(addr));
-        }
+        let endpoint = match mode {
+            alcyon_config::QuicTransportMode::Quinn => {
+                let server_config = config
+                    .build_server_config(tls)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                // The whole config has to reach the endpoint, not just its TLS half. Routing through
+                // `bind_with_server_config` dropped `require_retry`, the Retry threshold and
+                // `anti_amplification_factor`, so a stricter factor an operator asked for was
+                // silently ignored.
+                let mut endpoint = QuicEndpoint::from_config(
+                    Arc::new(config.build_endpoint_config().map_err(|e| io::Error::other(e.to_string()))?),
+                    server_config,
+                    &config,
+                );
+                if worker.is_some() {
+                    endpoint.share_half_open(shared_half_open(addr));
+                }
+                QuicBackend::Quinn(endpoint)
+            }
+            alcyon_config::QuicTransportMode::Fused => {
+                let half_open = worker.map(|_| shared_half_open(addr));
+                let endpoint = FusedEndpoint::new(config, Arc::clone(tls), half_open).map_err(|e| io::Error::other(e.to_string()))?;
+                QuicBackend::Fused(endpoint)
+            }
+        };
         let socket = match worker.and_then(|w| take_prebound(addr, w)) {
             Some(s) => s,
             None => DgramSocket::bind(addr)?,
@@ -360,7 +639,7 @@ impl QuicListener {
     }
 
     /// Wraps a bound UDP socket and an already-configured endpoint.
-    fn from_socket(addr: SocketAddr, socket: DgramSocket, mut endpoint: QuicEndpoint) -> Self {
+    fn from_socket(addr: SocketAddr, socket: DgramSocket, mut endpoint: QuicBackend) -> Self {
         // New connections are accepted between reads of the socket (`recv_batch`, T560).
         endpoint.defer_accepts();
         let bound_addr = socket.local_addr().unwrap_or(addr);
@@ -380,13 +659,15 @@ impl QuicListener {
             rx_head: 0,
             rx_len: 0,
             send_raw_bufs,
+            tx_heads: Vec::with_capacity(BATCH_SIZE),
             conns: Vec::new(),
             frontend: None,
             calculate_max_counters: true,
+            ack_fetches: true,
             relays: Vec::new(),
             accepted: Vec::new(),
             outq: HashMap::new(),
-            scratch: Vec::new(),
+            scratch: vec![0u8; 64 * 1024],
             stopping: false,
             deaf: false,
             pinned: Vec::new(),
@@ -428,7 +709,7 @@ impl QuicListener {
         if let Some(oc) = owned_of(&mut self.conns, conn) {
             oc.owner = Some((idx, task));
             if !oc.read.is_empty() || oc.closed {
-                self.wake.push(task);
+                push_wake(&mut self.wake, task);
             }
         }
     }
@@ -483,32 +764,58 @@ impl QuicListener {
         for (id, code) in oc.stopped.drain(..) {
             let _ = mux.on_stop_sending(id, code);
         }
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.resize(64 * 1024, 0);
         let mut i = 0;
         while i < oc.read.len() {
             let id = oc.read[i];
             let mut keep = false;
-            while mux.error.is_none() {
-                let room = mux.rx_room(id).min(scratch.len());
-                if room == 0 {
-                    keep = true;
-                    break;
-                }
-                match self.endpoint.read_stream(conn_id, StreamId(id), &mut scratch[..room]) {
-                    Ok(r) => {
-                        if r.bytes_read > 0 || r.fin {
-                            let _ = mux.recv(id, &scratch[..r.bytes_read], r.fin, now);
-                        }
-                        if r.fin || r.bytes_read == 0 {
+            match &mut self.endpoint {
+                QuicBackend::Fused(ep) => {
+                    while mux.error.is_none() {
+                        let room = mux.rx_room(id);
+                        if room == 0 {
+                            keep = true;
                             break;
                         }
+                        match ep.drain_stream_direct(conn_id, StreamId(id), room, |chunk, fin| {
+                            let _ = mux.recv(id, chunk, fin, now);
+                        }) {
+                            Ok((bytes_read, fin)) => {
+                                if fin || bytes_read == 0 {
+                                    break;
+                                }
+                            }
+                            Err(alcyon_quic::error::QuicError::StreamReset(code)) => {
+                                let _ = mux.on_reset(id, code);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    Err(alcyon_quic::error::QuicError::StreamReset(code)) => {
-                        let _ = mux.on_reset(id, code);
-                        break;
+                }
+                QuicBackend::Quinn(ep) => {
+                    let scratch = self.scratch.as_mut_slice();
+                    while mux.error.is_none() {
+                        let room = mux.rx_room(id).min(scratch.len());
+                        if room == 0 {
+                            keep = true;
+                            break;
+                        }
+                        match ep.read_stream(conn_id, StreamId(id), &mut scratch[..room]) {
+                            Ok(r) => {
+                                if r.bytes_read > 0 || r.fin {
+                                    let _ = mux.recv(id, &scratch[..r.bytes_read], r.fin, now);
+                                }
+                                if r.fin || r.bytes_read == 0 {
+                                    break;
+                                }
+                            }
+                            Err(alcyon_quic::error::QuicError::StreamReset(code)) => {
+                                let _ = mux.on_reset(id, code);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    Err(_) => break,
                 }
             }
             if keep {
@@ -517,7 +824,6 @@ impl QuicListener {
                 oc.read.swap_remove(i);
             }
         }
-        self.scratch = scratch;
         OwnerConn::Open
     }
 
@@ -545,6 +851,26 @@ impl QuicListener {
         for _ in 0..256 {
             let Some(id) = mux.next_tx() else { break };
             let bytes = mux.tx_bytes(id);
+            if let QuicBackend::Fused(ep) = &mut self.endpoint {
+                let want_fin = mux.tx_fin_pending(id);
+                let res = ep.write_stream(conn_id, StreamId(id), bytes, want_fin);
+                let ok = res.is_ok();
+                let n = res.unwrap_or(0);
+                let fused_fin = want_fin && ok && n == bytes.len();
+                mux.tx_written(id, n);
+                if fused_fin {
+                    if let Some(oc) = owned_of(&mut self.conns, conn_id) {
+                        oc.unacked.push(id);
+                    }
+                    mux.fin_written(id);
+                    if done(id) {
+                        mux.release(id);
+                    }
+                } else if n == 0 {
+                    break;
+                }
+                continue;
+            }
             let n = if bytes.is_empty() { 0 } else { self.endpoint.write_stream(conn_id, StreamId(id), bytes, false).unwrap_or(0) };
             mux.tx_written(id, n);
             if mux.fin_due(id) {
@@ -604,7 +930,7 @@ impl QuicListener {
             oc.stopped.push(st);
         }
         if let Some((_, task)) = oc.owner {
-            self.wake.push(task);
+            push_wake(&mut self.wake, task);
         }
         true
     }
@@ -646,6 +972,19 @@ impl QuicListener {
     #[must_use]
     pub fn answered_streams(&self) -> usize {
         self.conns.iter().flatten().filter_map(|c| c.h3.as_ref()).map(|st| st.answered.len()).sum()
+    }
+
+    /// Sets whether the configuration reads the `alcyon_fc_quic_ack_*` fetches (true until
+    /// set: a listener the engine did not configure keeps them).
+    pub fn set_ack_fetches(&mut self, on: bool) {
+        self.ack_fetches = on;
+    }
+
+    /// Whether the streams of this listener's connections take the acknowledgement counts
+    /// the `alcyon_fc_quic_ack_*` fetches read.
+    #[must_use]
+    pub const fn ack_fetches(&self) -> bool {
+        self.ack_fetches
     }
 
     /// How the peer of `conn` acknowledges (T569), for the `alcyon_fc_quic_ack_*` fetches of
@@ -732,12 +1071,9 @@ impl QuicListener {
             return;
         }
         self.open_control_stream(conn_id);
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.resize(64 * 1024, 0);
         for (stream_id, opened) in held {
-            self.stream_event(conn_id, stream_id, opened, &mut scratch);
+            self.stream_event(conn_id, stream_id, opened);
         }
-        self.scratch = scratch;
         self.flush_out();
         // Sent with the rest of the pass's datagrams (Q1: one send per pass).
         self.dirty = true;
@@ -776,6 +1112,12 @@ impl QuicListener {
     #[must_use]
     pub fn raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
+    }
+
+    /// Returns `true` when this listener is driven by `FusedEndpoint`.
+    #[must_use]
+    pub const fn is_fused(&self) -> bool {
+        self.endpoint.is_fused()
     }
 
     /// Borrows the UDP socket for poller registration, without `unsafe` at the call site.
@@ -906,7 +1248,7 @@ impl QuicListener {
         Ok(total)
     }
 
-    fn dispatch(endpoint: &mut QuicEndpoint, now: Instant, dgram_bufs: &[DgramBuf], n: usize) {
+    fn dispatch(endpoint: &mut QuicBackend, now: Instant, dgram_bufs: &[DgramBuf], n: usize) {
         for item in dgram_bufs.iter().take(n) {
             if item.truncated {
                 continue;
@@ -930,34 +1272,45 @@ impl QuicListener {
         let wildcard = self.addr.ip().is_unspecified();
 
         loop {
-            // What each datagram needs once its bytes are in `send_raw_bufs[i]`: on the stack,
-            // not two `Vec`s per round (T512: they were half of an h3 request's allocations).
-            let mut heads: [Option<(usize, SocketAddr, Option<std::net::IpAddr>)>; BATCH_SIZE] = [None; BATCH_SIZE];
-            let mut count = 0;
-            for (head, buf) in heads.iter_mut().zip(self.send_raw_bufs.iter_mut()) {
+            // Fill only the `0..count` datagrams actually polled into `self.tx_heads`
+            // (pre-sized to `BATCH_SIZE`), avoiding a 32-element `Option` stack array zeroing
+            // on every round while allocating nothing per request (T512, H3-A-rest-1).
+            self.tx_heads.clear();
+            for buf in &mut self.send_raw_bufs {
                 let Some(tx) = self.endpoint.poll_transmit(now, buf) else { break };
-                *head = Some((tx.size, tx.destination, tx.src_ip));
-                count += 1;
+                self.tx_heads.push(TxHead { size: tx.size, dst: tx.destination, src: tx.src_ip });
             }
 
+            let count = self.tx_heads.len();
             if count == 0 {
                 break;
             }
 
-            let bufs = &self.send_raw_bufs;
-            let send_msgs: [DgramOut; BATCH_SIZE] = std::array::from_fn(|i| match (heads[i], bufs.get(i)) {
-                (Some((size, dst, src)), Some(buf)) => {
-                    let mut msg = DgramOut::new(&buf[..size]);
-                    msg.dst_addr = Some(dst);
-                    msg.src_addr = if wildcard { src } else { None };
+            let heads = self.tx_heads.as_slice();
+            let bufs = self.send_raw_bufs.as_slice();
+            let one = |i: usize| match (heads.get(i), bufs.get(i)) {
+                (Some(h), Some(buf)) => {
+                    let mut msg = DgramOut::new(&buf[..h.size]);
+                    msg.dst_addr = Some(h.dst);
+                    msg.src_addr = if wildcard { h.src } else { None };
                     msg
                 }
                 _ => DgramOut::new(&[]),
-            });
+            };
+            // One or two datagrams is the common case (an h3 response and an ACK): build only
+            // those, not all BATCH_SIZE messages (H3-A: 1.2-2.2k instructions per h3 request).
+            if count <= 2 {
+                let sent = if count == 1 { self.socket.send_batch(&[one(0)])? } else { self.socket.send_batch(&[one(0), one(1)])? };
+                total_sent += sent;
+                break; // a short round, see below
+            }
+            let send_msgs: [DgramOut; BATCH_SIZE] = std::array::from_fn(one);
 
             let sent = self.socket.send_batch(&send_msgs[..count])?;
             total_sent += sent;
-            if sent < count {
+            // A short round means the endpoint had nothing more: another round would only
+            // sweep it again to hear `None`.
+            if sent < count || count < BATCH_SIZE {
                 break;
             }
         }
@@ -997,12 +1350,12 @@ impl QuicListener {
 
     /// Returns a reference to the transport interface.
     #[must_use]
-    pub const fn transport(&self) -> &QuicEndpoint {
+    pub const fn transport(&self) -> &QuicBackend {
         &self.endpoint
     }
 
     /// Returns a mutable reference to the transport interface.
-    pub fn transport_mut(&mut self) -> &mut QuicEndpoint {
+    pub fn transport_mut(&mut self) -> &mut QuicBackend {
         &mut self.endpoint
     }
 }
@@ -1039,9 +1392,6 @@ impl QuicListener {
         self.recv_batch(now)?;
         self.dirty = true;
 
-        // Reused across passes: a relay reads the engine's response through it, 64 KB a time.
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.resize(64 * 1024, 0);
         while let Some(ev) = self.endpoint.poll_event() {
             match ev {
                 TransportEvent::HandshakeComplete { conn, alpn, .. } => {
@@ -1082,10 +1432,10 @@ impl QuicListener {
                     }
                 }
                 TransportEvent::StreamOpened { conn, stream_id, dir } => {
-                    self.stream_event(conn, stream_id, dir == StreamDirection::Bidirectional, &mut scratch);
+                    self.stream_event(conn, stream_id, dir == StreamDirection::Bidirectional);
                 }
                 TransportEvent::StreamReadable { conn, stream_id } => {
-                    self.stream_event(conn, stream_id, false, &mut scratch);
+                    self.stream_event(conn, stream_id, false);
                 }
                 // A finished stream and a reset stream are both done with; the difference
                 // matters to the peer, not to our buffer bookkeeping.
@@ -1132,7 +1482,7 @@ impl QuicListener {
                         if let Some(oc) = slot.owned.as_mut() {
                             oc.closed = true;
                             if let Some((_, task)) = oc.owner {
-                                self.wake.push(task);
+                                push_wake(&mut self.wake, task);
                             }
                         }
                         if std::mem::take(&mut slot.admitted) {
@@ -1170,12 +1520,15 @@ impl QuicListener {
             }
         }
 
-        self.advance_relays(&mut scratch);
-        self.flush_out();
+        if !self.relays.is_empty() {
+            self.advance_relays();
+        }
+        if !self.outq.is_empty() {
+            self.flush_out();
+        }
         if self.stopping {
             self.drain_idle_connections();
         }
-        self.scratch = scratch;
         Ok(())
     }
 
@@ -1301,7 +1654,7 @@ impl QuicListener {
     }
 
     /// Sends GOAWAY once on a connection's control stream.
-    fn send_goaway(endpoint: &mut QuicEndpoint, conn_id: ConnHandle, st: &mut H3State) {
+    fn send_goaway(endpoint: &mut QuicBackend, conn_id: ConnHandle, st: &mut H3State) {
         if let (Some(control), false) = (st.control, std::mem::replace(&mut st.draining, true)) {
             let bytes = mux_h3::encode_goaway(st.next_request);
             let _ = endpoint.write_stream(conn_id, control, &bytes, false);
@@ -1359,6 +1712,8 @@ impl QuicListener {
 
     /// Writes what the streams will take. A stream whose last byte and end went out is
     /// owed only its acknowledgement now (`unacked`, for the soft stop).
+    #[cold]
+    #[inline(never)]
     fn flush_out(&mut self) {
         let mut finished = Vec::new();
         for (&(conn_id, stream_id), q) in &mut self.outq {
@@ -1404,7 +1759,7 @@ impl QuicListener {
     /// A stream opened (`opened`) or became readable. On a connection the engine has not
     /// admitted yet it is kept until it is: nothing is read, so the client's flow control
     /// holds the request back.
-    fn stream_event(&mut self, conn_id: ConnHandle, stream_id: StreamId, opened: bool, scratch: &mut [u8]) {
+    fn stream_event(&mut self, conn_id: ConnHandle, stream_id: StreamId, opened: bool) {
         if let Some(slot) = slot_of(&mut self.conns, conn_id).filter(|s| s.pending) {
             slot.held.push((stream_id, opened));
             return;
@@ -1420,11 +1775,13 @@ impl QuicListener {
         // A stream whose first flight already carries the whole request is opened and readable
         // at once, and quinn-proto raises no separate `Readable` for data that arrived before
         // the stream was accepted. Waiting for one left such a request unanswered for ever.
-        self.on_readable(conn_id, stream_id, scratch);
+        self.on_readable(conn_id, stream_id);
     }
 
     /// Reads whatever is available on a stream and, on a request stream, answers it.
-    fn on_readable(&mut self, conn_id: ConnHandle, stream_id: StreamId, scratch: &mut [u8]) {
+    #[cold]
+    #[inline(never)]
+    fn on_readable(&mut self, conn_id: ConnHandle, stream_id: StreamId) {
         let relay = self.relays.iter().position(|r| r.conn == conn_id && r.stream_id == stream_id);
         // A request body the engine has not taken yet stays in the stream, so the client's
         // flow-control window, not our memory, holds the rest back. `advance_relays` reads
@@ -1435,9 +1792,9 @@ impl QuicListener {
         let mut chunk = Vec::new();
         let mut fin = false;
         loop {
-            match self.endpoint.read_stream(conn_id, stream_id, scratch) {
+            match self.endpoint.read_stream(conn_id, stream_id, &mut self.scratch) {
                 Ok(res) => {
-                    chunk.extend_from_slice(&scratch[..res.bytes_read]);
+                    chunk.extend_from_slice(&self.scratch[..res.bytes_read]);
                     if res.fin {
                         fin = true;
                         break;
@@ -1508,6 +1865,8 @@ impl QuicListener {
 
     /// The client reset the request or asked us to stop sending the response: the engine's
     /// stream is cut, which it sees as the client going away.
+    #[cold]
+    #[inline(never)]
     fn abandon_stream(&mut self, conn_id: ConnHandle, stream_id: StreamId) {
         // Its request and its wait for an acknowledgement go (a connection the relay never
         // gave HTTP/3 state has neither). One expression: there is no other branch to take.
@@ -1523,6 +1882,8 @@ impl QuicListener {
 
     /// Hands a request whose HEADERS arrived to the engine: converts it to its HTTP/1 head
     /// and opens the socket pair the engine adopts as a client connection.
+    #[cold]
+    #[inline(never)]
     fn start_relay(&mut self, conn_id: ConnHandle, stream_id: StreamId, buf: &[u8], fin: bool) {
         let Ok(Some((section, after))) = crate::h3_relay::first_headers(buf) else {
             self.respond(conn_id, stream_id, &mux_h3::encode_response(400, &[], b""));
@@ -1573,7 +1934,9 @@ impl QuicListener {
     }
 
     /// Moves request bytes to the engine and the engine's response to the client.
-    fn advance_relays(&mut self, scratch: &mut [u8]) {
+    #[cold]
+    #[inline(never)]
+    fn advance_relays(&mut self) {
         // Request bodies held back by `on_readable` while the engine was behind.
         let waiting: Vec<(ConnHandle, StreamId)> = self
             .relays
@@ -1582,11 +1945,12 @@ impl QuicListener {
             .map(|r| (r.conn, r.stream_id))
             .collect();
         for (c, sid) in waiting {
-            self.on_readable(c, sid, scratch);
+            self.on_readable(c, sid);
         }
 
         let mut out: Vec<(ConnHandle, StreamId, Vec<u8>, bool)> = Vec::new();
         let mut cancelled: Vec<(ConnHandle, StreamId)> = Vec::new();
+        let scratch = self.scratch.as_mut_slice();
         for r in &mut self.relays {
             if r.done {
                 continue;
@@ -1679,4 +2043,185 @@ impl Relay {
 pub struct QuicConnection {
     pub conn_id: alcyon_quic::ConnectionId,
     pub state: alcyon_quic::QuicConnectionState,
+}
+
+#[cfg(test)]
+mod fused_backend_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn quic_backend_fused_forwarding_surface() {
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = alcyon_config::parse_config(&format!(
+            "frontend f\n  mode http\n  bind quic4@127.0.0.1:0 ssl crt {crt} alpn h3\n"
+        ))
+        .expect("parse bind");
+        let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
+        let ep = alcyon_quic::fused::FusedEndpoint::new(QuicConfig::default(), Arc::clone(&bind), None).expect("fused");
+        let mut ql_q = QuicListener::bind_for_worker_with_mode(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            &bind,
+            None,
+            None,
+            alcyon_config::QuicTransportMode::Quinn,
+        )
+        .expect("quinn listener");
+        assert_eq!(ql_q.transport().alpn(ConnHandle::new(0, 1)), None);
+        assert_eq!(ql_q.transport().server_name(ConnHandle::new(0, 1)), None);
+        ql_q.endpoint.stop_sending(ConnHandle::new(0, 1), StreamId(0), 0);
+        assert!(ql_q.endpoint.finish_stream(ConnHandle::new(0, 1), StreamId(0)).is_err());
+        let mut backend = QuicBackend::Fused(ep);
+        let now = Instant::now();
+        let h = ConnHandle::new(0, 1);
+
+        assert!(!backend.has_deferred());
+        assert!(!backend.accept_deferred(now));
+        backend.serve_pinned_peer(true);
+        backend.update_next_timeout();
+        assert!(backend.connection_infos().is_empty());
+        assert!(backend.ack_stats(h).is_none());
+        assert_eq!(backend.transmit_polls(), 0);
+        backend.stop_sending(h, StreamId(0), 0);
+        backend.handle_timeout(now);
+        assert!(backend.read_stream(h, StreamId(0), &mut [0u8; 8]).is_err());
+        assert!(backend.write_stream(h, StreamId(0), b"x", false).is_err());
+        assert!(backend.finish_stream(h, StreamId(0)).is_err());
+        assert!(backend.reset_stream(h, StreamId(0), 1).is_err());
+        backend.close_connection(h, 0, b"");
+        assert_eq!(backend.alpn(h), None);
+        assert_eq!(backend.server_name(h), None);
+        backend.stop_accepting();
+        assert_eq!(
+            backend
+                .handle_datagram(
+                    now,
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345)),
+                    None,
+                    &[0x00, 0x01]
+                )
+                .expect("ign"),
+            alcyon_quic::DatagramOutcome::Ignored
+        );
+
+        // Exercise owner_recv & owner_send (n == 0 -> break) on Fused.
+        let sock = DgramSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).expect("sock");
+        let addr = sock.local_addr().expect("local");
+        let mut ql = QuicListener::from_socket(addr, sock, backend);
+        ql.conns.push(Some(ConnSlot {
+            conn: h,
+            peer: None,
+            admitted: true,
+            pending: false,
+            held: Vec::new(),
+            h3: None,
+            owned: Some(OwnedConn {
+                owner: None,
+                control: true,
+                read: vec![0, 4],
+                stopped: Vec::new(),
+                unacked: Vec::new(),
+                closed: false,
+            }),
+            streams_done: 0,
+        }));
+        let mut mux = mux_h3::H3MuxContext::new();
+        // Send valid H3 HEADERS (:method POST, :scheme https, :authority localhost, :path /) + DATA to fill rx_room(0) to 0.
+        let mut hdr = vec![0x00, 0x00, 0xc0 | 20, 0xc0 | 23, 0x50, 9];
+        hdr.extend_from_slice(b"localhost");
+        hdr.push(0xc0 | 1);
+        let mut req_frame = vec![0x01, hdr.len() as u8];
+        req_frame.extend_from_slice(&hdr);
+        let _ = mux.recv(0, &req_frame, false, 0);
+        let big = vec![b'a'; 65536];
+        let mut data_frame = vec![0x00, 0x80, 0x01, 0x00, 0x00]; // DATA len=65536
+        data_frame.extend_from_slice(&big);
+        for _ in 0..16 {
+            if mux.rx_room(0) == 0 || mux.error.is_some() {
+                break;
+            }
+            let _ = mux.recv(0, &data_frame, false, 0);
+        }
+        let _ = ql.owner_recv(h, &mut mux, 0);
+        // Open control stream 3 so mux.next_tx() yields 3 and owner_send hits n == 0 (closed conn) -> break.
+        mux.open_control(3);
+        ql.owner_send(h, &mut mux, |_| true);
+
+        // In-process FusedEndpoint handshake to exercise owner_send fused FIN + done(id) -> mux.release(id).
+        let ep2 = alcyon_quic::fused::FusedEndpoint::new(QuicConfig::default(), bind, None).expect("fused2");
+        let sock2 = DgramSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).expect("sock2");
+        let addr2 = sock2.local_addr().expect("local2");
+        let mut ql2 = QuicListener::from_socket(addr2, sock2, QuicBackend::Fused(ep2));
+        let ccfg = alcyon_quic::quinn_proto::ClientConfig::new(Arc::new(
+            alcyon_quic::crypto::QuicClientConfig::without_verification(&[b"h3"], alcyon_tls::provider::active())
+                .expect("ccfg"),
+        ));
+        let mut cep = alcyon_quic::quinn_proto::Endpoint::new(
+            Arc::new(alcyon_quic::quinn_proto::EndpointConfig::default()),
+            None,
+            true,
+            None,
+        );
+        let (ch, mut cconn) = cep.connect(now, ccfg, addr2, "localhost").expect("connect");
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54321));
+        let mut out = Vec::new();
+        let mut sbuf = vec![0u8; 2048];
+        for _ in 0..8 {
+            while let Some(t) = cconn.poll_transmit(now, 1, &mut out) {
+                let _ = ql2.endpoint.handle_datagram(now, peer, Some(addr2.ip()), &out[..t.size]);
+                out.clear();
+            }
+            while ql2.endpoint.accept_deferred(now) {}
+            while let Some(tx) = ql2.endpoint.poll_transmit(now, &mut sbuf) {
+                let mut resp = Vec::new();
+                if let Some(alcyon_quic::quinn_proto::DatagramEvent::ConnectionEvent(_, e)) =
+                    cep.handle(now, addr2, None, None, sbuf[..tx.size].into(), &mut resp)
+                {
+                    cconn.handle_event(e);
+                }
+            }
+            while let Some(ev) = cconn.poll_endpoint_events() {
+                if let Some(ce) = cep.handle_event(ch, ev) {
+                    cconn.handle_event(ce);
+                }
+            }
+        }
+        let s0 = cconn.streams().open(alcyon_quic::quinn_proto::Dir::Bi).expect("s0");
+        let _ = cconn.send_stream(s0).write(&req_frame);
+        let _ = cconn.send_stream(s0).finish();
+        while let Some(t) = cconn.poll_transmit(now, 1, &mut out) {
+            let _ = ql2.endpoint.handle_datagram(now, peer, Some(addr2.ip()), &out[..t.size]);
+            out.clear();
+        }
+        let mut h2 = None;
+        while let Some(ev) = ql2.endpoint.poll_event() {
+            if let TransportEvent::HandshakeComplete { conn, .. } = ev {
+                h2 = Some(conn);
+            }
+        }
+        let h2 = h2.expect("hs");
+        ql2.conns.resize_with(h2.index() + 1, || None);
+        ql2.conns[h2.index()] = Some(ConnSlot {
+            conn: h2,
+            peer: Some(peer),
+            admitted: true,
+            pending: false,
+            held: Vec::new(),
+            h3: None,
+            owned: Some(OwnedConn {
+                owner: None,
+                control: true,
+                read: vec![0],
+                stopped: Vec::new(),
+                unacked: Vec::new(),
+                closed: false,
+            }),
+            streams_done: 0,
+        });
+        let mut mux2 = mux_h3::H3MuxContext::new();
+        let _ = ql2.owner_recv(h2, &mut mux2, 0);
+        use alcyon_proto::htx_mux::HtxMux as _;
+        assert!(mux2.send_head(0, b"HTTP/1.1 200 OK\r\n\r\n", true));
+        ql2.owner_send(h2, &mut mux2, |_| true);
+    }
 }

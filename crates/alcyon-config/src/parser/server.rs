@@ -215,7 +215,7 @@ pub(crate) fn parse_server(
     // No port is port 0: the server connects to the stream's destination port
     // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt). A `+`/`-` port is the same
     // thing with an offset, which `parse_server_addr` returns fourth.
-    let (addr, is_quic, fqdn, port_ofst, family, is_udp, unix_path) = parse_server_addr(&tokens[2], Some(0))?;
+    let (addr, is_quic, fqdn, port_ofst, family, is_udp, unix_path) = parse_server_addr(&tokens[2], Some(0), false)?;
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
@@ -1352,6 +1352,15 @@ fn parse_server_ssl_keyword(
         }
         // rustls never offers these: what the keyword asks for is already the case.
         "no-sslv3" | "no-tlsv10" | "no-tlsv11" => i,
+        "curves" => {
+            let v = arg(": missing the curves list.")?;
+            let list = crate::curve::parse_curves_list(&v.text).map_err(|e| {
+                let server = who.unwrap_or("");
+                ConfigError::new(kw.line, kw.col, format!("{prefix}{e} for server '{server}'."))
+            })?;
+            ssl.curves = Some(list);
+            i + 1
+        }
         "ssl-reuse" => {
             ssl.no_reuse = false;
             i
@@ -2643,9 +2652,12 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     }
     let tok = |text: &str| Token { text: text.to_string(), line: 1, col: 1 };
     let addr_tok = tok(args[1]);
-    // `add server` does not enforce the address family (HAProxy resolves it lazily); the udp
-    // transport is rejected by the CLI handler, which knows the backend's mode.
-    let (addr, is_quic, fqdn, port_ofst, _family, _is_udp, unix) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    // `add server` enforces the address family chosen by the `tcp4@`/`tcp6@`/`ipv4@`/`ipv6@`
+    // prefix (see `enforce_dynamic_family` in `address.rs`): a name, or a literal of the other
+    // family, is kept as the server's FQDN with the family's zero address, and a name with no
+    // family prefix leaves the server with no address. The udp transport is rejected by the CLI
+    // handler, which knows the backend's mode.
+    let (addr, is_quic, fqdn, port_ofst, family, _is_udp, unix) = parse_server_addr(&addr_tok, Some(0), true).map_err(|e| e.message)?;
     // A UNIX socket path reaches the connect side only through the configuration load (the
     // set's `server_unix`); refuse it here rather than register a server that would connect
     // to its placeholder address.
@@ -2977,12 +2989,16 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         extras.ppv2_tlvs.push((0, ppv2_tlvs));
     }
     if let Some(name) = fqdn {
+        // On the dynamic path a name is never resolved (there are no `resolvers`): with a family
+        // prefix the server keeps the family's zero address and is usable, so it is not
+        // unresolved; without a family it has no address at all and stays in maintenance, as
+        // `srv_get_addr` in HAProxy keeps it there (`SRV_ADMF_RMAINT`).
         extras.names.push(crate::ast::ServerName {
             index: 0,
             line: 1,
             fqdn: name.into_boxed_str(),
             init_addr: crate::ast::InitAddr::default(),
-            unresolved: false,
+            unresolved: family.is_none(),
             resolvers: None,
             resolve: crate::ast::ResolveOpts::default(),
             last_addr: None,

@@ -1,1 +1,65 @@
-{}
+{
+ "8379dda044b28f4f": {
+  "input_b64": "UE9TVCAvIEhUVFAvMS4yDQpIb3N0OiBleGFtcGxlLmNvbQ0KDQo=",
+  "note": "POST / HTTP/1.2\r\nHost: example.com\r\n\r\n",
+  "shape": {
+   "alcyon": {
+    "fwd": "9979bc72c5c3",
+    "fwd_len": 38,
+    "status": [
+     "200"
+    ]
+   },
+   "haproxy": {
+    "fwd": "e3b0c44298fc",
+    "fwd_len": 0,
+    "status": [
+     "400"
+    ]
+   }
+  },
+  "task": "C0405"
+ },
+ "8e1bba4eed41c4ec": {
+  "input_b64": "T1BUSU9OUyAvaW5kZXguaHRtbCBIVFRQLzEuMg0KSG9zdDogZXhhbXBsZS5jb20NCg0K",
+  "note": "OPTIONS /index.html HTTP/1.2\r\nHost: example.com\r\n\r\n",
+  "shape": {
+   "alcyon": {
+    "fwd": "addc7c8d2c27",
+    "fwd_len": 51,
+    "status": [
+     "200"
+    ]
+   },
+   "haproxy": {
+    "fwd": "e3b0c44298fc",
+    "fwd_len": 0,
+    "status": [
+     "400"
+    ]
+   }
+  },
+  "task": "C0405"
+ },
+ "b3efc777df413b35": {
+  "input_b64": "UEFUQ0ggL2RlZXAvbmVzdGVkL3BhdGg/cT0xJnY9MiBIVFRQLzIuMA0KSG9zdDogZXhhbXBsZS5jb20NCg0K",
+  "note": "PATCH /deep/nested/path?q=1&v=2 HTTP/2.0\r\nHost: example.com\r\n\r\n",
+  "shape": {
+   "alcyon": {
+    "fwd": "7a704015e548",
+    "fwd_len": 63,
+    "status": [
+     "200"
+    ]
+   },
+   "haproxy": {
+    "fwd": "e3b0c44298fc",
+    "fwd_len": 0,
+    "status": [
+     "400"
+    ]
+   }
+  },
+  "task": "C0405"
+ }
+}

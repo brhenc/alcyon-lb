@@ -157,6 +157,7 @@ pub fn stop(child: &mut std::process::Child) {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let dump = dump_slow_stop(child.id());
     let _ = child.kill();
     let _ = child.wait();
     // 12-05: a SIGKILLed alcyon writes no coverage profile, so covercheck reports what the test
@@ -173,9 +174,77 @@ pub fn stop(child: &mut std::process::Child) {
             "{name}: alcyon was still running 5 s after SIGUSR1 (the soft stop) and had to be \
              killed, so its coverage profile is lost. Close the test's own client connections \
              (drop them, `let _ = conn;` does not) and make test servers close when alcyon \
-             closes, before common::stop."
+             closes, before common::stop. What it was waiting on: {}",
+            dump.as_deref().map_or_else(|| "<no dump>".to_string(), |p| p.display().to_string())
         );
     }
+}
+
+/// An alcyon that outlived its soft stop, before it is killed: each thread's `wchan` and
+/// `syscall`, its sockets (`ss`) and the stacks of its threads (`eu-stack`), to
+/// `slowstop-<time>-<pid>.txt` in the suite's hang-dump directory (`$ALCYON_HANG_DUMP_DIR`,
+/// else `~/.cache/alcyon/gate-state`). T660: the soft-stop failures were seen only under the
+/// gate's load and never reproduced, so the next one has to say what the proxy held. Never
+/// panics; `None` when nothing could be written.
+fn dump_slow_stop(pid: u32) -> Option<std::path::PathBuf> {
+    use std::fmt::Write as _;
+    let dir = std::env::var_os("ALCYON_HANG_DUMP_DIR").map(std::path::PathBuf::from).or_else(|| {
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache")))?;
+        Some(cache.join("alcyon").join("gate-state"))
+    })?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let path = dir.join(format!("slowstop-{secs}-{pid}.txt"));
+    let test = std::thread::current().name().unwrap_or("main").to_string();
+    let mut out = format!("test {test}\npid {pid}: still running 5 s after SIGUSR1\n");
+    let mut tasks: Vec<u64> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|d| d.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect())
+        .unwrap_or_default();
+    tasks.sort_unstable();
+    for tid in tasks {
+        let read = |what: &str| {
+            std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/{what}"))
+                .map_or_else(|e| format!("<{e}>"), |v| v.trim().to_string())
+        };
+        let _ = writeln!(out, "  tid {tid} comm={} wchan={} syscall={}", read("comm"), read("wchan"), read("syscall"));
+    }
+    // A tool that hangs must not hold the test: each gets 10 s. Its output goes to a file, not
+    // a pipe nobody reads while it runs (`ss` fills a pipe and blocks).
+    let run = |cmd: &mut std::process::Command| -> String {
+        let Ok(file) = tempfile::tempfile() else {
+            return "<no temp file>\n".to_string();
+        };
+        let (Ok(o), Ok(e)) = (file.try_clone(), file.try_clone()) else {
+            return "<no temp file>\n".to_string();
+        };
+        let Ok(mut c) = cmd.env("DEBUGINFOD_URLS", "").stdin(std::process::Stdio::null()).stdout(o).stderr(e).spawn() else {
+            return "<not run>\n".to_string();
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && matches!(c.try_wait(), Ok(None)) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if matches!(c.try_wait(), Ok(None)) {
+            let _ = c.kill();
+        }
+        let _ = c.wait();
+        let mut file = file;
+        let mut got = String::new();
+        let _ = std::io::Seek::rewind(&mut file);
+        let _ = std::io::Read::read_to_string(&mut file, &mut got);
+        got
+    };
+    let tag = format!("pid={pid},");
+    let ss = run(std::process::Command::new("ss").args(["-tuanpx"]));
+    let _ = writeln!(out, "==== sockets (ss)");
+    for line in ss.lines().filter(|l| l.contains(&tag)) {
+        let _ = writeln!(out, "  {line}");
+    }
+    let _ = writeln!(out, "==== stacks (eu-stack)\n{}", run(std::process::Command::new("eu-stack").args(["-p", &pid.to_string()])));
+    std::fs::write(&path, out).ok()?;
+    Some(path)
 }
 
 /// Tests that ended alcyon with SIGKILL on 12-05 (a full `cargo test -p alcyon-rt --tests` run
@@ -183,10 +252,8 @@ pub fn stop(child: &mut std::process::Child) {
 /// test off when it stops cleanly; add none.
 const SLOW_STOP_BACKLOG: &[&str] = &[
     "abortonclose::a_connecting_request_is_dropped_only_with_abortonclose",
-    "check_rules::tcp_check_unreachable_server_fails_at_the_connect",
     // 12-05 22:12: failed this way in 3 gate runs in a row (never alone, 0 in 60 under load);
     // same cause as the line above, worked in case C0193-CHECKSTOP. Take both off together.
-    "check_rules::tcp_check_connection_errors_name_their_step",
     "client_gone_while_blocked::a_client_reset_while_its_socket_is_not_polled_costs_no_cpu",
     "h2_alpn_settings::an_h2_alpn_client_that_sends_nothing_is_sent_nothing",
     "h3_connection_session::the_transport_windows_follow_bufsize_and_the_stream_data_ratio::mux",
@@ -344,5 +411,27 @@ pub fn reference(rel: &str) -> Option<std::path::PathBuf> {
     } else {
         println!("skipped: {} does not exist (ALCYON_REFERENCE)", p.display());
         None
+    }
+}
+
+/// Accepts one connection (a backend's, from the proxy), or gives up once `released` is set. A
+/// plain `accept()` blocks forever when the proxy never connects (a row whose client could
+/// not connect, a proxy that died), and the coordinator then hangs joining this thread.
+pub fn accept_until_released(listener: &std::net::TcpListener, released: &std::sync::atomic::AtomicBool) -> Option<std::net::TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    loop {
+        match listener.accept() {
+            Ok((conn, _)) => {
+                conn.set_nonblocking(false).ok()?;
+                return Some(conn);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if released.load(std::sync::atomic::Ordering::SeqCst) {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
     }
 }

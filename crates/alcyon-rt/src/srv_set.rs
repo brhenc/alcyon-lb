@@ -2777,7 +2777,10 @@ impl ServerSetMut<'_> {
         debug_assert!(extras.redir.is_empty() && !s.on_marked_down_shutdown && !s.on_marked_up_shutdown_backup);
         let unresolved = extras.unresolved(0);
         let init_status = forced_status.unwrap_or_else(|| initial_status(s, unresolved));
-        let rmaint = (!dynamic && unresolved).then(|| {
+        // A server whose name did not resolve has no address to connect to: it stays in
+        // maintenance whatever the CLI asks. This includes dynamic servers added with a name but
+        // no family prefix (no address), which have no resolver to give one back.
+        let rmaint = unresolved.then(|| {
             let kept = if s.disabled { ServerStatus::Maint } else { ServerStatus::Up };
             kept as u8 + 1
         });
