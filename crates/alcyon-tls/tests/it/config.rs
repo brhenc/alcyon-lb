@@ -575,3 +575,15 @@ fn ciphersuites_comma_separated_is_refused() {
     let err = from_bind_config(&bind).expect_err("comma separator must be refused");
     assert!(err.contains("unable to set TLS 1.3 cipher suites to 'TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384'"), "{err}");
 }
+
+/// An OpenSSL cipher string (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, ...) loads on the oracle; Alcyon
+/// takes a list of suite names only, and its refusal says so rather than calling the list wrong.
+#[test]
+fn ciphers_an_openssl_cipher_string_is_refused_saying_names_only() {
+    let (_dir, crt) = a_test_cert();
+    let mut bind = a_test_bind(crt);
+    bind.ciphers = Some("HIGH:!aNULL".to_string());
+    let err = from_bind_config(&bind).expect_err("a cipher string is refused");
+    assert!(err.contains("unable to set SSL cipher list to 'HIGH:!aNULL'"), "{err}");
+    assert!(err.contains("suite names only"), "{err}");
+}
