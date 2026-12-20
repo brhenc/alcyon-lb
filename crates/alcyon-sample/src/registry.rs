@@ -11525,12 +11525,19 @@ fn pb_convert(buf: &[u8], args: &[String], grpc: bool) -> Option<Sample> {
         return pb_lookup(buf, &mut pos, &mut left, &ids, ty);
     }
     while left > 5 {
+        let flag = *buf.get(pos)?;
         let size = buf.get(pos.checked_add(1)?..pos.checked_add(5)?)?;
         let msg_len = usize::try_from(u32::from_be_bytes(size.try_into().ok()?)).ok()?;
         pos += 5;
         left -= 5;
         if left < msg_len {
             return None;
+        }
+        if flag != 0 {
+            // A compressed gRPC frame is never parsed: skip it and try the next one.
+            pos += msg_len;
+            left -= msg_len;
+            continue;
         }
         let mut msg_left = msg_len;
         if let Some(s) = pb_lookup(buf, &mut pos, &mut msg_left, &ids, ty) {
