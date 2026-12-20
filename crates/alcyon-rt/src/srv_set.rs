@@ -918,6 +918,7 @@ impl ServerIdArrays {
         ppv2_tlvs: Option<Arc<SrvPpv2Tlvs>>,
         mode_http: bool,
         port_ofst: i32,
+        hash_key: alcyon_config::ast::HashKey,
     ) {
         if self.slot_names.is_empty() {
             self.slot_names = (0..old_len)
@@ -970,6 +971,17 @@ impl ServerIdArrays {
                 vec.resize(new_len, None);
             }
             vec[slot] = ppv2_tlvs;
+        }
+        if !self.server_hash_keys.is_empty() || hash_key != alcyon_config::ast::HashKey::Id {
+            if self.server_hash_keys.is_empty() {
+                self.server_hash_keys = (0..old_len).map(|_| alcyon_config::ast::HashKey::Id).collect();
+            }
+            if slot < self.server_hash_keys.len() {
+                self.server_hash_keys[slot] = hash_key;
+            } else {
+                self.server_hash_keys.resize(slot, alcyon_config::ast::HashKey::Id);
+                self.server_hash_keys.push(hash_key);
+            }
         }
     }
 
@@ -2723,6 +2735,9 @@ impl ServerSetMut<'_> {
         }
         self.0.srv.server_dyn_cookies.set(slot, None);
         self.0.ids.srv.server_guids.retain(|(i, _)| *i != slot32);
+        if let Some(entry) = self.0.ids.srv.server_hash_keys.get_mut(slot) {
+            *entry = alcyon_config::ast::HashKey::Id;
+        }
         set_track_slot(&mut self.0.srv.server_track, slot, None);
         self.0.srv_set().retr_remove(slot);
         crate::track::clear_server_views(self.0, slot);
@@ -2806,6 +2821,7 @@ impl ServerSetMut<'_> {
         let init_health = extras.init_health.first().map_or(0, |&(_, h)| h);
         let port_ofst = extras.port_ofst.first().map_or(0, |&(_, o)| o);
         let ppv2 = pp_tlv_fmts(1, extras).and_then(|arc| arc.first().cloned().flatten());
+        let hash_key = extras.hash_key.first().map_or(alcyon_config::ast::HashKey::Id, |&(_, k)| k);
         let cmaint = if dynamic { false } else { s.disabled };
         self.0.ids.srv.insert_at(
             slot,
@@ -2824,6 +2840,7 @@ impl ServerSetMut<'_> {
             ppv2,
             mode_http,
             port_ofst,
+            hash_key,
         );
         if slot >= base_len {
             if let Some(t) = self.0.ids.rows.as_deref() {

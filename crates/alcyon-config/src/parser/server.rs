@@ -2545,6 +2545,7 @@ pub const DYNAMIC_SERVER_HELP_KEYWORDS: &[&str] = &[
     "fastinter",
     "force-tlsv12",
     "force-tlsv13",
+    "hash-key",
     "id",
     "inter",
     "maxconn",
@@ -2711,6 +2712,7 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     let mut proxy_v2_options = 0u8;
     let mut disabled = false;
     let mut puid = 0u32;
+    let mut hash_key = crate::ast::HashKey::Id;
 
     let mut i = 3;
     while i < tokens.len() {
@@ -2746,7 +2748,6 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                 | "tls-tickets"
                 | "guid"
                 | "ws"
-                | "hash-key"
                 | "idle-ping"
                 | "init-state"
                 | "minconn"
@@ -2932,6 +2933,10 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                 puid = id;
                 i += 1;
             }
+            "hash-key" => {
+                hash_key = parse_hash_key(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
             "tfo" => tfo = true,
             "no-tfo" => tfo = false,
             "backup" => backup = true,
@@ -3045,6 +3050,9 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     };
     if port_ofst != 0 {
         extras.port_ofst.push((0, port_ofst));
+    }
+    if hash_key != crate::ast::HashKey::Id {
+        extras.hash_key.push((0, hash_key));
     }
     Ok((server, extras))
 }

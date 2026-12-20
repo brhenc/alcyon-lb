@@ -4293,6 +4293,7 @@ impl CliApplet {
                     // `guard` stays held until the gather replies, keeping slots safe for P1 re-use.
                     guard.disarm();
                     let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+                    ctx.proxies[be].chash.changed();
                     self.pending = Some(Pending::Retire { counts, published: Some(published), be, srv, prev, guard });
                     return false;
                 }
