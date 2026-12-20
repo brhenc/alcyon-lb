@@ -627,14 +627,18 @@ impl TlsCtx {
         if let Some(identity) = outputs.peer_identity() {
             if let rustls24::crypto::Identity::X509(x) = identity.identity() {
                 info.client_cert = Some(x.end_entity.as_ref().to_vec());
-                // The whole chain the peer sent, leaf first, the same order the handshake
-                // verified it in.
-                let mut chain = Vec::with_capacity(x.end_entity.len() + x.intermediates.iter().map(|i| i.len()).sum::<usize>());
-                chain.extend_from_slice(x.end_entity.as_ref());
-                for i in &x.intermediates {
-                    chain.extend_from_slice(i.as_ref());
+                // The whole chain the server sent, leaf first, the same order the handshake
+                // verified it in (`ssl_s_chain_der`). Kept towards a server only: on a bind
+                // nothing reads the client's chain, and a copy per connection is memory held
+                // for no reader.
+                if !self.is_server {
+                    let mut chain = Vec::with_capacity(x.end_entity.len() + x.intermediates.iter().map(|i| i.len()).sum::<usize>());
+                    chain.extend_from_slice(x.end_entity.as_ref());
+                    for i in &x.intermediates {
+                        chain.extend_from_slice(i.as_ref());
+                    }
+                    info.client_chain = Some(chain);
                 }
-                info.client_chain = Some(chain);
             }
         }
         if info.peer_verify == VerifyResult::NotRequested {
