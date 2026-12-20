@@ -24,8 +24,10 @@ pub struct RustlsTlsInfo {
     /// The DER of the certificate the client presented (its CN feeds the `cert-cn` PROXY v2
     /// sub-TLV). `None` when the client sent no certificate.
     pub client_cert: Option<Vec<u8>>,
-    /// The DER of every certificate in the chain the client presented, in the order it was
-    /// sent (leaf first). `None` when the client sent no certificate.
+    /// The DER of the chain the peer sent, as OpenSSL's `SSL_get_peer_cert_chain` gives it:
+    /// on a bind, every certificate the client sent after its leaf (`ssl_c_chain_der`), `None`
+    /// when it sent only the leaf; towards a server, the whole chain, leaf first
+    /// (`ssl_s_chain_der`). `None` when the peer sent no certificate.
     pub client_chain: Option<Vec<u8>>,
     /// The negotiated key-exchange group name, OpenSSL/IANA style (`ssl_bc_curve`).
     pub curve: Option<&'static str>,

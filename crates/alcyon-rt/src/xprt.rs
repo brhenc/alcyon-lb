@@ -669,6 +669,7 @@ pub(crate) fn facts_of<'a>(info: &'a alcyon_tls::RustlsTlsInfo) -> alcyon_sample
         alpn: info.alpn.as_deref(),
         has_crt: info.peer_has_cert,
         client_cert: info.client_cert.as_deref(),
+        client_chain: info.client_chain.as_deref(),
         client_root_dn: info.client_root_dn.as_deref(),
         c_verify: info.peer_verify_codes.verify,
         c_err: info.peer_verify_codes.crt_err,

@@ -595,9 +595,10 @@ impl TlsCtx {
         self.tls_info.client_cert.as_deref()
     }
 
-    /// The DER of every certificate in the chain the peer presented, in the order it was sent
-    /// (leaf first): the copies the handshake already made into `tls_info.client_chain`.
-    /// `None` for a peer that presented no certificate.
+    /// The DER of the chain the peer presented, as `SSL_get_peer_cert_chain` gives it: towards
+    /// a server the whole chain, leaf first; on a bind the certificates after the client's
+    /// leaf. The copies the handshake already made into `tls_info.client_chain`; `None` for a
+    /// peer that presented no certificate (or, on a bind, only its leaf).
     #[inline]
     #[must_use]
     pub fn peer_chain(&self) -> Option<&[u8]> {
@@ -627,13 +628,17 @@ impl TlsCtx {
         if let Some(identity) = outputs.peer_identity() {
             if let rustls24::crypto::Identity::X509(x) = identity.identity() {
                 info.client_cert = Some(x.end_entity.as_ref().to_vec());
-                // The whole chain the server sent, leaf first, the same order the handshake
-                // verified it in (`ssl_s_chain_der`). Kept towards a server only: on a bind
-                // nothing reads the client's chain, and a copy per connection is memory held
-                // for no reader.
-                if !self.is_server {
-                    let mut chain = Vec::with_capacity(x.end_entity.len() + x.intermediates.iter().map(|i| i.len()).sum::<usize>());
-                    chain.extend_from_slice(x.end_entity.as_ref());
+                // The chain the peer sent, as OpenSSL's `SSL_get_peer_cert_chain` gives it: on
+                // a bind the certificates the client sent after its leaf (`ssl_c_chain_der`;
+                // none when it sent only the leaf), towards a server the whole chain, leaf
+                // first, the order the handshake verified it in (`ssl_s_chain_der`).
+                let leaf = (!self.is_server).then_some(&x.end_entity);
+                if leaf.is_some() || !x.intermediates.is_empty() {
+                    let total = leaf.map_or(0, |l| l.len()) + x.intermediates.iter().map(|i| i.len()).sum::<usize>();
+                    let mut chain = Vec::with_capacity(total);
+                    if let Some(l) = leaf {
+                        chain.extend_from_slice(l.as_ref());
+                    }
                     for i in &x.intermediates {
                         chain.extend_from_slice(i.as_ref());
                     }
