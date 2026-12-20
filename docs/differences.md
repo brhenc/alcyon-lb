@@ -998,13 +998,20 @@ them (the oracle checks and counts `cps_lim`/`sps_lim`/`ssl_lim` only in src/lis
 ## `ssl-default-{bind,server}-{options,ciphers,ciphersuites,curves}`: refused at load (T655 T0, tradeoff 6.38)
 
 HAProxy hands these to OpenSSL. Alcyon refuses `ssl-default-{bind,server}-ciphers`,
-`-ciphersuites` and `-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
+`-ciphersuites` and `ssl-default-bind-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
 only the version words (`ssl-min-ver`, `ssl-max-ver`, `force-tlsvN`, `no-tlsvN`); any other word
 (`strict-sni`, `no-tls-tickets`, `prefer-client-ciphers`, ...) is refused naming the word. Before this
 they were accepted and dropped: a `strict-sni` default served an unknown SNI. `strict-sni` returns as an
 implementation in a later T655 slice (S1). The oracle accepts all of them. Reg-tests that now fail at
-load: `ssl/ssl_ciphersuites.vtc`, `ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`,
-`quic/ssl_curves_selection.vtc`, `checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
+load: `ssl/ssl_ciphersuites.vtc`, `ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`, `quic/ssl_curves_selection.vtc`,
+`checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
+
+`ssl-default-server-curves` is implemented: it sets the key-exchange groups of every `server` line that
+names none of its own (the server line's `curves` overrides it), filtered through the provider's
+`kx_groups`. A group the provider lacks is refused, naming the group (Alcyon's ring providers offer only
+`X25519`, `secp256r1` and `secp384r1`; OpenSSL also has `secp521r1`, `X448`, `X25519MLKEM768`, ...,
+so a list naming one of those is refused here where the oracle negotiates it). `curves` on a `server`
+line is implemented the same way; `curves` on a `listen` line and `ssl-default-bind-curves` stay refused.
 
 ## An idle process: what still wakes it (T659)
 

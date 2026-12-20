@@ -1564,11 +1564,19 @@ fn apply_ssl_default_versions(
         }
     }
     let default = global.ssl_default_server_versions;
-    let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
-    for ssl in servers.filter_map(|s| s.ssl.as_mut()) {
+    let mut servers: Vec<&mut Server> = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut())).collect();
+    for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
         let range = crate::ast::TlsRange { min: ssl.min_ver, max: ssl.max_ver }.or(default);
         ssl.min_ver = range.min;
         ssl.max_ver = range.max;
+    }
+    // The global curves default: a server that names no  gets it.
+    if let Some(default_curves) = &global.ssl_default_server_curves {
+        for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
+            if ssl.curves.is_none() {
+                ssl.curves = Some(default_curves.clone());
+            }
+        }
     }
     Ok(())
 }

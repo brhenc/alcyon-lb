@@ -167,6 +167,9 @@ pub struct BackendTlsOptions {
     /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to the backend's TLS:
     /// the maximum number of bytes of plaintext in one record, 0 for no limit.
     pub maxrecord: usize,
+    /// `curves` (and the global `ssl-default-server-curves`), as canonical IANA names in the
+    /// order the list gave them. `None` when neither set it: the provider's own list is used.
+    pub curves: Option<Vec<&'static str>>,
 }
 
 impl Default for BackendTlsOptions {
@@ -183,6 +186,7 @@ impl Default for BackendTlsOptions {
             ssl_load_extra_del_ext: None,
             no_reuse: false,
             maxrecord: 0,
+            curves: None,
         }
     }
 }

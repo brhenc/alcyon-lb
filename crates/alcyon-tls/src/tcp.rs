@@ -46,7 +46,30 @@ fn provider_between(
     (!v.is_empty()).then(|| provider::of(kind, v.tls12, v.tls13))
 }
 
-/// A ticket key made by the provider for one rotation period of the outer rotator.
+/// The provider `p` with its `kx_groups` filtered to the named groups, in the order the
+/// list gave them. The groups are load-time configuration, so this runs once per
+/// configuration build, never per connection.
+fn filtered_provider(
+    p: Arc<CryptoProvider>,
+    names: &[&'static str],
+) -> Result<Arc<CryptoProvider>, String> {
+    let mut groups: Vec<&'static dyn rustls24::crypto::kx::SupportedKxGroup> = Vec::with_capacity(names.len());
+    for name in names {
+        // The names are validated by `parse_curves_list`, so this is a defensive fallback.
+        let Some(id) = alcyon_config::curve::iana_id_by_name(name) else {
+            return Err(format!("unable to set SSL curves list to '{name}'"));
+        };
+        let group = rustls24::crypto::kx::NamedGroup(id as u16);
+        let Some(g) = p.kx_groups.iter().find(|g| g.name() == group) else {
+            return Err(format!("unable to set SSL curves list to '{name}'"));
+        };
+        groups.push(*g);
+    }
+    let mut filtered = (*p).clone();
+    filtered.kx_groups = groups.into();
+    Ok(Arc::new(filtered))
+}
+
 #[derive(Debug)]
 struct TicketKey(Arc<dyn TicketProducer>);
 
@@ -692,6 +715,10 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
             spoken_versions()
         ));
     };
+    let provider = match options.curves.as_deref() {
+        Some(names) => filtered_provider(provider, names)?,
+        None => provider,
+    };
     let verifier: Arc<dyn rustls24::client::danger::ServerVerifier> = if options.verify_required {
         ServerVerifier::from_options(options, &provider)?
     } else {
@@ -760,6 +787,54 @@ mod tests {
         assert!(Arc::ptr_eq(&Arc::clone(&ring).into_current(), &alcyon), "the other build");
         provider::set_active(TlsCryptoProvider::Ring);
         assert!(Arc::ptr_eq(&Arc::clone(&ring).into_current(), &ring), "back");
+    }
+
+    /// A backend config built with `curves secp384r1` must keep its groups after a swap:
+    /// the swap rebuilds every registered configuration on the new provider, and the
+    /// rebuilt one must carry the same `kx_groups`.
+    #[test]
+    fn a_swap_keeps_the_configured_curves_on_the_rebuilt_config() {
+        struct Holder {
+            opts: BackendTlsOptions,
+            built: std::sync::OnceLock<Arc<ClientConfig>>,
+        }
+        impl provider::Rebuild for Holder {
+            fn prepare(self: Arc<Self>, p: TlsCryptoProvider) -> Result<Option<provider::Publish>, String> {
+                if p == provider::active() {
+                    return Ok(None);
+                }
+                let built = build_backend_client_config_with(&self.opts, p)?;
+                Ok(Some(Box::new(move || {
+                    let _ = self.built.set(built);
+                })))
+            }
+        }
+        let opts = BackendTlsOptions { verify_required: false, curves: Some(vec!["secp384r1"]), ..Default::default() };
+        let home = build_backend_client_config_with(&opts, TlsCryptoProvider::Ring).expect("home");
+        assert_eq!(home.provider().kx_groups.len(), 1, "the home build carries secp384r1");
+        let holder = Arc::new(Holder { opts, built: std::sync::OnceLock::new() });
+        provider::register(Arc::downgrade(&holder) as std::sync::Weak<dyn provider::Rebuild>);
+        // A swap onto the provider the configuration was built for is a no-op.
+        assert!(provider::Rebuild::prepare(Arc::clone(&holder), TlsCryptoProvider::Ring).expect("prepare").is_none());
+        let was = provider::active();
+        provider::set_active(TlsCryptoProvider::Ring);
+        let built = provider::swap(TlsCryptoProvider::RingAlcyon).expect("swap");
+        assert!(built >= 1, "the swap built the configuration");
+        let rebuilt = holder.built.get().expect("the rebuilt config");
+        assert_eq!(rebuilt.provider().kx_groups.len(), 1, "the rebuilt config keeps its groups");
+        assert_eq!(rebuilt.provider().kx_groups[0].name(), rustls24::crypto::kx::NamedGroup(24), "secp384r1");
+        provider::set_active(was);
+    }
+
+    #[test]
+    fn filtered_provider_refuses_a_name_it_cannot_resolve_and_a_group_the_provider_lacks() {
+        let provider = provider::of(TlsCryptoProvider::Ring, true, true);
+        // A name the table cannot resolve (defensive: `parse_curves_list` refuses these earlier).
+        let err = filtered_provider(std::sync::Arc::clone(&provider), &["not-a-curve"]).unwrap_err();
+        assert_eq!(err, "unable to set SSL curves list to 'not-a-curve'");
+        // A group the provider does not offer (secp521r1 is OpenSSL-only).
+        let err = filtered_provider(provider, &["secp521r1"]).unwrap_err();
+        assert_eq!(err, "unable to set SSL curves list to 'secp521r1'");
     }
 
     #[test]

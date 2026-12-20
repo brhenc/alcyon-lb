@@ -757,5 +757,6 @@ mod send_name_header;
 mod tune_socket_buffers;
 mod chunked_body_abort_forward;
 mod ssl_bc_curve_key;
+mod ssl_server_curves;
 mod ring_verify_ca;
 mod tune_stick_counters;

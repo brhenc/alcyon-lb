@@ -1352,6 +1352,15 @@ fn parse_server_ssl_keyword(
         }
         // rustls never offers these: what the keyword asks for is already the case.
         "no-sslv3" | "no-tlsv10" | "no-tlsv11" => i,
+        "curves" => {
+            let v = arg(": missing the curves list.")?;
+            let list = crate::curve::parse_curves_list(&v.text).map_err(|e| {
+                let server = who.unwrap_or("");
+                ConfigError::new(kw.line, kw.col, format!("{prefix}{e} for server '{server}'."))
+            })?;
+            ssl.curves = Some(list);
+            i + 1
+        }
         "ssl-reuse" => {
             ssl.no_reuse = false;
             i

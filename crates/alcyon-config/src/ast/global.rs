@@ -677,6 +677,10 @@ pub struct GlobalSection {
     pub ssl_default_bind_versions: TlsRange,
     /// The version bounds `ssl-default-server-options` sets, for `server` lines.
     pub ssl_default_server_versions: TlsRange,
+    /// `ssl-default-server-curves`: the curves a `server` line that names none gets, as
+    /// canonical IANA names, in the order the list gave them. `None` when the global section
+    /// did not set it.
+    pub ssl_default_server_curves: Option<Vec<&'static str>>,
     /// `ssl-default-bind-options no-tls-tickets`: binds that name neither `tls-tickets` nor
     /// `no-tls-tickets` issue no TLS 1.2 session tickets (RFC 5077); session-ID resumption
     /// still works.
@@ -937,6 +941,7 @@ impl Default for GlobalSection {
             alcyon_ja4_compat_configured: Default::default(),
             ssl_default_bind_versions: Default::default(),
             ssl_default_server_versions: Default::default(),
+            ssl_default_server_curves: Default::default(),
             no_tls_tickets: Default::default(),
             tune_ssl_maxrecord: Default::default(),
             tune_ssl_hard_maxrecord: Default::default(),
