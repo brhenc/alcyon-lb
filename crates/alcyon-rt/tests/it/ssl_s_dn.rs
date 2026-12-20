@@ -166,7 +166,7 @@ fn start(fe: SocketAddr, tls_be: SocketAddr, plain_be: SocketAddr) -> Proxy {
     Proxy { child, _cfg: cfg }
 }
 
-/// One GET over plain TCP; the response, lowercased.
+/// One GET over plain TCP; the response as sent (the DN values keep their case: review, C0297).
 fn get(addr: SocketAddr, path: &str) -> String {
     let mut c = TcpStream::connect(addr).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -179,7 +179,7 @@ fn get(addr: SocketAddr, path: &str) -> String {
             Ok(n) => resp.extend_from_slice(&buf[..n]),
         }
     }
-    String::from_utf8_lossy(&resp).to_lowercase()
+    String::from_utf8_lossy(&resp).into_owned()
 }
 
 fn hdr(resp: &str, name: &str) -> Option<String> {
@@ -196,10 +196,10 @@ fn v1_subject_dn_of_the_backend_server_certificate() {
     let fe = common::reserve_addr();
     let _proxy = start(fe, tls_be, plain_be);
     let r = get(fe, "/tls");
-    assert!(r.starts_with("http/1.1 200"), "{r}");
-    assert_eq!(hdr(&r, "x-sdn").as_deref(), Some("/c=us/o=besrvorg/cn=be.example"), "{r}");
+    assert!(r.to_ascii_lowercase().starts_with("http/1.1 200"), "{r}");
+    assert_eq!(hdr(&r, "x-sdn").as_deref(), Some("/C=US/O=BeSrvOrg/CN=be.example"), "{r}");
     assert_eq!(hdr(&r, "x-sdn-cn").as_deref(), Some("be.example"), "{r}");
-    assert_eq!(hdr(&r, "x-sdn-rfc").as_deref(), Some("cn=be.example,o=besrvorg,c=us"), "{r}");
+    assert_eq!(hdr(&r, "x-sdn-rfc").as_deref(), Some("CN=be.example,O=BeSrvOrg,C=US"), "{r}");
 }
 
 #[test]
@@ -209,9 +209,9 @@ fn v2_issuer_dn_of_the_backend_server_certificate() {
     let fe = common::reserve_addr();
     let _proxy = start(fe, tls_be, plain_be);
     let r = get(fe, "/tls");
-    assert!(r.starts_with("http/1.1 200"), "{r}");
-    assert_eq!(hdr(&r, "x-idn").as_deref(), Some("/c=us/o=becaorg/cn=betestca"), "{r}");
-    assert_eq!(hdr(&r, "x-idn-cn").as_deref(), Some("betestca"), "{r}");
+    assert!(r.to_ascii_lowercase().starts_with("http/1.1 200"), "{r}");
+    assert_eq!(hdr(&r, "x-idn").as_deref(), Some("/C=US/O=BeCAOrg/CN=BeTestCA"), "{r}");
+    assert_eq!(hdr(&r, "x-idn-cn").as_deref(), Some("BeTestCA"), "{r}");
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn v3_plaintext_backend_gives_no_sample() {
     let fe = common::reserve_addr();
     let _proxy = start(fe, tls_be, plain_be);
     let r = get(fe, "/plain");
-    assert!(r.starts_with("http/1.1 200"), "{r}");
+    assert!(r.to_ascii_lowercase().starts_with("http/1.1 200"), "{r}");
     assert_eq!(hdr(&r, "x-sdn").as_deref(), Some(""), "{r}");
     assert_eq!(hdr(&r, "x-idn").as_deref(), Some(""), "{r}");
 }
