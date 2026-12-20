@@ -45,6 +45,7 @@ pub mod globalconn;
 pub mod ratelimit;
 pub mod dgram;
 pub mod engine;
+pub mod errors;
 pub mod fdtab;
 pub(crate) mod hdrs_bin;
 pub mod lb;

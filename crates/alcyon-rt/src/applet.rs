@@ -1108,13 +1108,8 @@ impl CliApplet {
             self.handle_show_info(cmd, ctx);
         } else if cmd == "show env" || cmd.starts_with("show env ") {
             self.handle_show_env(cmd);
-        } else if cmd == "show errors" {
-            self.out_buf.extend_from_slice(b"Total events captured on [01/Jan/1970:00:00:00.000] : 0\n\n");
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            } else {
-                self.is_done = true;
-            }
+        } else if cmd == "show errors" || cmd.starts_with("show errors ") {
+            self.handle_show_errors(cmd, ctx);
         } else if cmd == "show backend" || cmd.starts_with("show backend ") {
             self.out_buf.extend_from_slice(b"# name\n");
             // A deleted backend's slot is a tombstone: neither kind, no row (T637 S6a).
@@ -2646,6 +2641,36 @@ impl CliApplet {
             cum_reqs,
         );
         self.out_buf.extend_from_slice(info.as_bytes());
+        self.end_stat_answer();
+    }
+
+    /// `show errors [<px>] [request|response]` (C0233): the last invalid
+    /// request and/or response of each proxy, captured on the error path
+    /// (`crate::errors`). The proxy is a name or an `iid`; 0 (or a word
+    /// that is neither) is `No such proxy.`, as in HAProxy.
+    fn handle_show_errors(&mut self, cmd: &str, ctx: &AppletContext) {
+        let mut args = cmd["show errors".len()..].split_whitespace();
+        let filter = match args.next() {
+            None => None,
+            Some(name) => match ctx.proxies.iter().find(|p| p.name == name) {
+                Some(p) => Some(p.ids.iid as i32),
+                None => match name.parse::<i32>() {
+                    Ok(iid) if iid != 0 => Some(iid),
+                    _ => {
+                        self.out_buf.extend_from_slice(b"No such proxy.\n");
+                        self.end_stat_answer();
+                        return;
+                    }
+                },
+            },
+        };
+        let only = match args.next() {
+            Some("request") => crate::errors::Only::Request,
+            Some("response") => crate::errors::Only::Response,
+            _ => crate::errors::Only::Both,
+        };
+        self.out_buf
+            .extend_from_slice(crate::errors::show(&ctx.proxies, filter, only).as_bytes());
         self.end_stat_answer();
     }
 
