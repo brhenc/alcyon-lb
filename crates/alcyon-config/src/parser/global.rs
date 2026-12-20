@@ -1121,10 +1121,10 @@ pub(crate) fn parse_global_directive(
             if let Some(extra) = tokens.get(2).filter(|_| !fe) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let v = c_atoi(tokens.get(1).map_or("", |t| t.text.as_str()));
-            let Ok(v) = u32::try_from(v) else {
-                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
-            };
+            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), u32::MAX as u64)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")))?;
+            // `parse_h2_uint` caps the value at `u32::MAX`, so the cast is lossless.
+            let v = v as u32;
             if fe {
                 let mut i = 2;
                 while let Some(opt) = tokens.get(i) {
@@ -1184,15 +1184,14 @@ pub(crate) fn parse_global_directive(
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let v = c_atoi(tokens.get(1).map_or("", |t| t.text.as_str()));
-            if v < 0 {
-                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
-            }
-            // `c_atoi` is an `int` (i32) value, so past the check `v` fits in a `u32`.
+            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), i32::MAX as u64)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")))?;
+            // `parse_h2_uint` caps the value at `i32::MAX`, so the cast is lossless.
+            let v = v as u32;
             if fe {
-                global.h2_fe_initial_window_size = Some(v as u32);
+                global.h2_fe_initial_window_size = Some(v);
             } else {
-                global.h2_initial_window_size = Some(v as u32);
+                global.h2_initial_window_size = Some(v);
             }
             Ok(())
         }
@@ -1253,24 +1252,12 @@ pub(crate) fn parse_global_directive(
             "'tune.h2.be.max-concurrent-streams' is not supported: Alcyon speaks only HTTP/1.1 to servers, so there is no HTTP/2 connection to a server whose streams it could limit.",
         )),
         "tune.h2.fe.max-total-streams" => {
-            if tokens.len() < 2 {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    "'tune.h2.fe.max-total-streams' expects an integer argument.",
-                ));
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.h2.fe.max-total-streams' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let val = tokens[1].text.parse::<usize>().map_err(|_| {
-                ConfigError::new(
-                    tokens[1].line,
-                    tokens[1].col,
-                    format!(
-                        "'tune.h2.fe.max-total-streams' expects an integer argument, got '{}'",
-                        tokens[1].text
-                    ),
-                )
-            })?;
-            global.h2_max_total_streams = Some(val);
+            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), u32::MAX as u64)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, "'tune.h2.fe.max-total-streams' expects a positive numeric value."))?;
+            global.h2_max_total_streams = Some(v as usize);
             Ok(())
         }
         "tune.h2.fe.glitches-threshold" => {
@@ -2772,6 +2759,21 @@ pub(crate) fn parse_description(tokens: &[Token], kw: &Token) -> Result<String, 
         return Err(ConfigError::new(kw.line, kw.col, "'description' expects a string argument."));
     }
     Ok(tokens[1..].iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" "))
+}
+
+/// HAProxy 3.5-dev14's `tune.h2.*` numeric check (`strtol` with an endptr check): a run of
+/// ASCII digits (no sign, no decimal point, no exponent; leading zeros allowed), at most `max`.
+/// Returns `None` for anything else, including an empty word, a value past `max`, or a digit
+/// string that overflows the `u64` it is parsed into.
+fn parse_h2_uint(word: &str, max: u64) -> Option<u64> {
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: u64 = word.parse().ok()?;
+    if v > max {
+        return None;
+    }
+    Some(v)
 }
 
 /// C's `atoi`: the leading integer of `s` (0 when there is none), read as `strtol` does and

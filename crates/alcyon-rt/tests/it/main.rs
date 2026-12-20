@@ -695,6 +695,7 @@ mod trailer_case;
 mod drop_trailers;
 mod trailer_values;
 mod tune_maxaccept;
+mod tune_h2_numeric;
 mod unsafe_request_h1;
 mod unix_bind;
 mod unix_bind_perms;
