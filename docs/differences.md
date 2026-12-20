@@ -1141,6 +1141,23 @@ Deliberate security difference at bind time (stricter than HAProxy):
   leaves any existing non-socket untouched. Existing stale or live UNIX sockets are replaced
   atomically.
 
+## `bind ... shards <n>|by-thread|by-group`: refused at load
+
+HAProxy 3.5-dev11 accepts `shards` on a `bind` line: `shards 2` creates two listeners on the
+same address, each serving a fair share of the threads attached to the bind (measured: 2
+listening sockets on the port with `nbthread 4`, `thread-groups 1`); `shards by-thread`
+creates one per thread (4 sockets, one per thread); `shards by-group` creates one per thread
+group (1 socket with `thread-groups 1`). `shards 0` is refused ("invalid value 0, allowed
+range is 1..1024 or 'by-thread'") and `shards` on a server line is refused ("unknown keyword
+'shards'").
+
+Alcyon does not implement sharded listeners. Its listener model is one `SO_REUSEPORT` socket
+per thread per bind (`crates/alcyon-rt/src/listener.rs`), not one socket per shard shared by a
+share of threads, which is what `shards` requires: implementing it would mean replacing the
+accept path with HAProxy's accept-ring model. The keyword is therefore refused at load with
+`'shards' is not supported: shards are not implemented.` (all three forms, and any argument).
+`shards` on a server line is refused as an unknown keyword, as on HAProxy.
+
 ## `mailers` sections and `email-alert`: accepted, and ignored (no Lua mailer)
 
 HAProxy 3.5 dropped the built-in mail sender. A `mailers` section and a proxy's

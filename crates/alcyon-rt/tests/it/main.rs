@@ -91,6 +91,7 @@ mod bind_client_auth;
 mod bind_crl;
 mod bind_tls_tickets_alpn;
 mod bind_failure_messages;
+mod bind_shards;
 mod bind_maxconn;
 mod bind_name;
 mod bind_options_per_bind;

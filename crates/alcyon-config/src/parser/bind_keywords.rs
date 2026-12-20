@@ -178,6 +178,15 @@ pub(crate) fn unimplemented_bind_keyword(
     if i + k.args >= tokens.len() {
         return ConfigError::new(tok.line, tok.col, format!("{prefix} : '{}' expects an argument.", k.name));
     }
+    // `shards` is refused with a message that says so explicitly: the three forms
+    // (`<n>`, `by-thread`, `by-group`) are all refused at load, never served without it.
+    if k.name == "shards" {
+        return ConfigError::new(
+            tok.line,
+            tok.col,
+            format!("{prefix} : 'shards' is not supported: shards are not implemented."),
+        );
+    }
     ConfigError::new(
         tok.line,
         tok.col,
