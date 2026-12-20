@@ -37,6 +37,8 @@ struct Built {
     without_sni: Arc<ClientConfig>,
     /// The crypto provider both run on (T460), counted when a handshake completes.
     provider: alcyon_tls::TlsCryptoProvider,
+    /// The plaintext-record limit of the connections this build serves (0 = no limit).
+    maxrecord: u32,
 }
 
 impl Built {
@@ -59,7 +61,7 @@ impl Built {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{who} : {e}")))?;
         let mut without = (*with_sni).clone();
         without.enable_sni = false;
-        Ok(Self { with_sni, without_sni: Arc::new(without), provider })
+        Ok(Self { with_sni, without_sni: Arc::new(without), provider, maxrecord: opts.maxrecord as u32 })
     }
 }
 
@@ -123,10 +125,11 @@ impl Configs {
 
     fn connect_named(&self, fd: &impl AsRawFd, sni: Option<&str>, server_ip: IpAddr) -> ServerXprt {
         let b = self.builds.current();
+        let maxrecord = b.maxrecord;
         let dns = |name: &str| ServerName::try_from(name.to_string()).ok().filter(|n| matches!(n, ServerName::DnsName(_)));
         if let Some(sni) = sni.filter(|s| !s.is_empty()) {
             if let Some(name) = dns(sni) {
-                return xprt::connect_tls_on(fd, Arc::clone(&b.with_sni), name, b.provider);
+                return xprt::connect_tls_on(fd, Arc::clone(&b.with_sni), name, b.provider, maxrecord);
             }
             // An SNI that is no DNS name (an address, an underscore, a bracketed address) is
             // still the name the certificate must carry, and takes precedence over
@@ -134,12 +137,12 @@ impl Configs {
             // `Host: 10.9.9.9` and `Host: a_b`, `verifyhost` or not). rustls cannot be opened
             // with it, so it is a name no certificate carries, and nothing goes on the wire.
             let unmatchable = ServerName::try_from("name-not-in-any-certificate.invalid".to_string()).expect("a DNS name");
-            return xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), unmatchable, b.provider);
+            return xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), unmatchable, b.provider, maxrecord);
         }
         if let Some(name) = self.verifyhost.as_deref().and_then(dns) {
-            return xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), name, b.provider);
+            return xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), name, b.provider, maxrecord);
         }
-        xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), ServerName::IpAddress(server_ip.into()), b.provider)
+        xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), ServerName::IpAddress(server_ip.into()), b.provider, maxrecord)
     }
 }
 

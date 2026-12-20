@@ -295,6 +295,9 @@ pub struct BindTls {
     pub client_verifier: Option<Arc<BindClientVerifier>>,
     /// The crypto provider both configurations run on (T460).
     pub provider: TlsCryptoProvider,
+    /// The plaintext-record limit of the connections this bind serves (0 = no limit):
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`. Read by `TlsCtx::accept`.
+    pub maxrecord: u32,
     /// The session-ID cache size (`tune.ssl.cachesize`; 20000 by default, 0 disables the cache).
     session_cache_size: usize,
     /// The session/ticket lifetime in seconds (`tune.ssl.lifetime`; 7200 by default).
@@ -313,7 +316,7 @@ impl BindTls {
     /// A bind of these parts, which a swap does not build again.
     #[must_use]
     pub fn from_parts(config: Arc<ServerConfig>, no_alpn: Arc<ServerConfig>, resolver: Arc<CertResolver>, provider: TlsCryptoProvider) -> Self {
-        Self { config, no_alpn, resolver, client_verifier: None, provider, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, other: std::sync::OnceLock::new(), store_map: Arc::new(CrtStoreMap::new()) }
+        Self { config, no_alpn, resolver, client_verifier: None, provider, maxrecord: 0, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, other: std::sync::OnceLock::new(), store_map: Arc::new(CrtStoreMap::new()) }
     }
 
     /// What a handshake starting now uses: this bind, or its build on the provider a swap made
@@ -467,26 +470,6 @@ impl BindTls {
     }
 }
 
-/// The rustls `max_fragment_size` for a plaintext limit, or `None` for no limit.
-///
-/// rustls's `max_fragment_size` is the largest record on the wire, including the five-byte
-/// record header; when the record is encrypted it caps the plaintext at
-/// `max_fragment_size - 5 - encryption_overhead`, and for TLS 1.3 (AES-GCM / ChaCha20-Poly1305)
-/// that overhead is 17 (one content-type byte plus the 16-byte AEAD tag). So a plaintext limit
-/// of `n` maps to `n + 5 + 17`. The accepted range is 32..=16389, which expresses plaintext
-/// limits of 10..=16367; below 10 rustls floors at its minimum (10 bytes), and above 16367 the
-/// natural maximum record already fits, so both map to no explicit limit. (For TLS 1.2 the
-/// overhead is larger, so the effective limit is a touch tighter, which still never lets a
-/// record exceed the limit.)
-fn max_fragment_size_for(plaintext_limit: usize) -> Option<usize> {
-    match plaintext_limit {
-        0 => None,
-        n if n < 10 => Some(32),
-        n if n <= 16367 => Some(n + 22),
-        _ => None,
-    }
-}
-
 /// The provider for this bind: the provider's own suite lists, restricted to the names the
 /// bind asked for (`ciphers` for TLS 1.2, `ciphersuites` for TLS 1.3), in the bind's order.
 /// Names are validated against the provider at load, so the lookups here cannot fail.
@@ -630,9 +613,6 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
         &PREFER_SERVER_ORDER
     };
     config.alpn_protocols = plan.alpn.iter().map(|p| p.clone().into()).collect();
-    // Cap the size of the records the server sends (and thus of the plaintext each carries),
-    // from the global `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
-    config.max_fragment_size = max_fragment_size_for(plan.maxrecord);
     // Session resumption as `HAProxy` has it by default: stateless
     // tickets, and a session-ID cache of `tune.ssl.cachesize` (20000) entries. A cache size of
     // 0 disables the session-ID cache entirely (no session ID is offered).
@@ -665,6 +645,7 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     bind_tls.client_verifier = client_verifier;
     bind_tls.session_cache_size = plan.session_cache_size;
     bind_tls.session_lifetime = plan.session_lifetime;
+    bind_tls.maxrecord = plan.maxrecord as u32;
     Ok(bind_tls)
 }
 
@@ -850,9 +831,6 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
         builder.with_no_client_auth().map_err(|e| format!("Protocol version error: {e:?}"))?
     };
     config.alpn_protocols = options.alpn.iter().map(|p| p.clone().into()).collect();
-    // Cap the size of the records this backend's TLS sends, from the global
-    // `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
-    config.max_fragment_size = max_fragment_size_for(options.maxrecord);
     if options.no_reuse {
         config.resumption = rustls24::client::Resumption::disabled();
     }
