@@ -19854,7 +19854,19 @@ impl EngineDispatcher<'_> {
                                 l
                             }
                             alcyon_config::RedirectKind::Prefix => {
-                                format!("{target}{path}{}", if r.drop_query { "" } else { &query_part })
+                                // `http_apply_redirect_rule` (HAProxy): a prefix of exactly
+                                // "/" is not prepended, otherwise the path's leading slash is
+                                // duplicated and the Location is a network-path reference
+                                // ("//redir", read as host "redir").
+                                let mut l = String::new();
+                                if r.target != "/" {
+                                    l.push_str(&target);
+                                }
+                                l.push_str(path);
+                                if !r.drop_query {
+                                    l.push_str(&query_part);
+                                }
+                                l
                             }
                             alcyon_config::RedirectKind::Scheme => {
                                 let mut host = String::new();
