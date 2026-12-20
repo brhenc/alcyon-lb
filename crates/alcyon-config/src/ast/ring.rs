@@ -95,6 +95,8 @@ pub struct LogForwardSection {
     pub logs: Vec<LogConfig>,
     /// `maxconn`: concurrent stream connections (10 by default).
     pub maxconn: u32,
+    /// `backlog`: the TCP listen backlog for `bind` sockets; `<= 0` means the default.
+    pub backlog: i32,
     /// `timeout client`.
     pub timeout_client: Option<Duration>,
     /// `log global`: the `global` section's `log` lines are targets too.

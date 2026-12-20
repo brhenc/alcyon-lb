@@ -175,7 +175,7 @@ fn accept_failed(e: &io::Error) {
 /// process handed over, or one bound here with `SO_REUSEPORT`, so that a process started
 /// without `-x` (`-sf` alone) can bind beside the old one. Each is exposed for the next
 /// reload.
-fn sockets(kind: Kind, addr: SocketAddr) -> io::Result<Vec<OwnedFd>> {
+fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<Vec<OwnedFd>> {
     use rustix::net::{self as net, sockopt, AddressFamily, SocketFlags, SocketType};
     let want = if kind == Kind::Udp { SocketType::DGRAM } else { SocketType::STREAM };
     let mut out: Vec<OwnedFd> = crate::handover::take_inherited_all(kind, addr)
@@ -193,7 +193,7 @@ fn sockets(kind: Kind, addr: SocketAddr) -> io::Result<Vec<OwnedFd>> {
         sockopt::set_socket_reuseport(&fd, true)?;
         net::bind(&fd, &addr)?;
         if kind == Kind::Tcp {
-            net::listen(&fd, 128)?;
+            net::listen(&fd, if backlog > 0 { backlog } else { 128 })?;
         }
         out.push(fd);
     }
@@ -362,7 +362,7 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
         timeout: section.timeout_client,
     });
     for addr in &section.dgram_binds {
-        let socks = sockets(Kind::Udp, *addr).map_err(|e| bind_error(&section.name, &addr.to_string(), &e))?;
+        let socks = sockets(Kind::Udp, *addr, section.backlog).map_err(|e| bind_error(&section.name, &addr.to_string(), &e))?;
         for fd in socks {
             serve_dgram(&section.name, UdpSocket::from(fd), Arc::clone(&fwd))?;
         }
@@ -389,7 +389,7 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
                 } else {
                     None
                 };
-                let socks = sockets(Kind::Tcp, b.addr).map_err(|e| bind_error(&section.name, &b.addr.to_string(), &e))?;
+                let socks = sockets(Kind::Tcp, b.addr, section.backlog).map_err(|e| bind_error(&section.name, &b.addr.to_string(), &e))?;
                 for fd in socks {
                     serve_tcp(&section.name, TcpListener::from(fd), Arc::clone(&fwd), tls.clone())?;
                 }

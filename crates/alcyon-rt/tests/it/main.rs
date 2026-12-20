@@ -376,6 +376,7 @@ mod load_balancing;
 mod log_encodings;
 mod log_filtering;
 mod log_forward;
+mod log_forward_backlog;
 mod log_format_sd;
 mod log_format_trailing_blank;
 mod log_parity;

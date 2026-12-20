@@ -174,6 +174,7 @@ pub(crate) fn parse_log_forward_header(
         dgram_binds: Vec::new(),
         logs: Vec::new(),
         maxconn: 10,
+        backlog: 0,
         timeout_client: None,
         log_global: false,
         assume_ntf: false,
@@ -252,7 +253,32 @@ pub(crate) fn parse_log_forward_directive(
             };
             lf.maxconn = a.text.parse().unwrap_or(0);
         }
-        "backlog" => return Err(err(kw, "'backlog' is not implemented in a log-forward section")),
+        "backlog" => {
+            let Some(a) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(err(kw, "'backlog' expects an integer argument."));
+            };
+            // `atol`: leading blanks, one optional sign, then digits; anything else is 0.
+            let mut chars = a.text.trim_start().chars();
+            let mut sign = 1i32;
+            if let Some(c) = chars.next() {
+                if c == '-' {
+                    sign = -1;
+                } else if c != '+' {
+                    chars = a.text.trim_start().chars();
+                }
+            }
+            let mut val = 0i32;
+            for c in chars {
+                if !c.is_ascii_digit() {
+                    break;
+                }
+                val = val.saturating_mul(10).saturating_add(i32::from(c as u8 - b'0'));
+            }
+            lf.backlog = sign.saturating_mul(val);
+            if let Some(extra) = tokens.get(2).filter(|t| !t.text.is_empty()) {
+                return Err(err(extra, format!("'backlog' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+        }
         "timeout" => {
             if tokens.get(1).map(|t| t.text.as_str()) == Some("client") {
                 let Some(t) = tokens.get(2).filter(|t| !t.text.is_empty()) else {
