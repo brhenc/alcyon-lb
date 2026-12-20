@@ -5,7 +5,6 @@ use super::*;
 use crate::ast::LoadWarning;
 use crate::default_path::{DefaultPath, DefaultPathMode, set_default_path};
 
-#[allow(clippy::too_many_lines)]
 /// The named warning for a keyword `HAProxy` accepts that Alcyon has no equivalent for: it is
 /// accepted, the value is stored in the global section, and the warning says it has no effect.
 fn warn_no_effect(global: &mut GlobalSection, kw: &Token, name: &str) {
@@ -17,6 +16,7 @@ fn warn_no_effect(global: &mut GlobalSection, kw: &Token, name: &str) {
     });
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn parse_global_directive(
     global: &mut GlobalSection,
     tokens: &[Token],
