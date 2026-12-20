@@ -18,8 +18,9 @@
 
 use crate::client_verify::{BindClientVerifier, BindClientVerifyOpts};
 use crate::config::{
-    cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, shared_key, spoken_versions, unix_now,
-    versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, SESSION_CACHE_SIZE, SESSION_LIFETIME,
+    cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, register_ca_file, shared_key,
+    spoken_versions, unix_now, versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap,
+    SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
 use crate::provider;
 use crate::resolver::AlcyonCertResolver;
@@ -461,6 +462,9 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
                     hint_subjects = ca_roots.subjects();
                 }
                 roots.roots.extend(ca_roots.roots);
+                // Record the CA file for `show ssl ca-file`: a bind uses it, so the oracle
+                // reports it `Used`.
+                register_ca_file(ca_path.to_path_buf(), true);
             }
             if let Some(cv_path) = plan.ca_verify_file.as_deref() {
                 let cv_roots = load_server_ca(cv_path)
@@ -596,6 +600,9 @@ impl ServerVerifier {
             return Err("verify is enabled but no CA file specified".to_string());
         };
         let roots = load_server_ca(ca_path)?;
+        // Record the CA file for `show ssl ca-file`: only a server uses it, so the oracle
+        // reports it `Unused`.
+        register_ca_file(ca_path.to_path_buf(), false);
         let mut builder = rustls24::client::WebPkiServerVerifier::builder(Arc::new(roots), provider);
         if let Some(crl_path) = options.crl_file.as_deref() {
             builder = builder.with_crls(load_crl_file(crl_path)?);

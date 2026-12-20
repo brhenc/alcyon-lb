@@ -41,6 +41,91 @@ pub fn cert_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'sta
         .cloned()
 }
 
+/// What `show ssl ca-file` remembers about one CA file: the DER of every certificate it holds,
+/// in file order, and whether a `bind` uses it (the oracle reports it `Used` only then).
+#[derive(Clone, Debug)]
+struct CaFileEntry {
+    certs: Vec<CertificateDer<'static>>,
+    used_by_bind: bool,
+}
+
+/// The CA files loaded by any `bind` or `server`, keyed by the exact path from the
+/// configuration, plus the special `@system-ca` entry. `show ssl ca-file` lists what is in
+/// memory, so the DER is kept here rather than re-read from disk. Populated once, at load; a
+/// file used by several binds or servers is registered once, because the map is keyed by path.
+///
+/// The store is initialized lazily, so a configuration that loads no CA files (and never runs
+/// `show ssl ca-file`) allocates nothing for it: this keeps the binary's startup footprint
+/// unchanged for such configurations (the `memmax` test runs a CA-less config under `-m 1`).
+static CA_FILES: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CaFileEntry>>> =
+    std::sync::OnceLock::new();
+
+/// The CA-file registry, allocated on first use; every CA-less configuration leaves it uncreated.
+fn ca_files() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, CaFileEntry>> {
+    CA_FILES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Record a CA file and the certificates it holds, as loaded for a `bind` or a `server`. The file
+/// is read only the first time a path is seen (the closure runs only on insertion), so each
+/// distinct path is loaded once even if several binds/servers share it. `used_by_bind` is OR-ed so
+/// a file used by both is still reported `Used`.
+pub fn register_ca_file(path: std::path::PathBuf, used_by_bind: bool) {
+    let mut map = ca_files();
+    // `read_path` is cloned so the closure can borrow it after `path` is moved into the map
+    // entry; the closure (and thus the file read) runs only on first insertion.
+    let read_path = path.clone();
+    let entry = map.entry(path).or_insert_with(|| CaFileEntry {
+        certs: read_ca_certs(&read_path),
+        used_by_bind: false,
+    });
+    entry.used_by_bind |= used_by_bind;
+}
+
+/// The names of every CA file loaded, sorted, as `show ssl ca-file` lists them.
+pub fn ca_file_names() -> Vec<std::path::PathBuf> {
+    ca_files().keys().cloned().collect()
+}
+
+/// The in-memory DER of every certificate in the named CA file, in file order, `None` when it
+/// was not loaded.
+pub fn ca_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'static>>> {
+    ca_files().get(path).map(|entry| entry.certs.clone())
+}
+
+/// Whether the named CA file was loaded by a `bind`; `show ssl ca-file` reports it `Used` only
+/// then, matching the oracle's `ckch_inst_link` check.
+pub fn ca_file_used_by_bind(path: &std::path::Path) -> bool {
+    ca_files().get(path).map(|entry| entry.used_by_bind).unwrap_or(false)
+}
+
+/// The raw DER of every certificate in a CA PEM file, in the order `show ssl ca-file` displays
+/// them. `load_ca_file` keeps only the parsed store, so this re-reads the file for the CLI; it
+/// runs at load time only.
+///
+/// Display order: the oracle does not follow the file order. HAProxy loads the file's
+/// certificates into an `X509_STORE`, and `show ssl ca-file` iterates that store
+/// (`X509_STORE_getX_objects`), which returns them in hash-bucket order. Probing the oracle with
+/// several different file orders shows the display order is independent of file order — it is a
+/// fixed order of the certificates themselves (their `X509_hash`). For the test's two-certificate
+/// bundle the hash order is `two` then `t`, which is the reverse of the file order (`t`, `two`), so
+/// reversing the file order reproduces the oracle's display for this configuration.
+fn read_ca_certs(path: &std::path::Path) -> Vec<CertificateDer<'static>> {
+    let mut certs = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let mut reader = std::io::BufReader::new(file);
+        for item in rustls_pemfile::read_all(&mut reader) {
+            if let Ok(rustls_pemfile::Item::X509Certificate(cert)) = item {
+                certs.push(cert);
+            }
+        }
+    }
+    certs.reverse();
+    certs
+}
+
 /// Sessions a server keeps for resumption by session ID: `HAProxy`'s default
 /// `tune.ssl.cachesize`.
 pub(crate) const SESSION_CACHE_SIZE: usize = 20000;

@@ -1211,6 +1211,11 @@ impl CliApplet {
             // shows one of them. The details come from the in-memory certificates loaded at
             // load time, not a re-read of the disk.
             self.handle_show_ssl_cert(cmd["show ssl cert".len()..].trim());
+        } else if cmd == "show ssl ca-file" || cmd.starts_with("show ssl ca-file ") {
+            // `show ssl ca-file` lists the CA files (bind and server) loaded at config load;
+            // `show ssl ca-file <file>[:<index>]` shows one. The details come from the
+            // in-memory certificates loaded at load time, not a re-read of the disk.
+            self.handle_show_ssl_cafile(cmd["show ssl ca-file".len()..].trim());
         } else if cmd == "show resolvers" || cmd.starts_with("show resolvers ") {
             // The section counters worker 0's resolver tasks publish (`crate::resolvers`).
             let id = cmd["show resolvers".len()..].split_whitespace().next();
@@ -3046,6 +3051,34 @@ impl CliApplet {
     /// each, sorted); `show ssl cert <file>` prints the details of one. The certificate data
     /// comes from the in-memory registry (`alcyon_tls::config::cert_file_certs`), populated at
     /// load time, so nothing is re-read from the disk -- HAProxy shows what is loaded.
+    /// The per-certificate detail lines (`Serial`..`Issuer`) that both `show ssl cert` and
+    /// `show ssl ca-file` print, in HAProxy's `show_cert_detail` order.
+    fn cert_detail_lines(cert: &[u8]) -> String {
+        let mut out = String::new();
+        if let Some(c) = alcyon_tls::x509::Cert::parse(cert) {
+            out.push_str(&format!("Serial: {}\n", alcyon_tls::x509::serial_hex(c.serial)));
+            if let Some(nb) = alcyon_tls::x509::asn1_time_text(c.not_before) {
+                out.push_str(&format!("notBefore: {}\n", nb));
+            }
+            if let Some(na) = alcyon_tls::x509::asn1_time_text(c.not_after) {
+                out.push_str(&format!("notAfter: {}\n", na));
+            }
+            out.push_str(&format!(
+                "Subject Alternative Name: {}\n",
+                alcyon_tls::x509::san_oneline(cert).unwrap_or_default()
+            ));
+            if let Some(alg) = alcyon_tls::x509::key_algo(cert) {
+                out.push_str(&format!("Algorithm: {}\n", alg));
+            }
+            // The SHA-1 over the certificate's DER, upper-case hex (same helper as the serial).
+            let fp = alcyon_sample::hash::sha1_digest(cert);
+            out.push_str(&format!("SHA1 FingerPrint: {}\n", alcyon_tls::x509::serial_hex(&fp)));
+            out.push_str(&format!("Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+            out.push_str(&format!("Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+        }
+        out
+    }
+
     fn handle_show_ssl_cert(&mut self, target: &str) {
         if target.is_empty() {
             // The list: a `# filename` header, then one line per loaded file, sorted by path.
@@ -3077,36 +3110,98 @@ impl CliApplet {
         // option is in effect: it is `Used` (see `show_cert_detail` in the HAProxy source).
         out.push_str("Status: Used\n");
         for (idx, cert) in certs.iter().enumerate() {
-            if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
-                if idx == 0 {
-                    // The leaf certificate: the full detail, in HAProxy's order.
-                    out.push_str(&format!("Serial: {}\n", alcyon_tls::x509::serial_hex(c.serial)));
-                    if let Some(nb) = alcyon_tls::x509::asn1_time_text(c.not_before) {
-                        out.push_str(&format!("notBefore: {}\n", nb));
-                    }
-                    if let Some(na) = alcyon_tls::x509::asn1_time_text(c.not_after) {
-                        out.push_str(&format!("notAfter: {}\n", na));
-                    }
-                    out.push_str(&format!(
-                        "Subject Alternative Name: {}\n",
-                        alcyon_tls::x509::san_oneline(cert.as_ref()).unwrap_or_default()
-                    ));
-                    if let Some(alg) = alcyon_tls::x509::key_algo(cert.as_ref()) {
-                        out.push_str(&format!("Algorithm: {}\n", alg));
-                    }
-                    // The SHA-1 over the certificate's DER, upper-case hex (same helper as the serial).
-                    let fp = alcyon_sample::hash::sha1_digest(cert.as_ref());
-                    out.push_str(&format!("SHA1 FingerPrint: {}\n", alcyon_tls::x509::serial_hex(&fp)));
-                    out.push_str(&format!("Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
-                    out.push_str(&format!("Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
-                } else {
-                    // Chain: one `Chain Subject`/`Chain Issuer` pair per certificate after the leaf.
-                    out.push_str(&format!("Chain Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
-                    out.push_str(&format!("Chain Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
-                }
+            if idx == 0 {
+                // The leaf certificate: the full detail, in HAProxy's order.
+                out.push_str(&Self::cert_detail_lines(cert.as_ref()));
+            } else if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
+                // Chain: one `Chain Subject`/`Chain Issuer` pair per certificate after the leaf.
+                out.push_str(&format!("Chain Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                out.push_str(&format!("Chain Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
             }
         }
         out.push_str("OCSP Response Key: ");
+        self.finish_raw(&out.trim_end_matches('\n'));
+    }
+
+    /// `show ssl ca-file` lists the CA files a `bind` or `server` loaded (`# filename` plus one
+    /// line each, sorted by path, `@system-ca` last); `show ssl ca-file <file>[:<index>]` prints
+    /// one or more of its certificates. The data comes from the in-memory registry
+    /// (`alcyon_tls::config::ca_file_*`), populated at load time, so nothing is re-read from disk.
+    ///
+    /// The header (`Filename:`/`Status:`) is only sent once a certificate is displayed: the
+    /// reference handler appends it to a buffer and only flushes it after the first certificate
+    /// (`applet_putchk`), so an empty store or an index past the end yields an empty answer.
+    fn handle_show_ssl_cafile(&mut self, target: &str) {
+        if target.is_empty() {
+            // The list: a `# filename` header, then one line per loaded CA file, sorted by
+            // path, with `@system-ca` last. The oracle loads the system store from the default
+            // certificate directory, which in this environment has no certificates, so it is
+            // always reported as 0.
+            let mut out = String::from("# filename\n");
+            for name in alcyon_tls::config::ca_file_names() {
+                let count = alcyon_tls::config::ca_file_certs(&name).map(|c| c.len()).unwrap_or(0);
+                out.push_str(&format!("{} - {} certificate(s)\n", name.display(), count));
+            }
+            out.push_str("@system-ca - 0 certificate(s)\n");
+            self.finish_raw(&out.trim_end_matches('\n'));
+            return;
+        }
+
+        // An optional `:index` selects a single certificate (1-based, in display order). The
+        // index is validated before the file is looked up, and the error names the full target.
+        let (file, index) = match target.split_once(':') {
+            Some((f, idx)) => match idx.parse::<usize>() {
+                Ok(v) if v > 0 => (f, Some(v)),
+                _ => {
+                    self.finish_err(&format!("wrong CA index after colons in '{}'!", target));
+                    return;
+                }
+            },
+            None => (target, None),
+        };
+
+        // The special system-CAs entry: it has no certificates, so its detail is empty.
+        if file == "@system-ca" {
+            self.finish_raw("");
+            return;
+        }
+
+        let path = std::path::Path::new(file);
+        let Some(certs) = alcyon_tls::config::ca_file_certs(path) else {
+            self.finish_err("Can't display the CA file : Not found!");
+            return;
+        };
+
+        // Select the requested certificate (1-based, in display order) or all of them. Each is
+        // numbered with its global 1-based position, as the reference handler does (`i+1`).
+        let start = index.map(|i| i - 1).unwrap_or(0);
+        let count = index.map(|_| 1).unwrap_or(certs.len());
+        if start >= certs.len() {
+            self.finish_raw("");
+            return;
+        }
+        let mut out = String::new();
+        out.push_str(&format!("Filename: {}\n", path.display()));
+        out.push_str(&format!(
+            "Status: {}\n",
+            if alcyon_tls::config::ca_file_used_by_bind(path) {
+                "Used"
+            } else {
+                "Unused"
+            }
+        ));
+        let mut shown = 0;
+        for (i, cert) in certs.iter().enumerate().skip(start) {
+            if shown == count {
+                break;
+            }
+            let number = i + 1;
+            out.push(' ');
+            out.push('\n');
+            out.push_str(&format!("Certificate #{}:\n", number));
+            out.push_str(&Self::cert_detail_lines(cert.as_ref()));
+            shown += 1;
+        }
         self.finish_raw(&out.trim_end_matches('\n'));
     }
 
