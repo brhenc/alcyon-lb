@@ -184,6 +184,11 @@ struct Env {
 }
 
 fn start() -> (Alcyon, Env) {
+    start_with("server s2 127.0.0.1:{port2} ssl ca-file {bundle} verify required\n")
+}
+
+/// [`start`] with the backend's server lines (`{port2}` and `{bundle}` replaced).
+fn start_with(servers: &str) -> (Alcyon, Env) {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "qh-sslcafile-{}-{}",
@@ -213,10 +218,10 @@ fn start() -> (Alcyon, Env) {
         "global\n  stats socket {sock} level admin\n  thread-groups 1\n\
          defaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\n\
          frontend f\n  bind 127.0.0.1:{port} ssl crt {} ca-file {} verify optional\n  default_backend b\n\
-         backend b\n  server s2 127.0.0.1:{port2} ssl ca-file {} verify required\n",
+         backend b\n  {}",
         crt.display(),
         ca1.display(),
-        bundle.display()
+        servers.replace("{port2}", &port2.to_string()).replace("{bundle}", &bundle.display().to_string()),
     );
     let path = dir.join("c.cfg");
     std::fs::write(&path, cfg).unwrap();
@@ -283,41 +288,76 @@ fn a2_bind_ca_file() {
     assert_eq!(out, expected, "A2 mismatch:\n{out:?}");
 }
 
+// The order of the certificates inside a CA file is the oracle's X509_STORE iteration order,
+// an OpenSSL internal: measured 2026-12-20 on 3.5-dev11, five certificates give a different
+// order for each file order, sorted neither by file position, name nor subject hash. Alcyon
+// lists them in file order. The tests that run on both compare the certificates as a set
+// (review, C0217).
+
+/// The header of a `show ssl ca-file <file>` answer and its certificate blocks, each without
+/// its `Certificate #<n>:` line, checking that the blocks are numbered `first`, `first + 1`, ...
+/// in turn (an indexed answer keeps the certificate's number, as `show_cafile_detail` does).
+fn split_blocks(out: &str, first: usize) -> (String, Vec<String>) {
+    let mut parts = out.split(" \nCertificate #");
+    let header = parts.next().unwrap().to_string();
+    let mut blocks = Vec::new();
+    for (i, part) in parts.enumerate() {
+        let (num, body) = part.split_once(":\n").unwrap();
+        assert_eq!(num, (first + i).to_string(), "blocks numbered in turn:\n{out}");
+        blocks.push(body.trim_end_matches('\n').to_string());
+    }
+    (header, blocks)
+}
+
+/// `split_blocks` with the blocks sorted, for comparing two answers as sets.
+fn as_set(out: &str) -> (String, Vec<String>) {
+    let (header, mut blocks) = split_blocks(out, 1);
+    blocks.sort();
+    (header, blocks)
+}
+
 // A3: detail of the two-certificate bundle used only by a server -> Status: Unused.
 #[test]
 fn a3_server_ca_file() {
     let (_alcyon, e) = start();
-    // The bundle file holds [CN=t, CN=two]; HAProxy returns them in reverse file order.
     let two = cert_info(Path::new(&e.two));
     let ca1 = cert_info(Path::new(&e.ca1));
     let expected = cafile_detail(&e.bundle, "Unused", &[
-        (&two, "EC256", "/CN=two", "/CN=two"),
         (&ca1, "RSA2048", "/CN=t", "/CN=t"),
+        (&two, "EC256", "/CN=two", "/CN=two"),
     ]);
     let out = cli(&e.sock, &format!("show ssl ca-file {}", e.bundle));
-    assert_eq!(out, expected, "A3 mismatch:\n{out:?}");
+    assert_eq!(as_set(&out), as_set(&expected), "A3 mismatch:\n{out:?}");
 }
 
-// A4: the order within the bundle is reverse of the file order (CN=two is #1, CN=t is #2).
+// A4: on Alcyon, the bundle's certificates come in file order (CN=t, then CN=two). The
+// oracle's order is its store's (see above), so this row is Alcyon's own.
 #[test]
-fn a4_order() {
+fn a4_alcyon_lists_in_file_order() {
+    if std::env::var_os("T281_ORACLE").is_some() {
+        return;
+    }
     let (_alcyon, e) = start();
     let out = cli(&e.sock, &format!("show ssl ca-file {}", e.bundle));
-    let c1 = out.split("Certificate #1:").nth(1).unwrap();
-    assert!(c1.contains("Subject: /CN=two"), "A4: #1 should be CN=two, got:\n{out}");
-    let c2 = out.split("Certificate #2:").nth(1).unwrap();
-    assert!(c2.contains("Subject: /CN=t"), "A4: #2 should be CN=t, got:\n{out}");
+    let (_, blocks) = split_blocks(&out, 1);
+    assert_eq!(blocks.len(), 2, "A4:\n{out}");
+    assert!(blocks[0].contains("Subject: /CN=t\n"), "A4: #1 should be CN=t, got:\n{out}");
+    assert!(blocks[1].contains("Subject: /CN=two\n"), "A4: #2 should be CN=two, got:\n{out}");
 }
 
-// A5: an index shows only that single certificate.
+// A5: an index shows only that certificate, the one the full answer numbers so.
 #[test]
 fn a5_indexed() {
     let (_alcyon, e) = start();
-    let out = cli(&e.sock, &format!("show ssl ca-file {}:1", e.bundle));
-    assert!(out.contains("Certificate #1:"), "A5: missing #1, got:\n{out:?}");
-    assert!(!out.contains("Certificate #2:"), "A5: should not show #2, got:\n{out:?}");
-    assert!(out.contains("Subject: /CN=two"), "A5: #1 should be CN=two, got:\n{out:?}");
-    assert!(out.contains("Status: Unused"), "A5: status should be Unused, got:\n{out:?}");
+    let full = cli(&e.sock, &format!("show ssl ca-file {}", e.bundle));
+    let (header, blocks) = split_blocks(&full, 1);
+    assert_eq!(blocks.len(), 2, "A5: the bundle's two certificates, got:\n{full:?}");
+    assert!(header.contains("Status: Unused"), "A5: status should be Unused, got:\n{full:?}");
+    for (i, block) in blocks.iter().enumerate() {
+        let out = cli(&e.sock, &format!("show ssl ca-file {}:{}", e.bundle, i + 1));
+        let (h, b) = split_blocks(&out, i + 1);
+        assert_eq!((h, b), (header.clone(), vec![block.clone()]), "A5 :{}:\n{out:?}", i + 1);
+    }
 }
 
 // A6: index past the end -> empty answer.
@@ -364,4 +404,20 @@ fn a10_ssl_cert_unchanged() {
     let out2 = cli(&e.sock, &format!("show ssl cert {}", e.crt));
     assert!(out2.contains(&format!("Filename: {}", e.crt)), "A10: show ssl cert detail, got:\n{out2:?}");
     assert!(!out2.contains("Unknown command"), "A10: unexpected unknown command, got:\n{out2:?}");
+}
+
+// Review (C0217), measured 2026-12-20 on 3.5-dev11: a server's ca-file is loaded and listed
+// with `verify none` too, and `ca-file @system-ca` names the pseudo-entry, listed once.
+#[test]
+fn a1_lists_a_verify_none_server_ca_file_and_system_ca_once() {
+    let (_alcyon, e) = start_with(
+        "server s2 127.0.0.1:{port2} ssl ca-file {bundle} verify none\n  \
+         server s3 127.0.0.1:{port2} ssl ca-file @system-ca verify required\n",
+    );
+    let out = cli(&e.sock, "show ssl ca-file");
+    let want = format!(
+        "# filename\n{} - 2 certificate(s)\n{} - 1 certificate(s)\n@system-ca - 0 certificate(s)\n\n",
+        e.bundle, e.ca1
+    );
+    assert_eq!(out, want);
 }

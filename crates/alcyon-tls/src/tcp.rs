@@ -600,9 +600,6 @@ impl ServerVerifier {
             return Err("verify is enabled but no CA file specified".to_string());
         };
         let roots = load_server_ca(ca_path)?;
-        // Record the CA file for `show ssl ca-file`: only a server uses it, so the oracle
-        // reports it `Unused`.
-        register_ca_file(ca_path.to_path_buf(), false);
         let mut builder = rustls24::client::WebPkiServerVerifier::builder(Arc::new(roots), provider);
         if let Some(crl_path) = options.crl_file.as_deref() {
             builder = builder.with_crls(load_crl_file(crl_path)?);
@@ -695,6 +692,11 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
     } else {
         Arc::new(NoServerAuth { provider: Arc::clone(&provider) })
     };
+    // Record the CA file for `show ssl ca-file`, with `verify none` too (the oracle lists it then
+    // as well): only a server uses it, so the oracle reports it `Unused` (review, C0217).
+    if let Some(ca_path) = options.ca_file.as_deref() {
+        register_ca_file(ca_path.to_path_buf(), false);
+    }
     let builder = ClientConfig::builder(provider).dangerous().with_custom_certificate_verifier(verifier);
     let mut config = if let Some(ref crt_path) = options.client_crt {
         let extra_files = options.ssl_load_extra_files.unwrap_or_default();

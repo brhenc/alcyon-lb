@@ -73,6 +73,11 @@ fn ca_files() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::
 /// distinct path is loaded once even if several binds/servers share it. `used_by_bind` is OR-ed so
 /// a file used by both is still reported `Used`.
 pub fn register_ca_file(path: std::path::PathBuf, used_by_bind: bool) {
+    // `ca-file @system-ca` names the system store, which `show ssl ca-file` lists as its own
+    // pseudo-entry, once (review, C0217).
+    if path.as_os_str() == "@system-ca" {
+        return;
+    }
     let mut map = ca_files();
     // `read_path` is cloned so the closure can borrow it after `path` is moved into the map
     // entry; the closure (and thus the file read) runs only on first insertion.
@@ -101,17 +106,14 @@ pub fn ca_file_used_by_bind(path: &std::path::Path) -> bool {
     ca_files().get(path).map(|entry| entry.used_by_bind).unwrap_or(false)
 }
 
-/// The raw DER of every certificate in a CA PEM file, in the order `show ssl ca-file` displays
-/// them. `load_ca_file` keeps only the parsed store, so this re-reads the file for the CLI; it
-/// runs at load time only.
+/// The raw DER of every certificate in a CA PEM file, in file order, as `show ssl ca-file`
+/// displays them. `load_ca_file` keeps only the parsed store, so this re-reads the file for the
+/// CLI; it runs at load time only.
 ///
-/// Display order: the oracle does not follow the file order. HAProxy loads the file's
-/// certificates into an `X509_STORE`, and `show ssl ca-file` iterates that store
-/// (`X509_STORE_getX_objects`), which returns them in hash-bucket order. Probing the oracle with
-/// several different file orders shows the display order is independent of file order — it is a
-/// fixed order of the certificates themselves (their `X509_hash`). For the test's two-certificate
-/// bundle the hash order is `two` then `t`, which is the reverse of the file order (`t`, `two`), so
-/// reversing the file order reproduces the oracle's display for this configuration.
+/// The oracle lists them in its `X509_STORE`'s iteration order (`X509_STORE_get0_objects`), an
+/// OpenSSL internal: measured 2026-12-20 on 3.5-dev11, five certificates came out in a different
+/// order for each of two file orders, sorted neither by position, name nor subject hash. Alcyon
+/// keeps the file's order (review, C0217).
 fn read_ca_certs(path: &std::path::Path) -> Vec<CertificateDer<'static>> {
     let mut certs = Vec::new();
     if let Ok(file) = std::fs::File::open(path) {
@@ -122,7 +124,6 @@ fn read_ca_certs(path: &std::path::Path) -> Vec<CertificateDer<'static>> {
             }
         }
     }
-    certs.reverse();
     certs
 }
 
