@@ -1969,9 +1969,6 @@ pub struct TcpSession {
     /// `0` on a new server connection, reset in `attach_server_with_xprt`; survives across
     /// responses on a reused one.
     pub srv_glitches: u16,
-    /// The HTTP/1 backend glitches threshold (`tune.h1.be.glitches-threshold`), fixed at load.
-    /// `0` means no limit.
-    pub h1_be_glitches_threshold: u16,
 }
 
 /// Borrowed, read-only view of the connection-only fields of a [`TcpSession`] (E3-4).
@@ -3352,7 +3349,6 @@ impl TcpSession {
             h2_flood_config: _,
             h1_glitches,
             h1_fe_glitches_threshold: _,
-            h1_be_glitches_threshold: _,
             srv_glitches,
             use_proxy_header: _,
         } = self;
@@ -3665,7 +3661,6 @@ impl TcpSession {
             h1_glitches: 0,
             h1_fe_glitches_threshold: 0,
             srv_glitches: 0,
-            h1_be_glitches_threshold: 0,
             use_proxy_header: false,
         };
         // The client is not half-closed at the accept, so no `timeout client-fin` yet.

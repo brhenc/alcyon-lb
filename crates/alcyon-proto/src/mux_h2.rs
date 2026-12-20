@@ -602,6 +602,10 @@ pub struct H2FloodConfig {
     /// `tune.h2.fe.max-rst-at-once`: how many RST_STREAM frames the demux handles in one
     /// pass before yielding (the bulk class). 0 is no limit (the default).
     pub max_rst_at_once: u32,
+    /// The HTTP/1 backend glitches threshold (`tune.h1.be.glitches-threshold`), fixed at load;
+    /// `0` is no limit. Carried here, in the engine-wide config every session shares by `Arc`,
+    /// rather than copied into each per-connection `TcpSession` (which has a size bound).
+    pub h1_be_glitches_threshold: u16,
 }
 
 impl Default for H2FloodConfig {
@@ -615,6 +619,7 @@ impl Default for H2FloodConfig {
             initial_window_size: 16384,
             max_frame_size: 16384,
             max_rst_at_once: 0,
+            h1_be_glitches_threshold: 0,
         }
     }
 }
