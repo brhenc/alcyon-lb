@@ -4555,12 +4555,6 @@ impl CliApplet {
         });
     }
 
-    /// Ends a command that answers `msg` (empty for success): HAProxy's CLI prints the message
-    /// and one more empty line, so a command with nothing to say still answers `"\n"`.
-    /// `debug dev loop <ms> [warn]` (src/debug.c:1281): spins this thread for `<ms>` of
-    /// wall time, which is how the watchdog is tested (T361). `warn` says the loop is under
-    /// control, so it is reported but not killed. A missing or bad `<ms>` is 0 (`atoi`).
-    /// `isolated` is refused by the caller.
     /// `debug dev log <words...>` (src/debug.c `debug_parse_cli_log`): the words after `log`,
     /// joined by one space, are sent to the GLOBAL log targets through the context.
     fn handle_debug_dev_log(&mut self, cmd: &str, ctx: &AppletContext) {
@@ -4586,6 +4580,12 @@ impl CliApplet {
         self.finish_msg("");
     }
 
+    /// Ends a command that answers `msg` (empty for success): HAProxy's CLI prints the message
+    /// and one more empty line, so a command with nothing to say still answers `"\n"`.
+    /// `debug dev loop <ms> [warn]` (src/debug.c:1281): spins this thread for `<ms>` of
+    /// wall time, which is how the watchdog is tested (T361). `warn` says the loop is under
+    /// control, so it is reported but not killed. A missing or bad `<ms>` is 0 (`atoi`).
+    /// `isolated` is refused by the caller.
     fn debug_dev_loop(cmd: &str) {
         let mut words = cmd.split_whitespace().skip(3);
         let ms = words.next().map_or(0, |w| {

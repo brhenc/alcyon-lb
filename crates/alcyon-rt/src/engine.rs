@@ -5902,6 +5902,14 @@ fn syslog_tag(tag: &str) -> Arc<str> {
     format!("{tag}[{}]", std::process::id()).into()
 }
 
+/// The syslog targets a config declared: every target, and the indices of the ones the
+/// global `log` lines made (`global`). A proxy's own `log` lines are resolved into
+/// `Proxy::log_target_idx`; the global ones are what `debug dev log` sends to.
+struct ResolvedLogTargets {
+    targets: Vec<SyslogTarget>,
+    global: Vec<usize>,
+}
+
 /// Builds the syslog targets and points every proxy at the ones its section resolved to.
 ///
 /// `HAProxy` resolves logging per proxy: a section's own `log <addr>` lines apply, `log
@@ -5913,14 +5921,6 @@ fn syslog_tag(tag: &str) -> Arc<str> {
 /// Targets are deduplicated by address and facility so two sections pointing at the same
 /// collector share one socket rather than opening one each -- at 60k backends that
 /// distinction is the difference between one fd and thousands.
-/// The syslog targets a config declared: every target, and the indices of the ones the
-/// global `log` lines made (`global`). A proxy's own `log` lines are resolved into
-/// `Proxy::log_target_idx`; the global ones are what `debug dev log` sends to.
-struct ResolvedLogTargets {
-    targets: Vec<SyslogTarget>,
-    global: Vec<usize>,
-}
-
 fn resolve_log_targets(
     config: &Config,
     proxies: &mut [Proxy],
