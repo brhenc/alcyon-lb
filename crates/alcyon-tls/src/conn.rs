@@ -595,6 +595,15 @@ impl TlsCtx {
         self.tls_info.client_cert.as_deref()
     }
 
+    /// The DER of every certificate in the chain the peer presented, in the order it was sent
+    /// (leaf first): the copies the handshake already made into `tls_info.client_chain`.
+    /// `None` for a peer that presented no certificate.
+    #[inline]
+    #[must_use]
+    pub fn peer_chain(&self) -> Option<&[u8]> {
+        self.tls_info.client_chain.as_deref()
+    }
+
     /// The handshake is done: what it settled, for the logs and the `ssl_*` fetches.
     fn finish(&mut self, outputs: ConnectionOutputs, sni: Option<String>) {
         self.handshake_done = true;
@@ -618,6 +627,18 @@ impl TlsCtx {
         if let Some(identity) = outputs.peer_identity() {
             if let rustls24::crypto::Identity::X509(x) = identity.identity() {
                 info.client_cert = Some(x.end_entity.as_ref().to_vec());
+                // The whole chain the server sent, leaf first, the same order the handshake
+                // verified it in (`ssl_s_chain_der`). Kept towards a server only: on a bind
+                // nothing reads the client's chain, and a copy per connection is memory held
+                // for no reader.
+                if !self.is_server {
+                    let mut chain = Vec::with_capacity(x.end_entity.len() + x.intermediates.iter().map(|i| i.len()).sum::<usize>());
+                    chain.extend_from_slice(x.end_entity.as_ref());
+                    for i in &x.intermediates {
+                        chain.extend_from_slice(i.as_ref());
+                    }
+                    info.client_chain = Some(chain);
+                }
             }
         }
         if info.peer_verify == VerifyResult::NotRequested {

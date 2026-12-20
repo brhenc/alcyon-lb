@@ -1064,6 +1064,19 @@ impl ServerXprt {
         }
     }
 
+    /// The DER of every certificate in the chain the backend server presented, in the order it
+    /// was sent (`ssl_s_chain_der`). `None` for a plaintext connection or a peer that presented
+    /// no certificate.
+    #[inline]
+    #[must_use]
+    pub fn peer_chain(&self) -> Option<&[u8]> {
+        match self {
+            ServerXprt::Plain => None,
+            ServerXprt::Tls(t) => t.ctx.peer_chain(),
+            ServerXprt::H2(h) => h.inner.peer_chain(),
+        }
+    }
+
     /// What the `ssl_bc*` fetches read of the session; `None` for a plaintext connection.
     #[must_use]
     pub fn ssl_facts(&self) -> Option<alcyon_sample::SslFacts<'_>> {
