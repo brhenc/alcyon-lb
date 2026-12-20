@@ -109,6 +109,7 @@ mod tune_maxaccept;
 mod tune_misc;
 mod tune_buffer_keywords;
 mod unix_bind;
+mod keyupdate_rate;
 mod quic_retry;
 mod quic_tune;
 mod userlist_hashes;
