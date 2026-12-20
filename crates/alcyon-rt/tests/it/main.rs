@@ -84,6 +84,7 @@ mod bind_failure_messages;
 mod bind_maxconn;
 mod bind_name;
 mod bind_options_per_bind;
+mod bind_nice;
 mod bind_socket_options;
 mod listen_backlog;
 mod log_abort_during_connect;

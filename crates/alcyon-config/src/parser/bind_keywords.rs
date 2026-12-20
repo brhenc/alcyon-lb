@@ -139,7 +139,6 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("level", 1),
     refuse!("namespace", 1),
     refuse!("nbconn", 1),
-    refuse!("nice", 1),
     refuse!("process", 1),
     refuse!("severity-output", 1),
     refuse!("shards", 1),

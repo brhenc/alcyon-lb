@@ -6103,6 +6103,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 unix_gid: None,
                 ssl_load_extra_files: None,
                 ssl_load_extra_del_ext: None,
+                nice: 0,
             });
         }
     }
@@ -7464,6 +7465,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     unix_gid: None,
                     ssl_load_extra_files: None,
                     ssl_load_extra_del_ext: None,
+                    nice: 0,
                 }]
             } else {
                 listen.binds.clone()
@@ -7496,6 +7498,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
                     listener.accept_netscaler_cip = b.accept_netscaler_cip;
                     listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                    listener.nice = b.nice;
                     listener.tls.clone_from(&tls);
                     let l_idx = listeners.len();
                     let lfd = listener.raw_fd();
@@ -7550,6 +7553,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
                         listener.accept_netscaler_cip = b.accept_netscaler_cip;
                         listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                        listener.nice = b.nice;
                         listener.tls.clone_from(&tls);
                         let l_idx = listeners.len();
                         let lfd = listener.raw_fd();
@@ -11572,6 +11576,15 @@ fn register_new_session(
         return;
     };
     entry.task = task_ref;
+
+    // `bind ... nice <n>`: the accepted session's task runs with the bind's nice.
+    // 0 (the default) leaves the task's nice alone, so the common path is one branch.
+    if let Some(l_idx) = listener_idx {
+        let nice = engine.listeners.get(l_idx).map_or(0, |l| l.nice);
+        if nice != 0 {
+            engine.scheduler.set_nice(task_ref, nice);
+        }
+    }
 
     {
         engine.fdtab.insert(
@@ -25443,6 +25456,60 @@ mod nice_updates_tests {
             0,
             "stale nice_updates must not overwrite reused Task.nice"
         );
+    }
+}
+
+#[cfg(test)]
+mod bind_nice_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// `bind ... nice <n>`: the accepted session's task runs with the bind's nice.
+    #[test]
+    fn accepted_session_task_takes_the_bind_nice() {
+        let cfg = alcyon_config::parse_str(
+            "defaults\n  mode http\n  timeout client 5s\n\
+             frontend fe\n  bind 127.0.0.1:0 nice 7\n\
+             http-request return status 200\n",
+        )
+        .expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        let addr = engine.listeners[0].addr();
+
+        fn step_until(engine: &mut Engine, tick: &mut u32, mut cond: impl FnMut(&mut Engine) -> bool) {
+            let mut done = false;
+            for _ in 0..200 {
+                *tick += 5;
+                let _ = engine.step(Tick(*tick));
+                done = cond(engine);
+                if done { break; }
+            }
+            assert!(done, "condition was not met");
+        }
+        let mut tick = 100u32;
+
+        let mut c1 = std::net::TcpStream::connect(addr).expect("connect c1");
+        c1.set_nonblocking(true).expect("nonblocking");
+        c1.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").expect("write c1");
+
+        let mut buf1 = Vec::new();
+        let mut tmp = [0u8; 512];
+        step_until(&mut engine, &mut tick, |_| {
+            if let Ok(n) = c1.read(&mut tmp) {
+                buf1.extend_from_slice(&tmp[..n]);
+            }
+            buf1.windows(12).any(|w| w == b"HTTP/1.1 200")
+        });
+
+        let t1 = engine
+            .sessions
+            .entries
+            .iter()
+            .flatten()
+            .find(|e| !e.parked)
+            .map(|e| e.task)
+            .expect("live session 1");
+        assert_eq!(engine.scheduler.tasks.get(t1).nice, 7, "accepted task nice must be 7");
     }
 }
 

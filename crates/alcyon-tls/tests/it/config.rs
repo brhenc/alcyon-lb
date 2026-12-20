@@ -51,6 +51,7 @@ fn default_bind() -> BindConfig {
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        nice: 0,
     }
 }
 
@@ -276,6 +277,7 @@ mod alpn {
             unix_gid: None,
             ssl_load_extra_files: None,
             ssl_load_extra_del_ext: None,
+            nice: 0,
         }
     }
 
@@ -360,6 +362,7 @@ mod versions {
             unix_gid: None,
             ssl_load_extra_files: None,
             ssl_load_extra_del_ext: None,
+            nice: 0,
         };
         (dir, b)
     }

@@ -101,6 +101,9 @@ pub struct Listener {
     /// Stopped by `shutdown frontend`: the listening socket is disconnected and never
     /// re-armed, so `enable frontend` (and the signal/resume paths) can never open it again.
     pub stopped: bool,
+    /// `bind ... nice <n>`: the task nice of the sessions this listener accepts. 0 (the
+    /// default) leaves the accepted task's nice alone.
+    pub nice: i16,
 }
 
 /// `tcp-ut` and `cc` of a `bind` line. A refusal by the kernel (an algorithm that is not
@@ -275,6 +278,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            nice: 0,
         })
     }
 
@@ -336,6 +340,7 @@ impl Listener {
             backlog: 1024,
             rate_paused: false,
             stopped: false,
+            nice: 0,
         })
     }
 
@@ -456,6 +461,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            nice: 0,
         })
     }
 
@@ -507,6 +513,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            nice: 0,
         })
     }
 
@@ -923,6 +930,7 @@ mod tests {
             backlog: 16,
             rate_paused: false,
             stopped: false,
+            nice: 0,
         };
         assert!(unlistening.accept_unix().is_err());
 

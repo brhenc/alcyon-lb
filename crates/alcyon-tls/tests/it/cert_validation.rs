@@ -38,6 +38,7 @@ fn bind(crt: Vec<String>) -> BindConfig {
         unix_gid: None,
         ssl_load_extra_files: None,
         ssl_load_extra_del_ext: None,
+        nice: 0,
     }
 }
 

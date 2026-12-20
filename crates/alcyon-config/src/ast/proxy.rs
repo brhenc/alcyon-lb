@@ -555,6 +555,9 @@ pub struct BindConfig {
     /// `unix` binds only: `bind <path> gid <gid>` or `group <group>`, the UNIX socket
     /// file's owner gid, applied with `chown`. `None` when the bind sets none.
     pub unix_gid: Option<i32>,
+    /// `bind ... nice <n>`: the task nice of the sessions this bind accepts (`-1024..=1024`).
+    /// 0 when the bind sets none, which is the default: the accepted task is left alone.
+    pub nice: i16,
     /// `ssl-load-extra-files` (global): which extra files are looked for when a `crt` PEM
     /// has no private key. `None` when the global section did not set it (the loader then
     /// uses the `HAProxy` default of `all`).
