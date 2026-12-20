@@ -502,34 +502,33 @@ fn an_h2_stream_is_not_a_session() {
     let _ = be.join();
 }
 
-/// CP3: `StreamLog::clone_from` makes a log a copy of another, whatever the target held: captures
-/// (values and empty slots), the request line, the unique id and the plain fields, in the memory
-/// the target has (a target with more slots than the source ends with the source's).
+/// E3-3 (replaces CP3 `clone_from`): `StreamLog::init_from_conn` copies only the owner
+/// connection's timing/counter/id fields and resets all per-stream fields (captures, request
+/// line, unique id, status, prio) in place without cloning per-stream state.
 #[test]
-fn a_stream_log_copied_from_another_is_equal_to_it() {
+fn a_stream_log_init_from_conn_copies_conn_fields_and_resets_per_stream() {
     use alcyon_rt::txnlog::{set_capture, StreamLog};
     let mut from = StreamLog::start(7, 9);
-    from.req_captures = vec![None, None, None];
-    set_capture(&mut from.req_captures[1], b"one");
-    from.res_captures = vec![None];
-    set_capture(&mut from.res_captures[0], b"two");
-    from.request_line.set("GET / HTTP/1.1");
-    from.unique_id = Some("id".into());
-    from.status = Some(400);
-    from.prio_class = -3;
+    from.t_handshake = 42;
+    from.first_byte_now();
     let mut to = StreamLog::start(0, 0);
     to.req_captures = vec![None; 5];
     set_capture(&mut to.req_captures[4], b"stale");
+    to.res_captures = vec![None; 2];
+    set_capture(&mut to.res_captures[0], b"stale_res");
     to.request_line.set("stale line");
     to.unique_id = Some("stale".into());
-    to.clone_from(&from);
-    assert_eq!(to.req_captures, from.req_captures);
-    assert_eq!(to.res_captures, from.res_captures);
-    assert_eq!(to.request_line.as_deref(), Some("GET / HTTP/1.1"));
-    assert_eq!((to.unique_id.as_deref(), to.status, to.prio_class), (Some("id"), Some(400), -3));
-    assert_eq!((to.bytes_in_at_start, to.bytes_out_at_start, to.uniq_id), (7, 9, from.uniq_id));
-    to.clone_from(&StreamLog::start(1, 2));
-    assert!(to.req_captures.is_empty() && to.request_line.as_deref().is_none() && to.unique_id.is_none());
+    to.status = Some(400);
+    to.prio_class = -3;
+    to.init_from_conn(&from);
+    assert!(to.req_captures.is_empty() && to.res_captures.is_empty());
+    assert!(to.request_line.as_deref().is_none() && to.unique_id.is_none());
+    assert_eq!((to.status, to.prio_class), (None, 0));
+    assert_eq!(
+        (to.bytes_in_at_start, to.bytes_out_at_start, to.t_handshake, to.first_byte),
+        (7, 9, 42, from.first_byte)
+    );
+    assert_ne!(to.uniq_id, from.uniq_id, "each child stream gets a fresh %rt uniq_id");
 }
 
 /// CP3: the session of an HTTP/2 stream that ends is parked where it stands: its entry is not
@@ -677,10 +676,10 @@ fn parked_h2_sessions_fall_back_when_idle_and_go_with_pool_gc() {
         std::mem::size_of::<alcyon_rt::engine::SessionEntry>(),
         std::mem::size_of::<alcyon_rt::proxy::H2Role>()
     );
-    assert!(engine.sessions.parked() <= 1, "{} sessions parked by an idle connection", engine.sessions.parked());
+    assert!(engine.streams.parked() <= 1, "{} sessions parked by an idle connection", engine.streams.parked());
     alcyon_rt::pool_gc::request();
     let _ = engine.run_once();
-    assert_eq!(engine.sessions.parked(), 0, "pool_gc frees the parked sessions");
+    assert_eq!(engine.streams.parked(), 0, "pool_gc frees the parked sessions");
     // The connection still serves.
     h2_get(&mut engine, &mut client, &mut rx, 1 + 2 * N);
     running.store(false, Ordering::Relaxed);

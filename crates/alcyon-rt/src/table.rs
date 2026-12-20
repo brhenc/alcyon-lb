@@ -169,7 +169,13 @@ fn proxy_counts(p: &Proxy) -> (u32, u32, u32) {
         p.rules.res_has_set_nice
             || p.http_req_rules
                 .iter()
-                .any(|r| matches!(r.action, alcyon_config::HttpReqAction::SetNice(_))),
+                .any(|r| matches!(r.action, alcyon_config::HttpReqAction::SetNice(_)))
+            || p.tcp_req_content_rules
+                .iter()
+                .any(|r| matches!(r.action, alcyon_config::TcpReqContentAction::SetNice(_)))
+            || p.tcp_res_content_rules
+                .iter()
+                .any(|r| matches!(r.action, alcyon_config::TcpResAction::SetNice(_))),
     );
     let hash = u32::from(
         p.has_backend

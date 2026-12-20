@@ -68,7 +68,10 @@ fn start(port: u16, sentinel_port: u16, default_format: bool) -> Proxy {
     });
     let fe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     assert!(wait_listening(fe_addr), "frontend never listened");
-    // The readiness connect logs a `<BADREQ>` line on the frontend; drain it.
+    // The readiness connect logs a `<BADREQ>` line on the frontend; wait for it, then drain
+    // anything after it. A 100 ms drain alone let a late readiness line (instrumented build,
+    // loaded host) be taken for the request's line.
+    let _ = rx.recv_timeout(Duration::from_secs(5));
     while let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
         let _ = line;
     }

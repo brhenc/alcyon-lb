@@ -114,6 +114,7 @@ pub(crate) use http_hardening::*;
 pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
+pub mod ticket_keys;
 pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
 pub(crate) mod rules_tcp;
@@ -846,6 +847,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
             proxy_warnings
         },
         healthchecks: healthchecks.clone(),
+        http_hardening_profiles: crate::ast::take_http_hardening_profiles(),
     };
     register_checks_from_config(&config);
 
@@ -1262,7 +1264,7 @@ fn resolve_server_ssl(ssl: &mut ServerSsl) {
 }
 
 /// Decodes one base64 block (ignoring ASCII whitespace) into DER bytes; `None` if malformed.
-fn decode_pem_base64(body: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_pem_base64(body: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u8> {
         match b {
             b'A'..=b'Z' => Some(b - b'A'),
@@ -1564,11 +1566,19 @@ fn apply_ssl_default_versions(
         }
     }
     let default = global.ssl_default_server_versions;
-    let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
-    for ssl in servers.filter_map(|s| s.ssl.as_mut()) {
+    let mut servers: Vec<&mut Server> = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut())).collect();
+    for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
         let range = crate::ast::TlsRange { min: ssl.min_ver, max: ssl.max_ver }.or(default);
         ssl.min_ver = range.min;
         ssl.max_ver = range.max;
+    }
+    // The global curves default: a server that names no `curves` of its own gets it.
+    if let Some(default_curves) = &global.ssl_default_server_curves {
+        for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
+            if ssl.curves.is_none() {
+                ssl.curves = Some(default_curves.clone());
+            }
+        }
     }
     Ok(())
 }
@@ -1837,10 +1847,6 @@ const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &[
 ///
 /// None of these appears in a reg-test that passed before T94.
 const OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[(&str, &str)] = &[
-    (
-        "allbackups",
-        "Alcyon sends traffic to the first available backup server only, not to all of them",
-    ),
 ];
 
 
@@ -2546,6 +2552,21 @@ pub(crate) fn validate_config(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
 ) -> Result<(), ConfigError> {
+    // `option allbackups` is implemented for `balance roundrobin` only: another algorithm
+    // would still send everything to the first backup, which the option exists to prevent.
+    for (name, balance, allbackups) in listens
+        .iter()
+        .map(|l| (&l.name, l.balance, l.allbackups))
+        .chain(backends.iter().map(|b| (&b.name, b.balance, b.allbackups)))
+    {
+        if allbackups && balance != crate::ast::BalanceAlgorithm::RoundRobin {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("'option allbackups' on proxy '{name}' is only implemented for 'balance roundrobin' in Alcyon"),
+            ));
+        }
+    }
     // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
     // Alcyon does not implement; a mode-http proxy that sets or inherits either is refused.
     for (mode, timeouts) in frontends

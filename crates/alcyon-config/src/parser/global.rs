@@ -5,6 +5,17 @@ use super::*;
 use crate::ast::LoadWarning;
 use crate::default_path::{DefaultPath, DefaultPathMode, set_default_path};
 
+/// The named warning for a keyword `HAProxy` accepts that Alcyon has no equivalent for: it is
+/// accepted, the value is stored in the global section, and the warning says it has no effect.
+fn warn_no_effect(global: &mut GlobalSection, kw: &Token, name: &str) {
+    global.load_warnings.push(LoadWarning {
+        line: kw.line,
+        alert: false,
+        text: format!("'{name}' has no effect: Alcyon does not read it."),
+        style: crate::ast::global::WarnStyle::Spaced,
+    });
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_global_directive(
     global: &mut GlobalSection,
@@ -655,6 +666,86 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        "tune.max-rules-at-once" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): `too_many_args(1)`, then
+            // `atol`; a negative value is refused, anything else (including `abc`, which is 0)
+            // is accepted. Alcyon has no yielding ruleset, so the value is read and warned of.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.max-rules-at-once' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            if word.is_empty() {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.max-rules-at-once' expects a positive numeric value"));
+            }
+            let n = super::server_keywords::atol(word);
+            if n < 0 {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.max-rules-at-once' expects a positive numeric value"));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.max-rules-at-once' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
+        "tune.streams-elasticity" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): `too_many_args(1)`, then
+            // `strtol(args[1], &stop, 10)`; the whole word must parse, and it must be 0 or a
+            // percentage of 100 or above. Alcyon has no multiplexed-connection setup target,
+            // so the value is read and warned of.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.streams-elasticity' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            let value = super::strtol_word(word);
+            let ok = match value {
+                Some(v) if !word.is_empty() => v == 0 || v >= 100,
+                _ => false,
+            };
+            if !ok {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.streams-elasticity' expects 0 or a positive percentage value of 100 or above"));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.streams-elasticity' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
+        "tune.ring.queues" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): `too_many_args(1)`, then
+            // `atoi`; 0..=16 (`RING_WAIT_QUEUES`). Alcyon has no ring-buffer write queues, so
+            // the value is read and warned of.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ring.queues' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let word = tokens.get(1).map_or("", |t| t.text.as_str());
+            let n = super::server_keywords::atol(word);
+            if n < 0 || n > 16 {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ring.queues' expects a number between 0 and 16 but got '{}'.", word)));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.ring.queues' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
+        "tune.ssl.ssl-ctx-cache-size" => {
+            // `ssl_parse_global_int` (src/cfgparse-ssl.c): `too_many_args(1)`, then `atoi`;
+            // a negative value is refused. Alcyon has no generated-certificate cache, so the
+            // value is read and warned of.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ssl.ssl-ctx-cache-size' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(v) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.ssl.ssl-ctx-cache-size' expects an integer argument."));
+            };
+            let n = super::server_keywords::atol(&v.text);
+            if n < 0 {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.ssl.ssl-ctx-cache-size' expects a positive numeric value."));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.ssl.ssl-ctx-cache-size' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
+        "tune.ssl.force-private-cache" => {
+            // `ssl_parse_global_int` (src/cfgparse-ssl.c): `too_many_args(0)`, then sets
+            // `global_ssl.private_cache = 1`. Alcyon has no shared session cache, so the
+            // keyword is read and warned of.
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ssl.force-private-cache' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text: "'tune.ssl.force-private-cache' is accepted but has no effect in Alcyon.".into(), style: crate::ast::global::WarnStyle::Spaced });
+            Ok(())
+        }
         "tune.renice.startup" | "tune.renice.runtime" => {
             // `cfg_parse_tune_renice` (src/cfgparse-global.c): `too_many_args(1)`, then
             // `strtol(args[1], &stop, 10)`; the whole word must parse and lie in -20..=19, and
@@ -789,6 +880,93 @@ pub(crate) fn parse_global_directive(
                 return Ok(());
             }
             global.buffers_limit = Some(if n == 0 { 0 } else { n.max(3) });
+            Ok(())
+        }
+        "busy-polling" => {
+            // `cfg_parse_busy_polling` (src/cfgparse-global.c): no argument; any one is refused.
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'busy-polling' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            global.busy_polling = Some(true);
+            warn_no_effect(global, kw, "busy-polling");
+            Ok(())
+        }
+        "tune.maxpollevents" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): one argument, `atol`
+            // (a non-numeric word reads 0, a sign is taken), no range check below 1000000.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.maxpollevents' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.maxpollevents' expects an integer argument."));
+            };
+            let n = super::server_keywords::atol(&arg.text);
+            if n > 1000000 {
+                return Err(ConfigError::new(arg.line, arg.col, "'tune.maxpollevents' expects an integer value lower than or equal to 1000000."));
+            }
+            global.maxpollevents = Some(n);
+            warn_no_effect(global, kw, "tune.maxpollevents");
+            Ok(())
+        }
+        "tune.events.max-events-at-once" => {
+            // `event_hdl_parse_max_events_at_once` (src/event_hdl.c): one argument, `atoi`,
+            // 1..=10000.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.events.max-events-at-once' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let arg = tokens.get(1).map_or("", |t| t.text.as_str());
+            let n = super::server_keywords::atol(arg);
+            if !(1..=10000).contains(&n) {
+                let at = tokens.get(1).unwrap_or(kw);
+                return Err(ConfigError::new(at.line, at.col, "'tune.events.max-events-at-once' expects an integer argument between 1 and 10000."));
+            }
+            global.max_events_at_once = Some(n);
+            warn_no_effect(global, kw, "tune.events.max-events-at-once");
+            Ok(())
+        }
+        "tune.recv_enough" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): one argument, a size read
+            // by `parse_size_ui` (leading digits, one `k`/`m`/`g` multiplier, no sign), at most
+            // INT_MAX.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.recv_enough' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.recv_enough' expects an integer argument."));
+            };
+            let n = parse_tune_size(&arg.text, "tune.recv_enough", arg.line, arg.col)?;
+            if n > i32::MAX as usize {
+                return Err(ConfigError::new(arg.line, arg.col, format!("'tune.recv_enough' expects a size in bytes from 0 to {}.", i32::MAX)));
+            }
+            global.recv_enough = Some(n);
+            warn_no_effect(global, kw, "tune.recv_enough");
+            Ok(())
+        }
+        "tune.idletimer" => {
+            // `cfg_parse_global_tune_opts` (src/cfgparse-global.c): one argument, a timer
+            // value 0..=65535 ms read by `parse_time_err(.., TIME_UNIT_MS)`.
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.idletimer' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.idletimer' expects a timer value between 0 and 65535 ms."));
+            };
+            let text = arg.text.trim_start();
+            match parse_time_ms_err(text) {
+                Ok(ms) => {
+                    if ms > 65535 {
+                        return Err(ConfigError::new(arg.line, arg.col, "'tune.idletimer' expects a timer value between 0 and 65535 ms."));
+                    }
+                    global.idletimer = Some(ms as u16);
+                }
+                Err(TimeMsErr::Over) => {
+                    return Err(ConfigError::new(arg.line, arg.col, format!("timer overflow in argument <{text}> to <tune.idletimer>, maximum value is 65535 ms.")));
+                }
+                Err(TimeMsErr::Char(c)) => {
+                    return Err(ConfigError::new(arg.line, arg.col, format!("unexpected character '{c}' in argument to <tune.idletimer>.")));
+                }
+            }
+            warn_no_effect(global, kw, "tune.idletimer");
             Ok(())
         }
         "tune.memory.prealloc" => {
@@ -961,6 +1139,26 @@ pub(crate) fn parse_global_directive(
             global.quic_ack_frequency_max_delay_ms = Some(ms);
             Ok(())
         }
+        // Q-2 (Alcyon-only): reaches `QuicListener::bind_for_worker` in `engine.rs`, choosing
+        // between `quinn-proto` (default) and `FusedEndpoint`.
+        "tune.alcyon.quic-transport" => {
+            const WANT: &str = "'tune.alcyon.quic-transport' expects 'quinn' or 'fused'";
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("{WANT}.")));
+            };
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(
+                    extra.line,
+                    extra.col,
+                    format!("'tune.alcyon.quic-transport' cannot handle unexpected argument '{}'.", extra.text),
+                ));
+            }
+            let Some(mode) = crate::ast::QuicTransportMode::from_name(&arg.text) else {
+                return Err(ConfigError::new(arg.line, arg.col, format!("{WANT}, got '{}'.", arg.text)));
+            };
+            global.quic_transport = Some(mode);
+            Ok(())
+        }
         "tune.alcyon.crypto-provider" => {
             const WANT: &str = "'tune.alcyon.crypto-provider' expects 'ring' or 'ring-alcyon'";
             let Some(arg) = tokens.get(1) else {
@@ -1037,6 +1235,22 @@ pub(crate) fn parse_global_directive(
             global.bufsize_large = Some(rounded);
             Ok(())
         }
+        // `tune.cli.max-payload-size <size>`: the largest payload a CLI command may carry in
+        // its dedicated area (larger than the command-line buffer). Default 128 kB. The size is
+        // parsed with the same `parse_size_ui` rules as the other size keywords (u32, `k`/`m`/`g`
+        // suffixes, the character that overflowed is named).
+        "tune.cli.max-payload-size" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a size argument.")));
+            };
+            let v = parse_tune_size(&arg.text, name, arg.line, arg.col)?;
+            global.cli_max_payload_size = Some(v);
+            Ok(())
+        }
         // `tune.{rcvbuf,sndbuf,notsent-lowat}.{client,server}`: HAProxy sets one socket option
         // on every TCP connection of that side (`session.c` for the client side, `proto_tcp.c`
         // for the server side) -- `SO_RCVBUF`/`SO_SNDBUF` on each accepted client connection and
@@ -1085,10 +1299,10 @@ pub(crate) fn parse_global_directive(
             if let Some(extra) = tokens.get(2).filter(|_| !fe) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let v = c_atoi(tokens.get(1).map_or("", |t| t.text.as_str()));
-            let Ok(v) = u32::try_from(v) else {
-                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
-            };
+            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), u32::MAX as u64)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")))?;
+            // `parse_h2_uint` caps the value at `u32::MAX`, so the cast is lossless.
+            let v = v as u32;
             if fe {
                 let mut i = 2;
                 while let Some(opt) = tokens.get(i) {
@@ -1148,15 +1362,14 @@ pub(crate) fn parse_global_directive(
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let v = c_atoi(tokens.get(1).map_or("", |t| t.text.as_str()));
-            if v < 0 {
-                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")));
-            }
-            // `c_atoi` is an `int` (i32) value, so past the check `v` fits in a `u32`.
+            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), i32::MAX as u64)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")))?;
+            // `parse_h2_uint` caps the value at `i32::MAX`, so the cast is lossless.
+            let v = v as u32;
             if fe {
-                global.h2_fe_initial_window_size = Some(v as u32);
+                global.h2_fe_initial_window_size = Some(v);
             } else {
-                global.h2_initial_window_size = Some(v as u32);
+                global.h2_initial_window_size = Some(v);
             }
             Ok(())
         }
@@ -1217,24 +1430,12 @@ pub(crate) fn parse_global_directive(
             "'tune.h2.be.max-concurrent-streams' is not supported: Alcyon speaks only HTTP/1.1 to servers, so there is no HTTP/2 connection to a server whose streams it could limit.",
         )),
         "tune.h2.fe.max-total-streams" => {
-            if tokens.len() < 2 {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    "'tune.h2.fe.max-total-streams' expects an integer argument.",
-                ));
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.h2.fe.max-total-streams' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let val = tokens[1].text.parse::<usize>().map_err(|_| {
-                ConfigError::new(
-                    tokens[1].line,
-                    tokens[1].col,
-                    format!(
-                        "'tune.h2.fe.max-total-streams' expects an integer argument, got '{}'",
-                        tokens[1].text
-                    ),
-                )
-            })?;
-            global.h2_max_total_streams = Some(val);
+            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), u32::MAX as u64)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, "'tune.h2.fe.max-total-streams' expects a positive numeric value."))?;
+            global.h2_max_total_streams = Some(v as usize);
             Ok(())
         }
         "tune.h2.fe.glitches-threshold" => {
@@ -1303,12 +1504,15 @@ pub(crate) fn parse_global_directive(
                 "'tune.glitches.kill.cpu-usage' is not supported (no CPU measurement subsystem in tree)",
             ))
         }
+        // `h2_parse_max_frames_at_once` (mux_h2.c): one argument, `atoi`, stored in a `uint`.
+        // No argument reads as 0 (no limit); `-1` wraps to 4294967295 (no practical limit).
         "tune.h2.fe.max-rst-at-once" => {
-            Err(ConfigError::new(
-                kw.line,
-                kw.col,
-                "'tune.h2.fe.max-rst-at-once' is not supported (resets-burst deprioritization is not implemented)",
-            ))
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.h2.fe.max-rst-at-once' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let n = tokens.get(1).map_or(0, |t| c_atoi(&t.text));
+            global.h2_max_rst_at_once = Some(n as u32);
+            Ok(())
         }
         "thread-groups" => {
             if tokens.len() < 2 {
@@ -1824,8 +2028,8 @@ pub(crate) fn parse_global_directive(
             global.grace = Some(Duration::from_millis(ms.into()));
             Ok(())
         }
-        // `HAProxy` limits concurrent TLS connections with it; Alcyon has no such count, so a
-        // limit is refused (T240). 0 (`atol`, so also a word) is no limit and loads.
+        // `maxsslconn` (src/cfgparse-ssl.c, `ssl_parse_global_int`): `atol`, a negative value
+        // is refused, 0 (also a word, `atol == 0`) is no limit and loads.
         "maxsslconn" => {
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'maxsslconn' cannot handle unexpected argument '{}'.", extra.text)));
@@ -1834,13 +2038,15 @@ pub(crate) fn parse_global_directive(
                 return Err(ConfigError::new(kw.line, kw.col, "'maxsslconn' expects an integer argument."));
             };
             match super::server_keywords::atol(&arg.text) {
-                0 => Ok(()),
+                0 => {
+                    global.maxsslconn = None;
+                    Ok(())
+                }
                 n if n < 0 => Err(ConfigError::new(arg.line, arg.col, "'maxsslconn' expects a positive numeric value.")),
-                _ => Err(ConfigError::new(
-                    arg.line,
-                    arg.col,
-                    "'maxsslconn' is not implemented in Alcyon: TLS connections are limited by 'maxconn' only",
-                )),
+                n => {
+                    global.maxsslconn = Some(u32::try_from(n).unwrap_or(u32::MAX));
+                    Ok(())
+                }
             }
         }
         // `ssl_parse_global_capture_buffer` over `ssl_parse_global_int` (src/cfgparse-ssl.c):
@@ -1892,6 +2098,32 @@ pub(crate) fn parse_global_directive(
             } else {
                 global.tune_ssl_hard_maxrecord = size;
             }
+            Ok(())
+        }
+        // `ssl_parse_global_int` over `ssl_parse_global_keyupdate_rate_limit` (src/cfgparse-ssl.c):
+        // the argument is read `atoi`-style (a non-numeric word is 0), a missing argument and a
+        // negative value are refused; a second occurrence overwrites the value, like HAProxy.
+        "tune.ssl.keyupdate-rate-limit" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{name}' expects a number (KeyUpdates/s, 0 to disable).")));
+            };
+            let n = c_atoi(&arg.text);
+            if n < 0 {
+                return Err(ConfigError::new(arg.line, arg.col, format!("'{name}' expects a positive number.")));
+            }
+            global.tune_ssl_keyupdate_rate_limit = n as usize;
+            // Alcyon's TLS layer (rustls) exposes no KeyUpdate event, so the limit is carried
+            // but not enforced: say so, naming the keyword, never silently.
+            global.load_warnings.push(LoadWarning {
+                line: kw.line,
+                alert: false,
+                text: format!("'{name}' has no effect: Alcyon's TLS layer cannot count KeyUpdate messages."),
+                style: crate::ast::global::WarnStyle::Tight,
+            });
             Ok(())
         }
         // `ssl_parse_global_int` over `ssl_parse_global_cachesize` (src/cfgparse-ssl.c): the
@@ -1962,8 +2194,7 @@ pub(crate) fn parse_global_directive(
         | "ssl-default-server-ciphers"
         | "ssl-default-bind-ciphersuites"
         | "ssl-default-server-ciphersuites"
-        | "ssl-default-bind-curves"
-        | "ssl-default-server-curves" => Err(ConfigError::new(
+        | "ssl-default-bind-curves" => Err(ConfigError::new(
             kw.line,
             kw.col,
             format!(
@@ -1971,6 +2202,22 @@ pub(crate) fn parse_global_directive(
                 kw.text
             ),
         )),
+        // `ssl_parse_global_curves` (`src/cfgparse-ssl.c`): the list is validated here (a
+        // bogus name is refused where the global is parsed, as HAProxy refuses it via its
+        // internal httpclient server); the list is stored for `apply_ssl_default_curves`.
+        "ssl-default-server-curves" => {
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(kw.line, kw.col, "global statement 'ssl-default-server-curves' expects a curves suite as an arguments."));
+            };
+            let text = arg.text.as_str();
+            let list = crate::curve::parse_curves_list(text).map_err(|e| ConfigError::new(arg.line, arg.col, e))?;
+            global.ssl_default_server_curves = Some(list);
+            Ok(())
+        }
         // The version words reach `apply_ssl_default_versions` (`mod.rs`) and from there every bind / server.
         "ssl-default-bind-options" => {
             let (range, no_tls_tickets) = super::tls_versions::default_options_range(tokens, "ssl-default-bind-options")?;
@@ -2725,6 +2972,21 @@ pub(crate) fn parse_description(tokens: &[Token], kw: &Token) -> Result<String, 
     Ok(tokens[1..].iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" "))
 }
 
+/// HAProxy 3.5-dev14's `tune.h2.*` numeric check (`strtol` with an endptr check): a run of
+/// ASCII digits (no sign, no decimal point, no exponent; leading zeros allowed), at most `max`.
+/// Returns `None` for anything else, including an empty word, a value past `max`, or a digit
+/// string that overflows the `u64` it is parsed into.
+fn parse_h2_uint(word: &str, max: u64) -> Option<u64> {
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: u64 = word.parse().ok()?;
+    if v > max {
+        return None;
+    }
+    Some(v)
+}
+
 /// C's `atoi`: the leading integer of `s` (0 when there is none), read as `strtol` does and
 /// then truncated to an `int`.
 fn c_atoi(s: &str) -> i64 {
@@ -2871,5 +3133,25 @@ mod strtol_octal_tests {
         assert_eq!(strtol_octal("-0"), 0);
         // Trailing bytes are ignored (not an error).
         assert_eq!(strtol_octal("600x"), 0o600);
+    }
+
+    #[test]
+    fn tune_alcyon_quic_transport_parses_and_refuses_bad_args() {
+        use crate::ast::QuicTransportMode;
+        use crate::parse_config as parse;
+
+        let ok_quinn = parse("global\n  tune.alcyon.quic-transport quinn\n").expect("quinn");
+        assert_eq!(ok_quinn.global.expect("g").quic_transport, Some(QuicTransportMode::Quinn));
+        let ok_fused = parse("global\n  tune.alcyon.quic-transport fused\n").expect("fused");
+        assert_eq!(ok_fused.global.expect("g").quic_transport, Some(QuicTransportMode::Fused));
+
+        let missing = parse("global\n  tune.alcyon.quic-transport\n").expect_err("missing arg");
+        assert!(missing.to_string().contains("expects 'quinn' or 'fused'"), "{missing}");
+
+        let extra = parse("global\n  tune.alcyon.quic-transport quinn extra\n").expect_err("extra arg");
+        assert!(extra.to_string().contains("unexpected argument 'extra'"), "{extra}");
+
+        let bad = parse("global\n  tune.alcyon.quic-transport bogus\n").expect_err("bad arg");
+        assert!(bad.to_string().contains("got 'bogus'"), "{bad}");
     }
 }

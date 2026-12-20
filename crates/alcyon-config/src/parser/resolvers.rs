@@ -116,6 +116,9 @@ pub(crate) fn parse_resolvers_directive(r: &mut ResolversSection, tokens: &[Toke
             {
                 r.resolve_retries = server_keywords::atol(a).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             }
+            if r.resolve_retries <= 0 {
+                return Err(err(kw, format!("'resolve_retries' expects a strictly positive integer as argument (was '{a}').")));
+            }
         }
         "timeout" => {
             let which = arg(tokens, 1);
@@ -130,6 +133,9 @@ pub(crate) fn parse_resolvers_directive(r: &mut ResolversSection, tokens: &[Toke
                 return Err(err(kw, format!("'timeout {which}' expects <time> as argument.")));
             }
             let d = parse_resolver_time(kw, time, || format!("<{time}> to <timeout {which}>"), &format!("<timeout {which}>"))?;
+            if d.is_zero() {
+                return Err(err(kw, format!("<timeout {which}> must not be null.")));
+            }
             if which == "retry" {
                 r.timeout_retry = d;
             } else {

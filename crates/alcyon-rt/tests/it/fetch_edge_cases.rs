@@ -470,17 +470,45 @@ fn fc_timer_handshake_reads_the_handshakes_time() {
         assert_eq!(code, Some(0), "{rule} refused: {out}");
     }
 
+    // The timer starts when the proxy accepts, not when the client connects: on a loaded host
+    // the accept can come tens of ms later (T660: 236 and 248 against ~300). So the 300 ms
+    // start once `show info` counts the connection, and the value is bounded by what the
+    // client saw: at least the 300 ms it waited, at most connect to response.
     let fe = common::reserve_addr();
+    let dir = tempfile::TempDir::new().expect("a temp dir");
+    let sock = dir.path().join("s");
     let _alcyon = start(
-        &format!("{DEFAULTS}frontend fe\n  bind {fe} accept-proxy\n  http-request return status 200 hdr x-hs \"%[fc.timer.handshake]\"\n"),
+        &format!(
+            "global\n  stats socket {}\n{DEFAULTS}frontend fe\n  bind {fe} accept-proxy\n  http-request return status 200 hdr x-hs \"%[fc.timer.handshake]\"\n",
+            sock.display()
+        ),
         fe,
     );
+    let conns = || -> Option<u32> {
+        let mut c = std::os::unix::net::UnixStream::connect(&sock).ok()?;
+        c.write_all(b"show info\n").ok()?;
+        let mut out = String::new();
+        c.read_to_string(&mut out).ok()?;
+        out.lines().find_map(|l| l.strip_prefix("CurrConns: ")).and_then(|v| v.trim().parse().ok())
+    };
+    let wait_conns = |want: fn(u32) -> bool, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !conns().is_some_and(want) {
+            assert!(Instant::now() < deadline, "CurrConns never {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    // `start`'s probe connections are gone.
+    wait_conns(|n| n == 0, "fell to 0");
+    let t0 = Instant::now();
     let mut s = TcpStream::connect(fe).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    wait_conns(|n| n >= 1, "counted the connection");
     thread::sleep(Duration::from_millis(300));
     s.write_all(b"PROXY TCP4 10.1.1.1 10.2.2.2 1234 5678\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").expect("send");
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
+    let seen = i64::try_from(t0.elapsed().as_millis()).expect("ms") + 1;
     let v = header(&out, "x-hs").expect("x-hs").parse::<i64>().expect("milliseconds");
-    assert!((250..=900).contains(&v), "fc.timer.handshake = {v}, wanted ~300: {out}");
+    assert!((300..=seen).contains(&v), "fc.timer.handshake = {v}, wanted 300..={seen} (the client's wait, its connect to response): {out}");
 }

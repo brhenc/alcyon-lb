@@ -138,16 +138,6 @@ pub fn release_captures(caps: &mut Vec<Option<Vec<u8>>>) {
     caps.clear();
 }
 
-/// `to` as a copy of `from`, from the memory it and its values hold.
-fn copy_captures(to: &mut Vec<Option<Vec<u8>>>, from: &[Option<Vec<u8>>]) {
-    reset_captures(to, from.len());
-    for (t, f) in to.iter_mut().zip(from) {
-        if let Some(v) = f {
-            set_capture(t, v);
-        }
-    }
-}
-
 /// `caps` as `n` empty slots, from the memory it and its values hold.
 pub fn reset_captures(caps: &mut Vec<Option<Vec<u8>>>, n: usize) {
     release_captures(caps);
@@ -367,12 +357,12 @@ impl StreamLog {
         *srv_status = 0;
     }
 
-    /// Makes this log a copy of `src`, in the memory it has: the capture lists, their values, the
-    /// request line and the unique id keep their buffers (CP3). `Clone::clone_from` of a derived
-    /// `Clone` is `*self = src.clone()`, which allocates the lists anew for every stream an HTTP/2
-    /// connection starts. No `Clone`: this is the one copy a log has, and every field is named
-    /// (no `..`), so one added to the struct does not compile here until its copy is written.
-    pub fn clone_from(&mut self, src: &StreamLog) {
+    /// Initialises a child stream's log from its owner connection's next-stream log (E3-3):
+    /// copies only the connection-level timing, byte-offset, handshake and id fields that an
+    /// owner connection sets, and resets all per-stream fields in place (reusing `request_line`
+    /// memory and releasing capture buffers only when non-empty). Every field is named (no
+    /// `..`), so one added to the struct does not compile here until its handling is written.
+    pub fn init_from_conn(&mut self, src: &StreamLog) {
         let StreamLog {
             start,
             first_byte,
@@ -405,18 +395,46 @@ impl StreamLog {
             asap_done,
             srv_status,
         } = self;
-        (*start, *first_byte, *request) = (src.start, src.first_byte, src.request);
+        *start = src.start;
+        *first_byte = src.first_byte;
         date_cache.set(src.date_cache.get());
-        (*queue, *server, *connect, *data) = (src.queue, src.server, src.connect, src.data);
-        (*bytes_in_at_start, *bytes_out_at_start, *bytes_from_server) = (src.bytes_in_at_start, src.bytes_out_at_start, src.bytes_from_server);
-        *checkcache_blocked = src.checkcache_blocked;
-        request_line.set_opt(src.request_line.as_deref());
-        copy_captures(req_captures, &src.req_captures);
-        copy_captures(res_captures, &src.res_captures);
-        unique_id.clone_from(&src.unique_id);
-        (*last_rule, *prio_class, *prio_offset, *log_level, *t_handshake, *uniq_id) = (src.last_rule, src.prio_class, src.prio_offset, src.log_level, src.t_handshake, src.uniq_id);
-        (*term, *status) = (src.term, src.status);
-        (*redispatched, *applet, *be_queue, *queue_is_srv, *asap_done, *srv_status) = (src.redispatched, src.applet, src.be_queue, src.queue_is_srv, src.asap_done, src.srv_status);
+        *bytes_in_at_start = src.bytes_in_at_start;
+        *bytes_out_at_start = src.bytes_out_at_start;
+        *t_handshake = src.t_handshake;
+        // Each H2/H3 stream gets its own monotonic `%rt` (`uniq_id`), matching HAProxy's
+        // per-stream `stream_new` id even when multiple streams start concurrently before any
+        // finishes (E3-3 fix 3).
+        *uniq_id = STREAM_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Per-stream fields: never populated on an H2/H3 owner connection, reset in place.
+        *request = None;
+        *queue = None;
+        *server = None;
+        *connect = None;
+        *data = None;
+        *bytes_from_server = 0;
+        *checkcache_blocked = false;
+        request_line.reset();
+        if !req_captures.is_empty() {
+            release_captures(req_captures);
+        }
+        if !res_captures.is_empty() {
+            release_captures(res_captures);
+        }
+        if unique_id.is_some() {
+            *unique_id = None;
+        }
+        *last_rule = 0;
+        *prio_class = 0;
+        *prio_offset = 0;
+        *log_level = 0;
+        *term = None;
+        *status = None;
+        *redispatched = false;
+        *applet = false;
+        *be_queue = 0;
+        *queue_is_srv = false;
+        *asap_done = false;
+        *srv_status = 0;
     }
 
     /// Milliseconds from the stream's start to `t`, -1 if it never happened.

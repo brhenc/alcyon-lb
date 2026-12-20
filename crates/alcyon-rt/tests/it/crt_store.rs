@@ -460,3 +460,39 @@ fn e11_entry_with_undecodable_certificate() {
     let want = format!("'{d}/broken.crt' cannot be read or parsed.");
     assert!(stderr.contains(&want), "E11: expected {want:?} in:\n{stderr}");
 }
+
+#[test]
+fn c8_default_crt_store_ref() {
+    run_c_row(
+        "C8",
+        "crt-store web\n  load crt <d>/ecdsa.crt key <d>/ecdsa.key alias e",
+        "crt <d>/ecdsa_combined.pem default-crt @web/e",
+        &[("localhost", "CN=localhost"), ("nomatch.example", "CN=localhost")],
+    );
+}
+
+#[test]
+fn e12_default_crt_empty_dir() {
+    // Only checked against Alcyon: the reference refuses the same config with a different
+    // message ("unable to load certificate from file").
+    if is_oracle() {
+        eprintln!("SKIP E12: only checked against Alcyon");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap_or_else(|e| panic!("create empty dir: {e}"));
+    let fixtures = make_fixtures(&dir.path());
+    let d = fixtures.display().to_string();
+    let cfg = config(
+        "",
+        &format!("crt {d}/ecdsa_combined.pem default-crt {}", empty.display()),
+        common::reserve_port(),
+    );
+    let (rc, stderr) = check_config(&cfg);
+    assert_eq!(rc, 1, "E12: expected rc 1, got {rc}; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("No certificates loaded for default-crt"),
+        "E12: expected the default-crt error in stderr, got:\n{stderr}"
+    );
+}

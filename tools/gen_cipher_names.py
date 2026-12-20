@@ -60,6 +60,13 @@ pub fn openssl_cipher_name_by_id(id: u16) -> Option<&'static str> {{
     NAMES.binary_search_by_key(&id, |&(k, _)| k).ok().map(|i| NAMES[i].1)
 }}
 
+/// The id of the suite `name`, or `None` when OpenSSL does not know it. Linear: the table is
+/// ~160 rows and this runs once per bind at load.
+#[must_use]
+pub fn openssl_cipher_id_by_name(name: &str) -> Option<u16> {{
+    NAMES.iter().find(|&&(_, n)| n == name).map(|&(id, _)| id)
+}}
+
 """
     # keep the hand-written tests at the end of the file
     here = os.path.dirname(os.path.abspath(__file__))

@@ -86,3 +86,38 @@ pub const HTTP_HRD_UNTRUSTED_DEFAULT: u32 = HTTP_HRD_REJ_LCASE_METHOD
 
 /// The implicit `trusted` profile: everything off.
 pub const HTTP_HRD_TRUSTED_DEFAULT: u32 = HTTP_HRD_DEFAULT;
+
+/// One hardening option, in the order `show http-hardening` lists them (row 1 is
+/// `reject-duplicate-host-header`, row 13 is `reject-content-length-leading-zero`).
+pub struct HttpHardeningOption {
+    pub number: u32,
+    pub name: &'static str,
+    pub bit: u32,
+}
+
+/// The 13 options, in `show http-hardening` row order.
+pub const HTTP_HARDENING_OPTIONS: [HttpHardeningOption; 13] = [
+    HttpHardeningOption { number: 1, name: "reject-duplicate-host-header", bit: HTTP_HRD_REJ_DUP_HOST_HDR },
+    HttpHardeningOption { number: 2, name: "reject-lowercase-method", bit: HTTP_HRD_REJ_LCASE_METHOD },
+    HttpHardeningOption { number: 3, name: "reject-underscore-in-header-name", bit: HTTP_HRD_REJ_USCORE_HDR_NAM },
+    HttpHardeningOption { number: 4, name: "reject-underscore-in-trailer-name", bit: HTTP_HRD_REJ_USCORE_TLR_NAM },
+    HttpHardeningOption { number: 5, name: "delete-underscore-in-header-name", bit: HTTP_HRD_DEL_USCORE_HDR_NAM },
+    HttpHardeningOption { number: 6, name: "delete-underscore-in-trailer-name", bit: HTTP_HRD_DEL_USCORE_TLR_NAM },
+    HttpHardeningOption { number: 7, name: "delete-unregistered-header-fields", bit: HTTP_HRD_DEL_UNREG_HDR },
+    HttpHardeningOption { number: 8, name: "delete-unregistered-trailer-fields", bit: HTTP_HRD_DEL_UNREG_TLR },
+    HttpHardeningOption { number: 9, name: "delete-all-trailer-fields", bit: HTTP_HRD_DEL_ALL_TLR },
+    HttpHardeningOption { number: 10, name: "reject-header-trailer-folding", bit: HTTP_HRD_REJ_HDR_FOLD },
+    HttpHardeningOption { number: 11, name: "reject-ctl-in-header-trailer", bit: HTTP_HRD_REJ_CTL_IN_HDR },
+    HttpHardeningOption { number: 12, name: "reject-content-length-with-te", bit: HTTP_HRD_REJ_CL_TE },
+    HttpHardeningOption { number: 13, name: "reject-content-length-leading-zero", bit: HTTP_HRD_REJ_CL_LEAD_ZERO },
+];
+
+/// The option named `name`, if any.
+pub fn option_by_name(name: &str) -> Option<&'static HttpHardeningOption> {
+    HTTP_HARDENING_OPTIONS.iter().find(|o| o.name == name)
+}
+
+/// The option with the given 1-based row number, if any.
+pub fn option_by_number(number: u32) -> Option<&'static HttpHardeningOption> {
+    HTTP_HARDENING_OPTIONS.iter().find(|o| o.number == number)
+}

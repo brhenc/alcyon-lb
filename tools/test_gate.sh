@@ -10,7 +10,7 @@
 #                                 run the disowned-child case against the old form,
 #                                 `flock <lock> <cmd>`, which it must fail
 #
-# Cases: disowned, overlap, serial, exclusive, disk, report, env, rc, args, touch, prune (default: all).
+# Cases: disowned, overlap, serial, exclusive, disk, report, env, rc, args, touch, prune, ungated (default: all).
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 GATE=$(pwd)/tools/gate.sh
@@ -245,7 +245,23 @@ t_prune() {
   else bad "prune: pruned after a failed/partial gate"; fi
 }
 
-CASES=${*:-disowned overlap serial exclusive disk report env rc args touch prune}
+t_ungated() {
+  # E1 (12-13): checkin.sh refuses unless gate.sh launched it or ALCYON_CHECKIN_UNGATED names why.
+  # `--only nosuch` stops at the stage check (exit 2) once past the guard, so nothing heavy runs.
+  local o rc
+  o=$(env -u ALCYON_GATE_SLOT -u ALCYON_VIA_GATE -u ALCYON_CHECKIN_UNGATED ./tools/checkin.sh --only nosuch 2>&1); rc=$?
+  [ $rc = 4 ] && grep -q 'tools/gate.sh' <<< "$o" && ok "ungated: bare checkin.sh refused (rc 4)" || bad "ungated: bare rc=$rc '$o'"
+  o=$(env -u ALCYON_VIA_GATE ALCYON_GATE_SLOT=11 ./tools/checkin.sh --only nosuch 2>&1); rc=$?
+  [ $rc = 4 ] && ok "ungated: a stray ALCYON_GATE_SLOT is not a gate" || bad "ungated: stray slot rc=$rc"
+  o=$(env -u ALCYON_VIA_GATE ALCYON_CHECKIN_UNGATED="test hatch" ./tools/checkin.sh --only nosuch 2>&1); rc=$?
+  [ $rc = 2 ] && grep -q "test hatch" <<< "$o" && ok "ungated: hatch passes and is named" || bad "ungated: hatch rc=$rc '$o'"
+  env -u ALCYON_VIA_GATE -u ALCYON_CHECKIN_UNGATED ./tools/checkin.sh --list > /dev/null 2>&1 \
+    && ok "ungated: --list stays free" || bad "ungated: --list refused"
+  o=$(env -u ALCYON_CHECKIN_UNGATED ALCYON_GATE_SLOTS=1 ALCYON_GATE_CMD='./tools/checkin.sh --only nosuch' "$GATE" 2>&1); rc=$?
+  [ $rc = 2 ] && ok "ungated: checkin.sh under gate.sh passes" || bad "ungated: under gate rc=$rc"
+}
+
+CASES=${*:-disowned overlap serial exclusive disk report env rc args touch prune ungated}
 for c in $CASES; do "t_$c"; done
 echo "test_gate: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

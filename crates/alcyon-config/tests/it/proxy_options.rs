@@ -112,8 +112,8 @@ const MATRIX: &[(&str, &str, &str)] = &[
 const ALCYON_REFUSES: &[(&str, &str)] = &[
     // Checks Alcyon cannot run: the server would get a bare TCP connect and be reported UP.
     ("spop-check", "bld"),
-    // Which server is used.
-    ("allbackups", "bld"),
+    // `option allbackups` is implemented for `balance roundrobin` (the default here), so it
+    // loads in b, l and d; with another algorithm it is refused (`option_allbackups.rs`).
 ];
 
 const SECTIONS: [char; 4] = ['f', 'b', 'l', 'd'];
