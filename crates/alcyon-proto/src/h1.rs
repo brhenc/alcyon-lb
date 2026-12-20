@@ -2492,6 +2492,47 @@ mod request_target_tests {
         }
     }
 
+    /// Hostile bytes never panic the `show errors` scanners, and a refused
+    /// byte they report is inside the buffer: every prefix of a few heads,
+    /// and every head with each byte replaced by each of a set of hostile
+    /// values, under both `accept-unsafe` settings.
+    #[test]
+    fn first_invalid_byte_survives_hostile_heads() {
+        use super::{first_invalid_byte, first_invalid_byte_response};
+        let heads: [&[u8]; 4] = [
+            b"GET /a?b=c HTTP/1.1\r\nHost: x\r\n X: folded\r\nY:\r\n\r\n",
+            b"\r\n\nHTTP/1.1 404 Not Found\r\nA: b\r\n\tc\r\n\r\n",
+            b"M / X\n\n",
+            b"HTTP/1.0 200\n\n",
+        ];
+        let hostile = [0u8, b'\r', b'\n', b' ', b'\t', b'#', b':', 0x7f, 0x80, 0xff];
+        let check = |buf: &[u8]| {
+            for unsafe_ok in [false, true] {
+                for got in [first_invalid_byte(buf, unsafe_ok), first_invalid_byte_response(buf, unsafe_ok)] {
+                    if let Some(inv) = got {
+                        assert!(inv.pos < buf.len(), "{buf:?}: pos {} past the end", inv.pos);
+                    }
+                }
+            }
+        };
+        for head in heads {
+            for end in 0..=head.len() {
+                check(&head[..end]);
+            }
+            let mut buf = head.to_vec();
+            for i in 0..buf.len() {
+                let keep = buf[i];
+                for &b in &hostile {
+                    buf[i] = b;
+                    for end in [i + 1, i + 2, buf.len()] {
+                        check(&buf[..end.min(buf.len())]);
+                    }
+                }
+                buf[i] = keep;
+            }
+        }
+    }
+
     /// No prefix of a valid head, repeated equal `Content-Length` lines included, is settled
     /// early; a bad value or a list of different values is a 400, a later different value
     /// too (a quiet close before dev11, T315).
