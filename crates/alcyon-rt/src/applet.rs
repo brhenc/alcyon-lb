@@ -2939,8 +2939,12 @@ impl CliApplet {
         match w.get(1).copied() {
             Some("key") => Self::set_table_key(table, &w[2..]),
             Some("ptr") => "No entry can be found matching ptr.".to_string(),
-            Some(_) => REQ.to_string(),
-            None => String::new(),
+            // A `data.` filter is the content-based lookup of `show` and `clear` only.
+            Some(f) if f.starts_with("data.") => {
+                "content-based lookup is only supported with the \"show\" and \"clear\" actions".to_string()
+            }
+            // Neither a key nor a ptr: the usage, and the table is left alone (3.5-dev13).
+            Some(_) | None => REQ.to_string(),
         }
     }
 
