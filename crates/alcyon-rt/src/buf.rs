@@ -1291,6 +1291,46 @@ mod tests {
         BUFSIZE_LARGE.store(prev, Ordering::SeqCst);
     }
 
+    /// PL4: the large buffer is lent for one message (`htx_move_to_large_buffer`): once the
+    /// promoted buffer is drained and released, the next one it takes is a standard one, not
+    /// a large one for every message the connection carries after.
+    #[test]
+    fn a_promoted_buffer_is_standard_again_once_released() {
+        use super::{BUFSIZE_LARGE, BufClass};
+        use std::sync::atomic::Ordering;
+        let prev = BUFSIZE_LARGE.load(Ordering::SeqCst);
+        BUFSIZE_LARGE.store(65536, Ordering::SeqCst);
+        let mut b = Buf::standard();
+        b.writable()[..10].copy_from_slice(&[b'v'; 10]);
+        b.commit(10);
+        assert!(b.promote_to_large());
+        b.consume(10);
+        b.release();
+        assert_eq!(b.class(), BufClass::Standard, "released, the buffer is standard again");
+        BUFSIZE_LARGE.store(prev, Ordering::SeqCst);
+    }
+
+    /// PL5: the standard memory a promote lets go of goes back the way a dropped buffer's does
+    /// (`Drop`): into the emergency reserve when it lacks one.
+    #[test]
+    fn a_promote_refills_the_emergency_reserve() {
+        use super::{BUF_STD, BUFSIZE_LARGE};
+        use std::sync::atomic::Ordering;
+        let prev = BUFSIZE_LARGE.load(Ordering::SeqCst);
+        BUFSIZE_LARGE.store(65536, Ordering::SeqCst);
+        assert!(super::fill_emergency(1));
+        let mut b = Buf::standard();
+        b.writable()[..10].copy_from_slice(&[b'u'; 10]);
+        b.commit(10);
+        drop(super::take_emergency(0).expect("the reserve has one"));
+        // Dropped as a Box, not as a Buf: the reserve lacks it now.
+        assert!(BUF_STD.reserve_lacks(), "the reserve lacks its buffer");
+        assert!(b.promote_to_large());
+        assert!(!BUF_STD.reserve_lacks(), "the promoted buffer's memory refilled the reserve");
+        drop(b);
+        BUFSIZE_LARGE.store(prev, Ordering::SeqCst);
+    }
+
     /// PL3: with no large buffer configured, a promote is refused and the buffer is unchanged.
     #[test]
     fn promote_to_large_is_refused_when_no_large_buffer_is_configured() {
