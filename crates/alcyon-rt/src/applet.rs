@@ -2728,8 +2728,6 @@ impl CliApplet {
         self.stat_dump = Some(crate::stats_stream::Dump::new(crate::stats_stream::Page::Rows(rows), false, 0));
     }
 
-    /// Puts the next buffer of a running `show stat` in the (empty) output buffer; the
-    /// answer's end once the rows are out.
     /// Fills `out_buf` with the next chunk of a `debug dev write` payload: `.` everywhere
     /// except a `\n` at every 64th byte below the total. The payload is `tune.bufsize - 1`
     /// bytes at most; it is written in chunks of [`STAT_CHUNK`] so no buffer of the
@@ -2763,6 +2761,8 @@ impl CliApplet {
         }
     }
 
+    /// Puts the next buffer of a running `show stat` in the (empty) output buffer; the
+    /// answer's end once the rows are out.
     fn stat_chunk(&mut self, ctx: &AppletContext) {
         let Some(mut d) = self.stat_dump.take() else { return };
         let none = |_| String::new();
@@ -4603,8 +4603,6 @@ impl CliApplet {
         });
     }
 
-    /// Ends a command that answers `msg` (empty for success): HAProxy's CLI prints the message
-    /// and one more empty line, so a command with nothing to say still answers `"\n"`.
     /// `debug dev write [size]` (src/debug.c:1497): writes `size` bytes of `.`, with a `\n`
     /// written over the byte at index 64, 128, 192, ... below `size`, streamed in chunks
     /// through the output path. Expert-mode only (the check runs before the size check);
@@ -4628,6 +4626,8 @@ impl CliApplet {
         self.write_dump = Some(WriteDump { total: size, pos: 0 });
     }
 
+    /// Ends a command that answers `msg` (empty for success): HAProxy's CLI prints the message
+    /// and one more empty line, so a command with nothing to say still answers `"\n"`.
     /// `debug dev loop <ms> [warn]` (src/debug.c:1281): spins this thread for `<ms>` of
     /// wall time, which is how the watchdog is tested (T361). `warn` says the loop is under
     /// control, so it is reported but not killed. A missing or bad `<ms>` is 0 (`atoi`).
