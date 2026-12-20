@@ -452,8 +452,11 @@ fn provider_with_ciphers(kind: TlsCryptoProvider, tls12: bool, tls13: bool, plan
         }
         let mut v: Vec<&'static rustls24::Tls12CipherSuite> = Vec::with_capacity(names.len());
         for name in names {
-            let id = openssl_cipher_id_by_name(name)
-                .ok_or_else(|| format!("unable to set SSL cipher list to '{raw}'"))?;
+            // OpenSSL also takes cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, ...): Alcyon
+            // does not, and says so.
+            let id = openssl_cipher_id_by_name(name).ok_or_else(|| {
+                format!("unable to set SSL cipher list to '{raw}' (Alcyon takes suite names only, and '{name}' is none; OpenSSL cipher strings such as 'HIGH' or '!aNULL' are not supported)")
+            })?;
             let suite = p.tls12_cipher_suites.iter().find(|s| s.common.suite.0 == id).cloned()
                 .ok_or_else(|| format!("unable to set SSL cipher list to '{raw}'"))?;
             v.push(suite);

@@ -1014,6 +1014,8 @@ in the bind's order), `ciphersuites` the TLS 1.3 ones (IANA names, colon separat
 by its own order, as HAProxy does. The names are validated against the rustls provider at load:
 a name the provider lacks is refused naming the raw list (`unable to set SSL cipher list to '<raw>'`,
 `unable to set TLS 1.3 cipher suites to '<raw>'`), and a list with no name is refused the same way.
+OpenSSL cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, `DEFAULT`, `@SECLEVEL=2`, ...), which the
+oracle accepts, are refused: `ciphers` takes suite names only, and the refusal says so.
 The `add server` and `ssl-default-*-ciphers`/`-ciphersuites` refusals above are unchanged.
 
 ## An idle process: what still wakes it (T659)
