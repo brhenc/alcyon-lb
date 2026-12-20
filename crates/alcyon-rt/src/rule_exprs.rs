@@ -261,7 +261,8 @@ pub fn server_part(fetch: &str) -> Option<&'static str> {
         | "ssl_bc_err" | "ssl_bc_err_str" | "ssl_bc_is_resumed" | "ssl_bc_npn" | "ssl_bc_protocol"
         | "ssl_bc_server_random" | "ssl_bc_session_id" | "ssl_bc_session_key" | "ssl_bc_sni" | "ssl_bc_unique_id"
         | "ssl_bc_use_keysize" | "ssl_s_der" | "ssl_s_sha1" | "ssl_s_serial" | "ssl_s_version"
-        | "ssl_s_notbefore" | "ssl_s_notafter" | "ssl_s_key_alg" | "ssl_s_sig_alg" => Some("server-side connection"),
+        | "ssl_s_notbefore" | "ssl_s_notafter" | "ssl_s_key_alg" | "ssl_s_sig_alg" | "ssl_s_s_dn"
+        | "ssl_s_i_dn" => Some("server-side connection"),
         _ => None,
     }
 }
