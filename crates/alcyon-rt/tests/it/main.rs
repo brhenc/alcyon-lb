@@ -467,6 +467,7 @@ mod process_ids;
 mod cpu_lat_fetches;
 mod queue_fetches;
 mod protobuf_ungrpc;
+mod ungrpc_compressed;
 mod protocol_checks;
 mod proto_major;
 mod proxy_header_log;
