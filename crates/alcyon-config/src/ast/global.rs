@@ -813,6 +813,10 @@ pub enum WarnStyle {
     Bare,
     /// As `Bare`, printed as a `[NOTICE]` (`could not resolve address 'x', disabling server.`).
     Notice,
+    /// `config : parsing [file:line] : 'text'.` -- the HTTP-rule warning frame: `HAProxy`
+    /// wraps the message in single quotes with a trailing period for `http-request`,
+    /// `http-response` and `http-after-response` rules (`http_rules.c`'s `warnif_cond_conflicts`).
+    SpacedQuote,
 }
 
 /// The QUIC transport driving frontend listeners (`tune.alcyon.quic-transport`, Q-2/Q-6).
