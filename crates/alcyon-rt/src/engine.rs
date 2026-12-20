@@ -6340,6 +6340,9 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 ssl_load_extra_files: None,
                 ssl_load_extra_del_ext: None,
                 http_hardening: 0,
+                ciphers: None,
+                ciphersuites: None,
+                prefer_client_ciphers: false,
             });
         }
     }
@@ -7740,6 +7743,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     ssl_load_extra_del_ext: None,
                     guid: None,
                     http_hardening: 0,
+                    ciphers: None,
+                    ciphersuites: None,
+                    prefer_client_ciphers: false,
                 }]
             } else {
                 listen.binds.clone()

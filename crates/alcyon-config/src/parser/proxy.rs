@@ -1374,6 +1374,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         ssl_load_extra_del_ext: None,
         guid: None,
         http_hardening: 0,
+        ciphers: None,
+        ciphersuites: None,
+        prefer_client_ciphers: false,
     };
     let mut guid_prefix: Option<String> = None;
     let prefix = format!("'bind {}' in section '{section}'", tokens[1].text);
@@ -1709,6 +1712,20 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                     ConfigError::new(a.line, a.col, format!("{prefix} : 'http-hardening' : {e}"))
                 })?;
                 bind.http_hardening = mask;
+                i += 1;
+            }
+            "ciphers" => {
+                let a = arg(i, "expects a cipher list as argument")?;
+                bind.ciphers = Some(a.text.clone());
+                i += 1;
+            }
+            "ciphersuites" => {
+                let a = arg(i, "expects a cipher suite list as argument")?;
+                bind.ciphersuites = Some(a.text.clone());
+                i += 1;
+            }
+            "prefer-client-ciphers" => {
+                bind.prefer_client_ciphers = true;
                 i += 1;
             }
             _ => return Err(super::bind_keywords::unimplemented_bind_keyword(tokens, i, section)),

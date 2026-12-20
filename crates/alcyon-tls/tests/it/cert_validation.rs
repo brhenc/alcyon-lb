@@ -41,6 +41,9 @@ fn bind(crt: Vec<String>) -> BindConfig {
         ssl_load_extra_del_ext: None,
         guid: None,
         http_hardening: 0,
+        ciphers: None,
+        ciphersuites: None,
+        prefer_client_ciphers: false,
     }
 }
 

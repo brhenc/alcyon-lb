@@ -324,6 +324,14 @@ pub(crate) struct BindPlan {
     pub(crate) session_cache_size: usize,
     /// `tune.ssl.lifetime`: how long a session (or ticket) can be resumed, in seconds.
     pub(crate) session_lifetime: u32,
+    /// `ciphers`: restrict the TLS 1.2 suites the bind offers, in the given order. `None`
+    /// means the provider's default list.
+    pub(crate) ciphers: Option<String>,
+    /// `ciphersuites`: restrict the TLS 1.3 suites the bind offers, in the given order.
+    /// `None` means the provider's default list.
+    pub(crate) ciphersuites: Option<String>,
+    /// `prefer-client-ciphers`: the server picks the suite by the client's order.
+    pub(crate) prefer_client_ciphers: bool,
 }
 
 impl BindPlan {
@@ -346,6 +354,9 @@ impl BindPlan {
             maxrecord: 0,
             session_cache_size: SESSION_CACHE_SIZE,
             session_lifetime: SESSION_LIFETIME,
+            ciphers: None,
+            ciphersuites: None,
+            prefer_client_ciphers: false,
         }
     }
 
@@ -431,6 +442,9 @@ impl BindPlan {
             maxrecord: bind.ssl_maxrecord,
             session_cache_size,
             session_lifetime,
+            ciphers: bind.ciphers.clone(),
+            ciphersuites: bind.ciphersuites.clone(),
+            prefer_client_ciphers: bind.prefer_client_ciphers,
         })
     }
 

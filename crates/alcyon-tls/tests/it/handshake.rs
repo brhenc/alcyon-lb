@@ -94,6 +94,9 @@ fn test_sni_multi_cert_dispatch() {
         ssl_load_extra_del_ext: None,
         guid: None,
         http_hardening: 0,
+        ciphers: None,
+        ciphersuites: None,
+        prefer_client_ciphers: false,
     };
     let bind = alcyon_tls::tcp::from_bind_config(&bind).expect("bind");
 

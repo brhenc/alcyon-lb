@@ -1006,6 +1006,16 @@ implementation in a later T655 slice (S1). The oracle accepts all of them. Reg-t
 load: `ssl/ssl_ciphersuites.vtc`, `ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`,
 `quic/ssl_curves_selection.vtc`, `checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
 
+## `bind ... ssl`: `ciphers`, `ciphersuites` and `prefer-client-ciphers` (C0354)
+
+`ciphers` restricts the TLS 1.2 suites a bind offers (OpenSSL names, comma or colon separated,
+in the bind's order), `ciphersuites` the TLS 1.3 ones (IANA names, colon separated), and
+`prefer-client-ciphers` makes the server pick by the client's order; without it the server picks
+by its own order, as HAProxy does. The names are validated against the rustls provider at load:
+a name the provider lacks is refused naming the raw list (`unable to set SSL cipher list to '<raw>'`,
+`unable to set TLS 1.3 cipher suites to '<raw>'`), and a list with no name is refused the same way.
+The `add server` and `ssl-default-*-ciphers`/`-ciphersuites` refusals above are unchanged.
+
 ## An idle process: what still wakes it (T659)
 
 HAProxy 3.5-dev11 makes no context switch while idle (nbthread 1, 4 and 16, with a stats socket,
