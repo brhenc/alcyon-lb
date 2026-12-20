@@ -2782,6 +2782,7 @@ impl TcpSession {
         self.passes_ran_out
             || self.has_undispatched_h2_streams()
             || (self.srv_state == ScState::Error && (self.srv_xprt.handshake_failed() || self.socks4_failed()))
+            || self.h2_ctx.as_ref().is_some_and(|h| h.rst_yielded())
     }
 
     /// How many streams of an HTTP/2 connection are served at once (T280): as many as the
@@ -4364,6 +4365,13 @@ impl TcpSession {
             if let Some(h2) = self.h2_ctx.as_mut().filter(|h| h.head_waiting()) {
                 h2.retry_head();
                 changed |= !h2.head_waiting();
+            }
+            // The demux yielded on the RST budget (`tune.h2.fe.max-rst-at-once`): frames
+            // remain in `rx_buf` and nothing will wake the connection, so the demux is run
+            // again from here, in a run after the one it was refused in.
+            if let Some(h2) = self.h2_ctx.as_mut().filter(|h| h.rst_yielded()) {
+                h2.resume();
+                changed = true;
             }
             // Not while the demux is held (`H2MuxContext::wants_input`): what the client
             // sends then waits in the socket, as with `HAProxy` (T235).
