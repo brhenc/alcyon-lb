@@ -855,13 +855,8 @@ frontend fe
         err_cpu.message
     );
 
-    let unsupp_rst = "global\n\ttune.h2.fe.max-rst-at-once 20\n";
-    let err_rst = parse_config(unsupp_rst).unwrap_err();
-    assert!(
-        err_rst.message.contains("tune.h2.fe.max-rst-at-once"),
-        "expected max-rst-at-once refusal, got: {}",
-        err_rst.message
-    );
+    let rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").expect("max-rst-at-once parses");
+    assert_eq!(rst.global.as_ref().unwrap().h2_max_rst_at_once, Some(20));
 }
 
 #[test]
@@ -926,8 +921,8 @@ global
     let unsupp_cpu = parse_config("global\n\ttune.glitches.kill.cpu-usage 80\n").unwrap_err();
     assert!(unsupp_cpu.message.contains("tune.glitches.kill.cpu-usage"));
 
-    let unsupp_rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").unwrap_err();
-    assert!(unsupp_rst.message.contains("tune.h2.fe.max-rst-at-once"));
+    let rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").expect("max-rst-at-once parses");
+    assert_eq!(rst.global.as_ref().unwrap().h2_max_rst_at_once, Some(20));
 
     // `log-format` is implemented since T53, `log-format-sd` since T303.
     let sd = parse_config("frontend fe\n\tbind 127.0.0.1:80\n\tlog-format-sd %ci:%cp\n").expect("log-format-sd loads");

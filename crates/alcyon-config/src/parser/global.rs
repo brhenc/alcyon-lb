@@ -1515,12 +1515,15 @@ pub(crate) fn parse_global_directive(
                 "'tune.glitches.kill.cpu-usage' is not supported (no CPU measurement subsystem in tree)",
             ))
         }
+        // `h2_parse_max_frames_at_once` (mux_h2.c): one argument, `atoi`, stored in a `uint`.
+        // No argument reads as 0 (no limit); `-1` wraps to 4294967295 (no practical limit).
         "tune.h2.fe.max-rst-at-once" => {
-            Err(ConfigError::new(
-                kw.line,
-                kw.col,
-                "'tune.h2.fe.max-rst-at-once' is not supported (resets-burst deprioritization is not implemented)",
-            ))
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.h2.fe.max-rst-at-once' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let n = tokens.get(1).map_or(0, |t| c_atoi(&t.text));
+            global.h2_max_rst_at_once = Some(n as u32);
+            Ok(())
         }
         "thread-groups" => {
             if tokens.len() < 2 {

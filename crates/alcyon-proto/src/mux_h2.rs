@@ -599,6 +599,9 @@ pub struct H2FloodConfig {
     /// `tune.bufsize`. Default: 16384 (the protocol default; Alcyon does not change the
     /// announcement with `tune.bufsize`).
     pub max_frame_size: u32,
+    /// `tune.h2.fe.max-rst-at-once`: how many RST_STREAM frames the demux handles in one
+    /// pass before yielding (the bulk class). 0 is no limit (the default).
+    pub max_rst_at_once: u32,
 }
 
 impl Default for H2FloodConfig {
@@ -611,6 +614,7 @@ impl Default for H2FloodConfig {
             header_table_size: 4096,
             initial_window_size: 16384,
             max_frame_size: 16384,
+            max_rst_at_once: 0,
         }
     }
 }
@@ -694,6 +698,10 @@ pub struct H2MuxContext {
     /// after it is handled and the client is not read, until [`Self::retry_head`] writes it.
     /// The block is decoded once (the HPACK table has moved with it); its fields wait here.
     head_wait: Option<(u32, u8)>,
+    /// The demux yielded because the RST budget was spent (`tune.h2.fe.max-rst-at-once`):
+    /// frames remain in `rx_buf` and the connection must run again (Bulk class). Cleared by
+    /// the next `parse`.
+    pub rst_yielded: bool,
     /// Where a server connection's request heads are written (CP2, [`H2StreamCtx::rx_head`]):
     /// memory for a head of an estimated `need` bytes of HTX, `None` when there is none (the
     /// head is kept as its fields). The data path's pool (`Buf::take_rx_head`);
@@ -792,6 +800,7 @@ impl H2MuxContext {
             head_wait: None,
             take_rx_head: heap_rx_head,
             ws_key: heap_ws_key,
+            rst_yielded: false,
         }
     }
 
@@ -966,14 +975,26 @@ impl H2MuxContext {
     /// as HAProxy stops reading while its demux is blocked. The client is held by TCP.
     #[must_use]
     pub fn wants_input(&self) -> bool {
-        self.head_wait.is_none() && self.rx_buf.len() < FRAME_HEADER_LEN + DEFAULT_MAX_FRAME_SIZE as usize
+        self.head_wait.is_none() && !self.rst_yielded && self.rx_buf.len() < FRAME_HEADER_LEN + DEFAULT_MAX_FRAME_SIZE as usize
     }
 
     /// Demuxes what waits in `rx_buf` after what held it has drained.
     pub fn resume(&mut self) {
+        // A yield on the RST budget ends here: the parse below yields again if it must, and
+        // a connection that went away has nothing more to demux.
+        self.rst_yielded = false;
         if !self.rx_buf.is_empty() && self.conn_state != H2ConnState::GoAwaySent {
             let _ = MuxH2.parse(self, &[]).map_err(|_| self.ensure_goaway());
         }
+    }
+
+    /// Whether the demux yielded because the RST budget was spent (`tune.h2.fe.max-rst-at-once`):
+    /// frames remain in `rx_buf` and the connection must run again (Bulk class). Cleared by
+    /// the next `parse`.
+    #[must_use]
+    #[inline]
+    pub fn rst_yielded(&self) -> bool {
+        self.rst_yielded
     }
 
     /// Whether the demux waits for memory for a request head (T615, `H2_CF_DEM_SALLOC`): the
@@ -1375,6 +1396,7 @@ impl Mux for MuxH2 {
             // No frame is processed after a connection error: do not keep what follows.
             return Ok(input.len());
         }
+        ctx.rst_yielded = false;
 
         ctx.rx_buf.extend_from_slice(input);
         let mut consumed = 0;
@@ -1429,6 +1451,10 @@ impl Mux for MuxH2 {
         }
 
         // Step 2: Demultiplex incoming frames
+        // `tune.h2.fe.max-rst-at-once`: how many RST_STREAM frames one pass handles before
+        // yielding (the bulk class). 0 is no limit (`h2_process_demux`, mux_h2.c).
+        let mut rst_budget = ctx.flood_config.max_rst_at_once;
+        let mut last_was_rst = false;
         while ctx.rx_buf.len() >= consumed + FRAME_HEADER_LEN {
             // Closed, or waiting for a head's memory (T615): nothing more is demuxed.
             if ctx.conn_state == H2ConnState::GoAwaySent || ctx.head_wait.is_some() {
@@ -1475,6 +1501,7 @@ impl Mux for MuxH2 {
                 }
                 consumed += total_frame_len;
                 ctx.rx_frame_len = header.length;
+                last_was_rst = false;
                 let r = Self::handle_headers(ctx, header.flags, header.stream_id, &block);
                 ctx.block_scratch = block;
                 r?;
@@ -1496,7 +1523,18 @@ impl Mux for MuxH2 {
 
             consumed += total_frame_len;
             ctx.rx_frame_len = header.length;
+            last_was_rst = matches!(frame, Frame::RstStream { .. });
             Self::handle_frame(ctx, frame)?;
+            // `h2_process_demux`: the budget is spent after an RST_STREAM is fully handled,
+            // and only when more data remains; the tasklet is woken into the bulk class and
+            // the loop breaks.
+            if last_was_rst && rst_budget > 0 && ctx.rx_buf.len() > consumed {
+                rst_budget -= 1;
+                if rst_budget == 0 {
+                    ctx.rst_yielded = true;
+                    break;
+                }
+            }
         }
 
         // Compact consumed bytes from rx_buf
@@ -3485,6 +3523,89 @@ mod tests {
         assert_eq!(format!("{st:?}"), format!("{:?}", H2StreamCtx::new(0, 0, 0)));
         assert_eq!(Poolable::footprint(&st), std::mem::size_of::<H2StreamCtx>() + cap * std::mem::size_of::<HtxBlock>());
         assert_eq!(alcyon_alloc::PoolDyn::head(&H2S).size, std::mem::size_of::<H2StreamCtx>(), "show pools gives the context's size");
+    }
+
+    /// `tune.h2.fe.max-rst-at-once` (`h2_process_demux`, mux_h2.c): the demux handles at most
+    /// N RST_STREAM frames per pass and yields, with the rest left in `rx_buf`; each resume
+    /// handles at most N more, and the final HEADERS is processed in the end.
+    #[test]
+    fn the_demux_yields_after_the_rst_budget() {
+        let mux = MuxH2;
+        let mut ctx = mux.init(ConnId(1), true).expect("init");
+        ctx.flood_config.max_rst_at_once = 2;
+
+        // Handshake, as the other tests.
+        let mut handshake = Vec::new();
+        handshake.extend_from_slice(H2_CONN_PREFACE);
+        handshake.extend_from_slice(&Frame::Settings { flags: 0, settings: vec![] }.encode());
+        mux.parse(&mut ctx, &handshake).expect("handshake");
+
+        // Five RST_STREAMs (streams 1, 3, 5, 7, 9) and a HEADERS with END_HEADERS|END_STREAM
+        // on stream 11.
+        let mut input = Vec::new();
+        for i in 0..5u32 {
+            input.extend_from_slice(&Frame::RstStream {
+                stream_id: 1 + 2 * i,
+                error_code: H2Error::Cancel,
+            }
+            .encode());
+        }
+        let block = [0x82u8, 0x86, 0x84, 0x41, 0x01, 0x61];
+        input.extend_from_slice(&Frame::Headers {
+            flags: frame_flags::END_HEADERS | frame_flags::END_STREAM,
+            stream_id: 11,
+            header_block: block.to_vec(),
+        }
+        .encode());
+
+        // The first pass stops with frames left and at most two RST_STREAMs handled.
+        let before = ctx.reset_count;
+        mux.parse(&mut ctx, &input).expect("first pass");
+        assert!(!ctx.rx_buf.is_empty(), "the demux yielded with frames left");
+        assert!(ctx.rst_yielded, "the demux yielded");
+        assert_eq!(ctx.reset_count - before, 2, "at most two RST_STREAMs in the first pass");
+
+        // Each resume handles at most two RST_STREAMs, and the HEADERS is processed in the end.
+        let mut total = ctx.reset_count - before;
+        let mut guard = 0;
+        loop {
+            let before = ctx.reset_count;
+            ctx.resume();
+            let n = ctx.reset_count - before;
+            total += n;
+            assert!(n <= 2, "a resume handled {n} RST_STREAMs");
+            guard += 1;
+            if ctx.rx_buf.is_empty() {
+                break;
+            }
+            assert!(guard < 10, "the demux never drains");
+        }
+        assert_eq!(total, 5, "all five RST_STREAMs handled");
+        assert!(ctx.streams.contains_key(&11), "the HEADERS was processed");
+        assert!(!ctx.rst_yielded, "nothing left, no yield");
+    }
+
+    /// A demux that yielded on the RST budget and then went away (a connection error queued
+    /// GOAWAY) has nothing more to demux: the yield is over, or the session is asked to run
+    /// again, pass after pass, for frames nothing will read.
+    #[test]
+    fn a_yield_ends_when_the_connection_goes_away() {
+        let mux = MuxH2;
+        let mut ctx = mux.init(ConnId(1), true).expect("init");
+        ctx.flood_config.max_rst_at_once = 1;
+        let mut input = Vec::new();
+        input.extend_from_slice(H2_CONN_PREFACE);
+        input.extend_from_slice(&Frame::Settings { flags: 0, settings: vec![] }.encode());
+        mux.parse(&mut ctx, &input).expect("handshake");
+        let mut input = Vec::new();
+        for i in 0..3u32 {
+            input.extend_from_slice(&Frame::RstStream { stream_id: 1 + 2 * i, error_code: H2Error::Cancel }.encode());
+        }
+        mux.parse(&mut ctx, &input).expect("first pass");
+        assert!(ctx.rst_yielded(), "the demux yielded");
+        ctx.ensure_goaway();
+        ctx.resume();
+        assert!(!ctx.rst_yielded(), "still yielded after GOAWAY: the session would run again forever");
     }
 
     /// The stream map answers as the `BTreeMap` it replaced (T437): an insert over a stream

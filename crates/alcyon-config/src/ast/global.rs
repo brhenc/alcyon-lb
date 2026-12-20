@@ -599,6 +599,9 @@ pub struct GlobalSection {
     pub h2_max_total_streams: Option<usize>,
     /// Glitches threshold before graceful GOAWAY and hard close (`tune.h2.fe.glitches-threshold`). Default: 0 (disabled).
     pub h2_glitches_threshold: Option<usize>,
+    /// `tune.h2.fe.max-rst-at-once`: the number of RST_STREAM frames the demux handles in one
+    /// pass before yielding (`atoi`, stored as `u32`; 0 is no limit). Default: 0 (no limit).
+    pub h2_max_rst_at_once: Option<u32>,
     /// `tune.h2.header-table-size`: the HPACK dynamic table size (4096..=65536). Default: 4096.
     pub h2_header_table_size: Option<u32>,
     /// `tune.h2.initial-window-size`: the common initial window size (default: 16384).
@@ -958,6 +961,7 @@ impl Default for GlobalSection {
             h2_fe_rxbuf: Default::default(),
             h2_max_total_streams: Default::default(),
             h2_glitches_threshold: Default::default(),
+            h2_max_rst_at_once: Default::default(),
             h2_header_table_size: Default::default(),
             h2_initial_window_size: Default::default(),
             h2_fe_initial_window_size: Default::default(),
