@@ -1175,7 +1175,10 @@ pub struct CtxConvDesc {
 /// missing. They are not registered, and the configuration is refused where they appear
 /// (`alcyon-rt`'s load-time checks), rather than evaluated to a constant: each of these used
 /// to load and return 0 or 1, which an ACL then compared as if it were the state.
-pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[];
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
+    ("ssl_fc_client_random", "rustls 0.24.0-dev.3 exposes neither the ClientHello random nor the ServerHello random to the application (`rustls::Connection` has no accessor for either; the client random lives in `ClientHelloInput` and the server random in `server/hs.rs`, neither of which is copied into `ConnectionOutputs`)"),
+    ("ssl_fc_server_random", "rustls 0.24.0-dev.3 exposes neither the ClientHello random nor the ServerHello random to the application (`rustls::Connection` has no accessor for either; the client random lives in `ClientHelloInput` and the server random in `server/hs.rs`, neither of which is copied into `ConnectionOutputs`)"),
+];
 
 /// Why `name` -- a fetch or a converter -- is in [`NOT_IMPLEMENTED`].
 #[must_use]
