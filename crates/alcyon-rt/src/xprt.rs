@@ -1265,7 +1265,7 @@ pub fn connect_tls(
     config: std::sync::Arc<rustls24::ClientConfig>,
     server_name: rustls24::pki_types::ServerName<'static>,
 ) -> ServerXprt {
-    connect_tls_on(fd, config, server_name, alcyon_tls::provider::active())
+    connect_tls_on(fd, config, server_name, alcyon_tls::provider::active(), 0)
 }
 
 /// [`connect_tls`] for a `config` built on `provider`, which its handshake is counted under.
@@ -1276,6 +1276,7 @@ pub fn connect_tls_on(
     config: std::sync::Arc<rustls24::ClientConfig>,
     server_name: rustls24::pki_types::ServerName<'static>,
     provider: alcyon_tls::TlsCryptoProvider,
+    maxrecord: u32,
 ) -> ServerXprt {
     let _ = fd.as_raw_fd();
     let sni_str = match &server_name {
@@ -1283,6 +1284,7 @@ pub fn connect_tls_on(
         _ => None,
     };
     let mut tls = TlsConn::new(TlsCtx::connect(&config, server_name, sni_str), provider);
+    tls.ctx.set_maxrecord(maxrecord);
     tls.failed = tls.ctx.session.is_none();
     ServerXprt::Tls(Box::new(tls))
 }

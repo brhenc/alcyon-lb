@@ -260,6 +260,10 @@ pub struct TlsCtx {
     tls12: bool,
     /// The server accepted the `ClientHello` (the session no longer waits for it).
     hello_seen: bool,
+    /// The plaintext-record limit of this connection (`tune.ssl.maxrecord` /
+    /// `tune.ssl.hard-maxrecord`): every record this connection sends carries at most this
+    /// many plaintext bytes. 0 means no limit.
+    maxrecord: u32,
 }
 
 impl Drop for TlsCtx {
@@ -295,13 +299,17 @@ impl TlsCtx {
             hello_tap: None,
             tls12: false,
             hello_seen: false,
+            maxrecord: 0,
         }
     }
 
     /// A server session, waiting for its `ClientHello`.
     #[must_use]
     pub fn accept(bind: Arc<BindTls>) -> Self {
-        Self::new(true, Some(Session::Hello(ServerHandshake::start(), bind)), None)
+        let maxrecord = bind.maxrecord;
+        let mut ctx = Self::new(true, Some(Session::Hello(ServerHandshake::start(), bind)), None);
+        ctx.maxrecord = maxrecord;
+        ctx
     }
 
     /// A client session to `name`, its `ClientHello` queued. A session rustls refuses to make
@@ -314,6 +322,12 @@ impl TlsCtx {
         // The key share was just generated (T462).
         alcyon_alloc::scrub_stack();
         ctx
+    }
+
+    /// Sets the plaintext-record limit of this connection (0 = no limit). Called once, when
+    /// the connection is built, before any write.
+    pub fn set_maxrecord(&mut self, n: u32) {
+        self.maxrecord = n;
     }
 
     /// The client's first flight. Not inlined, so that its frames are below the scrub.
@@ -691,6 +705,8 @@ impl TlsCtx {
     /// # Errors
     /// The send side is closed or broken.
     pub fn write_plain(&mut self, src: &[u8]) -> Result<usize, Error> {
+        let limit = self.maxrecord;
+        let src = if limit > 0 && src.len() > limit as usize { &src[..limit as usize] } else { src };
         if self.tx_sent > 0 {
             // Room at the front: what is on the wire already need not be kept.
             self.tx_hw = self.tx_hw.max(self.tx.len());
