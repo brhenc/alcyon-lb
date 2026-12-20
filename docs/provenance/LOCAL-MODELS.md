@@ -52,7 +52,7 @@ How the code came in:
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
 | Ternary-Bonsai-2.5-27B | 89 |
-| Inkling-2-Mini-Prime v1.1 | 88 |
+| Inkling-2-Mini-Prime v1.1 | 89 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
@@ -465,6 +465,7 @@ How the code came in:
 | 2026-12-19 | C0372-SETSRVHEALTHSTOP | Inkling-2-Mini-Prime v1.1 | `debd9f421c` | not recorded | unmodified model output |
 | 2026-12-20 | C0196-FLAKYSMAXBECONN | Inkling-2-Mini-Prime v1.1 | `ac1c0d6b19` | not recorded | unmodified model output |
 | 2026-12-20 | C0217-SSLCAFILE | Ternary-Bonsai-2.5-27B | `7f5c298854` | not recorded | unmodified model output |
+| 2026-12-20 | C0276-TCPSETNICE | Inkling-2-Mini-Prime v1.1 | `969df1ecc1` | not recorded | unmodified model output |
 | 2026-12-20 | C0279-BINDNICE | Inkling-2-Mini-Prime v1.1 | `6898c84000` | not recorded | unmodified model output |
 | 2026-12-20 | C0297-SSLSDN | Inkling-2-Mini UD-Q4_K_M | `618b5ce342` | not recorded | unmodified model output |
 | 2026-12-20 | C0299-SSLFCCURVEKEY | Inkling-2-Mini UD-Q4_K_M | `06e2bc54ec` | not recorded | unmodified model output |
