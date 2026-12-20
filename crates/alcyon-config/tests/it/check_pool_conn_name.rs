@@ -29,7 +29,8 @@ fn check_pool_conn_name_on_a_server_is_refused_naming_c0254() {
     let err = server_line("check check-pool-conn-name p1").expect_err("must refuse");
     let msg = err.to_string();
     assert!(msg.contains("check-pool-conn-name"), "got: {msg}");
-    assert!(msg.contains("C0254"), "must name C0254 as the missing piece, got: {msg}");
+    assert!(msg.contains("health checks reusing idle pooled connections are not implemented"), "must name the missing piece, got: {msg}");
+    assert!(!msg.contains("C0254"), "an internal case id means nothing to an operator, got: {msg}");
 }
 
 /// N2: on a `default-server` line the same refusal applies (the keyword is `def`).
@@ -38,7 +39,8 @@ fn check_pool_conn_name_on_default_server_is_refused_naming_c0254() {
     let err = default_server_line("check check-pool-conn-name p1").expect_err("must refuse");
     let msg = err.to_string();
     assert!(msg.contains("check-pool-conn-name"), "got: {msg}");
-    assert!(msg.contains("C0254"), "must name C0254 as the missing piece, got: {msg}");
+    assert!(msg.contains("health checks reusing idle pooled connections are not implemented"), "must name the missing piece, got: {msg}");
+    assert!(!msg.contains("C0254"), "an internal case id means nothing to an operator, got: {msg}");
 }
 
 /// N3: with no argument the keyword is refused (already true; regression guard).
