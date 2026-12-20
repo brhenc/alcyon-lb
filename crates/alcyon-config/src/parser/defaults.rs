@@ -19,6 +19,14 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "default_backend" => parse_default_backend(&mut defaults.default_backend, tokens, kw),
+        "disabled" => {
+            defaults.disabled = true;
+            Ok(())
+        }
+        "enabled" => {
+            defaults.disabled = false;
+            Ok(())
+        }
         "timeout" => parse_timeout_directive(&mut defaults.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => {
             let mut r = defaults.retries.unwrap_or(0);

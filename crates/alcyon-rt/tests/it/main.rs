@@ -502,6 +502,7 @@ mod protobuf_ungrpc;
 mod ungrpc_compressed;
 mod protocol_checks;
 mod proto_major;
+mod proxy_enabled;
 mod proxy_header_log;
 mod proxy_ids;
 mod proxy_line_reuse;
