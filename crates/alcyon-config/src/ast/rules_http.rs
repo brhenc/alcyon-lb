@@ -295,6 +295,7 @@ pub enum HttpReqAction {
         time_ms: Option<u32>,
         at_least: u32,
         no_fail: bool,
+        large_buffer: bool,
     },
     /// `pause <time|expr>`: the rules after this one wait `time_ms` (or, with `expr`, the
     /// milliseconds it gives; none when it has no value or is not above 0).
@@ -384,7 +385,7 @@ pub enum HttpResAction {
     /// `http-response wait-for-body time <t> [at-least <bytes>]`: the rules after this one
     /// run once the response body is complete, or `at_least` bytes of it are here, or the
     /// buffer is full; after `time_ms` the client gets a 504.
-    WaitForBody { time_ms: u32, at_least: u32, no_fail: bool },
+    WaitForBody { time_ms: u32, at_least: u32, no_fail: bool, large_buffer: bool },
     /// `pause <time|expr>`, as for `http-request`.
     Pause { time_ms: u32, expr: Option<String> },
     /// `http-response redirect location <fmt> [code <c>] [set-cookie <c>|clear-cookie <n>]

@@ -4015,7 +4015,7 @@ fn with_buffered_request(rules: &mut Vec<alcyon_config::Located<alcyon_config::H
         // Synthetic rule for `option http-buffer-request`: identified by `time_ms: None`
         // (an explicit `http-request wait-for-body` always has `time_ms: Some(_)`), so its
         // `line` is never reported as `last_rule_line` or `waiting_entity`.
-        let action = alcyon_config::HttpReqAction::WaitForBody { time_ms: None, at_least: 0, no_fail: false };
+        let action = alcyon_config::HttpReqAction::WaitForBody { time_ms: None, at_least: 0, no_fail: false, large_buffer: false };
         rules.insert(0, alcyon_config::Located::new(std::num::NonZeroU32::MIN, alcyon_config::HttpReqRule { action, cond: None }));
     }
 }
@@ -17197,7 +17197,12 @@ impl EngineDispatcher<'_> {
         // `HAProxy` leaves the rules when the body fills its buffer (`tune.maxrewrite`, which
         // it caps at half the buffer, `src/haproxy.c`); a buffer the body filled grows for it.
         let body_in_buf = entry.sess.rep.readable().len().saturating_sub(total_hdr_len);
-        let reserve = entry.sess.maxrewrite.min(entry.sess.bufsize / 2);
+        // A large buffer holds a larger body, so the reserve is capped at half of it.
+        let buf_size = match entry.sess.rep.class() {
+            crate::buf::BufClass::Large => crate::buf::get_bufsize_large().unwrap_or(entry.sess.bufsize),
+            _ => entry.sess.bufsize,
+        };
+        let reserve = entry.sess.maxrewrite.min(buf_size / 2);
         let room = entry.sess.rep.len() + 8 * total_hdr_len + 64 + reserve;
         if entry.sess.rep.capacity() < room && !entry.sess.rep.grow_capacity(room) {
             // No memory for it: this stream fails (S5).
@@ -17260,10 +17265,26 @@ impl EngineDispatcher<'_> {
         // as `res.body`, as `HAProxy` gives them: the rules after a `wait-for-body` the whole
         // of it (or what the wait settled for).
         let order: &[usize] = if fe_idx == be_idx { &[be_idx] } else { &[be_idx, fe_idx] };
-        let has_wait = order.iter().any(|&px| {
-            proxies[px].http_res_rules.iter().any(|r| matches!(r.action, alcyon_config::HttpResAction::WaitForBody { .. }))
-        });
-        let limit = entry.sess.bufsize.saturating_sub(entry.sess.maxrewrite);
+        let mut has_wait = false;
+        let mut has_large = false;
+        for &px in order {
+            for r in &proxies[px].http_res_rules {
+                if let alcyon_config::HttpResAction::WaitForBody { large_buffer, .. } = r.action {
+                    has_wait = true;
+                    has_large |= large_buffer;
+                }
+            }
+        }
+        // `http-response wait-for-body use-large-buffer`: a full buffer is moved to the large
+        // buffer (`htx_move_to_large_buffer`), so a body bigger than the standard one can be
+        // waited for. Only when the standard limit is reached, and only when the flag is set.
+        if has_large && entry.sess.rep.len() >= entry.sess.bufsize.saturating_sub(entry.sess.maxrewrite) {
+            entry.sess.rep.promote_to_large();
+        }
+        let limit = match entry.sess.rep.class() {
+            crate::buf::BufClass::Large => crate::buf::get_bufsize_large().unwrap_or(entry.sess.bufsize).saturating_sub(entry.sess.maxrewrite),
+            _ => entry.sess.bufsize.saturating_sub(entry.sess.maxrewrite),
+        };
         let mut res_body = Vec::new();
         let body_progress = if has_wait {
             let data = entry.sess.rep.readable();
@@ -19462,8 +19483,8 @@ impl EngineDispatcher<'_> {
                             t.body_wait = None;
                         }
                     }
-                    alcyon_config::HttpReqAction::WaitForBody { time_ms, at_least, no_fail } => {
-                        match wait_for_request_body(sess, &proxies[pages_idx], be_stage, rule_idx, *time_ms, *at_least, now) {
+                    alcyon_config::HttpReqAction::WaitForBody { time_ms, at_least, no_fail, large_buffer } => {
+                        match wait_for_request_body(sess, &proxies[pages_idx], be_stage, rule_idx, *time_ms, *at_least, *large_buffer, now) {
                             BodyWait::Ready => {}
                             BodyWait::Pending => return Ok(RuleFlow::Suspend),
                             BodyWait::TimedOut => {
@@ -19647,7 +19668,7 @@ impl EngineDispatcher<'_> {
                 // until its body is, then back past the rules that already ran.
                 if entry.sess.req_method.as_deref() == Some("POST") && Self::stats_admin_allowed(&entry.sess, proxies, proxy_idx) {
                     let at = proxies[proxy_idx].http_req_rules.len();
-                    match wait_for_request_body(&mut entry.sess, &proxies[proxy_idx], false, at, None, 0, now) {
+                    match wait_for_request_body(&mut entry.sess, &proxies[proxy_idx], false, at, None, 0, false, now) {
                         BodyWait::Ready => {}
                         BodyWait::Pending => return None,
                         // The applet is the one that answers (measured: `LR`) a body that does
@@ -22088,8 +22109,15 @@ fn wait_for_request_body(
     rule: usize,
     time_ms: Option<u32>,
     at_least: u32,
+    large_buffer: bool,
     now: Tick,
 ) -> BodyWait {
+    // `http-request wait-for-body use-large-buffer`: a full buffer is moved to the large
+    // buffer (`htx_move_to_large_buffer`), so a body bigger than the standard one can be
+    // waited for. Only when the standard limit is reached, and only when the flag is set.
+    if large_buffer && sess.req.len() >= sess.bufsize.saturating_sub(sess.maxrewrite) {
+        sess.req.promote_to_large();
+    }
     // The request is in `Head` until its rules are done, which is where this runs.
     let framing = sess.strm.txn.as_ref().map_or(crate::txn::Framing::None, |t| {
         if let MsgState::Head { body, .. } = t.req { body } else { crate::txn::Framing::None }
@@ -22119,7 +22147,10 @@ fn wait_for_request_body(
     let head = req_head_len(sess);
     // A `Content-Length` body is read where it is: its length so far, no copy (the pass runs
     // again at every read while it is incomplete). Other framings are un-framed into `body`.
-    let limit = sess.bufsize.saturating_sub(sess.maxrewrite);
+    let limit = match sess.req.class() {
+        crate::buf::BufClass::Large => crate::buf::get_bufsize_large().unwrap_or(sess.bufsize).saturating_sub(sess.maxrewrite),
+        _ => sess.bufsize.saturating_sub(sess.maxrewrite),
+    };
     let mut body = Vec::new();
     let mut in_place = None;
     let progress = if let crate::txn::Framing::Length(n) = framing {
@@ -23022,7 +23053,7 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::SilentDrop => return ResRule::SilentDrop(0),
             alcyon_config::HttpResAction::SilentDropTtl(ttl) => return ResRule::SilentDrop(*ttl),
             alcyon_config::HttpResAction::Capture { id, .. } => return ResRule::Capture(rc.expr.as_ref(), *id),
-            alcyon_config::HttpResAction::WaitForBody { time_ms, at_least, no_fail } => return ResRule::Wait(*time_ms, *at_least, *no_fail),
+            alcyon_config::HttpResAction::WaitForBody { time_ms, at_least, no_fail, .. } => return ResRule::Wait(*time_ms, *at_least, *no_fail),
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),

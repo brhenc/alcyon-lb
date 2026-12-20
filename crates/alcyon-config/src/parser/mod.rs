@@ -2566,6 +2566,54 @@ pub(crate) fn validate_config(
             ));
         }
     }
+    // `http-request/response wait-for-body ... use-large-buffer` (`src/http_act.c`): the
+    // large buffer is only usable when `tune.bufsize.large` is set.
+    let bufsize_large_set = global.and_then(|g| g.bufsize_large).is_some();
+    if !bufsize_large_set {
+        let mut large_alerts = Vec::new();
+        let mut check_rules = |rules: &[Located<crate::ast::HttpReqRule>], alerts: &mut Vec<(usize, String)>| {
+            for rule in rules {
+                if let crate::ast::HttpReqAction::WaitForBody { large_buffer, .. } = &rule.rule.action {
+                    if *large_buffer {
+                        alerts.push((rule.line.get() as usize, "unable to use large buffers at {at}, 'tune.bufsize.large' global parameter must be set".to_string()));
+                    }
+                }
+            }
+        };
+        for f in frontends {
+            check_rules(&f.http_req_rules, &mut large_alerts);
+            for rule in &f.http_res_rules {
+                if let crate::ast::HttpResAction::WaitForBody { large_buffer, .. } = &rule.rule.action {
+                    if *large_buffer {
+                        large_alerts.push((rule.line.get() as usize, "unable to use large buffers at {at}, 'tune.bufsize.large' global parameter must be set".to_string()));
+                    }
+                }
+            }
+        }
+        for b in backends {
+            check_rules(&b.http_req_rules, &mut large_alerts);
+            for rule in &b.http_res_rules {
+                if let crate::ast::HttpResAction::WaitForBody { large_buffer, .. } = &rule.rule.action {
+                    if *large_buffer {
+                        large_alerts.push((rule.line.get() as usize, "unable to use large buffers at {at}, 'tune.bufsize.large' global parameter must be set".to_string()));
+                    }
+                }
+            }
+        }
+        for l in listens {
+            check_rules(&l.http_req_rules, &mut large_alerts);
+            for rule in &l.http_res_rules {
+                if let crate::ast::HttpResAction::WaitForBody { large_buffer, .. } = &rule.rule.action {
+                    if *large_buffer {
+                        large_alerts.push((rule.line.get() as usize, "unable to use large buffers at {at}, 'tune.bufsize.large' global parameter must be set".to_string()));
+                    }
+                }
+            }
+        }
+        if !large_alerts.is_empty() {
+            return Err(ConfigError::alerts(large_alerts));
+        }
+    }
     // `quic` is a mux for HTTP: `src/cfgparse-listen.c` refuses it on a TCP-mode frontend.
     let mut quic_alerts = Vec::new();
     for f in frontends.iter().filter(|f| f.mode != Mode::Http) {

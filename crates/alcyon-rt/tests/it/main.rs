@@ -700,6 +700,7 @@ mod userlist_hashes;
 mod var_size_cap;
 mod version_fetches;
 mod wait_for_body;
+mod wait_body_large;
 mod wait_for_body_no_fail;
 mod watchdog;
 mod webstats_scope;
