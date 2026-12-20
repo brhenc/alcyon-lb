@@ -96,22 +96,48 @@ impl WaitState {
     }
 }
 
-/// A waiter: the stream's task and its session slot (the slot is checked against the task when
-/// it is woken, so a slot reused by another stream is not woken by mistake).
+/// A waiter: the stream's task and its queue key ([`key`]; the entry is checked against the task
+/// when it is woken, so a slot reused by another stream is not woken by mistake).
 type Waiter = (TaskRef, u32);
 
 /// No slot.
 const NIL: u32 = u32::MAX;
 
-/// The four FIFO queues as lists threaded through arrays indexed by session slot (S6b §3): a
-/// stream is in one queue at most, so the arrays sized for the thread's sessions at start
-/// ([`presize`]) hold every waiter there can be, and queueing allocates nothing. A slot past
-/// them (the session arena grew past its presize) grows them, fallibly.
-struct Queues {
-    next: Vec<u32>,
-    prev: Vec<u32>,
+/// The tag of an h2/h3 stream's queue key: its index in the stream arena with this bit set
+/// (E3-5: a session's and a stream's arena index may be equal; their keys are not).
+const STREAM: u32 = 1 << 31;
+
+/// The queue key of the stream in slot `idx` of the session arena (`mux` false) or of the
+/// stream arena (`mux` true). Dense in each arena, so the queues need room for the streams
+/// there are, not for every task (the task arena holds health checks and listeners too: T673).
+#[must_use]
+#[inline]
+pub const fn key(mux: bool, idx: u32) -> u32 {
+    if mux { idx | STREAM } else { idx }
+}
+
+/// A waiter's place: its neighbours in its queue, and its task.
+#[derive(Clone, Copy)]
+struct Slot {
+    next: u32,
+    prev: u32,
     /// The waiting stream's task; [`NIL`]: the slot is in no queue.
-    task: Vec<u32>,
+    task: u32,
+}
+
+const FREE: Slot = Slot { next: NIL, prev: NIL, task: NIL };
+
+/// The four FIFO queues as lists threaded through two arrays, a session's slots and an h2/h3
+/// stream's, indexed by the waiter's arena index ([`key`]; S6b §3): a stream is in one queue at
+/// most, so the session array sized for the thread's sessions at start ([`presize`]) holds every
+/// session waiter there can be, and queueing one allocates nothing. A slot past an array's room
+/// (its arena grew past its reservation; the stream arena starts empty) grows it, fallibly, in
+/// one allocation.
+struct Queues {
+    /// Indexed by a session's arena index.
+    slots: Vec<Slot>,
+    /// Indexed by an h2/h3 stream's arena index (its key without [`STREAM`]).
+    streams: Vec<Slot>,
     head: [u32; 4],
     tail: [u32; 4],
     len: [usize; 4],
@@ -119,42 +145,59 @@ struct Queues {
 
 impl Queues {
     const fn new() -> Self {
-        Queues { next: Vec::new(), prev: Vec::new(), task: Vec::new(), head: [NIL; 4], tail: [NIL; 4], len: [0; 4] }
+        Queues { slots: Vec::new(), streams: Vec::new(), head: [NIL; 4], tail: [NIL; 4], len: [0; 4] }
     }
 
-    /// Slots `0..n`, filled in within the room [`presize`] reserved (no allocation), past it
-    /// grown; false when memory is short.
-    fn grow(&mut self, n: usize) -> bool {
-        let more = n.saturating_sub(self.task.len());
-        if more == 0 {
+    /// The array `key` indexes, and its index there.
+    fn array(&mut self, key: u32) -> (&mut Vec<Slot>, usize) {
+        if key & STREAM == 0 {
+            (&mut self.slots, key as usize)
+        } else {
+            (&mut self.streams, (key & !STREAM) as usize)
+        }
+    }
+
+    fn get(&self, key: u32) -> Option<&Slot> {
+        if key & STREAM == 0 { self.slots.get(key as usize) } else { self.streams.get((key & !STREAM) as usize) }
+    }
+
+    /// The slot of `key`, which exists ([`Queues::grow`]).
+    fn at(&mut self, key: u32) -> &mut Slot {
+        let (a, i) = self.array(key);
+        &mut a[i]
+    }
+
+    /// The slot of `key` and those before it in its array, filled in within the room
+    /// [`presize`] reserved (no allocation), past it grown by doubling at least, as the arena
+    /// whose indices they are (T673: once per doubling of a burst, not once per new index);
+    /// false when memory is short.
+    fn grow(&mut self, key: u32) -> bool {
+        let (a, i) = self.array(key);
+        let (n, len) = (i + 1, a.len());
+        if n <= len {
             return true;
         }
-        if self.next.try_reserve_exact(more).is_err() || self.prev.try_reserve_exact(more).is_err() || self.task.try_reserve_exact(more).is_err() {
+        if n > a.capacity() && a.try_reserve_exact(n.max(a.capacity().saturating_mul(2)) - len).is_err() {
             return false;
         }
-        self.next.resize(n, NIL);
-        self.prev.resize(n, NIL);
-        self.task.resize(n, NIL);
+        a.resize(n, FREE);
         true
     }
 
     fn push(&mut self, q: usize, slot: u32, task: TaskRef, front: bool) {
-        let i = slot as usize;
-        self.task[i] = task.0;
+        let (head, tail) = (self.head[q], self.tail[q]);
         if front {
-            self.prev[i] = NIL;
-            self.next[i] = self.head[q];
-            match self.head[q] {
+            *self.at(slot) = Slot { next: head, prev: NIL, task: task.0 };
+            match head {
                 NIL => self.tail[q] = slot,
-                h => self.prev[h as usize] = slot,
+                h => self.at(h).prev = slot,
             }
             self.head[q] = slot;
         } else {
-            self.next[i] = NIL;
-            self.prev[i] = self.tail[q];
-            match self.tail[q] {
+            *self.at(slot) = Slot { next: NIL, prev: tail, task: task.0 };
+            match tail {
                 NIL => self.head[q] = slot,
-                t => self.next[t as usize] = slot,
+                t => self.at(t).next = slot,
             }
             self.tail[q] = slot;
         }
@@ -163,28 +206,27 @@ impl Queues {
 
     /// Takes `slot` out of queue `q`, which holds it.
     fn unlink(&mut self, q: usize, slot: u32) {
-        let i = slot as usize;
-        let (p, n) = (self.prev[i], self.next[i]);
+        let Slot { prev: p, next: n, .. } = *self.at(slot);
         match p {
             NIL => self.head[q] = n,
-            p => self.next[p as usize] = n,
+            p => self.at(p).next = n,
         }
         match n {
             NIL => self.tail[q] = p,
-            n => self.prev[n as usize] = p,
+            n => self.at(n).prev = p,
         }
-        self.task[i] = NIL;
+        *self.at(slot) = FREE;
         self.len[q] -= 1;
     }
 
     /// The queue holding `slot`, if one does (walked from its end to the head: cold).
     fn queue_of(&self, slot: u32) -> Option<usize> {
-        if self.task.get(slot as usize).is_none_or(|&t| t == NIL) {
+        if slot == NIL || self.get(slot).is_none_or(|s| s.task == NIL) {
             return None;
         }
         let mut h = slot;
-        while self.prev[h as usize] != NIL {
-            h = self.prev[h as usize];
+        while let Some(s) = self.get(h).filter(|s| s.prev != NIL) {
+            h = s.prev;
         }
         self.head.iter().position(|&x| x == h)
     }
@@ -319,7 +361,7 @@ pub fn take_want() -> Option<Class> {
     Some(c)
 }
 
-/// Sizes the queues for the thread's `n` session slots, at start (S6b §3): queueing then
+/// Sizes the queues for the thread's `n` session slots (an h2/h3 stream's grow with use), at start (S6b §3): queueing then
 /// allocates nothing. False when memory is short (they grow on use instead, fallibly).
 #[must_use]
 pub fn presize(n: usize) -> bool {
@@ -327,19 +369,26 @@ pub fn presize(n: usize) -> bool {
         let mut q = q.borrow_mut();
         // Reserved, not filled: untouched, the pages cost no resident memory (as the session
         // arena's); a slot is filled in when it first waits, within this room.
-        let more = n.saturating_sub(q.task.len());
-        q.next.try_reserve_exact(more).is_ok() && q.prev.try_reserve_exact(more).is_ok() && q.task.try_reserve_exact(more).is_ok()
+        let more = n.saturating_sub(q.slots.len());
+        q.slots.try_reserve_exact(more).is_ok()
     })
 }
 
-/// Puts the stream of `task` (session slot `slot`) in queue `class`: at the back, or at the
+/// The session slots the queues have room for before they grow (what [`presize`] reserved, or
+/// what a growth made since): a session's stream queued under it allocates nothing.
+#[must_use]
+pub fn room() -> usize {
+    QUEUES.with(|q| q.borrow().slots.capacity())
+}
+
+/// Puts the stream of `task` (queue key `slot`, [`key`]) in queue `class`: at the back, or at the
 /// front when it was just woken and refused again (it keeps its place). `false` when the queue
 /// cannot grow (a slot past [`presize`] and memory short: the caller fails the stream).
 #[must_use]
 pub fn enter(task: TaskRef, slot: u32, class: Class, front: bool) -> bool {
     QUEUES.with(|q| {
         let mut q = q.borrow_mut();
-        if slot == NIL || !q.grow(slot as usize + 1) {
+        if slot == NIL || !q.grow(slot) {
             return false;
         }
         if let Some(old) = q.queue_of(slot) {
@@ -353,7 +402,7 @@ pub fn enter(task: TaskRef, slot: u32, class: Class, front: bool) -> bool {
     })
 }
 
-/// Takes the stream in session slot `slot` out of the queue it is in (it ended while waiting).
+/// Takes the stream of queue key `slot` ([`key`]) out of the queue it is in (it ended while waiting).
 pub fn leave(slot: u32) {
     QUEUES.with(|q| {
         let mut q = q.borrow_mut();
@@ -414,7 +463,7 @@ pub fn next_offered() -> Option<Waiter> {
             return None;
         };
         let slot = q.head[c];
-        let task = TaskRef(q.task[slot as usize]);
+        let task = TaskRef(q.at(slot).task);
         q.unlink(c, slot);
         let map = q.map();
         drop(q);
@@ -495,11 +544,11 @@ mod tests {
     #[test]
     fn presized_queues_allocate_nothing_and_keep_their_order() {
         assert!(presize(64));
-        let room = QUEUES.with(|q| (q.borrow().task.capacity(), q.borrow().next.capacity(), q.borrow().prev.capacity()));
+        let room = QUEUES.with(|q| q.borrow().slots.capacity());
         for slot in 0..64 {
             assert!(enter(TaskRef(slot + 100), slot, if slot % 2 == 0 { Class::MuxRx } else { Class::SeRx }, false));
         }
-        assert_eq!(QUEUES.with(|q| (q.borrow().task.capacity(), q.borrow().next.capacity(), q.borrow().prev.capacity())), room, "nothing allocated");
+        assert_eq!(QUEUES.with(|q| q.borrow().slots.capacity()), room, "nothing allocated");
         assert_eq!(waiting(), [0, 0, 32, 32]);
         leave(1);
         leave(63);
@@ -527,7 +576,7 @@ mod tests {
     #[test]
     fn queues_made_at_run_time_are_empty() {
         let q = Queues::new();
-        assert_eq!((q.map(), q.len, q.head, q.task.len()), (0, [0; 4], [NIL; 4], 0));
+        assert_eq!((q.map(), q.len, q.head, q.slots.len()), (0, [0; 4], [NIL; 4], 0));
         assert_eq!(q.queue_of(3), None);
     }
 
@@ -540,5 +589,27 @@ mod tests {
         assert!(pending());
         assert_eq!(next_offered(), Some((TaskRef(5), 5)));
         assert!(!pending());
+    }
+
+    #[test]
+    fn a_session_and_a_stream_of_the_same_index_wait_apart() {
+        // T673: session 4 and h2/h3 stream 4 are two waiters, in one queue, in order; the
+        // stream's slots grow on their own, past no session room.
+        assert!(presize(8));
+        let (sess, stream) = (key(false, 4), key(true, 4));
+        assert_ne!(sess, stream);
+        assert!(enter(TaskRef(40), sess, Class::MuxRx, false));
+        assert!(enter(TaskRef(41), stream, Class::MuxRx, false));
+        assert!(enter(TaskRef(42), key(true, 0), Class::MuxRx, false));
+        assert_eq!(room(), 8, "a stream's slot is not a session's");
+        assert_eq!(waiting()[Class::MuxRx as usize], 3);
+        leave(sess);
+        assert_eq!(waiting()[Class::MuxRx as usize], 2, "the session left, the stream did not");
+        for _ in 0..3 {
+            offer();
+        }
+        assert_eq!(next_offered(), Some((TaskRef(41), stream)));
+        assert_eq!(next_offered(), Some((TaskRef(42), key(true, 0))));
+        assert_eq!(next_offered(), None);
     }
 }

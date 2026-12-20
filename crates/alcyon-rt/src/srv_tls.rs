@@ -55,6 +55,7 @@ impl Built {
             ssl_load_extra_del_ext: ssl.ssl_load_extra_del_ext,
             no_reuse: ssl.no_reuse,
             maxrecord: ssl.maxrecord,
+            curves: ssl.curves.clone(),
         };
         let with_sni = alcyon_tls::tcp::build_backend_client_config_with(&opts, provider)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{who} : {e}")))?;

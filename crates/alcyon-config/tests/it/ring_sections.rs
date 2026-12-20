@@ -111,6 +111,8 @@ fn a_log_forward_refuses_what_haproxy_refuses_and_what_alcyon_lacks() {
     assert_eq!(refused("log-forward f\n  foo\n"), "unknown keyword 'foo' in log-forward section.");
     assert!(refused("log-forward f\nlog-forward f\n").contains("same name"));
     assert_eq!(parse_str("log-forward f\n  backlog 10\n").expect("backlog parses").log_forwards[0].backlog, Some(10));
+    assert!(refused("log-forward f\n  backlog\n").contains("'backlog' expects an integer argument."));
+    assert!(refused("log-forward f\n  backlog 10 extra\n").contains("'backlog' cannot handle unexpected argument 'extra'."));
     assert!(refused("log-forward f\n  option host sideways\n").contains("option host"));
     assert!(refused("log-forward f\n  dgram-bind 127.0.0.1:1 interface lo\n").contains("interface"));
 }

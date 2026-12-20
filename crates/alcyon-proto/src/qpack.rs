@@ -296,56 +296,6 @@ pub enum StaticRef {
     None,
 }
 
-/// The static table's (name, value) and name references, sorted for a binary search: built
-/// by the compiler, so a response head costs one search per field and no allocation.
-const SORTED: [(&str, &str, u8); 99] = sorted_table();
-
-const fn str_cmp(a: &str, b: &str) -> i32 {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut i = 0;
-    while i < a.len() && i < b.len() {
-        if a[i] != b[i] {
-            return a[i] as i32 - b[i] as i32;
-        }
-        i += 1;
-    }
-    a.len() as i32 - b.len() as i32
-}
-
-const fn entry_cmp(a: (&str, &str, u8), b: (&str, &str, u8)) -> i32 {
-    let c = str_cmp(a.0, b.0);
-    if c != 0 {
-        return c;
-    }
-    let c = str_cmp(a.1, b.1);
-    if c != 0 {
-        return c;
-    }
-    a.2 as i32 - b.2 as i32
-}
-
-const fn sorted_table() -> [(&'static str, &'static str, u8); 99] {
-    let mut t = [("", "", 0u8); 99];
-    let mut i = 0;
-    while i < 99 {
-        t[i] = (STATIC_TABLE[i].0, STATIC_TABLE[i].1, i as u8);
-        i += 1;
-    }
-    // Insertion sort, at compile time.
-    let mut i = 1;
-    while i < 99 {
-        let mut j = i;
-        while j > 0 && entry_cmp(t[j - 1], t[j]) > 0 {
-            let tmp = t[j - 1];
-            t[j - 1] = t[j];
-            t[j] = tmp;
-            j -= 1;
-        }
-        i += 1;
-    }
-    t
-}
-
 /// The static reference for `name` (lowercase) and `value`: the lowest index matching both,
 /// else the lowest matching the name (what a linear scan of the table finds).
 #[must_use]
@@ -362,39 +312,304 @@ pub fn static_ref_octets(name: &str, value: &[u8]) -> StaticRef {
 /// [`static_ref_octets`] of a name that is bytes (a token: what a response head holds, T581).
 #[must_use]
 pub fn static_ref_bytes(name: &[u8], value: &[u8]) -> StaticRef {
-    // `SORTED` is in (name, value, index) order, and `str`'s `Ord` is the byte order
-    // `str_cmp` sorted it by: one binary search on the name (memcmp, not the const byte
-    // loop), then a walk of that name's few entries. The first with the value is the lowest
-    // index of the pair; the lowest index of the run is the name-only reference (T539:
-    // two searches of `str_cmp` were ~1.7 % of an HTTP/3 request).
-    let first = SORTED.partition_point(|&(n, _, _)| n.as_bytes() < name);
-    let mut lowest = None;
-    for &(n, v, i) in &SORTED[first..] {
-        if n.as_bytes() != name {
-            break;
+    static_match(name, value)
+}
+
+/// [`static_ref_bytes`]: a `match` on the name's length and first byte, one comparison of
+/// constant length per name of that pair, then the run's values compared in table order, each
+/// a comparison of constant length too: no `memcmp` call, where the binary search over a
+/// sorted copy of the table made one per probe (H3-D1; HPACK's `static_name_run`, T550 Q3).
+/// Generated from `STATIC_TABLE`; `tests::the_static_match_is_the_table_scan` holds it to the
+/// table.
+#[rustfmt::skip]
+fn static_match(name: &[u8], value: &[u8]) -> StaticRef {
+    let Some(&first) = name.first() else { return StaticRef::None };
+    match (name.len(), first) {
+        (3, b'a') if name == b"age" => if value == b"0" { StaticRef::Full(2) } else { StaticRef::Name(2) },
+        (4, b'd') if name == b"date" => if value == b"" { StaticRef::Full(6) } else { StaticRef::Name(6) },
+        (4, b'e') if name == b"etag" => if value == b"" { StaticRef::Full(7) } else { StaticRef::Name(7) },
+        (4, b'l') if name == b"link" => if value == b"" { StaticRef::Full(11) } else { StaticRef::Name(11) },
+        (4, b'v') if name == b"vary" => {
+            if value == b"accept-encoding" {
+                StaticRef::Full(59)
+            } else if value == b"origin" {
+                StaticRef::Full(60)
+            } else {
+                StaticRef::Name(59)
+            }
         }
-        if v.as_bytes() == value {
-            return StaticRef::Full(usize::from(i));
+        (5, b':') if name == b":path" => if value == b"/" { StaticRef::Full(1) } else { StaticRef::Name(1) },
+        (5, b'r') if name == b"range" => if value == b"bytes=0-" { StaticRef::Full(55) } else { StaticRef::Name(55) },
+        (6, b'a') if name == b"accept" => {
+            if value == b"*/*" {
+                StaticRef::Full(29)
+            } else if value == b"application/dns-message" {
+                StaticRef::Full(30)
+            } else {
+                StaticRef::Name(29)
+            }
         }
-        lowest = Some(lowest.map_or(i, |l: u8| l.min(i)));
+        (6, b'c') if name == b"cookie" => if value == b"" { StaticRef::Full(5) } else { StaticRef::Name(5) },
+        (6, b'o') if name == b"origin" => if value == b"" { StaticRef::Full(90) } else { StaticRef::Name(90) },
+        (6, b's') if name == b"server" => if value == b"" { StaticRef::Full(92) } else { StaticRef::Name(92) },
+        (7, b':') if name == b":method" => {
+            if value == b"CONNECT" {
+                StaticRef::Full(15)
+            } else if value == b"DELETE" {
+                StaticRef::Full(16)
+            } else if value == b"GET" {
+                StaticRef::Full(17)
+            } else if value == b"HEAD" {
+                StaticRef::Full(18)
+            } else if value == b"OPTIONS" {
+                StaticRef::Full(19)
+            } else if value == b"POST" {
+                StaticRef::Full(20)
+            } else if value == b"PUT" {
+                StaticRef::Full(21)
+            } else {
+                StaticRef::Name(15)
+            }
+        }
+        (7, b':') if name == b":scheme" => {
+            if value == b"http" {
+                StaticRef::Full(22)
+            } else if value == b"https" {
+                StaticRef::Full(23)
+            } else {
+                StaticRef::Name(22)
+            }
+        }
+        (7, b':') if name == b":status" => {
+            if value == b"103" {
+                StaticRef::Full(24)
+            } else if value == b"200" {
+                StaticRef::Full(25)
+            } else if value == b"304" {
+                StaticRef::Full(26)
+            } else if value == b"404" {
+                StaticRef::Full(27)
+            } else if value == b"503" {
+                StaticRef::Full(28)
+            } else if value == b"100" {
+                StaticRef::Full(63)
+            } else if value == b"204" {
+                StaticRef::Full(64)
+            } else if value == b"206" {
+                StaticRef::Full(65)
+            } else if value == b"302" {
+                StaticRef::Full(66)
+            } else if value == b"400" {
+                StaticRef::Full(67)
+            } else if value == b"403" {
+                StaticRef::Full(68)
+            } else if value == b"421" {
+                StaticRef::Full(69)
+            } else if value == b"425" {
+                StaticRef::Full(70)
+            } else if value == b"500" {
+                StaticRef::Full(71)
+            } else {
+                StaticRef::Name(24)
+            }
+        }
+        (7, b'a') if name == b"alt-svc" => if value == b"clear" { StaticRef::Full(83) } else { StaticRef::Name(83) },
+        (7, b'p') if name == b"purpose" => if value == b"prefetch" { StaticRef::Full(91) } else { StaticRef::Name(91) },
+        (7, b'r') if name == b"referer" => if value == b"" { StaticRef::Full(13) } else { StaticRef::Name(13) },
+        (8, b'i') if name == b"if-range" => if value == b"" { StaticRef::Full(89) } else { StaticRef::Name(89) },
+        (8, b'l') if name == b"location" => if value == b"" { StaticRef::Full(12) } else { StaticRef::Name(12) },
+        (9, b'e') if name == b"expect-ct" => if value == b"" { StaticRef::Full(87) } else { StaticRef::Name(87) },
+        (9, b'f') if name == b"forwarded" => if value == b"" { StaticRef::Full(88) } else { StaticRef::Name(88) },
+        (10, b':') if name == b":authority" => if value == b"" { StaticRef::Full(0) } else { StaticRef::Name(0) },
+        (10, b'e') if name == b"early-data" => if value == b"1" { StaticRef::Full(86) } else { StaticRef::Name(86) },
+        (10, b's') if name == b"set-cookie" => if value == b"" { StaticRef::Full(14) } else { StaticRef::Name(14) },
+        (10, b'u') if name == b"user-agent" => if value == b"" { StaticRef::Full(95) } else { StaticRef::Name(95) },
+        (12, b'c') if name == b"content-type" => {
+            if value == b"application/dns-message" {
+                StaticRef::Full(44)
+            } else if value == b"application/javascript" {
+                StaticRef::Full(45)
+            } else if value == b"application/json" {
+                StaticRef::Full(46)
+            } else if value == b"application/x-www-form-urlencoded" {
+                StaticRef::Full(47)
+            } else if value == b"image/gif" {
+                StaticRef::Full(48)
+            } else if value == b"image/jpeg" {
+                StaticRef::Full(49)
+            } else if value == b"image/png" {
+                StaticRef::Full(50)
+            } else if value == b"text/css" {
+                StaticRef::Full(51)
+            } else if value == b"text/html; charset=utf-8" {
+                StaticRef::Full(52)
+            } else if value == b"text/plain" {
+                StaticRef::Full(53)
+            } else if value == b"text/plain;charset=utf-8" {
+                StaticRef::Full(54)
+            } else {
+                StaticRef::Name(44)
+            }
+        }
+        (13, b'a') if name == b"accept-ranges" => if value == b"bytes" { StaticRef::Full(32) } else { StaticRef::Name(32) },
+        (13, b'a') if name == b"authorization" => if value == b"" { StaticRef::Full(84) } else { StaticRef::Name(84) },
+        (13, b'c') if name == b"cache-control" => {
+            if value == b"max-age=0" {
+                StaticRef::Full(36)
+            } else if value == b"max-age=2592000" {
+                StaticRef::Full(37)
+            } else if value == b"max-age=604800" {
+                StaticRef::Full(38)
+            } else if value == b"no-cache" {
+                StaticRef::Full(39)
+            } else if value == b"no-store" {
+                StaticRef::Full(40)
+            } else if value == b"public, max-age=31536000" {
+                StaticRef::Full(41)
+            } else {
+                StaticRef::Name(36)
+            }
+        }
+        (13, b'i') if name == b"if-none-match" => if value == b"" { StaticRef::Full(9) } else { StaticRef::Name(9) },
+        (13, b'l') if name == b"last-modified" => if value == b"" { StaticRef::Full(10) } else { StaticRef::Name(10) },
+        (14, b'c') if name == b"content-length" => if value == b"0" { StaticRef::Full(4) } else { StaticRef::Name(4) },
+        (15, b'a') if name == b"accept-encoding" => if value == b"gzip, deflate, br" { StaticRef::Full(31) } else { StaticRef::Name(31) },
+        (15, b'a') if name == b"accept-language" => if value == b"" { StaticRef::Full(72) } else { StaticRef::Name(72) },
+        (15, b'x') if name == b"x-forwarded-for" => if value == b"" { StaticRef::Full(96) } else { StaticRef::Name(96) },
+        (15, b'x') if name == b"x-frame-options" => {
+            if value == b"deny" {
+                StaticRef::Full(97)
+            } else if value == b"sameorigin" {
+                StaticRef::Full(98)
+            } else {
+                StaticRef::Name(97)
+            }
+        }
+        (16, b'c') if name == b"content-encoding" => {
+            if value == b"br" {
+                StaticRef::Full(42)
+            } else if value == b"gzip" {
+                StaticRef::Full(43)
+            } else {
+                StaticRef::Name(42)
+            }
+        }
+        (16, b'x') if name == b"x-xss-protection" => if value == b"1; mode=block" { StaticRef::Full(62) } else { StaticRef::Name(62) },
+        (17, b'i') if name == b"if-modified-since" => if value == b"" { StaticRef::Full(8) } else { StaticRef::Name(8) },
+        (19, b'c') if name == b"content-disposition" => if value == b"" { StaticRef::Full(3) } else { StaticRef::Name(3) },
+        (19, b't') if name == b"timing-allow-origin" => if value == b"*" { StaticRef::Full(93) } else { StaticRef::Name(93) },
+        (22, b'x') if name == b"x-content-type-options" => if value == b"nosniff" { StaticRef::Full(61) } else { StaticRef::Name(61) },
+        (23, b'c') if name == b"content-security-policy" => if value == b"script-src 'none'; object-src 'none'; base-uri 'none'" { StaticRef::Full(85) } else { StaticRef::Name(85) },
+        (25, b's') if name == b"strict-transport-security" => {
+            if value == b"max-age=31536000" {
+                StaticRef::Full(56)
+            } else if value == b"max-age=31536000; includesubdomains" {
+                StaticRef::Full(57)
+            } else if value == b"max-age=31536000; includesubdomains; preload" {
+                StaticRef::Full(58)
+            } else {
+                StaticRef::Name(56)
+            }
+        }
+        (25, b'u') if name == b"upgrade-insecure-requests" => if value == b"1" { StaticRef::Full(94) } else { StaticRef::Name(94) },
+        (27, b'a') if name == b"access-control-allow-origin" => if value == b"*" { StaticRef::Full(35) } else { StaticRef::Name(35) },
+        (28, b'a') if name == b"access-control-allow-headers" => {
+            if value == b"cache-control" {
+                StaticRef::Full(33)
+            } else if value == b"content-type" {
+                StaticRef::Full(34)
+            } else if value == b"*" {
+                StaticRef::Full(75)
+            } else {
+                StaticRef::Name(33)
+            }
+        }
+        (28, b'a') if name == b"access-control-allow-methods" => {
+            if value == b"get" {
+                StaticRef::Full(76)
+            } else if value == b"get, post, options" {
+                StaticRef::Full(77)
+            } else if value == b"options" {
+                StaticRef::Full(78)
+            } else {
+                StaticRef::Name(76)
+            }
+        }
+        (29, b'a') if name == b"access-control-expose-headers" => if value == b"content-length" { StaticRef::Full(79) } else { StaticRef::Name(79) },
+        (29, b'a') if name == b"access-control-request-method" => {
+            if value == b"get" {
+                StaticRef::Full(81)
+            } else if value == b"post" {
+                StaticRef::Full(82)
+            } else {
+                StaticRef::Name(81)
+            }
+        }
+        (30, b'a') if name == b"access-control-request-headers" => if value == b"content-type" { StaticRef::Full(80) } else { StaticRef::Name(80) },
+        (32, b'a') if name == b"access-control-allow-credentials" => {
+            if value == b"FALSE" {
+                StaticRef::Full(73)
+            } else if value == b"TRUE" {
+                StaticRef::Full(74)
+            } else {
+                StaticRef::Name(73)
+            }
+        }
+        _ => StaticRef::None,
     }
-    lowest.map_or(StaticRef::None, |i| StaticRef::Name(usize::from(i)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_sorted_table_is_the_static_table_in_order() {
-        // `SORTED` is built by the compiler; built again here, at run time, it must be the
-        // same, every entry once, in (name, value, index) order.
-        let t = sorted_table();
-        assert_eq!(t, SORTED);
-        assert!(t.windows(2).all(|w| entry_cmp(w[0], w[1]) < 0));
-        let mut idx: Vec<u8> = t.iter().map(|e| e.2).collect();
-        idx.sort_unstable();
-        assert_eq!(idx, (0..99).collect::<Vec<u8>>());
-        assert_eq!(entry_cmp(t[3], t[3]), 0);
+    /// What a linear scan of the table finds: the lowest index with both, else the lowest
+    /// with the name, else nothing; names compared byte for byte (the table is lowercase).
+    fn scan(name: &[u8], value: &[u8]) -> StaticRef {
+        let full = STATIC_TABLE.iter().position(|&(n, v)| n.as_bytes() == name && v.as_bytes() == value);
+        let named = STATIC_TABLE.iter().position(|&(n, _)| n.as_bytes() == name);
+        full.map_or(named.map_or(StaticRef::None, StaticRef::Name), StaticRef::Full)
     }
+
+    #[test]
+    fn the_static_match_is_the_table_scan() {
+        // Every name with every value of the table, so each name meets values of its own and
+        // of others, and a value that differs from its own only in the last byte.
+        for &(n, _) in &STATIC_TABLE {
+            for &(_, v) in &STATIC_TABLE {
+                let (n, v) = (n.as_bytes(), v.as_bytes());
+                assert_eq!(static_match(n, v), scan(n, v), "{:?} {:?}", n, v);
+                if let Some((&last, head)) = v.split_last() {
+                    let mut near = head.to_vec();
+                    near.push(last ^ 1);
+                    assert_eq!(static_match(n, &near), scan(n, &near), "{:?} {:?}", n, near);
+                }
+                let mut longer = v.to_vec();
+                longer.push(b'x');
+                assert_eq!(static_match(n, &longer), scan(n, &longer), "{:?} {:?}", n, longer);
+            }
+        }
+        // Names near the table's: one byte short or long, the last byte changed, uppercase.
+        for &(n, v) in &STATIC_TABLE {
+            let (n, v) = (n.as_bytes(), v.as_bytes());
+            let mut near: Vec<Vec<u8>> = vec![n[..n.len() - 1].to_vec(), [n, b"s"].concat(), n.to_ascii_uppercase()];
+            let mut last = n.to_vec();
+            *last.last_mut().unwrap() ^= 1;
+            near.push(last);
+            let mut first = n.to_vec();
+            first[0] ^= 1;
+            near.push(first);
+            for m in near {
+                assert_eq!(static_match(&m, v), StaticRef::None, "{:?}", m);
+            }
+        }
+        for (n, v) in [(&b"content-lengt"[..], &b"0"[..]), (b":statuss", b"200"), (b"Content-Length", b"0"), (b"", b""), (b"x-alcyon", b"1")] {
+            assert_eq!(static_match(n, v), scan(n, v), "{:?}", n);
+            assert_eq!(static_match(n, v), StaticRef::None, "{:?}", n);
+        }
+        assert_eq!(static_match(b":status", b"200"), StaticRef::Full(25));
+        assert_eq!(static_match(b":status", b"201"), StaticRef::Name(24));
+        assert_eq!(static_match(b"content-length", b"0"), StaticRef::Full(4));
+    }
+
 }

@@ -79,6 +79,52 @@ impl<'a> Cert<'a> {
     }
 }
 
+/// The DER certificate inside a PEM block, or the bytes themselves if they are DER.
+/// `None` for anything that is neither.
+#[must_use]
+pub fn cert_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    // A PEM certificate: the base64 inside the block is the DER.
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let mut rdr = std::io::Cursor::new(text.as_bytes());
+        for item in rustls_pemfile::read_all(&mut rdr) {
+            if let Ok(rustls_pemfile::Item::X509Certificate(der)) = item {
+                return Some(der.to_vec());
+            }
+        }
+    }
+    // Not PEM: maybe raw DER.
+    if public_key_bytes(bytes).is_some() {
+        return Some(bytes.to_vec());
+    }
+    None
+}
+
+/// The raw public key bytes of a certificate (the contents of the SPKI `subjectPublicKey`
+/// BIT STRING), for signature verification. `None` for a certificate that is not a
+/// certificate.
+#[must_use]
+pub fn public_key_bytes(der: &[u8]) -> Option<&[u8]> {
+    let mut cert = Der::new(der).child()?;
+    let mut tbs = cert.child()?;
+    let first = tbs.tlv()?;
+    if first.tag == 0xA0 {
+        let _serial = tbs.tlv()?;
+    }
+    let _sig = tbs.tlv()?;
+    let _issuer = tbs.tlv()?;
+    let mut validity = tbs.child()?;
+    let _nb = validity.tlv()?;
+    let _na = validity.tlv()?;
+    let _subject = tbs.tlv()?;
+    let mut spki = tbs.child()?;
+    let _alg = spki.tlv()?;
+    let bit_string = spki.tlv()?;
+    if bit_string.tag != 0x03 {
+        return None;
+    }
+    bit_string.value.strip_prefix(&[0])
+}
+
 /// `ssl_sock_get_time`: a `GeneralizedTime` without its century (`YYMMDDHHMMSSZ`), a `UTCTime`
 /// as it is, and nothing for what is too short or a `UTCTime` from 1950 on (year `5x`-`9x`).
 #[must_use]

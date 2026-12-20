@@ -22,6 +22,9 @@ pub struct AlcyonCertResolver<K> {
     wildcard_tree: EbMbTree,
     default_cert: Option<Arc<K>>,
     default_path: Option<Arc<str>>,
+    /// `strict-sni`: an SNI that matches no certificate refuses the handshake instead of
+    /// falling back to the default.
+    strict_sni: bool,
 }
 
 impl<K> Default for AlcyonCertResolver<K> {
@@ -48,12 +51,24 @@ impl<K> AlcyonCertResolver<K> {
             wildcard_tree: EbMbTree::new_unique(),
             default_cert: None,
             default_path: None,
+            strict_sni: false,
         }
     }
 
     /// Sets the default fallback certificate returned when SNI is absent or matches no entry.
     pub fn set_default_cert(&mut self, cert: Arc<K>) {
         self.set_default_cert_with_path(cert, None);
+    }
+
+    /// Sets `strict-sni`: an SNI that matches no certificate refuses the handshake.
+    pub fn set_strict_sni(&mut self, strict_sni: bool) {
+        self.strict_sni = strict_sni;
+    }
+
+    /// Whether `strict-sni` is set.
+    #[must_use]
+    pub fn strict_sni(&self) -> bool {
+        self.strict_sni
     }
 
     /// As [`Self::set_default_cert`], with the configured path/name of the certificate.
@@ -133,7 +148,10 @@ impl<K> AlcyonCertResolver<K> {
             }
         }
 
-        // 3. Fallback to default cert
+        // 3. Fallback to default cert, unless `strict-sni` refuses the handshake.
+        if self.strict_sni {
+            return None;
+        }
         self.default_cert.clone()
     }
 
@@ -152,6 +170,9 @@ impl<K> AlcyonCertResolver<K> {
             if let Some(idx) = self.wildcard_tree.lookup(parent_suffix.as_bytes()) {
                 return self.paths.get(idx as usize).and_then(|p| p.clone());
             }
+        }
+        if self.strict_sni {
+            return None;
         }
         self.default_path.clone()
     }

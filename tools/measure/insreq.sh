@@ -46,14 +46,21 @@
 # dgrams/req]` (user space; the line parsers read), then `<L> round N kernel: <K> instructions,
 # <k> ins/req, total <t> ins/req`; at the end `<L> summary (min total of R): user u, kernel k, total t
 # ins/req` (the round with the least total, its own user and kernel). If perf may not count :k (perf_event_paranoid), the kernel lines read `kernel: n/a`,
-# with one warning, and the run goes on. The h3fit mode counts user space only. Takes no lock: hold
-# `flock -x /tmp/alcyon-load.lock` around a batch, and keep a batch under 15 minutes. Needs
+# with one warning, and the run goes on. The h3fit mode counts user space only. Takes no lock, and
+# refuses (exit 4) unless ALCYON_MEASURE_SLOT says one is held (E2, 12-13): run it under
+# `tools/measure/slot.sh [--wait] [A] -- ...` (A, the timing slot, for a batch; keep it under 15
+# minutes), the gate's insreq-quick (slot B), or the local-model harness's cpu-coop slots. Needs
 # $ALCYON_TARGETS/gate-slot1/release/measure-bench (ALCYON_TARGETS: ~/.cache/alcyon/targets; built if missing, but
 # missing when named by MEASURE_BENCH is an error, not a build, T639; for an h3 POST one built since T555, which
 # frames a body that arrives in a read of its own), and for h3best, h3worst, h3fit $ALCYON_TARGETS/h3bench/release/h3bench (H3BENCH overrides; built if missing).
 set -u
-if [ $# -ne 7 ]; then sed -n '5,56p' "$0"; exit 2; fi
+if [ $# -ne 7 ]; then sed -n '5,55p' "$0"; exit 2; fi
 LABEL=$1; BIN=$2; BODY=$3; CL=$4; N=$5; ROUNDS=$6; OUT=$7
+if [ -z "${ALCYON_MEASURE_SLOT:-}" ]; then
+  echo "insreq.sh: REFUSED: no measure slot held. Run it under tools/measure/slot.sh [--wait] [A] -- ..." >&2
+  echo "           (B-D counts only; A = /tmp/alcyon-load.lock, the timing slot), which sets ALCYON_MEASURE_SLOT." >&2
+  exit 4
+fi
 mkdir -p "$OUT" || exit 1
 BENCH=${MEASURE_BENCH:-${ALCYON_TARGETS:-${XDG_CACHE_HOME:-$HOME/.cache}/alcyon/targets}/gate-slot1/release/measure-bench}
 H3BENCH=${H3BENCH:-${ALCYON_TARGETS:-${XDG_CACHE_HOME:-$HOME/.cache}/alcyon/targets}/h3bench/release/h3bench}

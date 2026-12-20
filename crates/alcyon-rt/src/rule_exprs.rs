@@ -26,6 +26,7 @@ use alcyon_config::{
 use std::cell::Cell;
 use std::num::NonZeroU32;
 use crate::proxy_state::{check_expr, Where};
+use alcyon_config::ast::global::WarnStyle;
 use alcyon_config::SectionKind;
 use alcyon_sample::Registry;
 
@@ -261,7 +262,8 @@ pub fn server_part(fetch: &str) -> Option<&'static str> {
         | "ssl_bc_err" | "ssl_bc_err_str" | "ssl_bc_is_resumed" | "ssl_bc_npn" | "ssl_bc_protocol"
         | "ssl_bc_server_random" | "ssl_bc_session_id" | "ssl_bc_session_key" | "ssl_bc_sni" | "ssl_bc_unique_id"
         | "ssl_bc_use_keysize" | "ssl_s_der" | "ssl_s_sha1" | "ssl_s_serial" | "ssl_s_version"
-        | "ssl_s_notbefore" | "ssl_s_notafter" | "ssl_s_key_alg" | "ssl_s_sig_alg" => Some("server-side connection"),
+        | "ssl_s_notbefore" | "ssl_s_notafter" | "ssl_s_key_alg" | "ssl_s_sig_alg" | "ssl_s_s_dn"
+        | "ssl_s_i_dn" => Some("server-side connection"),
         _ => None,
     }
 }
@@ -620,6 +622,7 @@ fn tcp_res(a: &TcpResAction) -> Exprs<'_> {
         | TcpResAction::UnsetVar { .. }
         | TcpResAction::SetLogLevel(_)
         | TcpResAction::DoLog
+        | TcpResAction::SetNice(_)
         | TcpResAction::SetVarsFromMap { .. }
         | TcpResAction::ScIncGpc0 { .. }
         | TcpResAction::ScIncGpc1 { .. }
@@ -1121,6 +1124,28 @@ fn cond_fetch_conflicts(fetch: &str, where_: CondWhere) -> bool {
     }
 }
 
+/// Whether this fetch conflicts with an `http-request`/`http-response`/`http-after-response`
+/// rule's place, in `HAProxy`'s words: `!(fetch->val & where)` in `acl_cond_kw_conflicts`,
+/// where `where` is `SMP_VAL_FE_HRQ_HDR`/`SMP_VAL_BE_HRQ_HDR` for `http-request` and
+/// `SMP_VAL_FE_HRS_HDR`/`SMP_VAL_BE_HRS_HDR` for `http-response`/`http-after-response`.
+/// `has_backend` is the section's backend capability: a frontend has none, a backend and a
+/// listen do.
+fn http_cond_fetch_conflicts(fetch: &str, directive: &str, has_backend: bool) -> bool {
+    match directive {
+        // `SMP_VAL_FE_HRQ_HDR`/`SMP_VAL_BE_HRQ_HDR` carry the request's headers and buffer:
+        // the response's samples and the server's own facts conflict, and a frontend's rule
+        // also cannot read the backend itself (`SMP_USE_BKEND`).
+        "http-request" => {
+            response_part(fetch).is_some()
+                || server_part(fetch).is_some()
+                || (!has_backend && backend_part(fetch).is_some())
+        }
+        // `SMP_VAL_FE_HRS_HDR`/`SMP_VAL_BE_HRS_HDR` carry the response's headers: the request's
+        // samples conflict (measured on the oracle), the server's own facts do not.
+        _ => request_part(fetch, true).is_some(),
+    }
+}
+
 /// The fetch of an expression, for [`cond_fetch_conflicts`]: the sample fetch it starts with.
 fn expr_fetch(expr: &str) -> Option<&str> {
     let word = split_top_level(expr.trim(), char::is_whitespace)
@@ -1161,7 +1186,7 @@ fn section_cond_warnings(
     session: &[Located<TcpReqSessionRule>],
     content: &[Located<TcpReqContentRule>],
     rep_content: &[Located<TcpResContentRule>],
-) -> Vec<(u32, String)> {
+) -> Vec<(u32, String, WarnStyle)> {
     let mut out = Vec::new();
     let rules: Vec<(&str, &str, u32, Option<&AclCondition>)> = conn
         .iter()
@@ -1217,6 +1242,7 @@ fn section_cond_warnings(
                          involves keywords that are incompatible with '{kind} {directive} {action} rule'"
                     )
                 },
+                WarnStyle::Spaced,
             ));
             continue;
         }
@@ -1248,6 +1274,119 @@ fn section_cond_warnings(
                     "acl '{name}' involves keyword '{fetch}' which is incompatible with \
                      '{kind} {directive} {action} rule'"
                 ),
+                WarnStyle::Spaced,
+            ));
+        }
+    }
+    out
+}
+
+/// The HTTP-rule counterpart of [`section_cond_warnings`]: the same first-term/first-expression
+/// scan, but with the fetch-conflict check and wording `HAProxy` uses for `http-request`,
+/// `http-response` and `http-after-response` rules (`http_rules.c`'s `warnif_cond_conflicts`).
+/// The warning text differs from the TCP one in three ways: it omits `in '<directive> <action>'`,
+/// it uses the plural `keywords` in the partial case, and it names the rule set's place as
+/// `<kind> http-request header rule` / `<kind> http-response header rule`.
+fn http_section_cond_warnings(
+    kind: &str,
+    acls: &[AclRule],
+    has_backend: bool,
+    req: &[Located<HttpReqRule>],
+    res: &[Located<HttpResRule>],
+    after_res: &[Located<HttpAfterResRule>],
+) -> Vec<(u32, String, WarnStyle)> {
+    let mut out = Vec::new();
+    let rules: Vec<(&str, u32, Option<&AclCondition>)> = req
+        .iter()
+        .map(|r| ("http-request", r.line.get(), r.cond.as_ref()))
+        .chain(res.iter().map(|r| ("http-response", r.line.get(), r.cond.as_ref())))
+        .chain(after_res.iter().map(|r| ("http-after-response", r.line.get(), r.cond.as_ref())))
+        .collect();
+    for (directive, line, cond) in rules {
+        let cond = match cond {
+            Some(c) => c,
+            None => continue,
+        };
+        // `HAProxy`'s `sample_ckp_names(where)`: the first bit set in `where`, where a listen
+        // section carries both `SMP_VAL_FE_*` and `SMP_VAL_BE_*` for the rule set. For
+        // `http-request` the first bit is the frontend's (`SMP_CKP_FE_HRQ_HDR`); for
+        // `http-response`/`http-after-response` it is the backend's (`SMP_CKP_BE_HRS_HDR`).
+        let kind = match directive {
+            "http-request" => match kind {
+                "backend" => "backend",
+                _ => "frontend",
+            },
+            _ => match kind {
+                "frontend" => "frontend",
+                _ => "backend",
+            },
+        };
+        let directive = match directive {
+            "http-request" => "http-request",
+            _ => "http-response",
+        };
+        // `HAProxy`'s `acl_cond_conflicts`: the first term (in the first suite) whose ACL does
+        // not intersect the rule's place -- every expression of the term is incompatible.
+        let mut all_incompatible: Option<(&str, &str)> = None;
+        for suite in cond.suites() {
+            for term in suite {
+                let fetches = term_fetches(term, acls);
+                if fetches.is_empty() {
+                    continue;
+                }
+                if fetches.iter().all(|f| http_cond_fetch_conflicts(f, directive, has_backend)) {
+                    all_incompatible = Some((term.name.as_str(), fetches[0]));
+                    break;
+                }
+            }
+            if all_incompatible.is_some() {
+                break;
+            }
+        }
+        if let Some((name, fetch)) = all_incompatible {
+            out.push((
+                line,
+                if name.starts_with('{') {
+                    format!(
+                        "anonymous acl will never match because it uses keyword '{fetch}' which is incompatible with '{kind} {directive} header rule'"
+                    )
+                } else {
+                    format!(
+                        "acl '{name}' will never match because it only involves keywords that are incompatible with '{kind} {directive} header rule'"
+                    )
+                },
+                WarnStyle::SpacedQuote,
+            ));
+            continue;
+        }
+        // `HAProxy`'s `acl_cond_kw_conflicts`: the first expression (in the first suite) that
+        // conflicts with the rule's place.
+        let mut partial: Option<(&str, &str)> = None;
+        for suite in cond.suites() {
+            for term in suite {
+                for fetch in term_fetches(term, acls) {
+                    if http_cond_fetch_conflicts(fetch, directive, has_backend) {
+                        partial = Some((term.name.as_str(), fetch));
+                        break;
+                    }
+                }
+                if partial.is_some() {
+                    break;
+                }
+            }
+            if partial.is_some() {
+                break;
+            }
+        }
+        // An anonymous term is one expression and is already all-incompatible when it
+        // conflicts, so a partial conflict is only ever a named ACL.
+        if let Some((name, fetch)) = partial {
+            out.push((
+                line,
+                format!(
+                    "acl '{name}' involves keywords '{fetch}' which is incompatible with '{kind} {directive} header rule'"
+                ),
+                WarnStyle::SpacedQuote,
             ));
         }
     }
@@ -1258,7 +1397,7 @@ fn section_cond_warnings(
 /// prints while it reads the file, so that they come before the errors and `zero-warning`
 /// refuses a configuration that carries one.
 #[must_use]
-pub fn cond_warnings(config: &Config) -> Vec<(u32, String)> {
+pub fn cond_warnings(config: &Config) -> Vec<(u32, String, WarnStyle)> {
     let mut out = Vec::new();
     for f in &config.frontends {
         out.extend(section_cond_warnings(
@@ -1269,6 +1408,14 @@ pub fn cond_warnings(config: &Config) -> Vec<(u32, String)> {
             &f.tcp_req_session_rules,
             &f.tcp_req_content_rules,
             &[],
+        ));
+        out.extend(http_section_cond_warnings(
+            "frontend",
+            &f.acls,
+            false,
+            &f.http_req_rules,
+            &f.http_res_rules,
+            &f.http_after_res_rules,
         ));
     }
     for b in &config.backends {
@@ -1281,6 +1428,14 @@ pub fn cond_warnings(config: &Config) -> Vec<(u32, String)> {
             &b.tcp_req_content_rules,
             &b.tcp_res_content_rules,
         ));
+        out.extend(http_section_cond_warnings(
+            "backend",
+            &b.acls,
+            true,
+            &b.http_req_rules,
+            &b.http_res_rules,
+            &b.http_after_res_rules,
+        ));
     }
     for l in &config.listens {
         out.extend(section_cond_warnings(
@@ -1291,6 +1446,14 @@ pub fn cond_warnings(config: &Config) -> Vec<(u32, String)> {
             &l.tcp_req_session_rules,
             &l.tcp_req_content_rules,
             &l.tcp_res_content_rules,
+        ));
+        out.extend(http_section_cond_warnings(
+            "listen",
+            &l.acls,
+            true,
+            &l.http_req_rules,
+            &l.http_res_rules,
+            &l.http_after_res_rules,
         ));
     }
     out

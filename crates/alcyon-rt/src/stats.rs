@@ -437,6 +437,21 @@ pub fn description() -> Option<String> {
 
 pub static NBTHREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
+/// `global maxsslconn <n>`: the cap on concurrent TLS connections (front + back), 0 = unlimited.
+/// Set once at startup from the config; read on the TLS connection path.
+pub static MAX_SSL_CONNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the `maxsslconn` cap (`0` = unlimited). Called once at startup.
+pub fn set_max_ssl_conns(n: u32) {
+    MAX_SSL_CONNS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `maxsslconn` cap (`0` = unlimited).
+#[must_use]
+pub fn max_ssl_conns() -> u32 {
+    MAX_SSL_CONNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// T320: TLS connections open now, client and server side (`CurrSslConns`).
 pub static SSL_CURR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// T320: TLS connections set up since start, client and server side (`CumSslConns`).
@@ -472,6 +487,28 @@ impl SslConnCount {
         SSL_CURR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SSL_CUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(())
+    }
+
+    /// `HAProxy`'s `increment_sslconn`: the cap is checked with a CAS on the live count, so
+    /// at the limit the connection is rejected without bumping `CurrSslConns` or
+    /// `CumSslConns`. `None` means rejected.
+    pub fn try_new() -> Option<Self> {
+        let max = MAX_SSL_CONNS.load(std::sync::atomic::Ordering::Relaxed);
+        if max == 0 {
+            return Some(Self::new());
+        }
+        let max = u64::from(max);
+        match SSL_CURR.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |curr| (curr < max).then_some(curr + 1),
+        ) {
+            Ok(_) => {
+                SSL_CUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(Self(()))
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -765,7 +802,7 @@ fn fill_info_pairs(
     p.put("CurrConns", format_args!("{}", active_conns));
     p.put("CumConns", format_args!("{}", cum_conns));
     p.put("CumReq", format_args!("{}", cum_reqs));
-    p.put("MaxSslConns", format_args!("{}", "0"));
+    p.put("MaxSslConns", format_args!("{}", max_ssl_conns()));
     p.put("CurrSslConns", format_args!("{}", SSL_CURR.load(std::sync::atomic::Ordering::Relaxed)));
     p.put("CumSslConns", format_args!("{}", SSL_CUM.load(std::sync::atomic::Ordering::Relaxed)));
     p.put("Maxpipes", format_args!("{}", "0"));
@@ -1663,6 +1700,7 @@ mod tests {
             desc: None,
             balance: alcyon_config::BalanceAlgorithm::RoundRobin,
             balance_set: true,
+            allbackups: false,
             default_backend: None,
             use_backends: Vec::new(),
             use_servers: Vec::new(),
@@ -1689,6 +1727,7 @@ mod tests {
             rate_limit_sessions: 0,
             abortonclose: true,
             nolinger: false,
+            idle_close_on_response: false,
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),
             h1_lower: false,

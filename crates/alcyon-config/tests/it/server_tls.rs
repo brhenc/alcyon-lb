@@ -163,7 +163,8 @@ fn the_openssl_only_keywords_stay_refused() {
     for line in [
         "ssl verify none ciphers ECDHE-RSA-AES128-GCM-SHA256",
         "ssl verify none ciphersuites TLS_AES_128_GCM_SHA256",
-        "ssl verify none curves X25519",
+        // `curves` is implemented since T281: an unknown group is refused with the oracle's
+        // message, not the keyword-refusal.
         "ssl verify none sigalgs RSA-PSS+SHA256",
         "ssl verify none client-sigalgs RSA-PSS+SHA256",
         "ssl verify none npn h2",

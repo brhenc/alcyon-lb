@@ -43,3 +43,4 @@ mod t364d5_case_ascii;
 mod t364d6_strcmp;
 mod compiled_expr;
 mod bytes_samples;
+mod jwt_verify_cert;

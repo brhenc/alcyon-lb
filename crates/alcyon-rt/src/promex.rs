@@ -689,8 +689,8 @@ pub fn scrape_chunk(cur: &mut Cursor, proxies: &crate::table::Table, checks: &[S
 pub fn pump(sess: &mut crate::proxy::TcpSession, proxies: &crate::table::Table, checks: &[ServerCheckState], pid: u32) {
     let Some(mut cur) = sess.scrape() else { return };
     // `writable` compacts a buffer whose consumed head leaves the tail exhausted.
-    let uri = sess.req_uri.as_deref().unwrap_or("");
-    let n = scrape_chunk(&mut cur, proxies, checks, pid, uri, sess.rep.writable());
+    let uri = sess.core.req_uri.as_deref().unwrap_or("");
+    let n = scrape_chunk(&mut cur, proxies, checks, pid, uri, sess.core.rep.writable());
     sess.rep.commit(n);
     sess.set_scrape(if cur.finished { None } else { Some(cur) });
 }

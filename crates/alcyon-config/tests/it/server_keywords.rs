@@ -167,7 +167,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("ciphersuites TLS_AES_128_GCM_SHA256", Refuses),
     ("client-sigalgs RSA-PSS+SHA256", Refuses),
     ("crl-file /etc/ssl/crl.pem", Accepts),
-    ("curves X25519", Refuses),
+    ("curves X25519", Accepts),
     ("crt /etc/ssl/client.pem", Accepts),
     ("force-sslv3", Refuses),
     ("force-tlsv10", Refuses),

@@ -1629,7 +1629,9 @@ fn ip(out: &mut Out, a: Option<SocketAddr>, o: Opts) {
 fn port(out: &mut Out, a: Option<SocketAddr>, o: Opts) {
     match a {
         None => {
-            if o.mandatory {
+            if o.quote {
+                out.push_str("\"\"");
+            } else if o.mandatory {
                 out.push('-');
             }
         }
