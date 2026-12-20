@@ -734,9 +734,14 @@ const SESS_RULES: &str = "\tlog global\n\
 
 /// [`start_proxy`] with [`SESS_RULES`], its log lines sent to the returned socket.
 fn start_sess_proxy() -> (Proxy, std::net::UdpSocket) {
+    start_sess_proxy_extra("")
+}
+
+/// [`start_sess_proxy`] with `extra` frontend lines (e.g. `option logasap`).
+fn start_sess_proxy_extra(extra: &str) -> (Proxy, std::net::UdpSocket) {
     let logs = std::net::UdpSocket::bind("127.0.0.1:0").expect("log socket");
     let port = logs.local_addr().expect("addr").port();
-    let p = start_proxy_cfg(&format!("\tlog 127.0.0.1:{port} local0\n"), SESS_RULES);
+    let p = start_proxy_cfg(&format!("\tlog 127.0.0.1:{port} local0\n"), &format!("{extra}{SESS_RULES}"));
     (p, logs)
 }
 
@@ -781,6 +786,20 @@ fn a_session_variable_unset_by_a_stream_is_gone_for_a_concurrent_one() {
     assert_eq!(String::from_utf8_lossy(&bodies[&3]), "<>", "the /slow stream reads what /unset removed meanwhile");
     let lines = sess_logs(&logs, "/slow ", Duration::from_secs(2));
     assert!(lines.iter().any(|l| l.contains("/slow ") && l.contains("sessx=-")), "{lines:?}");
+    drop(s);
+}
+
+/// The concurrent set, as above, with `option logasap`: the `/slow` log line is emitted
+/// as soon as its response is ready, and still reads what `/set` set meanwhile. Measured
+/// on `HAProxy` 3.5-dev11 (`T280_ORACLE=`).
+#[test]
+fn a_session_variable_set_by_a_stream_is_seen_by_a_concurrent_one_with_logasap() {
+    let (p, logs) = start_sess_proxy_extra("\toption logasap\n");
+    let mut s = p.client(&[]);
+    let bodies = get_all(&mut s, 1, &["/slow", "/set"]);
+    assert_eq!(String::from_utf8_lossy(&bodies[&1]), "<set>", "the /slow stream reads what /set set meanwhile");
+    let lines = sess_logs(&logs, "/slow ", Duration::from_secs(2));
+    assert!(lines.iter().any(|l| l.contains("/slow ") && l.contains("sessx=set")), "{lines:?}");
     drop(s);
 }
 
