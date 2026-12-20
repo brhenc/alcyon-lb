@@ -65,6 +65,10 @@ pub struct ResolversSection {
     pub hold: ResolverHolds,
     /// `accepted_payload_size` (default 512, 12 to 65535).
     pub accepted_payload_size: u16,
+    /// Built by the parser from `/etc/resolv.conf` as `HAProxy`'s implicit
+    /// `default` section (`resolvers_create_default`), not declared. Its
+    /// nameserver socket problems are never reported at run time.
+    pub implicit: bool,
 }
 
 impl ResolversSection {
@@ -81,6 +85,7 @@ impl ResolversSection {
             timeout_retry: s(1),
             hold: ResolverHolds { valid: s(10), nx: s(30), other: s(30), refused: s(30), timeout: s(30), obsolete: Duration::ZERO },
             accepted_payload_size: 512,
+            implicit: false,
         }
     }
 }

@@ -805,7 +805,20 @@ fn counters(alcyon: &Alcyon, sec: &str, ns: &str) -> HashMap<String, u64> {
 fn show_resolvers_lists_every_section_byte_for_byte() {
     let dns = FakeDns::start();
     let alcyon = start(dns.addr, "  nameserver ns2 127.0.0.1:9\nresolvers empty\n", "", "");
-    let want = format!("Resolvers section r\n{}{}Resolvers section empty\n\n", zeros("ns1"), zeros("ns2"));
+    // The implicit `default` section comes after every declared one (C0241),
+    // from the host's `/etc/resolv.conf`; absent when that file has no
+    // usable `nameserver` line.
+    let mut default = String::new();
+    if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
+        let host: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("nameserver").filter(|r| r.starts_with([' ', '\t'])).and_then(|r| r.split_whitespace().next()))
+            .collect();
+        if !host.is_empty() {
+            default = format!("Resolvers section default\n{}", host.iter().fold(String::new(), |mut acc, h| { acc.push_str(&zeros(h)); acc }));
+        }
+    }
+    let want = format!("Resolvers section r\n{}{}Resolvers section empty\n{default}\n", zeros("ns1"), zeros("ns2"));
     assert_eq!(alcyon.cli("show resolvers"), want);
     assert_eq!(alcyon.cli("show resolvers r"), format!("Resolvers section r\n{}{}\n", zeros("ns1"), zeros("ns2")));
     assert_eq!(alcyon.cli("show resolvers nosuch"), "Can't find that resolvers section\n\n");
@@ -1814,7 +1827,12 @@ fn t15b_parse_resolv_conf_nameservers_come_first() {
     let names: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix(" nameserver ")).collect();
     assert_eq!(names.first(), Some(&"ns1:"), "{out}");
     assert_eq!(names.get(1), Some(&format!("{first}:").as_str()), "{out}");
-    assert_eq!(names.last(), Some(&"ns2:"), "{out}");
+    // `ns2` ends section `r`; the implicit `default` (C0241) follows it.
+    let r_pos = out.find("Resolvers section r\n").expect("r listed");
+    let default_pos = out.find("Resolvers section default\n").expect("default listed");
+    assert!(r_pos < default_pos, "{out}");
+    assert!(names.contains(&"ns2:"), "{out}");
+    assert_eq!(names.last(), Some(&format!("{first}:").as_str()), "{out}");
 }
 
 /// Runs `alcyon -c` on `cfg` with `/etc/resolv.conf` replaced by `conf` (bind-mounted in a user

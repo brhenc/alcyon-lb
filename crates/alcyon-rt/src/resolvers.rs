@@ -751,14 +751,25 @@ impl Section {
             let sock = if transport == NsTransport::Tcp {
                 None
             } else {
-                let local: SocketAddr = if ns.addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { "[::]:0".parse().expect("addr") };
-                let sock = UdpSocket::bind(local)?;
-                sock.connect(ns.addr)?;
-                sock.set_nonblocking(true)?;
-                let fd = sock.as_raw_fd();
-                fdtab.insert(fd, crate::fdtab::FdState::Resolver { section: idx }, crate::fdtab::Interest::READ);
-                poller.add(std::os::fd::AsFd::as_fd(&sock), u64::try_from(fd).unwrap_or(0), true, false)?;
-                Some(sock)
+                // A nameserver socket problem in the implicit `default` section is
+                // never reported (`conf.implicit`): the nameserver stays, without
+                // its socket, and resolutions to it time out as they would with
+                // no nameserver answering. A declared section keeps both errors.
+                let built = (|| {
+                    let local: SocketAddr = if ns.addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { "[::]:0".parse().expect("addr") };
+                    let sock = UdpSocket::bind(local)?;
+                    sock.connect(ns.addr)?;
+                    sock.set_nonblocking(true)?;
+                    let fd = sock.as_raw_fd();
+                    fdtab.insert(fd, crate::fdtab::FdState::Resolver { section: idx }, crate::fdtab::Interest::READ);
+                    poller.add(std::os::fd::AsFd::as_fd(&sock), u64::try_from(fd).unwrap_or(0), true, false)?;
+                    Ok::<_, io::Error>(sock)
+                })();
+                match built {
+                    Ok(sock) => Some(sock),
+                    Err(e) if cfg.implicit => None,
+                    Err(e) => return Err(e),
+                }
             };
             nameservers.push(Nameserver { name: ns.name.as_str().into(), addr: ns.addr, transport, sock, tcp: None, queue: VecDeque::new(), counts: [0; 16] });
         }

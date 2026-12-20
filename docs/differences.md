@@ -218,13 +218,13 @@ Not refused, on purpose:
   `tcp4@`, `tcp6@`, `stream+` send everything over TCP; `udp@`, `udp4@`, `udp6@`, `dgram+` are UDP
   without fallback. The queries of a TCP connection are numbered 1, 2, 3 as in HAProxy (T489). A
   TCP port nobody listens on is not a `snd_error` (measured: the queries count `sent`, the
-  resolution times out), as in HAProxy. HAProxy also
-  creates an implicit `default` section (from `/etc/resolv.conf`, used by its httpclient); Alcyon has
-  no httpclient and does not (user, 2026-10-25). `show resolvers` (T485) therefore lacks the block
-  HAProxy 3.5-dev8 ends with, even for a configuration with no `resolvers` section at all:
-  `Resolvers section default` / ` nameserver 127.0.0.53:` and the sixteen counters at 0 (the first
-  `nameserver` of `/etc/resolv.conf`; `show stat domain resolvers` has the row `127.0.0.53,default,0,...`).
-  With no section Alcyon prints `No resolvers found` (HAProxy never does). The counters are the
+  resolution times out), as in HAProxy. As in HAProxy, Alcyon creates an implicit `default`
+  section from `/etc/resolv.conf` when no section is named `default` (C0241; not in the `-W`
+  master, and dropped silently when the file cannot be read or has no usable `nameserver`
+  line), so `show resolvers` (T485) ends with its block even for a configuration with no
+  `resolvers` section at all: `Resolvers section default` / ` nameserver 127.0.0.53:` and the
+  sixteen counters at 0 (the first `nameserver` of `/etc/resolv.conf`; `show stat domain
+  resolvers` has the row `127.0.0.53,default,0,...`). The counters are the
   sixteen of `show resolvers` per nameserver, bumped where `resolv_process_responses` bumps them,
   also readable as `haproxy_resolver_<counter>{resolver=,nameserver=}` (the name `send_error` for
   `snd_error`; scrape with `scope=resolver`; the reference binary here has no exporter, so the
@@ -830,7 +830,7 @@ Left out, because Alcyon does not count them (printing 0 would pass a default fo
 | `haproxy_{frontend,backend,server}_{req,res}_bytes_{in,out}_total` | bytes by direction are not tracked |
 | `haproxy_server_{idle,private_idle,unsafe_idle,safe_idle,used,need}_connections_current` | no per-server connection pool gauges |
 | `haproxy_{backend,server}_last_session_seconds` | `lastsess` is not tracked |
-| `haproxy_resolver_*` | present once a `resolvers` section is configured (T485); HAProxy always has the implicit `default` section, Alcyon does not build it |
+| `haproxy_resolver_*` | present once a `resolvers` section is configured (T485); the implicit `default` section (C0241) is built like any other, so its rows appear too |
 | `haproxy_frontend_intercepted_requests_total`, `haproxy_{frontend,backend}_http_cache_hint_hits_total` | not tracked |
 | `haproxy_backend_agg_server_status`, `_agg_server_check_status`, `_agg_check_status`, `haproxy_server_check_status`, `haproxy_server_agent_*` | per-state check/agent aggregates; Alcyon has no agent checks |
 
