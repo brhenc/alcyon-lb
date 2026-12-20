@@ -68,6 +68,7 @@ mod quic_ack_frequency;
 mod ssl_zero_buffers;
 mod zero_spares;
 mod fail_alloc_keywords;
+mod tune_loop;
 mod hot_size;
 mod normalize_uri_experimental;
 mod node_description;

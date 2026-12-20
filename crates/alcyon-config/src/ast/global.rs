@@ -549,6 +549,21 @@ pub struct GlobalSection {
     /// session arenas to what `maxconn` implies at start, and keep the buffer pool there. Needs
     /// an explicit `maxconn` or `-m` (checked at load). Off when unset.
     pub memory_prealloc: Option<bool>,
+    /// `busy-polling`: busy-poll the event loop. Alcyon has no such knob, so the keyword is
+    /// accepted with a warning and this value is never read.
+    pub busy_polling: Option<bool>,
+    /// `tune.maxpollevents <n>`: the most events a poll call returns. Alcyon has no such knob,
+    /// so the keyword is accepted with a warning and this value is never read.
+    pub maxpollevents: Option<i64>,
+    /// `tune.events.max-events-at-once <n>`: the most events processed at once (1..=10000).
+    /// Alcyon has no such knob, so the keyword is accepted with a warning and this value is never read.
+    pub max_events_at_once: Option<i64>,
+    /// `tune.recv_enough <n>`: the read threshold (a short read is below it). Alcyon has no such
+    /// knob, so the keyword is accepted with a warning and this value is never read.
+    pub recv_enough: Option<usize>,
+    /// `tune.idletimer <ms>`: the idle-detection timer (0 disables it). Alcyon has no such knob,
+    /// so the keyword is accepted with a warning and this value is never read.
+    pub idletimer: Option<u16>,
     /// `tune.alcyon.crypto-provider ring|ring-alcyon` (Alcyon-only, T460): the rustls crypto provider
     /// of every TCP TLS configuration. Vanilla ring when unset.
     pub crypto_provider: Option<TlsCryptoProvider>,
@@ -922,6 +937,11 @@ impl Default for GlobalSection {
             buffers_reserve: Default::default(),
             memory_prealloc: Default::default(),
             quic_transport: Default::default(),
+            busy_polling: Default::default(),
+            maxpollevents: Default::default(),
+            max_events_at_once: Default::default(),
+            recv_enough: Default::default(),
+            idletimer: Default::default(),
             crypto_provider: Default::default(),
             bufsize: Default::default(),
             bufsize_small: Default::default(),
