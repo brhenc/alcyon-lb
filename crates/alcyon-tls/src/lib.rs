@@ -21,6 +21,7 @@ pub mod client_verify;
 pub mod config;
 pub mod conn;
 pub mod ja4;
+pub mod jws;
 pub mod provider;
 pub mod resolver;
 pub mod tcp;
@@ -35,6 +36,7 @@ pub use config::{
 };
 pub use alcyon_config::TlsCryptoProvider;
 pub use ja4::Ja4Parts;
+pub use jws::JwsAlg;
 pub use capture::{exclude_tls_grease, HelloTap, SslCapture};
 pub use resolver::AlcyonCertResolver;
 pub use transport::{LocalCert, RustlsTlsInfo};
