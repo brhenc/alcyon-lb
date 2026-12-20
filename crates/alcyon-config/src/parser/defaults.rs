@@ -21,8 +21,9 @@ pub(crate) fn parse_defaults_directive(
         "default_backend" => parse_default_backend(&mut defaults.default_backend, tokens, kw),
         "monitor-uri" => parse_monitor_uri(&mut defaults.monitor_uri, tokens, kw),
         "log-steps" => {
-            // HAProxy accepts `log-steps` in defaults but the steps are masked out of
-            // the inherited `to_log` (src/cfgparse-listen.c), so it has no effect.
+            // HAProxy accepts `log-steps` in defaults and it has no effect on the
+            // frontends (measured on 3.6-dev1: one log line per request, test
+            // `defaults_proxy_kw::l1`; steps apply only where `to_log == LW_LOGSTEPS`).
             // Validate the value, drop it, and warn rather than apply it silently.
             parse_log_steps(&mut None, tokens, kw)?;
             warn::push(kw.line, crate::ast::global::WarnStyle::Bare, &format!(
