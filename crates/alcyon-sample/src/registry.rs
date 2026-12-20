@@ -5048,6 +5048,22 @@ impl Registry {
             func: |ctx, _args| server_cert(ctx).map(|(_, c)| Sample::Str(alcyon_tls::x509::key_alg_name(c.key_oid).to_string())),
         });
         self.register_fetch(FetchDesc {
+            name: "ssl_s_s_dn",
+            out_type: SampleType::Str,
+            func: |ctx, args| {
+                let (_, c) = server_cert(ctx)?;
+                dn_sample(c.subject, args)
+            },
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_s_i_dn",
+            out_type: SampleType::Str,
+            func: |ctx, args| {
+                let (_, c) = server_cert(ctx)?;
+                dn_sample(c.issuer, args)
+            },
+        });
+        self.register_fetch(FetchDesc {
             name: "ssl_bc_curve",
             out_type: SampleType::Str,
             func: |ctx, _args| ctx.ssl_bc.and_then(|f| f.tls_info).and_then(|i| i.curve).map(|v| Sample::Str(v.to_string())),
