@@ -608,6 +608,7 @@ mod ssl_c_r_dn;
 mod show_ssl_cert_chain;
 mod ssl_fetches;
 mod ssl_fc_has;
+mod ssl_fc_random;
 mod ssl_bc_sni_alpn;
 mod ssl_extra_files;
 mod ssl_maxrecord;
