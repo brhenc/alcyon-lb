@@ -1140,7 +1140,15 @@ fn chash_server_key(proxy: &Proxy, idx: usize) -> u32 {
             None => puid.wrapping_mul(SRV_EWGHT_RANGE),
         },
         alcyon_config::ast::HashKey::AddrPort => match proxy.srv_set().addr_get(idx).filter(|_| !proxy.server_rmaint(idx)) {
-            Some(addr) => server_addr_key(addr, full_hash(addr.port() as u32)),
+            Some(addr) => {
+                // `server_get_inetaddr` (src/server.c): a server with a port offset has
+                // `svc_port` equal to the offset itself (`+10` -> `10`, `-10` -> the offset
+                // cast to `unsigned int`); every other server has the port, or `0` for no
+                // port.
+                let ofst = proxy.srv_set().port_ofst_at(idx);
+                let svc = if ofst != 0 { ofst as u32 } else { addr.port() as u32 };
+                server_addr_key(addr, full_hash(svc))
+            },
             None => puid.wrapping_mul(SRV_EWGHT_RANGE),
         },
     }
