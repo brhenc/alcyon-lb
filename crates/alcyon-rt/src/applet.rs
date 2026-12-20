@@ -76,6 +76,18 @@ pub struct AppletContext<'a> {
     /// The idle server connections of every worker (`show servers conn` reads them). None in
     /// the unit tests, which have no pools.
     pub idle_pools: Option<&'a Arc<crate::engine::IdlePools>>,
+    /// The global log targets (`log` lines outside a proxy), for `debug dev log`. None in the
+    /// unit tests, which have no log targets.
+    pub global_log: Option<GlobalLogCtx<'a>>,
+}
+
+/// The global log targets a `debug dev log` sends to: the resolved targets, the indices of
+/// the ones the global `log` lines made, the tag and the hostname.
+pub struct GlobalLogCtx<'a> {
+    pub targets: &'a [crate::syslog::SyslogTarget],
+    pub global: &'a [usize],
+    pub tag: &'a str,
+    pub hostname: &'a str,
 }
 
 /// The change guard (T637 S4, S6a): held by every command that changes the set of servers or
@@ -451,7 +463,7 @@ impl CliLevel {
             "show anon", "set anon on", "set anon off", "debug dev hash",
             // Checked by its handler: without `expert-mode on`, which only an admin can
             // set, it answers "restricted to expert mode only" whatever the level.
-            "debug dev loop",
+            "debug dev loop", "debug dev log",
         ] {
             if is(p) {
                 return Self::User;
@@ -1385,6 +1397,12 @@ impl CliApplet {
                     self.expert = arg == "on";
                     self.finish_msg("");
                 }
+            }
+        } else if cmd == "debug dev log" || cmd.starts_with("debug dev log ") {
+            if !self.expert {
+                self.finish_msg("This command is restricted to expert mode only.");
+            } else {
+                self.handle_debug_dev_log(cmd, ctx);
             }
         } else if cmd == "debug dev loop" || cmd.starts_with("debug dev loop ") {
             if !self.expert {
@@ -4543,6 +4561,31 @@ impl CliApplet {
     /// wall time, which is how the watchdog is tested (T361). `warn` says the loop is under
     /// control, so it is reported but not killed. A missing or bad `<ms>` is 0 (`atoi`).
     /// `isolated` is refused by the caller.
+    /// `debug dev log <words...>` (src/debug.c `debug_parse_cli_log`): the words after `log`,
+    /// joined by one space, are sent to the GLOBAL log targets through the context.
+    fn handle_debug_dev_log(&mut self, cmd: &str, ctx: &AppletContext) {
+        let rest = cmd.strip_prefix("debug dev log").unwrap_or("");
+        let words = cli_words(rest);
+        let mut buf = [0u8; 1024];
+        let mut len = 0usize;
+        for (i, w) in words.iter().enumerate() {
+            if i > 0 {
+                if len >= 1023 { break; }
+                buf[len] = b' ';
+                len += 1;
+            }
+            for &b in w.as_bytes() {
+                if len >= 1023 { break; }
+                buf[len] = b;
+                len += 1;
+            }
+        }
+        if let Some(g) = ctx.global_log.as_ref() {
+            crate::engine::send_global_log(g.targets, g.global, g.tag, g.hostname, &buf[..len]);
+        }
+        self.finish_msg("");
+    }
+
     fn debug_dev_loop(cmd: &str) {
         let mut words = cmd.split_whitespace().skip(3);
         let ms = words.next().map_or(0, |w| {
@@ -5325,6 +5368,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         }
     }
 
@@ -5373,6 +5417,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         };
         for step in [
             |a: &mut CliApplet, c: &mut AppletContext| a.handle_enable_server("be/s1", c),
@@ -5431,6 +5476,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         };
         assert!(!applet.resume_pending(pending, &mut ctx));
         counts.reply(0, 1);
@@ -5841,6 +5887,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         };
         // `srv-unknown`: a server in retirement is not yet unknown -> wait; otherwise it is
         // not scheduled for purge.
@@ -6266,6 +6313,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         };
 
         // A condition that already holds answers `Done.` (a server in maintenance is removable).
