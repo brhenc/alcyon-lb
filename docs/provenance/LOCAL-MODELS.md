@@ -52,7 +52,7 @@ How the code came in:
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
 | Ternary-Bonsai-2.5-27B | 88 |
-| Inkling-2-Mini-Prime v1.1 | 71 |
+| Inkling-2-Mini-Prime v1.1 | 72 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
@@ -462,6 +462,7 @@ How the code came in:
 | 2026-12-19 | C0260-STICKSTORETCP | Inkling-2-Mini-Prime v1.1 | `e8a71686d9` | not recorded | unmodified model output |
 | 2026-12-19 | C0369-CLIMAXPAY | Inkling-2-Mini-Prime v1.1 | `4953d05b1c` | not recorded | unmodified model output |
 | 2026-12-19 | C0372-SETSRVHEALTHSTOP | Inkling-2-Mini-Prime v1.1 | `debd9f421c` | not recorded | unmodified model output |
+| 2026-12-20 | C0196-FLAKYSMAXBECONN | Inkling-2-Mini-Prime v1.1 | `ac1c0d6b19` | not recorded | unmodified model output |
 | 2026-12-20 | C0329-TUNEH2NUM | Inkling-2-Mini-Prime v1.1 | `b544f85870` | not recorded | unmodified model output |
 | 2026-12-20 | C0330-RESOLVERSTIMEOUT | Inkling-2-Mini-Prime v1.1 | `57eff679f4` | not recorded | unmodified model output |
 | 2026-12-20 | C0331-REDIRSLASH | Inkling-2-Mini-Prime v1.1 | `ee17e86232` | not recorded | unmodified model output |
