@@ -1191,7 +1191,12 @@ pub(crate) fn write_server_row(
     r.set("lastchg", proxy.ids.server_lastchg(s_idx, c.last_chg.load(std::sync::atomic::Ordering::Relaxed)));
     fill_counters(&mut r, &n, c, proxy.mode == alcyon_config::Mode::Http, true);
     r.set("uweight", uweight);
-    r.set("throttle", srv.map_or(100, |s| s.throttle()));
+    // `throttle` is filled only during a slowstart warm-up of a server that is not draining
+    // (`SRV_ST_STARTING && !server_is_draining`, stats-proxy.c); elsewhere it is empty, and
+    // `typed`/`json` leave it out.
+    if let Some(t) = srv.map(|s| s.throttle()).filter(|&t| t < 100 && uweight != 0) {
+        r.set("throttle", t);
+    }
     let (wretr, wredis, econ) = proxy.srv_set().retr(s_idx);
     r.set("econ", econ);
     r.set("wretr", wretr);

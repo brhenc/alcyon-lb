@@ -32,8 +32,9 @@ impl Proxy {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// `(weight, uweight, throttle)` of server `name` in `show stat`.
-    fn server_stats(&self, name: &str) -> (u32, u32, u32) {
+    /// `(weight, uweight, throttle)` of server `name` in `show stat`. `throttle` is
+    /// empty outside a warm-up (`SRV_ST_STARTING` only, stats-proxy.c), so `None`.
+    fn server_stats(&self, name: &str) -> (u32, u32, Option<u32>) {
         let out = self.query("show stat");
         let mut lines = out.lines();
         let header = lines.next().expect("header");
@@ -45,7 +46,7 @@ impl Proxy {
                 return (
                     f[at("weight")].parse().unwrap(),
                     f[at("uweight")].parse().unwrap(),
-                    f[at("throttle")].parse().unwrap(),
+                    (!f[at("throttle")].is_empty()).then(|| f[at("throttle")].parse().unwrap()),
                 );
             }
         }
@@ -113,7 +114,7 @@ fn start(slowstart_s: u32) -> (Proxy, Arc<Mutex<u64>>, Arc<Mutex<u64>>) {
     // Both servers UP.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if proxy.server_stats("s1").2 == 100 && proxy.server_stats("s2").2 == 100 {
+        if proxy.server_stats("s1").2.is_none() && proxy.server_stats("s2").2.is_none() {
             break;
         }
         assert!(Instant::now() < deadline, "servers never settled");
@@ -130,12 +131,12 @@ fn slowstart_ramps_weight_and_throttle_after_enable() {
     // First second of the warm-up: w = 1, so weight = ceil(100/16) = 7 and
     // throttle = (100*100+15)/(16*100) = 6, while the user weight stays 100.
     let (weight, uweight, throttle) = proxy.server_stats("s1");
-    assert_eq!((weight, uweight, throttle), (7, 100, 6), "first warm-up second");
-    assert_eq!(proxy.server_stats("s2"), (100, 100, 100), "s2 has no slowstart");
-    // The warm-up ends: full weight and throttle back to 100.
+    assert_eq!((weight, uweight, throttle), (7, 100, Some(6)), "first warm-up second");
+    assert_eq!(proxy.server_stats("s2"), (100, 100, None), "s2 has no slowstart");
+    // The warm-up ends: full weight, and no throttle any more.
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
-        if proxy.server_stats("s1") == (100, 100, 100) {
+        if proxy.server_stats("s1") == (100, 100, None) {
             break;
         }
         assert!(Instant::now() < deadline, "warm-up never ended: {:?}", proxy.server_stats("s1"));
