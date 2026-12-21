@@ -1638,7 +1638,7 @@ pub fn status_of(head: &str) -> u16 {
 /// (the proxy passes its own setting to [`alcyon_proto::h1::scan_request_line`]).
 #[must_use]
 pub fn request_version_invalid(buf: &[u8]) -> bool {
-    alcyon_proto::h1::scan_request_line(buf, false) == alcyon_proto::h1::ReqLineScan::Invalid
+    alcyon_proto::h1::scan_request_line(buf, false, 0) == alcyon_proto::h1::ReqLineScan::Invalid
 }
 
 /// Whether the request line in `buf` is one `HAProxy` answers with a 414 (T282): once its

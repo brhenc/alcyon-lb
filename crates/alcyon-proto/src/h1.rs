@@ -173,6 +173,12 @@ pub struct H1Parser {
     /// `option accept-unsafe-violations-in-http-request`: a `#` in the request target, and
     /// a forbidden character in an authority, are let through. Kept across `reset`.
     pub accept_unsafe_request: bool,
+    /// `global acceptable-http-request-violations` (`crate::vio`): the violations
+    /// `accept_unsafe_request` may relax. `u32::MAX` (`all`) when unset. Kept across `reset`.
+    pub acc_hreq_vio: u32,
+    /// The parser reads wire bytes (as opposed to a head written from decoded fields by
+    /// `finish_request_head`): the `TRACE`-with-a-body check runs only then.
+    pub wire: bool,
     /// Global `h1-accept-payload-with-any-method`: let a HTTP/1.0 `GET`/`HEAD`/`DELETE` request
     /// that carries a body through instead of refusing it with `413 Payload Too Large`.
     /// Kept across `reset`.
@@ -217,25 +223,29 @@ struct ParsedLine {
     /// `GET`, `HEAD` or `DELETE`.
     bodiless: bool,
     connect: bool,
+    /// `TRACE`: a body is the `trace-with-content` violation.
+    trace: bool,
 }
 
 impl ParsedLine {
-    fn of(method: &[u8], uri: &[u8], version: &[u8], accept_unsafe: bool) -> Self {
+    fn of(method: &[u8], uri: &[u8], version: &[u8], accept_unsafe: bool, acc_vio: u32) -> Self {
         ParsedLine {
             target: crate::authority::Target::of(uri),
             http11: version_is_11(version),
-            // An unknown version (`HTTP/1.10`, `FOO`) is HTTP/1.0, but only with the option;
-            // without it the parser refused it, so the check is free on the common path.
-            http10: version == b"HTTP/1.0" || (accept_unsafe && !is_http_version_bytes(version)),
+            // An unknown version (`HTTP/1.10`, `FOO`) is HTTP/1.0, but only with the option
+            // and the `invalid-version-string` bit; without it the parser refused it, so
+            // the check is free on the common path.
+            http10: version == b"HTTP/1.0" || (accept_unsafe && acc_vio & crate::vio::VIO_VERSION_STRING != 0 && !is_http_version_bytes(version)),
             bodiless: [&b"GET"[..], b"HEAD", b"DELETE"].contains(&method),
             connect: method.eq_ignore_ascii_case(b"CONNECT"),
+            trace: method.eq_ignore_ascii_case(b"TRACE"),
         }
     }
 
     /// The line `method <target> HTTP/1.1` of an HTTP/2 or HTTP/3 request, whose target the
     /// writer of the head already read.
     fn of_h11(method: &[u8], target: crate::authority::Target) -> Self {
-        ParsedLine { target, http11: true, http10: false, bodiless: [&b"GET"[..], b"HEAD", b"DELETE"].contains(&method), connect: method.eq_ignore_ascii_case(b"CONNECT") }
+        ParsedLine { target, http11: true, http10: false, bodiless: [&b"GET"[..], b"HEAD", b"DELETE"].contains(&method), connect: method.eq_ignore_ascii_case(b"CONNECT"), trace: method.eq_ignore_ascii_case(b"TRACE") }
     }
 }
 
@@ -411,6 +421,8 @@ impl H1Parser {
             prev_delim_len: 2,
             head_rewritten: false,
             accept_unsafe_request: false,
+            acc_hreq_vio: u32::MAX,
+            wire: false,
             h1_accept_payload_with_any_method: false,
             h1_do_not_close_on_insecure_t_e: false,
             glitch: false,
@@ -496,7 +508,9 @@ impl H1Parser {
                 key |= value.len() == 24;
             }
         }
-        if conn_upg && websocket && !key && !self.accept_unsafe_request {
+        if conn_upg && websocket && !key
+            && !(self.accept_unsafe_request && self.acc_hreq_vio & crate::vio::VIO_WEBSOCKET_KEY != 0)
+        {
             self.phase = H1Phase::Error;
             return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket handshake without a valid Sec-WebSocket-Key"));
         }
@@ -639,7 +653,7 @@ impl H1Parser {
     /// the server as it came (blanks, a version from 1.1 up but `HTTP/1.1`, a bare LF) has
     /// the head forwarded from the HTX.
     fn parse_request_line(&mut self, input: &[u8], htx: &mut HtxSlice<'_>) -> io::Result<usize> {
-        let span = match scan_request_line(input, self.accept_unsafe_request) {
+        let span = match scan_request_line(input, self.accept_unsafe_request, self.acc_hreq_vio) {
             ReqLineScan::Incomplete => return Ok(0),
             ReqLineScan::Invalid => {
                 self.phase = H1Phase::Error;
@@ -650,23 +664,23 @@ impl H1Parser {
         let (method, uri, version) = (&input[span.method], &input[span.uri], &input[span.version]);
         if method.is_ascii() && uri.is_ascii() && version.is_ascii() {
             // The usual line: kept as bytes, nothing read as text.
-            check_request_target_bytes(method, uri, self.accept_unsafe_request)?;
+            check_request_target_bytes(method, uri, self.accept_unsafe_request, self.acc_hreq_vio)?;
             htx.push_req_line_ascii(method, uri, version)
                 .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         } else if self.accept_unsafe_request {
             // A target past ASCII, with the option: kept as its bytes, as it came. A line that is
             // not valid UTF-8 is forwarded unmodified (it cannot be read as text).
-            check_request_target_bytes(method, uri, self.accept_unsafe_request)?;
+            check_request_target_bytes(method, uri, self.accept_unsafe_request, self.acc_hreq_vio)?;
             let r = htx.push_req_line_bytes(method, uri, version);
             r.map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         } else {
             // A byte outside ASCII: the HTX holds text, and a line that is not UTF-8 is refused.
             let (m, u, v) = (line_text(method)?, line_text(uri)?, line_text(version)?);
-            check_request_target(m, u, self.accept_unsafe_request)?;
+            check_request_target(m, u, self.accept_unsafe_request, self.acc_hreq_vio)?;
             htx.push_req_line(m, u, v)
                 .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         }
-        self.line = Some(ParsedLine::of(method, uri, version, self.accept_unsafe_request));
+        self.line = Some(ParsedLine::of(method, uri, version, self.accept_unsafe_request, self.acc_hreq_vio));
         self.prev_delim_len = span.eol_len;
         self.head_rewritten |= span.eol_len == 1 || !span.canonical;
         self.phase = H1Phase::Headers;
@@ -726,10 +740,13 @@ impl H1Parser {
                 return Ok(line_end + delim_len);
             }
 
-            // With the option, a header whose name carries a non-token character is dropped (T281),
-            // not refused: it is not added to the HTX, and the head is rewritten.
+            // With the option and the `non-token-in-header-name` bit, a header whose name
+            // carries a non-token character is dropped (T281), not refused: it is not added
+            // to the HTX, and the head is rewritten.
             let (name, value) = if self.accept_unsafe_request && !self.is_response {
-                match parse_header_field_relaxed(header_bytes)? {
+                let name_ok = self.acc_hreq_vio & crate::vio::VIO_HDR_NAME_NON_TOK != 0;
+                let nul_ok = self.acc_hreq_vio & crate::vio::VIO_HDR_VALUE_NUL != 0;
+                match parse_header_field_relaxed(header_bytes, name_ok, nul_ok)? {
                     None => {
                         // A dropped header: a following obs-fold is skipped with it, as with any header that is not sent.
                         self.head_rewritten = true;
@@ -821,7 +838,7 @@ impl H1Parser {
         let end = htx.region().head_end;
         let (span, in_place) = {
             let input = &htx.as_ref().buf()[at..end];
-            let span = match scan_request_line(input, self.accept_unsafe_request) {
+            let span = match scan_request_line(input, self.accept_unsafe_request, self.acc_hreq_vio) {
                 ReqLineScan::Incomplete => return Ok(0),
                 ReqLineScan::Invalid => {
                     self.phase = H1Phase::Error;
@@ -841,12 +858,12 @@ impl H1Parser {
             // it is not UTF-8).
             let in_place = method.is_ascii() && uri.is_ascii() && version.is_ascii() || self.accept_unsafe_request;
             if in_place {
-                check_request_target_bytes(method, uri, self.accept_unsafe_request)?;
+                check_request_target_bytes(method, uri, self.accept_unsafe_request, self.acc_hreq_vio)?;
             } else {
-                check_request_target(line_text(method)?, line_text(uri)?, self.accept_unsafe_request)?;
+                check_request_target(line_text(method)?, line_text(uri)?, self.accept_unsafe_request, self.acc_hreq_vio)?;
                 line_text(version)?;
             }
-            self.line = Some(ParsedLine::of(method, uri, version, self.accept_unsafe_request));
+            self.line = Some(ParsedLine::of(method, uri, version, self.accept_unsafe_request, self.acc_hreq_vio));
             (span, in_place)
         };
         let r = if in_place {
@@ -943,10 +960,13 @@ impl H1Parser {
                 }
                 if self.last_dropped { Line::DroppedFold } else { Line::Fold(header_bytes.to_vec()) }
             } else {
-                // The in-place path only parses request heads; with the option a non-token name
-                // is dropped (`None`) rather than rejected, otherwise it is strict.
+                // The in-place path only parses request heads; with the option and the
+                // `non-token-in-header-name` bit a non-token name is dropped (`None`) rather
+                // than rejected, otherwise it is strict.
                 let field = if self.accept_unsafe_request {
-                    parse_header_field_relaxed(header_bytes)?
+                    let name_ok = self.acc_hreq_vio & crate::vio::VIO_HDR_NAME_NON_TOK != 0;
+                    let nul_ok = self.acc_hreq_vio & crate::vio::VIO_HDR_VALUE_NUL != 0;
+                    parse_header_field_relaxed(header_bytes, name_ok, nul_ok)?
                 } else {
                     Some(parse_header_field(header_bytes)?)
                 };
@@ -1111,7 +1131,7 @@ impl H1Parser {
             // Where the one `Host` is, when there is at most one: not looked for again.
             let one_host = (self.hosts <= 1).then(|| (self.hosts == 1).then_some(self.host_at));
             let known = crate::authority::Known { one_host, target: self.line.map(|l| l.target) };
-            match crate::authority::check_and_normalize_with(htx, self.accept_unsafe_request, known) {
+            match crate::authority::check_and_normalize_with(htx, self.accept_unsafe_request, self.acc_hreq_vio, known) {
                 Ok(rewritten) => self.head_rewritten |= rewritten,
                 Err(e) => {
                     self.phase = H1Phase::Error;
@@ -1297,7 +1317,7 @@ impl H1Parser {
         // (A request head's headers come after its line: `parse_request_line` set it.)
         let req_line = if self.is_response { None } else { self.line };
         debug_assert!(
-            req_line.is_none_or(|l| htx.as_ref().req_line_bytes().map(|r| ParsedLine::of(r.method, r.uri, r.version, self.accept_unsafe_request)).is_some_and(|h| (h.http11, h.http10, h.bodiless, h.connect) == (l.http11, l.http10, l.bodiless, l.connect))),
+            req_line.is_none_or(|l| htx.as_ref().req_line_bytes().map(|r| ParsedLine::of(r.method, r.uri, r.version, self.accept_unsafe_request, self.acc_hreq_vio)).is_some_and(|h| (h.http11, h.http10, h.bodiless, h.connect) == (l.http11, l.http10, l.bodiless, l.connect))),
             "the parser's request line"
         );
         let res_version = if self.is_response { htx.res_line().map(|r| r.version) } else { None };
@@ -1319,6 +1339,16 @@ impl H1Parser {
             // DELETE with a body is 413 (unless the global `h1-accept-payload-with-any-method`
             // is set), then any coding but chunked is 422.
             let body = self.is_chunked || self.content_length.is_some_and(|n| n > 0);
+            if self.wire && body && req_line.is_some_and(|l| l.trace)
+                && !(self.accept_unsafe_request && self.acc_hreq_vio & crate::vio::VIO_TRACE_CONTENT != 0)
+            {
+                // A `TRACE` carrying a body is the `trace-with-content` violation
+                // (`http_ana.c`, `HTTP_VIO_TRACE_CONTENT`): 400 unless the option and
+                // the bit let it through. Only a wire head is checked here; a head
+                // written from decoded fields keeps the behaviour it had.
+                self.phase = H1Phase::Error;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "TRACE request with a body"));
+            }
             if !self.h1_accept_payload_with_any_method && !is_http11 && body && bodiless_method {
                 self.phase = H1Phase::Error;
                 return Err(Refusal::error(413, "HTTP/1.0 GET/HEAD/DELETE with a body"));
@@ -1565,12 +1595,13 @@ pub enum ReqLineScan {
 /// Reads the request line at the start of `buf` as `HAProxy`'s parser does
 /// (`h1_headers_to_hdr_list` from `H1_MSG_RQMETH`, then `h1_process_req_vsn`): a method of
 /// token bytes, spaces or tabs, a target of the bytes 0x21 to 0x7e (`#` and bytes from 0x80
-/// on only with `accept_unsafe`), spaces or tabs, and `HTTP/<digit>.<digit>` ended by CRLF
-/// or LF. A refused byte is found before the line is whole, as `HAProxy` answers it at once.
-/// No version (an HTTP/0.9 request) is refused as well. With the option, a version that is not
+/// on only with `accept_unsafe` and the matching bit of `acc_vio`), spaces or tabs, and
+/// `HTTP/<digit>.<digit>` ended by CRLF or LF. A refused byte is found before the line is
+/// whole, as `HAProxy` answers it at once. No version (an HTTP/0.9 request) is refused as
+/// well. With the option and the `invalid-version-string` bit, a version that is not
 /// HTTP/d.d is accepted and handled as HTTP/1.0. One pass, no allocation.
 #[must_use]
-pub fn scan_request_line(buf: &[u8], accept_unsafe: bool) -> ReqLineScan {
+pub fn scan_request_line(buf: &[u8], accept_unsafe: bool, acc_vio: u32) -> ReqLineScan {
     use ReqLineScan::{Complete, Incomplete, Invalid};
     let len = buf.len();
     let spht = |b: u8| b == b' ' || b == b'\t';
@@ -1592,9 +1623,9 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool) -> ReqLineScan {
     let mut glitch = false;
     while i < len {
         match buf[i] {
-            b'#' if !accept_unsafe => return Invalid,
+            b'#' if !accept_unsafe || acc_vio & crate::vio::VIO_URL_FRAG == 0 => return Invalid,
             b'#' => glitch = true,
-            0x80.. if accept_unsafe => glitch = true,
+            0x80.. if accept_unsafe && acc_vio & crate::vio::VIO_URL_NON_ASCII != 0 => glitch = true,
             0x21..=0x7e => {}
             _ => break,
         }
@@ -1631,9 +1662,9 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool) -> ReqLineScan {
     };
     let v = &buf[start..i];
     if !matches!(v, [b'H', b'T', b'T', b'P', b'/', a, b'.', b] if a.is_ascii_digit() && b.is_ascii_digit()) {
-        // `accept-unsafe-violations-in-http-request`: a non-empty version that is not
-        // `HTTP/d.d` is accepted and handled as HTTP/1.0.
-        if !accept_unsafe || v.is_empty() {
+        // `accept-unsafe-violations-in-http-request` with the `invalid-version-string`
+        // bit: a non-empty version that is not `HTTP/d.d` is accepted and handled as HTTP/1.0.
+        if !accept_unsafe || acc_vio & crate::vio::VIO_VERSION_STRING == 0 || v.is_empty() {
             return Invalid;
         }
     }
@@ -1645,10 +1676,10 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool) -> ReqLineScan {
 /// hold a byte `HAProxy`'s parser refuses (`H1_MSG_HDR_FIRST` to `H1_MSG_HDR_L2_LWS`): a
 /// first line that starts with a blank, a name byte that is not a token or an empty name, a
 /// NUL in a value, a CR not followed by LF. It answers 400 at that byte; waiting for the
-/// rest of the head would be a 408. Without `accept_unsafe` only, which lets the name and
-/// NUL bytes through. One pass, no allocation.
+/// rest of the head would be a 408. Only `accept_unsafe` with the matching bit of `acc_vio`
+/// lets the name and NUL bytes through. One pass, no allocation.
 #[must_use]
-pub fn header_lines_invalid(buf: &[u8], mut at: usize, accept_unsafe: bool) -> bool {
+pub fn header_lines_invalid(buf: &[u8], mut at: usize, accept_unsafe: bool, acc_vio: u32) -> bool {
     let len = buf.len();
     let mut first = true;
     // After a CR: the LF, or nothing yet.
@@ -1665,14 +1696,18 @@ pub fn header_lines_invalid(buf: &[u8], mut at: usize, accept_unsafe: bool) -> b
                 if name == len {
                     return false;
                 }
-                if (name == at || buf[name] != b':') && !accept_unsafe {
+                if (name == at || buf[name] != b':')
+                    && !(accept_unsafe && acc_vio & crate::vio::VIO_HDR_NAME_NON_TOK != 0)
+                {
                     return true;
                 }
                 at = name;
             }
         }
         // The value (or what follows a name with unsafe bytes), to its line's end.
-        let Some(p) = buf[at..].iter().position(|&b| b == b'\r' || b == b'\n' || (b == 0 && !accept_unsafe)) else {
+        let Some(p) = buf[at..].iter().position(|&b| {
+            b == b'\r' || b == b'\n' || (b == 0 && !(accept_unsafe && acc_vio & crate::vio::VIO_HDR_VALUE_NUL != 0))
+        }) else {
             return false;
         };
         at += p;
@@ -1977,7 +2012,7 @@ fn parse_request_line_borrowed(line: &str) -> io::Result<(&str, &str, &str)> {
     // is a 400 (measured on 3.5-dev8-885761-29, T286).
     let version_str = parts.next().filter(|v| is_http_version(v) && line.ends_with(v)).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid HTTP version"))?;
     // (A fourth token is refused above: the version is the last token of the line.)
-    check_request_target(method_str, uri, false)?;
+    check_request_target(method_str, uri, false, 0)?;
     Ok((method_str, uri, version_str))
 }
 
@@ -1993,7 +2028,7 @@ pub fn check_request_line(method: &str, uri: &str) -> io::Result<()> {
     if method.is_empty() || !method.bytes().all(is_tchar) || uri.is_empty() || !uri.as_bytes().iter().all(target_ok) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid request line"));
     }
-    check_request_target(method, uri, false)
+    check_request_target(method, uri, false, 0)
 }
 
 /// The end of a request head written as HTX blocks from decoded fields (E1), its line
@@ -2019,7 +2054,7 @@ pub fn finish_request_head(htx: &mut HtxSlice<'_>, method: &str, uri: &str, scan
             p.seen &= !SEEN_CL;
         }
     } else {
-        p.line = Some(ParsedLine::of(method.as_bytes(), uri.as_bytes(), b"HTTP/1.1", false));
+        p.line = Some(ParsedLine::of(method.as_bytes(), uri.as_bytes(), b"HTTP/1.1", false, 0));
         #[cfg(debug_assertions)]
         count_head_walk();
         let sref = htx.as_ref();
@@ -2066,12 +2101,12 @@ fn append_fold(htx: &mut HtxSlice<'_>, prefix: &str, folded: &[u8]) -> Result<()
     }
 }
 
-fn check_request_target(method_str: &str, uri: &str, accept_unsafe: bool) -> io::Result<()> {
-    check_request_target_bytes(method_str.as_bytes(), uri.as_bytes(), accept_unsafe)
+fn check_request_target(method_str: &str, uri: &str, accept_unsafe: bool, acc_vio: u32) -> io::Result<()> {
+    check_request_target_bytes(method_str.as_bytes(), uri.as_bytes(), accept_unsafe, acc_vio)
 }
 
 /// [`check_request_target`] on the bytes of the line.
-fn check_request_target_bytes(method: &[u8], uri: &[u8], accept_unsafe: bool) -> io::Result<()> {
+fn check_request_target_bytes(method: &[u8], uri: &[u8], accept_unsafe: bool, acc_vio: u32) -> io::Result<()> {
     // Request-target forms (RFC 9112 section 3.2), as HAProxy's H1 parser enforces them
     // (`reg-tests/http-messaging/h1_request_target_validation.vtc`): origin-form `/...`,
     // absolute-form `scheme://authority...` with any scheme, asterisk-form only for
@@ -2089,7 +2124,7 @@ fn check_request_target_bytes(method: &[u8], uri: &[u8], accept_unsafe: bool) ->
         })
     };
     let is_valid = match method {
-        b"CONNECT" => !uri.starts_with(b"/") && find(uri).is_none() && (uri.contains(&b':') || accept_unsafe),
+        b"CONNECT" => !uri.starts_with(b"/") && find(uri).is_none() && (uri.contains(&b':') || (accept_unsafe && acc_vio & crate::vio::VIO_AUTH_CONNECT_INV != 0)),
         b"OPTIONS" => uri == b"*" || uri.starts_with(b"/") || absolute_form(uri),
         _ => uri.starts_with(b"/") || absolute_form(uri),
     };
@@ -2152,12 +2187,26 @@ fn parse_header_field(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
     Ok((name, header_field_value(val)))
 }
 
-/// [`parse_header_field`], but with `accept-unsafe-violations-in-http-request`: a name with a
-/// non-token character is dropped (`None`) rather than rejected, and a NUL in the value is kept.
-fn parse_header_field_relaxed(line: &[u8]) -> io::Result<Option<(&[u8], &[u8])>> {
+/// [`parse_header_field`], but with `accept-unsafe-violations-in-http-request`: with
+/// `name_ok` a name with a non-token character is dropped (`None`) rather than rejected,
+/// and with `nul_ok` a NUL in the value is kept. Each flag is the option together with
+/// its violation's bit of `global acceptable-http-request-violations`.
+fn parse_header_field_relaxed(line: &[u8], name_ok: bool, nul_ok: bool) -> io::Result<Option<(&[u8], &[u8])>> {
     let (name, val) = header_field_parts(line)?;
     if !name.iter().copied().all(is_tchar) {
-        return Ok(None);
+        if name_ok {
+            return Ok(None);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid character in header field name",
+        ));
+    }
+    if !nul_ok && val.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid character in header field value",
+        ));
     }
     Ok(Some((name, header_field_value(val))))
 }
@@ -2445,20 +2494,20 @@ mod request_target_tests {
         for head in heads {
             for n in 1..=head.len() {
                 let p = &head[..n];
-                let scan = scan_request_line(p, false);
+                let scan = scan_request_line(p, false, 0);
                 assert_ne!(scan, ReqLineScan::Invalid, "{p:?} refused");
                 if let ReqLineScan::Complete(l) = scan {
-                    assert!(!header_lines_invalid(p, l.eol + l.eol_len, false), "{p:?} refused");
+                    assert!(!header_lines_invalid(p, l.eol + l.eol_len, false, 0), "{p:?} refused");
                 }
             }
         }
         let refused: [&[u8]; 5] = [b"GET /\0", b"GE(", b"GET / HTTP/1.1 ", b"GET / HTTP/1.1\r\r", b"GET  \x80"];
         for p in refused {
-            assert_eq!(scan_request_line(p, false), ReqLineScan::Invalid, "{p:?}");
+            assert_eq!(scan_request_line(p, false, 0), ReqLineScan::Invalid, "{p:?}");
         }
-        assert!(matches!(scan_request_line(b"GET /\x80# HTTP/1.1\r\n", true), ReqLineScan::Complete(_)));
-        assert!(header_lines_invalid(b"GET / HTTP/1.1\r\n\tX: y\r\n", 16, false));
-        assert!(!header_lines_invalid(b"GET / HTTP/1.1\r\nX\0: y\0\r\n", 16, true));
+        assert!(matches!(scan_request_line(b"GET /\x80# HTTP/1.1\r\n", true, u32::MAX), ReqLineScan::Complete(_)));
+        assert!(header_lines_invalid(b"GET / HTTP/1.1\r\n\tX: y\r\n", 16, false, 0));
+        assert!(!header_lines_invalid(b"GET / HTTP/1.1\r\nX\0: y\0\r\n", 16, true, u32::MAX));
     }
 
     /// Where `show errors` points at a refused request head (measured on

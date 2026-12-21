@@ -57,7 +57,7 @@ How the code came in:
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
 | gemini-4-carbon-medium | 2 |
-| Muse Glimmer 1.5 30B | 28 |
+| Muse Glimmer 1.5 30B | 31 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
 
 ## Commits
@@ -512,6 +512,8 @@ How the code came in:
 | 2026-12-20 | HASHKEYDNS | Inkling-2-Mini-Prime v1.1 | `3be4f5c451` | not recorded | unmodified model output |
 | 2026-12-20 | HASHKEYDYN | Inkling-2-Mini-Prime v1.1 | `1efec327ee` | not recorded | unmodified model output |
 | 2026-12-20 | HASHKEYMAP | Inkling-2-Mini-Prime v1.1 | `8bb129a61e` | not recorded | unmodified model output |
+| 2026-12-20 | HTTPVIO36 | Muse Glimmer 1.5 30B | `1b8065d723` | not recorded | unmodified model output |
+| 2026-12-20 | HV12 | Muse Glimmer 1.5 30B | `36808f127b` | not recorded | unmodified model output |
 | 2026-12-20 | SSLMAXREC2 | Inkling-2-Mini-Prime v1.1 | `3927903b17` | not recorded | unmodified model output |
 | 2026-12-21 | BYTESOUT36 | Muse Glimmer 1.5 30B | `ea7f6b7fd6` | not recorded | unmodified model output |
 | 2026-12-21 | C0226-SSLCERTNEWDEL | Muse Glimmer 1.5 30B | `fafe0b164d` | not recorded | unmodified model output |
@@ -526,5 +528,6 @@ How the code came in:
 | 2026-12-21 | C0388-SPOECORE | Muse Glimmer 1.5 30B | `83e2f42227` | not recorded | unmodified model output |
 | 2026-12-21 | C0389-SENDSPOEGRP | Muse Glimmer 1.5 30B | `ea0bd3a417` | not recorded | unmodified model output |
 | 2026-12-21 | CLIHELP36 | Muse Glimmer 1.5 30B | `7133dc71c3` | not recorded | unmodified model output |
+| 2026-12-21 | HTTPVIO36 | Muse Glimmer 1.5 30B | `bfad8d3e41` | not recorded | unmodified model output |
 | 2026-12-21 | TRIAGEFIX | Muse Glimmer 1.5 30B | `d2b127cf14` | not recorded | unmodified model output |
 | 2026-12-21 | UNIXOWNER | Muse Glimmer 1.5 30B | `d99365dac2` | not recorded | unmodified model output |

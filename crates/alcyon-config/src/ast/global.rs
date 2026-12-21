@@ -503,6 +503,14 @@ pub struct GlobalSection {
     /// `Transfer-Encoding` and `Content-Length`, its `Content-Length` is still dropped but
     /// the connection is not closed after the response.
     pub h1_do_not_close_on_insecure_t_e: bool,
+    /// `acceptable-http-request-violations`: the bitmask of HTTP/1 request violations an
+    /// `option accept-unsafe-violations-in-http-request` frontend may relax (`global.acc_hreq_vio`);
+    /// all bits set (`u32::MAX`) when unset, as in `haproxy.c`.
+    pub acc_hreq_vio: u32,
+    /// `acceptable-http-response-violations`: the bitmask of HTTP/1 response violations an
+    /// `option accept-unsafe-violations-in-http-response` backend may relax (`global.acc_hres_vio`);
+    /// all bits set (`u32::MAX`) when unset.
+    pub acc_hres_vio: u32,
     /// `pp2-never-send-local`: a PROXY protocol v2 header sent by a check (which is not a
     /// proxied client) carries the `PROXY` command and the check connection's addresses,
     /// instead of the `LOCAL` command without addresses.
@@ -951,6 +959,8 @@ impl Default for GlobalSection {
             quiet: Default::default(),
             h1_accept_payload_with_any_method: Default::default(),
             h1_do_not_close_on_insecure_t_e: Default::default(),
+            acc_hreq_vio: u32::MAX,
+            acc_hres_vio: u32::MAX,
             pp2_never_send_local: Default::default(),
             pool_high_fd_ratio: Default::default(),
             pool_low_fd_ratio: Default::default(),
