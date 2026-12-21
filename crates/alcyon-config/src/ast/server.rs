@@ -173,7 +173,8 @@ pub struct DefaultServerConfig {
     /// sample expression (see `srv_parse_pool_conn_name` / `be_calculate_conn_hash`).
     pub pool_conn_name: Option<String>,
     /// `http-hardening <name>`: the index of the profile applied to the responses from the
-    /// servers that inherit it, or `None` when none is set. `auto` is not valid on a server.
+    /// servers that inherit it, or `None` when none is set (including `auto`, which
+    /// keeps the profile unset and so resolves to `trusted` on the back side).
     pub http_hardening: Option<u32>,
     /// `disabled` / `enabled`: servers declared after start in maintenance.
     pub disabled: bool,

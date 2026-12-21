@@ -12675,9 +12675,19 @@ fn register_new_session(
     // The listener's `http-hardening` profile: the session carries the profile index, and
     // the mask is read from the in-memory registry (which `set http-hardening` mutates)
     // per request, so a flip takes effect on the next request of this connection.
+    // `auto` is resolved here, once per connection, from the source address --
+    // `untrusted` for a non-local client, `trusted` otherwise -- as the mux
+    // fallback does; the session then carries a real index, never the sentinel.
     let http_hardening_profile = listener_idx
         .and_then(|i| engine.listeners.get(i))
         .and_then(|l| l.http_hardening_profile)
+        .map(|idx| {
+            if idx == crate::http_hardening::AUTO_PROFILE {
+                crate::http_hardening::resolve_auto(fc_src)
+            } else {
+                idx
+            }
+        })
         .unwrap_or(crate::http_hardening::NO_PROFILE);
     let cli_raw_fd = cli_fd.as_raw_fd();
     // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the

@@ -512,8 +512,15 @@ fn server_http_hardening() {
     // No keyword anywhere: nothing stored.
     let cfg = server_line("").unwrap();
     assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
-    // Unknown and `auto` names are refused.
+    // `auto` is accepted and keeps the profile unset (backend connections
+    // resolve to `trusted`), on a server and on `default-server` alike.
+    let cfg = server_line("http-hardening auto").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
+    let cfg = default_server_line("http-hardening auto").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
+    // An explicit server `auto` overrides an inherited `default-server` profile.
+    let cfg = parse_str("defaults\n  mode http\nbackend b\n  default-server http-hardening untrusted\n  server s1 127.0.0.1:8080 http-hardening auto\n").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
+    // Unknown names are refused.
     assert!(server_line("http-hardening nosuch").is_err());
-    assert!(server_line("http-hardening auto").is_err());
-    assert!(default_server_line("http-hardening auto").is_err());
 }

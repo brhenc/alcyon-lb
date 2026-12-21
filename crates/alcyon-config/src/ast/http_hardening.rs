@@ -14,6 +14,7 @@ use std::cell::RefCell;
 // profile's mask. The constants are re-exported so the parser and other config code can refer to
 // them as `crate::ast::http_hardening::HTTP_HRD_*`.
 pub use alcyon_proto::http_hardening::{
+    AUTO_PROFILE,
     HTTP_HRD_ALL,
     HTTP_HRD_ALL_DELETE,
     HTTP_HRD_ALL_REJECT,
@@ -96,12 +97,16 @@ pub fn lookup_http_hardening_profile(name: &str) -> Option<u32> {
 pub fn profile_index(name: &str) -> Option<u32> {
     // The implicit profiles come first in the runtime registry, so a bind that names one
     // of them gets index 0, 1 or 2; a declared profile gets 3 + its position.
-    // `auto` is only valid on a `bind` line and resolves to `trusted` here (the known gap:
-    // HAProxy picks `trusted` only for local clients, which needs the client address).
+    // `auto` is only valid on a `bind` line and is kept unset: the `AUTO_PROFILE`
+    // sentinel is resolved to `trusted` or `untrusted` at connection setup, from
+    // the source address.
+    if name == "auto" {
+        return Some(AUTO_PROFILE);
+    }
     if name == "untrusted" {
         return Some(0);
     }
-    if name == "trusted" || name == "auto" {
+    if name == "trusted" {
         return Some(1);
     }
     if name == "basic-web" {
@@ -118,15 +123,12 @@ pub fn lookup_http_hardening_profile_full(name: &str) -> Option<HttpHardeningPro
     HTTP_HARDENING_PROFILES.with_borrow(|all| all.iter().find(|p| p.name == name).cloned())
 }
 
-/// The mask of a profile referenced by `name` from a `from <name>` clause or a
-/// `bind ... http-hardening <name>` line. A profile declared in the user's sections is
-/// used as-is; otherwise the implicit `basic-web`/`trusted`/`untrusted` profiles are used;
-/// `auto` is only valid on a `bind` line.
-///
-/// KNOWN GAP (part 2): `auto` resolves to `trusted` for EVERY client here, at parse time.
-/// HAProxy picks `trusted` only for local clients and `untrusted` for the others, which
-/// needs the client address and so a per-connection choice; it is not implemented.
-pub fn resolve_profile_mask(name: &str, for_bind: bool) -> Result<u32, String> {
+/// The mask of a profile referenced by `name` from a `from <name>` clause. A profile
+/// declared in the user's sections is used as-is; otherwise the implicit
+/// `basic-web`/`trusted`/`untrusted` profiles are used. `auto` is refused: it is
+/// a bind-only, per-connection choice (`profile_index` keeps it unset), and
+/// `http_hardening_resolve` refuses it as a reserved name.
+pub fn resolve_profile_mask(name: &str, _for_bind: bool) -> Result<u32, String> {
     if let Some(mask) = lookup_http_hardening_profile(name) {
         return Ok(mask);
     }
@@ -134,7 +136,6 @@ pub fn resolve_profile_mask(name: &str, for_bind: bool) -> Result<u32, String> {
         "untrusted" => Ok(HTTP_HRD_UNTRUSTED_DEFAULT),
         "trusted" => Ok(HTTP_HRD_TRUSTED_DEFAULT),
         "basic-web" => Ok(HTTP_HRD_BASIC_WEB_DEFAULT),
-        "auto" if for_bind => Ok(HTTP_HRD_TRUSTED_DEFAULT),
         _ => Err(format!("unknown http-hardening profile '{name}' (it must be declared before)")),
     }
 }
@@ -165,10 +166,19 @@ mod tests {
         assert_eq!(resolve_profile_mask("p", true), Ok(0x1));
         assert_eq!(resolve_profile_mask("untrusted", true), Ok(HTTP_HRD_UNTRUSTED_DEFAULT));
         assert_eq!(resolve_profile_mask("trusted", true), Ok(HTTP_HRD_TRUSTED_DEFAULT));
-        // `auto` is valid on a `bind` line (local client resolves to `trusted`); it is not a
-        // profile name for a `from <name>` clause.
-        assert_eq!(resolve_profile_mask("auto", true), Ok(HTTP_HRD_TRUSTED_DEFAULT));
+        // `auto` is a bind-only, per-connection choice: no mask resolves at parse time.
+        assert!(resolve_profile_mask("auto", true).is_err());
         assert!(resolve_profile_mask("auto", false).is_err());
         assert!(resolve_profile_mask("q", true).is_err());
+    }
+
+    #[test]
+    fn profile_index_auto_is_a_distinct_sentinel() {
+        // `auto` is kept unset (HAProxy's NULL profile) until connection setup picks
+        // `trusted` or `untrusted` from the source address; it is not `trusted` itself.
+        assert_eq!(profile_index("auto"), Some(AUTO_PROFILE));
+        assert_ne!(profile_index("auto"), profile_index("trusted"));
+        assert_ne!(profile_index("auto"), profile_index("untrusted"));
+        assert_ne!(AUTO_PROFILE, u32::MAX, "auto must not collide with NO_PROFILE");
     }
 }

@@ -535,7 +535,9 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             "http-hardening" => {
-                http_hardening = Some(parse_server_http_hardening(tokens, i, who)?);
+                // Assigned unconditionally (not `Some(...)`): an explicit `auto`
+                // clears an inherited `default-server` profile, as it does in HAProxy.
+                http_hardening = parse_server_http_hardening(tokens, i, who)?;
                 i += 1;
             }
             "proxy-v2-options" => {
@@ -1426,18 +1428,16 @@ fn validate_server_ssl(ssl: &ServerSsl, check_port: Option<u16>, kw: &Token, who
     Ok(no_ca)
 }
 
-/// `server ... http-hardening <name>`: the profile index, as on a `bind` line, but
-/// `auto` is refused on a server (it is picked from the client address).
-fn parse_server_http_hardening(tokens: &[Token], i: usize, server: Option<&str>) -> Result<u32, ConfigError> {
+/// `server ... http-hardening <name>`: the profile index, as on a `bind` line.
+/// `auto` is accepted and keeps the profile unset (`None`): a backend connection
+/// is always on the back side, so the mux fallback picks `trusted` -- the same
+/// outcome as writing nothing, but it overrides a `default-server` profile.
+fn parse_server_http_hardening(tokens: &[Token], i: usize, server: Option<&str>) -> Result<Option<u32>, ConfigError> {
     let arg = server_kw_arg(tokens, i, server, "expects <name> as argument.")?;
     if arg.text == "auto" {
-        return Err(ConfigError::new(
-            arg.line,
-            arg.col,
-            format!("{}'http-hardening' : 'auto' is only valid on a bind line.", server_prefix(server)),
-        ));
+        return Ok(None);
     }
-    crate::ast::http_hardening::profile_index(&arg.text).ok_or_else(|| {
+    crate::ast::http_hardening::profile_index(&arg.text).map(Some).ok_or_else(|| {
         ConfigError::new(
             arg.line,
             arg.col,
@@ -1869,7 +1869,7 @@ fn parse_default_server_settings(
                 }
             }
             "http-hardening" => {
-                cfg.http_hardening = Some(parse_server_http_hardening(tokens, i, None)?);
+                cfg.http_hardening = parse_server_http_hardening(tokens, i, None)?;
                 i += 1;
             }
             "tcp-ut" => {

@@ -359,3 +359,26 @@ fn traffic_basic_web_deletes_unregistered_header() {
     assert!(resp.contains("200"), "request must succeed: {resp:?}");
     assert!(!resp.contains("X-Custom"), "basic-web must delete unregistered X-Custom (row 7): {resp:?}");
 }
+
+#[test]
+fn traffic_auto_from_local_client_keeps_underscore_header() {
+    // Measured on 3.6-dev1: `http-hardening auto` from 127.0.0.1 resolves to
+    // `trusted` (fs.hdng.found=20, fixed=0) and the header reaches the backend.
+    // A non-local source resolves to `untrusted` (fixed=16) and the header is
+    // dropped; that side is covered by the classifier unit tests, as a
+    // non-local source address needs a host-specific interface.
+    let h = Harness::start("http-hardening auto", "");
+    let resp = h.exchange(b"GET / HTTP/1.1\r\nhost: x\r\nX_Foo: bar\r\n\r\n");
+    assert!(resp.contains("200"), "request must succeed: {resp:?}");
+    assert!(resp.to_lowercase().contains("x_foo"),
+        "auto from a local client must keep X_Foo (trusted): {resp:?}");
+}
+
+#[test]
+fn config_accepts_auto_on_bind_server_and_default_server() {
+    // Measured on 3.6-dev1: `auto` is accepted on a bind and on a server
+    // (and `default-server`); a server `auto` keeps the profile unset, so the
+    // backend connection resolves to `trusted`.
+    let cfg = "global\n    thread-groups 1\nfrontend f\n    bind 127.0.0.1:18081 http-hardening auto\n    default_backend b\nbackend b\n    default-server http-hardening auto\n    server s1 127.0.0.1:18082 http-hardening auto\n";
+    assert!(check_config(cfg), "`http-hardening auto` on bind, server and default-server must load");
+}

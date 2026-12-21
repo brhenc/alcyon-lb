@@ -140,6 +140,14 @@ pub const HTTP_HRD_UNTRUSTED_DEFAULT: u32 = HTTP_HRD_REJ_LCASE_METHOD
 /// The implicit `trusted` profile: everything off.
 pub const HTTP_HRD_TRUSTED_DEFAULT: u32 = HTTP_HRD_DEFAULT;
 
+/// The profile index stored on a bind whose `http-hardening auto` was written: the
+/// profile is kept unset (`NULL` in `HAProxy`, where `bind_parse_http_hardening` and
+/// `srv_parse_http_hardening` leave `hdng_prf` alone) and resolved once, at
+/// connection setup, from the source address -- `trusted` for a local client,
+/// `untrusted` for any other. It is a sentinel, never a registry index, and is
+/// distinct from `NO_PROFILE` (`u32::MAX`, no profile written at all).
+pub const AUTO_PROFILE: u32 = u32::MAX - 1;
+
 /// One hardening option, in the order `show http-hardening` lists them (row 1 is
 /// `reject-duplicate-host-header`, row 19 is `reject-unexpected-request-upgrade`).
 /// `dir` is the direction `show` prints: `req` for request-only checks, `res` for
