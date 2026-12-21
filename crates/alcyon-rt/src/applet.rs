@@ -293,7 +293,31 @@ enum Pending {
         next: Tick,
         msg: &'static str,
         condition: WaitCondition,
+        /// `wait -u`: the client going away does not interrupt the wait; only
+        /// `kill unintr` (via [`kill`]) ends it early, with `Killed.`
+        uninterruptible: bool,
+        kill: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
+}
+
+/// Parked `wait -u` jobs, as `kill unintr` finds them: each entry is the
+/// kill flag of one uninterruptible wait, set by `kill` and read by the
+/// wait's next wake. Process-wide like `HAProxy`'s `cli_session_list`
+/// scan; only the park and `kill` touch it, never the request path.
+static UNINTR_WAITS: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn register_unintr() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    UNINTR_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(flag.clone());
+    flag
+}
+
+fn unregister_unintr(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    UNINTR_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|f| !std::sync::Arc::ptr_eq(f, flag));
 }
 
 /// What a `wait` command waits for (as `cli_parse_wait` records it).
@@ -380,8 +404,9 @@ Available output filters:\n\
 Without any argument, active frontend connections are dumped using the oneline format.";
 
 /// `wait` help, as HAProxy answers it (for `-h` and for an unknown condition).
-const WAIT_USAGE: &str = r#"Usage: wait {-h|<duration>} [condition [args...]]
+const WAIT_USAGE: &str = r#"Usage: wait {-h|[-u] <duration>} [condition [args...]]
   - '-h' displays this help
+  - '-u' activates uninterruptible mode
   - <duration> is the maximum wait time, optionally suffixed by the unit among
     'us', 'ms', 's', 'm', 'h', and 'd'. ; the default unit is milliseconds.
   - <condition> indicates what to wait for, no longer than the specified
@@ -1516,6 +1541,8 @@ impl CliApplet {
             self.handle_echo(cmd.strip_prefix("echo").unwrap_or("").trim());
         } else if cmd == "wait" || cmd.starts_with("wait ") {
             self.handle_wait(cmd.strip_prefix("wait").unwrap_or("").trim(), ctx);
+        } else if cmd == "kill" || cmd.starts_with("kill ") {
+            self.handle_kill(cmd.strip_prefix("kill").unwrap_or("").trim());
         } else if cmd == "set rate-limit" || cmd.starts_with("set rate-limit ") {
             self.handle_set_rate_limit(cmd);
         } else if Self::is_patref_command(cmd) {
@@ -2122,7 +2149,13 @@ impl CliApplet {
     /// the default unit of milliseconds and the condition checked once; while it still holds the
     /// connection parks until the deadline (or until the client goes away).
     fn handle_wait(&mut self, rest: &str, ctx: &mut AppletContext) {
-        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut words: Vec<&str> = rest.split_whitespace().collect();
+        // `-u` (3.6) activates uninterruptible mode: the wait runs to its
+        // deadline or condition even if the client goes away.
+        let uninterruptible = words.first() == Some(&"-u");
+        if uninterruptible {
+            words.remove(0);
+        }
         let Some(duration) = words.first().copied() else {
             self.finish_msg("Expects a duration in milliseconds.");
             return;
@@ -2188,9 +2221,34 @@ impl CliApplet {
             WaitResult::Wait(msg) => {
                 let (start, deadline) = (ctx.now, ctx.now.add(ms));
                 let next = wait_next(start, deadline, ctx.now);
-                self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition });
+                let kill = if uninterruptible { register_unintr() } else { std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) };
+                self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition, uninterruptible, kill });
             }
         }
+    }
+
+    /// `kill <target>` (`cli_parse_kill`): only `unintr` is a target; it ends every
+    /// parked `wait -u` job, which then answers `Killed.`
+    fn handle_kill(&mut self, rest: &str) {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let Some(target) = words.first().copied() else {
+            self.finish_err("Expects an argument.");
+            return;
+        };
+        if target != "unintr" {
+            self.finish_err("Unsupported target value.");
+            return;
+        }
+        if words.len() > 1 {
+            self.finish_err("Invalid extra argument.");
+            return;
+        }
+        let mut count = 0;
+        for flag in UNINTR_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            count += 1;
+        }
+        self.finish_msg(&format!("Killed {count} {}.", if count == 1 { "job" } else { "jobs" }));
     }
 
     /// The condition of a parked `wait`, checked each time the wait wakes (the deadline or the
@@ -4362,19 +4420,28 @@ impl CliApplet {
                 self.execute_command(&cmd, ctx);
                 self.pending.is_none()
             }
-            Pending::WaitFor { start, deadline, next, msg, condition } => {
+            Pending::WaitFor { start, deadline, next, msg, condition, uninterruptible, kill } => {
+                // `kill unintr` ended this job (`cli_io_handler_wait`'s KILLED check).
+                if kill.load(std::sync::atomic::Ordering::Relaxed) {
+                    unregister_unintr(&kill);
+                    self.finish_msg("Killed.");
+                    return true;
+                }
                 // The client shut its side while the wait was parked: HAProxy's `Interrupted.`
-                // with the last check's reason.
-                if self.read_shut {
+                // with the last check's reason. An uninterruptible wait keeps going.
+                if self.read_shut && !uninterruptible {
+                    unregister_unintr(&kill);
                     self.finish_err(&format!("Interrupted. {}", msg));
                     return true;
                 }
                 match self.wait_check(ctx, &condition) {
                     WaitResult::Done => {
+                        unregister_unintr(&kill);
                         self.finish_msg("Done.");
                         true
                     }
                     WaitResult::Fail(msg) => {
+                        unregister_unintr(&kill);
                         self.finish_err(&format!("Failed. {}", msg));
                         true
                     }
@@ -4384,6 +4451,7 @@ impl CliApplet {
                         // not; before it, the next check is due on the backoff. A wake before
                         // `next` (the client's data) keeps the check already due.
                         if deadline.is_expired(ctx.now) {
+                            unregister_unintr(&kill);
                             if matches!(condition, WaitCondition::None) {
                                 self.finish_msg("Done.");
                             } else {
@@ -4392,7 +4460,7 @@ impl CliApplet {
                             true
                         } else {
                             let next = if next.is_expired(ctx.now) { wait_next(start, deadline, ctx.now) } else { next };
-                            self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition });
+                            self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition, uninterruptible, kill });
                             false
                         }
                     }
@@ -6719,7 +6787,7 @@ mod rv_d_tests {
         // A condition that already holds answers `Done.` (a server in maintenance is removable).
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Maint as u8);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() }, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
@@ -6727,7 +6795,7 @@ mod rv_d_tests {
         // A condition that cannot hold answers `Failed. <reason>` (a server not in maintenance).
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Up as u8);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() }, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Failed. Only servers in maintenance mode can be deleted.\n\n");
@@ -6736,7 +6804,7 @@ mod rv_d_tests {
         // parks again until the deadline.
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::RETIRING);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(!applet.resume_pending(p, &mut ctx));
         assert!(matches!(applet.pending, Some(Pending::WaitFor { condition: WaitCondition::SrvUnknown { .. }, .. })), "kept pending");
@@ -6744,13 +6812,13 @@ mod rv_d_tests {
         // On the deadline the wait ends: a bare duration is `Done.`, a held condition is `Wait delay expired.`.
         applet.out_buf.clear();
         ctx.now = Tick(1000);
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::None });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::None, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
         applet.out_buf.clear();
         ctx.now = Tick(1000);
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Wait delay expired. (null)\n\n");
