@@ -721,18 +721,13 @@ impl H1Parser {
             check_request_target_bytes(method, uri, self.accept_unsafe_request, self.acc_hreq_vio)?;
             htx.push_req_line_ascii(method, uri, version)
                 .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-        } else if self.accept_unsafe_request {
-            // A target past ASCII, with the option: kept as its bytes, as it came. A line that is
-            // not valid UTF-8 is forwarded unmodified (it cannot be read as text).
+        } else {
+            // A target past ASCII: `scan_request_line` lets one through only with the option
+            // (`accept-unsafe-violations-in-http-request`). Kept as its bytes, as it came; a
+            // line that is not valid UTF-8 is forwarded unmodified (it cannot be read as text).
             check_request_target_bytes(method, uri, self.accept_unsafe_request, self.acc_hreq_vio)?;
             let r = htx.push_req_line_bytes(method, uri, version);
             r.map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-        } else {
-            // A byte outside ASCII: the HTX holds text, and a line that is not UTF-8 is refused.
-            let (m, u, v) = (line_text(method)?, line_text(uri)?, line_text(version)?);
-            check_request_target(m, u, self.accept_unsafe_request, self.acc_hreq_vio)?;
-            htx.push_req_line(m, u, v)
-                .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         }
         self.line = Some(ParsedLine::of(method, uri, version, self.accept_unsafe_request, self.acc_hreq_vio));
         self.prev_delim_len = span.eol_len;
@@ -3009,6 +3004,35 @@ mod request_target_tests {
         p.set_hardening(mask);
         let r = p.parse(bytes, &mut htx);
         (r, p.hdng.unwrap_or_default())
+    }
+
+    /// Coverage probes (batch-1221), kept as tests: an obs-fold under a profile that rejects
+    /// folding is a 400; `reset` clears the accounting of the head before; a bare HTTP/0.9
+    /// `GET /` ends at an LF or a CRLF, and a CR followed by anything else is refused.
+    #[test]
+    fn fold_reset_and_http09_line_ends() {
+        use super::{scan_request_line, H1Parser, HtxSlice, ReqLineScan, HTTP_HRD_REJ_HDR_FOLD};
+        let (r, h) = parse_hardened_hdng(Some(HTTP_HRD_REJ_HDR_FOLD), b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n 2\r\n\r\n");
+        assert!(r.is_err(), "{r:?}");
+        assert_ne!(h.fixed & HTTP_HRD_REJ_HDR_FOLD, 0);
+
+        let mut buf = vec![0u8; 4096];
+        let mut htx = HtxSlice::new(&mut buf);
+        let mut p = H1Parser::new(false);
+        p.set_hardening(Some(HTTP_HRD_REJ_HDR_FOLD));
+        let _ = p.parse(b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n 2\r\n\r\n", &mut htx);
+        assert_ne!(p.hdng.as_ref().map_or(0, |h| h.found), 0);
+        p.reset(false);
+        let h = p.hdng.as_ref().expect("profile kept across reset");
+        assert_eq!((h.found, h.fixed), (0, 0));
+
+        let vio = crate::vio::VIO_VERSION_STRING;
+        match scan_request_line(b"GET /\n", true, vio) {
+            ReqLineScan::Complete(s) => assert_eq!((s.eol, s.eol_len, s.version.len()), (5, 1, 0)),
+            _ => panic!("GET / LF"),
+        }
+        assert!(matches!(scan_request_line(b"GET /\rX", true, vio), ReqLineScan::Invalid));
+        assert!(matches!(scan_request_line(b"GET /\r", true, vio), ReqLineScan::Incomplete));
     }
 
     /// The `http-hardening` accumulator behind `fs.hdng.found`/`fs.hdng.fixed`: every check
