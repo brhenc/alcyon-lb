@@ -24,10 +24,14 @@ fn the_message_ends_with_a_full_stop_for_every_action() {
         ("http-response del-headers-bin bin(00) -m str foo", "del-headers-bin", "http-response", "foo"),
         ("http-request auth foo", "auth", "http-request", "foo"),
         ("http-request reject foo", "reject", "http-request", "foo"),
-        ("http-request deny status 400 deny_status 401", "deny", "http-request", "deny_status"),
     ] {
         let want = format!("'{list} {act}' expects either 'if' or 'unless' followed by a condition but found '{found}'.");
         let err = parse_config(&cfg(rule)).expect_err(rule).to_string();
         assert!(err.contains(&want), "{rule}: {err}");
     }
+    // A reply action says the fuzzy `unknown keyword` text instead (3.6-dev1):
+    // `deny_status` away from the first argument goes through
+    // `http_parse_http_reply`, which does not know it.
+    let err = parse_config(&cfg("http-request deny status 400 deny_status 401")).expect_err("deny").to_string();
+    assert!(err.contains("unknown keyword 'deny_status' in 'deny'. Maybe you meant 'status' ?"), "{err}");
 }

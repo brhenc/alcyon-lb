@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use alcyon_proto::fuzzy::closest_keyword;
+
 use super::*;
 
 thread_local! {
@@ -326,6 +328,35 @@ fn first_body<'a>(body_kw: &mut Option<&'a Token>, kw: &'a Token) -> Result<(), 
     Ok(())
 }
 
+/// The keywords of `http_parse_http_reply` (`http_return_kwlist` in
+/// `src/http_htx.c`), in list order: the order breaks ties in
+/// `find_word_index_in_array`.
+const REPLY_KEYWORDS: &[&str] = &[
+    "status",
+    "content-type",
+    "errorfiles",
+    "default-errorfiles",
+    "errorfile",
+    "file",
+    "string",
+    "lf-file",
+    "lf-string",
+    "hdr",
+];
+
+/// The unknown-keyword refusal of `http_parse_http_reply` (since
+/// 3.5-dev14): `unknown keyword '<word>' in '<action>'.`, with
+/// ` Maybe you meant '<kw>' ?` when a reply keyword is close. `action` is
+/// the word the reply belongs to (`deny`, `tarpit`, `return`,
+/// `http-error`); the `http-error` caller adds its own `http-error : `
+/// prefix. This is the line that emits the new message.
+pub(crate) fn unknown_reply_keyword(word: &str, action: &str) -> String {
+    match closest_keyword(REPLY_KEYWORDS, word) {
+        Some(kw) => format!("unknown keyword '{word}' in '{action}'. Maybe you meant '{kw}' ?"),
+        None => format!("unknown keyword '{word}' in '{action}'."),
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn parse_error_body_args(
     tokens: &[Token],
@@ -352,7 +383,24 @@ pub(crate) fn parse_error_body_args(
     let mut i = start;
     while i < limit {
         match tokens[i].text.as_str() {
-            "status" | "deny_status" if i + 1 < limit => {
+            // `deny_status` is the legacy first-argument form of `deny` /
+            // `tarpit` only (`parse_http_deny`); the reply parser itself
+            // does not know it, so for `return` and `http-error` it falls
+            // through to the unknown-keyword arm below.
+            "deny_status" if i + 1 < limit && i == start
+                && owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit")) => {
+                let code = parse_u16(&tokens[i + 1], "deny_status")?;
+                if !(200..=599).contains(&code) {
+                    return Err(ConfigError::new(
+                        tokens[i + 1].line,
+                        tokens[i + 1].col,
+                        format!("Unexpected status code '{code}'"),
+                    ));
+                }
+                status = code;
+                i += 2;
+            }
+            "status" if i + 1 < limit => {
                 let code = parse_u16(&tokens[i + 1], "deny_status")?;
                 if !(200..=599).contains(&code) {
                     return Err(ConfigError::new(
@@ -443,19 +491,17 @@ pub(crate) fn parse_error_body_args(
                 });
                 i += 2;
             }
-            // HAProxy refuses a word it does not know here (`'http-request deny' expects
-            // either 'if' or 'unless' ...`, `http-error : unknown keyword ...`), and so
-            // does Alcyon: skipping it accepted a line whose argument then did nothing. A
-            // keyword missing its value lands here too.
+            // HAProxy refuses a word it does not know here, with the fuzzy
+            // `unknown keyword` text (`http_parse_http_reply`), and so does
+            // Alcyon: skipping it accepted a line whose argument then did
+            // nothing. A keyword missing its value lands here too. The
+            // action named is the rule's (`deny`, `tarpit`, `return`) or
+            // `http-error` when there is no rule.
             other => {
-                // A rule (`http-request deny`, `return`...) says what `HAProxy` says: the
-                // word is where the condition should start. `http-error` has its own text.
+                let action = owner.map_or("http-error", |(_, act)| act.text.as_str());
                 let msg = match owner {
-                    Some((list, act)) => format!(
-                        "'{list} {}' expects either 'if' or 'unless' followed by a condition but found '{other}'.",
-                        act.text
-                    ),
-                    None => format!("unknown or incomplete argument '{other}'"),
+                    Some(_) => unknown_reply_keyword(other, action),
+                    None => format!("http-error : {}", unknown_reply_keyword(other, action)),
                 };
                 return Err(ConfigError::new(tokens[i].line, tokens[i].col, msg));
             }

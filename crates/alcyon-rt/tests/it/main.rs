@@ -423,6 +423,7 @@ mod keepalive_abort_accounting;
 mod keepalive_binary;
 mod large_response_latency;
 mod http_response_deny_reply;
+mod reply_kw_fuzzy;
 mod http_response_return;
 mod http_response_sc_actions;
 mod last_rule_redirect;

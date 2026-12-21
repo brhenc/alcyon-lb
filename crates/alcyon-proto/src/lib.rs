@@ -69,6 +69,7 @@ pub mod conn;
 pub mod endpoint;
 pub mod exp;
 pub mod ffi_h1;
+pub mod fuzzy;
 pub mod h1;
 pub mod h1_encode;
 pub mod http_hardening;

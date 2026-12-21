@@ -9,6 +9,8 @@
 //! output, in the order the commands register, which breaks ties); the text is what is listed,
 //! not what Alcyon runs, and it is the same at every level.
 
+use alcyon_proto::fuzzy::{add_fingerprint, distance};
+
 /// How many words of a command name the keyword table keeps (`CLI_PREFIX_KW_NB`).
 const PREFIX_WORDS: usize = 5;
 /// How many near matches are kept (`CLI_MAX_MATCHES`).
@@ -34,28 +36,6 @@ fn table() -> Vec<Kw> {
             Kw { usage, words }
         })
         .collect()
-}
-
-/// `update_word_fingerprint`: counts the transitions between characters, indexed
-/// `32 * from + to` (letters 1..=26, digits 27, anything else, begin and end 28).
-fn add_fingerprint(fp: &mut [u8; 1024], word: &str) {
-    let mut from = 28usize;
-    for c in word.bytes() {
-        let c = c.to_ascii_lowercase();
-        let to = match c {
-            b'a'..=b'z' => usize::from(c - b'a') + 1,
-            b'0'..=b'9' => 27,
-            _ => 28,
-        };
-        fp[to] = 1;
-        fp[32 * from + to] = fp[32 * from + to].wrapping_add(1);
-        from = to;
-    }
-    fp[32 * from + 28] = fp[32 * from + 28].wrapping_add(1);
-}
-
-fn distance(a: &[u8; 1024], b: &[u8; 1024]) -> usize {
-    a.iter().zip(b).map(|(&x, &y)| usize::from(x.abs_diff(y))).sum()
 }
 
 /// The heading `help` prints (`cli_gen_usage_msg` with `ishelp` set).

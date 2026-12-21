@@ -730,10 +730,12 @@ fn parse_http_req_rule_at(
         for i in 2..limit {
             let word = tokens[i].text.as_str();
             if word == "deny_status" && i != 2 {
+                // Not the first argument, `deny_status` goes through
+                // `http_parse_http_reply`, which does not know it.
                 return Err(ConfigError::new(
                     tokens[i].line,
                     tokens[i].col,
-                    format!("'http-request {act_str}' expects either 'if' or 'unless' followed by a condition but found 'deny_status'."),
+                    super::error_pages::unknown_reply_keyword("deny_status", act_str),
                 ));
             }
             if (word == "status" || word == "deny_status") && i + 1 < limit {
@@ -1575,10 +1577,12 @@ fn parse_http_res_rule_at(
         for i in 2..limit {
             let word = tokens[i].text.as_str();
             if word == "deny_status" && i != 2 {
+                // Not the first argument, `deny_status` goes through
+                // `http_parse_http_reply`, which does not know it.
                 return Err(ConfigError::new(
                     tokens[i].line,
                     tokens[i].col,
-                    "'http-response deny' expects either 'if' or 'unless' followed by a condition but found 'deny_status'.".to_string(),
+                    super::error_pages::unknown_reply_keyword("deny_status", "deny"),
                 ));
             }
             if (word == "status" || word == "deny_status") && i + 1 < limit {
