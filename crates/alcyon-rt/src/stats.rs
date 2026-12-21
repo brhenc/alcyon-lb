@@ -1256,6 +1256,27 @@ pub(crate) fn write_server_row(
     r.emit(out, fmt, desc);
 }
 
+/// A BACKEND row's `status` text, written straight into the row's field (no `String`):
+/// `UP`/`DOWN`, then ` (UNPUB)`, then ` (usable/total)` (`stats_fill_be_line`).
+struct BackendStatus {
+    down: bool,
+    unpublished: bool,
+    counts: Option<(u32, u32)>,
+}
+
+impl std::fmt::Display for BackendStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.down { "DOWN" } else { "UP" })?;
+        if self.unpublished {
+            f.write_str(" (UNPUB)")?;
+        }
+        if let Some((nbup, nbsrv)) = self.counts {
+            write!(f, " ({nbup}/{nbsrv})")?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy, _pid: u32, iid: u32, legends: bool, desc: bool, counts: Option<(u32, u32)>) {
     use std::sync::atomic::Ordering::Relaxed;
     let c = proxy.ids.tc.get().map_or(&*EMPTY, |p| &p.be);
@@ -1276,14 +1297,11 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     // is usable, the weight of the *first* usable backup (`px->lbprm.fbck`, set by
     // `recount_servers`), not the sum of all backups. `weight` is the effective
     // (slowstart-ramped) sum, `uweight` the user-weight sum.
-    let first_usable = |want_backup: bool| {
+    // No collected index list: a stats row (and a promex scrape) allocates nothing.
+    let sum_active = |effective: bool| -> u32 {
         (0..proxy.srv_set().len())
-            .filter(|&i| backup(i) == want_backup && up(i))
-            .collect::<Vec<_>>()
-    };
-    let sum = |idxs: &[usize], effective: bool| -> u32 {
-        idxs.iter()
-            .map(|&i| {
+            .filter(|&i| !backup(i) && up(i))
+            .map(|i| {
                 proxy.srv_set().at(i).and_then(|s| {
                     if effective { s.effective_weight() } else { s.weight() }
                 }).unwrap_or(1)
@@ -1291,11 +1309,10 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
             .sum()
     };
     let (weight, uweight) = if act > 0 {
-        let actives = first_usable(false);
-        (sum(&actives, true), sum(&actives, false))
+        (sum_active(true), sum_active(false))
     } else {
-        match first_usable(true).first() {
-            Some(&i) => {
+        match (0..proxy.srv_set().len()).find(|&i| backup(i) && up(i)) {
+            Some(i) => {
                 let w = proxy.srv_set().at(i).and_then(|s| s.effective_weight()).unwrap_or(1);
                 let u = proxy.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1);
                 (w, u)
@@ -1329,14 +1346,7 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     r.set("wredis", proxy.counters().redispatches.load(Relaxed));
     // `stats_fill_be_line`: the base status, then ` (UNPUB)` when unpublished, then
     // ` (usable/total)` when `up` or `no-maint` asked for the counts.
-    let mut status = if be_down { "DOWN" } else { "UP" }.to_string();
-    if proxy.unpublished.get() {
-        status.push_str(" (UNPUB)");
-    }
-    if let Some((nbup, nbsrv)) = counts {
-        status.push_str(&format!(" ({nbup}/{nbsrv})"));
-    }
-    r.set("status", &status);
+    r.set("status", BackendStatus { down: be_down, unpublished: proxy.unpublished.get(), counts });
     r.set("weight", weight);
     r.set("uweight", uweight);
     r.set("act", act);
