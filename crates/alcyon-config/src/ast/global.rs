@@ -506,6 +506,13 @@ pub struct GlobalSection {
     /// `tune.max-checks-per-thread`: at most this many health checks per thread at once
     /// (`0`, the default, is no limit; `-1` is read with `atoi` into `u32::MAX`, so no limit).
     pub max_checks_per_thread: Option<u32>,
+    /// `spread-checks <n>`: jitter each check's interval by up to `n` percent
+    /// (`global.spread_checks` in HAProxy, 0..=50; `None` is the default, 0). A second
+    /// non-zero value warns and keeps the first.
+    pub spread_checks: Option<u8>,
+    /// `max-spread-checks <time>`: cap on the first-run stagger delay
+    /// (`global.max_spread_checks`, milliseconds; `None` is the default, 0 = no cap).
+    pub max_spread_checks_ms: Option<u32>,
     /// The `tune.vars.*` limits (T364 S5).
     pub vars_limits: VarsLimits,
     /// `tune.alcyon.h1-lowercase-headers on|off` (Alcyon-only, X5, D-E): `Some(true)` writes every
@@ -933,6 +940,8 @@ impl Default for GlobalSection {
             pool_high_fd_ratio: Default::default(),
             pool_low_fd_ratio: Default::default(),
             max_checks_per_thread: Default::default(),
+            spread_checks: Default::default(),
+            max_spread_checks_ms: Default::default(),
             vars_limits: Default::default(),
             h1_lowercase_headers: Default::default(),
             zero_buffers: Default::default(),

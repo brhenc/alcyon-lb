@@ -191,12 +191,12 @@ fn float_stays_refused_and_desc_never_reaches_the_filters() {
     let a = answers(&["show info float", "show stat float", "show stat typed desc desc typed"]);
     if std::env::var("T281_ORACLE").is_err() {
         // The oracle accepts `float` (it prints float values); Alcyon does not implement it
-        // and refuses the word for `show info`. For `show stat`, `float` is not a known word
-        // either: the base behaviour is that it is taken as the filter, so the table is not
-        // printed (the oracle instead skips unknown words and dumps the whole table).
+        // and refuses the word for `show info`.
         assert!(a[0].contains("not supported by Alcyon"), "show info float: {}", a[0].trim());
-        assert!(!a[1].starts_with(EXP_STAT_HEADER), "show stat float must not print the CSV table: {}", a[1].trim());
     }
+    // `show stat float`: an unknown word in the keyword loop is skipped, so the whole
+    // table is printed (C0232: fewer than three words is not a filter either).
+    assert!(a[1].starts_with(EXP_STAT_HEADER), "show stat float must dump the table: {}", a[1].trim());
     // Extra words are filters: `desc` is not a proxy name. The oracle answers the same.
     assert!(a[2].contains("No such proxy"), "show stat typed desc desc typed: {}", a[2].trim());
 }

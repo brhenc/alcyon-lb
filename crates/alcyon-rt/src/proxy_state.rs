@@ -38,7 +38,7 @@ fn status(p: &Proxy, i: usize) -> ServerStatus {
 /// `srv_currently_usable`: running, and with a weight to take traffic (a server drained
 /// from the CLI has its weight taken away in `HAProxy`).
 fn usable(p: &Proxy, i: usize) -> bool {
-    status(p, i) == ServerStatus::Up && p.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1) > 0
+    status(p, i) == ServerStatus::Up && p.srv_set().at(i).and_then(|s| s.effective_weight()).unwrap_or(1) > 0
 }
 
 fn is_backup(p: &Proxy, i: usize) -> bool {
@@ -87,7 +87,7 @@ pub fn usable_servers(p: &Proxy) -> i64 {
 /// when there are none (`update_backend_weight`).
 #[must_use]
 pub fn total_weight(p: &Proxy) -> u32 {
-    let weight = |i: usize| p.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1);
+    let weight = |i: usize| p.srv_set().at(i).and_then(|s| s.effective_weight()).unwrap_or(1);
     match recount(p) {
         (0, Some(b)) => weight(b),
         // `tot_wbck`: all the usable backups, 0 when there is none (`update_backend_weight`).
@@ -168,7 +168,7 @@ impl ProxyState for ProxiesView<'_> {
             cur_sess: cur_sess(p, i),
             maxconn: me.maxconn(),
             sess_rate: me.sess_rate().map_or(0, |r| to_i64(r.rate())),
-            weight: me.weight().unwrap_or(1),
+            weight: me.effective_weight().unwrap_or(1),
             iweight: me.initial_weight().unwrap_or(1),
             uweight: me.weight().unwrap_or(1),
             queue_len: p.srv_set().queue_len(i),

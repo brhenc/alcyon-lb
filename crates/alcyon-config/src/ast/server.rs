@@ -156,6 +156,9 @@ pub struct DefaultServerConfig {
     /// `set-proxy-v2-tlv-fmt(<id>) [<fmt>]`, in line order.
     pub ppv2_tlvs: Vec<ProxyV2Tlv>,
     pub weight: Option<u32>,
+    /// `slowstart`: the warm-up in seconds after the server comes back up
+    /// (`srv_parse_slowstart` stores `(ms + 999) / 1000`); 0 is no warm-up.
+    pub slowstart: Option<u32>,
     pub backup: bool,
     /// `tfo` / `no-tfo`: TCP Fast Open on the connection to the server.
     pub tfo: bool,
@@ -600,6 +603,11 @@ pub struct ServerExtras {
     /// floor. Sparse, as most servers have none: kept here, not in `Server`, whose size
     /// is bounded in `struct_sizes.rs`.
     pub minconn: Vec<(u32, u32)>,
+    /// The `slowstart` warm-up in seconds of each server that sets one (its own, or its
+    /// `default-server`'s; `srv_parse_slowstart` stores `(ms + 999) / 1000`), 0 being no
+    /// warm-up. Sparse, as most servers have none: kept here, not in `Server`, whose size
+    /// is bounded in `struct_sizes.rs`.
+    pub slowstart: Vec<(u32, u32)>,
     /// The `tcp-md5sig <key>` of each server that sets one (`srv->tcp_md5sig`): the RFC
     /// 2385 signature key applied with `setsockopt(TCP_MD5SIG)` on the outgoing socket
     /// before `connect` (`alcyon-rt`). Sparse, as most servers have none: kept here, not
@@ -693,6 +701,13 @@ impl ServerExtras {
     #[must_use]
     pub fn minconn(&self, idx: usize) -> u32 {
         self.minconn.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, m)| *m)
+    }
+
+    /// The `slowstart` warm-up in seconds of server `idx` after `default-server`
+    /// inheritance: 0 (no warm-up) when none was written for it.
+    #[must_use]
+    pub fn slowstart(&self, idx: usize) -> u32 {
+        self.slowstart.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, s)| *s)
     }
 
     /// The name the address of server `idx` was written as, if it was one.
@@ -890,6 +905,7 @@ impl Server {
             proxy_v2_options: self.proxy_v2_options,
             ppv2_tlvs: extras.ppv2_tlvs.iter().find(|(i, _)| at(*i)).map(|(_, t)| t.clone()).unwrap_or_default(),
             weight: self.weight,
+            slowstart: extras.slowstart.iter().find(|(i, _)| at(*i)).map(|&(_, v)| v),
             backup: self.backup,
             tfo: self.tfo,
             non_stick: extras.non_stick.iter().any(|i| at(*i)),

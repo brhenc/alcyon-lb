@@ -135,8 +135,9 @@ fn proxies_are_numbered_from_2_in_declaration_order() {
     );
     // `show stat <iid>` selects by that id.
     assert_eq!(stat_ids(&alcyon, "show stat 4 -1 -1"), ["be2,s1,4,1", "be2,s2,4,2", "be2,BACKEND,4,0"]);
-    // So does the name of the proxy, and `show servers state` takes either.
-    assert_eq!(stat_ids(&alcyon, "show stat be2"), ["be2,s1,4,1", "be2,s2,4,2", "be2,BACKEND,4,0"]);
+    // So does the name of the proxy, given with the type and sid words: fewer than three
+    // words is not a filter at all (C0232).
+    assert_eq!(stat_ids(&alcyon, "show stat be2 -1 -1"), ["be2,s1,4,1", "be2,s2,4,2", "be2,BACKEND,4,0"]);
     for who in ["be2", "4"] {
         let state = cli(&alcyon, &format!("show servers state {who}"));
         let rows: Vec<&str> = state.lines().skip(2).filter(|l| !l.is_empty()).collect();

@@ -46,6 +46,65 @@ pub(crate) fn parse_global_directive(
             global.nbthread = Some(n);
             Ok(())
         }
+        // `cfg_parse_global_spread_checks` (`src/cfgparse-global.c`): one argument, taken
+        // with `atol` (a non-numeric word is 0); `spread-checks` is 0..=50 and a second
+        // non-zero value warns and keeps the first, `max-spread-checks` is a time in ms.
+        "spread-checks" | "max-spread-checks" => {
+            if tokens.len() > 2 {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' cannot handle unexpected argument '{}'.", kw.text, tokens[2].text),
+                ));
+            }
+            let arg = tokens.get(1).filter(|t| !t.text.is_empty());
+            let Some(arg) = arg else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' expects an integer argument (0..50).", kw.text),
+                ));
+            };
+            if kw.text == "spread-checks" {
+                if global.spread_checks.is_some_and(|v| v != 0) {
+                    global.load_warnings.push(LoadWarning {
+                        line: kw.line,
+                        alert: false,
+                        text: format!("'{}' already specified. Continuing.", kw.text),
+                        style: crate::ast::global::WarnStyle::Spaced,
+                    });
+                    return Ok(());
+                }
+                let n = super::server_keywords::atol(&arg.text);
+                if !(0..=50).contains(&n) {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        "'spread-checks' needs a positive value in range 0..50.",
+                    ));
+                }
+                global.spread_checks = Some(u8::try_from(n).unwrap_or_default());
+            } else {
+                global.max_spread_checks_ms = Some(match parse_time_ms_err(&arg.text) {
+                    Ok(ms) => ms,
+                    Err(TimeMsErr::Over) => {
+                        return Err(ConfigError::new(
+                            kw.line,
+                            kw.col,
+                            format!("timer overflow in argument <{}> to <max-spread-checks>, maximum value is 2147483647 ms (~24.8 days).", arg.text),
+                        ));
+                    }
+                    Err(TimeMsErr::Char(c)) => {
+                        return Err(ConfigError::new(
+                            kw.line,
+                            kw.col,
+                            format!("unsupported character '{c}' in 'max-spread-checks' (wants an integer delay)."),
+                        ));
+                    }
+                });
+            }
+            Ok(())
+        }
         "thread-hard-limit" => {
             if tokens.len() > 2 {
                 return Err(ConfigError::new(

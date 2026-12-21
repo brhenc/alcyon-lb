@@ -246,6 +246,12 @@ fn record_state_change(
     if let Some(c) = px.srv_counters(s) {
         c.state_changed(was_down, down);
     }
+    // Coming back from stopped (`Down` or `Maint`) to running starts the
+    // `slowstart` warm-up (`srv_set_running` -> `STARTING`).
+    let stopped_of = |v: u8| matches!(ServerStatus::from(v), ServerStatus::Down | ServerStatus::Maint);
+    if stopped_of(before) && !stopped_of(after) {
+        px.srv_set().mark_up_since(s);
+    }
     let pc = px.txn_counters();
     // The backend is down when no server of it is up; its own `lastchg`, `downtime` and
     // `chkdown` move when that flips (measured: `disable server` on the only server
