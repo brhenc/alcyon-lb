@@ -382,3 +382,24 @@ fn config_accepts_auto_on_bind_server_and_default_server() {
     let cfg = "global\n    thread-groups 1\nfrontend f\n    bind 127.0.0.1:18081 http-hardening auto\n    default_backend b\nbackend b\n    default-server http-hardening auto\n    server s1 127.0.0.1:18082 http-hardening auto\n";
     assert!(check_config(cfg), "`http-hardening auto` on bind, server and default-server must load");
 }
+
+/// Measured on 3.6-dev1, 2026-12-21: an `http-hardening basic-web` section is not the
+/// implicit profile reopened (only `untrusted` and `trusted` are, `cfg_parse_http_hardening`):
+/// it is a new profile under that name, with every option off, and the listing drops the
+/// implicit `basic-web`. `from basic-web` is then no self-inheritance: it copies the implicit
+/// profile, whose 17 `on` rows the new one shows.
+#[test]
+fn a_basic_web_section_is_a_new_profile_as_haproxy_parses_it() {
+    let rows_on = |out: &str| out.lines().filter(|l| l.ends_with(" on")).count();
+    let h = Harness::start("http-hardening basic-web", "http-hardening basic-web\n");
+    let _ = h.cli("expert-mode on");
+    assert_eq!(h.cli("show http-hardening"), "untrusted (implicit)\ntrusted (implicit)\nbasic-web\n\n");
+    let shown = h.cli("show http-hardening basic-web");
+    assert_eq!(shown.lines().filter(|l| l.ends_with(" off")).count(), 19, "{shown}");
+    drop(h);
+
+    let h = Harness::start("http-hardening basic-web", "http-hardening basic-web from basic-web\n");
+    let _ = h.cli("expert-mode on");
+    let shown = h.cli("show http-hardening basic-web");
+    assert_eq!(rows_on(&shown), 17, "{shown}");
+}

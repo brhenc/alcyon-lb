@@ -13,7 +13,6 @@ use crate::ast::{
     HTTP_HRD_ALL,
     HTTP_HRD_ALL_DELETE,
     HTTP_HRD_ALL_REJECT,
-    HTTP_HRD_BASIC_WEB_DEFAULT,
     HTTP_HRD_DEFAULT,
     HTTP_HRD_DEL_ALL_TLR,
     HTTP_HRD_DEL_UNREG_HDR,
@@ -73,13 +72,13 @@ fn hardening_keyword_mask(name: &str) -> Option<u32> {
     }
 }
 
-/// The implicit profile the name refers to, if any (`basic-web`/`trusted`/`untrusted`), for
-/// the self-inheritance check.
+/// The implicit profile a section of that name reopens, if any, for the self-inheritance
+/// check. Only `untrusted` and `trusted` are reopened (`cfg_parse_http_hardening`, 3.6-dev1):
+/// a `basic-web` section is a new profile, so `from basic-web` there copies the implicit one.
 fn implicit_mask_for(name: &str) -> Option<u32> {
     match name {
         "untrusted" => Some(HTTP_HRD_UNTRUSTED_DEFAULT),
         "trusted" => Some(HTTP_HRD_TRUSTED_DEFAULT),
-        "basic-web" => Some(HTTP_HRD_BASIC_WEB_DEFAULT),
         _ => None,
     }
 }
@@ -171,13 +170,13 @@ pub(crate) fn parse_http_hardening_header(
         }
     }
 
-    // Use the implicit profile's defaults, inherit, or start empty.
+    // Use the implicit profile's defaults, inherit, or start empty. A `basic-web` section
+    // starts empty too: HAProxy reopens only `untrusted` and `trusted`.
     let mask = match base_mask {
         Some(mask) => mask,
         None => match name {
             "untrusted" => HTTP_HRD_UNTRUSTED_DEFAULT,
             "trusted" => HTTP_HRD_TRUSTED_DEFAULT,
-            "basic-web" => HTTP_HRD_BASIC_WEB_DEFAULT,
             _ => HTTP_HRD_DEFAULT,
         },
     };
