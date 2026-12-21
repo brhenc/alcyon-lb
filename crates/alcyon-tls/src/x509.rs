@@ -9,7 +9,7 @@
 //! gap (see `tradeoff.md`): an attribute or algorithm OID missing here is shown dotted, or as
 //! `UNDEF`.
 
-use crate::config::{Der, OID_SUBJECT_ALT_NAME};
+use crate::config::{Der, OID_AUTHORITY_INFO_ACCESS, OID_OCSP, OID_SUBJECT_ALT_NAME};
 use std::fmt::Write as _;
 
 /// The serial number's content octets, with the sign padding removed (as OpenSSL's
@@ -375,6 +375,62 @@ pub fn san_full(der: &[u8]) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// The OCSP responder URI of the `authorityInfoAccess` extension (`ssl_ocsp_get_uri_from_cert`,
+/// `src/ssl_ocsp.c`), as a borrow from the DER: the first `accessMethod` `id-ad-ocsp` whose
+/// `accessLocation` is a `uniformResourceIdentifier`. `None` when the certificate carries no
+/// such entry, which is what makes `do-ocsp-request` report `inapplicable`.
+#[must_use]
+pub fn ocsp_uri(der: &[u8]) -> Option<&str> {
+    // Certificate ::= SEQUENCE { tbsCertificate, ... }
+    let mut cert = Der::new(der).child()?;
+    // TBSCertificate ::= SEQUENCE { ... [3] EXPLICIT extensions OPTIONAL }
+    let mut tbs = cert.child()?;
+    let mut extensions = None;
+    while !tbs.is_empty() {
+        let el = tbs.tlv()?;
+        if el.tag == 0xA3 {
+            extensions = Some(Der::new(el.value));
+            break;
+        }
+    }
+    let mut seq = extensions?.child()?; // Extensions ::= SEQUENCE OF Extension
+    while !seq.is_empty() {
+        let Some(ext) = seq.tlv() else { break };
+        let mut ext = Der::new(ext.value);
+        let Some(oid) = ext.tlv() else { continue };
+        if oid.value != OID_AUTHORITY_INFO_ACCESS {
+            continue;
+        }
+        // `critical` is optional and defaults to false, so take whichever comes next and
+        // step past it if it turns out to be the boolean.
+        let Some(mut next) = ext.tlv() else { continue };
+        if next.tag == 0x01 {
+            let Some(after) = ext.tlv() else { continue };
+            next = after;
+        }
+        if next.tag != 0x04 {
+            continue;
+        }
+        // AccessDescriptions ::= SEQUENCE OF AccessDescription
+        let mut descs = Der::new(next.value).child()?;
+        while !descs.is_empty() {
+            let Some(desc) = descs.tlv() else { break };
+            let mut desc = Der::new(desc.value);
+            let Some(method) = desc.tlv() else { continue };
+            if method.value != OID_OCSP {
+                continue;
+            }
+            let Some(loc) = desc.tlv() else { continue };
+            if loc.tag == 0x86 { // uniformResourceIdentifier: an IA5String
+                if let Ok(uri) = std::str::from_utf8(loc.value) {
+                    return Some(uri);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `cert_get_pkey_algo`: the key type and size, e.g. `RSA2048` or `EC384`.
@@ -817,6 +873,42 @@ mod tests {
     fn garbage_is_no_certificate() {
         assert!(Cert::parse(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]).is_none());
         assert!(Cert::parse(&[]).is_none());
+    }
+
+    /// A minimal certificate whose TBS carries one extension, built from TLVs.
+    /// `extn_value` is the DER of the extension's inner structure.
+    fn cert_with_extension(extn_id: &[u8], extn_value: &[u8]) -> Vec<u8> {
+        let mut extension = tlv(0x06, extn_id);
+        extension.extend(tlv(0x04, extn_value));
+        let extension = tlv(0x30, &extension);
+        let mut tbs = tlv(0xA0, &tlv(0x02, &[2])); // [0] EXPLICIT version
+        tbs.extend(tlv(0x02, &[1])); // serial
+        tbs.extend(tlv(0x30, &tlv(0x06, &[0x55, 0x1d, 0x13]))); // signature
+        tbs.extend(tlv(0x30, &[])); // issuer
+        tbs.extend(tlv(0x30, &[])); // validity
+        tbs.extend(tlv(0x30, &[])); // subject
+        tbs.extend(tlv(0x30, &tlv(0x06, &[0x55, 0x1d, 0x13]))); // subjectPublicKeyInfo
+        tbs.extend(tlv(0xA3, &tlv(0x30, &extension))); // [3] EXPLICIT Extensions ::= SEQUENCE OF Extension
+        tlv(0x30, &tlv(0x30, &tbs)) // Certificate ::= SEQUENCE { tbsCertificate, ... }
+    }
+
+    #[test]
+    fn ocsp_uri_reads_the_authority_info_access_extension() {
+        // One AccessDescription: id-ad-ocsp -> uniformResourceIdentifier.
+        let mut desc = tlv(0x06, OID_OCSP);
+        desc.extend(tlv(0x86, b"http://ocsp.example/ocsp"));
+        let value = tlv(0x30, &tlv(0x30, &desc));
+        let der = cert_with_extension(OID_AUTHORITY_INFO_ACCESS, &value);
+        assert_eq!(ocsp_uri(&der), Some("http://ocsp.example/ocsp"));
+
+        // A non-OCSP method is skipped, a non-AIA extension is ignored.
+        let mut ca_desc = tlv(0x06, &[0x2a, 0x06, 0x01, 0x05, 0x05, 0x07, 0x09]);
+        ca_desc.extend(tlv(0x82, b"ca.example"));
+        let der = cert_with_extension(OID_AUTHORITY_INFO_ACCESS, &tlv(0x30, &tlv(0x30, &ca_desc)));
+        assert_eq!(ocsp_uri(&der), None);
+        let der = cert_with_extension(OID_SUBJECT_ALT_NAME, &tlv(0x30, &[]));
+        assert_eq!(ocsp_uri(&der), None);
+        assert_eq!(ocsp_uri(&[]), None);
     }
 
     fn tlv(tag: u8, v: &[u8]) -> Vec<u8> {

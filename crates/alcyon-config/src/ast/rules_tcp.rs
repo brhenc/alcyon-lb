@@ -112,6 +112,8 @@ pub enum TcpReqContentAction {
     /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
     TrackSc { slot: u8, expr: String, table: Option<String> },
     SetVar { var_name: String, expr: String },
+    /// `do-ocsp-request status-var <var> [reason-var <var>]` (C0385).
+    DoOcspRequest(crate::ast::DoOcspRequest),
     /// `do-resolve(<var>,<resolvers>[,ipv4|ipv6]) <expr>` (T489).
     DoResolve(crate::ast::DoResolve),
     SetVarFmt { var_name: String, fmt: String },

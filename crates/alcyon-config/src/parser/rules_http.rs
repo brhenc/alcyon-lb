@@ -158,6 +158,55 @@ fn expect_cond_at(tokens: &[Token], at: usize, act_token: &Token) -> Result<Opti
     expect_cond_in("http-request", tokens, at, act_token)
 }
 
+/// `do-ocsp-request [status-var <var>] [reason-var <var>]` (`parse_do_ocsp_request`,
+/// `ssl_ocsp.c:2156`): the two options may come in either order, a `status-var` is
+/// mandatory, and a condition may follow. `next` is the index just past the action
+/// keyword (2 for `http-request`, 3 for `tcp-request content`).
+pub(crate) fn parse_do_ocsp_request(
+    list: &str,
+    tokens: &[Token],
+    act_token: &Token,
+    next: usize,
+) -> Result<(crate::ast::DoOcspRequest, Option<AclCondition>), ConfigError> {
+    let mut status_var: Option<String> = None;
+    let mut reason_var: Option<String> = None;
+    let mut i = next;
+    while let Some(t) = tokens.get(i) {
+        match t.text.as_str() {
+            "status-var" | "reason-var" => {
+                let Some(name) = tokens.get(i + 1) else {
+                    return Err(ConfigError::new(
+                        t.line,
+                        t.col,
+                        format!(
+                            "error detected while parsing '{list} do-ocsp-request' rule : expects a variable name after '{}'.",
+                            t.text
+                        ),
+                    ));
+                };
+                if t.text == "status-var" {
+                    status_var = Some(name.text.clone());
+                } else {
+                    reason_var = Some(name.text.clone());
+                }
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    let Some(status_var) = status_var else {
+        return Err(ConfigError::new(
+            act_token.line,
+            act_token.col,
+            format!(
+                "error detected while parsing '{list} do-ocsp-request' rule : a 'status-var' is mandatory."
+            ),
+        ));
+    };
+    let cond = expect_cond_in(list, tokens, i, act_token)?;
+    Ok((crate::ast::DoOcspRequest { status_var, reason_var }, cond))
+}
+
 /// [`expect_cond_at`] for the rule list `list` (`http-request`, `http-response`).
 fn expect_cond_in(list: &str, tokens: &[Token], at: usize, act_token: &Token) -> Result<Option<AclCondition>, ConfigError> {
     match tokens.get(at) {
@@ -1086,6 +1135,9 @@ fn parse_http_req_rule_at(
             action: HttpReqAction::DisableL7Retry,
             cond,
         });
+    } else if act_str == "do-ocsp-request" {
+        let (conf, cond) = parse_do_ocsp_request("http-request", tokens, act_token, 2)?;
+        return Ok(HttpReqRule { action: HttpReqAction::DoOcspRequest(conf), cond });
     } else if act_str == "do-resolve" || act_str.starts_with("do-resolve(") {
         let (dr, cond) = super::resolvers::parse_do_resolve("http-request", tokens, 2)?;
         return Ok(HttpReqRule { action: HttpReqAction::DoResolve(dr), cond });

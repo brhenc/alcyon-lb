@@ -727,6 +727,10 @@ fn parse_tcp_req_content_at(
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::DoLog, cond });
             }
+            "do-ocsp-request" => {
+                let (conf, cond) = super::rules_http::parse_do_ocsp_request("tcp-request content", tokens, act_tok, 3)?;
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::DoOcspRequest(conf), cond });
+            }
             "set-log-level" => {
                 // One argument, `silent` or a level name, then the condition.
                 let side = if tokens.first().is_some_and(|t| t.text == "tcp-response") {

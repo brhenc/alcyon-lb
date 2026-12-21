@@ -50,6 +50,7 @@ mod rst_ttl;
 mod txn_log_actions_parse;
 mod rule_trailing_words;
 mod http_rule_keywords;
+mod ocsp_action;
 mod if_conditions;
 mod if_error_position;
 mod monitor_fail;

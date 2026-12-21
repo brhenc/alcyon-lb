@@ -85,6 +85,16 @@ impl ResolversSection {
     }
 }
 
+/// A `do-ocsp-request [status-var <var>] [reason-var <var>]` action of `http-request` or
+/// `tcp-request content` (`parse_do_ocsp_request`, `ssl_ocsp.c:2156`): the OCSP status of
+/// the client's certificate is written into `status_var` and the check's error reason into
+/// `reason_var` when given. A `status-var` is mandatory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoOcspRequest {
+    pub status_var: String,
+    pub reason_var: Option<String>,
+}
+
 /// A `do-resolve(<var>,<resolvers>[,<options>]) <expr>` action of `http-request` or
 /// `tcp-request content` (`resolv_parse_do_resolve`, `resolvers.c:3396`): the name `expr`
 /// gives is resolved by section `resolvers` and its address stored in `var`.
