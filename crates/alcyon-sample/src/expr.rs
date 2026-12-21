@@ -329,7 +329,9 @@ impl Expr {
             }
             if inline_refs {
                 let pat = crate::patref::inline_ref(&patterns);
-                list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new(pat, match_method, case_insensitive)?)));
+                // The static copy keeps the request path lock-free until the first
+                // CLI change to the reference (FB-C0228).
+                list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new_inline(pat, &patterns, match_method, case_insensitive)?)));
             } else {
                 for pattern in &patterns {
                     list.push(Matcher::compile_with_flags(match_method, pattern, case_insensitive)?);

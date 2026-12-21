@@ -23,7 +23,7 @@ use crate::matcher::Matcher;
 use crate::pattable::PatTable;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Whether a reference backs an ACL or a map.
@@ -149,6 +149,13 @@ pub struct PatRef {
     /// The prepared generations (`prepare`, `@<ver>`, `commit`).
     gens: Mutex<GenSet>,
     version: AtomicU64,
+    /// Whether any CLI or rule action has changed this reference since it was made:
+    /// set by [`changed`](Self::changed), read with an `Acquire` load by an inline
+    /// expression's matcher, which answers from its statically compiled patterns
+    /// while this is clear and reads the live table once it is set (AGENTS.md
+    /// rule 8: no lock read on the request path). A file reference's matcher has no
+    /// static copy, so it reads the table either way.
+    written: AtomicBool,
     /// Whether a matcher reads this reference's entries, so a CLI change reaches the
     /// request path: a file reference's (and an inline expression's, when
     /// [`crate::expr::Expr::parse`] created it and bound a reader to it). A reference
@@ -255,6 +262,7 @@ impl PatRef {
             entries: RwLock::new(table_of(pairs)),
             gens: Mutex::new(GenSet { curr: 0, next: 0, nodes, versions: Vec::new() }),
             version: AtomicU64::new(1),
+            written: AtomicBool::new(false),
             live,
             proxy: None,
         }
@@ -391,6 +399,15 @@ impl PatRef {
         self.version.load(Ordering::Acquire)
     }
 
+    /// Whether any CLI or rule action has changed this reference since it was made
+    /// (see [`changed`](Self::changed)). An inline expression's matcher uses this as
+    /// its write-free fast path: clear means the patterns are still the ones written
+    /// in the configuration.
+    #[must_use]
+    pub fn written(&self) -> bool {
+        self.written.load(Ordering::Acquire)
+    }
+
     /// A copy of the entries, in the order they were added.
     #[must_use]
     pub fn entries(&self) -> Vec<PatEntry> {
@@ -412,6 +429,9 @@ impl PatRef {
 
     fn changed(&self) {
         self.version.fetch_add(1, Ordering::AcqRel);
+        // The first change retires every inline matcher's static copy of the
+        // patterns; it reads the live table from here on.
+        self.written.store(true, Ordering::Release);
     }
 
     /// A reference no matcher reads (one [`scan_config`] recorded only to number and list
@@ -1465,11 +1485,18 @@ fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Resul
 
 /// An ACL's `-f` file as a matcher: the patterns of the file, compiled once per method in
 /// the file's table and kept up to date entry by entry when the CLI changes the file.
+/// An inline expression's matcher is the same, but keeps a statically compiled copy of
+/// the patterns it was written with, and answers from that copy while the reference
+/// has not been changed: an `Acquire` load of [`PatRef::written`](PatRef::written)
+/// is the whole request-path cost, no lock (AGENTS.md rule 8).
 #[derive(Debug)]
 pub struct FileMatcher {
     pat: Arc<PatRef>,
     /// The reader's index in the table.
     reader: usize,
+    /// The patterns written inline, compiled once: `Some` only for an inline
+    /// expression's matcher, `None` for a `-f` file's, which has no static copy.
+    static_matchers: Option<Vec<Matcher>>,
 }
 
 impl FileMatcher {
@@ -1477,12 +1504,36 @@ impl FileMatcher {
     /// A pattern of the file does not compile with `method`.
     pub fn new(pat: Arc<PatRef>, method: &str, case_insensitive: bool) -> Result<Self, String> {
         let reader = write(&pat.entries).reader(method, case_insensitive)?;
-        Ok(Self { pat, reader })
+        Ok(Self { pat, reader, static_matchers: None })
+    }
+
+    /// An inline expression's matcher, bound to its reference's reader and keeping a
+    /// static copy of `patterns` for the fast path. The reader is registered first,
+    /// as for a file, so a pattern the method cannot compile is refused the same way.
+    ///
+    /// # Errors
+    /// A pattern does not compile with `method`.
+    pub fn new_inline(pat: Arc<PatRef>, patterns: &[String], method: &str, case_insensitive: bool) -> Result<Self, String> {
+        let reader = write(&pat.entries).reader(method, case_insensitive)?;
+        let mut static_matchers = Vec::with_capacity(patterns.len());
+        for p in patterns {
+            static_matchers.push(Matcher::compile_with_flags(method, p, case_insensitive)?);
+        }
+        Ok(Self { pat, reader, static_matchers: Some(static_matchers) })
+    }
+
+    /// The static copy, while the reference is still exactly as written; `None` for a
+    /// `-f` file, and for an inline reference the CLI has changed.
+    fn static_list(&self) -> Option<&[Matcher]> {
+        self.static_matchers.as_deref().filter(|_| !self.pat.written.load(Ordering::Acquire))
     }
 
     /// Whether any pattern of the file matches `sample`, as the file is now.
     #[must_use]
     pub fn matches(&self, sample: &crate::sample::Sample) -> bool {
+        if let Some(list) = self.static_list() {
+            return list.iter().any(|m| m.matches(sample));
+        }
         read(&self.pat.entries).compiled(self.reader).any(|m| m.matches(sample))
     }
 
@@ -1491,6 +1542,9 @@ impl FileMatcher {
     /// a pattern read from a reference.
     #[must_use]
     pub fn matches_smp(&self, sample: &crate::sample::Smp) -> bool {
+        if let Some(list) = self.static_list() {
+            return list.iter().any(|m| m.matches_smp(sample));
+        }
         read(&self.pat.entries).compiled(self.reader).any(|m| m.matches_smp(sample))
     }
 
@@ -1503,12 +1557,18 @@ impl FileMatcher {
     /// The shortest pattern (for payload waiting decisions).
     #[must_use]
     pub fn min_pattern_len(&self) -> usize {
+        if let Some(list) = self.static_list() {
+            return list.iter().map(Matcher::min_pattern_len).min().unwrap_or(1);
+        }
         read(&self.pat.entries).compiled(self.reader).map(Matcher::min_pattern_len).min().unwrap_or(1)
     }
 
     /// Whether a miss may become a hit with more payload.
     #[must_use]
     pub fn may_match_later(&self, ends_with_newline: bool) -> bool {
+        if let Some(list) = self.static_list() {
+            return list.iter().any(|m| m.may_match_later(ends_with_newline));
+        }
         read(&self.pat.entries).compiled(self.reader).any(|m| m.may_match_later(ends_with_newline))
     }
 }
@@ -1567,6 +1627,34 @@ mod tests {
         assert_eq!(command("clear", RefKind::Acl, &[&reread], None), "");
         std::fs::write(&reread, "/a\n/bb\n/ccc\n").expect("write");
         assert!(acl_file(&reread).expect("file").entries().is_empty(), "edited by the CLI: kept");
+    }
+
+    /// An inline expression's matcher answers from its statically compiled patterns
+    /// until the first change to its reference (FB-C0228): no lock read on the
+    /// request path. A table edit that does not go through `changed` stays invisible
+    /// to the static path, which is what proves the path is taken; the first `add`
+    /// flips the flag and the live table answers from then on.
+    #[test]
+    fn an_inline_matcher_takes_the_static_path_until_a_change() {
+        let _serial = serial();
+        let patterns: Vec<String> = vec!["/x".to_string()];
+        let r = inline_ref(&patterns);
+        assert!(!r.written());
+        let m = FileMatcher::new_inline(Arc::clone(&r), &patterns, "beg", false).expect("matcher");
+        let s = |t: &str| Sample::Str(t.to_string());
+        assert!(m.matches(&s("/x1")) && !m.matches(&s("/z")));
+        assert!(m.matches_smp(&crate::sample::Smp::of_sample(&s("/x1"))));
+        {
+            let mut t = write(&r.entries);
+            t.insert(next_entry_id(), "/z", "");
+        }
+        assert!(!m.matches(&s("/z1")), "the static copy must not see the unannounced insert");
+        assert_eq!(m.min_pattern_len(), 2);
+        r.add("/z", "").expect("add");
+        assert!(r.written());
+        assert!(m.matches(&s("/z1")), "the first change must reach the next match");
+        r.del("/x").expect("del");
+        assert!(!m.matches(&s("/x1")), "a del must reach the next match too");
     }
 
     #[test]
