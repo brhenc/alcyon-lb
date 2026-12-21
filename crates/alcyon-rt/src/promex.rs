@@ -511,7 +511,7 @@ fn gen_row(c: &Ctx<'_>, kind: Kind, p_idx: usize, s_idx: usize, buf: &mut String
     buf.clear();
     match kind {
         Kind::Front => crate::stats::write_frontend_row(buf, Csv, proxy, c.pid, iid, false),
-        Kind::Back => crate::stats::write_backend_row(buf, Csv, proxy, c.pid, iid, true, false),
+        Kind::Back => crate::stats::write_backend_row(buf, Csv, proxy, c.pid, iid, true, false, None),
         Kind::Server => {
             let check = crate::track::check_view(proxy, c.checks, p_idx, s_idx);
             crate::stats::write_server_row(buf, Csv, proxy, s_idx, check, c.pid, iid, proxy.server_puid(s_idx), true, false);

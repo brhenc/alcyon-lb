@@ -229,6 +229,42 @@ pub fn htx_value_text(v: &[u8], latin1: bool) -> Cow<'_, str> {
 
 /// The response headers as `(name, value)` text pairs: `ctx.res_headers`, else the blocks of
 /// [`PhaseCtx::res_htx`] (a copy, for the fetches that read the whole list).
+/// Whether `bytes` holds a complete, well-formed HTTP/1 request head
+/// (`METHOD SP target SP HTTP/1.x` then `name: value` lines, closed by
+/// CRLFCRLF) — the boolean form of `smp_prefetch_htx` (`src/http_fetch.c`)
+/// for a TCP-mode buffer that has no HTX yet. A head still being received
+/// (no terminator) is not complete, so the caller waits for more data.
+fn is_complete_http_head(bytes: &[u8]) -> bool {
+    let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let mut lines = bytes[..end].split(|&b| b == b'\n');
+    let Some(first) = lines.next() else { return false };
+    let first = first.strip_suffix(b"\r").unwrap_or(first);
+    let mut parts = first.split(|&b| b == b' ');
+    let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if method.is_empty() || !method.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'-') {
+        return false;
+    }
+    if target.is_empty() || target.iter().any(|b| *b <= b' ') {
+        return false;
+    }
+    if version != b"HTTP/1.0" && version != b"HTTP/1.1" {
+        return false;
+    }
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else { return false };
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')) {
+            return false;
+        }
+    }
+    true
+}
+
 fn res_pairs(ctx: &SampleContext) -> Vec<(String, String)> {
     if let Some(h) = ctx.res_headers {
         return h.to_vec();
@@ -1124,8 +1160,8 @@ pub struct ServerState {
     pub maxconn: Option<u32>,
     /// The streams assigned to the server over the last second (`srv_sess_rate`).
     pub sess_rate: i64,
-    /// T331: `srv_weight`: the effective weight (`srv->cur_eweight` scaled by `wmult`/`wdiv`).
-    /// The user weight while Alcyon has no `slowstart` or other effective-weight scaling.
+    /// T331: `srv_weight`: the effective weight (`srv->cur_eweight` scaled by `wmult`/`wdiv`),
+    /// ramped while a `slowstart` warm-up runs.
     pub weight: u32,
     /// T331: `srv_iweight`: the configured weight (`srv->iweight`).
     pub iweight: u32,
@@ -3254,9 +3290,16 @@ impl Registry {
         });
 
         // `smp_fetch_proto_http` (`src/http_fetch.c`), registered as `req.proto_http` and, T326,
-        // as its alias `req_proto_http`.
+        // as its alias `req_proto_http`. `smp_prefetch_htx` parses the head on the spot, so
+        // in TCP mode (no HTX yet) a complete, well-formed buffered head counts too; a
+        // partial one does not, and the inspect-delay evaluation waits for more data.
         let proto_http_fetch: FetchFn = |ctx, _args| {
-            Some(Sample::Bool(ctx.htx_slice().is_some() || ctx.htx.is_some() || ctx.req_uri().is_some()))
+            Some(Sample::Bool(
+                ctx.htx_slice().is_some()
+                    || ctx.htx.is_some()
+                    || ctx.req_uri().is_some()
+                    || ctx.raw_req.is_some_and(is_complete_http_head),
+            ))
         };
         self.register_fetch(FetchDesc { name: "req.proto_http", out_type: SampleType::Bool, func: proto_http_fetch });
         self.register_fetch(FetchDesc { name: "req_proto_http", out_type: SampleType::Bool, func: proto_http_fetch });
@@ -10951,6 +10994,21 @@ fn ip_header_length(b: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// `is_complete_http_head` is the boolean form of `smp_prefetch_htx` for a TCP-mode
+    /// buffer: a finished, well-formed head counts, a partial or malformed one does not.
+    #[test]
+    fn a_complete_http_head_counts_and_a_partial_one_does_not() {
+        assert!(super::is_complete_http_head(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+        assert!(super::is_complete_http_head(b"POST /submit HTTP/1.0\r\n\r\n"));
+        assert!(!super::is_complete_http_head(b"GET"));
+        assert!(!super::is_complete_http_head(b"GET / HTTP/1.1\r\nHost: x\r\n"));
+        assert!(!super::is_complete_http_head(b"garbage\r\n\r\n"));
+        assert!(!super::is_complete_http_head(b"get / HTTP/1.1\r\n\r\n"));
+        assert!(!super::is_complete_http_head(b"GET / HTTP/2.0\r\n\r\n"));
+        assert!(!super::is_complete_http_head(b"GET / HTTP/1.1\r\nbad header line\r\n\r\n"));
+        assert!(!super::is_complete_http_head(b"GET  HTTP/1.1\r\n\r\n"));
+    }
+
     /// An ACL line on a fetch the registry does not have matches nothing (`any_acl`, T437), as
     /// the list it replaced was empty for one.
     #[test]

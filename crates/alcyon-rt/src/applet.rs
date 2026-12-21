@@ -2757,52 +2757,56 @@ impl CliApplet {
     }
 
     fn handle_show_stat(&mut self, cmd: &str, ctx: &AppletContext) {
+        // `cli_parse_show_stat`: a `domain` word first, then the filter only when three
+        // words remain, then a keyword loop over what is left. The loop takes `typed`,
+        // `json`, `desc`, `no-maint` and `up` and skips every other word, so `show stat
+        // float` dumps the whole table and `show stat up b 4 -1` reads `up`, `b` and `4`
+        // as the filter.
+        let mut words: Vec<&str> = cmd.split_whitespace().skip(2).collect();
+        if words.first() == Some(&"domain") {
+            // Proxy is the default domain. `domain resolvers` has a dump of its own,
+            // which Alcyon does not have; anything else after `domain` is an error.
+            if words.get(1) == Some(&"proxy") {
+                words.drain(..2);
+            } else {
+                self.finish_msg("Invalid statistics domain.");
+                return;
+            }
+        }
+        let (filter, rest): (&[&str], &[&str]) = if words.len() >= 3 { (&words[..3], &words[3..]) } else { (&[], &words[..]) };
         let mut iid_filter = None;
         let mut type_filter = None;
         let mut sid_filter = None;
-
-        // `show stat [{<iid>|<proxy>} <type> <sid>] [typed|json|desc]*`: the format words can
-        // come anywhere after `stat`, as `HAProxy`'s keyword loop reads them; what is left
-        // are the three filters. `desc` is the `STAT_F_SHOW_FDESC` flag: the `typed` rows
-        // get `:"<desc>"` after the value, the CSV and JSON rows never do.
-        let all: Vec<&str> = cmd.split_whitespace().skip(2).collect();
-        let fmt = Self::stat_format(&all);
-        let desc = all.iter().any(|a| *a == "desc");
-        let words: Vec<&str> = all.iter().copied().filter(|p| !matches!(*p, "typed" | "json" | "desc")).collect();
-        // `HAProxy` (`cli_parse_show_stat`) reads the first three words as the filter when
-        // three remain without the format words: `show stat typed desc desc typed` answers
-        // "No such proxy.", not a dump.
-        let filter = if all.len() >= 3 && words.len() < 3 {
-            &all[0..3]
-        } else {
-            &words[0..words.len().min(3)]
-        };
         if !filter.is_empty() {
-            if let Ok(id) = filter[0].parse::<i32>() {
-                iid_filter = Some(id);
+            // A name first; a name that is no proxy (a deleted backend's included) falls
+            // back to `atoi`, and 0 is an error, not an empty dump (`stats_find_proxy`).
+            if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == filter[0]) {
+                iid_filter = Some(i32::try_from(ctx.proxies[p_idx].ids.iid).unwrap_or(-2));
             } else {
-                if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == filter[0]) {
-                    iid_filter = Some(i32::try_from(ctx.proxies[p_idx].ids.iid).unwrap_or(-2));
-                } else {
-                    // `stats_dump_stat_to_buffer`'s proxy lookup (`stats_find_proxy`): a name
-                    // that is no proxy, a deleted backend's included, is an error, not an empty dump.
+                let id = atoi(filter[0]) as i32;
+                if id == 0 {
                     self.finish_msg("No such proxy.");
                     return;
                 }
+                iid_filter = Some(id);
             }
-            if filter.len() >= 2 {
-                type_filter = filter[1].parse::<i32>().ok();
-            }
-            if filter.len() >= 3 {
-                sid_filter = filter[2].parse::<i32>().ok();
+            type_filter = Some(atoi(filter[1]) as i32);
+            sid_filter = Some(atoi(filter[2]) as i32);
+        }
+        let fmt = Self::stat_format(rest);
+        let desc = rest.iter().any(|a| *a == "desc");
+        let mut hide = 0u8;
+        for a in rest {
+            match *a {
+                "no-maint" => hide |= crate::stats::HIDE_MAINT,
+                "up" => hide |= crate::stats::HIDE_DOWN,
+                _ => {}
             }
         }
         // Written a buffer at a time by `pump_table`, then ended by `end_stat_answer`.
-        // `HAProxy`'s keyword loop has no `float` word for `show stat` (unknown words are
-        // skipped, so the oracle dumps the whole table for `show stat float`); Alcyon keeps
-        // the base behaviour where a non-format word is a filter, so `float` fails the
-        // lookup. `show info float` is refused either way.
-        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc).with_listener_addr(self.level >= CliLevel::Operator);
+        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc)
+            .with_listener_addr(self.level >= CliLevel::Operator)
+            .with_hide(hide);
         self.stat_dump = Some(crate::stats_stream::Dump::new(crate::stats_stream::Page::Rows(rows), false, 0));
     }
 

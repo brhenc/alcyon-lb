@@ -44,6 +44,9 @@ pub struct AgentCheckState {
     pub enabled: bool,
     pub health: u32,
     pub in_progress: bool,
+    /// `global.spread_checks` (0..=50): percent jitter on every reschedule, as
+    /// for health checks (`src/check.c`); 0 when unset or for dynamic servers.
+    pub spread_pct: u8,
     pub sub_state: AgentSubState,
     pub exp: Tick,
     pub next_check: Tick,
@@ -110,6 +113,7 @@ impl AgentCheckState {
             config,
             health: 1,
             in_progress: false,
+            spread_pct: 0,
             sub_state: AgentSubState::Idle,
             exp: Tick(0),
             next_check: now,
@@ -131,9 +135,14 @@ impl AgentCheckState {
         self.server_idx as usize
     }
 
-    fn inter_ms(&self) -> u32 {
+    pub(crate) fn inter_ms(&self) -> u32 {
         let d = self.config.inter.unwrap_or(Duration::from_millis(2000));
         u32::try_from(d.as_millis()).unwrap_or(u32::MAX).max(1)
+    }
+
+    /// Next wake tick, with the `spread-checks` jitter applied (`src/check.c`).
+    fn schedule_next(&self, now: Tick) -> Tick {
+        now.add(crate::check::spread_ms(self.inter_ms(), self.spread_pct))
     }
 
     fn target(&self) -> SocketAddr {
@@ -193,7 +202,7 @@ impl AgentCheckState {
         self.last_status_code = code;
         self.last_status_desc = desc;
         self.last_status_info = info.map(String::into_boxed_str);
-        self.next_check = now.add(self.inter_ms());
+        self.next_check = self.schedule_next(now);
     }
 }
 
@@ -221,7 +230,7 @@ fn start_agent_check(
             agent.last_status_code = "L4CON";
             agent.last_status_desc = "Layer4 connection problem";
             agent.last_status_info = Some(e.to_string().into_boxed_str());
-            agent.next_check = now.add(inter_ms);
+            agent.next_check = agent.schedule_next(now);
             agent.next_check
         }
     }
@@ -251,7 +260,7 @@ pub fn step_agent_check(
 ) -> Tick {
     if !agent.enabled {
         retire_agent_check(agent, fdtab, poller);
-        let next = now.add(agent.inter_ms());
+        let next = agent.schedule_next(now);
         agent.next_check = next;
         return next;
     }

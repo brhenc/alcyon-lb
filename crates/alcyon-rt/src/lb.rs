@@ -119,7 +119,7 @@ pub fn is_server_available(proxy: &Proxy, idx: usize) -> bool {
 #[inline]
 #[must_use]
 fn is_selectable(proxy: &Proxy, idx: usize) -> bool {
-    is_server_available(proxy, idx) && proxy.srv_set().weight_at(idx).unwrap_or(1) > 0
+    is_server_available(proxy, idx) && proxy.srv_set().effective_weight_at(idx).unwrap_or(1) > 0
 }
 
 /// Determines whether a server at `idx` is UP, ignoring its connection load. Used to build
@@ -137,7 +137,7 @@ pub fn any_full(proxy: &Proxy) -> bool {
     (0..proxy.srv_set().len()).any(|idx| {
         is_server_up(proxy, idx)
             && !avoided(proxy, idx)
-            && proxy.srv_set().weight_at(idx).unwrap_or(1) > 0
+            && proxy.srv_set().effective_weight_at(idx).unwrap_or(1) > 0
             && proxy.srv_set().dynamic_maxconn(idx)
                 .is_some_and(|mc| mc > 0 && proxy.srv_set().actconn_at(idx) >= mc)
     })
@@ -243,7 +243,7 @@ impl FwrrState {
     fn eweight(proxy: &Proxy, idx: usize, backup: bool) -> u32 {
         let is_backup = proxy.srv_set().backup_at(idx);
         let up = proxy.srv_set().status_cell(idx).is_some_and(|s| s.load(Ordering::Relaxed) == ServerStatus::Up as u8);
-        let w = proxy.srv_set().weight_at(idx).unwrap_or(1).min(256);
+        let w = proxy.srv_set().effective_weight_at(idx).unwrap_or(1).min(256);
         if is_backup != backup || !up { 0 } else { w * BE_WEIGHT_SCALE }
     }
 
@@ -528,7 +528,7 @@ pub(crate) fn next_random_u64() -> u64 {
 fn usable_primaries(proxy: &Proxy) -> impl Iterator<Item = (usize, u32)> + '_ {
     (0..proxy.srv_set().len())
         .filter(|&idx| !proxy.srv_set().backup_at(idx) && is_selectable(proxy, idx))
-        .map(|idx| (idx, proxy.srv_set().weight_at(idx).unwrap_or(1).max(1)))
+        .map(|idx| (idx, proxy.srv_set().effective_weight_at(idx).unwrap_or(1).max(1)))
 }
 
 /// The server holding position `pos` when the usable active servers are laid end to end,
@@ -567,8 +567,8 @@ pub fn random(proxy: &Proxy, draws: u32) -> Option<usize> {
         if candidate == best {
             continue;
         }
-        let best_weight = u64::from(proxy.srv_set().weight_at(best).unwrap_or(1).max(1));
-        let cand_weight = u64::from(proxy.srv_set().weight_at(candidate).unwrap_or(1).max(1));
+        let best_weight = u64::from(proxy.srv_set().effective_weight_at(best).unwrap_or(1).max(1));
+        let cand_weight = u64::from(proxy.srv_set().effective_weight_at(candidate).unwrap_or(1).max(1));
         let best_load = u64::from(proxy.srv_set().actconn_at(best));
         let cand_load = u64::from(proxy.srv_set().actconn_at(candidate));
         // Cross-multiplied comparison of (load / weight): keep whichever is less loaded
@@ -602,7 +602,7 @@ pub fn leastconn(proxy: &Proxy) -> Option<usize> {
         let is_backup = proxy.srv_set().backup_at(idx);
         if !is_backup && is_selectable(proxy, idx) {
             let conn = u64::from(proxy.srv_set().actconn_at(idx));
-            let weight = u64::from(proxy.srv_set().weight_at(idx).unwrap_or(1).max(1));
+            let weight = u64::from(proxy.srv_set().effective_weight_at(idx).unwrap_or(1).max(1));
 
             // Load metric comparison: (conn + 1) / weight vs (best_conn + 1) / best_weight
             // Cross-multiplied: (conn + 1) * best_weight vs (best_conn + 1) * weight
@@ -1239,7 +1239,7 @@ impl Ring {
         let in_ring = |idx: usize| {
             !proxy.srv_set().backup_at(idx)
                 && is_server_up(proxy, idx)
-                && proxy.srv_set().weight_at(idx).unwrap_or(1) > 0
+                && proxy.srv_set().effective_weight_at(idx).unwrap_or(1) > 0
         };
         self.built_from.clear();
         self.built_from.extend((0..proxy.srv_set().len()).map(in_ring));
@@ -1253,7 +1253,7 @@ impl Ring {
             // `chash_compute_server_key`: the server's base key, keyed by what `hash-key`
             // selects (`id` the default); see `chash_server_key`.
             let base = chash_server_key(proxy, idx);
-            let nodes = proxy.srv_set().weight_at(idx).unwrap_or(1) * BE_WEIGHT_SCALE;
+            let nodes = proxy.srv_set().effective_weight_at(idx).unwrap_or(1) * BE_WEIGHT_SCALE;
             let server = u32::try_from(idx).unwrap_or(u32::MAX);
             self.points.extend((0..nodes).map(|j| (full_hash(base.wrapping_add(j)), server)));
             self.servers += usize::from(nodes > 0);
@@ -1472,10 +1472,10 @@ impl ChashRing {
             // redispatch avoids, moves no generation, so leaving it out here would keep it out
             // of every worker's map until the next state change. The pick walks past it.
             let in_map = |idx: usize| -> u32 {
-                if proxy.srv_set().backup_at(idx) || !is_server_up(proxy, idx) || proxy.srv_set().weight_at(idx).unwrap_or(1) == 0 {
+                if proxy.srv_set().backup_at(idx) || !is_server_up(proxy, idx) || proxy.srv_set().effective_weight_at(idx).unwrap_or(1) == 0 {
                     0
                 } else {
-                    proxy.srv_set().weight_at(idx).unwrap_or(1)
+                    proxy.srv_set().effective_weight_at(idx).unwrap_or(1)
                 }
             };
             let mut snap = ChashSnap::default();

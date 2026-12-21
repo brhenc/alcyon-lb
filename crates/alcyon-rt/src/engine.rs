@@ -2594,7 +2594,7 @@ impl Proxy {
     fn is_eligible_active(&self, idx: usize) -> bool {
         let is_backup = self.srv_set().backup_at(idx);
         // A weight of 0 (`set server ... weight 0`) takes no balanced traffic.
-        !is_backup && crate::lb::is_server_available(self, idx) && self.srv_set().weight_at(idx).unwrap_or(1) > 0
+        !is_backup && crate::lb::is_server_available(self, idx) && self.srv_set().effective_weight_at(idx).unwrap_or(1) > 0
     }
 
     /// How many servers [`Proxy::eligible_server_indices`] lists, without listing them.
@@ -7634,30 +7634,23 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
     })
 }
 
+/// Builds the agent check states, in proxy/server order; tasks and first-run
+/// timers are set by [`start_checks`], which needs every check's interval
+/// before it can stagger the starts.
 fn init_agent_checks(
     proxies: &crate::table::Table,
-    scheduler: &mut Scheduler,
     now: Tick,
-) -> (Vec<crate::agent_check::AgentCheckState>, crate::track::CheckIndex) {
+) -> Vec<crate::agent_check::AgentCheckState> {
     let mut agent_checks = Vec::new();
     for (proxy_idx, proxy) in proxies.iter().enumerate() {
         for (server_idx, srv_addr) in proxy.srv_set().addrs().enumerate() {
             let Some(cfg) = proxy.server_agent_config(server_idx).filter(|a| a.enabled).cloned() else {
                 continue;
             };
-            let mut agent = crate::agent_check::AgentCheckState::new(proxy_idx, server_idx, srv_addr, cfg, now);
-            let idx = usize_to_u32(agent_checks.len());
-            if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::AgentCheck, idx)) {
-                agent.task = task_ref;
-                let initial_delay = 50u32.saturating_add(idx.saturating_mul(50));
-                scheduler.queue_timer(task_ref, now.add(initial_delay));
-            }
-            crate::track::publish_agent_view(proxy, &agent);
-            agent_checks.push(agent);
+            agent_checks.push(crate::agent_check::AgentCheckState::new(proxy_idx, server_idx, srv_addr, cfg, now));
         }
     }
-    let index = crate::track::CheckIndex::from_sorted(agent_checks.len());
-    (agent_checks, index)
+    agent_checks
 }
 
 fn build_check_state(
@@ -7745,32 +7738,111 @@ pub(crate) fn spawn_dynamic_agent(
     idx
 }
 
-fn init_checks(
-    proxies: &crate::table::Table,
-    scheduler: &mut Scheduler,
-    now: Tick,
-) -> (Vec<ServerCheckState>, crate::track::CheckIndex) {
+/// Builds the health check states, in proxy/server order; tasks and first-run
+/// timers are set by [`start_checks`].
+fn init_checks(proxies: &crate::table::Table, now: Tick) -> Vec<ServerCheckState> {
     let cap = proxies.iter().map(|p| p.srv_set().checked_count()).sum();
     let mut checks = Vec::with_capacity(cap);
-    // One task and one timer per check.
-    scheduler.reserve(checks.capacity());
     for (proxy_idx, proxy) in proxies.iter().enumerate() {
         for (server_idx, srv_addr) in proxy.srv_set().addrs().enumerate() {
             let Some(check_cfg) = proxy.srv_set().check_config(server_idx).cloned() else {
                 continue;
             };
-            let mut check = build_check_state(proxy_idx, server_idx, proxy, srv_addr, check_cfg, None, now, false);
-            let check_idx = usize_to_u32(checks.len());
-            if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::Check, check_idx)) {
-                check.task = task_ref;
-                let initial_delay = 50u32.saturating_add(check_idx.saturating_mul(50));
-                scheduler.queue_timer(task_ref, now.add(initial_delay));
-            }
-            checks.push(check);
+            checks.push(build_check_state(proxy_idx, server_idx, proxy, srv_addr, check_cfg, None, now, false));
         }
     }
-    let check_index = crate::track::CheckIndex::from_sorted(checks.len());
-    (checks, check_index)
+    checks
+}
+
+/// First-run delay for one check (`start_check_task`, `src/check.c`): the
+/// stagger base is the greater of `mininter` and the check's own interval,
+/// jittered by `spread_checks` percent (the jitter range comes from the own
+/// interval), capped at `max_spread_checks`, then weighted by the check's
+/// position in the single health+agent sequence: `delay * srvpos / nbcheck`.
+fn start_delay_ms(mininter: u32, own_inter: u32, nbcheck: u32, srvpos: u32, spread_pct: u8, max_spread_ms: u32) -> u32 {
+    let mut delay = mininter.max(own_inter);
+    if spread_pct > 0 {
+        let range = own_inter * u32::from(spread_pct) / 100;
+        delay = i64::from(delay).saturating_add(crate::check::spread_delta(range)).max(0) as u32;
+    }
+    if max_spread_ms > 0 && delay > max_spread_ms {
+        delay = max_spread_ms;
+    }
+    delay * srvpos / nbcheck.max(1)
+}
+
+/// Creates the task and first-run timer for every check built by
+/// [`init_checks`] / [`init_agent_checks`], staggered as `start_checks`
+/// (`src/check.c`) does: one `srvpos` sequence over health checks then agent
+/// checks per server, and `mininter` the smallest interval of 1000 ms or
+/// more (`SRV_CHK_INTER_THRES`). Without `spread-checks` /
+/// `max-spread-checks` this is the plain `mininter * srvpos / nbcheck`
+/// stagger, replacing the fixed 50 ms steps.
+fn start_checks(
+    proxies: &crate::table::Table,
+    checks: &mut Vec<ServerCheckState>,
+    agent_checks: &mut Vec<crate::agent_check::AgentCheckState>,
+    scheduler: &mut Scheduler,
+    now: Tick,
+    spread_pct: u8,
+    max_spread_ms: u32,
+) {
+    // Walk the proxies once more, consuming the two built Vecs in the order
+    // they were built, to lay out the shared stagger.
+    let mut mininter: u32 = 0;
+    let mut own_intervals: Vec<(bool, u32)> = Vec::with_capacity(checks.len() + agent_checks.len());
+    let mut ci = 0;
+    let mut ai = 0;
+    for proxy in proxies.iter() {
+        for (server_idx, _) in proxy.srv_set().addrs().enumerate() {
+            if proxy.srv_set().check_config(server_idx).is_some() {
+                let own = u32::try_from(checks[ci].interval().as_millis()).unwrap_or(u32::MAX);
+                if own >= 1000 && (mininter == 0 || mininter > own) {
+                    mininter = own;
+                }
+                own_intervals.push((true, own));
+                ci += 1;
+            }
+            if proxy.server_agent_config(server_idx).is_some_and(|a| a.enabled) {
+                let own = agent_checks[ai].inter_ms();
+                if own >= 1000 && (mininter == 0 || mininter > own) {
+                    mininter = own;
+                }
+                own_intervals.push((false, own));
+                ai += 1;
+            }
+        }
+    }
+    let nbcheck = u32::try_from(own_intervals.len()).unwrap_or(u32::MAX);
+    let mut health_delays: Vec<u32> = Vec::with_capacity(checks.len());
+    let mut agent_delays: Vec<u32> = Vec::with_capacity(agent_checks.len());
+    for (srvpos, (is_health, own)) in own_intervals.iter().enumerate() {
+        let delay = start_delay_ms(mininter, *own, nbcheck, u32::try_from(srvpos).unwrap_or(u32::MAX), spread_pct, max_spread_ms);
+        if *is_health {
+            health_delays.push(delay);
+        } else {
+            agent_delays.push(delay);
+        }
+    }
+    // One task and one timer per check.
+    scheduler.reserve(checks.len().saturating_add(agent_checks.len()));
+    for (idx, (check, &delay)) in checks.iter_mut().zip(health_delays.iter()).enumerate() {
+        check.config.spread_pct.store(spread_pct, std::sync::atomic::Ordering::Relaxed);
+        if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::Check, usize_to_u32(idx))) {
+            check.task = task_ref;
+            scheduler.queue_timer(task_ref, now.add(delay));
+        }
+    }
+    for (idx, (agent, &delay)) in agent_checks.iter_mut().zip(agent_delays.iter()).enumerate() {
+        agent.spread_pct = spread_pct;
+        if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::AgentCheck, usize_to_u32(idx))) {
+            agent.task = task_ref;
+            scheduler.queue_timer(task_ref, now.add(delay));
+        }
+        if let Some(proxy) = proxies.iter().nth(agent.proxy() as usize) {
+            crate::track::publish_agent_view(proxy, agent);
+        }
+    }
 }
 
 thread_local! {
@@ -8523,15 +8595,24 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let now = Tick(1);
         let housekeeping = Housekeeping::new(&mut scheduler, now, proxies.iter().any(|p| p.stick_table.is_some()));
         
-        let (checks, check_index) = if worker_id == 0 {
-            init_checks(&proxies, &mut scheduler, now)
+        let (checks, check_index, agent_checks, agent_index) = if worker_id == 0 {
+            let mut checks = init_checks(&proxies, now);
+            let mut agent_checks = init_agent_checks(&proxies, now);
+            let (spread_pct, max_spread_ms) = config.global.as_ref().map_or((0, 0), |g| (
+                g.spread_checks.unwrap_or(0),
+                g.max_spread_checks_ms.unwrap_or(0),
+            ));
+            start_checks(&proxies, &mut checks, &mut agent_checks, &mut scheduler, now, spread_pct, max_spread_ms);
+            let check_index = crate::track::CheckIndex::from_sorted(checks.len());
+            let agent_index = crate::track::CheckIndex::from_sorted(agent_checks.len());
+            (checks, check_index, agent_checks, agent_index)
         } else {
-            (Vec::new(), crate::track::CheckIndex::default())
-        };
-        let (agent_checks, agent_index) = if worker_id == 0 {
-            init_agent_checks(&proxies, &mut scheduler, now)
-        } else {
-            (Vec::new(), crate::track::CheckIndex::default())
+            (
+                Vec::new(),
+                crate::track::CheckIndex::default(),
+                Vec::new(),
+                crate::track::CheckIndex::default(),
+            )
         };
         // Where a server's `resolvers` reaches the data path: its section's task and sockets.
         let resolvers = if worker_id == 0 {

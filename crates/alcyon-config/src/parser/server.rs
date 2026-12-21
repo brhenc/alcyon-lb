@@ -298,6 +298,7 @@ pub(crate) fn parse_server(
     let mut check_proto = base.and_then(|d| d.check_proto);
     let mut proto_h2 = base.is_some_and(|d| d.proto_h2);
     let mut weight = base.and_then(|d| d.weight);
+    let mut slowstart = base.and_then(|d| d.slowstart);
     let mut backup = base.is_some_and(|d| d.backup);
     let mut tfo = base.is_some_and(|d| d.tfo);
     let mut non_stick = base.is_some_and(|d| d.non_stick);
@@ -424,6 +425,13 @@ pub(crate) fn parse_server(
                 if i < tokens.len() {
                     weight = Some(parse_u32(&tokens[i], "weight")?);
                 }
+            }
+            "slowstart" => {
+                slowstart = Some(server_keywords::parse_slowstart(
+                    server_kw_arg(tokens, i, who, "expects a delay as argument.")?,
+                    who,
+                )?);
+                i += 1;
             }
             "maxconn" => {
                 i += 1;
@@ -737,6 +745,9 @@ pub(crate) fn parse_server(
         if mc > 0 {
             extras.minconn.push((index, mc));
         }
+    }
+    if let Some(ss) = slowstart {
+        extras.slowstart.push((index, ss));
     }
     if let Some(key) = md5sig {
         extras.md5sig.push((index, key.into_boxed_str()));
@@ -1700,6 +1711,13 @@ fn parse_default_server_settings(
                 if i < tokens.len() {
                     cfg.weight = Some(parse_u32(&tokens[i], "weight")?);
                 }
+            }
+            "slowstart" => {
+                cfg.slowstart = Some(server_keywords::parse_slowstart(
+                    server_kw_arg(tokens, i, None, "expects a delay as argument.")?,
+                    None,
+                )?);
+                i += 1;
             }
             "maxconn" => {
                 i += 1;

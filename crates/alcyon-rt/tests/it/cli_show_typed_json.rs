@@ -153,7 +153,9 @@ fn show_info_has_the_haproxy_line_set_and_ends_with_an_empty_line() {
 
 #[test]
 fn show_stat_typed_takes_the_filters_and_desc() {
-    let a = answers(&["show stat fe -1 -1 typed", "show stat typed be 4 -1", "show stat desc typed", "show info desc"]);
+    // The filter comes first: `show stat typed be 4 -1` reads `typed`, `be` and `4` as the
+    // filter and answers "No such proxy." (C0232).
+    let a = answers(&["show stat fe -1 -1 typed", "show stat be 4 -1 typed", "show stat desc typed", "show info desc"]);
     assert!(a[0].lines().filter(|l| !l.is_empty()).all(|l| l.starts_with("F.")), "{:.300}", a[0]);
     assert!(a[0].contains("F.2.0.0.pxname.1:KNSV:str:fe\n"), "{:.300}", a[0]);
     assert!(a[1].lines().filter(|l| !l.is_empty()).all(|l| l.starts_with("S.")), "{:.300}", a[1]);
