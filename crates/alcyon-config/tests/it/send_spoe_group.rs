@@ -184,3 +184,55 @@ fn send_spoe_group_without_any_filter_is_refused() {
     .unwrap_err();
     assert!(err.message.contains("unable to find SPOE engine 'sample'"), "{err:?}");
 }
+
+/// `check_send_spoe_group` looks the engine up in the rule's own proxy
+/// (`flt_find_conf(px, ...)`): an engine another frontend defines is not
+/// found. Measured on 3.6-dev1 (2026-12-21): `Proxy 'b2': unable to find
+/// SPOE engine 'e' used by the send-spoe-group 'g'.`
+#[test]
+fn engine_of_another_frontend_is_refused() {
+    let conf = spoe_file(SPOE_CONF);
+    let err = parse_str(&format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  {}\n  default_backend be\n\
+         frontend fe2\n  bind 127.0.0.1:18084\n  http-request send-spoe-group sample sample-grp\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n\
+         backend spoe-be\n  mode spop\n  server agent 127.0.0.1:18083\n",
+        engine_filter(&conf)
+    ))
+    .unwrap_err();
+    assert!(err.message.contains("unable to find SPOE engine 'sample'"), "{err:?}");
+}
+
+/// A backend cannot hold `filter spoe` in Alcyon, so a backend's
+/// `send-spoe-group` has no engine of its own proxy to find (HAProxy refuses
+/// it the same way when the backend has no such filter).
+#[test]
+fn backend_rule_has_no_engine() {
+    let conf = spoe_file(SPOE_CONF);
+    let err = parse_str(&format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  {}\n  default_backend be\n\
+         backend be\n  http-request send-spoe-group sample sample-grp\n  server s 127.0.0.1:18082\n\
+         backend spoe-be\n  mode spop\n  server agent 127.0.0.1:18083\n",
+        engine_filter(&conf)
+    ))
+    .unwrap_err();
+    assert!(err.message.contains("unable to find SPOE engine 'sample'"), "{err:?}");
+}
+
+/// Two frontends defining the same engine id: HAProxy keeps each rule on its
+/// own frontend's agent. Alcyon resolves the engine by name across proxies at
+/// run time, so it refuses the rule rather than risk sending one frontend's
+/// messages to the other's agent (docs/differences.md).
+#[test]
+fn engine_defined_by_two_frontends_is_refused() {
+    let conf = spoe_file(SPOE_CONF);
+    let f = engine_filter(&conf);
+    let err = parse_str(&format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  {f}\n  default_backend be\n\
+         frontend fe2\n  bind 127.0.0.1:18084\n  {f}\n  http-request send-spoe-group sample sample-grp\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n\
+         backend spoe-be\n  mode spop\n  server agent 127.0.0.1:18083\n"
+    ))
+    .unwrap_err();
+    assert!(err.message.contains("defined by more than one frontend"), "{err:?}");
+}

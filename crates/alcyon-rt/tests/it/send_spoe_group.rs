@@ -278,6 +278,11 @@ impl Drop for Fixture {
 /// Starts a backend and the SPOA, then the proxy with a `filter spoe` and
 /// the given rule lines in the frontend.
 fn start(name: &str, rules: &str) -> Fixture {
+    start_with_args(name, "arg1=src", rules)
+}
+
+/// [`start`] with the given `args` line for the group's message.
+fn start_with_args(name: &str, msg_args: &str, rules: &str) -> Fixture {
     let dir = test_dir(name);
     let fe_port = common::reserve_port();
     let def_port = common::reserve_port();
@@ -296,16 +301,18 @@ fn start(name: &str, rules: &str) -> Fixture {
     let spoe_cfg = dir.join("spoe.cfg");
     std::fs::write(
         &spoe_cfg,
-        "[sample]\n\
-        spoe-agent sample\n  \
-        messages grp-msg\n  \
-        groups sample-grp\n  \
-        timeout processing 2000\n  \
-        use-backend spoe-be\n\n\
-        spoe-message grp-msg\n  \
-        args arg1=src\n\n\
-        spoe-group sample-grp\n  \
-        messages grp-msg\n",
+        format!(
+            "[sample]\n\
+            spoe-agent sample\n  \
+            messages grp-msg\n  \
+            groups sample-grp\n  \
+            timeout processing 2000\n  \
+            use-backend spoe-be\n\n\
+            spoe-message grp-msg\n  \
+            args {msg_args}\n\n\
+            spoe-group sample-grp\n  \
+            messages grp-msg\n"
+        ),
     )
     .expect("spoe.cfg");
 
@@ -345,6 +352,22 @@ fn g2_http_request_send_spoe_group_notifies_per_request() {
         assert_eq!(get(fx.fe_port, path), "ok");
     }
     assert_eq!(notify_count(&fx), 3);
+}
+
+/// A message argument reading a variable a rule set earlier sends its value
+/// (the args are fetched with the stream's variables in place).
+#[test]
+fn g2_message_arg_reads_a_variable_set_before() {
+    let fx = start_with_args(
+        "http-req-var",
+        "arg1=var(txn.x)",
+        "  http-request set-var(txn.x) str(hello)\n  http-request send-spoe-group sample sample-grp\n",
+    );
+    assert_eq!(get(fx.fe_port, "/one"), "ok");
+    let marker = std::fs::read_to_string(&fx.marker).unwrap_or_default();
+    let lines: Vec<&str> = marker.lines().filter(|l| l.starts_with("NOTIFY grp-msg")).collect();
+    assert_eq!(lines.len(), 2, "{marker}");
+    assert!(lines.iter().all(|l| *l == "NOTIFY grp-msg arg1=hello"), "{marker}");
 }
 
 #[test]
