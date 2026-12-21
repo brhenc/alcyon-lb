@@ -5,10 +5,11 @@
 //! and `spoe-group` sections, as parsed from the file named by a frontend's `filter spoe`
 //! line (`src/flt_spoe.c`).
 //!
-//! Only the `on-frontend-http-request` event is implemented; every other event, every
-//! other `spoe-agent` option and the `send-spoe-group` rules are refused by name at parse
-//! time. `timeout hello` and `timeout idle` are accepted and ignored, as HAProxy does
-//! (TODOs in `cfg_parse_spoe_agent`); only `timeout processing` is kept.
+//! Only the `on-frontend-http-request` event is implemented; every other event and
+//! every other `spoe-agent` option is refused by name at parse time. The
+//! `send-spoe-group` rules (C0389) send a `spoe-group`'s messages. `timeout hello`
+//! and `timeout idle` are accepted and ignored, as HAProxy does (TODOs in
+//! `cfg_parse_spoe_agent`); only `timeout processing` is kept.
 
 use std::time::Duration;
 

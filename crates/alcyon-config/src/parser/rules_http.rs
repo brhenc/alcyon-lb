@@ -1348,12 +1348,19 @@ fn parse_http_req_rule_at(
         let (nice, cond) = parse_set_nice_arg("http-request", tokens, act_token, false)?;
         return Ok(HttpReqRule { action: HttpReqAction::SetNice(nice), cond });
     } else if act_str == "send-spoe-group" {
-        // SPOE groups (C0389, held on C0388-SPOECORE): refused by name, not dropped.
-        return Err(ConfigError::new(
-            act_token.line,
-            act_token.col,
-            "'send-spoe-group' is not supported by Alcyon (C0389 implements SPOE groups; C0388 implements the 'on-frontend-http-request' event only)",
-        ));
+        // `parse_send_spoe_group` (flt_spoe.c): exactly two arguments, then
+        // an optional `if`/`unless` condition.
+        if tokens.len() < 4 {
+            return Err(ConfigError::new(
+                act_token.line,
+                act_token.col,
+                "send-spoe-group expects 2 arguments: <engine-id> <group-id>",
+            ));
+        }
+        let engine = tokens[2].text.clone();
+        let group = tokens[3].text.clone();
+        let cond = expect_cond_in("http-request", tokens, 4, act_token)?;
+        return Ok(HttpReqRule { action: HttpReqAction::SendSpoeGroup { engine, group }, cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,
@@ -1755,6 +1762,20 @@ fn parse_http_res_rule_at(
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
         return Ok(HttpResRule { action: HttpResAction::ScSetGpt { idx, sc, expr }, cond });
+    } else if act_str == "send-spoe-group" {
+        // `parse_send_spoe_group` (flt_spoe.c): exactly two arguments, then
+        // an optional `if`/`unless` condition.
+        if tokens.len() < 4 {
+            return Err(ConfigError::new(
+                act_token.line,
+                act_token.col,
+                "send-spoe-group expects 2 arguments: <engine-id> <group-id>",
+            ));
+        }
+        let engine = tokens[2].text.clone();
+        let group = tokens[3].text.clone();
+        let cond = expect_cond_in("http-response", tokens, 4, act_token)?;
+        return Ok(HttpResRule { action: HttpResAction::SendSpoeGroup { engine, group }, cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,

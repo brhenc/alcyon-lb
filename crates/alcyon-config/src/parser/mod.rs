@@ -2602,6 +2602,53 @@ pub(crate) fn validate_config(
             }
         }
     }
+    // `send-spoe-group` (check_send_spoe_group, flt_spoe.c): the engine must
+    // be a `filter spoe` of some frontend (its `engine`, or the agent id when
+    // the line names none) and the group must be one of that engine's groups.
+    let mut check_spoe_group = |engine: &str, group: &str| -> Result<(), ConfigError> {
+        let Some(filter) = frontends.iter().flat_map(|f| &f.spoe_filters).find(|filter| {
+            filter.engine.as_deref().unwrap_or(&filter.agent.id) == engine
+        }) else {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("unable to find SPOE engine '{engine}' used by the send-spoe-group '{group}'"),
+            ));
+        };
+        if !filter.groups.iter().any(|g| g.name == group) {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("unable to find SPOE group '{group}' into SPOE engine '{engine}' configuration"),
+            ));
+        }
+        Ok(())
+    };
+    for (req, res, tcp) in frontends
+        .iter()
+        .map(|f| (&f.http_req_rules, &f.http_res_rules, &f.tcp_req_content_rules))
+        .chain(backends.iter().map(|b| (&b.http_req_rules, &b.http_res_rules, &b.tcp_req_content_rules)))
+        .chain(listens.iter().map(|l| (&l.http_req_rules, &l.http_res_rules, &l.tcp_req_content_rules)))
+    {
+        for rule in req.iter().filter_map(|r| match &r.action {
+            crate::ast::HttpReqAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(rule.0, rule.1)?;
+        }
+        for rule in res.iter().filter_map(|r| match &r.action {
+            crate::ast::HttpResAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(rule.0, rule.1)?;
+        }
+        for rule in tcp.iter().filter_map(|r| match &r.action {
+            crate::ast::TcpReqContentAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(rule.0, rule.1)?;
+        }
+    }
     // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
     // Alcyon does not implement; a mode-http proxy that sets or inherits either is refused.
     for (mode, timeouts) in frontends

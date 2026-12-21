@@ -158,6 +158,10 @@ pub enum TcpReqContentAction {
     SetNice(i16),
     UseService { service: String },
     Lua { name: String },
+    /// `send-spoe-group <engine> <group>`: as
+    /// [`crate::ast::rules_http::HttpReqAction::SendSpoeGroup`], run on the
+    /// request content.
+    SendSpoeGroup { engine: String, group: String },
 }
 
 /// What a `tcp-response content` rule can do in Alcyon: the parser refuses every other

@@ -12065,6 +12065,11 @@ fn eval_tcp_req_content_rules(
                     crate::stream::store_bc_mark(&mut sess.core.strm.bc_opts, mark);
                 }
             }
+            alcyon_config::TcpReqContentAction::SendSpoeGroup { engine, group } => {
+                // The group's messages go out now, before any later rule
+                // or the HTTP parse (`spoe_send_group`, flt_spoe.c).
+                EngineDispatcher::send_spoe_group(proxies, engine, group, &ctx.as_ctx(), &mut sess.core.strm.vars);
+            }
             _ => {}
         }
     }
@@ -19706,6 +19711,106 @@ impl EngineDispatcher<'_> {
         }
     }
 
+    /// `send-spoe-group <engine> <group>`: send every message of the SPOE
+    /// group over the agent connection of the `filter spoe` of that engine,
+    /// and apply the AGENT-ACK actions as the `on-frontend-http-request`
+    /// hook does (`spoe_process_group`, flt_spoe.c). The engine is the
+    /// `filter spoe` line's `engine`, or the agent id when the line names
+    /// none. A missing engine or group, a dead agent or a failed fetch
+    /// drops the send; the rule itself never stops the request.
+    fn send_spoe_group(
+        proxies: &crate::table::Table,
+        engine: &str,
+        group: &str,
+        ctx: &SampleContext,
+        vars: &mut VarStore,
+    ) {
+        use crate::spoe::{SpoeAction, SpoeData};
+        use alcyon_sample::vars::{In, VarRef};
+
+        let mut found: Option<(
+            usize,
+            alcyon_config::SpoeFilter,
+            std::sync::Arc<std::sync::Mutex<Vec<Option<crate::spoe::SpoeConn>>>>,
+        )> = None;
+        'outer: for px in proxies.iter() {
+            for (filter_idx, filter) in px.ids.spoe_filters.iter().enumerate() {
+                if filter.engine.as_deref().unwrap_or(&filter.agent.id) == engine {
+                    found = Some((filter_idx, filter.clone(), px.ids.spoe_conns.clone()));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((filter_idx, filter, conns)) = found else { return };
+        let Some(grp) = filter.groups.iter().find(|g| g.name == group) else { return };
+        let agent = &filter.agent;
+        let Some(be_idx) = proxies.slot_by_name(&agent.use_backend) else { return };
+        if proxies[be_idx].srv_set().base_len() == 0 {
+            return;
+        }
+        let addr = proxies[be_idx].srv_set().addr_at(0);
+        let timeout = agent.processing_timeout.unwrap_or(crate::spoe::DEFAULT_PROCESSING_TIMEOUT);
+        let mut guard = match conns.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() <= filter_idx {
+            guard.resize_with(filter_idx + 1, || None);
+        }
+        if guard[filter_idx].is_none() {
+            match crate::spoe::SpoeConn::connect(addr, timeout, agent.pipelining) {
+                Ok(conn) => guard[filter_idx] = Some(conn),
+                Err(_) => return,
+            }
+        }
+        for message_name in &grp.messages {
+            let Some(message) = filter.messages.iter().find(|m| &m.name == message_name) else { continue };
+            let Some(conn) = guard[filter_idx].as_mut() else { break };
+            let registry = sample_registry();
+            let mut spoe_args = Vec::with_capacity(message.args.len());
+            for arg in &message.args {
+                let data = match Expr::parse_syntax(&arg.fetch) {
+                    Ok(expr) => match expr.eval_sample(registry, ctx) {
+                        Some(sample) => spoe_data_from_sample(&sample),
+                        // A fetch that fails encodes as NULL, as HAProxy
+                        // sends SMP_T_ANY for it.
+                        None => SpoeData::Null,
+                    },
+                    Err(_) => SpoeData::Null,
+                };
+                spoe_args.push((arg.name.clone(), data));
+            }
+            match conn.notify(&message.name, &spoe_args) {
+                Ok(actions) => {
+                    for action in actions {
+                        let (scope, name) = match &action {
+                            SpoeAction::SetVar { scope, name, .. } => (*scope, name),
+                            SpoeAction::UnsetVar { scope, name } => (*scope, name),
+                        };
+                        let Some(scope_name) = ["proc", "sess", "txn", "req", "res"].get(scope as usize) else { continue };
+                        let full = format!("{scope_name}.{}.{name}", agent.var_prefix);
+                        let var = VarRef::resolve(&full);
+                        match action {
+                            SpoeAction::SetVar { data, .. } => {
+                                if let Some(sample) = spoe_sample_from_data(&data) {
+                                    var.store(vars, In::Owned(sample));
+                                }
+                            }
+                            SpoeAction::UnsetVar { .. } => {
+                                var.unset(vars);
+                            }
+                        }
+                    }
+                }
+                // A dead agent: drop the connection, the next send reconnects.
+                Err(_) => {
+                    guard[filter_idx] = None;
+                    return;
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::too_many_arguments)]
     fn connect_http_backend(
@@ -20086,6 +20191,14 @@ impl EngineDispatcher<'_> {
                         for_tracked(proxies, &entry.sess, |data| data.count_err());
                         send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
                         return Ok(RuleFlow::Replied);
+                    }
+                    alcyon_config::HttpReqAction::SendSpoeGroup { engine, group } => {
+                        // The sample context borrows the whole session, so
+                        // the variables are taken out for the send and put
+                        // back (as `set-var` does).
+                        let mut vars = std::mem::take(&mut entry.sess.core.strm.vars);
+                        Self::send_spoe_group(proxies, engine, group, &make_ctx!(&entry.sess), &mut vars);
+                        entry.sess.core.strm.vars = vars;
                     }
                     alcyon_config::HttpReqAction::Allow => {
                         return Ok(RuleFlow::Next);
@@ -24338,6 +24451,9 @@ enum ResRule<'a> {
     SetFcTos(&'a str, Option<&'a Expr>),
     /// `set-fc-mark <n|expr>` / `set-mark`: set the client connection's `SO_MARK`.
     SetFcMark(&'a str, Option<&'a Expr>),
+    /// `send-spoe-group <engine> <group>`: send the group's messages to the
+    /// agent (`spoe_send_group`, flt_spoe.c).
+    SendSpoeGroup(&'a str, &'a str),
 }
 
 /// The `at_least` a [`ResWait`] check is called with for a `pause` rule: its `time_ms` is
@@ -24388,6 +24504,7 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::ScAddGpc { idx, sc, expr } => return ResRule::ScAddGpc(*idx, *sc, expr, rc.expr.as_ref()),
             alcyon_config::HttpResAction::ScSetGpt { idx, sc, expr } => return ResRule::ScSetGptIdx(*idx, *sc, expr, rc.expr.as_ref()),
             alcyon_config::HttpResAction::TrackSc { slot, table, .. } => return ResRule::TrackSc(*slot, rc.expr.as_ref(), table.as_deref()),
+            alcyon_config::HttpResAction::SendSpoeGroup { engine, group } => return ResRule::SendSpoeGroup(engine, group),
         })
     }
 
@@ -25244,6 +25361,13 @@ fn run_res_rules_in<'a>(
                         raw::set_mark(fd, val as i32);
                     }
                 }
+                continue;
+            }
+            ResRule::SendSpoeGroup(engine, group) => {
+                // `send-spoe-group` on the response: the group's messages
+                // go out now, with the response's context (`spoe_send_group`,
+                // flt_spoe.c); the later rules still run.
+                EngineDispatcher::send_spoe_group(proxies, engine, group, ctx, vars);
                 continue;
             }
             ResRule::SetTimeout(timeout_type, timeout_val, expr) => {
