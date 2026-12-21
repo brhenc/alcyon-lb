@@ -199,6 +199,12 @@ pub struct StatsSocket {
     /// What the socket listens on.
     pub addr: StatsAddr,
     pub mode: Option<u32>,
+    /// `uid <n>` / `user <name>`, resolved at parse time, applied on the temporary
+    /// name before the rename (UNIXOWNER).
+    pub uid: Option<i32>,
+    /// `gid <n>` / `group <name>`, resolved at parse time, applied on the temporary
+    /// name before the rename (UNIXOWNER).
+    pub gid: Option<i32>,
     pub level: Option<String>,
     pub expose_fd: bool,
     /// `maxconn <n>`: the concurrent CLI connections the socket serves (`0` is unlimited).
@@ -392,6 +398,10 @@ pub struct GlobalSection {
     pub stats_socket_line: usize,
     /// Permissions mode for admin socket.
     pub stats_socket_mode: Option<u32>,
+    /// Owner uid for the first `stats socket` (`uid`/`user`), resolved at parse time.
+    pub stats_socket_uid: Option<i32>,
+    /// Owner gid for the first `stats socket` (`gid`/`group`), resolved at parse time.
+    pub stats_socket_gid: Option<i32>,
     /// Privilege level for admin socket.
     pub stats_socket_level: Option<String>,
     /// Global `unix-bind`: default ownership/permissions and path prefix for UNIX-socket binds.
@@ -907,6 +917,8 @@ impl Default for GlobalSection {
             stats_socket_addr: Default::default(),
             stats_socket_line: Default::default(),
             stats_socket_mode: Default::default(),
+            stats_socket_uid: Default::default(),
+            stats_socket_gid: Default::default(),
             stats_socket_level: Default::default(),
             unix_bind: Default::default(),
             stats_socket_maxconn: Default::default(),

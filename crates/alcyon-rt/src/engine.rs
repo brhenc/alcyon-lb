@@ -8821,7 +8821,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// # Errors
     /// Returns an error if binding or setting non-blocking mode fails.
     pub fn bind_cli_socket<P: AsRef<Path>>(&mut self, path: P) -> io::Result<()> {
-        let (listener, path_buf) = bind_unix_listener(path.as_ref(), 128)?;
+        let (listener, path_buf) = bind_unix_listener(path.as_ref(), 128, None, None, None)?;
         self.adopt_cli_listener(listener, path_buf)
     }
 
@@ -26875,25 +26875,23 @@ mod idle_poll_tests {
     }
 }
 
-/// Binds a non-blocking CLI listener at `path`, replacing a stale socket file.
+/// Binds a non-blocking CLI listener at `path`, through the temporary-name sequence
+/// ([`crate::listener::bind_unix_listener_with_opts`]): `mode`/`uid`/`gid` are applied
+/// on the temporary name before the rename, and a failed change is an error, so the
+/// socket never appears at `path` with the umask's mode.
 ///
 /// # Errors
-/// Returns an error if binding or setting non-blocking mode fails.
-pub fn bind_unix_listener(path: &Path, backlog: i32) -> io::Result<(UnixListener, PathBuf)> {
-    let path_buf = path.to_path_buf();
-    let _ = std::fs::remove_file(&path_buf);
-    let fd = rustix::net::socket_with(
-        rustix::net::AddressFamily::UNIX,
-        rustix::net::SocketType::STREAM,
-        rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
-        None,
-    )?;
-    let addr = rustix::net::SocketAddrUnix::new(&path_buf)?;
-    rustix::net::bind_unix(&fd, &addr)?;
-    rustix::net::listen(&fd, backlog)?;
-    let listener = UnixListener::from(fd);
+/// Returns an error if binding, renaming, or the owner/mode change fails.
+pub fn bind_unix_listener(
+    path: &Path,
+    backlog: i32,
+    mode: Option<u32>,
+    uid: Option<i32>,
+    gid: Option<i32>,
+) -> io::Result<(UnixListener, PathBuf)> {
+    let listener = crate::listener::bind_unix_listener_with_opts(path, backlog, mode, uid, gid)?;
     listener.set_nonblocking(true)?;
-    Ok((listener, path_buf))
+    Ok((listener, path.to_path_buf()))
 }
 
 #[cfg(test)]

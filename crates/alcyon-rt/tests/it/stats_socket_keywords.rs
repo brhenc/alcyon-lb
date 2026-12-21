@@ -10,8 +10,8 @@
 //! (so `mode 8` and `mode 999` were accepted), and the address was not environment-expanded
 //! (AGENTS.md section 5: an operator has every reason to believe the line works).
 //!
-//! `T281_ORACLE=/path/to/haproxy` runs the test against `HAProxy`: rows 17-23 then expect
-//! `HAProxy`'s answer (valid, or the row-22/23 message), on Alcyon they expect the
+//! `T281_ORACLE=/path/to/haproxy` runs the test against `HAProxy`: the `tfo`, `ssl`
+//! and `process` rows then expect `HAProxy`'s answer, on Alcyon they expect the
 //! "is not supported" refusal; every other row expects the same answer on both binaries.
 
 use crate::common;
@@ -38,10 +38,8 @@ struct Row {
 }
 
 // The "is not supported" refusal Alcyon emits for a HAProxy `bind` keyword it does not
-// implement on `stats socket` (row 17-23): it refuses rather than serve the socket as if
-// the keyword had taken effect.
-const MSG_USER: &str = "'stats socket' : 'user' is not supported: Alcyon does not implement it, and would serve the socket without it.";
-const MSG_UID: &str = "'stats socket' : 'uid' is not supported: Alcyon does not implement it, and would serve the socket without it.";
+// implement on `stats socket`: it refuses rather than serve the socket as if the
+// keyword had taken effect.
 const MSG_TFO: &str = "'stats socket' : 'tfo' is not supported: Alcyon does not implement it, and would serve the socket without it.";
 const MSG_SSL: &str = "'stats socket' : 'ssl' is not supported: Alcyon does not implement it, and would serve the socket without it.";
 const MSG_PROCESS: &str = "'stats socket' : 'process' is not supported: Alcyon does not implement it, and would serve the socket without it.";
@@ -69,8 +67,10 @@ const ROWS: &[Row] = &[
     Row { line: "@@DIR@@/c.sock expose-fd", oracle: (false, "'stats socket' : ''expose-fd' : missing fd type'"), alcyon: (false, "'stats socket' : ''expose-fd' : missing fd type'") },
     Row { line: "@@DIR@@/c.sock expose-fd bogus", oracle: (false, "'stats socket' : ''expose-fd' only supports 'listeners' (got 'bogus')'"), alcyon: (false, "'stats socket' : ''expose-fd' only supports 'listeners' (got 'bogus')'") },
     Row { line: "@@DIR@@/c.sock mode 0660 level admin expose-fd listeners", oracle: (true, ""), alcyon: (true, "") },
-    Row { line: "@@DIR@@/c.sock user root", oracle: (true, ""), alcyon: (false, MSG_USER) },
-    Row { line: "@@DIR@@/c.sock uid 0", oracle: (true, ""), alcyon: (false, MSG_UID) },
+    // `user`/`uid`/`gid`/`group` are accepted on the stats socket (UNIXOWNER); a
+    // `-c` row only parses, so `uid 0` is valid here even for a non-root user.
+    Row { line: "@@DIR@@/c.sock user root", oracle: (true, ""), alcyon: (true, "") },
+    Row { line: "@@DIR@@/c.sock uid 0", oracle: (true, ""), alcyon: (true, "") },
     Row { line: "@@DIR@@/c.sock maxconn 5", oracle: (true, ""), alcyon: (true, "") },
     Row { line: "@@DIR@@/c.sock backlog 16", oracle: (true, ""), alcyon: (true, "") },
     Row { line: "@@DIR@@/c.sock severity-output number", oracle: (true, ""), alcyon: (true, "") },
