@@ -405,25 +405,19 @@ fn x4_set_unknown_file() {
     );
 }
 
-// `set` + `commit` on a file a bind uses: `Committing <file>.` takes one dot per bind,
-// and the entry stays `Used`. (The handshake still serves the load-time certificate;
-// rebuilding the bind's certificate is C0225's scope.)
+// `set` on a file a bind uses: HAProxy opens a transaction and its `commit` rebuilds the
+// bind's certificate. Alcyon cannot rebuild a bind's handshake certificate yet (C0225),
+// so it refuses the `set` instead of reporting a `Success!` that handshakes never see
+// (rule 5): no transaction is created and the entry stays `Used`.
 #[test]
-fn x6_set_commit_on_used_file() {
+fn x6_set_on_used_file_refused() {
     let (_alcyon, e) = start();
     let pem = std::fs::read_to_string(&e.newfull).unwrap();
     let out = cli_set(&e.sock, &e.bind, &pem);
-    assert_eq!(
-        out,
-        format!("Transaction created for certificate {}!\n\n", e.bind),
-        "X6 set:\n{out:?}"
-    );
+    assert!(out.contains("not implemented"), "X6 set:\n{out:?}");
+    assert!(out.contains(&format!("Can't update {}!", e.bind)), "X6 set:\n{out:?}");
     let out = cli(&e.sock, &format!("commit ssl cert {}", e.bind));
-    assert_eq!(
-        out,
-        format!("Committing {}.\nSuccess!\n\n", e.bind),
-        "X6 commit:\n{out:?}"
-    );
+    assert!(out.contains("No ongoing transaction!"), "X6 commit:\n{out:?}");
     let detail = cli(&e.sock, &format!("show ssl cert {}", e.bind));
     assert!(detail.contains("Status: Used\n"), "X6: still Used:\n{detail:?}");
 }

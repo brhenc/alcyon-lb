@@ -3987,6 +3987,11 @@ impl CliApplet {
                     "Can't replace a certificate which is not referenced by the configuration!\nCan't update {path}!"
                 ));
             }
+            alcyon_tls::config::SetCert::InUse => {
+                self.finish_err(&format!(
+                    "replacing a certificate a bind uses is not implemented (the handshake would keep the old one)\nCan't update {path}!"
+                ));
+            }
             alcyon_tls::config::SetCert::LoadError(e) => {
                 self.finish_err(&format!(
                     "unable to load certificate from file '{path}': {e}.\nCan't load the payload\nCan't update {path}!"

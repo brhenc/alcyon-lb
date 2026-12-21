@@ -135,6 +135,10 @@ pub enum SetCert {
     Updated,
     /// No entry under this name.
     NotReferenced,
+    /// A bind loaded this file. HAProxy's `commit` would rebuild the bind's certificate;
+    /// Alcyon cannot yet (C0225), so the `set` is refused rather than committed to the
+    /// registry alone, where `show ssl cert` would report a certificate no handshake serves.
+    InUse,
     /// The payload is not a certificate and key.
     LoadError(String),
 }
@@ -164,6 +168,13 @@ pub fn set_cert_file(path: &std::path::Path, payload: &str) -> SetCert {
     let Some(entry) = files.get_mut(path) else {
         return SetCert::NotReferenced;
     };
+    if entry.binds > 0 {
+        drop(certs);
+        if let Some(mut key) = key {
+            zeroize::Zeroize::zeroize(&mut key);
+        }
+        return SetCert::InUse;
+    }
     let updated = entry.pending.is_some();
     entry.pending = Some(PendingCert { certs, key });
     if updated {
