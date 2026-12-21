@@ -16,6 +16,7 @@ use crate::common;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::net::Shutdown;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -287,6 +288,10 @@ fn scope_and_post_change() {
         );
     }
 
+    // Close the CLI socket before the soft stop: HAProxy waits for open CLI
+    // connections and the 5 s stop deadline would expire with it held.
+    let _ = s.shutdown(Shutdown::Both);
+    drop(s);
     common::stop(&mut p.child);
 }
 

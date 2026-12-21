@@ -17,6 +17,7 @@
 use crate::common;
 
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -120,6 +121,11 @@ fn run_case(tag: &str, quiet: bool, with_timeouts: bool, cmd: &str) -> (String, 
     s.write_all(cmd.as_bytes()).unwrap();
     let mut response = String::new();
     let _ = s.read_to_string(&mut response);
+
+    // Close the CLI socket before the soft stop: HAProxy waits for open CLI
+    // connections and the 5 s stop deadline would expire with it held.
+    let _ = s.shutdown(Shutdown::Both);
+    drop(s);
 
     // Soft-stop the process and join the reader.
     common::stop(&mut child);

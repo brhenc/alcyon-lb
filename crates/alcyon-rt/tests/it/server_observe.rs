@@ -19,7 +19,43 @@ struct Proc(Child);
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        common::stop(&mut self.0);
+        // Soft stop first (SIGUSR1), then escalate to SIGTERM. With `check addr`
+        // pointing at a sink that holds check connections open, `timeout check 1h`,
+        // and an observed connection error, HAProxy waits on the check timer after
+        // SIGUSR1 (measured on 3.6-dev1: still running 15 s later; SIGTERM exits
+        // in ~0.2 s). `common::stop` would kill and panic there, so escalate
+        // instead. This is teardown only: every assertion runs before drop.
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if let Some(pid) = i32::try_from(self.0.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::Usr1);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(pid) = i32::try_from(self.0.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::Term);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -94,18 +130,63 @@ fn server_state_fields(sock: &std::path::Path, be: &str, srv: &str) -> Vec<Strin
     panic!("server {srv} not found in show servers state {be}:\n{out}");
 }
 
-/// A sink listener that accepts connections and holds them open without replying.
-fn spawn_sink() -> SocketAddr {
+/// A `check addr` sink that holds accepted connections open. Held connections
+/// keep the proxy's health checks in flight, so tests call [`Sink::stop`]
+/// before the proxy is dropped.
+struct Sink {
+    addr: SocketAddr,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Sink {
+    fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Wake the accept loop with a throwaway connection.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_sink() -> Sink {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind sink");
     let addr = listener.local_addr().expect("sink addr");
-    thread::spawn(move || {
-        let mut held = Vec::new();
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        let mut held: Vec<TcpStream> = Vec::new();
         for s in listener.incoming() {
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
             let Ok(s) = s else { break };
+            // The throwaway connection from `stop` ends the loop; do not hold it.
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
             held.push(s);
         }
+        drop(held);
     });
-    addr
+    Sink { addr, shutdown, handle: Some(handle) }
+}
+
+impl Sink {
+    fn ip(&self) -> std::net::IpAddr {
+        self.addr.ip()
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
 }
 
 /// An HTTP server that responds with `status` (atomic) to every request.
@@ -149,7 +230,7 @@ fn spawn_proxy(cfg: &str) -> (tempfile::TempDir, std::path::PathBuf, Proc) {
 
 #[test]
 fn observe_layer7_and_layer4_mark_down() {
-    let sink = spawn_sink();
+    let mut sink = spawn_sink();
     let status = Arc::new(AtomicU16::new(404));
     let srv = spawn_http_server(status.clone());
     let closed_port = common::reserve_addr().port();
@@ -239,11 +320,12 @@ fn observe_layer7_and_layer4_mark_down() {
 
     let (code, _) = http_get(front, "/l4");
     assert_eq!(code, 503);
+    sink.stop();
 }
 
 #[test]
 fn observe_on_error_fail_check_and_sudden_death() {
-    let sink = spawn_sink();
+    let mut sink = spawn_sink();
     let status = Arc::new(AtomicU16::new(500));
     let srv = spawn_http_server(status);
     let front = common::reserve_addr();
@@ -294,6 +376,7 @@ fn observe_on_error_fail_check_and_sudden_death() {
     let (code, _) = http_get(front, "/sd");
     assert_eq!(code, 500);
     assert_eq!(stat_col(&sock, "be_sd", "status"), "DOWN");
+    sink.stop();
 }
 
 #[test]
@@ -403,7 +486,7 @@ fn config_validation_rejects_invalid_observe_options() {
 
 #[test]
 fn observe_tcp_mode_default_server_and_http_error_kinds() {
-    let sink = spawn_sink();
+    let mut sink = spawn_sink();
 
     // TCP echo server for L4Ok in mode tcp.
     let tcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
@@ -531,11 +614,12 @@ fn observe_tcp_mode_default_server_and_http_error_kinds() {
     let (code, _) = http_get(http_front, "/to");
     assert_eq!(code, 504);
     assert_eq!(stat_col(&sock, "be_to", "status"), "DOWN");
+    sink.stop();
 }
 
 #[test]
 fn observe_l4_connection_reuse_and_non_observed_backend() {
-    let sink = spawn_sink();
+    let mut sink = spawn_sink();
     let conn_count = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ka");
     let srv = listener.local_addr().expect("ka addr");
@@ -567,6 +651,11 @@ fn observe_l4_connection_reuse_and_non_observed_backend() {
     let cfg = format!(
         "global\n\
          \tstats socket __SOCK__ level admin\n\
+         \t# Idle server connections live in per-thread pools; the oracle\n\
+         \t# defaults to multiple threads, so a second session can land on a\n\
+         \t# different thread and miss the pooled connection. Pin one thread\n\
+         \t# so the pool return below is deterministic.\n\
+         \tnbthread 1\n\
          defaults\n\
          \tmode http\n\
          \toption httpchk GET /\n\
@@ -618,6 +707,12 @@ fn observe_l4_connection_reuse_and_non_observed_backend() {
     let before_pool = conn_count.load(Ordering::Relaxed);
     let (c1, _) = http_get(front, "/pool/1");
     assert_eq!(c1, 200);
+    // HAProxy returns a just-used server connection to the pool only after the
+    // client session teardown is processed; back-to-back requests race that and
+    // each opens a fresh connection. With `nbthread 1` the pool return is
+    // processed promptly (measured ~1 s); keep the delay below
+    // `timeout server 2s` so the pooled connection stays usable.
+    thread::sleep(Duration::from_secs(1));
     let (c2, _) = http_get(front, "/pool/2");
     assert_eq!(c2, 200);
     let after_pool = conn_count.load(Ordering::Relaxed);
@@ -627,4 +722,5 @@ fn observe_l4_connection_reuse_and_non_observed_backend() {
     // 3. Backend without `observe` when engine `has_observe` is true (`health_adjust` `!px.has_observe`).
     let (c3, _) = http_get(front, "/plain");
     assert_eq!(c3, 200);
+    sink.stop();
 }
