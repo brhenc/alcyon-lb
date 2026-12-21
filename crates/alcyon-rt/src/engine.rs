@@ -17673,6 +17673,16 @@ impl EngineDispatcher<'_> {
             // parsed. The index is of the head at the front of `rep` when its length and its
             // status are this head's (an interim head ahead of it has another status).
             let given = entry.sess.srv_xprt.h2_mut().and_then(crate::srv_h2::H2Layer::take_head_index);
+            // The `http-hardening` profile of the server this response came from (rows
+            // 15/16): its live mask, as for the frontend's profile. A server without a
+            // profile, or a response with no server behind it, has no hardening (mask 0).
+            // The codec branch below bypasses it: an h2 server's head was indexed by the
+            // codec that wrote it, and H2 enforcement is slice 5.
+            let hardening = entry
+                .route
+                .target_server_idx
+                .and_then(|srv| proxies[be_idx].srv_set().http_hardening_at(srv))
+                .map_or(0, crate::http_hardening::mask_at);
             let head = &entry.sess.rep.readable()[..total_hdr_len];
             let given = given.filter(|ix| ix.len as usize == total_hdr_len && head.get(9..12) == Some(&alcyon_proto::actions::status_digits(ix.status)[..]));
             let mut facts = crate::txn::ResponseFacts::default();
@@ -17684,10 +17694,10 @@ impl EngineDispatcher<'_> {
                     }
                     let given = alcyon_proto::response_head::ResponseHead::Valid { status: ix.status, rewrite: None, close_server: false, index: Some(ix) };
                     #[cfg(debug_assertions)]
-                    debug_assert_eq!(given, alcyon_proto::response_head::check_response_head_uncounted(head, accept), "{:?}", String::from_utf8_lossy(head));
+                    debug_assert_eq!(given, alcyon_proto::response_head::check_response_head_uncounted(head, accept, 0), "{:?}", String::from_utf8_lossy(head));
                     given
                 }
-                None => alcyon_proto::response_head::check_response_head_with(head, accept, |at, colon, end| facts.field(head, at, colon, end)),
+                None => alcyon_proto::response_head::check_response_head_with(head, accept, hardening, |at, colon, end| facts.field(head, at, colon, end)),
             };
             if let alcyon_proto::response_head::ResponseHead::Valid { rewrite: None, index: Some(ix), .. } = &checked {
                 checked_facts = facts.finish(head, ix.start as usize);

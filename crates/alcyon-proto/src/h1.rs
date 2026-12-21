@@ -11,8 +11,8 @@ use crate::http_hardening::{
     HTTP_HRD_DEL_UNREG_HDR, HTTP_HRD_DEL_USCORE_HDR_NAM, HTTP_HRD_REJ_CTL_IN_HDR,
     HTTP_HRD_REJ_DUP_HOST_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_CL_DUP,
     HTTP_HRD_REJ_CL_LEAD_ZERO, HTTP_HRD_REJ_CL_TE, HTTP_HRD_REJ_LCASE_METHOD,
-    HTTP_HRD_REJ_ADV_METH, HTTP_HRD_REJ_UNEXP_REQ_PLD, HTTP_HRD_REJ_UNEXP_REQ_UPG,
-    HTTP_HRD_REJ_USCORE_HDR_NAM,
+    HTTP_HRD_REJ_ADV_METH, HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_HRD_REJ_OOR_STATUS,
+    HTTP_HRD_REJ_UNEXP_REQ_PLD, HTTP_HRD_REJ_UNEXP_REQ_UPG, HTTP_HRD_REJ_USCORE_HDR_NAM,
 };
 use std::io;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -1379,6 +1379,24 @@ impl H1Parser {
                 return Err(Refusal::error(422, "transfer coding other than chunked"));
             }
         }
+        if self.is_response {
+            // NEW-IN-3.6: the server's `http-hardening` mask refuses a status outside
+            // 100-599, and a 1xx or 204 carrying a `Transfer-Encoding` or a non-zero
+            // `Content-Length` (`h1_postparse_res_hdrs`).
+            if let Some(status) = htx.res_line().map(|r| r.status) {
+                if hardening & HTTP_HRD_REJ_OOR_STATUS != 0 && !(100..=599).contains(&status) {
+                    self.phase = H1Phase::Error;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "status out of range"));
+                }
+                if hardening & HTTP_HRD_REJ_FORB_PAYLOAD != 0
+                    && ((100..200).contains(&status) || status == 204)
+                    && (te.present || self.content_length.is_some_and(|n| n > 0))
+                {
+                    self.phase = H1Phase::Error;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "forbidden payload"));
+                }
+            }
+        }
 
         // Without an `Upgrade` line there is nothing to check or clean.
         if !self.is_response && self.seen & SEEN_UPGRADE != 0 {
@@ -2409,6 +2427,37 @@ mod request_target_tests {
                 assert_eq!(Refusal::status_of(&r.unwrap_err()), 400, "{req:?}");
             }
             assert!(parse_hardened(0, req).0.is_ok(), "{req:?} without the bit");
+        }
+    }
+
+    /// Rows 15/16 on a response head: `reject-forbidden-payload` refuses a 1xx or 204 with
+    /// a `Transfer-Encoding` or a non-zero `Content-Length`, and `reject-out-of-range-status`
+    /// refuses a status outside 100-599; without the bits the head parses as before.
+    #[test]
+    fn reject_forbidden_payload_and_out_of_range_status() {
+        use super::{HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_HRD_REJ_OOR_STATUS, H1Parser, HtxSlice};
+        let parse_resp = |mask: u32, bytes: &[u8]| {
+            let mut buf = vec![0u8; 4096];
+            let mut htx = HtxSlice::new(&mut buf);
+            let mut p = H1Parser::new(true);
+            p.set_hardening(mask);
+            p.parse(bytes, &mut htx)
+        };
+        for (head, mask) in [
+            (&b"HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n"[..], HTTP_HRD_REJ_FORB_PAYLOAD),
+            (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", HTTP_HRD_REJ_FORB_PAYLOAD),
+            (b"HTTP/1.1 100 Continue\r\nContent-Length: 3\r\n\r\n", HTTP_HRD_REJ_FORB_PAYLOAD),
+            (b"HTTP/1.1 99 X\r\nContent-Length: 0\r\n\r\n", HTTP_HRD_REJ_OOR_STATUS),
+            (b"HTTP/1.1 600 X\r\nContent-Length: 0\r\n\r\n", HTTP_HRD_REJ_OOR_STATUS),
+        ] {
+            assert!(parse_resp(mask, head).is_err(), "{head:?}");
+            assert!(parse_resp(0, head).is_ok(), "{head:?} without the bit");
+        }
+        // A zero length, a 304 and a 200 carry no forbidden payload.
+        for head in [&b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"[..],
+                     b"HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\n",
+                     b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"] {
+            assert!(parse_resp(HTTP_HRD_REJ_FORB_PAYLOAD, head).is_ok(), "{head:?}");
         }
     }
 

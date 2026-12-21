@@ -306,6 +306,7 @@ pub(crate) fn parse_server(
     let mut cookie = base.and_then(|d| d.cookie.clone());
     let mut redir = base.and_then(|d| d.redir.clone());
     let mut pool_conn_name = base.and_then(|d| d.pool_conn_name.clone());
+    let mut http_hardening = base.and_then(|d| d.http_hardening);
     let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
     let mut ssl = base.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = base.is_some_and(|d| d.disabled);
@@ -533,6 +534,10 @@ pub(crate) fn parse_server(
                 pool_conn_name = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
                 i += 1;
             }
+            "http-hardening" => {
+                http_hardening = Some(parse_server_http_hardening(tokens, i, who)?);
+                i += 1;
+            }
             "proxy-v2-options" => {
                 i += 1;
                 proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw)?;
@@ -749,6 +754,9 @@ pub(crate) fn parse_server(
     }
     if let Some(expr) = pool_conn_name {
         extras.pool_conn_name.push((index, expr.into_boxed_str()));
+    }
+    if let Some(hardening) = http_hardening {
+        extras.http_hardening.push((index, hardening));
     }
     if let Some(ms) = tcp_ut {
         extras.tcp_ut.push((index, ms));
@@ -1418,6 +1426,26 @@ fn validate_server_ssl(ssl: &ServerSsl, check_port: Option<u16>, kw: &Token, who
     Ok(no_ca)
 }
 
+/// `server ... http-hardening <name>`: the profile index, as on a `bind` line, but
+/// `auto` is refused on a server (it is picked from the client address).
+fn parse_server_http_hardening(tokens: &[Token], i: usize, server: Option<&str>) -> Result<u32, ConfigError> {
+    let arg = server_kw_arg(tokens, i, server, "expects <name> as argument.")?;
+    if arg.text == "auto" {
+        return Err(ConfigError::new(
+            arg.line,
+            arg.col,
+            format!("{}'http-hardening' : 'auto' is only valid on a bind line.", server_prefix(server)),
+        ));
+    }
+    crate::ast::http_hardening::profile_index(&arg.text).ok_or_else(|| {
+        ConfigError::new(
+            arg.line,
+            arg.col,
+            format!("{}'http-hardening' : unknown http-hardening profile '{}' (it must be declared before).", server_prefix(server), arg.text),
+        )
+    })
+}
+
 /// `proto <mux>` and `check-proto <mux>`: the protocol spoken to the server, HTTP/1.1 or,
 /// since T540, HTTP/2 (`h2`: h2c over cleartext, one stream at a time as `HAProxy` under
 /// `http-reuse safe`; for `check-proto h2`, an HTTP check's request goes as an h2 stream). `HAProxy` refuses a protocol it has no mux for ("'proto' :  unknown
@@ -1839,6 +1867,10 @@ fn parse_default_server_settings(
                         "'pool-conn-name' expects <value> as argument.",
                     ));
                 }
+            }
+            "http-hardening" => {
+                cfg.http_hardening = Some(parse_server_http_hardening(tokens, i, None)?);
+                i += 1;
             }
             "tcp-ut" => {
                 // `default-server` has no address, so `srv_parse_tcp_ut` validates the

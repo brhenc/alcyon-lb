@@ -494,3 +494,26 @@ fn socks4_port_is_mandatory_and_not_zero() {
         server_line(&format!("socks4 {arg}")).unwrap_or_else(|e| panic!("socks4 {arg}: {}", e.message));
     }
 }
+
+/// `server ... http-hardening <name>` (NEW-IN-3.6, slice 3): the profile index is kept
+/// sparsely in `server_extras`, inherited from `default-server`, and `auto` is refused on
+/// a server (it only means something on a bind, from the client address).
+#[test]
+fn server_http_hardening() {
+    let cfg = server_line("http-hardening untrusted").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), Some(0));
+    let cfg = server_line("http-hardening basic-web").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), Some(2));
+    let cfg = default_server_line("http-hardening trusted").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), Some(1));
+    // The server's own keyword overrides the inherited one.
+    let cfg = parse_str("defaults\n  mode http\nbackend b\n  default-server http-hardening untrusted\n  server s1 127.0.0.1:8080 http-hardening basic-web\n").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), Some(2));
+    // No keyword anywhere: nothing stored.
+    let cfg = server_line("").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
+    // Unknown and `auto` names are refused.
+    assert!(server_line("http-hardening nosuch").is_err());
+    assert!(server_line("http-hardening auto").is_err());
+    assert!(default_server_line("http-hardening auto").is_err());
+}

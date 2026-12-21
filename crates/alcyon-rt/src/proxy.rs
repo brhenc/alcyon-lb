@@ -7618,7 +7618,7 @@ mod tests {
 
         assert!(super::PooledRspHead::try_new().is_none());
 
-        let extract_index = |raw: &[u8]| match check_response_head(raw, false) {
+        let extract_index = |raw: &[u8]| match check_response_head(raw, false, 0) {
             ResponseHead::Valid { index, .. } => index,
             ResponseHead::Invalid => None,
         };
