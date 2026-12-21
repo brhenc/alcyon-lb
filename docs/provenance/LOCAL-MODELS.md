@@ -58,7 +58,7 @@ How the code came in:
 | gemini-4-neon-medium | 34 |
 | gemini-4-carbon-medium | 2 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
-| Muse Glimmer 1.5 30B | 10 |
+| Muse Glimmer 1.5 30B | 11 |
 
 ## Commits
 
@@ -493,6 +493,7 @@ How the code came in:
 | 2026-12-20 | C0362-TUNEMISC | Inkling-2-Mini-Prime v1.1 | `7af4153e4e` | not recorded | unmodified model output |
 | 2026-12-20 | C0364-FSDEBUG | Inkling-2-Mini-Prime v1.1 | `dbd9affd0b` | not recorded | unmodified model output |
 | 2026-12-20 | C0367-SSLFCRAND | Inkling-2-Mini-Prime v1.1 | `5b9b10a6e0` | not recorded | unmodified model output |
+| 2026-12-20 | C0368-CHECKPOOLNAME | Muse Glimmer 1.5 30B | `330a2d4d4d` | not recorded | unmodified model output |
 | 2026-12-20 | C0371-SETHARDEN | Inkling-2-Mini-Prime v1.1 | `56870837c4` | not recorded | unmodified model output |
 | 2026-12-20 | C0377-SPOPCHECK | Muse Glimmer 1.5 30B | `60304e1013` | not recorded | unmodified model output |
 | 2026-12-20 | C0378-LOGFMTQPORT | Inkling-2-Mini UD-Q4_K_M | `7434300724` | not recorded | unmodified model output |

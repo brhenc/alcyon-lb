@@ -92,7 +92,8 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     // `interface` is `SO_BINDTODEVICE`; it needs privileges and Alcyon has no equivalent.
     kw!("interface", Arg::Word, Refuse("Alcyon does not implement SO_BINDTODEVICE; connections would be made on the wrong interface")),
     // src/check.c
-    kw!("check-pool-conn-name", Arg::Word, Ignore("health checks reusing idle connections")),
+    // Refused, not ignored, until checks can reuse pooled connections (case C0254).
+    kw!("check-pool-conn-name", Arg::Word, Refuse("health checks reusing idle pooled connections are not implemented yet")),
     kw!("check-reuse-pool", Arg::None, Ignore("health checks reusing idle connections")),
     // `check-send-proxy` / `no-check-send-proxy` are read in `server.rs` (T305).
     // `fastinter` and `downinter` are read in `server.rs` (T207) and paced in `check.rs`.

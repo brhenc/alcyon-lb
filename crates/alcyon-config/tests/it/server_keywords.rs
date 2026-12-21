@@ -136,7 +136,9 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("agent-port 9000", Accepts),
     ("agent-send foo", Accepts),
     ("check", Accepts),
-    ("check-pool-conn-name foo", Accepts),
+    // Refused: health checks reusing idle pooled connections need C0254, which is
+    // not in place, so the keyword must not be silently ignored (C0368).
+    ("check-pool-conn-name foo", Refuses),
     ("check-proto h1", Accepts),
     ("check-proto h2", Accepts),
     ("check-reuse-pool", Accepts),
