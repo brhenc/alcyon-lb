@@ -97,7 +97,7 @@ pub struct HotRow {
     /// What went out less what came in, request and response, wrapping (T664): `reqbout` is
     /// `bin + req_out_d`, `resbout` `bout + res_out_d`. A relayed message the rules left alone
     /// goes out as it came, so a plain request adds nothing here; a header edit, a request
-    /// that reached no server (`-bin`) or a reply the proxy made (twice its size) does.
+    /// that reached no server (`-bin`) or a reply the proxy made does.
     pub req_out_d: AtomicU64,
     pub res_out_d: AtomicU64,
     pub cli_abrt: AtomicU64,

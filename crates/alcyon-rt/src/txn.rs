@@ -2474,7 +2474,7 @@ impl HttpTxn {
     }
 
     /// `res.bytes_out`: the response's HTX size plus the rules' edits (a reply the proxy
-    /// made counts twice, through `res_adj`).
+    /// made counts once, through `res_adj`).
     #[inline(always)]
     #[must_use]
     pub fn res_out(&self) -> u64 {

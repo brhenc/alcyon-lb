@@ -57,8 +57,8 @@ How the code came in:
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
 | gemini-4-carbon-medium | 2 |
+| Muse Glimmer 1.5 30B | 18 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
-| Muse Glimmer 1.5 30B | 16 |
 
 ## Commits
 
@@ -464,6 +464,7 @@ How the code came in:
 | 2026-12-19 | C0260-STICKSTORETCP | Inkling-2-Mini-Prime v1.1 | `e8a71686d9` | not recorded | unmodified model output |
 | 2026-12-19 | C0369-CLIMAXPAY | Inkling-2-Mini-Prime v1.1 | `4953d05b1c` | not recorded | unmodified model output |
 | 2026-12-19 | C0372-SETSRVHEALTHSTOP | Inkling-2-Mini-Prime v1.1 | `debd9f421c` | not recorded | unmodified model output |
+| 2026-12-20 | BYTESOUT36 | Muse Glimmer 1.5 30B | `d3d5d014b4` | not recorded | unmodified model output |
 | 2026-12-20 | C0196-FLAKYSMAXBECONN | Inkling-2-Mini-Prime v1.1 | `ac1c0d6b19` | not recorded | unmodified model output |
 | 2026-12-20 | C0217-SSLCAFILE | Ternary-Bonsai-2.5-27B | `7f5c298854` | not recorded | unmodified model output |
 | 2026-12-20 | C0276-TCPSETNICE | Inkling-2-Mini-Prime v1.1 | `969df1ecc1` | not recorded | unmodified model output |
@@ -511,6 +512,7 @@ How the code came in:
 | 2026-12-20 | HASHKEYDYN | Inkling-2-Mini-Prime v1.1 | `1efec327ee` | not recorded | unmodified model output |
 | 2026-12-20 | HASHKEYMAP | Inkling-2-Mini-Prime v1.1 | `8bb129a61e` | not recorded | unmodified model output |
 | 2026-12-20 | SSLMAXREC2 | Inkling-2-Mini-Prime v1.1 | `3927903b17` | not recorded | unmodified model output |
+| 2026-12-21 | BYTESOUT36 | Muse Glimmer 1.5 30B | `ea7f6b7fd6` | not recorded | unmodified model output |
 | 2026-12-21 | C0232-SHOWSTATFLAGS | Muse Glimmer 1.5 30B | `7ed7e31ef2` | not recorded | unmodified model output |
 | 2026-12-21 | C0233-SHOWERRORS | Muse Glimmer 1.5 30B | `e82dd16a86` | not recorded | unmodified model output |
 | 2026-12-21 | C0241-DEFAULTRESOLVERS | Muse Glimmer 1.5 30B | `155d6b3a77` | not recorded | unmodified model output |

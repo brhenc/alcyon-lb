@@ -5099,7 +5099,7 @@ fn stream_bytes_out(core: &crate::proxy::StreamCore) -> u64 {
 /// Once the server connection is made, the request went out as the rules left it:
 /// `req_out - bin` is `req_adj` (`bin` is `req_htx`); with no connection nothing went out
 /// (`-bin`). The response went out as the rules left it: `res_out - bout` is `res_adj` when
-/// the server's message was counted (`bout` is `rsp_htx`), and `rsp_htx + res_adj` (twice a
+/// the server's message was counted (`bout` is `rsp_htx`), and `rsp_htx + res_adj` (once a
 /// reply the proxy made) when none came. Zero for both in `mode tcp` (wire bytes on both
 /// sides) and for a relayed request no rule edited, which adds nothing to the rows.
 #[inline(always)]
