@@ -17667,22 +17667,23 @@ impl EngineDispatcher<'_> {
         let mut checked_facts = None;
         // `index` is the h2 codec's (a canonical start line), not one the check parsed (T618).
         let mut codec_indexed = false;
+        // The `http-hardening` profile of the server this response came from (rows 15/16,
+        // and the trailer deletes in `rewrite_rep_chunk_framing` below): its live mask, as
+        // for the frontend's profile. A server without a profile, or a response with no
+        // server behind it, has no hardening (mask 0). The codec branch below bypasses it:
+        // an h2 server's head was indexed by the codec that wrote it, and H2 enforcement
+        // is slice 5.
+        let hardening = entry
+            .route
+            .target_server_idx
+            .and_then(|srv| proxies[be_idx].srv_set().http_hardening_at(srv))
+            .map_or(0, crate::http_hardening::mask_at);
         if entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp_wait.is_none()) {
             let accept = proxies[be_idx].stats_config.accept_unsafe_response;
             // An h2 server's head was indexed by the codec that wrote it (X3b-2): read, not
             // parsed. The index is of the head at the front of `rep` when its length and its
             // status are this head's (an interim head ahead of it has another status).
             let given = entry.sess.srv_xprt.h2_mut().and_then(crate::srv_h2::H2Layer::take_head_index);
-            // The `http-hardening` profile of the server this response came from (rows
-            // 15/16): its live mask, as for the frontend's profile. A server without a
-            // profile, or a response with no server behind it, has no hardening (mask 0).
-            // The codec branch below bypasses it: an h2 server's head was indexed by the
-            // codec that wrote it, and H2 enforcement is slice 5.
-            let hardening = entry
-                .route
-                .target_server_idx
-                .and_then(|srv| proxies[be_idx].srv_set().http_hardening_at(srv))
-                .map_or(0, crate::http_hardening::mask_at);
             let head = &entry.sess.rep.readable()[..total_hdr_len];
             let given = given.filter(|ix| ix.len as usize == total_hdr_len && head.get(9..12) == Some(&alcyon_proto::actions::status_digits(ix.status)[..]));
             let mut facts = crate::txn::ResponseFacts::default();
@@ -18048,7 +18049,7 @@ impl EngineDispatcher<'_> {
             }
             sess.dechunk_rep(head_left);
             // The body that came with the head: its chunk lines as HAProxy writes them.
-            sess.rewrite_rep_chunk_framing();
+            sess.rewrite_rep_chunk_framing(hardening);
             // The early transaction line goes out with the response head (`http_process_res_common`'s
             // `end:` label, reached only when the `http-response` rules let the response through:
             // a `deny` or a `return` answered here never logs `txn_response`): a `log-format`

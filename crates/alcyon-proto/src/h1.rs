@@ -13,6 +13,8 @@ use crate::http_hardening::{
     HTTP_HRD_REJ_CL_LEAD_ZERO, HTTP_HRD_REJ_CL_TE, HTTP_HRD_REJ_LCASE_METHOD,
     HTTP_HRD_REJ_ADV_METH, HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_HRD_REJ_OOR_STATUS,
     HTTP_HRD_REJ_UNEXP_REQ_PLD, HTTP_HRD_REJ_UNEXP_REQ_UPG, HTTP_HRD_REJ_USCORE_HDR_NAM,
+    HTTP_HRD_DEL_ALL_TLR, HTTP_HRD_DEL_UNREG_TLR, HTTP_HRD_DEL_USCORE_TLR_NAM,
+    HTTP_HRD_REJ_USCORE_TLR_NAM,
 };
 use std::io;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -1079,6 +1081,9 @@ impl H1Parser {
 
     fn parse_trailers(&mut self, input: &[u8], htx: &mut HtxSlice<'_>) -> io::Result<(usize, bool)> {
         let mut cursor = 0;
+        // Whether the last trailer was dropped by a delete check: a fold after it goes with
+        // it, not onto the trailer before it.
+        let mut last_dropped = false;
         while cursor < input.len() {
             let Some((line_end, delim_len)) = self.find_line_end(&input[cursor..]) else {
                 return Ok((cursor, false));
@@ -1096,23 +1101,40 @@ impl H1Parser {
             let trailer_bytes = &input[cursor..cursor + line_end];
             if trailer_bytes.starts_with(b" ") || trailer_bytes.starts_with(b"\t") {
                 // Multiline trailer (obs-fold)
-                let prefix = if self.prev_delim_len == 2 { "  " } else { " " };
-                let folded_val = std::str::from_utf8(trailer_bytes)
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "Invalid folded trailer")
-                    })?;
-                let mut combined = String::with_capacity(prefix.len() + folded_val.len());
-                combined.push_str(prefix);
-                combined.push_str(folded_val);
-                let _ = htx.append_to_last_trailer(&combined);
+                if !last_dropped {
+                    let prefix = if self.prev_delim_len == 2 { "  " } else { " " };
+                    let folded_val = std::str::from_utf8(trailer_bytes)
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "Invalid folded trailer")
+                        })?;
+                    let mut combined = String::with_capacity(prefix.len() + folded_val.len());
+                    combined.push_str(prefix);
+                    combined.push_str(folded_val);
+                    let _ = htx.append_to_last_trailer(&combined);
+                }
             } else {
                 let trailer_str = std::str::from_utf8(trailer_bytes).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "Invalid trailer string")
                 })?;
                 let (name, value) = parse_header_field_borrowed(trailer_str)?;
+                // NEW-IN-3.5: the trailer rows of `http-hardening` (`http_htx.c`'s
+                // trailer pass): an underscore in the name is refused, then the deletes
+                // skip the trailer. Both directions, as for the header rows.
+                let hardening = self.hardening;
+                if hardening & HTTP_HRD_REJ_USCORE_TLR_NAM != 0 && name.contains('_') {
+                    self.phase = H1Phase::Error;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "underscore in trailer name"));
+                }
+                let dropped = hardening & HTTP_HRD_DEL_ALL_TLR != 0
+                    || hardening & HTTP_HRD_DEL_USCORE_TLR_NAM != 0 && name.contains('_')
+                    || hardening & HTTP_HRD_DEL_UNREG_TLR != 0
+                        && name.len() > 1 && name.as_bytes()[1] == b'-' && matches!(name.as_bytes()[0], b'x' | b'X');
                 htx.finalize_last_trailer();
-                htx.push_trailer(name, value)
-                    .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                last_dropped = dropped;
+                if !dropped {
+                    htx.push_trailer(name, value)
+                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                }
             }
 
             self.prev_delim_len = delim_len;
@@ -2459,6 +2481,60 @@ mod request_target_tests {
                      b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"] {
             assert!(parse_resp(HTTP_HRD_REJ_FORB_PAYLOAD, head).is_ok(), "{head:?}");
         }
+    }
+
+    fn parse_trailers_hardened(mask: u32, bytes: &[u8]) -> (std::io::Result<usize>, Vec<(String, String)>) {
+        use super::{H1Parser, HtxSlice};
+        let mut buf = vec![0u8; 4096];
+        let mut htx = HtxSlice::new(&mut buf);
+        let mut p = H1Parser::new(false);
+        p.set_hardening(mask);
+        let r = p.parse(bytes, &mut htx);
+        let ts: Vec<(String, String)> = htx.as_ref().trailers().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        (r, ts)
+    }
+
+    fn chunked_trailers(trailers: &[u8]) -> Vec<u8> {
+        let mut req = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        req.extend_from_slice(trailers);
+        req.extend_from_slice(b"\r\n");
+        req
+    }
+
+    /// Trailer rows 4/6/8/9: an underscore in a trailer name is refused with
+    /// `reject-underscore-in-trailer-name` and deleted with
+    /// `delete-underscore-in-trailer-name`; `X-` names are deleted with
+    /// `delete-unregistered-trailer-fields`; all trailers are deleted with
+    /// `delete-all-trailer-fields`. Without the bit the trailers pass as before.
+    #[test]
+    fn trailer_hardening_rows() {
+        use super::{HTTP_HRD_DEL_ALL_TLR, HTTP_HRD_DEL_UNREG_TLR, HTTP_HRD_DEL_USCORE_TLR_NAM, HTTP_HRD_REJ_USCORE_TLR_NAM};
+        let under = chunked_trailers(b"X_Sum: 42\r\nX-Sum: 7\r\n");
+        assert!(parse_trailers_hardened(HTTP_HRD_REJ_USCORE_TLR_NAM, &under).0.is_err());
+        assert_eq!(
+            parse_trailers_hardened(HTTP_HRD_DEL_USCORE_TLR_NAM, &under).1,
+            [("X-Sum".to_string(), "7".to_string())]
+        );
+        assert_eq!(
+            parse_trailers_hardened(0, &under).1,
+            [("X_Sum".to_string(), "42".to_string()), ("X-Sum".to_string(), "7".to_string())]
+        );
+        let unreg = chunked_trailers(b"X-Custom: 1\r\nSum: 2\r\n");
+        assert_eq!(
+            parse_trailers_hardened(HTTP_HRD_DEL_UNREG_TLR, &unreg).1,
+            [("Sum".to_string(), "2".to_string())]
+        );
+        assert_eq!(
+            parse_trailers_hardened(0, &unreg).1,
+            [("X-Custom".to_string(), "1".to_string()), ("Sum".to_string(), "2".to_string())]
+        );
+        assert!(parse_trailers_hardened(HTTP_HRD_DEL_ALL_TLR, &unreg).1.is_empty());
+        // A fold after a deleted trailer is dropped with it, not appended to the next one.
+        let folded = chunked_trailers(b"X_Sum: 1\r\n continued\r\nX-Sum: 2\r\n");
+        assert_eq!(
+            parse_trailers_hardened(HTTP_HRD_DEL_USCORE_TLR_NAM, &folded).1,
+            [("X-Sum".to_string(), "2".to_string())]
+        );
     }
 
     /// `reject-unexpected-request-upgrade` (row 19): `Upgrade` tokens other than

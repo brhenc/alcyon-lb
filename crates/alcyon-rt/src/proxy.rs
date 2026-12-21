@@ -4034,18 +4034,28 @@ impl TcpSession {
             return;
         }
         let Some(t) = &self.strm.txn else { return };
-        let n = self.req_msg(t).canonical_chunk_lines(self.core.req.readable_mut(), self.core.drop_req_trailers);
+        // The frontend's `http-hardening` mask (rows 6/8/9 cut trailers from the forwarded
+        // section), resolved as for the H1 parser.
+        let hardening = match self.facts.http_hardening_profile {
+            crate::http_hardening::NO_PROFILE => 0,
+            idx => crate::http_hardening::mask_at(idx),
+        };
+        let n = self
+            .req_msg(t)
+            .canonical_chunk_lines(self.core.req.readable_mut(), self.core.drop_req_trailers, hardening);
         self.core.req.cut(n, self.core.req.len());
     }
 
     /// [`Self::rewrite_req_chunk_framing`] for a chunked response body in `rep`, once its
     /// head has been processed: each chunk-size line loses its extension.
-    pub fn rewrite_rep_chunk_framing(&mut self) {
+    pub fn rewrite_rep_chunk_framing(&mut self, hardening: u32) {
         if self.facts.mode != Mode::Http {
             return;
         }
         let Some(t) = &self.core.strm.txn else { return };
-        let n = t.rsp.canonical_chunk_lines(self.core.rep.readable_mut(), self.core.flags.has(sess_flags::DROP_RSP_TRAILERS));
+        let n = t
+            .rsp
+            .canonical_chunk_lines(self.core.rep.readable_mut(), self.core.flags.has(sess_flags::DROP_RSP_TRAILERS), hardening);
         self.core.rep.cut(n, self.core.rep.len());
     }
 
@@ -6182,7 +6192,10 @@ impl TcpSession {
                 Io::Done(n) if n > 0 => {
                     self.rep.commit(n);
                     self.dechunk_rep(self.rep.len() - n);
-                    self.rewrite_rep_chunk_framing();
+                    // No hardening mask here: the read loop has no access to the serving
+                    // server's profile (the engine computes it at the head). Trailer deletes
+                    // on a response apply when the section is whole at head processing.
+                    self.rewrite_rep_chunk_framing(0);
                     self.strm.log.bytes_from_server += n as u64;
                     // Trailers after a content-length body (T559): the codec has them when
                     // the body's last byte came; `h2_bridge` sends them to an h2/h3 client.
