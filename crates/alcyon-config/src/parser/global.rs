@@ -1438,25 +1438,18 @@ pub(crate) fn parse_global_directive(
             global.h2_max_total_streams = Some(v as usize);
             Ok(())
         }
+        // `h2_parse_glitches_threshold` (mux_h2.c): one argument, `str2irc` (a run of
+        // digits, no sign, at most `i32::MAX`). Reaches the data path as the demux's
+        // glitch-count threshold (`mux_h2.rs` `ctx.flood_config.glitches_threshold`).
         "tune.h2.fe.glitches-threshold" => {
-            if tokens.len() < 2 {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    "'tune.h2.fe.glitches-threshold' expects an integer argument.",
-                ));
+            let name = kw.text.as_str();
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let val = tokens[1].text.parse::<usize>().map_err(|_| {
-                ConfigError::new(
-                    tokens[1].line,
-                    tokens[1].col,
-                    format!(
-                        "'tune.h2.fe.glitches-threshold' expects an integer argument, got '{}'",
-                        tokens[1].text
-                    ),
-                )
-            })?;
-            global.h2_glitches_threshold = Some(val);
+            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), i32::MAX as u64)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")))?;
+            // `parse_h2_uint` caps the value at `i32::MAX`, so the cast is lossless.
+            global.h2_glitches_threshold = Some(v as usize);
             Ok(())
         }
         // `h2_parse_log_errors` (mux_h2.c): one of 'none', 'connection', or 'stream' (the
@@ -1515,14 +1508,18 @@ pub(crate) fn parse_global_directive(
                 "'tune.glitches.kill.cpu-usage' is not supported (no CPU measurement subsystem in tree)",
             ))
         }
-        // `h2_parse_max_frames_at_once` (mux_h2.c): one argument, `atoi`, stored in a `uint`.
-        // No argument reads as 0 (no limit); `-1` wraps to 4294967295 (no practical limit).
+        // `h2_parse_max_frames_at_once` (mux_h2.c): one argument, `str2uirc` (a run of
+        // digits, no sign, at most `u32::MAX`). Reaches the data path as the demux's
+        // RST_STREAM budget (`mux_h2.rs` `ctx.flood_config.max_rst_at_once`).
         "tune.h2.fe.max-rst-at-once" => {
+            let name = kw.text.as_str();
             if let Some(extra) = tokens.get(2) {
-                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.h2.fe.max-rst-at-once' cannot handle unexpected argument '{}'.", extra.text)));
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let n = tokens.get(1).map_or(0, |t| c_atoi(&t.text));
-            global.h2_max_rst_at_once = Some(n as u32);
+            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), u32::MAX as u64)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")))?;
+            // `parse_h2_uint` caps the value at `u32::MAX`, so the cast is lossless.
+            global.h2_max_rst_at_once = Some(v as u32);
             Ok(())
         }
         "thread-groups" => {

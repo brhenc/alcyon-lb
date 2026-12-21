@@ -5,9 +5,11 @@
 //!
 //! HAProxy 3.5-dev14 (`BUG/MINOR: mux-h2: reject non-numeric values in the tune.h2 keywords`)
 //! refuses a non-numeric or negative argument to `tune.h2.{,fe.}max-concurrent-streams`,
-//! `tune.h2.{,fe.}initial-window-size` and `tune.h2.fe.max-total-streams` with
+//! `tune.h2.{,fe.}initial-window-size`, `tune.h2.fe.max-total-streams`,
+//! `tune.h2.fe.max-rst-at-once` and `tune.h2.fe.glitches-threshold` with
 //! `'<kw>' expects a positive numeric value.` (exit 1). Alcyon used to accept `abc`
-//! (an atoi-style fallback to 0) and print a different message for `tune.h2.fe.max-total-streams`.
+//! (an atoi-style fallback to 0), or read the glitches threshold as an unsigned
+//! integer, and print a different message for `tune.h2.fe.max-total-streams`.
 //!
 //! Every row was measured on the oracle (2026-12-08). Set `T281_ORACLE=/path/to/haproxy` to
 //! run these tests against `HAProxy`: they all pass there.
@@ -130,6 +132,115 @@ fn fe_max_total_streams_takes_one_argument() {
     assert!(code != 0, "expected refusal, exit {code}: {err}");
     assert!(
         err.contains("'tune.h2.fe.max-total-streams' cannot handle unexpected argument 'extra'."),
+        "{err}"
+    );
+}
+
+/// L9: `tune.h2.fe.max-rst-at-once 05` is accepted (leading zeros).
+#[test]
+fn l9_fe_max_rst_at_once_05_accepted() {
+    let (code, err) = run("tune.h2.fe.max-rst-at-once 05");
+    assert_eq!(code, 0, "expected acceptance, exit {code}: {err}");
+}
+
+/// L10: `tune.h2.fe.max-rst-at-once 4294967295` is accepted (`u32::MAX`).
+#[test]
+fn l10_fe_max_rst_at_once_u32_max_accepted() {
+    let (code, err) = run("tune.h2.fe.max-rst-at-once 4294967295");
+    assert_eq!(code, 0, "expected acceptance, exit {code}: {err}");
+}
+
+/// L11: `tune.h2.fe.max-rst-at-once 1k` is refused.
+#[test]
+fn l11_fe_max_rst_at_once_1k_refused() {
+    let (code, err) = run("tune.h2.fe.max-rst-at-once 1k");
+    assert!(code != 0, "expected refusal, exit {code}: {err}");
+    assert!(
+        err.contains("'tune.h2.fe.max-rst-at-once' expects a positive numeric value."),
+        "{err}"
+    );
+}
+
+/// L12: `tune.h2.fe.max-rst-at-once +5` is refused.
+#[test]
+fn l12_fe_max_rst_at_once_plus5_refused() {
+    let (code, err) = run("tune.h2.fe.max-rst-at-once +5");
+    assert!(code != 0, "expected refusal, exit {code}: {err}");
+    assert!(
+        err.contains("'tune.h2.fe.max-rst-at-once' expects a positive numeric value."),
+        "{err}"
+    );
+}
+
+/// L13: `tune.h2.fe.glitches-threshold 2147483647` is accepted (`i32::MAX`).
+#[test]
+fn l13_fe_glitches_threshold_i32_max_accepted() {
+    let (code, err) = run("tune.h2.fe.glitches-threshold 2147483647");
+    assert_eq!(code, 0, "expected acceptance, exit {code}: {err}");
+}
+
+/// L14: `tune.h2.fe.glitches-threshold 2147483648` is refused.
+#[test]
+fn l14_fe_glitches_threshold_i32_max_plus_one_refused() {
+    let (code, err) = run("tune.h2.fe.glitches-threshold 2147483648");
+    assert!(code != 0, "expected refusal, exit {code}: {err}");
+    assert!(
+        err.contains("'tune.h2.fe.glitches-threshold' expects a positive numeric value."),
+        "{err}"
+    );
+}
+
+/// L15: `tune.h2.fe.glitches-threshold 4294967296` is refused.
+#[test]
+fn l15_fe_glitches_threshold_u32_max_plus_one_refused() {
+    let (code, err) = run("tune.h2.fe.glitches-threshold 4294967296");
+    assert!(code != 0, "expected refusal, exit {code}: {err}");
+    assert!(
+        err.contains("'tune.h2.fe.glitches-threshold' expects a positive numeric value."),
+        "{err}"
+    );
+}
+
+/// L16: `tune.h2.fe.glitches-threshold -1` is refused.
+#[test]
+fn l16_fe_glitches_threshold_negative_refused() {
+    let (code, err) = run("tune.h2.fe.glitches-threshold -1");
+    assert!(code != 0, "expected refusal, exit {code}: {err}");
+    assert!(
+        err.contains("'tune.h2.fe.glitches-threshold' expects a positive numeric value."),
+        "{err}"
+    );
+}
+
+/// L17: `tune.h2.fe.glitches-threshold abc` is refused.
+#[test]
+fn l17_fe_glitches_threshold_abc_refused() {
+    let (code, err) = run("tune.h2.fe.glitches-threshold abc");
+    assert!(code != 0, "expected refusal, exit {code}: {err}");
+    assert!(
+        err.contains("'tune.h2.fe.glitches-threshold' expects a positive numeric value."),
+        "{err}"
+    );
+}
+
+/// L18: `tune.h2.fe.glitches-threshold` with no argument is refused.
+#[test]
+fn l18_fe_glitches_threshold_no_argument_refused() {
+    let (code, err) = run("tune.h2.fe.glitches-threshold");
+    assert!(code != 0, "expected refusal, exit {code}: {err}");
+    assert!(
+        err.contains("'tune.h2.fe.glitches-threshold' expects a positive numeric value."),
+        "{err}"
+    );
+}
+
+/// L19: `tune.h2.fe.glitches-threshold 5 x` is refused (unexpected argument).
+#[test]
+fn l19_fe_glitches_threshold_unexpected_argument_refused() {
+    let (code, err) = run("tune.h2.fe.glitches-threshold 5 x");
+    assert!(code != 0, "expected refusal, exit {code}: {err}");
+    assert!(
+        err.contains("'tune.h2.fe.glitches-threshold' cannot handle unexpected argument 'x'."),
         "{err}"
     );
 }
