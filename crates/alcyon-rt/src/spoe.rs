@@ -310,7 +310,9 @@ impl SpoeConn {
         processing_timeout: Duration,
         pipelining: bool,
     ) -> io::Result<Self> {
-        let mut stream = TcpStream::connect(addr)?;
+        // Bounded like every read: an agent that never answers the SYN must
+        // not hold a worker thread for the kernel's SYN retries.
+        let mut stream = TcpStream::connect_timeout(&addr, processing_timeout)?;
         stream.set_read_timeout(Some(processing_timeout))?;
         stream.set_write_timeout(Some(processing_timeout))?;
 
@@ -573,5 +575,33 @@ mod tests {
             decode_ack(&payload).unwrap(),
             vec![SpoeAction::UnsetVar { scope: 1, name: "x".into() }]
         );
+    }
+
+    /// A SPOA whose accept queue is full drops our SYNs: the connect must
+    /// give up within `processing_timeout`, not after the kernel's SYN
+    /// retries (~2 minutes), because it runs on a worker thread that holds
+    /// the frontend's SPOE connection lock.
+    #[test]
+    fn connect_to_unresponsive_agent_times_out() {
+        use nix::sys::socket::{listen, Backlog};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Re-listen on our own socket with a zero backlog.
+        listen(&listener, Backlog::new(0).unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Fill the accept queue; nothing ever accepts.
+        let mut fill = Vec::new();
+        for _ in 0..8 {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                Ok(s) => fill.push(s),
+                Err(_) => break,
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(SpoeConn::connect(addr, Duration::from_millis(300), false).is_err());
+        });
+        let failed = rx.recv_timeout(Duration::from_secs(5)).expect("connect still blocked after 5s");
+        assert!(failed, "connect to a full-backlog agent succeeded");
+        drop(fill);
     }
 }
