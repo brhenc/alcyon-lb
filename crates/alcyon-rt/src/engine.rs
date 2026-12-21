@@ -8042,6 +8042,23 @@ pub fn h1_do_not_close_on_insecure_t_e() -> bool {
     H1_DO_NOT_CLOSE_ON_INSECURE_T_E.load(Ordering::Relaxed)
 }
 
+static ACC_HREQ_VIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+static ACC_HRES_VIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The `global acceptable-http-request-violations` mask (`global.acc_hreq_vio`): which
+/// request violations an `accept-unsafe-violations-in-http-request` frontend may relax.
+#[must_use]
+pub fn acc_hreq_vio() -> u32 {
+    ACC_HREQ_VIO.load(Ordering::Relaxed)
+}
+
+/// The `global acceptable-http-response-violations` mask (`global.acc_hres_vio`): which
+/// response violations an `accept-unsafe-violations-in-http-response` backend may relax.
+#[must_use]
+pub fn acc_hres_vio() -> u32 {
+    ACC_HRES_VIO.load(Ordering::Relaxed)
+}
+
 impl Engine {
     /// Returns `Some(true)` if the first QUIC listener is driven by `FusedEndpoint`,
     /// `Some(false)` if driven by `quinn-proto`, or `None` if no QUIC listener is bound.
@@ -8085,6 +8102,14 @@ impl Engine {
     );
     H1_DO_NOT_CLOSE_ON_INSECURE_T_E.store(
         config.global.as_ref().map_or(false, |g| g.h1_do_not_close_on_insecure_t_e),
+        Ordering::Relaxed,
+    );
+    ACC_HREQ_VIO.store(
+        config.global.as_ref().map_or(u32::MAX, |g| g.acc_hreq_vio),
+        Ordering::Relaxed,
+    );
+    ACC_HRES_VIO.store(
+        config.global.as_ref().map_or(u32::MAX, |g| g.acc_hres_vio),
         Ordering::Relaxed,
     );
     // `global pp2-never-send-local`: a health check on a `send-proxy-v2` server carries the
@@ -17666,6 +17691,7 @@ impl EngineDispatcher<'_> {
         let mut codec_indexed = false;
         if entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp_wait.is_none()) {
             let accept = proxies[be_idx].stats_config.accept_unsafe_response;
+            let acc_hres_vio = crate::engine::acc_hres_vio();
             // An h2 server's head was indexed by the codec that wrote it (X3b-2): read, not
             // parsed. The index is of the head at the front of `rep` when its length and its
             // status are this head's (an interim head ahead of it has another status).
@@ -17681,10 +17707,10 @@ impl EngineDispatcher<'_> {
                     }
                     let given = alcyon_proto::response_head::ResponseHead::Valid { status: ix.status, rewrite: None, close_server: false, index: Some(ix) };
                     #[cfg(debug_assertions)]
-                    debug_assert_eq!(given, alcyon_proto::response_head::check_response_head_uncounted(head, accept), "{:?}", String::from_utf8_lossy(head));
+                    debug_assert_eq!(given, alcyon_proto::response_head::check_response_head_uncounted(head, accept, acc_hres_vio), "{:?}", String::from_utf8_lossy(head));
                     given
                 }
-                None => alcyon_proto::response_head::check_response_head_with(head, accept, |at, colon, end| facts.field(head, at, colon, end)),
+                None => alcyon_proto::response_head::check_response_head_with(head, accept, acc_hres_vio, |at, colon, end| facts.field(head, at, colon, end)),
             };
             if let alcyon_proto::response_head::ResponseHead::Valid { rewrite: None, index: Some(ix), .. } = &checked {
                 checked_facts = facts.finish(head, ix.start as usize);
@@ -17717,7 +17743,7 @@ impl EngineDispatcher<'_> {
                     let glitch_threshold = entry.sess.h2_flood_config.as_ref().map_or(0, |c| c.h1_be_glitches_threshold);
                     // Only a relaxed backend (`accept-unsafe`) lets a glitch through.
                     if glitch_threshold != 0 && accept {
-                        if alcyon_proto::response_head::head_has_glitch(&entry.sess.rep.readable()[..total_hdr_len], accept) {
+                        if alcyon_proto::response_head::head_has_glitch(&entry.sess.rep.readable()[..total_hdr_len], accept, acc_hres_vio) {
                             let n = entry.sess.srv_glitches.saturating_add(1);
                             entry.sess.srv_glitches = n;
                             if n as u32 >= (glitch_threshold as u32 * 3 + 1) / 4 {
@@ -17868,6 +17894,22 @@ impl EngineDispatcher<'_> {
         let Some(txn) = entry.sess.core.strm.txn.as_mut() else {
             return;
         };
+        if status < 200 && !(txn.req_http11 && srv_http11)
+            && !(proxies[be_idx].stats_config.accept_unsafe_response
+                && crate::engine::acc_hres_vio() & alcyon_proto::vio::VIO_1XX_HTTP_1_0 != 0)
+        {
+            // A `1xx` answer when a side is not HTTP/1.1 is the `http-1.0-status-1xx`
+            // violation (`http_ana.c`): a 502 unless the backend relaxes it. This is
+            // before the interim branch, so `101` is judged here too.
+            if has_observe {
+                observe_http(&entry.route, proxies, crate::check::HanaStatus::HttpHdrRsp);
+            }
+            entry.sess.rep.clear();
+            entry.sess.strm.log.term.get_or_insert(*b"PH");
+            entry.sess.strm.log.bytes_from_server = 0;
+            reply_error(entry, proxies, 502, step_emit);
+            return;
+        }
         if (100..200).contains(&status) && status != 101 {
             // Interim: forwarded as it is, and the final response follows.
             txn.rsp = MsgState::head(crate::txn::Framing::None);

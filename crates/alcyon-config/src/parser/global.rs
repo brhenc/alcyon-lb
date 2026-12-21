@@ -1651,6 +1651,95 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        // `acceptable-http-request-violations` / `acceptable-http-response-violations`
+        // (`http_parse_acceptable_http_violations`, `src/http.c`): one comma list, split
+        // into `+`/`-` segments; a bare segment replaces the mask, `+` adds, `-` removes.
+        // `none` empties a segment, `all` fills it, a name outside the directive's
+        // direction is refused, as is an unknown name.
+        "acceptable-http-request-violations" | "acceptable-http-response-violations" => {
+            let Some(arg) = tokens.get(1) else {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("Missing violation names for '{}'.", kw.text),
+                ));
+            };
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(
+                    kw.line,
+                    kw.col,
+                    format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text),
+                ));
+            }
+            let dir = if kw.text == "acceptable-http-request-violations" {
+                alcyon_proto::vio::DIR_REQ
+            } else {
+                alcyon_proto::vio::DIR_RES
+            };
+            let target = if dir == alcyon_proto::vio::DIR_REQ {
+                &mut global.acc_hreq_vio
+            } else {
+                &mut global.acc_hres_vio
+            };
+            let bytes = arg.text.as_bytes();
+            let mut p = 0usize;
+            let mut op: i8 = 0; // <0 remove, 0 replace, >0 add
+            let mut bits: u32 = 0;
+            let mut queued = 0usize;
+            while p < bytes.len() {
+                if bytes[p] == b'+' || bytes[p] == b'-' {
+                    // Commit what the previous segment accumulated, then switch operator.
+                    if queued > 0 {
+                        match op {
+                            x if x < 0 => *target &= !bits,
+                            x if x > 0 => *target |= bits,
+                            _ => *target = bits,
+                        }
+                        bits = 0;
+                        queued = 0;
+                    }
+                    op = if bytes[p] == b'+' { 1 } else { -1 };
+                    p += 1;
+                    continue;
+                }
+                let start = p;
+                while p < bytes.len() && bytes[p] != b',' {
+                    p += 1;
+                }
+                let word = &arg.text[start..p];
+                if p < bytes.len() {
+                    p += 1; // the comma
+                }
+                let Some(def) = alcyon_proto::vio::lookup(word) else {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!("Invalid http-violation type '{word}' in '{}' at position {start}.", kw.text),
+                    ));
+                };
+                if def.dir & dir == 0 {
+                    return Err(ConfigError::new(
+                        kw.line,
+                        kw.col,
+                        format!("http-violation '{word}' is not compatible with '{}'.", kw.text),
+                    ));
+                }
+                match def.value {
+                    alcyon_proto::vio::ViolationValue::None => bits = 0,
+                    alcyon_proto::vio::ViolationValue::All => bits = u32::MAX,
+                    alcyon_proto::vio::ViolationValue::Bits(b) => bits |= b,
+                }
+                queued += 1;
+            }
+            if queued > 0 {
+                match op {
+                    x if x < 0 => *target &= !bits,
+                    x if x > 0 => *target |= bits,
+                    _ => *target = bits,
+                }
+            }
+            Ok(())
+        }
         "pp2-never-send-local" => {
             if let Some(extra) = tokens.get(1) {
                 return Err(ConfigError::new(

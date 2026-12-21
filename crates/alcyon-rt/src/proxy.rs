@@ -4683,9 +4683,12 @@ impl TcpSession {
         // work the head-copy loop does between the two `new_parser` calls).
         let h1_accept_payload = crate::engine::h1_accept_payload_with_any_method();
         let h1_do_not_close = crate::engine::h1_do_not_close_on_insecure_t_e();
+        let acc_hreq_vio = crate::engine::acc_hreq_vio();
         let new_parser = |unsafe_ok: bool, hardening: u32| {
             let mut p = alcyon_proto::H1Parser::new(false);
             alcyon_proto::parser::HttpStream::set_accept_unsafe_request(&mut p, unsafe_ok);
+            p.acc_hreq_vio = acc_hreq_vio;
+            p.wire = true;
             p.h1_accept_payload_with_any_method = h1_accept_payload;
             p.h1_do_not_close_on_insecure_t_e = h1_do_not_close;
             p.set_hardening(hardening);
@@ -5454,7 +5457,7 @@ impl TcpSession {
             // whatever else is wrong, and so is a version that is not `HTTP/<digit>.<digit>`
             // (T286, T291).
             if self.req.readable() != b"\r"
-                && alcyon_proto::h1::scan_request_line(self.req.readable(), self.facts.accept_unsafe_request) == alcyon_proto::h1::ReqLineScan::Invalid
+                && alcyon_proto::h1::scan_request_line(self.req.readable(), self.facts.accept_unsafe_request, crate::engine::acc_hreq_vio()) == alcyon_proto::h1::ReqLineScan::Invalid
             {
                 self.fail_request(400);
                 return Ok(true);
@@ -5531,6 +5534,7 @@ impl TcpSession {
                 // Where the head's `Connection` headers are, while the facts still say (T439).
                 let mut conn_scan = None;
                 let mut parsed_size: Option<Option<u64>> = None;
+                let mut head_regenerated = false;
                 if self.has_htx {
                     let (conn_close, wire_replacement) = {
                         let htx = alcyon_proto::htx::HtxSliceRef::new(
@@ -5582,6 +5586,7 @@ impl TcpSession {
                         .map(|(key, wire)| txn::htx_head_size(wire, true).map(|n| n.saturating_sub(key)));
                     // Only regenerate wire buffer if HTX was actually modified
                     let regenerated = wire_replacement.is_some();
+                    head_regenerated = regenerated;
                     if let Some(wire) = wire_replacement {
                         self.req.replace_prefix(total_hdr_len, &wire);
                     }
@@ -5604,6 +5609,12 @@ impl TcpSession {
                             h.headers().find(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.to_string())
                         });
                         self.strm.log.request_line.set(&h3_log_line(&line, host.as_deref()));
+                    } else if head_regenerated {
+                        // The regenerated head normalises the version (`HTTP/1.2` forwards
+                        // as `HTTP/1.1`); `%HV` and friends log the version as received,
+                        // which the HTX still holds.
+                        let from_htx = self.htx_slice().and_then(|h| h.req_line()).map(|r| format!("{} {} {}", r.method, r.uri, r.version));
+                        self.core.strm.log.request_line.set(from_htx.as_deref().unwrap_or(&line));
                     } else {
                         self.core.strm.log.request_line.set(&line);
                     }
@@ -5709,15 +5720,15 @@ impl TcpSession {
                 self.rewrite_req_chunk_framing();
                 self.cli_state = ScState::Established;
                 changed = true;
-            } else if match alcyon_proto::h1::scan_request_line(self.req.readable(), self.facts.accept_unsafe_request) {
-                alcyon_proto::h1::ReqLineScan::Complete(l) => alcyon_proto::h1::header_lines_invalid(self.req.readable(), l.eol + l.eol_len, self.facts.accept_unsafe_request),
+            } else if match alcyon_proto::h1::scan_request_line(self.req.readable(), self.facts.accept_unsafe_request, crate::engine::acc_hreq_vio()) {
+                alcyon_proto::h1::ReqLineScan::Complete(l) => alcyon_proto::h1::header_lines_invalid(self.req.readable(), l.eol + l.eol_len, self.facts.accept_unsafe_request, crate::engine::acc_hreq_vio()),
                 _ => false,
             } {
                 // A head not yet whole with a byte HAProxy refuses in a header line: 400 at
                 // that byte, not a 408 later (T291).
                 self.fail_request(400);
                 return Ok(true);
-            } else if let alcyon_proto::h1::ClEarly::Bad = match alcyon_proto::h1::scan_request_line(self.req.readable(), self.facts.accept_unsafe_request) {
+            } else if let alcyon_proto::h1::ClEarly::Bad = match alcyon_proto::h1::scan_request_line(self.req.readable(), self.facts.accept_unsafe_request, crate::engine::acc_hreq_vio()) {
                 alcyon_proto::h1::ReqLineScan::Complete(l) => alcyon_proto::h1::content_length_early(self.req.readable(), l.eol + l.eol_len),
                 _ => alcyon_proto::h1::ClEarly::Fine,
             } {
@@ -7618,7 +7629,7 @@ mod tests {
 
         assert!(super::PooledRspHead::try_new().is_none());
 
-        let extract_index = |raw: &[u8]| match check_response_head(raw, false) {
+        let extract_index = |raw: &[u8]| match check_response_head(raw, false, 0) {
             ResponseHead::Valid { index, .. } => index,
             ResponseHead::Invalid => None,
         };
