@@ -15237,26 +15237,14 @@ fn cleanup_done<S: StreamSlot>(
     }
 }
 
-/// A fetched sample as a SPOP typed value, for a `spoe-message` arg: signed
-/// values use INT32/INT64, unsigned UINT32/UINT64, as `spoe.c` encodes
-/// SMP_T_SINT/UINT; a method renders as its text, as `meth` fetches do.
+/// A fetched sample as a SPOP typed value, for a `spoe-message` arg: an
+/// integer goes out as INT64, as `spoe_encode_data` sends SMP_T_SINT; a method
+/// renders as its text, as `meth` fetches do.
 fn spoe_data_from_sample(sample: &Sample) -> crate::spoe::SpoeData {
     use crate::spoe::SpoeData;
     match sample {
         Sample::Bool(b) => SpoeData::Bool(*b),
-        Sample::Sint(v) => {
-            if *v < 0 {
-                if *v >= i32::MIN as i64 {
-                    SpoeData::Int32(*v as i32)
-                } else {
-                    SpoeData::Int64(*v)
-                }
-            } else if *v <= u32::MAX as i64 {
-                SpoeData::UInt32(*v as u32)
-            } else {
-                SpoeData::UInt64(*v as u64)
-            }
-        }
+        Sample::Sint(v) => SpoeData::Int64(*v),
         Sample::Ipv4(a) => SpoeData::Ipv4(a.octets()),
         Sample::Ipv6(a) => SpoeData::Ipv6(a.octets()),
         Sample::Str(s) => SpoeData::Str(s.clone()),
@@ -15266,18 +15254,13 @@ fn spoe_data_from_sample(sample: &Sample) -> crate::spoe::SpoeData {
 }
 
 /// A decoded AGENT-ACK value back into a sample for a variable write.
-/// `Null` never reaches here (the decoder turns it into an unset); a
-/// UINT64 above `i64::MAX` clamps, as Alcyon's samples carry integers as
-/// `i64`.
+/// `Null` never reaches here (the decoder turns it into an unset).
 fn spoe_sample_from_data(data: &crate::spoe::SpoeData) -> Option<Sample> {
     use crate::spoe::SpoeData;
     Some(match data {
         SpoeData::Null => return None,
         SpoeData::Bool(b) => Sample::Bool(*b),
-        SpoeData::Int32(v) => Sample::Sint(*v as i64),
-        SpoeData::UInt32(v) => Sample::Sint(*v as i64),
         SpoeData::Int64(v) => Sample::Sint(*v),
-        SpoeData::UInt64(v) => Sample::Sint((*v).min(i64::MAX as u64) as i64),
         SpoeData::Ipv4(v) => Sample::Ipv4(std::net::Ipv4Addr::from(*v)),
         SpoeData::Ipv6(v) => Sample::Ipv6(std::net::Ipv6Addr::from(*v)),
         SpoeData::Str(s) => Sample::Str(s.clone()),

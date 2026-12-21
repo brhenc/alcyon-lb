@@ -72,10 +72,10 @@ const ACTION_UNSET_VAR: u8 = 2;
 pub enum SpoeData {
     Null,
     Bool(bool),
-    Int32(i32),
-    UInt32(u32),
+    /// Any of the four integer types: on the wire each is a varint of the
+    /// 64-bit pattern, and HAProxy sends and reads them as one signed integer
+    /// (`spoe_encode_data` / `spoe_decode_data`, include/haproxy/spoe.h).
     Int64(i64),
-    UInt64(u64),
     Ipv4([u8; 4]),
     Ipv6([u8; 16]),
     Str(String),
@@ -88,21 +88,9 @@ impl SpoeData {
             SpoeData::Null => out.push(DATA_NULL),
             SpoeData::Bool(true) => out.push(DATA_BOOL | 0x10),
             SpoeData::Bool(false) => out.push(DATA_BOOL),
-            SpoeData::Int32(v) => {
-                out.push(DATA_INT32);
-                out.extend_from_slice(&v.to_be_bytes());
-            }
-            SpoeData::UInt32(v) => {
-                out.push(DATA_UINT32);
-                out.extend_from_slice(&v.to_be_bytes());
-            }
             SpoeData::Int64(v) => {
                 out.push(DATA_INT64);
-                out.extend_from_slice(&v.to_be_bytes());
-            }
-            SpoeData::UInt64(v) => {
-                out.push(DATA_UINT64);
-                out.extend_from_slice(&v.to_be_bytes());
+                encode_varint(*v as u64, out);
             }
             SpoeData::Ipv4(v) => {
                 out.push(DATA_IPV4);
@@ -133,7 +121,7 @@ pub enum SpoeAction {
     UnsetVar { scope: u8, name: String },
 }
 
-fn encode_varint(value: u32, out: &mut Vec<u8>) {
+fn encode_varint(value: u64, out: &mut Vec<u8>) {
     if value < 240 {
         out.push(value as u8);
         return;
@@ -151,7 +139,7 @@ fn encode_varint(value: u32, out: &mut Vec<u8>) {
 }
 
 fn encode_buffer(data: &[u8], out: &mut Vec<u8>) {
-    encode_varint(data.len() as u32, out);
+    encode_varint(data.len() as u64, out);
     out.extend_from_slice(data);
 }
 
@@ -185,40 +173,37 @@ impl<'a> Cursor<'a> {
         Ok(slice)
     }
 
-    fn varint(&mut self) -> io::Result<u32> {
+    /// `decode_varint` (include/haproxy/intops.h): below 240 on one byte,
+    /// otherwise the first byte plus 7-bit groups from bit 4, each added with
+    /// its 0x80 continuation bit. At most ten bytes fit 64 bits.
+    fn varint(&mut self) -> io::Result<u64> {
         let first = self.byte()?;
         if first < 240 {
-            return Ok(first as u32);
+            return Ok(u64::from(first));
         }
-        // value = first_byte + sum(chunk_i << (4 + 7i))
-        // (intops.h decode_varint: r starts at 4, +7 per chunk).
-        let mut value: u32 = first as u32;
+        let mut value = u64::from(first);
         let mut shift = 4u32;
         loop {
             let b = self.byte()?;
-            if shift >= 32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SPOP varint too long",
-                ));
+            if shift > 60 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "SPOP varint too long"));
             }
-            // The byte is added unmasked: its 0x80 continuation bit is
-            // part of the shifted value (intops.h decode_varint).
-            value = value
-                .checked_add((b as u32) << shift)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "SPOP varint overflow")
-                })?;
+            value = value.wrapping_add(u64::from(b) << shift);
             shift += 7;
             if b < 128 {
-                break;
+                return Ok(value);
             }
         }
-        Ok(value)
+    }
+
+    /// A varint that must fit 32 bits (stream and frame ids).
+    fn varint32(&mut self) -> io::Result<u32> {
+        u32::try_from(self.varint()?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SPOP id over 32 bits"))
     }
 
     fn buffer(&mut self) -> io::Result<&'a [u8]> {
-        let len = self.varint()? as usize;
+        let len = usize::try_from(self.varint()?).unwrap_or(usize::MAX);
         self.bytes(len)
     }
 
@@ -227,29 +212,8 @@ impl<'a> Cursor<'a> {
         match ty & 0x0F {
             DATA_NULL => Ok(SpoeData::Null),
             DATA_BOOL => Ok(SpoeData::Bool(ty & 0x10 != 0)),
-            DATA_INT32 => {
-                let b = self.bytes(4)?;
-                Ok(SpoeData::Int32(i32::from_be_bytes(
-                    b.try_into().unwrap(),
-                )))
-            }
-            DATA_UINT32 => {
-                let b = self.bytes(4)?;
-                Ok(SpoeData::UInt32(u32::from_be_bytes(
-                    b.try_into().unwrap(),
-                )))
-            }
-            DATA_INT64 => {
-                let b = self.bytes(8)?;
-                Ok(SpoeData::Int64(i64::from_be_bytes(
-                    b.try_into().unwrap(),
-                )))
-            }
-            DATA_UINT64 => {
-                let b = self.bytes(8)?;
-                Ok(SpoeData::UInt64(u64::from_be_bytes(
-                    b.try_into().unwrap(),
-                )))
+            DATA_INT32 | DATA_INT64 | DATA_UINT32 | DATA_UINT64 => {
+                Ok(SpoeData::Int64(self.varint()? as i64))
             }
             DATA_IPV4 => {
                 let b = self.bytes(4)?;
@@ -324,7 +288,7 @@ impl SpoeConn {
         // "max-frame-size" = UINT32 varint
         encode_buffer(b"max-frame-size", &mut hello);
         hello.push(DATA_UINT32);
-        encode_varint(SPOP_MAX_FRAME_SIZE, &mut hello);
+        encode_varint(u64::from(SPOP_MAX_FRAME_SIZE), &mut hello);
         // "capabilities" = STR "pipelining" or empty
         encode_buffer(b"capabilities", &mut hello);
         hello.push(DATA_STR);
@@ -406,9 +370,9 @@ impl SpoeConn {
     ) -> io::Result<()> {
         let mut header = Vec::with_capacity(9);
         let mut sid = Vec::new();
-        encode_varint(stream_id, &mut sid);
+        encode_varint(u64::from(stream_id), &mut sid);
         let mut fid = Vec::new();
-        encode_varint(frame_id, &mut fid);
+        encode_varint(u64::from(frame_id), &mut fid);
         let len = (1 + 4 + sid.len() + fid.len() + payload.len()) as u32;
         header.extend_from_slice(&len.to_be_bytes());
         header.push(typ);
@@ -437,8 +401,8 @@ impl SpoeConn {
         let mut cur = Cursor::new(&body);
         let typ = cur.byte()?;
         let _flags = cur.bytes(4)?;
-        let stream_id = cur.varint()?;
-        let _frame_id = cur.varint()?;
+        let stream_id = cur.varint32()?;
+        let _frame_id = cur.varint32()?;
         Ok(Frame {
             typ,
             stream_id,
@@ -501,7 +465,7 @@ mod tests {
 
     #[test]
     fn varint_round_trip() {
-        for v in [0u32, 1, 239, 240, 241, 255, 256, 1500, 16380, 65535, 1_000_000] {
+        for v in [0u64, 1, 239, 240, 241, 255, 256, 1500, 16380, 65535, 1_000_000, u64::MAX] {
             let mut buf = Vec::new();
             encode_varint(v, &mut buf);
             let mut cur = Cursor::new(&buf);
@@ -524,10 +488,10 @@ mod tests {
             SpoeData::Null,
             SpoeData::Bool(true),
             SpoeData::Bool(false),
-            SpoeData::Int32(-42),
-            SpoeData::UInt32(42),
+            SpoeData::Int64(-42),
+            SpoeData::Int64(42),
             SpoeData::Int64(-9_000_000_000),
-            SpoeData::UInt64(18_000_000_000),
+            SpoeData::Int64(i64::MAX),
             SpoeData::Ipv4([10, 0, 0, 1]),
             SpoeData::Ipv6([0; 16]),
             SpoeData::Str("hello".into()),
@@ -540,6 +504,34 @@ mod tests {
             let mut cur = Cursor::new(&buf);
             assert_eq!(cur.data().unwrap(), value);
         }
+    }
+
+    #[test]
+    fn integers_are_varints_on_the_wire_as_spoe_h_codes_them() {
+        // spoe_encode_data: an SMP_T_SINT goes out as INT64 and a varint.
+        let mut buf = Vec::new();
+        SpoeData::Int64(300).encode(&mut buf);
+        assert_eq!(buf, vec![DATA_INT64, 0xFC, 0x03]);
+        let mut buf = Vec::new();
+        SpoeData::Int64(7).encode(&mut buf);
+        assert_eq!(buf, vec![DATA_INT64, 7]);
+        // spoe_decode_data: INT32, INT64, UINT32 and UINT64 are all a varint,
+        // read as the 64-bit pattern of a signed integer.
+        for ty in [DATA_INT32, DATA_INT64, DATA_UINT32, DATA_UINT64] {
+            let mut payload = vec![ACTION_SET_VAR, 3, 2];
+            encode_buffer(b"score", &mut payload);
+            payload.extend_from_slice(&[ty, 0xFC, 0x03]);
+            assert_eq!(
+                decode_ack(&payload).unwrap(),
+                vec![SpoeAction::SetVar { scope: 2, name: "score".into(), data: SpoeData::Int64(300) }],
+                "type {ty}"
+            );
+        }
+        // -1 is the varint of u64::MAX: ten bytes, and back to -1.
+        let mut buf = Vec::new();
+        SpoeData::Int64(-1).encode(&mut buf);
+        assert_eq!(buf.len(), 1 + 10);
+        assert_eq!(Cursor::new(&buf).data().unwrap(), SpoeData::Int64(-1));
     }
 
     #[test]
@@ -581,6 +573,108 @@ mod tests {
     /// give up within `processing_timeout`, not after the kernel's SYN
     /// retries (~2 minutes), because it runs on a worker thread that holds
     /// the frontend's SPOE connection lock.
+    fn frame(typ: u8, stream_id: u64, payload: &[u8]) -> Vec<u8> {
+        let mut body = vec![typ];
+        body.extend_from_slice(&FLAG_FIN.to_be_bytes());
+        encode_varint(stream_id, &mut body);
+        encode_varint(0, &mut body);
+        body.extend_from_slice(payload);
+        let mut out = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        out.extend(body);
+        out
+    }
+
+    /// An agent that reads one frame, then writes `after_hello`; reads a
+    /// second frame (the NOTIFY), then writes `after_notify`.
+    fn scripted_agent(after_hello: Vec<u8>, after_notify: Vec<u8>) -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut read_one = |c: &mut TcpStream| {
+                let mut len = [0u8; 4];
+                c.read_exact(&mut len).ok()?;
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                c.read_exact(&mut body).ok()
+            };
+            let _ = read_one(&mut c);
+            let _ = c.write_all(&after_hello);
+            let _ = read_one(&mut c);
+            let _ = c.write_all(&after_notify);
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        addr
+    }
+
+    fn hello() -> Vec<u8> {
+        frame(TYPE_AGENT_HELLO, 0, b"")
+    }
+
+    fn notify_err(after_notify: Vec<u8>) -> String {
+        let addr = scripted_agent(hello(), after_notify);
+        let mut conn = SpoeConn::connect(addr, Duration::from_secs(2), false).expect("hello");
+        assert!(format!("{conn:?}").starts_with("SpoeConn"));
+        conn.notify("m", &[("a".into(), SpoeData::Int64(1))]).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn an_agent_that_misbehaves_is_an_error_not_a_hang() {
+        // Not an AGENT-HELLO in answer to the HELLO.
+        let addr = scripted_agent(frame(TYPE_AGENT_ACK, 0, b""), Vec::new());
+        let err = SpoeConn::connect(addr, Duration::from_secs(2), false).unwrap_err();
+        assert!(err.to_string().contains("expected AGENT-HELLO"), "{err}");
+        // A frame for another stream is skipped; the ACK for ours is decoded.
+        let mut both = frame(TYPE_AGENT_ACK, 9, b"");
+        let mut ack = vec![ACTION_UNSET_VAR, 2, 2];
+        encode_buffer(b"v", &mut ack);
+        both.extend(frame(TYPE_AGENT_ACK, 1, &ack));
+        let addr = scripted_agent(hello(), both);
+        let mut conn = SpoeConn::connect(addr, Duration::from_secs(2), false).expect("hello");
+        assert_eq!(
+            conn.notify("m", &[]).unwrap(),
+            vec![SpoeAction::UnsetVar { scope: 2, name: "v".into() }]
+        );
+        // An AGENT-DISCONNECT (102) instead of the ACK; a length past the frame limit.
+        assert!(notify_err(frame(102, 1, b"")).contains("expected AGENT-ACK"));
+        assert!(notify_err(vec![0xff, 0xff, 0xff, 0xff]).contains("too large"));
+        // More arguments than the one-byte count carries.
+        let addr = scripted_agent(hello(), Vec::new());
+        let mut conn = SpoeConn::connect(addr, Duration::from_secs(2), false).expect("hello");
+        let many: Vec<(String, SpoeData)> = (0..256).map(|i| (format!("a{i}"), SpoeData::Null)).collect();
+        assert!(conn.notify("m", &many).unwrap_err().to_string().contains("too many"));
+    }
+
+    #[test]
+    fn malformed_acks_and_values_are_refused() {
+        let named = |action: u8, argc: u8| {
+            let mut p = vec![action, argc, 1];
+            encode_buffer(b"n", &mut p);
+            p
+        };
+        let err = |p: &[u8]| decode_ack(p).unwrap_err().to_string();
+        assert!(err(&named(ACTION_SET_VAR, 2)).contains("expects 3 args"));
+        assert!(err(&named(ACTION_UNSET_VAR, 3)).contains("expects 2 args"));
+        assert!(err(&named(7, 2)).contains("unknown SPOP ACK action"));
+        // set-var with a value of an unknown type, or cut short.
+        let mut p = named(ACTION_SET_VAR, 3);
+        p.push(0x0A);
+        assert!(err(&p).contains("unknown SPOP data type"));
+        let mut p = named(ACTION_SET_VAR, 3);
+        p.extend_from_slice(&[DATA_IPV4, 1, 2]);
+        assert!(err(&p).contains("short SPOP frame"));
+        assert!(err(&[ACTION_SET_VAR]).contains("short SPOP frame"));
+        // A varint over ten bytes; a buffer length past the end; an id over 32 bits.
+        let mut long = vec![0xF0];
+        long.extend([0x80u8; 10]);
+        assert!(Cursor::new(&long).varint().unwrap_err().to_string().contains("too long"));
+        let mut huge = Vec::new();
+        encode_varint(u64::MAX, &mut huge);
+        assert!(Cursor::new(&huge).buffer().is_err());
+        let mut big = Vec::new();
+        encode_varint(1 << 40, &mut big);
+        assert!(Cursor::new(&big).varint32().unwrap_err().to_string().contains("32 bits"));
+    }
+
     #[test]
     fn connect_to_unresponsive_agent_times_out() {
         use nix::sys::socket::{listen, Backlog};

@@ -169,10 +169,9 @@ def read_typed(f):
         return "NULL"
     if kind == 1:
         return "true" if t & 0x10 else "false"
-    if kind in (2, 3):
-        return str(int.from_bytes(f.read(4), "big", signed=(kind == 2)))
-    if kind in (4, 5):
-        return str(int.from_bytes(f.read(8), "big", signed=(kind == 4)))
+    if kind in (2, 3, 4, 5):
+        # spoe_encode_data: every integer is a varint (HAProxy sends INT64).
+        return f"int:{read_varint(f)}"
     if kind == 6:
         return ".".join(str(b) for b in f.read(4))
     if kind == 7:
@@ -221,6 +220,12 @@ def handle(conn):
                 encode_buffer(out, b"backend_name")
                 out.append(8)
                 encode_buffer(out, b"be_spoe")
+                out.append(1)  # SET-VAR
+                out.append(3)
+                out.append(2)  # SCOPE_TXN
+                encode_buffer(out, b"score")
+                out.append(3)  # UINT32, a varint like every integer
+                write_varint(out, 300)
                 write_frame(conn, 103, stream_id, frame_id, bytes(out))
             elif typ == 2:  # HAPROXY_DISCON
                 return
@@ -283,6 +288,11 @@ impl Drop for Fixture {
 /// (or without it, when `with_filter` is false). Returns the fixture and
 /// the frontend port.
 fn start(name: &str, with_filter: bool) -> Fixture {
+    start_with(name, with_filter, "path=path", "var(sess.spoe.backend_name) -m str be_spoe")
+}
+
+/// `start` with the message's `args` and the `use_backend be_spoe` condition.
+fn start_with(name: &str, with_filter: bool, args: &str, cond: &str) -> Fixture {
     let dir = test_dir(name);
     let fe_port = common::reserve_port();
     let def_port = common::reserve_port();
@@ -303,8 +313,10 @@ fn start(name: &str, with_filter: bool) -> Fixture {
     let spoe_cfg = dir.join("spoe.cfg");
     std::fs::write(
         &spoe_cfg,
-        "spoe-agent sample\n  messages check\n  option var-prefix spoe\n  timeout processing 2000\n  use-backend spoe-be\n\
-         spoe-message check\n  args path=path\n  event on-frontend-http-request\n",
+        format!(
+            "spoe-agent sample\n  messages check\n  option var-prefix spoe\n  timeout processing 2000\n  use-backend spoe-be\n\
+         spoe-message check\n  args {args}\n  event on-frontend-http-request\n"
+        ),
     )
     .expect("spoe.cfg");
 
@@ -315,7 +327,7 @@ fn start(name: &str, with_filter: bool) -> Fixture {
     };
     let cfg = format!(
         "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 2s\n  timeout server 2s\n\
-         frontend fe\n  bind 127.0.0.1:{fe_port}\n{filter_line}  use_backend be_spoe if {{ var(sess.spoe.backend_name) -m str be_spoe }}\n  default_backend be_default\n\
+         frontend fe\n  bind 127.0.0.1:{fe_port}\n{filter_line}  use_backend be_spoe if {{ {cond} }}\n  default_backend be_default\n\
          backend be_default\n  server s1 127.0.0.1:{def_port}\n\
          backend be_spoe\n  server s1 127.0.0.1:{spoe_port}\n\
          backend spoe-be\n  mode spop\n  server agent 127.0.0.1:{agent_port}\n"
@@ -394,4 +406,15 @@ fn spoe_bad_fetch_is_refused_at_load() {
         "stderr: {stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spoe_integers_are_varints_both_ways() {
+    // dst_port goes to the agent as an INT64 varint; the agent's UINT32
+    // set-var of 300 comes back as the integer 300 (spoe_encode_data /
+    // spoe_decode_data, include/haproxy/spoe.h).
+    let fx = start_with("ints", true, "port=dst_port", "var(txn.spoe.score) -m int 300");
+    assert_eq!(get(fx.fe_port, "/n"), "spoe");
+    let marker = std::fs::read_to_string(&fx.marker).expect("marker");
+    assert!(marker.contains(&format!("NOTIFY check port=int:{}", fx.fe_port)), "marker: {marker}");
 }
