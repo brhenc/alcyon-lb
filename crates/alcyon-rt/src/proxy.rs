@@ -6968,15 +6968,18 @@ pub enum AclEvalResult {
 /// compiled at load, [`crate::rule_compiled::Cond::eval_extended`]).
 pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry, ctx: &SampleContext, req_bytes: &[u8], can_wait: bool) -> AclEvalResult {
     if can_wait {
-        // `src/acl.c`: a fetch that returns with `SMP_F_MAY_CHANGE` makes the
-        // whole condition a MISS while the inspect-delay is not over, whatever
-        // the comparison currently gives. `smp_fetch_len` always sets it, and
+        // `src/acl.c`: a fetch that returns with `SMP_F_MAY_CHANGE` makes a term
+        // that does not match yet a MISS while the inspect-delay is not over; a
+        // term that matches is a PASS (`acl_exec_cond` breaks on it before ORing
+        // in the miss). `smp_fetch_len` always sets the flag, and
         // `smp_fetch_proto_http` fails (no parsed head yet) on partial data.
         if expr.fetch_name == "wait_end" {
             // `smp_fetch_wait_end`: no sample until the rules cannot wait any longer.
             return AclEvalResult::MissingData;
         } else if expr.fetch_name == "req.len" || expr.fetch_name == "len" {
-            return AclEvalResult::MissingData;
+            if !expr.eval(registry, ctx) {
+                return AclEvalResult::MissingData;
+            }
         } else if matches!(expr.fetch_name.as_str(), "req.proto_http" | "req_proto_http" | "res.proto_http" | "res_proto_http") {
             if !expr.eval(registry, ctx) {
                 return AclEvalResult::MissingData;

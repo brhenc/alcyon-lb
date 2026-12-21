@@ -143,3 +143,18 @@ fn garbage_is_rejected_after_the_delay_not_at_once() {
     let elapsed = t0.elapsed();
     assert!(elapsed >= Duration::from_millis(800), "rejected at once ({elapsed:?}) instead of at the inspect-delay");
 }
+
+/// `acl_exec_cond` (`src/acl.c`) stops at the first PASS before it ORs in the
+/// `SMP_F_MAY_CHANGE` miss, so a `req.len` condition that already matches is
+/// final: dev36-1 forwards `ping` under `accept if { req.len gt 0 }` in 1 ms.
+#[test]
+fn a_matching_req_len_accepts_at_once() {
+    let be = spawn_backend();
+    let fe_addr = common::reserve_addr();
+    let (_p, fe) = spawn_frontend_with_proc(&cfg(fe_addr.port(), be, "tcp-request content accept if { req.len gt 0 }\n    tcp-request content reject"));
+    let mut c = TcpStream::connect(fe).expect("connect");
+    c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let (out, elapsed) = read_to_end(&mut c);
+    assert!(out.starts_with(b"HTTP/1.1 200"), "expected 200, got {out:?}");
+    assert!(elapsed < Duration::from_millis(500), "waited {elapsed:?} for a condition that already matched");
+}
