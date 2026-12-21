@@ -140,3 +140,21 @@ fn unknown_reply_keywords_are_fuzzy() {
         "http-error : unknown keyword 'strng' in 'http-error'. Maybe you meant 'string' ?",
     );
 }
+
+/// A reply keyword with its value missing is a known keyword: HAProxy says
+/// what it expects, not that the keyword is unknown (`http_parse_http_reply`,
+/// the `expects` arms). Measured on 3.6-dev1 (2026-12-21).
+#[test]
+fn known_reply_keyword_missing_its_value() {
+    for (rule, want) in [
+        ("http-request return status", "'status' expects <status_code> as argument"),
+        ("http-request deny status", "'status' expects <status_code> as argument"),
+        ("http-request return content-type", "'content-type' expects <ctype> as argument"),
+        ("http-request return status 200 hdr", "'hdr' expects <name> and <value> as arguments"),
+        ("http-request return status 200 hdr x", "'hdr' expects <name> and <value> as arguments"),
+        ("http-request return string", "'string' expects <str> as argument"),
+        ("http-request return lf-string", "'lf-string' expects <fmt> as argument"),
+    ] {
+        refused_plain(rule, want);
+    }
+}

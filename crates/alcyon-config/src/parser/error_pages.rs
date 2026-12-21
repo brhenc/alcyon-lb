@@ -499,9 +499,26 @@ pub(crate) fn parse_error_body_args(
             // `http-error` when there is no rule.
             other => {
                 let action = owner.map_or("http-error", |(_, act)| act.text.as_str());
+                // A reply keyword lands here only when its value is missing:
+                // HAProxy says what it expects (the `expects` arms of
+                // `http_parse_http_reply`).
+                let expects = match other {
+                    "status" => Some("<status_code> as argument"),
+                    "content-type" => Some("<ctype> as argument"),
+                    "errorfiles" => Some("<name> as argument"),
+                    "errorfile" | "lf-string" => Some("<fmt> as argument"),
+                    "file" | "lf-file" => Some("<file> as argument"),
+                    "string" => Some("<str> as argument"),
+                    "hdr" => Some("<name> and <value> as arguments"),
+                    _ => None,
+                };
+                let text = match expects {
+                    Some(e) => format!("'{other}' expects {e}"),
+                    None => unknown_reply_keyword(other, action),
+                };
                 let msg = match owner {
-                    Some(_) => unknown_reply_keyword(other, action),
-                    None => format!("http-error : {}", unknown_reply_keyword(other, action)),
+                    Some(_) => text,
+                    None => format!("http-error : {text}"),
                 };
                 return Err(ConfigError::new(tokens[i].line, tokens[i].col, msg));
             }
