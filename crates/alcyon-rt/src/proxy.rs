@@ -4334,11 +4334,12 @@ impl TcpSession {
         } else {
             txn::MsgState::Body(txn::Body::Length(raw.len() as u64))
         };
-        // `res.bytes_out` of a reply the proxy made in place of the server's is twice what a
-        // relay of the same bytes would count as `%B` (measured on the oracle): the head as
-        // `HAProxy` counts a server's (`HeadFacts`), plus the body it carries. `%B` itself
-        // stays the server's message when one was counted already (an `http-response` rule
-        // that replaces it); the reply's own size is then `rsp_htx`'s only when nothing was.
+        // `res.bytes_out` of a reply the proxy made in place of the server's is the reply's
+        // own size once (3.5.0 reverted the double counting of haproxy-generated
+        // responses): the head as `HAProxy` counts a server's (`HeadFacts`), plus the body
+        // it carries. `%B` itself stays the server's message when one was counted already
+        // (an `http-response` rule that replaces it); the reply's own size is then
+        // `rsp_htx`'s only when nothing was.
         if !raw.is_empty() {
             let hl = find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
             if let Some(f) = crate::txn::HeadFacts::scan(&raw[..hl], false) {
@@ -4346,8 +4347,8 @@ impl TcpSession {
                 if txn.rsp_htx == crate::txn::HTX_NONE {
                     txn.rsp_htx = size;
                 }
-                // `res_out` is `rsp_htx + res_adj`: the adjustment makes it twice the reply.
-                txn.res_adj = (2 * size) as i64 - txn.rsp_htx as i64;
+                // `res_out` is `rsp_htx + res_adj`: the adjustment makes it the reply.
+                txn.res_adj = size as i64 - txn.rsp_htx as i64;
             }
         }
         if !keep_hints {
