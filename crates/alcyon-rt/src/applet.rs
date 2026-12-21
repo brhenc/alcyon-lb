@@ -509,7 +509,7 @@ impl CliLevel {
         }
         for p in [
             "show env", "get var", "get weight", "show sess", "show quic", "show activity", "show fd", "show startup-logs",
-            "show errors", "operator",
+            "show errors", "show ssl cert", "operator",
         ] {
             if is(p) {
                 return Self::Operator;
@@ -644,6 +644,14 @@ pub struct CliApplet {
     write_dump: Option<WriteDump>,
 }
 
+/// What a completed payload runs.
+enum PayloadKind {
+    /// A pattern-reference command (`add map`, ...), run by `run_patref`.
+    Patref,
+    /// A `set ssl cert` payload, run by `handle_set_ssl_cert`.
+    SetCert,
+}
+
 /// An `add map <id> <<[pattern]` waiting for its payload: the command with the marker
 /// word cut off, the lines so far (each kept with its `\n`), and the line that ends it
 /// (the empty one for a bare `<<`).
@@ -653,6 +661,7 @@ struct Payload {
     head: usize,
     body: String,
     end: String,
+    kind: PayloadKind,
 }
 
 /// A `debug dev write` payload being written, a chunk at a time (`pump_table`).
@@ -896,7 +905,10 @@ impl CliApplet {
             if let Some(mut pl) = self.payload.take() {
                 if line == pl.end {
                     // The end-of-payload line is not part of the payload.
-                    self.run_patref(&pl.cmd, Some(&pl.body));
+                    match pl.kind {
+                        PayloadKind::Patref => self.run_patref(&pl.cmd, Some(&pl.body)),
+                        PayloadKind::SetCert => self.handle_set_ssl_cert(&pl.cmd, &pl.body),
+                    }
                 } else {
                     pl.body.push_str(line);
                     pl.body.push('\n');
@@ -1518,10 +1530,38 @@ impl CliApplet {
             self.handle_wait(cmd.strip_prefix("wait").unwrap_or("").trim(), ctx);
         } else if cmd == "set rate-limit" || cmd.starts_with("set rate-limit ") {
             self.handle_set_rate_limit(cmd);
+        } else if cmd == "new ssl cert" || cmd.starts_with("new ssl cert ") {
+            self.handle_ssl_cert_new(cmd["new ssl cert".len()..].trim());
+        } else if cmd == "del ssl cert" || cmd.starts_with("del ssl cert ") {
+            self.handle_ssl_cert_del(cmd["del ssl cert".len()..].trim());
+        } else if cmd == "commit ssl cert" || cmd.starts_with("commit ssl cert ") {
+            self.handle_ssl_cert_commit(cmd["commit ssl cert".len()..].trim());
+        } else if cmd == "abort ssl cert" || cmd.starts_with("abort ssl cert ") {
+            self.handle_ssl_cert_abort(cmd["abort ssl cert".len()..].trim());
+        } else if cmd == "set ssl cert" || cmd.starts_with("set ssl cert ") {
+            // The payload carries the certificate; without a `<<` marker there is no
+            // payload and the command refuses at once (as the oracle's parse does).
+            if let Some((cmd, end)) = Self::payload_marker(cmd) {
+                self.payload = Some(Payload {
+                    cmd,
+                    head: 0,
+                    body: String::new(),
+                    end,
+                    kind: PayloadKind::SetCert,
+                });
+            } else {
+                self.finish_err("'set ssl cert' expects a filename and a certificate as a payload");
+            }
         } else if Self::is_patref_command(cmd) {
             if cmd.starts_with("add map ") {
                 if let Some((cmd, end)) = Self::payload_marker(cmd) {
-                    self.payload = Some(Payload { cmd, head: 0, body: String::new(), end });
+                    self.payload = Some(Payload {
+                        cmd,
+                        head: 0,
+                        body: String::new(),
+                        end,
+                        kind: PayloadKind::Patref,
+                    });
                 } else {
                     self.run_patref(cmd, None);
                 }
@@ -3845,9 +3885,119 @@ impl CliApplet {
         out
     }
 
+    /// `new ssl cert <file>` (`cli_parse_new_cert`): create an empty certificate entry
+    /// in the registry. The path need not exist on disk; a name already known (a bind
+    /// loaded it, or an earlier `new` made it) is refused. Only the first word is used.
+    fn handle_ssl_cert_new(&mut self, target: &str) {
+        let Some(path) = target.split_whitespace().next() else {
+            self.finish_err("'new ssl cert' expects a filename");
+            return;
+        };
+        match alcyon_tls::config::new_cert_file(std::path::Path::new(path)) {
+            Ok(()) => self.finish_msg(&format!("New empty certificate store '{path}'!")),
+            Err(()) => self.finish_err(&format!("Certificate '{path}' already exists!")),
+        }
+    }
+
+    /// `del ssl cert <file>` (`cli_parse_del_cert`): remove an entry no bind uses and
+    /// with no `set` transaction in flight. The in-use decision is `binds > 0` in
+    /// `alcyon_tls::config::del_cert_file`. Only the first word is used.
+    fn handle_ssl_cert_del(&mut self, target: &str) {
+        let Some(path) = target.split_whitespace().next() else {
+            self.finish_err("'del ssl cert' expects a certificate name");
+            return;
+        };
+        match alcyon_tls::config::del_cert_file(std::path::Path::new(path)) {
+            alcyon_tls::config::DelCert::Deleted => {
+                self.finish_msg(&format!("Certificate '{path}' deleted!"));
+            }
+            alcyon_tls::config::DelCert::NotFound => {
+                self.finish_err(&format!(
+                    "Can't remove the certificate: certificate '{path}' doesn't exist!"
+                ));
+            }
+            alcyon_tls::config::DelCert::InUse => {
+                self.finish_err(&format!(
+                    "Can't remove the certificate: certificate '{path}' in use, can't be deleted!"
+                ));
+            }
+            alcyon_tls::config::DelCert::OngoingTransaction => {
+                self.finish_err(&format!(
+                    "Can't remove the certificate: ongoing transaction for the certificate '{path}'"
+                ));
+            }
+        }
+    }
+
+    /// `commit ssl cert <file>` (`cli_parse_commit_cert`): install the pending `set`
+    /// payload. `Committing <file>` takes one `.` per bind, so an unused entry gets
+    /// none. Only the first word is used.
+    fn handle_ssl_cert_commit(&mut self, target: &str) {
+        let Some(path) = target.split_whitespace().next() else {
+            self.finish_err("'commit ssl cert' expects a filename");
+            return;
+        };
+        match alcyon_tls::config::commit_cert_file(std::path::Path::new(path)) {
+            alcyon_tls::config::CommitCert::Committed { dots } => {
+                let mut msg = format!("Committing {path}");
+                for _ in 0..dots {
+                    msg.push('.');
+                }
+                msg.push_str("\nSuccess!");
+                self.finish_msg(&msg);
+            }
+            alcyon_tls::config::CommitCert::NoTransaction => {
+                self.finish_err(&format!("No ongoing transaction! !\nCan't commit {path}!"));
+            }
+        }
+    }
+
+    /// `abort ssl cert <file>` (`cli_parse_abort_cert`): drop the pending `set`
+    /// payload, zeroing its key. Only the first word is used.
+    fn handle_ssl_cert_abort(&mut self, target: &str) {
+        let Some(path) = target.split_whitespace().next() else {
+            self.finish_err("'abort ssl cert' expects a filename");
+            return;
+        };
+        if alcyon_tls::config::abort_cert_file(std::path::Path::new(path)) {
+            self.finish_msg(&format!("Transaction aborted for certificate '{path}'!"));
+        } else {
+            self.finish_err("No ongoing transaction!");
+        }
+    }
+
+    /// `set ssl cert <file> <<[pattern]` (`cli_parse_set_cert`): hold the payload as
+    /// the file's pending transaction. The marker was already cut off by
+    /// `payload_marker`, so the filename is the third word.
+    fn handle_set_ssl_cert(&mut self, cmd: &str, payload: &str) {
+        let words = cli_words(cmd);
+        let Some(path) = words.get(3) else {
+            self.finish_err("'set ssl cert' expects a filename and a certificate as a payload");
+            return;
+        };
+        match alcyon_tls::config::set_cert_file(std::path::Path::new(path), payload) {
+            alcyon_tls::config::SetCert::Created => {
+                self.finish_msg(&format!("Transaction created for certificate {path}!"));
+            }
+            alcyon_tls::config::SetCert::Updated => {
+                self.finish_msg(&format!("Transaction updated for certificate {path}!"));
+            }
+            alcyon_tls::config::SetCert::NotReferenced => {
+                self.finish_err(&format!(
+                    "Can't replace a certificate which is not referenced by the configuration!\nCan't update {path}!"
+                ));
+            }
+            alcyon_tls::config::SetCert::LoadError(e) => {
+                self.finish_err(&format!(
+                    "unable to load certificate from file '{path}': {e}.\nCan't load the payload\nCan't update {path}!"
+                ));
+            }
+        }
+    }
+
     fn handle_show_ssl_cert(&mut self, target: &str) {
         if target.is_empty() {
-            // The list: a `# filename` header, then one line per loaded file, sorted by path.
+            // The list: a `# filename` header, then one line per entry, sorted by path.
             let names = alcyon_tls::config::cert_file_names();
             let mut out = String::from("# filename\n");
             for name in &names {
@@ -3859,39 +4009,58 @@ impl CliApplet {
         }
         // The details of one certificate file, matched against the name used in the config.
         let path = std::path::Path::new(target);
-        let Some(certs) = alcyon_tls::config::cert_file_certs(path) else {
+        let Some((status, certs, chain_path)) = alcyon_tls::config::cert_file_entry(path) else {
             self.finish_err("Can't display the certificate: Not found or the certificate is a bundle!");
             return;
         };
         let display = path.display().to_string();
         let mut out = String::new();
         out.push_str(&format!("Filename: {}\n", display));
-        out.push_str(&format!("Crt filename: {}\n", display));
-        out.push_str(&format!("Key filename: {}\n", display));
-        out.push_str(&format!("OCSP filename: {}\n", format!("{}.ocsp", display)));
-        out.push_str(&format!("SCTL filename: {}\n", format!("{}.sctl", display)));
+        if status == alcyon_tls::config::CertStatus::Used {
+            out.push_str(&format!("Crt filename: {}\n", display));
+            out.push_str(&format!("Key filename: {}\n", display));
+            out.push_str(&format!("OCSP filename: {}\n", format!("{}.ocsp", display)));
+            out.push_str(&format!("SCTL filename: {}\n", format!("{}.sctl", display)));
+        }
         out.push_str("Option: ocsp-update off\n");
         out.push_str("Option: jwt off\n");
-        // The certificate is loaded and bound to a listener, and no transaction or `jwt`
-        // option is in effect: it is `Used` (see `show_cert_detail` in the HAProxy source).
-        out.push_str("Status: Used\n");
-        // `Chain Filename:` is printed before `Serial:`, only when an external issuer file
-        // (`issuers-chain-path`) supplied the chain.
-        if let Some(chain_path) = alcyon_tls::config::cert_file_chain_path(path) {
-            out.push_str(&format!("Chain Filename: {}\n", chain_path.display()));
-        }
-        for (idx, cert) in certs.iter().enumerate() {
-            if idx == 0 {
-                // The leaf certificate: the full detail, in HAProxy's order.
-                out.push_str(&Self::cert_detail_lines(cert.as_ref()));
-            } else if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
-                // Chain: one `Chain Subject`/`Chain Issuer` pair per certificate after the leaf.
-                out.push_str(&format!("Chain Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
-                out.push_str(&format!("Chain Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+        match status {
+            alcyon_tls::config::CertStatus::Empty => {
+                // `new` made it and no `commit` filled it: no certificate detail at all.
+                out.push_str("Status: Empty\n");
+            }
+            alcyon_tls::config::CertStatus::Unused => {
+                out.push_str("Status: Unused\n");
+                Self::push_cert_details(&mut out, &certs);
+            }
+            alcyon_tls::config::CertStatus::Used => {
+                // The certificate is loaded and bound to a listener, and no transaction
+                // or `jwt` option is in effect: it is `Used` (see `show_cert_detail`
+                // in the HAProxy source).
+                out.push_str("Status: Used\n");
+                // `Chain Filename:` is printed before `Serial:`, only when an external
+                // issuer file (`issuers-chain-path`) supplied the chain.
+                if let Some(chain_path) = &chain_path {
+                    out.push_str(&format!("Chain Filename: {}\n", chain_path.display()));
+                }
+                Self::push_cert_details(&mut out, &certs);
             }
         }
         out.push_str("OCSP Response Key: ");
         self.finish_raw(&out.trim_end_matches('\n'));
+    }
+
+    /// The certificate detail lines of one entry: the leaf's full detail, then one
+    /// `Chain Subject`/`Chain Issuer` pair per certificate after it.
+    fn push_cert_details(out: &mut String, certs: &[rustls24::pki_types::CertificateDer<'static>]) {
+        for (idx, cert) in certs.iter().enumerate() {
+            if idx == 0 {
+                out.push_str(&Self::cert_detail_lines(cert.as_ref()));
+            } else if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
+                out.push_str(&format!("Chain Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                out.push_str(&format!("Chain Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+            }
+        }
     }
 
     /// `show ssl ca-file` lists the CA files a `bind` or `server` loaded (`# filename` plus one
