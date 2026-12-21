@@ -863,6 +863,32 @@ frontend fe
 
     let rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").expect("max-rst-at-once parses");
     assert_eq!(rst.global.as_ref().unwrap().h2_max_rst_at_once, Some(20));
+
+    // `tune.h2.fe.max-frames-at-once` (3.6) parses and is stored. The `be.` variants of it
+    // and of `glitches-threshold` are refused, as `tune.h2.be.max-concurrent-streams` is:
+    // Alcyon opens no HTTP/2 connection to a server, so there is nothing for them to limit.
+    let fe = parse_config("global\n\ttune.h2.fe.max-frames-at-once 10\n").expect("fe max-frames-at-once parses");
+    assert_eq!(fe.global.as_ref().unwrap().h2_fe_max_frames_at_once, Some(10));
+    for be in ["tune.h2.be.glitches-threshold 100", "tune.h2.be.max-frames-at-once 20"] {
+        let err = parse_config(&format!("global\n\t{be}\n")).unwrap_err();
+        assert!(err.message.contains("is not supported") && err.message.contains("HTTP/1.1"), "{be:?}: {err:?}");
+    }
+
+    for bad in [
+        "global\n\ttune.h2.fe.glitches-threshold 5 6\n",
+        "global\n\ttune.h2.fe.glitches-threshold -1\n",
+        "global\n\ttune.h2.fe.glitches-threshold abc\n",
+        "global\n\ttune.h2.fe.glitches-threshold 4294967296\n",
+        "global\n\ttune.h2.fe.max-frames-at-once 4294967296\n",
+        "global\n\ttune.h2.fe.max-frames-at-once 5x\n",
+        "global\n\ttune.h2.fe.max-frames-at-once -1\n",
+    ] {
+        let err = parse_config(bad).unwrap_err();
+        assert!(
+            err.message.contains("expects a positive numeric value.") || err.message.contains("cannot handle unexpected argument"),
+            "{bad:?}: {err:?}"
+        );
+    }
 }
 
 #[test]

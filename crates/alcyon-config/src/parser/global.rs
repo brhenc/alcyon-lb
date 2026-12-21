@@ -1438,25 +1438,37 @@ pub(crate) fn parse_global_directive(
             global.h2_max_total_streams = Some(v as usize);
             Ok(())
         }
+        // HAProxy accepts them; Alcyon opens no HTTP/2 connection to a server, so, as for
+        // `tune.h2.be.max-concurrent-streams`, there is nothing for them to limit (rule 5).
+        "tune.h2.be.glitches-threshold" | "tune.h2.be.max-frames-at-once" => Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'{}' is not supported: Alcyon speaks only HTTP/1.1 to servers, so there is no HTTP/2 connection to a server for it to apply to.", kw.text),
+        )),
+        // `h2_parse_glitches_threshold` (mux_h2.c): one argument, `str2irc` (a signed
+        // integer, fully consumed, in `i32` range), non-negative; a second argument is
+        // refused.
         "tune.h2.fe.glitches-threshold" => {
-            if tokens.len() < 2 {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    "'tune.h2.fe.glitches-threshold' expects an integer argument.",
-                ));
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
             }
-            let val = tokens[1].text.parse::<usize>().map_err(|_| {
-                ConfigError::new(
-                    tokens[1].line,
-                    tokens[1].col,
-                    format!(
-                        "'tune.h2.fe.glitches-threshold' expects an integer argument, got '{}'",
-                        tokens[1].text
-                    ),
-                )
-            })?;
-            global.h2_glitches_threshold = Some(val);
+            let val = tokens
+                .get(1)
+                .and_then(|t| t.text.parse::<i32>().ok())
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{}' expects a positive numeric value.", kw.text)))?;
+            global.h2_glitches_threshold = Some(val as usize);
+            Ok(())
+        }
+        // `h2_parse_max_frames_at_once` (mux_h2.c): one argument, `str2uirc` (digits only,
+        // at most `u32::MAX`), a second argument refused.
+        "tune.h2.fe.max-frames-at-once" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            let v = tokens.get(1).and_then(|t| parse_h2_uint(&t.text, u32::MAX as u64))
+                .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{}' expects a positive numeric value.", kw.text)))?;
+            global.h2_fe_max_frames_at_once = Some(v as u32);
             Ok(())
         }
         // `h2_parse_log_errors` (mux_h2.c): one of 'none', 'connection', or 'stream' (the

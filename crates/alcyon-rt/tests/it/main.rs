@@ -301,6 +301,7 @@ mod timeout_client_hs;
 mod h2_buffering;
 mod h2_early_response_rst;
 mod h2_fe_max_rst_at_once;
+mod h2_tune_36;
 mod fs_bs_aborted;
 mod fs_debug_str;
 mod h2_extended_connect;
