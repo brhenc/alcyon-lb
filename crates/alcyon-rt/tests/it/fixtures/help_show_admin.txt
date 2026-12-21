@@ -11,7 +11,7 @@ The following commands are valid at this level:
   show dev                                : show debug info for developers
   show env [var]                          : dump environment variables known to the process
   show errors [<px>] [request|response]   : report last request and/or response errors for each proxy
-  show events [-0hnrsw]* [<sink>]         : show event sink state
+  show events [-0hnrswu]* [<sink>]        : show event sink state
   show fd [-!plcfbs]* [num]               : dump list of file descriptors in use or a specific one
   show filter classes [global|request|response] : display all filter classes
   show filter instance <px> <class[/id]> : display a filter instance of a proxy

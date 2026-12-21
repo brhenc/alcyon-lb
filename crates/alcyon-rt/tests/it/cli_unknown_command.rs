@@ -23,10 +23,10 @@ const CASES: &[(&str, &str)] = &[
 "#),
     ("bogus", r#"Unknown command: 'bogus', but maybe one of the following ones is a better match:
   echo <text>                             : print text to the output
-  show libs                               : show loaded object files and libraries
+  kill <target>                           : kill matching CLI jobs
   show sess [help|<id>|all] [opts...]     : report the list of current streams or dump this exact stream
   user                                    : lower the level of the current CLI session to user
-  wait {-h|<delay_ms>} cond [args...]     : wait the specified delay or condition (-h to see list)
+  wait {-h|[-u] <delay_ms>} cond [args...] : wait the specified delay or condition (-h to see list)
   help [<command>]                        : list matching or all commands
   prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt
   quit                                    : disconnect
@@ -71,10 +71,10 @@ const CASES: &[(&str, &str)] = &[
 
 "#),
     ("hel", r#"Unknown command: 'hel', but maybe one of the following ones is a better match:
-  add acl [@<ver>] <acl> <pattern>        : add an acl entry
   del acl <acl> [<key>|#<ref>]            : delete acl entries matching <key>
   del map <map> [<key>|#<ref>]            : delete map entries matching <key>
   echo <text>                             : print text to the output
+  kill <target>                           : kill matching CLI jobs
   user                                    : lower the level of the current CLI session to user
   help [<command>]                        : list matching or all commands
   prompt [help | n | i | p | timed ]*     : toggle interactive mode with prompt
