@@ -800,7 +800,10 @@ pub fn tcp_req_content(rules: &[alcyon_config::Located<alcyon_config::TcpReqCont
                 | TcpReqContentAction::SetTos { expr }
                 | TcpReqContentAction::SetMark { expr }
                 | TcpReqContentAction::SetBcTos { expr }
-                | TcpReqContentAction::SetBcMark { expr } => (Some(expr.as_str()), None),
+                | TcpReqContentAction::SetBcMark { expr }
+                | TcpReqContentAction::SetPriorityClass { expr }
+                | TcpReqContentAction::SetPriorityOffset { expr }
+                | TcpReqContentAction::SetRetries { value: alcyon_config::RetriesValue::Expr(expr) } => (Some(expr.as_str()), None),
                 TcpReqContentAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
                 _ => (None, None),
             };

@@ -118,6 +118,11 @@ pub(crate) fn parse_defaults_directive(
         "errorfile" | "errorfiles" | "http-error" | "errorloc" | "errorloc302" | "errorloc303" => {
             parse_proxy_error_page(&mut defaults.error_files, &mut defaults.error_replies, tokens, kw)
         }
+        // `stream_parse_set_retries`: a retry budget belongs to a backend (named
+        // defaults; the anonymous one refuses every `tcp-request content` below).
+        "tcp-request" if defaults.name.is_some() && tokens.get(1).is_some_and(|t| t.text == "content") && tokens.get(2).is_some_and(|t| t.text == "set-retries") => {
+            Err(ConfigError::new(kw.line, kw.col, "'tcp-request' is not allowed in 'defaults' sections"))
+        }
         "tcp-request" => {
             if tokens.len() < 2 {
                 return Err(ConfigError::new(

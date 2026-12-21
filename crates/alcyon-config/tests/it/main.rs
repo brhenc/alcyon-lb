@@ -92,6 +92,7 @@ mod resolvers_config;
 mod ring_sections;
 mod sc_set_gpt0_default;
 mod sc_value_missing;
+mod tcp_req_sched;
 mod server_cc_tcp_ut;
 mod server_keywords;
 mod source_config;
