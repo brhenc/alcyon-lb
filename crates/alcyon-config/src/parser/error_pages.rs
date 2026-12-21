@@ -387,20 +387,11 @@ pub(crate) fn parse_error_body_args(
             // `tarpit` only (`parse_http_deny`); the reply parser itself
             // does not know it, so for `return` and `http-error` it falls
             // through to the unknown-keyword arm below.
-            "deny_status" if i + 1 < limit && i == start
-                && owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit")) => {
-                let code = parse_u16(&tokens[i + 1], "deny_status")?;
-                if !(200..=599).contains(&code) {
-                    return Err(ConfigError::new(
-                        tokens[i + 1].line,
-                        tokens[i + 1].col,
-                        format!("Unexpected status code '{code}'"),
-                    ));
-                }
-                status = code;
-                i += 2;
-            }
-            "status" if i + 1 < limit => {
+            // `deny_status` (first word of a deny/tarpit only) and `status` share one check.
+            word @ ("deny_status" | "status") if i + 1 < limit
+                && (word == "status"
+                    || (i == start
+                        && owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit")))) => {
                 let code = parse_u16(&tokens[i + 1], "deny_status")?;
                 if !(200..=599).contains(&code) {
                     return Err(ConfigError::new(

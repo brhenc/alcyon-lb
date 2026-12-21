@@ -278,8 +278,11 @@ fn parse_agent_directive(
         "no" => {
             if tokens.get(1).is_some_and(|t| t.text == "option") {
                 parse_agent_option(agent, true, tokens, first, err)?;
+            } else if let Some(word) = tokens.get(1) {
+                // `cfg_parse_spoe_agent` names the word after `no`, not `no` itself.
+                return Err(err(word, format!("unknown keyword '{}' in spoe-agent section.", word.text)));
             } else {
-                return Err(err(first, format!("unknown keyword '{}' in spoe-agent section.", first.text)));
+                return Err(err(first, "negation/default currently supported only for options, log, busy-polling, set-dumpable, strict-limits, insecure-fork-wanted and numa-cpu-mapping.".to_string()));
             }
         }
         other => {

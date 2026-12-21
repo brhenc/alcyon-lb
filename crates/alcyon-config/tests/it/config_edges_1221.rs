@@ -157,3 +157,66 @@ fn malformed_ocsp_bandwidth_and_spoe_group_rules_are_refused() {
     let msg = refused("  http-request send-spoe-group eng\n");
     assert!(msg.contains("expects 2 arguments: <engine-id> <group-id>"), "{msg}");
 }
+
+/// A `listen` section takes a bwlim filter as a frontend does (3.6-dev1 accepts it).
+#[test]
+fn a_listen_section_takes_a_bwlim_filter() {
+    let cfg = parse_str(&format!(
+        "{HEAD}listen l\n  bind 127.0.0.1:18342\n  filter bwlim-in lim default-limit 1k default-period 1s\n  server s 127.0.0.1:1\n"
+    ))
+    .expect("listen with bwlim filter");
+    let f = &cfg.listens[0].bwlim_filters;
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].name, "lim");
+    assert_eq!(f[0].direction, alcyon_config::BwlimDirection::In);
+    assert_eq!(f[0].default_limit, 1024);
+    assert_eq!(f[0].default_period_ms, 1000);
+}
+
+/// `http-response send-spoe-group` with one argument: 3.6-dev1 says "expects 2 arguments:
+/// <engine-id> <group-id>"; a word after `do-ocsp-request`'s options that is not `if` or
+/// `unless` is refused ("expects either 'if' or 'unless' ... but found 'foo'").
+#[test]
+fn a_response_send_spoe_group_with_one_argument_and_a_stray_ocsp_word_are_refused() {
+    let msg = refused("  http-response send-spoe-group eng\n");
+    assert!(msg.contains("expects 2 arguments: <engine-id> <group-id>"), "{msg}");
+    let msg = refused("  http-request do-ocsp-request status-var txn.s foo\n");
+    assert!(msg.contains("'foo'"), "{msg}");
+}
+
+fn spoe_agent(line: &str) -> Result<Config, ConfigError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "alcyon-edges-spoe-{}-{}.conf",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(
+        &path,
+        format!("[a]\nspoe-agent ag\n  messages m\n{line}  use-backend spb\nspoe-message m\n  args x=src\n  event on-frontend-http-request\n"),
+    )
+    .expect("write spoe file");
+    let cfg = parse_str(&format!(
+        "{HEAD}frontend fe\n  bind 127.0.0.1:18342\n  filter spoe engine a config {}\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:1\nbackend spb\n  mode spop\n  server a 127.0.0.1:2\n",
+        path.display()
+    ));
+    let _ = std::fs::remove_file(&path);
+    cfg
+}
+
+/// `timeout processing 10ms` is 10 ms; `no foo` in a spoe-agent section is refused naming
+/// `foo` ("unknown keyword 'foo' in spoe-agent section."), and a bare `no` with
+/// `HAProxy`'s "negation/default currently supported only for options, ..." alert
+/// (3.6-dev1, both).
+#[test]
+fn spoe_agent_timeout_in_ms_and_negated_unknown_words() {
+    let cfg = spoe_agent("  timeout processing 10ms\n").expect("timeout processing 10ms");
+    let f = &cfg.frontends[0].spoe_filters[0];
+    assert_eq!(f.agent.processing_timeout, Some(std::time::Duration::from_millis(10)));
+    let msg = spoe_agent("  no foo\n").expect_err("no foo").message;
+    assert!(msg.contains("unknown keyword 'foo' in spoe-agent section."), "{msg}");
+    let msg = spoe_agent("  no\n").expect_err("no").message;
+    assert!(msg.contains("negation/default currently supported only for options"), "{msg}");
+}
