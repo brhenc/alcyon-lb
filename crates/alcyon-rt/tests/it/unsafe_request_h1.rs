@@ -350,12 +350,14 @@ fn n6() {
 
 #[test]
 fn n7() {
+    // Since 3.5-dev12 only `HTTP/1.0` and `HTTP/1.1` are valid request
+    // versions by default; `HTTP/2.0` is a 400 without the option.
     check(&Case {
         name: "N7",
         req: b"GET / HTTP/2.0\r\nhost: x\r\n\r\n",
-        status: 200,
-        server_head: Some(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n"),
-        conn_close: Some(false),
+        status: 400,
+        server_head: None,
+        conn_close: None,
         with_option: false,
     });
 }

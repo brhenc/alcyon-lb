@@ -107,6 +107,7 @@ mod bind_all_first;
 mod listen_backlog;
 mod log_abort_during_connect;
 mod log_lens;
+mod h1_request_version;
 mod h1_version_12_hv;
 mod log_response_origin;
 mod log_text_quoting;
