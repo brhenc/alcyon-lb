@@ -1741,6 +1741,229 @@ pub fn content_length_early(buf: &[u8], mut at: usize) -> ClEarly {
     ClEarly::Fine
 }
 
+/// The first byte `HAProxy` refuses in a message head, and the H1 state it
+/// refuses it in (`MSG_*` names and numbers from `h1.h`), for `show errors`.
+/// Cold and capture-only: the scanners above decide acceptance, this one
+/// re-reads a head already refused to say where, and never feeds back into
+/// the parse. `None` when no refused byte is in `buf` yet (the head is not
+/// whole, or it was refused for a reason no byte carries, such as a head
+/// that does not fit): the caller falls back to the end of the buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidByte {
+    pub pos: usize,
+    pub state_name: &'static str,
+    pub state_num: u8,
+}
+
+const fn inv(pos: usize, state_name: &'static str, state_num: u8) -> InvalidByte {
+    InvalidByte { pos, state_name, state_num }
+}
+
+/// [`first_invalid_byte`], for a request head: the request line as
+/// [`scan_request_line`] reads it, then the header lines as
+/// [`header_lines_invalid`] reads them.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn first_invalid_byte(buf: &[u8], accept_unsafe: bool) -> Option<InvalidByte> {
+    let len = buf.len();
+    let spht = |b: u8| b == b' ' || b == b'\t';
+    let mut i = buf.iter().position(|&b| !is_tchar(b)).unwrap_or(len);
+    if i == len {
+        return None;
+    }
+    if i == 0 || !spht(buf[i]) {
+        return Some(inv(i, "MSG_RQMETH", 2));
+    }
+    i += 1;
+    while i < len && spht(buf[i]) {
+        i += 1;
+    }
+    let start = i;
+    while i < len {
+        match buf[i] {
+            b'#' if !accept_unsafe => return Some(inv(i, "MSG_RQURI", 4)),
+            b'#' => {}
+            0x80.. if accept_unsafe => {}
+            0x21..=0x7e => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    if i == len {
+        return None;
+    }
+    if i == start || !spht(buf[i]) {
+        return Some(inv(i, "MSG_RQURI", 4));
+    }
+    i += 1;
+    while i < len && spht(buf[i]) {
+        i += 1;
+    }
+    let start = i;
+    while i < len && matches!(buf[i], b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'/') {
+        i += 1;
+    }
+    if i == len {
+        return None;
+    }
+    let eol_len = match buf[i] {
+        b'\n' => 1,
+        b'\r' if i + 1 == len => return None,
+        b'\r' if buf[i + 1] == b'\n' => 2,
+        _ => return Some(inv(i, "MSG_RQVER", 6)),
+    };
+    let v = &buf[start..i];
+    if !matches!(v, [b'H', b'T', b'T', b'P', b'/', a, b'.', b] if a.is_ascii_digit() && b.is_ascii_digit()) && (!accept_unsafe || v.is_empty()) {
+        return Some(inv(i, "MSG_RQVER", 6));
+    }
+    first_invalid_header_byte(buf, i + eol_len, accept_unsafe)
+}
+
+/// [`first_invalid_byte`], for a response head: the status line, then the
+/// header lines as [`header_lines_invalid`] reads them.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn first_invalid_byte_response(buf: &[u8], accept_unsafe: bool) -> Option<InvalidByte> {
+    let len = buf.len();
+    let spht = |b: u8| b == b' ' || b == b'\t';
+    let mut i = 0;
+    // Leading blank lines (`H1_MSG_RPBEFORE` / `RPBEFORE_CR`).
+    while i < len {
+        match buf[i] {
+            b'\n' => i += 1,
+            b'\r' => {
+                if i + 1 >= len {
+                    return None;
+                }
+                if buf[i + 1] != b'\n' {
+                    return Some(inv(i, "MSG_RPBEFORE_CR", 9));
+                }
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    if i == len {
+        return None;
+    }
+    // The version (`H1_MSG_RPVER`).
+    let start = i;
+    while i < len && matches!(buf[i], b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'/') {
+        i += 1;
+    }
+    if i == len {
+        return None;
+    }
+    if !spht(buf[i]) {
+        return Some(inv(i, "MSG_RPVER", 10));
+    }
+    let v = &buf[start..i];
+    if !matches!(v, [b'H', b'T', b'T', b'P', b'/', a, b'.', b] if a.is_ascii_digit() && b.is_ascii_digit()) && !accept_unsafe {
+        return Some(inv(i, "MSG_RPVER", 10));
+    }
+    while i < len && spht(buf[i]) {
+        i += 1;
+    }
+    if i == len {
+        return None;
+    }
+    if !buf[i].is_ascii_digit() {
+        return Some(inv(i, "MSG_RPVER_SP", 11));
+    }
+    // The code (`H1_MSG_RPCODE`): three digits.
+    let mut digits = 0;
+    while i < len && buf[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+        if digits == 3 {
+            break;
+        }
+    }
+    if i == len {
+        return None;
+    }
+    if digits < 3 {
+        return Some(inv(i, "MSG_RPCODE", 12));
+    }
+    // A fourth digit, or anything but a blank after the code.
+    if buf[i].is_ascii_digit() {
+        return Some(inv(i, "MSG_RPCODE_SP", 13));
+    }
+    if !spht(buf[i]) {
+        return Some(inv(i, "MSG_RPCODE_SP", 13));
+    }
+    while i < len && spht(buf[i]) {
+        i += 1;
+    }
+    // The reason (`H1_MSG_RPREASON`), to its line's end.
+    while i < len {
+        match buf[i] {
+            b'\n' => return first_invalid_header_byte(buf, i + 1, accept_unsafe),
+            b'\r' => {
+                if i + 1 >= len {
+                    return None;
+                }
+                if buf[i + 1] != b'\n' {
+                    return Some(inv(i, "MSG_RPLINE_END", 15));
+                }
+                return first_invalid_header_byte(buf, i + 2, accept_unsafe);
+            }
+            b'\t' | 0x20..=0x7e | 0x80.. => i += 1,
+            _ => return Some(inv(i, "MSG_RPREASON", 14)),
+        }
+    }
+    None
+}
+
+/// The first refused byte in the header lines from `at` in `buf`, mirroring
+/// [`header_lines_invalid`]'s refusals with their H1 states. `None` when no
+/// refused byte is in yet, or at the end of the head.
+#[cold]
+#[inline(never)]
+fn first_invalid_header_byte(buf: &[u8], mut at: usize, accept_unsafe: bool) -> Option<InvalidByte> {
+    let len = buf.len();
+    let mut first = true;
+    let cr_ok = |i: usize| i + 1 >= len || buf[i + 1] == b'\n';
+    while at < len {
+        match buf[at] {
+            // The blank line: the end of the head.
+            b'\r' if !cr_ok(at) => return Some(inv(at, if first { "MSG_HDR_L1_LF" } else { "MSG_HDR_L2_LF" }, if first { 20 } else { 23 })),
+            b'\r' | b'\n' => return None,
+            b' ' | b'\t' if first => {
+                if !accept_unsafe {
+                    return Some(inv(at, "MSG_HDR_FIRST", 16));
+                }
+            }
+            b' ' | b'\t' => {}
+            _ => {
+                let name = buf[at..].iter().position(|&b| !is_tchar(b)).map_or(len, |p| at + p);
+                if name == len {
+                    return None;
+                }
+                if (name == at || buf[name] != b':') && !accept_unsafe {
+                    return Some(inv(name, "MSG_HDR_NAME", 17));
+                }
+                at = name;
+            }
+        }
+        // The value (or what follows a name with unsafe bytes), to its line's end.
+        let Some(p) = buf[at..].iter().position(|&b| b == b'\r' || b == b'\n' || (b == 0 && !accept_unsafe)) else {
+            return None;
+        };
+        at += p;
+        match buf[at] {
+            0 => return Some(inv(at, "MSG_HDR_VAL", 22)),
+            b'\r' if !cr_ok(at) => return Some(inv(at, if first { "MSG_HDR_L1_LF" } else { "MSG_HDR_L2_LF" }, if first { 20 } else { 23 })),
+            b'\r' => at += 2,
+            _ => at += 1,
+        }
+        first = false;
+    }
+    None
+}
+
 #[cfg(test)]
 fn parse_request_line_borrowed(line: &str) -> io::Result<(&str, &str, &str)> {
     let mut parts = line.split_whitespace();
@@ -2236,6 +2459,78 @@ mod request_target_tests {
         assert!(matches!(scan_request_line(b"GET /\x80# HTTP/1.1\r\n", true), ReqLineScan::Complete(_)));
         assert!(header_lines_invalid(b"GET / HTTP/1.1\r\n\tX: y\r\n", 16, false));
         assert!(!header_lines_invalid(b"GET / HTTP/1.1\r\nX\0: y\0\r\n", 16, true));
+    }
+
+    /// Where `show errors` points at a refused request head (measured on
+    /// the oracle): the byte and the H1 state, nothing more.
+    #[test]
+    fn first_invalid_byte_reports_the_refused_byte() {
+        use super::{first_invalid_byte, first_invalid_byte_response, inv, InvalidByte};
+        let cases: [(&[u8], Option<InvalidByte>); 8] = [
+            (b"GET /a b HTTP/1.1\r\nHost: x\r\n\r\n", Some(inv(7, "MSG_RQVER", 6))),
+            (b"GET / HTTP/1.1\r\nHost: x\r\nBad Header\r\n\r\n", Some(inv(28, "MSG_HDR_NAME", 17))),
+            (b"\x01GET / HTTP/1.1\r\n\r\n", Some(inv(0, "MSG_RQMETH", 2))),
+            (b"GET # HTTP/1.1\r\n\r\n", Some(inv(4, "MSG_RQURI", 4))),
+            (b"GET / HTTP/1.1\r\nHost: a\0b\r\n\r\n", Some(inv(23, "MSG_HDR_VAL", 22))),
+            (b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", None),
+            (b"GET / HT", None),
+            (b"GET / HTTP/1.1\r\nHost: x", None),
+        ];
+        for (buf, want) in cases {
+            assert_eq!(first_invalid_byte(buf, false), want, "{buf:?}");
+        }
+        assert_eq!(first_invalid_byte(b"GET # HTTP/1.1\r\n\r\n", true), None);
+        let rcases: [(&[u8], Option<InvalidByte>); 5] = [
+            (b"HTTP/1.1 200 OK\r\nBad Header\r\n\r\n", Some(inv(20, "MSG_HDR_NAME", 17))),
+            (b"HTTP/1.1 20 OK\r\n\r\n", Some(inv(11, "MSG_RPCODE", 12))),
+            (b"HTTP/1.1 2000 OK\r\n\r\n", Some(inv(12, "MSG_RPCODE_SP", 13))),
+            (b"HTTP/1.1 200 OK\r\nHost: x\r\n\r\n", None),
+            (b"HTTP/1.1 200 OK\r\n\r\n", None),
+        ];
+        for (buf, want) in rcases {
+            assert_eq!(first_invalid_byte_response(buf, false), want, "{buf:?}");
+        }
+    }
+
+    /// Hostile bytes never panic the `show errors` scanners, and a refused
+    /// byte they report is inside the buffer: every prefix of a few heads,
+    /// and every head with each byte replaced by each of a set of hostile
+    /// values, under both `accept-unsafe` settings.
+    #[test]
+    fn first_invalid_byte_survives_hostile_heads() {
+        use super::{first_invalid_byte, first_invalid_byte_response};
+        let heads: [&[u8]; 4] = [
+            b"GET /a?b=c HTTP/1.1\r\nHost: x\r\n X: folded\r\nY:\r\n\r\n",
+            b"\r\n\nHTTP/1.1 404 Not Found\r\nA: b\r\n\tc\r\n\r\n",
+            b"M / X\n\n",
+            b"HTTP/1.0 200\n\n",
+        ];
+        let hostile = [0u8, b'\r', b'\n', b' ', b'\t', b'#', b':', 0x7f, 0x80, 0xff];
+        let check = |buf: &[u8]| {
+            for unsafe_ok in [false, true] {
+                for got in [first_invalid_byte(buf, unsafe_ok), first_invalid_byte_response(buf, unsafe_ok)] {
+                    if let Some(inv) = got {
+                        assert!(inv.pos < buf.len(), "{buf:?}: pos {} past the end", inv.pos);
+                    }
+                }
+            }
+        };
+        for head in heads {
+            for end in 0..=head.len() {
+                check(&head[..end]);
+            }
+            let mut buf = head.to_vec();
+            for i in 0..buf.len() {
+                let keep = buf[i];
+                for &b in &hostile {
+                    buf[i] = b;
+                    for end in [i + 1, i + 2, buf.len()] {
+                        check(&buf[..end.min(buf.len())]);
+                    }
+                }
+                buf[i] = keep;
+            }
+        }
     }
 
     /// No prefix of a valid head, repeated equal `Content-Length` lines included, is settled

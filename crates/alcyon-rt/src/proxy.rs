@@ -4547,7 +4547,35 @@ impl TcpSession {
     /// has the error pages -- and the connection closes; nothing more is read from it.
     pub(crate) fn fail_request(&mut self, status: u16) {
         let is_h2_child = matches!(self.h2_role.as_deref(), Some(H2Role::Child(_)));
+        // The last invalid request of the frontend, for `show errors` (C0233):
+        // stash the buffer before it goes, for the engine's `advance_entry`
+        // pass to store on the proxy. HTTP/1 only, never an HTTP/2 child.
+        if !is_h2_child && self.facts.mode == Mode::Http && !self.is_h2() {
+            self.record_error_capture();
+        }
         self.core.fail_request(status, is_h2_child);
+    }
+
+    /// Stashes this request's buffer for `show errors` (C0233), with the
+    /// refused byte and H1 state when one carries the refusal. Error path
+    /// only: nothing is allocated or scanned on a good request.
+    #[cold]
+    #[inline(never)]
+    fn record_error_capture(&mut self) {
+        let buf = self.req.readable();
+        let (buf_err, state_name, state_num) =
+            match alcyon_proto::h1::first_invalid_byte(buf, self.facts.accept_unsafe_request) {
+                Some(inv) => (inv.pos, inv.state_name, inv.state_num),
+                None => (buf.len(), "MSG_LAST_LF", 25),
+            };
+        crate::errors::stash(crate::errors::RawCapture {
+            buf: Box::from(buf),
+            buf_size: self.facts.bufsize,
+            buf_err,
+            state_name,
+            state_num,
+            src: self.facts.fc_src,
+        });
     }
 
     /// The request buffer, or this stream waits for one (S6): `Ok(false)` while it waits, the

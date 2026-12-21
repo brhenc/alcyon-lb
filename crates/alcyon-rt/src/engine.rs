@@ -2050,6 +2050,10 @@ pub struct ProxyIdInfo {
     /// The transaction counters `show stat` prints (T165), made on first use and shared by
     /// every clone of this proxy. Here, in the box, because `Proxy` is held to its size.
     pub tc: Arc<std::sync::OnceLock<Arc<crate::statcnt::ProxyCounters>>>,
+    /// The last invalid request and response captured for `show errors`
+    /// (C0233), made on the first refusal and shared by every clone of this
+    /// proxy. Here, in the box, because `Proxy` is held to its size.
+    pub errors: Arc<std::sync::OnceLock<std::sync::Mutex<crate::errors::ErrorSlots>>>,
     /// `tune.alcyon.counters per-thread` (T582): the per-thread counter rows of every proxy,
     /// one table shared by all of them; `None` under `shared`.
     pub rows: Option<Arc<crate::statcnt::CounterTable>>,
@@ -13101,6 +13105,10 @@ fn advance_entry(entry: &mut SessionEntry, proxies: &crate::table::Table, now: T
         crate::proxy::set_socks4_port_ofst(stream_port_ofst(&entry.route, proxies));
     }
     entry.sess.advance(now);
+    // A request refused in the pass above stashed its capture in a
+    // thread-local: store it on the frontend now, with the route (C0233).
+    // One empty take when nothing was refused.
+    crate::errors::capture_request(proxies, entry.route.proxy_idx);
 }
 
 fn socks4_proxy_of(proxies: &crate::table::Table, be_idx: usize, s_idx: Option<usize>) -> Option<SocketAddr> {
@@ -17794,6 +17802,23 @@ impl EngineDispatcher<'_> {
                 if has_observe {
                     observe_http(&entry.route, proxies, crate::check::HanaStatus::HttpHdrRsp);
                 }
+                // An over-long head is an invalid response too: capture it
+                // before the buffer goes (C0233). No refused byte carries
+                // it, so the position falls back to the end of the buffer.
+                crate::errors::capture_response(
+                    proxies,
+                    entry.route.backend_idx,
+                    entry.route.proxy_idx,
+                    &entry.route,
+                    crate::errors::RawCapture {
+                        buf: Box::from(entry.sess.rep.readable()),
+                        buf_size: entry.sess.facts.bufsize,
+                        buf_err: entry.sess.rep.readable().len(),
+                        state_name: "MSG_LAST_LF",
+                        state_num: 25,
+                        src: entry.sess.facts.fc_src,
+                    },
+                );
                 entry.sess.rep.clear();
                 reply_error(entry, proxies, 502, step_emit);
             }
@@ -17846,6 +17871,28 @@ impl EngineDispatcher<'_> {
                     if has_observe {
                         observe_http(&entry.route, proxies, crate::check::HanaStatus::HttpHdrRsp);
                     }
+                    // Capture the refused head before it goes (C0233), with
+                    // the refused byte and H1 state when one carries it.
+                    let head = &entry.sess.rep.readable()[..total_hdr_len];
+                    let (buf_err, state_name, state_num) =
+                        match alcyon_proto::h1::first_invalid_byte_response(head, accept) {
+                            Some(inv) => (inv.pos, inv.state_name, inv.state_num),
+                            None => (head.len(), "MSG_LAST_LF", 25),
+                        };
+                    crate::errors::capture_response(
+                        proxies,
+                        be_idx,
+                        fe_idx,
+                        &entry.route,
+                        crate::errors::RawCapture {
+                            buf: Box::from(head),
+                            buf_size: entry.sess.facts.bufsize,
+                            buf_err,
+                            state_name,
+                            state_num,
+                            src: entry.sess.facts.fc_src,
+                        },
+                    );
                     entry.sess.rep.clear();
                     entry.sess.strm.log.term.get_or_insert(*b"PH");
                     entry.sess.strm.log.bytes_from_server = 0;

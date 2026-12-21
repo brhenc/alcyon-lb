@@ -145,6 +145,7 @@ mod server_state_log;
 mod stats_file;
 mod guid_prefix;
 mod cli_dump_stats_file;
+mod cli_show_errors;
 mod source_addr;
 mod check_reply_buffer_bound;
 mod check_spread;
