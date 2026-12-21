@@ -11575,6 +11575,9 @@ fn eval_tcp_req_conn_rules(
             alcyon_config::TcpReqConnAction::UnsetVar { var_name } => {
                 unset_var(&mut pending, &rc.var(var_name));
             }
+            alcyon_config::TcpReqConnAction::SetVarsFromMap { scope, file, type_ } => {
+                set_vars_from_map(&mut pending, scope, file, type_, alcyon_sample::vars::from_map_max());
+            }
         }
     }
     ConnEvalOutcome::Accept(client_addr, server_addr, fc_src, fc_dst, expect_proxy, expect_cip, pending)
@@ -24237,6 +24240,9 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpAfterResAction::SetMap { .. }
             | alcyon_config::HttpAfterResAction::DelMap { .. }
             | alcyon_config::HttpAfterResAction::DelAcl { .. } => Self::MapAction(rc),
+            alcyon_config::HttpAfterResAction::SetVarsFromMap { scope, file, type_ } => {
+                return ResRule::Op(ResOp::SetVarsFromMap(scope, file, type_));
+            }
             alcyon_config::HttpAfterResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpAfterResAction::DoLog => return ResRule::DoLog,
             alcyon_config::HttpAfterResAction::ScIncGpc0 { sc } => {

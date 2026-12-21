@@ -31,12 +31,8 @@ fn parse_tcp_req_connection_at(
             TcpVarAction::Set { var_name, expr } => TcpReqConnAction::SetVar { var_name, expr },
             TcpVarAction::SetFmt { var_name, fmt } => TcpReqConnAction::SetVarFmt { var_name, fmt },
             TcpVarAction::Unset { var_name } => TcpReqConnAction::UnsetVar { var_name },
-            TcpVarAction::SetVarsFromMap { .. } => {
-                return Err(ConfigError::new(
-                    act_tok.line,
-                    act_tok.col,
-                    "'tcp-request connection set-vars-from-map' is not supported",
-                ))
+            TcpVarAction::SetVarsFromMap { scope, file, type_ } => {
+                TcpReqConnAction::SetVarsFromMap { scope, file, type_ }
             }
         };
         return Ok(TcpReqConnRule { action, cond });
@@ -414,7 +410,7 @@ pub(crate) fn parse_tcp_var(tokens: &[Token]) -> Result<Option<(TcpVarAction, Op
     } else if let Some(var_name) = spec("unset-var(") {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
         Ok(Some((TcpVarAction::Unset { var_name }, cond)))
-    } else if let Some((scope, file, type_)) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act)? {
+    } else if let Some((scope, file, type_)) = super::set_vars_from_map::parse_set_vars_from_map(act)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
         Ok(Some((TcpVarAction::SetVarsFromMap { scope, file, type_ }, cond)))
     } else {

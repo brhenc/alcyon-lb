@@ -17,11 +17,7 @@ const TYPES: &[&str] = &["str", "int", "bool"];
 ///
 /// `type` is `str` when the third argument is absent. The file itself is not read here:
 /// the load-time check lives in `alcyon-rt` (`check_sample_refs`), where the map store is.
-pub(crate) fn parse_set_vars_from_map(
-    tokens: &[Token],
-    kw: &Token,
-) -> Result<Option<(String, String, String)>, ConfigError> {
-    let act = tokens.get(2).unwrap_or(kw);
+pub(crate) fn parse_set_vars_from_map(act: &Token) -> Result<Option<(String, String, String)>, ConfigError> {
     let text = act.text.as_str();
     let Some(inner) = text.strip_prefix("set-vars-from-map(") else {
         return Ok(None);

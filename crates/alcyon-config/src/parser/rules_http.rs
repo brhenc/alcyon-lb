@@ -1109,7 +1109,7 @@ fn parse_http_req_rule_at(
         };
         return Ok(HttpReqRule { action, cond });
     } else if act_str.starts_with("set-vars-from-map(") {
-        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act_token)?
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(act_token)?
             .expect("set-vars-from-map action");
         let cond = expect_cond_in("http-request", tokens, 2, act_token)?;
         return Ok(HttpReqRule {
@@ -1518,7 +1518,7 @@ fn parse_http_res_rule_at(
             cond,
         });
     } else if act_str.starts_with("set-vars-from-map(") {
-        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act_token)?
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(act_token)?
             .expect("set-vars-from-map action");
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
         return Ok(HttpResRule {
@@ -2221,6 +2221,14 @@ fn parse_http_after_res_rule_at(
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
         return Ok(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt { idx, sc, expr }, cond });
+    } else if act_str.starts_with("set-vars-from-map(") {
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(act_token)?
+            .expect("set-vars-from-map action");
+        let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
+        return Ok(HttpAfterResRule {
+            action: HttpAfterResAction::SetVarsFromMap { scope, file, type_ },
+            cond,
+        });
     } else {
         return Err(ConfigError::new(
             act_token.line,
