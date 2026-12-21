@@ -146,7 +146,15 @@ fn u4_unix_bind_defaults_do_not_reach_stats_socket() {
     let got = mode_of(&sock);
     common::stop(&mut child);
     assert_ne!(got, 0o600, "the stats socket took the unix-bind default");
-    assert_eq!(got, 0o755, "the stats socket mode is {:o}, expected 0755 under umask 022", got);
+    // The child inherits this process's umask; read it rather than assume 022.
+    let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+    let umask = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Umask:"))
+        .map(|v| u32::from_str_radix(v.trim(), 8).expect("umask"))
+        .expect("Umask line");
+    let want = 0o777 & !umask;
+    assert_eq!(got, want, "the stats socket mode is {got:o}, expected {want:o} under umask {umask:03o}");
 }
 
 /// U5: a gid the test user is not in refuses the start: the ownership error and the

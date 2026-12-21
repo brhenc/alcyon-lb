@@ -529,7 +529,6 @@ impl Listener {
         Self::bind_unix_with_opts(path, backlog, proxy, None, None, None)
     }
 
-
     /// Binds a Linux abstract `AF_UNIX` stream socket: `name` zero-padded to the whole
     /// `sun_path` when `padded` (`abns@`, `HAProxy`'s `AF_CUST_ABNS`), as written otherwise
     /// (`abnsz@`). Abstract sockets have no file: nothing to unlink, no `mode` to apply.
