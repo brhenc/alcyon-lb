@@ -478,7 +478,9 @@ pub fn round_robin(proxy: &Proxy) -> Option<usize> {
 
 /// First Available Server (`balance first`).
 /// Picks the first server, in declaration order, that is UP and has a free `maxconn` slot.
-/// Falls back to backup servers, in declaration order, if no primary server qualifies.
+/// Falls back to backup servers, in declaration order, if no primary server qualifies:
+/// [`first_backup`] is exactly the `option allbackups` rule for this algorithm, since
+/// the first usable backup with a free slot is the same pick either way.
 #[must_use]
 pub fn first(proxy: &Proxy) -> Option<usize> {
     for idx in 0..proxy.srv_set().len() {
@@ -522,22 +524,24 @@ pub(crate) fn next_random_u64() -> u64 {
     new_state
 }
 
-/// The usable active servers and their weights (at least 1), in declaration order: what
-/// `random` and `static-rr` draw from. Walked in place on each pick, never collected: a
-/// pick allocates nothing.
-fn usable_primaries(proxy: &Proxy) -> impl Iterator<Item = (usize, u32)> + '_ {
+/// The usable servers of one class (`backup` false: the actives) and their weights
+/// (at least 1), in declaration order: what `random` and `static-rr` draw from. Walked
+/// in place on each pick, never collected: a pick allocates nothing. With `option
+/// allbackups`, both draw from the backups when no active server is usable.
+fn usable(proxy: &Proxy, backup: bool) -> impl Iterator<Item = (usize, u32)> + '_ {
     (0..proxy.srv_set().len())
-        .filter(|&idx| !proxy.srv_set().backup_at(idx) && is_selectable(proxy, idx))
+        .filter(move |&idx| proxy.srv_set().backup_at(idx) == backup && is_selectable(proxy, idx))
         .map(|idx| (idx, proxy.srv_set().effective_weight_at(idx).unwrap_or(1).max(1)))
 }
 
-/// The server holding position `pos` when the usable active servers are laid end to end,
-/// each as wide as its weight. A server can leave between the pass that summed the weights
-/// and this one; the position then falls past the end and the last usable server takes it.
-fn primary_at(proxy: &Proxy, pos: u32) -> Option<usize> {
+/// The server holding position `pos` when the usable servers of one class are laid end
+/// to end, each as wide as its weight. A server can leave between the pass that summed
+/// the weights and this one; the position then falls past the end and the last usable
+/// server takes it.
+fn at(proxy: &Proxy, pos: u32, backup: bool) -> Option<usize> {
     let mut acc = 0u32;
     let mut at = None;
-    for (idx, w) in usable_primaries(proxy) {
+    for (idx, w) in usable(proxy, backup) {
         acc = acc.saturating_add(w);
         at = Some(idx);
         if pos < acc {
@@ -553,13 +557,18 @@ fn primary_at(proxy: &Proxy, pos: u32) -> Option<usize> {
 /// is not a candidate, so the queue is never picked for a request it cannot serve.
 #[must_use]
 pub fn random(proxy: &Proxy, draws: u32) -> Option<usize> {
-    let total_weight = usable_primaries(proxy).fold(0u32, |t, (_, w)| t.saturating_add(w));
+    let mut total_weight = usable(proxy, false).fold(0u32, |t, (_, w)| t.saturating_add(w));
+    // With `option allbackups`, no usable active server means the draw runs over the
+    // backups instead of taking the first one alone (`lbprm.fbck`); without it the
+    // first usable backup alone takes it, as before.
+    let backup = total_weight == 0 && proxy.allbackups;
+    if backup {
+        total_weight = usable(proxy, true).fold(0u32, |t, (_, w)| t.saturating_add(w));
+    }
     if total_weight == 0 {
-        // No active server: the first usable backup alone (`lbprm.fbck`; Alcyon has no
-        // `option allbackups`). `HAProxy` 3.5 sent 30 of 30 requests to it under `random`.
         return first_backup(proxy);
     }
-    let draw_one = || primary_at(proxy, (next_random_u64() % u64::from(total_weight)) as u32);
+    let draw_one = || at(proxy, (next_random_u64() % u64::from(total_weight)) as u32, backup);
 
     let mut best = draw_one()?;
     for _ in 1..draws.max(1) {
@@ -586,6 +595,45 @@ pub fn random(proxy: &Proxy, draws: u32) -> Option<usize> {
 /// Selects the server with the lowest connection load relative to its configured weight,
 /// rotating the scan start across picks so equal-load ties (e.g. `actconn == 0`) distribute
 /// across all eligible servers rather than starving later/added slots, matching `HAProxy` `fwlc`.
+/// The least-loaded usable server of one class (`backup` false: the actives), scanning
+/// from `start` so equal-load ties rotate across picks. `None` when the class has no
+/// usable server.
+fn leastconn_scan(proxy: &Proxy, start: usize, backup: bool) -> Option<usize> {
+    let n = proxy.srv_set().len();
+    let mut best_idx = None;
+    let mut best_load_metric = (u64::MAX, 1u64); // (numerator, weight) of the load metric
+    for step in 0..n {
+        let idx = (start + step) % n;
+        if proxy.srv_set().backup_at(idx) == backup && is_selectable(proxy, idx) {
+            let conn = u64::from(proxy.srv_set().actconn_at(idx));
+            let weight = u64::from(proxy.srv_set().effective_weight_at(idx).unwrap_or(1).max(1));
+            // HAProxy's fwlc key: 0 when idle, `(conn + 1) / weight` when loaded.
+            // The idle 0 is what makes idle ties rotate (by the scan start) instead
+            // of always taking the heaviest server.
+            let num = if conn == 0 { 0 } else { conn.saturating_add(1) };
+
+            // Load metric comparison, cross-multiplied: num * best_weight vs
+            // best_num * weight.
+            if best_idx.is_none() {
+                best_idx = Some(idx);
+                best_load_metric = (num, weight);
+            } else {
+                let (best_num, best_w) = best_load_metric;
+                let lhs = num.saturating_mul(best_w);
+                let rhs = best_num.saturating_mul(weight);
+
+                // Strict: on a tie the first server in scan order keeps it, and the
+                // rotating `start` distributes ties across the servers.
+                if lhs < rhs {
+                    best_idx = Some(idx);
+                    best_load_metric = (num, weight);
+                }
+            }
+        }
+    }
+    best_idx
+}
+
 #[must_use]
 pub fn leastconn(proxy: &Proxy) -> Option<usize> {
     let n = proxy.srv_set().len();
@@ -593,40 +641,16 @@ pub fn leastconn(proxy: &Proxy) -> Option<usize> {
         return first_backup(proxy);
     }
     let start = proxy.next_server_idx.fetch_add(1, Ordering::Relaxed) % n;
-    let mut best_idx = None;
-    let mut best_load_metric = (u64::MAX, 1u64); // (load * other_weight, weight)
-
-    // First pass: try primary (non-backup) servers
-    for step in 0..n {
-        let idx = (start + step) % n;
-        let is_backup = proxy.srv_set().backup_at(idx);
-        if !is_backup && is_selectable(proxy, idx) {
-            let conn = u64::from(proxy.srv_set().actconn_at(idx));
-            let weight = u64::from(proxy.srv_set().effective_weight_at(idx).unwrap_or(1).max(1));
-
-            // Load metric comparison: (conn + 1) / weight vs (best_conn + 1) / best_weight
-            // Cross-multiplied: (conn + 1) * best_weight vs (best_conn + 1) * weight
-            if best_idx.is_none() {
-                best_idx = Some(idx);
-                best_load_metric = (conn.saturating_add(1), weight);
-            } else {
-                let (best_conn_plus_1, best_w) = best_load_metric;
-                let lhs = conn.saturating_add(1).saturating_mul(best_w);
-                let rhs = best_conn_plus_1.saturating_mul(weight);
-
-                if lhs < rhs || (lhs == rhs && weight > best_w) {
-                    best_idx = Some(idx);
-                    best_load_metric = (conn.saturating_add(1), weight);
-                }
-            }
+    if let Some(idx) = leastconn_scan(proxy, start, false) {
+        return Some(idx);
+    }
+    // No usable active server: with `option allbackups` the same scan runs over the
+    // backups; without it the first usable backup alone takes it.
+    if proxy.allbackups {
+        if let Some(idx) = leastconn_scan(proxy, start, true) {
+            return Some(idx);
         }
     }
-
-    if best_idx.is_some() {
-        return best_idx;
-    }
-
-    // No active server: the first usable backup alone.
     first_backup(proxy)
 }
 
@@ -634,13 +658,19 @@ pub fn leastconn(proxy: &Proxy) -> Option<usize> {
 /// Produces an interleaved distribution matching HAProxy map-based round-robin.
 #[must_use]
 pub fn static_rr(proxy: &Proxy) -> Option<usize> {
-    let total_weight = usable_primaries(proxy).fold(0u32, |t, (_, w)| t.saturating_add(w));
+    let mut total_weight = usable(proxy, false).fold(0u32, |t, (_, w)| t.saturating_add(w));
+    // With `option allbackups`, no usable active server means the same counter runs
+    // over the backups (one `static_ctr` for the actives and the backups alike);
+    // without it the first usable backup alone takes it.
+    let backup = total_weight == 0 && proxy.allbackups;
+    if backup {
+        total_weight = usable(proxy, true).fold(0u32, |t, (_, w)| t.saturating_add(w));
+    }
     if total_weight == 0 {
-        // Backup failover: the first usable backup alone.
         return first_backup(proxy);
     }
     let counter = proxy.next_server_idx.fetch_add(1, Ordering::Relaxed);
-    primary_at(proxy, (counter % (total_weight as usize)) as u32)
+    at(proxy, (counter % (total_weight as usize)) as u32, backup)
 }
 
 /// Deterministic URI Hash (`balance uri`), `map-based` as HAProxy defaults it.
