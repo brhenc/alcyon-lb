@@ -98,3 +98,65 @@ fn v1_hv_logs_http_1_2_when_version_violation_relaxed() {
         thread::sleep(Duration::from_millis(25));
     }
 }
+
+/// `%r` logs the request line as the client sent it, even when an `http-request` rule
+/// rewrote the path before the head was forwarded (measured on 3.6-dev1).
+#[test]
+fn r1_request_line_logged_as_received_after_set_path() {
+    let fe = common::reserve_addr();
+    let be = std::net::TcpListener::bind("127.0.0.1:0").expect("be");
+    let be_addr = be.local_addr().unwrap();
+    thread::spawn(move || {
+        for c in be.incoming() {
+            let Ok(mut c) = c else { break };
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf);
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    let mut cfg = NamedTempFile::new().expect("tmp");
+    write!(
+        cfg,
+        "global\n  thread-groups 1\n  log stdout format raw local0\n\
+         defaults\n  mode http\n  log global\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend f\n  bind {fe}\n  log-format \"R=%r\"\n  http-request set-path /rewritten\n  http-request set-header x-a b\n  default_backend b\nbackend b\n  server s {be_addr}\n"
+    )
+    .expect("write");
+    let mut child: Child = Command::new(bin())
+        .arg("-f")
+        .arg(cfg.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn proxy");
+    let (tx, rx) = mpsc::channel();
+    let out = child.stdout.take().expect("stdout piped");
+    thread::spawn(move || {
+        for line in BufReader::new(out).lines() {
+            if tx.send(line.unwrap_or_default()).is_err() {
+                break;
+            }
+        }
+    });
+    assert!(common::wait_listening(fe), "proxy never listened");
+    let mut s = TcpStream::connect(fe).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    s.write_all(b"GET /orig?q=1 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").expect("send");
+    let mut reply = Vec::new();
+    let _ = s.read_to_end(&mut reply);
+    drop(s);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut lines = Vec::new();
+    loop {
+        while let Ok(l) = rx.try_recv() {
+            if l.starts_with("R=") && l != "R=<BADREQ>" {
+                common::stop(&mut child);
+                assert_eq!(l, "R=GET /orig?q=1 HTTP/1.1");
+                return;
+            }
+            lines.push(l);
+        }
+        assert!(Instant::now() < deadline, "no %r line; saw {lines:?}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
