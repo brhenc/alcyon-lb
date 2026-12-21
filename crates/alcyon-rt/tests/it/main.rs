@@ -206,6 +206,7 @@ mod cli_limits;
 mod cli_map_payload_cap;
 mod cli_max_payload_cap;
 mod cli_map_versions;
+mod cli_inline_acl_write;
 mod cli_patref_ids;
 mod cli_patref_inline;
 mod cli_one_command_per_connection;

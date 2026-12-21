@@ -361,7 +361,7 @@ impl Matcher {
             Matcher::Found => true,
             Matcher::Bool => matches!(cast_smp_ref(sample, SampleType::Sint).as_deref(), Some(&Smp::Sint(v)) if v != 0),
             Matcher::Any(list) => list.iter().any(|m| m.matches_smp(sample)),
-            Matcher::File(f) => f.matches(&sample.clone().into_sample()),
+            Matcher::File(f) => f.matches_smp(sample),
             Matcher::Word { pattern, delimiters, case_insensitive } => {
                 matches!(cast_smp_ref(sample, SampleType::Str).as_deref(),
                     Some(Smp::Str(s)) if match_word(s, pattern, delimiters, *case_insensitive))

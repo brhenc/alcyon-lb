@@ -48,7 +48,7 @@ pub const PREDEFINED_ACLS: &[(&str, &str)] = &[
 fn predefined(name: &str) -> Option<&'static Expr> {
     static PREDEFINED: [OnceLock<Option<Expr>>; PREDEFINED_ACLS.len()] = [const { OnceLock::new() }; PREDEFINED_ACLS.len()];
     let i = PREDEFINED_ACLS.iter().position(|&(n, _)| n == name)?;
-    PREDEFINED[i].get_or_init(|| Expr::parse(PREDEFINED_ACLS[i].1).ok()).as_ref()
+    PREDEFINED[i].get_or_init(|| Expr::parse_shared(PREDEFINED_ACLS[i].1).ok()).as_ref()
 }
 
 /// A proxy's ACLs by name: its own, then the predefined ones.

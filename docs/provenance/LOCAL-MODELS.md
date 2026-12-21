@@ -57,7 +57,7 @@ How the code came in:
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
 | gemini-4-carbon-medium | 2 |
-| Muse Glimmer 1.5 30B | 21 |
+| Muse Glimmer 1.5 30B | 23 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
 
 ## Commits
@@ -514,6 +514,8 @@ How the code came in:
 | 2026-12-20 | HASHKEYMAP | Inkling-2-Mini-Prime v1.1 | `8bb129a61e` | not recorded | unmodified model output |
 | 2026-12-20 | SSLMAXREC2 | Inkling-2-Mini-Prime v1.1 | `3927903b17` | not recorded | unmodified model output |
 | 2026-12-21 | BYTESOUT36 | Muse Glimmer 1.5 30B | `ea7f6b7fd6` | not recorded | unmodified model output |
+| 2026-12-21 | C0228-INLINEACLWRITE | Muse Glimmer 1.5 30B | `b22b7e6891` | not recorded | unmodified model output |
+| 2026-12-21 | C0228-INLINEACLWRITE | Muse Glimmer 1.5 30B | `979de64fd3` | not recorded | unmodified model output |
 | 2026-12-21 | C0232-SHOWSTATFLAGS | Muse Glimmer 1.5 30B | `7ed7e31ef2` | not recorded | unmodified model output |
 | 2026-12-21 | C0233-SHOWERRORS | Muse Glimmer 1.5 30B | `e82dd16a86` | not recorded | unmodified model output |
 | 2026-12-21 | C0241-DEFAULTRESOLVERS | Muse Glimmer 1.5 30B | `155d6b3a77` | not recorded | unmodified model output |

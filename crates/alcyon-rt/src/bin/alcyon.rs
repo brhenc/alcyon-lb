@@ -1076,22 +1076,6 @@ fn main() {
         apply_renice(global);
     }
 
-    // 9b. The ACL and map files the configuration reads become the objects `show map`,
-    //     `add acl` and the other runtime commands work on, numbered in the order written.
-    alcyon_sample::patref::scan_config(&combined_config, &|line| {
-        let (file, l) = locate(&config_starts, line);
-        (file.to_string(), l)
-    }, &|path, line| {
-        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
-        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
-        // sees the resolved path.
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let (file, _) = locate(&config_starts, line);
-        config.global.as_ref()
-            .map(|g| g.default_path.resolve(path, &file, &cwd))
-            .unwrap_or_else(|| path.to_string())
-    });
-
     // 10. Enforce memory limits if requested (-m <megabytes>): a budget for `maxconn`
     //     (`engine::apply_memmax`) and `RLIMIT_DATA`, set below (tradeoff.md 6.25).
     if let Some(megs) = opts.memory_limit_mb {
@@ -1262,6 +1246,26 @@ fn main() {
             process::exit(1);
         }
     };
+    // 9b. The ACL and map files the configuration reads become the objects `show map`,
+    //     `add acl` and the other runtime commands work on, numbered in the order written.
+    //     Runs after `build_shared_state`, which compiles the ACL expressions and creates the
+    //     live inline references: `scan_config` adopts those (users, ids in configuration
+    //     order) instead of recording a second, unreachable copy, so a CLI change reaches
+    //     the matcher (C0228).
+    alcyon_sample::patref::scan_config(&combined_config, &|line| {
+        let (file, l) = locate(&config_starts, line);
+        (file.to_string(), l)
+    }, &|path, line| {
+        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
+        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
+        // sees the resolved path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let (file, _) = locate(&config_starts, line);
+        config.global.as_ref()
+            .map(|g| g.default_path.resolve(path, &file, &cwd))
+            .unwrap_or_else(|| path.to_string())
+    });
+
     // The `-m` limit (`RLIMIT_DATA`) is set once the startup state is built, the proxies'
     // tables as the config above: whether a 1 MB limit set before them left room for them
     // depended on the host's heap layout, and when it did not the start aborted ("memory
