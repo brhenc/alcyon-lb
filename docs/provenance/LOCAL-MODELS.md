@@ -58,7 +58,7 @@ How the code came in:
 | gemini-4-neon-medium | 34 |
 | gemini-4-carbon-medium | 2 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
-| Muse Glimmer 1.5 30B | 9 |
+| Muse Glimmer 1.5 30B | 10 |
 
 ## Commits
 
@@ -502,6 +502,7 @@ How the code came in:
 | 2026-12-20 | C0382-TCPREQSCHED | Muse Glimmer 1.5 30B | `cfe189ce3b` | not recorded | unmodified model output |
 | 2026-12-20 | C0385-DOOCSP | Muse Glimmer 1.5 30B | `07654cd70f` | not recorded | unmodified model output |
 | 2026-12-20 | C0390-SETVARSMAPREST | Muse Glimmer 1.5 30B | `7ecb65b4d7` | not recorded | unmodified model output |
+| 2026-12-20 | C0393-SESSVARSLIVE | Muse Glimmer 1.5 30B | `7a0fa046e6` | not recorded | unmodified model output |
 | 2026-12-20 | H1GLITCHBE | Inkling-2-Mini-Prime v1.1 | `828b247262` | not recorded | unmodified model output |
 | 2026-12-20 | H2TUNE36 | Muse Glimmer 1.5 30B | `7249a7918b` | not recorded | unmodified model output |
 | 2026-12-20 | H2TUNE36 | Muse Glimmer 1.5 30B | `3007ad3e85` | not recorded | unmodified model output |
