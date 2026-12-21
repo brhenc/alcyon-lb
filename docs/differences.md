@@ -277,6 +277,15 @@ Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/tls_ha
   own, not queued behind the data at `MSG_PEEK` time) and so can differ from HAProxy on a
   race between the two.
 
+## `set ssl cert` on a certificate a bind uses is refused (C0226, until C0225)
+
+`new ssl cert`, `set ssl cert` / `commit ssl cert` / `abort ssl cert` on an entry `new` made,
+`del ssl cert` and the `show ssl cert` states (`Empty`, `Unused`, `Used`) answer as HAProxy
+does. HAProxy's `commit` on a certificate a bind loaded rebuilds that bind's certificate.
+Alcyon cannot rebuild a bind's handshake certificate yet, so it refuses the `set` on such a
+file (`replacing a certificate a bind uses is not implemented ... Can't update <file>!`) rather
+than accept a commit that `show ssl cert` would report and no handshake would serve.
+
 ## An IP address as the SNI to a server is not sent (T538)
 
 In `mode http` the automatic SNI of an `ssl` server is the Host header without its port

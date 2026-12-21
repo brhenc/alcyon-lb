@@ -11,25 +11,223 @@ use rustls24::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 /// `show ssl cert` shows what is in memory, so the DER is kept here rather than re-read from
 /// disk. Populated once, at load, in [`BindPlan::of`]; a file used by several binds is
 /// registered once, because the map is keyed by path.
-#[derive(Clone, Debug)]
+///
+/// The same entry also carries the CLI state of `new`/`set`/`commit`/`abort`/`del ssl cert`:
+/// an entry made by `new` starts `Empty`, becomes `Unused` on the first `commit`, and a
+/// file a bind loaded is `Used`. A `set` holds its payload in `pending` until `commit`
+/// installs it or `abort` drops it; at most one transaction per file at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertStatus {
+    /// Created by `new ssl cert`, no certificate yet.
+    Empty,
+    /// Filled by a `commit`, but no bind uses it.
+    Unused,
+    /// A bind loaded it at config load.
+    Used,
+}
+
+/// A `set ssl cert` payload held until `commit` installs it or `abort` drops it.
+/// The key is optional: the oracle accepts a certificate-only payload.
+#[derive(Debug)]
+struct PendingCert {
+    certs: Vec<CertificateDer<'static>>,
+    key: Option<PrivateKeyDer<'static>>,
+}
+
+impl PendingCert {
+    /// Drop the payload, zeroing the key bytes first.
+    fn drop_zeroed(mut self) {
+        if let Some(key) = self.key.as_mut() {
+            zeroize::Zeroize::zeroize(key);
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct CertFile {
     pub certs: Vec<CertificateDer<'static>>,
     /// The issuer file that completed the chain (`issuers-chain-path`), when the chain came
     /// from one. `None` for a PEM that carries its own chain or has none.
     pub chain_path: Option<std::path::PathBuf>,
+    /// `Empty` (from `new`), `Unused` (committed, no bind) or `Used` (a bind loaded it).
+    pub status: CertStatus,
+    /// How many binds loaded this file at config load: `del` refuses while it is non-zero,
+    /// and `commit` prints one `.` per bind.
+    pub binds: usize,
+    /// The payload of an in-flight `set` transaction, if any.
+    pending: Option<PendingCert>,
 }
 
 static CERT_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CertFile>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+fn cert_files() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, CertFile>> {
+    CERT_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Record a certificate file and the certificates it holds, as loaded for a bind. Called once
-/// per distinct bind; the value is cloned so the registry owns its copy and can outlive the
-/// bind's `BindPlan`.
+/// per bind; the value is cloned so the registry owns its copy and can outlive the bind's
+/// `BindPlan`. A file loaded by several binds keeps one entry, with `binds` counted up.
 pub fn register_cert_file(path: std::path::PathBuf, certs: Vec<CertificateDer<'static>>, chain_path: Option<std::path::PathBuf>) {
-    CERT_FILES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path, CertFile { certs, chain_path });
+    let mut files = cert_files();
+    match files.get_mut(&path) {
+        Some(entry) => {
+            entry.binds += 1;
+            entry.status = CertStatus::Used;
+        }
+        None => {
+            files.insert(
+                path,
+                CertFile { certs, chain_path, status: CertStatus::Used, binds: 1, pending: None },
+            );
+        }
+    }
+}
+
+/// `new ssl cert <file>`: create an empty entry. `Err(())` when the name is already known
+/// (a bind loaded it, or an earlier `new` made it). The path need not exist on disk.
+pub fn new_cert_file(path: &std::path::Path) -> Result<(), ()> {
+    let mut files = cert_files();
+    if files.contains_key(path) {
+        return Err(());
+    }
+    files.insert(
+        path.to_path_buf(),
+        CertFile { certs: Vec::new(), chain_path: None, status: CertStatus::Empty, binds: 0, pending: None },
+    );
+    Ok(())
+}
+
+/// Why a `del ssl cert` refused, in the order the oracle checks them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelCert {
+    Deleted,
+    /// No entry under this name.
+    NotFound,
+    /// A bind loaded this file; the in-use decision is `entry.binds > 0`.
+    InUse,
+    /// A `set` transaction is in flight for this file.
+    OngoingTransaction,
+}
+
+/// `del ssl cert <file>`: remove an entry no bind uses and with no transaction in flight.
+pub fn del_cert_file(path: &std::path::Path) -> DelCert {
+    let mut files = cert_files();
+    let Some(entry) = files.get(path) else {
+        return DelCert::NotFound;
+    };
+    if entry.binds > 0 {
+        return DelCert::InUse;
+    }
+    if entry.pending.is_some() {
+        return DelCert::OngoingTransaction;
+    }
+    files.remove(path);
+    DelCert::Deleted
+}
+
+/// Why a `set ssl cert` refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetCert {
+    /// First `set` on this file: a transaction was created.
+    Created,
+    /// A transaction was already in flight for this file: its payload was replaced.
+    Updated,
+    /// No entry under this name.
+    NotReferenced,
+    /// A bind loaded this file. HAProxy's `commit` would rebuild the bind's certificate;
+    /// Alcyon cannot yet (C0225), so the `set` is refused rather than committed to the
+    /// registry alone, where `show ssl cert` would report a certificate no handshake serves.
+    InUse,
+    /// The payload is not a certificate and key.
+    LoadError(String),
+}
+
+/// Parse a `set ssl cert` payload (PEM bytes, not a file): the certificates it holds
+/// and its private key, if any (a certificate-only payload is accepted).
+fn parse_cert_payload(payload: &str) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
+    let mut data = payload.as_bytes();
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut data)
+        .map(|c| c.map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, String>>()?;
+    if certs.is_empty() {
+        return Err("no start line".to_string());
+    }
+    let key = rustls_pemfile::private_key(&mut payload.as_bytes()).map_err(|e| e.to_string())?;
+    Ok((certs, key))
+}
+
+/// `set ssl cert <file>` with a payload: hold the parsed certificates and key as the
+/// file's pending transaction until `commit` or `abort`.
+pub fn set_cert_file(path: &std::path::Path, payload: &str) -> SetCert {
+    let (certs, key) = match parse_cert_payload(payload) {
+        Ok(parsed) => parsed,
+        Err(e) => return SetCert::LoadError(e),
+    };
+    let mut files = cert_files();
+    let Some(entry) = files.get_mut(path) else {
+        return SetCert::NotReferenced;
+    };
+    if entry.binds > 0 {
+        drop(certs);
+        if let Some(mut key) = key {
+            zeroize::Zeroize::zeroize(&mut key);
+        }
+        return SetCert::InUse;
+    }
+    let updated = entry.pending.is_some();
+    entry.pending = Some(PendingCert { certs, key });
+    if updated {
+        SetCert::Updated
+    } else {
+        SetCert::Created
+    }
+}
+
+/// Why a `commit ssl cert` refused, or what it installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitCert {
+    /// The pending payload is installed; one `.` per bind (zero for an unused entry).
+    Committed { dots: usize },
+    /// No `set` transaction in flight for this file.
+    NoTransaction,
+}
+
+/// `commit ssl cert <file>`: install the pending payload. The previous certificate and
+/// key are freed with it, and the pending key's bytes are zeroed before the drop.
+pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
+    let mut files = cert_files();
+    let Some(entry) = files.get_mut(path) else {
+        return CommitCert::NoTransaction;
+    };
+    let Some(pending) = entry.pending.take() else {
+        return CommitCert::NoTransaction;
+    };
+    let PendingCert { certs, key } = pending;
+    entry.certs = certs;
+    entry.status = if entry.binds > 0 { CertStatus::Used } else { CertStatus::Unused };
+    let dots = entry.binds;
+    // The installed entry holds certificates only; the key is zeroed before it drops.
+    if let Some(mut key) = key {
+        zeroize::Zeroize::zeroize(&mut key);
+    }
+    CommitCert::Committed { dots }
+}
+
+/// `abort ssl cert <file>`: drop the pending payload, zeroing its key. `true` when a
+/// transaction was in flight.
+pub fn abort_cert_file(path: &std::path::Path) -> bool {
+    let mut files = cert_files();
+    let Some(entry) = files.get_mut(path) else {
+        return false;
+    };
+    match entry.pending.take() {
+        Some(pending) => {
+            pending.drop_zeroed();
+            true
+        }
+        None => false,
+    }
 }
 
 /// The names of every certificate file loaded by a bind, sorted, as `show ssl cert` lists them.
@@ -49,6 +247,14 @@ pub fn cert_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'sta
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(path)
         .map(|c| c.certs.clone())
+}
+
+/// A snapshot of the named file's entry: status, certificates and chain path. `None`
+/// when no bind loaded it and no `new ssl cert` created it.
+pub fn cert_file_entry(
+    path: &std::path::Path,
+) -> Option<(CertStatus, Vec<CertificateDer<'static>>, Option<std::path::PathBuf>)> {
+    cert_files().get(path).map(|e| (e.status, e.certs.clone(), e.chain_path.clone()))
 }
 
 /// The issuer file that completed the chain of the named file, when it came from
