@@ -662,6 +662,8 @@ impl H1Parser {
             ReqLineScan::Complete(span) => span,
         };
         let (method, uri, version) = (&input[span.method], &input[span.uri], &input[span.version]);
+        // A bare HTTP/0.9 line has no version: it is written as HTTP/1.0.
+        let version = if version.is_empty() { &b"HTTP/1.0"[..] } else { version };
         if method.is_ascii() && uri.is_ascii() && version.is_ascii() {
             // The usual line: kept as bytes, nothing read as text.
             check_request_target_bytes(method, uri, self.accept_unsafe_request, self.acc_hreq_vio)?;
@@ -856,7 +858,10 @@ impl H1Parser {
             // byte, which need not be valid UTF-8: it is indexed in place and checked on its
             // bytes. Without the option a non-ASCII target is checked as text (and refused if
             // it is not UTF-8).
-            let in_place = method.is_ascii() && uri.is_ascii() && version.is_ascii() || self.accept_unsafe_request;
+            // A bare HTTP/0.9 line has no version to keep in place: it is
+            // copied with `HTTP/1.0` written in its place.
+            let in_place = !version.is_empty()
+                && (method.is_ascii() && uri.is_ascii() && version.is_ascii() || self.accept_unsafe_request);
             if in_place {
                 check_request_target_bytes(method, uri, self.accept_unsafe_request, self.acc_hreq_vio)?;
             } else {
@@ -872,9 +877,13 @@ impl H1Parser {
             htx.push_req_line_in_place(at..at + span.eol, span.method.len(), span.uri.len())
         } else {
             // A target past ASCII, without the option: copied as text (the parser refused it
-            // already if it was not valid UTF-8).
+            // already if it was not valid UTF-8). A bare HTTP/0.9 line gets `HTTP/1.0`.
             let line = &htx.as_ref().buf()[at..end];
-            let (m, u, v) = (line[span.method.clone()].to_vec(), line[span.uri.clone()].to_vec(), line[span.version.clone()].to_vec());
+            let (m, u, v) = (
+                line[span.method.clone()].to_vec(),
+                line[span.uri.clone()].to_vec(),
+                if span.version.is_empty() { b"HTTP/1.0".to_vec() } else { line[span.version.clone()].to_vec() },
+            );
             htx.push_req_line(line_text(&m)?, line_text(&u)?, line_text(&v)?)
         };
         r.map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
@@ -1596,10 +1605,11 @@ pub enum ReqLineScan {
 /// (`h1_headers_to_hdr_list` from `H1_MSG_RQMETH`, then `h1_process_req_vsn`): a method of
 /// token bytes, spaces or tabs, a target of the bytes 0x21 to 0x7e (`#` and bytes from 0x80
 /// on only with `accept_unsafe` and the matching bit of `acc_vio`), spaces or tabs, and
-/// `HTTP/<digit>.<digit>` ended by CRLF or LF. A refused byte is found before the line is
-/// whole, as `HAProxy` answers it at once. No version (an HTTP/0.9 request) is refused as
-/// well. With the option and the `invalid-version-string` bit, a version that is not
-/// HTTP/d.d is accepted and handled as HTTP/1.0. One pass, no allocation.
+/// a version ended by CRLF or LF. A refused byte is found before the line is
+/// whole, as `HAProxy` answers it at once. Only `HTTP/1.0` and `HTTP/1.1` are
+/// valid; with the option and the `invalid-version-string` bit, any non-empty
+/// version token is accepted and handled as HTTP/1.0, as is a bare `GET` line
+/// with no version at all (HTTP/0.9). One pass, no allocation.
 #[must_use]
 pub fn scan_request_line(buf: &[u8], accept_unsafe: bool, acc_vio: u32) -> ReqLineScan {
     use ReqLineScan::{Complete, Incomplete, Invalid};
@@ -1634,9 +1644,37 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool, acc_vio: u32) -> ReqLi
     if i == len {
         return Incomplete;
     }
+    if i == start {
+        return Invalid; // an empty target (the first byte was not 0x21..0x7e)
+    }
+    if buf[i] == b'\n' || buf[i] == b'\r' {
+        // A bare HTTP/0.9 line, `GET /` with no version: accepted only with
+        // the option and the `invalid-version-string` bit, and only for
+        // `GET` (`h1_process_req_vsn` converts it to HTTP/1.0).
+        if !(accept_unsafe && acc_vio & crate::vio::VIO_VERSION_STRING != 0)
+            || &buf[method.clone()] != b"GET"
+        {
+            return Invalid;
+        }
+        let eol_len = match buf[i] {
+            b'\n' => 1,
+            b'\r' if i + 1 == len => return Incomplete,
+            b'\r' if buf[i + 1] == b'\n' => 2,
+            _ => return Invalid,
+        };
+        return Complete(ReqLineSpan {
+            method,
+            uri: start..i,
+            version: i..i,
+            eol: i,
+            eol_len,
+            canonical: false,
+            glitch,
+        });
+    }
     // A target ended by anything but a blank (a control byte, or the line's end: no
-    // version) is refused, and so is an empty one (the first byte was not 0x21..0x7e).
-    if i == start || !spht(buf[i]) {
+    // version) is refused.
+    if !spht(buf[i]) {
         return Invalid;
     }
     let uri = start..i;
@@ -1661,12 +1699,15 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool, acc_vio: u32) -> ReqLi
         _ => return Invalid,
     };
     let v = &buf[start..i];
-    if !matches!(v, [b'H', b'T', b'T', b'P', b'/', a, b'.', b] if a.is_ascii_digit() && b.is_ascii_digit()) {
-        // `accept-unsafe-violations-in-http-request` with the `invalid-version-string`
-        // bit: a non-empty version that is not `HTTP/d.d` is accepted and handled as HTTP/1.0.
-        if !accept_unsafe || acc_vio & crate::vio::VIO_VERSION_STRING == 0 || v.is_empty() {
-            return Invalid;
-        }
+    // Only `HTTP/1.0` and `HTTP/1.1` are valid (`h1_process_req_vsn`'s
+    // strict branch). With the option and the `invalid-version-string`
+    // bit, any non-empty version token is accepted and handled as HTTP/1.0
+    // (a bare HTTP/0.9 line reaches here only through the `GET` branch
+    // above, whose empty version is the same).
+    if !(accept_unsafe && acc_vio & crate::vio::VIO_VERSION_STRING != 0)
+        && v != b"HTTP/1.0" && v != b"HTTP/1.1"
+    {
+        return Invalid;
     }
     canonical &= !version_is_11(v) || v == b"HTTP/1.1";
     Complete(ReqLineSpan { method, uri, version: start..i, eol: i, eol_len, canonical, glitch })
@@ -2489,7 +2530,7 @@ mod request_target_tests {
             b"GET /a?b=c HTTP/1.1\r\nHost: a\r\nX-Y: v:w\r\n folded\r\n\r\n",
             b"POST\t/x  HTTP/1.0\nHost: a\nContent-Length: 0\n\n",
             b"OPTIONS * HTTP/1.1\r\nHost: a\n\r\n",
-            b"GET http://h/p HTTP/9.9\r\nA:\r\nB: \t\x80\xff\r\n\r\n",
+            b"GET http://h/p HTTP/1.1\r\nA:\r\nB: \t\x80\xff\r\n\r\n",
         ];
         for head in heads {
             for n in 1..=head.len() {
