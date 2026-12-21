@@ -1855,10 +1855,20 @@ pub(crate) fn parse_global_directive(
                     p += 1; // the comma
                 }
                 let Some(def) = alcyon_proto::vio::lookup(word) else {
+                    // The position is the word's offset from the keyword (`b - *args`, the
+                    // two words NUL-separated), and a close name is offered as in
+                    // `find_word_index_in_array`.
+                    let names: Vec<&str> = alcyon_proto::vio::VIOLATION_DEFS.iter().map(|d| d.name).collect();
+                    let hint = alcyon_proto::fuzzy::closest_keyword(&names, word)
+                        .map_or(String::new(), |n| format!(" Maybe you meant '{n}' ?"));
                     return Err(ConfigError::new(
                         kw.line,
                         kw.col,
-                        format!("Invalid http-violation type '{word}' in '{}' at position {start}.", kw.text),
+                        format!(
+                            "Invalid http-violation type '{word}' in '{}' at position {}.{hint}",
+                            kw.text,
+                            kw.text.len() + 1 + start
+                        ),
                     ));
                 };
                 if def.dir & dir == 0 {

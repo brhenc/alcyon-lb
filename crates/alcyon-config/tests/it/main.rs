@@ -21,6 +21,7 @@ mod acl_condition_syntax;
 mod acl_must_exist;
 mod after_res_sc_actions;
 mod address_forms;
+mod config_edges_1221;
 mod setvars_map_rest;
 mod address_prefixes;
 mod balance_options;
