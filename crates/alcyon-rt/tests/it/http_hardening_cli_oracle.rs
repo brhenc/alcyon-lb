@@ -134,8 +134,7 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop(&mut self.child);
         let _ = std::fs::remove_file(&self.sock);
     }
 }

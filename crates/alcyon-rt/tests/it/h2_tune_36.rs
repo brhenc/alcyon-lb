@@ -238,7 +238,7 @@ fn v1_glitches_threshold_graceful_goaway_at_75_percent() {
         has_response(&seen, final_sid),
         "the graceful close must not interrupt the in-flight final request; seen: {seen:?}"
     );
-    let _ = p.child.kill();
+    common::stop(&mut p.child);
 }
 
 /// `tune.h2.fe.max-frames-at-once 1`: twenty HEADERS in one write plus a final request
@@ -261,5 +261,5 @@ fn v2_max_frames_at_once_one_still_serves_final_request() {
         has_response(&seen, final_sid),
         "final stream {final_sid} was not answered with tune.h2.fe.max-frames-at-once 1; seen: {seen:?}"
     );
-    let _ = p.child.kill();
+    common::stop(&mut p.child);
 }

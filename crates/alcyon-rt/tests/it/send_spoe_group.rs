@@ -268,8 +268,7 @@ struct Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         for child in &mut self.procs {
-            let _ = child.kill();
-            let _ = child.wait();
+            common::stop(child);
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }

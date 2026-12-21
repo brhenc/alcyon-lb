@@ -154,8 +154,7 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop(&mut self.child);
         let _ = std::fs::remove_file(&self.sock);
     }
 }
@@ -387,7 +386,7 @@ fn config_accepts_auto_on_bind_server_and_default_server() {
 /// implicit profile reopened (only `untrusted` and `trusted` are, `cfg_parse_http_hardening`):
 /// it is a new profile under that name, with every option off, and the listing drops the
 /// implicit `basic-web`. `from basic-web` is then no self-inheritance: it copies the implicit
-/// profile, whose 17 `on` rows the new one shows.
+/// profile, whose 16 `on` rows (2 and 5-19) the new one shows.
 #[test]
 fn a_basic_web_section_is_a_new_profile_as_haproxy_parses_it() {
     let rows_on = |out: &str| out.lines().filter(|l| l.ends_with(" on")).count();
@@ -401,5 +400,5 @@ fn a_basic_web_section_is_a_new_profile_as_haproxy_parses_it() {
     let h = Harness::start("http-hardening basic-web", "http-hardening basic-web from basic-web\n");
     let _ = h.cli("expert-mode on");
     let shown = h.cli("show http-hardening basic-web");
-    assert_eq!(rows_on(&shown), 17, "{shown}");
+    assert_eq!(rows_on(&shown), 16, "{shown}");
 }
