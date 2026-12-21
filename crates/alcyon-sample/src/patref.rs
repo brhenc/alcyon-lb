@@ -613,11 +613,6 @@ fn read_acl_file(path: &str) -> Option<Vec<(String, String)>> {
     )
 }
 
-/// A reference for an ACL expression's inline patterns (it has no file), created by
-/// [`crate::expr::Expr::parse`] and bound to the expression's matcher with a reader: the
-/// one copy of the patterns, so `add`/`del`/`clear acl #<id>` change what the next
-/// request matches, as `HAProxy`'s `pat_ref_add` on the expression's own reference does.
-/// [`scan_config`] adopts it (its where and its id) once the configuration is loaded.
 thread_local! {
     /// The proxy whose ACLs [`crate::expr::Expr::parse`] is compiling, set by
     /// [`with_build_proxy`] while a proxy's ACLs are built: [`inline_ref`] stamps the
@@ -635,6 +630,11 @@ pub fn with_build_proxy<T>(name: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// A reference for an ACL expression's inline patterns (it has no file), created by
+/// [`crate::expr::Expr::parse`] and bound to the expression's matcher with a reader: the
+/// one copy of the patterns, so `add`/`del`/`clear acl #<id>` change what the next
+/// request matches, as `HAProxy`'s `pat_ref_add` on the expression's own reference does.
+/// [`scan_config`] adopts it (its where and its id) once the configuration is loaded.
 pub(crate) fn inline_ref(patterns: &[String]) -> Arc<PatRef> {
     let mut refs = lock(&REFS);
     let pairs: Vec<(String, String)> = patterns.iter().map(|p| (p.clone(), String::new())).collect();
