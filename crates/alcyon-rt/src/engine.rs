@@ -7813,60 +7813,64 @@ fn start_checks(
     spread_pct: u8,
     max_spread_ms: u32,
 ) {
-    // Walk the proxies once more, consuming the two built Vecs in the order
-    // they were built, to lay out the shared stagger.
+    // Two walks over the proxies in the order the two check Vecs were built: the
+    // first finds `mininter` and `nbcheck`, the second gives each check its `srvpos`
+    // and queues its first run. No per-check scratch list (60k checks, T331 bound).
     let mut mininter: u32 = 0;
-    let mut own_intervals: Vec<(bool, u32)> = Vec::with_capacity(checks.len() + agent_checks.len());
-    let mut ci = 0;
-    let mut ai = 0;
-    for proxy in proxies.iter() {
-        for (server_idx, _) in proxy.srv_set().addrs().enumerate() {
-            if proxy.srv_set().check_config(server_idx).is_some() {
-                let own = u32::try_from(checks[ci].interval().as_millis()).unwrap_or(u32::MAX);
-                if own >= 1000 && (mininter == 0 || mininter > own) {
-                    mininter = own;
+    let mut nbcheck: u32 = 0;
+    {
+        let (mut ci, mut ai) = (0, 0);
+        for proxy in proxies.iter() {
+            for (server_idx, _) in proxy.srv_set().addrs().enumerate() {
+                if proxy.srv_set().check_config(server_idx).is_some() {
+                    let own = u32::try_from(checks[ci].interval().as_millis()).unwrap_or(u32::MAX);
+                    if own >= 1000 && (mininter == 0 || mininter > own) {
+                        mininter = own;
+                    }
+                    nbcheck = nbcheck.saturating_add(1);
+                    ci += 1;
                 }
-                own_intervals.push((true, own));
-                ci += 1;
-            }
-            if proxy.server_agent_config(server_idx).is_some_and(|a| a.enabled) {
-                let own = agent_checks[ai].inter_ms();
-                if own >= 1000 && (mininter == 0 || mininter > own) {
-                    mininter = own;
+                if proxy.server_agent_config(server_idx).is_some_and(|a| a.enabled) {
+                    let own = agent_checks[ai].inter_ms();
+                    if own >= 1000 && (mininter == 0 || mininter > own) {
+                        mininter = own;
+                    }
+                    nbcheck = nbcheck.saturating_add(1);
+                    ai += 1;
                 }
-                own_intervals.push((false, own));
-                ai += 1;
             }
-        }
-    }
-    let nbcheck = u32::try_from(own_intervals.len()).unwrap_or(u32::MAX);
-    let mut health_delays: Vec<u32> = Vec::with_capacity(checks.len());
-    let mut agent_delays: Vec<u32> = Vec::with_capacity(agent_checks.len());
-    for (srvpos, (is_health, own)) in own_intervals.iter().enumerate() {
-        let delay = start_delay_ms(mininter, *own, nbcheck, u32::try_from(srvpos).unwrap_or(u32::MAX), spread_pct, max_spread_ms);
-        if *is_health {
-            health_delays.push(delay);
-        } else {
-            agent_delays.push(delay);
         }
     }
     // One task and one timer per check.
     scheduler.reserve(checks.len().saturating_add(agent_checks.len()));
-    for (idx, (check, &delay)) in checks.iter_mut().zip(health_delays.iter()).enumerate() {
-        check.config.spread_pct.store(spread_pct, std::sync::atomic::Ordering::Relaxed);
-        if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::Check, usize_to_u32(idx))) {
-            check.task = task_ref;
-            scheduler.queue_timer(task_ref, now.add(delay));
-        }
-    }
-    for (idx, (agent, &delay)) in agent_checks.iter_mut().zip(agent_delays.iter()).enumerate() {
-        agent.spread_pct = spread_pct;
-        if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::AgentCheck, usize_to_u32(idx))) {
-            agent.task = task_ref;
-            scheduler.queue_timer(task_ref, now.add(delay));
-        }
-        if let Some(proxy) = proxies.iter().nth(agent.proxy() as usize) {
-            crate::track::publish_agent_view(proxy, agent);
+    let (mut ci, mut ai) = (0usize, 0usize);
+    let mut srvpos: u32 = 0;
+    for proxy in proxies.iter() {
+        for (server_idx, _) in proxy.srv_set().addrs().enumerate() {
+            if proxy.srv_set().check_config(server_idx).is_some() {
+                let check = &mut checks[ci];
+                let own = u32::try_from(check.interval().as_millis()).unwrap_or(u32::MAX);
+                let delay = start_delay_ms(mininter, own, nbcheck, srvpos, spread_pct, max_spread_ms);
+                check.config.spread_pct.store(spread_pct, std::sync::atomic::Ordering::Relaxed);
+                if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::Check, usize_to_u32(ci))) {
+                    check.task = task_ref;
+                    scheduler.queue_timer(task_ref, now.add(delay));
+                }
+                srvpos = srvpos.saturating_add(1);
+                ci += 1;
+            }
+            if proxy.server_agent_config(server_idx).is_some_and(|a| a.enabled) {
+                let agent = &mut agent_checks[ai];
+                let delay = start_delay_ms(mininter, agent.inter_ms(), nbcheck, srvpos, spread_pct, max_spread_ms);
+                agent.spread_pct = spread_pct;
+                if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::AgentCheck, usize_to_u32(ai))) {
+                    agent.task = task_ref;
+                    scheduler.queue_timer(task_ref, now.add(delay));
+                }
+                crate::track::publish_agent_view(proxy, agent);
+                srvpos = srvpos.saturating_add(1);
+                ai += 1;
+            }
         }
     }
 }
