@@ -74,6 +74,8 @@ pub struct DefaultsSection {
     pub backlog: Option<u32>,
     /// `default_backend`, inherited by the frontends and listens that name none.
     pub default_backend: Option<String>,
+    /// `monitor-uri` in `defaults`, inherited by the frontends and listens that set none.
+    pub monitor_uri: Option<String>,
     /// Default load balancing algorithm.
     pub balance: Option<BalanceAlgorithm>,
     /// The options of a `balance uri` line (none after any other `balance`).

@@ -174,7 +174,7 @@ pub(crate) fn parse_listen_header(
         use_backends: Vec::new(),
         force_be_switch: Vec::new(),
         monitor_fail: Vec::new(),
-        monitor_uri: None,
+        monitor_uri: defaults.and_then(|d| d.monitor_uri.clone()),
         default_backend: defaults.and_then(|d| d.default_backend.clone()),
         balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
@@ -270,7 +270,7 @@ pub(crate) fn parse_frontend_header(
         use_backends: Vec::new(),
         force_be_switch: Vec::new(),
         monitor_fail: Vec::new(),
-        monitor_uri: None,
+        monitor_uri: defaults.and_then(|d| d.monitor_uri.clone()),
         acls: Vec::new(),
         cliexp: Vec::new(),
         logs: defaults.map_or_else(Vec::new, |d| d.logs.clone()),
@@ -2301,7 +2301,7 @@ fn parse_monitor(
 }
 
 /// `monitor-uri <uri>` (frontend and listen sections).
-fn parse_monitor_uri(
+pub(crate) fn parse_monitor_uri(
     monitor_uri: &mut Option<String>,
     tokens: &[Token],
     kw: &Token,

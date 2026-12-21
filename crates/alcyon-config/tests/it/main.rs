@@ -75,6 +75,7 @@ mod node_description;
 mod pause_rule;
 mod preproc;
 mod proxy_enabled;
+mod defaults_proxy_kw;
 mod proxy_ids;
 mod proxy_options;
 mod quic_bind;
