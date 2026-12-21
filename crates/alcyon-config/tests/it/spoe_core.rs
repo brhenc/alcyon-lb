@@ -170,6 +170,22 @@ fn filter_spoe_without_config_is_missing_config_file() {
     assert!(err.message.contains("missing config file"), "{err:?}");
 }
 
+/// `parse_spoe_flt` (flt_spoe.c) on a line it cannot read, measured on 3.6-dev1:
+/// `engine` / `config` without a value say `'filter' : 'spoe' : '<opt>' option without
+/// value`, and a word that is neither is `'filter' : unknown keyword '<word>'`.
+#[test]
+fn filter_spoe_option_without_value_and_unknown_word() {
+    let conf = spoe_file(SPOE_CONF);
+    for (filter, want) in [
+        ("filter spoe engine", "'filter' : 'spoe' : 'engine' option without value"),
+        ("filter spoe config", "'filter' : 'spoe' : 'config' option without value"),
+        ("filter spoe foo", "'filter' : unknown keyword 'foo'"),
+    ] {
+        let err = err_of(&conf, filter);
+        assert!(err.message.contains(want), "{filter}: want {want:?}, got {err:?}");
+    }
+}
+
 #[test]
 fn filter_spoe_missing_file_names_the_path() {
     let conf = spoe_file(SPOE_CONF);

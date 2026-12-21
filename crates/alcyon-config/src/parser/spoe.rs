@@ -79,14 +79,14 @@ pub(crate) fn parse_spoe_filter(
         match tok.text.as_str() {
             "engine" => {
                 let Some(v) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) else {
-                    return Err(ConfigError::new(tok.line, tok.col, "'engine' expects an engine id.".to_string()));
+                    return Err(ConfigError::new(tok.line, tok.col, "'filter' : 'spoe' : 'engine' option without value".to_string()));
                 };
                 engine = Some(v.text.clone());
                 i += 2;
             }
             "config" => {
                 let Some(v) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) else {
-                    return Err(ConfigError::new(tok.line, tok.col, "'spoe' : missing config file".to_string()));
+                    return Err(ConfigError::new(tok.line, tok.col, "'filter' : 'spoe' : 'config' option without value".to_string()));
                 };
                 config = Some(v.text.clone());
                 i += 2;
@@ -95,7 +95,7 @@ pub(crate) fn parse_spoe_filter(
                 return Err(ConfigError::new(
                     tok.line,
                     tok.col,
-                    format!("'filter spoe' does not expect '{other}'."),
+                    format!("'filter' : unknown keyword '{other}'"),
                 ));
             }
         }
