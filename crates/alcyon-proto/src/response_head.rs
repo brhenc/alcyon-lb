@@ -561,7 +561,7 @@ pub fn is_http11(head: &[u8]) -> bool {
 /// `Some(Valid { rewrite: None, .. })` only when `check_response_head`'s full pass would say
 /// the same; `None` for anything else (refused, rewritten, or in doubt), which the full pass
 /// then decides. Everything that sets `dirty` there, or refuses, makes this give up.
-fn fast_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, mut field: impl FnMut(usize, usize, usize)) -> Option<ResponseHead> {
+fn fast_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32, mut field: impl FnMut(usize, usize, usize)) -> Option<ResponseHead> {
     let (mut xfer_enc, mut te_chunked, mut chnk, mut te_other) = (false, false, false, false);
     let mut cl: Option<u64> = None;
     let (mut conn_upg, mut upg_ws, mut ws_accept) = (false, false, false);
@@ -627,6 +627,14 @@ fn fast_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, mut field: impl Fn
     {
         return None;
     }
+    // Rows 15/16: the full pass decides the refusal, so give up here and let it refuse.
+    if (hardening & crate::http_hardening::HTTP_HRD_REJ_OOR_STATUS != 0 && !(100..=599).contains(&p.status))
+        || (hardening & crate::http_hardening::HTTP_HRD_REJ_FORB_PAYLOAD != 0
+            && ((100..200).contains(&p.status) || p.status == 204)
+            && (xfer_enc || cl.is_some_and(|n| n > 0)))
+    {
+        return None;
+    }
     let http11 = is_http11(p.version);
     let close_server = xfer_enc && (cl.is_some() || !http11);
     let bodyless = (100..200).contains(&p.status) || p.status == 204;
@@ -654,28 +662,34 @@ fn fast_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, mut field: impl Fn
 
 /// Parses a response head (the bytes up to and including the empty line that ends it).
 /// `acc_vio` is `global acceptable-http-response-violations`: the violations `accept_unsafe`
-/// may relax.
+/// may relax. `hardening` is the server's `http-hardening` mask (0: none).
 #[must_use]
-pub fn check_response_head(head: &[u8], accept_unsafe: bool, acc_vio: u32) -> ResponseHead {
-    check_response_head_with(head, accept_unsafe, acc_vio, |_, _, _| {})
+pub fn check_response_head(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) -> ResponseHead {
+    check_response_head_with(head, accept_unsafe, acc_vio, hardening, |_, _, _| {})
 }
 
 /// [`check_response_head`], `field(at, colon, end)` called in its pass for each field line
 /// of the index it makes, in order (X3: what the caller reads of the fields is read then,
 /// not in a second walk). The calls stand only when the result has an index: a head that
 /// is not indexed may have had some of its lines given before the check gave up on it.
-pub fn check_response_head_with(head: &[u8], accept_unsafe: bool, acc_vio: u32, field: impl FnMut(usize, usize, usize)) -> ResponseHead {
+pub fn check_response_head_with(
+    head: &[u8],
+    accept_unsafe: bool,
+    acc_vio: u32,
+    hardening: u32,
+    field: impl FnMut(usize, usize, usize),
+) -> ResponseHead {
     count_head_scan();
     #[cfg(debug_assertions)]
     PARSES.with(|c| c.set(c.get() + 1));
-    fast_check(head, accept_unsafe, acc_vio, field).unwrap_or_else(|| full_check(head, accept_unsafe, acc_vio))
+    fast_check(head, accept_unsafe, acc_vio, hardening, field).unwrap_or_else(|| full_check(head, accept_unsafe, acc_vio, hardening))
 }
 
 /// [`check_response_head`], not counted (what a debug build checks an index the h2 server
 /// codec made against, X3b-2).
 #[must_use]
-pub fn check_response_head_uncounted(head: &[u8], accept_unsafe: bool, acc_vio: u32) -> ResponseHead {
-    fast_check(head, accept_unsafe, acc_vio, |_, _, _| {}).unwrap_or_else(|| full_check(head, accept_unsafe, acc_vio))
+pub fn check_response_head_uncounted(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) -> ResponseHead {
+    fast_check(head, accept_unsafe, acc_vio, hardening, |_, _, _| {}).unwrap_or_else(|| full_check(head, accept_unsafe, acc_vio, hardening))
 }
 
 /// Whether the head carried a glitch the `accept_unsafe` let through (one glitch per head,
@@ -691,7 +705,7 @@ pub fn head_has_glitch(head: &[u8], accept_unsafe: bool, acc_vio: u32) -> bool {
 /// `check_response_head` the long way, building the head written again when there is one.
 #[cold]
 #[inline(never)]
-fn full_check(head: &[u8], accept_unsafe: bool, acc_vio: u32) -> ResponseHead {
+fn full_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) -> ResponseHead {
     let mut headers = Vec::new();
     let Some(p) = parse(head, accept_unsafe, acc_vio, |h| headers.push(h)) else {
         return ResponseHead::Invalid;
@@ -756,6 +770,15 @@ fn full_check(head: &[u8], accept_unsafe: bool, acc_vio: u32) -> ResponseHead {
         return ResponseHead::Invalid;
     }
     if p.status == 101 && conn_upg && upg_ws && !ws_accept && !(accept_unsafe && acc_vio & crate::vio::VIO_WEBSOCKET_KEY != 0) {
+        return ResponseHead::Invalid;
+    }
+    // Rows 15/16: a status outside 100..=599, and a payload on a 1xx or 204, when the
+    // profile rejects them. `fast_check` gives up on these, so the refusal lands here.
+    if hardening & crate::http_hardening::HTTP_HRD_REJ_OOR_STATUS != 0 && !(100..=599).contains(&p.status)
+        || hardening & crate::http_hardening::HTTP_HRD_REJ_FORB_PAYLOAD != 0
+            && ((100..200).contains(&p.status) || p.status == 204)
+            && (xfer_enc || cl.is_some_and(|n| n > 0))
+    {
         return ResponseHead::Invalid;
     }
     let http11 = is_http11(p.version);
@@ -839,7 +862,7 @@ mod tests {
     use super::*;
 
     fn index(head: &[u8]) -> Option<RspHead> {
-        match check_response_head(head, false, 0) {
+        match check_response_head(head, false, 0, 0) {
             ResponseHead::Valid { index, .. } => index,
             ResponseHead::Invalid => None,
         }
@@ -896,7 +919,7 @@ mod tests {
     }
 
     fn valid(head: &[u8], accept: bool) -> Option<Option<Vec<u8>>> {
-        match check_response_head(head, accept, 0) {
+        match check_response_head(head, accept, 0, 0) {
             ResponseHead::Valid { rewrite, .. } => Some(rewrite.map(|r| r.head)),
             ResponseHead::Invalid => None,
         }
@@ -923,7 +946,7 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",
             ] {
                 assert_eq!(valid(head, accept), None, "{} accept={accept}", head.escape_ascii());
-                assert!(fast_check(head, accept, 0, |_, _, _| {}).is_none_or(|r| r == ResponseHead::Invalid));
+                assert!(fast_check(head, accept, 0, 0, |_, _, _| {}).is_none_or(|r| r == ResponseHead::Invalid));
             }
         }
     }
@@ -973,9 +996,9 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n\r\n",
         ] {
-            assert_eq!(check_response_head(head, false, 0), ResponseHead::Invalid, "{}", head.escape_ascii());
+            assert_eq!(check_response_head(head, false, 0, 0), ResponseHead::Invalid, "{}", head.escape_ascii());
             // The option alone relaxes every violation: the default mask is `all`.
-            assert!(matches!(check_response_head(head, true, u32::MAX), ResponseHead::Valid { .. }), "{}", head.escape_ascii());
+            assert!(matches!(check_response_head(head, true, u32::MAX, 0), ResponseHead::Valid { .. }), "{}", head.escape_ascii());
         }
         for head in [
             &b"HTTP/1.1 200 OK\r\nX-A: a\rb\r\n\r\n"[..],
@@ -988,7 +1011,7 @@ mod tests {
             b"HTTP/1.1\r\n\r\n",
             b"HTTP/1.1 99999 OK\r\n\r\n",
         ] {
-            assert_eq!(check_response_head(head, true, 0), ResponseHead::Invalid, "{}", head.escape_ascii());
+            assert_eq!(check_response_head(head, true, 0, 0), ResponseHead::Invalid, "{}", head.escape_ascii());
         }
     }
 
@@ -1033,17 +1056,43 @@ mod tests {
         ];
         for &head in heads {
             for accept in [false, true] {
-                if let Some(mut fast) = fast_check(head, accept, 0, |_, _, _| {}) {
+                if let Some(mut fast) = fast_check(head, accept, 0, 0, |_, _, _| {}) {
                     if let ResponseHead::Valid { index, .. } = &mut fast {
                         *index = None;
                     }
-                    assert_eq!(fast, full_check(head, accept, 0), "{} accept={accept}", head.escape_ascii());
+                    assert_eq!(fast, full_check(head, accept, 0, 0), "{} accept={accept}", head.escape_ascii());
                     assert!(matches!(fast, ResponseHead::Valid { rewrite: None, .. }));
                 } else {
-                    let left_as_it_came = matches!(full_check(head, accept, 0), ResponseHead::Valid { rewrite: None, .. });
+                    let left_as_it_came = matches!(full_check(head, accept, 0, 0), ResponseHead::Valid { rewrite: None, .. });
                     assert!(!left_as_it_came, "the fast path gave up on a head left as it came: {} accept={accept}", head.escape_ascii());
                 }
             }
         }
+    }
+
+    /// Rows 15/16 (`reject-forbidden-payload`, `reject-out-of-range-status`): a 1xx or 204
+    /// carrying a `Transfer-Encoding` or a non-zero `Content-Length`, and a status outside
+    /// 100-599, are `Invalid` when the server's mask has the bit; otherwise as before.
+    #[test]
+    fn hardening_rows_15_and_16() {
+        use crate::http_hardening::{HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_HRD_REJ_OOR_STATUS};
+        let forb = b"HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n";
+        assert!(matches!(check_response_head(forb, false, 0, HTTP_HRD_REJ_FORB_PAYLOAD), ResponseHead::Invalid));
+        assert!(matches!(check_response_head(forb, false, 0, 0), ResponseHead::Valid { .. }));
+        let te = b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(matches!(check_response_head(te, false, 0, HTTP_HRD_REJ_FORB_PAYLOAD), ResponseHead::Invalid));
+        let interim = b"HTTP/1.1 100 Continue\r\nContent-Length: 3\r\n\r\n";
+        assert!(matches!(check_response_head(interim, false, 0, HTTP_HRD_REJ_FORB_PAYLOAD), ResponseHead::Invalid));
+        // A zero length, a 304, and a 200 carry no forbidden payload.
+        for head in [&b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"[..],
+                     b"HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\n",
+                     b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"] {
+            assert!(matches!(check_response_head(head, false, 0, HTTP_HRD_REJ_FORB_PAYLOAD), ResponseHead::Valid { .. }), "{head:?}");
+        }
+        for head in [&b"HTTP/1.1 099 X\r\nContent-Length: 0\r\n\r\n"[..], b"HTTP/1.1 600 X\r\nContent-Length: 0\r\n\r\n"] {
+            assert!(matches!(check_response_head(head, false, 0, HTTP_HRD_REJ_OOR_STATUS), ResponseHead::Invalid), "{head:?}");
+            assert!(matches!(check_response_head(head, false, 0, 0), ResponseHead::Valid { .. }), "{head:?}");
+        }
+        assert!(matches!(check_response_head(b"HTTP/1.1 599 X\r\nContent-Length: 0\r\n\r\n", false, 0, HTTP_HRD_REJ_OOR_STATUS), ResponseHead::Valid { .. }));
     }
 }

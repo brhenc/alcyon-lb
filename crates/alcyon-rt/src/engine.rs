@@ -8221,20 +8221,23 @@ impl Engine {
     let _ = crate::statcnt::now_ms();
     configure_maxconn(config);
     configure_rate_limits(config);
-    // The `http-hardening` profiles: the implicit `trusted`/`untrusted` first (so a bind
-    // that names one of them has a stable index), then the declared sections in order.
+    // The `http-hardening` profiles: the implicit `untrusted`, `trusted` and `basic-web`
+    // first (so a bind that names one of them has a stable index), then the declared
+    // sections in order.
     {
         let mut profiles: Vec<(String, bool, u32)> = vec![
             ("untrusted".to_string(), true, alcyon_proto::HTTP_HRD_UNTRUSTED_DEFAULT),
             ("trusted".to_string(), true, alcyon_proto::HTTP_HRD_TRUSTED_DEFAULT),
+            ("basic-web".to_string(), true, alcyon_proto::HTTP_HRD_BASIC_WEB_DEFAULT),
         ];
         for p in &config.http_hardening_profiles {
-            // A section named `untrusted` or `trusted` redefines the implicit profile:
-            // HAProxy resets it to the default, then applies the section's directives,
-            // and the profile is no longer implicit.
+            // A section named `untrusted`, `trusted` or `basic-web` redefines the implicit
+            // profile: HAProxy resets it to the default, then applies the section's
+            // directives, and the profile is no longer implicit.
             let idx = match p.name.as_str() {
                 "untrusted" => Some(0),
                 "trusted" => Some(1),
+                "basic-web" => Some(2),
                 _ => None,
             };
             match idx {
@@ -12898,9 +12901,19 @@ fn register_new_session(
     // The listener's `http-hardening` profile: the session carries the profile index, and
     // the mask is read from the in-memory registry (which `set http-hardening` mutates)
     // per request, so a flip takes effect on the next request of this connection.
+    // `auto` is resolved here, once per connection, from the source address --
+    // `untrusted` for a non-local client, `trusted` otherwise -- as the mux
+    // fallback does; the session then carries a real index, never the sentinel.
     let http_hardening_profile = listener_idx
         .and_then(|i| engine.listeners.get(i))
         .and_then(|l| l.http_hardening_profile)
+        .map(|idx| {
+            if idx == crate::http_hardening::AUTO_PROFILE {
+                crate::http_hardening::resolve_auto(fc_src)
+            } else {
+                idx
+            }
+        })
         .unwrap_or(crate::http_hardening::NO_PROFILE);
     let cli_raw_fd = cli_fd.as_raw_fd();
     // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the
@@ -17989,6 +18002,17 @@ impl EngineDispatcher<'_> {
         let mut checked_facts = None;
         // `index` is the h2 codec's (a canonical start line), not one the check parsed (T618).
         let mut codec_indexed = false;
+        // The `http-hardening` profile of the server this response came from (rows 15/16,
+        // and the trailer deletes in `rewrite_rep_chunk_framing` below): its live mask, as
+        // for the frontend's profile. A server without a profile, or a response with no
+        // server behind it, has no hardening (mask 0). The codec branch below bypasses it:
+        // an h2 server's head was indexed by the codec that wrote it, and H2 enforcement
+        // is slice 5.
+        let hardening = entry
+            .route
+            .target_server_idx
+            .and_then(|srv| proxies[be_idx].srv_set().http_hardening_at(srv))
+            .map_or(0, crate::http_hardening::mask_at);
         if entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp_wait.is_none()) {
             let accept = proxies[be_idx].stats_config.accept_unsafe_response;
             let acc_hres_vio = crate::engine::acc_hres_vio();
@@ -18007,10 +18031,10 @@ impl EngineDispatcher<'_> {
                     }
                     let given = alcyon_proto::response_head::ResponseHead::Valid { status: ix.status, rewrite: None, close_server: false, index: Some(ix) };
                     #[cfg(debug_assertions)]
-                    debug_assert_eq!(given, alcyon_proto::response_head::check_response_head_uncounted(head, accept, acc_hres_vio), "{:?}", String::from_utf8_lossy(head));
+                    debug_assert_eq!(given, alcyon_proto::response_head::check_response_head_uncounted(head, accept, acc_hres_vio, 0), "{:?}", String::from_utf8_lossy(head));
                     given
                 }
-                None => alcyon_proto::response_head::check_response_head_with(head, accept, acc_hres_vio, |at, colon, end| facts.field(head, at, colon, end)),
+                None => alcyon_proto::response_head::check_response_head_with(head, accept, acc_hres_vio, hardening, |at, colon, end| facts.field(head, at, colon, end)),
             };
             if let alcyon_proto::response_head::ResponseHead::Valid { rewrite: None, index: Some(ix), .. } = &checked {
                 checked_facts = facts.finish(head, ix.start as usize);
@@ -18399,7 +18423,7 @@ impl EngineDispatcher<'_> {
             }
             sess.dechunk_rep(head_left);
             // The body that came with the head: its chunk lines as HAProxy writes them.
-            sess.rewrite_rep_chunk_framing();
+            sess.rewrite_rep_chunk_framing(hardening);
             // The early transaction line goes out with the response head (`http_process_res_common`'s
             // `end:` label, reached only when the `http-response` rules let the response through:
             // a `deny` or a `return` answered here never logs `txn_response`): a `log-format`

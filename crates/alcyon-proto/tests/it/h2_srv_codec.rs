@@ -929,7 +929,7 @@ fn the_response_head_index_is_the_checks_of_the_bytes_written() {
         let ix = c.take_head_index();
         assert_eq!(ix.is_some(), indexed, "{status} {fields:?}: {:?}", String::from_utf8_lossy(head));
         if let Some(ix) = ix {
-            assert_eq!(check_response_head(head, false, 0), ResponseHead::Valid { status: ix.status, rewrite: None, close_server: false, index: Some(ix) }, "{status} {fields:?}");
+            assert_eq!(check_response_head(head, false, 0, 0), ResponseHead::Valid { status: ix.status, rewrite: None, close_server: false, index: Some(ix) }, "{status} {fields:?}");
         }
         assert_eq!(c.take_head_index(), None, "taken once");
     }

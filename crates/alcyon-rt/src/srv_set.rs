@@ -199,6 +199,12 @@ struct ServerCells {
     /// one allocates nothing here (no per-connection `setsockopt`). Like `md5sig`, lives in
     /// the `Arc`'d cells, not in [`ServerArrays`].
     tcp_ut: Option<Box<[Option<u32>]>>,
+    /// Each server's `http-hardening` profile index, in `base` order: the profile whose mask
+    /// applies to its responses (rows 15/16), resolved per response from the live registry.
+    /// Built once at load and read plain; absent when no server of the backend has one, so a
+    /// backend without profiles allocates nothing here. Like `tcp_ut`, lives in the `Arc`'d
+    /// cells, not in [`ServerArrays`].
+    http_hardening: Option<Box<[Option<u32>]>>,
     /// Each server's `redir <prefix>`, in `base` order: `GET`/`HEAD` requests to such a
     /// server are a `302` to `<prefix><path>`, the server never contacted. Built once at
     /// load and read plain; absent when no server of the backend has a prefix, so a backend
@@ -650,6 +656,18 @@ impl ServerArrays {
             }
             uts.into_boxed_slice()
         });
+        // Each server's `http-hardening` profile index, in `base` order; `None` when no
+        // server has one. `extras.http_hardening` is sparse (server index, profile), as
+        // `md5sig` above is.
+        let http_hardening = (!extras.http_hardening.is_empty()).then(|| {
+            let mut profiles = vec![None; n];
+            for &(i, idx) in &extras.http_hardening {
+                if let Some(slot) = profiles.get_mut(i as usize) {
+                    *slot = Some(idx);
+                }
+            }
+            profiles.into_boxed_slice()
+        });
         let queue_max = (extras.maxqueue.iter().any(|&(_, m)| m > 0) || dyn_min.is_some()).then(|| {
             let max: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
             for &(i, m) in &extras.maxqueue {
@@ -736,6 +754,7 @@ impl ServerArrays {
                 md5sig,
                 cc,
                 tcp_ut,
+                http_hardening,
                 redir,
                 marked,
                 slowstart,
@@ -2469,6 +2488,23 @@ impl<'a> ServerSet<'a> {
             .srv
             .cells
             .tcp_ut
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(|o| *o)
+    }
+
+    /// Slot `i`'s server's `http-hardening` profile index; `None` for a server without one
+    /// (and for a backend whose servers have none, where the lookup touches only the empty
+    /// `Option`). By slot, not by address, as `tcp_ut_at`.
+    #[must_use]
+    pub fn http_hardening_at(&self, i: usize) -> Option<u32> {
+        if matches!(self.0.ids.srv.slot_names.get(i), Some(Some(SlotName::Custom { .. }))) {
+            return None;
+        }
+        self.0
+            .srv
+            .cells
+            .http_hardening
             .as_ref()
             .and_then(|v| v.get(i))
             .and_then(|o| *o)

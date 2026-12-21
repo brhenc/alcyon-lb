@@ -95,14 +95,16 @@ fn start() -> (Engine, PathBuf, SocketAddr, SocketAddr, std::sync::MutexGuard<'s
 }
 
 /// The expected rows of the `untrusted` profile, as `(number, name, direction, state)`.
-/// Measured on the oracle: rows 1 and 2 are `req`, the rest `-`; rows 2, 10, 11, 12, 13 on.
-const UNTRUSTED_ROWS: [(u32, &str, &str, &str); 13] = [
+/// Measured on HAProxy 3.6-dev1: rows 1, 2, 17, 18, 19 are `req`, rows 15, 16 are
+/// `res`, the rest `-`; rows 2, 5, 6, 10, 11, 12, 13, 14, 15, 16 on (rows 5, 6, 14,
+/// 15, 16 added in 3.6).
+const UNTRUSTED_ROWS: [(u32, &str, &str, &str); 19] = [
     (1, "reject-duplicate-host-header", "req", "off"),
     (2, "reject-lowercase-method", "req", "on"),
     (3, "reject-underscore-in-header-name", "-", "off"),
     (4, "reject-underscore-in-trailer-name", "-", "off"),
-    (5, "delete-underscore-in-header-name", "-", "off"),
-    (6, "delete-underscore-in-trailer-name", "-", "off"),
+    (5, "delete-underscore-in-header-name", "-", "on"),
+    (6, "delete-underscore-in-trailer-name", "-", "on"),
     (7, "delete-unregistered-header-fields", "-", "off"),
     (8, "delete-unregistered-trailer-fields", "-", "off"),
     (9, "delete-all-trailer-fields", "-", "off"),
@@ -110,6 +112,12 @@ const UNTRUSTED_ROWS: [(u32, &str, &str, &str); 13] = [
     (11, "reject-ctl-in-header-trailer", "-", "on"),
     (12, "reject-content-length-with-te", "-", "on"),
     (13, "reject-content-length-leading-zero", "-", "on"),
+    (14, "reject-duplicate-content-length", "-", "on"),
+    (15, "reject-forbidden-payload", "res", "on"),
+    (16, "reject-out-of-range-status", "res", "on"),
+    (17, "reject-advanced-methods", "req", "off"),
+    (18, "reject-unexpected-request-payload", "req", "off"),
+    (19, "reject-unexpected-request-upgrade", "req", "off"),
 ];
 
 /// Sends one lowercase-method request to the frontend and returns the response head.
@@ -142,7 +150,7 @@ fn status_of(fe: SocketAddr, engine: &mut Engine) -> String {
 fn show_lists_profiles_and_options() {
     let (mut engine, sock, _fe, _be, _g) = start();
     let out = cli_cmd(&mut engine, &sock, "show http-hardening");
-    assert_eq!(out, "untrusted (implicit)\ntrusted (implicit)\n\n");
+    assert_eq!(out, "untrusted (implicit)\ntrusted (implicit)\nbasic-web (implicit)\n\n");
 }
 
 #[test]
@@ -271,15 +279,17 @@ fn set_with_bad_on_off_is_a_usage_error() {
 #[test]
 fn set_all_reject_and_all_delete_set_the_right_rows() {
     let (mut engine, sock, _fe, _be, _g) = start();
-    // `all-reject` turns on the reject checks (rows 1, 2, 3, 4, 10, 11, 12, 13); the
-    // delete checks stay as they were (off).
+    // Start from all off (the 3.6 `untrusted` default already has rows 5 and 6 on).
+    assert_eq!(cli_cmd(&mut engine, &sock, "set http-hardening untrusted all off"), "\n");
+    // `all-reject` turns on the reject checks (rows 1, 2, 3, 4, 10, 11, 12, 13, 14,
+    // 15, 16, 17, 18, 19); the delete checks stay off.
     assert_eq!(cli_cmd(&mut engine, &sock, "set http-hardening untrusted all-reject on"), "\n");
     let out = cli_cmd(&mut engine, &sock, "show http-hardening untrusted");
     for line in out.lines() {
         if line.trim().is_empty() { continue; }
         let n: u32 = line.trim_start().split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
         let on = line.ends_with(" on");
-        let reject = matches!(n, 1 | 2 | 3 | 4 | 10 | 11 | 12 | 13);
+        let reject = matches!(n, 1 | 2 | 3 | 4 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19);
         assert_eq!(on, reject, "row {n} must be {reject} after all-reject on: {line:?}");
     }
     // `all-delete` turns on the delete checks (rows 5, 6, 7, 8, 9).

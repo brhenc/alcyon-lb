@@ -175,6 +175,10 @@ pub struct DefaultServerConfig {
     /// `pool-conn-name <expr>`: idle backend connections are partitioned by the evaluated
     /// sample expression (see `srv_parse_pool_conn_name` / `be_calculate_conn_hash`).
     pub pool_conn_name: Option<String>,
+    /// `http-hardening <name>`: the index of the profile applied to the responses from the
+    /// servers that inherit it, or `None` when none is set (including `auto`, which
+    /// keeps the profile unset and so resolves to `trusted` on the back side).
+    pub http_hardening: Option<u32>,
     /// `disabled` / `enabled`: servers declared after start in maintenance.
     pub disabled: bool,
     /// `on-marked-down shutdown-sessions`: the server's streams end the moment it is marked
@@ -640,6 +644,11 @@ pub struct ServerExtras {
     /// value is stored here. Sparse, as most servers have none: kept here, not in `Server`,
     /// whose size is bounded in `struct_sizes.rs`.
     pub tcp_ut: Vec<(u32, u32)>,
+    /// The `http-hardening <name>` profile index of each server that has one (its own, or
+    /// inherited from `default-server`): the `http-hardening` checks applied to the
+    /// responses from that server. Sparse, as most servers have none: kept here, not in
+    /// `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub http_hardening: Vec<(u32, u32)>,
     /// The port offset of each server whose address has a `+N`/`-N` port (`SRV_F_MAPPORTS`
     /// with an offset): the proxy connects to the client's destination port plus this.
     /// Sparse, as most servers have a fixed port: kept here, not in `Server`, whose size is
@@ -713,6 +722,13 @@ impl ServerExtras {
     #[must_use]
     pub fn slowstart(&self, idx: usize) -> u32 {
         self.slowstart.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, s)| *s)
+    }
+
+    /// The `http-hardening` profile index on server `idx` after `default-server`
+    /// inheritance, or `None` when none was written for it.
+    #[must_use]
+    pub fn http_hardening(&self, idx: usize) -> Option<u32> {
+        self.http_hardening.iter().find(|(i, _)| *i as usize == idx).map(|(_, h)| *h)
     }
 
     /// The name the address of server `idx` was written as, if it was one.
@@ -918,6 +934,7 @@ impl Server {
             redir: extras.redir.iter().find(|(i, _)| at(*i)).map(|(_, r)| r.to_string()),
             cc: extras.cc.iter().find(|(i, _)| at(*i)).map(|(_, c)| c.to_string()),
             pool_conn_name: extras.pool_conn_name.iter().find(|(i, _)| at(*i)).map(|(_, e)| e.to_string()),
+            http_hardening: extras.http_hardening(index),
             disabled: self.disabled,
             on_marked_down_shutdown: self.on_marked_down_shutdown,
             on_marked_up_shutdown_backup: self.on_marked_up_shutdown_backup,

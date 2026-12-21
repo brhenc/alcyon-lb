@@ -1868,8 +1868,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             }
             // NEW-IN-3.5: apply an `http-hardening` profile to the requests received on this
             // listener. The profile is resolved against the registry of declared sections
-            // (the implicit `trusted`/`untrusted` and, for a local client, `auto`); a profile
-            // that is not yet declared is refused (`L11`).
+            // (the implicit `trusted`/`untrusted`); `auto` is kept unset (`AUTO_PROFILE`)
+            // and resolved per connection from the source address. A profile that is not
+            // yet declared is refused (`L11`).
             "http-hardening" => {
                 let a = arg(i, "expects a profile name as argument")?;
                 let idx = crate::ast::http_hardening::profile_index(&a.text).ok_or_else(|| {

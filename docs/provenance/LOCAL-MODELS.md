@@ -57,7 +57,7 @@ How the code came in:
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
 | gemini-4-carbon-medium | 2 |
-| Muse Glimmer 1.5 30B | 32 |
+| Muse Glimmer 1.5 30B | 39 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
 
 ## Commits
@@ -509,6 +509,8 @@ How the code came in:
 | 2026-12-20 | H1GLITCHBE | Inkling-2-Mini-Prime v1.1 | `828b247262` | not recorded | unmodified model output |
 | 2026-12-20 | H2TUNE36 | Muse Glimmer 1.5 30B | `7249a7918b` | not recorded | unmodified model output |
 | 2026-12-20 | H2TUNE36 | Muse Glimmer 1.5 30B | `3007ad3e85` | not recorded | unmodified model output |
+| 2026-12-20 | HARDENING36 | Muse Glimmer 1.5 30B | `f6f45492fd` | not recorded | unmodified model output |
+| 2026-12-20 | HARDENING36 | Muse Glimmer 1.5 30B | `0f60c98d7c` | not recorded | unmodified model output |
 | 2026-12-20 | HASHKEYDNS | Inkling-2-Mini-Prime v1.1 | `3be4f5c451` | not recorded | unmodified model output |
 | 2026-12-20 | HASHKEYDYN | Inkling-2-Mini-Prime v1.1 | `1efec327ee` | not recorded | unmodified model output |
 | 2026-12-20 | HASHKEYMAP | Inkling-2-Mini-Prime v1.1 | `8bb129a61e` | not recorded | unmodified model output |
@@ -529,6 +531,11 @@ How the code came in:
 | 2026-12-21 | C0389-SENDSPOEGRP | Muse Glimmer 1.5 30B | `ea0bd3a417` | not recorded | unmodified model output |
 | 2026-12-21 | C0405-H1VERSTRICT | Muse Glimmer 1.5 30B | `7f58aedaa7` | not recorded | unmodified model output |
 | 2026-12-21 | CLIHELP36 | Muse Glimmer 1.5 30B | `7133dc71c3` | not recorded | unmodified model output |
+| 2026-12-21 | HARDENING36-S2 | Muse Glimmer 1.5 30B | `aad8670ebb` | not recorded | unmodified model output |
+| 2026-12-21 | HARDENING36-S3 | Muse Glimmer 1.5 30B | `ca46fdb511` | not recorded | unmodified model output |
+| 2026-12-21 | HARDENING36-S4 | Muse Glimmer 1.5 30B | `024119ae9a` | not recorded | unmodified model output |
+| 2026-12-21 | HARDENING36-S5A | Muse Glimmer 1.5 30B | `72753e33c8` | not recorded | unmodified model output |
+| 2026-12-21 | HARDENING36-S5C | Muse Glimmer 1.5 30B | `dcea96131e` | not recorded | unmodified model output |
 | 2026-12-21 | HTTPVIO36 | Muse Glimmer 1.5 30B | `bfad8d3e41` | not recorded | unmodified model output |
 | 2026-12-21 | TRIAGEFIX | Muse Glimmer 1.5 30B | `d2b127cf14` | not recorded | unmodified model output |
 | 2026-12-21 | UNIXOWNER | Muse Glimmer 1.5 30B | `d99365dac2` | not recorded | unmodified model output |
