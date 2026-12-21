@@ -107,7 +107,7 @@ pub(crate) fn parse_listen_header(
         addr,
         binds: Vec::new(),
         mode,
-        disabled: false,
+        disabled: defaults.is_some_and(|d| d.disabled),
         be_unpublished: false,
         id: None,
         guid: None,
@@ -256,7 +256,7 @@ pub(crate) fn parse_frontend_header(
         bind: None,
         binds: Vec::new(),
         mode,
-        disabled: false,
+        disabled: defaults.is_some_and(|d| d.disabled),
         id: None,
         guid: None,
         description: None,
@@ -422,7 +422,7 @@ fn backend_from_parts(
         persist: defaults.is_some_and(|d| d.persist),
         checkcache: defaults.is_some_and(|d| d.checkcache),
         mode,
-        disabled: false,
+        disabled: defaults.is_some_and(|d| d.disabled),
         be_unpublished: false,
         id: None,
         guid,
@@ -552,7 +552,17 @@ pub(crate) fn parse_listen_directive(
             Ok(())
         }
         "disabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'disabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             proxy.disabled = true;
+            Ok(())
+        }
+        "enabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'enabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            proxy.disabled = false;
             Ok(())
         }
         "be-unpublished" => {
@@ -878,7 +888,17 @@ pub(crate) fn parse_frontend_directive(
         "id" => parse_proxy_id(&mut fe.id, tokens, kw),
         "guid" => parse_proxy_guid(&mut fe.guid, tokens, kw),
         "disabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'disabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             fe.disabled = true;
+            Ok(())
+        }
+        "enabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'enabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            fe.disabled = false;
             Ok(())
         }
         "be-unpublished" => Err(ConfigError::new(
@@ -1032,7 +1052,17 @@ pub(crate) fn parse_backend_directive(
         "id" => parse_proxy_id(&mut be.id, tokens, kw),
         "guid" => parse_proxy_guid(&mut be.guid, tokens, kw),
         "disabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'disabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
             be.disabled = true;
+            Ok(())
+        }
+        "enabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'enabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            be.disabled = false;
             Ok(())
         }
         "be-unpublished" => {

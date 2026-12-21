@@ -50,6 +50,9 @@ pub enum HttpRestrictReqHdrNames {
 pub struct DefaultsSection {
     /// Operating mode (tcp, http).
     pub mode: Option<Mode>,
+    /// `disabled` (or a later `enabled`) in `defaults`: proxies that inherit from it start
+    /// disabled unless their own section says `enabled`.
+    pub disabled: bool,
     /// Configured timeouts.
     pub timeouts: TimeoutConfig,
     /// Default retries count.

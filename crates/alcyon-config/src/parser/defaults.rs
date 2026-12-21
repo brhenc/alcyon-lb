@@ -19,6 +19,20 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "default_backend" => parse_default_backend(&mut defaults.default_backend, tokens, kw),
+        "disabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'disabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            defaults.disabled = true;
+            Ok(())
+        }
+        "enabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'enabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            defaults.disabled = false;
+            Ok(())
+        }
         "timeout" => parse_timeout_directive(&mut defaults.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => {
             let mut r = defaults.retries.unwrap_or(0);
