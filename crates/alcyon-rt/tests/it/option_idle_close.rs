@@ -105,22 +105,27 @@ fn keepalive_backend() -> SocketAddr {
     addr
 }
 
-/// A backend that holds each request for `delay` before answering.
-fn slow_backend(delay: Duration) -> SocketAddr {
+/// A backend that holds each request for `delay` before answering. The receiver gets one
+/// message per request, once the backend has read it, so a test can act while the request
+/// is known to be in flight.
+fn slow_backend(delay: Duration) -> (SocketAddr, std::sync::mpsc::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind backend");
     let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            let tx = tx.clone();
             thread::spawn(move || {
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf);
+                let _ = tx.send(());
                 thread::sleep(delay);
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             });
         }
     });
-    addr
+    (addr, rx)
 }
 
 struct Alcyon {
@@ -394,13 +399,15 @@ fn i7_inherited_option_stays_open_then_closes() {
 /// `connection: close`, then the process exits 0.
 #[test]
 fn i8_in_flight_request_completes_then_closes() {
-    let be = slow_backend(Duration::from_millis(300));
+    let (be, in_flight) = slow_backend(Duration::from_millis(300));
     let fe = common::reserve_addr();
     let mut alcyon = Alcyon::start(&http_config(fe, be, "", "", ""), fe);
 
     let mut client = TcpStream::connect(fe).expect("connect");
     send_get(&mut client, "/1");
-    thread::sleep(Duration::from_millis(100));
+    // Signal only once the backend has the request: a fixed sleep raced the forwarding
+    // under load, and USR1 then found an idle connection and closed it.
+    in_flight.recv_timeout(Duration::from_secs(5)).expect("backend never got the request");
 
     alcyon.signal(Signal::Usr1);
 
