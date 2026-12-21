@@ -733,6 +733,9 @@ fn main() {
         alcyon_config::env::set_file(&config_files[0].display().to_string());
     }
     alcyon_config::set_resolve_dontfail(opts.ignore_resolve_fail);
+    // The `-W` master (this process, before any worker child) does not create the
+    // implicit `resolvers default` section; workers do.
+    alcyon_config::set_master_process(opts.master_worker && master_dir.is_none());
     // Set up the `default-path` context: the file starts of the merged configuration and the
     // working directory (after any `-C`), so the relative paths named in the configuration are
     // resolved against the right base when they are read. Alcyon does not `chdir()`, so every

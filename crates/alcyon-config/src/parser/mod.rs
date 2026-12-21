@@ -815,6 +815,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         list.resolve().map_err(|(line, msg)| ConfigError::new(line, 1, msg))?;
     }
 
+    // The implicit `default` section (`resolvers_create_default`): before the checks
+    // that look sections up by name, so `resolvers default` and `do-resolve(...,default)`
+    // find it when no section declares it.
+    resolvers::add_implicit_default(&mut resolvers, resolvers::RESOLV_CONF);
     resolvers::check_resolvers(&resolvers);
     check_do_resolve(&mut listens, &mut frontends, &mut backends, &resolvers)?;
     check_server_resolvers(&listens, &backends, &resolvers)?;
@@ -935,6 +939,22 @@ thread_local! {
     /// `-dr`: a server whose name does not resolve starts in maintenance instead of failing
     /// the load (`GTUNE_RESOLVE_DONTFAIL`).
     static RESOLVE_DONTFAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// This process is the `-W` master (no worker child yet): the implicit `default`
+    /// resolvers section is not created in it (`resolvers_create_default`'s `if (master)`).
+    static MASTER_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next [`parse_str`] on this thread runs in the `-W` master process.
+pub fn set_master_process(on: bool) {
+    MASTER_PROCESS.with(|c| c.set(on));
+}
+
+/// Whether the next [`parse_str`] on this thread runs in the `-W` master process.
+pub(crate) fn in_master_process() -> bool {
+    MASTER_PROCESS.with(|c| c.get())
 }
 
 thread_local! {

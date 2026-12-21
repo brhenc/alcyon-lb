@@ -36,6 +36,7 @@ mod connection_limits;
 mod cookie_config;
 mod counters_mode;
 mod crypto_provider;
+mod default_resolvers;
 mod differential;
 mod env_expansion;
 mod global_identity;
