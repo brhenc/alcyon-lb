@@ -42,37 +42,24 @@ const KNOWN_OPTIONS: &[&str] = &[
     "set-total-time",
 ];
 
-/// A `filter` line in a `backend` or a `listen` section: `filter spoe` is refused by name
-/// (C0388 implements it on frontends only); any other filter type is the section's usual
-/// unknown keyword.
-pub(crate) fn refuse_filter(tokens: &[Token], kw: &Token, section: &str) -> Result<(), ConfigError> {
-    if tokens.get(1).is_some_and(|t| t.text == "spoe") {
-        return Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            format!("'filter spoe' is only supported in frontend sections, not in '{section}' sections"),
-        ));
-    }
-    Err(ConfigError::new(kw.line, kw.col, format!("unknown keyword 'filter' in '{section}' section")))
+/// A `filter spoe` line in a `backend` or a `listen` section, refused by name (C0388
+/// implements it on frontends only). The caller matched `filter spoe`; other filter types
+/// go to the bwlim parser.
+pub(crate) fn refuse_filter(kw: &Token, section: &str) -> Result<(), ConfigError> {
+    Err(ConfigError::new(
+        kw.line,
+        kw.col,
+        format!("'filter spoe' is only supported in frontend sections, not in '{section}' sections"),
+    ))
 }
 
 /// Parses one `filter spoe [engine <id>] config <file>` line of a frontend, loading and
-/// parsing the config file. Other filter types are refused by name.
+/// parsing the config file. The caller matched `filter spoe`.
 pub(crate) fn parse_spoe_filter(
     filters: &mut Vec<SpoeFilter>,
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let Some(ty) = tokens.get(1) else {
-        return Err(ConfigError::new(kw.line, kw.col, "'filter' expects a filter type.".to_string()));
-    };
-    if ty.text != "spoe" {
-        return Err(ConfigError::new(
-            ty.line,
-            ty.col,
-            format!("unknown filter type '{}'", ty.text),
-        ));
-    }
     let mut engine: Option<String> = None;
     let mut config: Option<String> = None;
     let mut i = 2;
@@ -207,7 +194,7 @@ fn parse_spoe_file(
                 Some(Section::Message(idx)) => parse_message_directive(&mut messages[idx], tokens, first, &err)?,
                 Some(Section::Group(idx)) => parse_group_directive(&mut groups[idx], tokens, first, &err)?,
                 None => {
-                    return Err(err(first, format!("unknown keyword '{}' in SPOE configuration file.", first.text)));
+                    return Err(err(first, format!("unknown keyword '{}' out of section.", first.text)));
                 }
             },
         }

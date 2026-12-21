@@ -120,3 +120,40 @@ fn a_bad_acceptable_violation_list_is_refused_as_haproxy_words_it() {
         assert!(got.ends_with(&want), "{list}:\n got {got}\nwant {want}");
     }
 }
+
+/// UNIXOWNER: `stats socket` `uid`/`gid`/`user`/`group` without a value, or naming no user
+/// or group, fail the load with 3.6-dev1's text; a group that exists sets the gid.
+#[test]
+fn stats_socket_owner_options_are_checked_at_parse_time() {
+    let sock = |opts: &str| global(&format!("stats socket /tmp/alcyon-edges-1221.sock {opts}"));
+    for (opts, want) in [
+        ("uid", "'stats socket' : ''uid' : missing value'"),
+        ("gid", "'stats socket' : ''gid' : missing value'"),
+        ("user", "'stats socket' : ''user' : missing user name'"),
+        ("user nosuchuser9", "'stats socket' : 'user' : unknown user name 'nosuchuser9'"),
+        ("group", "'stats socket' : ''group' : missing group name'"),
+        ("group nosuchgroup9", "'stats socket' : 'group' : unknown group name 'nosuchgroup9'"),
+    ] {
+        let msg = sock(opts).expect_err(opts).message;
+        assert!(msg.contains(want), "{opts}: {msg}");
+    }
+    let gid = nix::unistd::getgid();
+    let name = nix::unistd::Group::from_gid(gid).expect("getgrgid").expect("own group").name;
+    let cfg = sock(&format!("group {name} level admin")).expect("own group");
+    assert_eq!(cfg.global.expect("global").stats_socket_gid, Some(gid.as_raw() as i32));
+}
+
+/// Rule arities and keywords that 3.6-dev1 refuses (the wording differs; the refusal is
+/// what is checked): `do-ocsp-request status-var` with no name, `set-bandwidth-limit`
+/// with no filter, with `limit` and no value, or with an unknown word, and an
+/// `http-request send-spoe-group` with one argument.
+#[test]
+fn malformed_ocsp_bandwidth_and_spoe_group_rules_are_refused() {
+    const BW: &str = "  filter bwlim-out lim default-limit 1k default-period 1s\n";
+    refused("  http-request do-ocsp-request status-var\n");
+    refused(&format!("{BW}  http-request set-bandwidth-limit\n"));
+    refused(&format!("{BW}  http-request set-bandwidth-limit lim limit\n"));
+    refused(&format!("{BW}  http-request set-bandwidth-limit lim bogus 1\n"));
+    let msg = refused("  http-request send-spoe-group eng\n");
+    assert!(msg.contains("expects 2 arguments: <engine-id> <group-id>"), "{msg}");
+}

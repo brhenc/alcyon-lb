@@ -717,13 +717,6 @@ impl ServerExtras {
         self.minconn.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, m)| *m)
     }
 
-    /// The `slowstart` warm-up in seconds of server `idx` after `default-server`
-    /// inheritance: 0 (no warm-up) when none was written for it.
-    #[must_use]
-    pub fn slowstart(&self, idx: usize) -> u32 {
-        self.slowstart.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, s)| *s)
-    }
-
     /// The `http-hardening` profile index on server `idx` after `default-server`
     /// inheritance, or `None` when none was written for it.
     #[must_use]

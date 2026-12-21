@@ -443,3 +443,59 @@ fn agent_backend_must_exist() {
     assert!(err.message.contains("spoe-be"), "{err:?}");
     assert!(err.message.contains("unknown backend"), "{err:?}");
 }
+
+/// The SPOE file's refusals and the `timeout processing` units, each measured on 3.6-dev1
+/// with `-c` (2026-12-21, batch-1221 covercheck). Alcyon's text is checked where it is
+/// the oracle's; `acl` in a spoe-message, which 3.6-dev1 takes, is refused by name (C0388
+/// runs the unconditional event only), and so is a filter type other than spoe/bwlim.
+#[test]
+fn spoe_file_edges_follow_haproxy() {
+    const AG: &str = "spoe-agent sample\n  messages m\n  groups g\n  timeout processing 2s\n  use-backend spoe-be\n";
+    const MSG: &str = "spoe-message m\n  args a=src\n  event on-frontend-http-request\n";
+    const GRP: &str = "spoe-group g\n  messages m\n";
+    let parse = |body: String| {
+        let conf = spoe_file(&format!("[sample]\n{body}"));
+        parse_with_filter(&conf, &format!("filter spoe engine sample config {}", conf.path().display()))
+    };
+    for (body, want) in [
+        (format!("bogus x\n{AG}{MSG}{GRP}"), "unknown keyword 'bogus' out of section."),
+        (format!("spoe-agent\n{MSG}{GRP}"), "missing name for spoe-agent section."),
+        (format!("{AG}spoe-message\n{GRP}"), "missing name for spoe-message section."),
+        (format!("{AG}{MSG}{MSG}{GRP}"), "spoe-message section 'm' has the same name as another one declared"),
+        (format!("{AG}{MSG}spoe-group\n"), "missing name for spoe-group section."),
+        (format!("{AG}{MSG}{GRP}{GRP}"), "spoe-group section 'g' has the same name as another one declared"),
+        (format!("{AG}{MSG}{GRP}  bogus 1\n"), "unknown keyword 'bogus' in spoe-group section."),
+        (format!("{}{MSG}{GRP}", AG.replace("groups g", "groups nogrp")), "SPOE agent 'sample' try to use undefined SPOE group 'nogrp'"),
+        (format!("{}{MSG}{GRP}", AG.replace("use-backend spoe-be", "use-backend")), "'use-backend' expects a backend name."),
+        (format!("{AG}  bogus 1\n{MSG}{GRP}"), "unknown keyword 'bogus' in spoe-agent section."),
+        (format!("{AG}  timeout\n{MSG}{GRP}"), "'timeout' expects 'hello', 'idle' and 'processing'."),
+        (format!("{AG}  timeout processing\n{MSG}{GRP}"), "'timeout processing' expects an integer value (in milliseconds)."),
+        (format!("{AG}  timeout foo 1s\n{MSG}{GRP}"), "'timeout' supports 'processing' (got foo)."),
+        (format!("{AG}  option\n{MSG}{GRP}"), "'option' expects an option name."),
+        (format!("{AG}  no option var-prefix\n{MSG}{GRP}"), "negation is not supported for option 'var-prefix'."),
+        (format!("{AG}  option var-prefix\n{MSG}{GRP}"), "'option var-prefix' expects a value."),
+        (format!("{AG}  option bogus\n{MSG}{GRP}"), "bogus"),
+        (format!("{AG}{MSG}  args foo\n{GRP}"), "'args'"),
+        (format!("{AG}{MSG}  event\n{GRP}"), "missing event name."),
+        (format!("{AG}{MSG}  acl a src 1.2.3.4\n{GRP}"), "'acl' in spoe-message is not supported by Alcyon"),
+    ] {
+        let err = parse(body.clone()).expect_err(&body);
+        assert!(err.message.contains(want), "{body}\n{err:?}");
+    }
+    for (value, ms) in [("500", 500), ("1m", 60_000), ("1h", 3_600_000), ("1d", 86_400_000)] {
+        let cfg = parse(format!("{}{MSG}{GRP}", AG.replace("processing 2s", &format!("processing {value}")))).expect(value);
+        assert_eq!(cfg.frontends[0].spoe_filters[0].agent.processing_timeout, Some(Duration::from_millis(ms)), "{value}");
+    }
+}
+
+/// `filter` with no type, or of a type Alcyon does not run, in a frontend or a backend:
+/// refused by name (3.6-dev1 takes `filter trace`).
+#[test]
+fn other_filter_types_are_refused() {
+    for filter in ["filter", "filter trace"] {
+        let conf = spoe_file(SPOE_CONF);
+        assert!(parse_with_filter(&conf, filter).is_err(), "{filter}");
+    }
+    let err = parse_str(&format!("{DEFAULTS}backend be\n  filter trace\n  server s 127.0.0.1:1\n")).expect_err("backend filter trace");
+    assert!(err.message.contains("'filter trace' is not supported by Alcyon"), "{err:?}");
+}
