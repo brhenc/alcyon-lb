@@ -567,7 +567,7 @@ pub(crate) fn parse_time_ms(text: &str) -> Result<u32, String> {
 
 /// A size as `parse_size_err` reads it: digits, then an optional `k`, `m` or `g` (either
 /// case), the result within 32 bits. An overflow names the character that overflowed.
-fn parse_size_u32(text: &str) -> Result<u32, String> {
+pub(crate) fn parse_size_u32(text: &str) -> Result<u32, String> {
     if !text.starts_with(|c: char| c.is_ascii_digit()) {
         return Err(format!("unexpected character '{}'.", text.chars().next().unwrap_or('\0')));
     }
@@ -595,6 +595,59 @@ fn parse_size_u32(text: &str) -> Result<u32, String> {
         return Err(format!("unexpected character '{extra}'."));
     }
     value.checked_mul(1 << shift).ok_or_else(|| format!("unexpected character '{unit}'."))
+}
+
+/// `set-bandwidth-limit <name> [limit <size>] [period <time>]` (`list` is the rule list,
+/// `arg_at` where the name stands): the arguments come in either order, a repeated one
+/// replaces the one before, and each omitted one takes the filter's default at run time.
+/// Gives the name, the two arguments and the index where the condition starts.
+pub(crate) fn parse_set_bandwidth_limit_args(
+    list: &str,
+    tokens: &[Token],
+    act_token: &Token,
+    arg_at: usize,
+) -> Result<(String, Option<u32>, Option<u32>, usize), ConfigError> {
+    let Some(name) = tokens.get(arg_at).filter(|t| t.text != "if" && t.text != "unless") else {
+        return Err(ConfigError::new(
+            act_token.line,
+            act_token.col,
+            format!("error detected while parsing '{list} set-bandwidth-limit' rule : expects a filter name."),
+        ));
+    };
+    let name = name.text.clone();
+    let mut limit = None;
+    let mut period_ms = None;
+    let mut i = arg_at + 1;
+    while let Some(t) = tokens.get(i).filter(|t| t.text != "if" && t.text != "unless") {
+        let Some(value) = tokens.get(i + 1) else {
+            return Err(ConfigError::new(
+                t.line,
+                t.col,
+                format!("error detected while parsing '{list} set-bandwidth-limit' rule : '{kind}' expects a value.", kind = t.text),
+            ));
+        };
+        match t.text.as_str() {
+            "limit" => {
+                limit = Some(parse_size_u32(&value.text).map_err(|_| ConfigError::new(
+                    value.line,
+                    value.col,
+                    format!("'limit': invalid size value or unknown fetch method '{}'.", value.text),
+                ))?);
+            }
+            "period" => {
+                period_ms = Some(parse_time_ms(&value.text).map_err(|m| ConfigError::new(value.line, value.col, format!("'period': {m}")))?);
+            }
+            other => {
+                return Err(ConfigError::new(
+                    t.line,
+                    t.col,
+                    format!("error detected while parsing '{list} set-bandwidth-limit' rule : unknown keyword '{other}'."),
+                ))
+            }
+        }
+        i += 2;
+    }
+    Ok((name, limit, period_ms, i))
 }
 
 /// `wait-for-body time <time> [ at-least <bytes> ] [ if|unless <cond> ]` for
@@ -1120,6 +1173,13 @@ fn parse_http_req_rule_at(
             action: HttpReqAction::SetRetries { value },
             cond,
         });
+    } else if act_str == "set-bandwidth-limit" {
+        let (name, limit, period_ms, next) = parse_set_bandwidth_limit_args("http-request", tokens, act_token, 2)?;
+        let cond = expect_cond_at(tokens, next, act_token)?;
+        return Ok(HttpReqRule {
+            action: HttpReqAction::SetBandwidthLimit { name, limit, period_ms },
+            cond,
+        });
     } else if act_str == "redirect" {
         let (rule, cond) = parse_req_redirect(tokens)?;
         return Ok(HttpReqRule { action: HttpReqAction::Redirect(rule), cond });
@@ -1500,6 +1560,13 @@ fn parse_http_res_rule_at(
         let cond = expect_cond_in("http-response", tokens, if reason.is_some() { 5 } else { 3 }, act_token)?;
         return Ok(HttpResRule {
             action: HttpResAction::SetStatus { status, reason },
+            cond,
+        });
+    } else if act_str == "set-bandwidth-limit" {
+        let (name, limit, period_ms, next) = parse_set_bandwidth_limit_args("http-response", tokens, act_token, 2)?;
+        let cond = expect_cond_in("http-response", tokens, next, act_token)?;
+        return Ok(HttpResRule {
+            action: HttpResAction::SetBandwidthLimit { name, limit, period_ms },
             cond,
         });
     } else if act_str == "capture" {

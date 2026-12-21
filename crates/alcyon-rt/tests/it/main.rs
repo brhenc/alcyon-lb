@@ -76,6 +76,7 @@ mod anonymous_acl_patterns;
 mod backend_reuse_dead_idle;
 mod backend_tls;
 mod backup_servers;
+mod bwlim;
 mod base32_sdbm;
 mod binary_var_bytes;
 mod bc_info;

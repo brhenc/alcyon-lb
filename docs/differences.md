@@ -173,7 +173,7 @@ without it. HAProxy accepts them (when built with the feature).
 | family | refused keywords |
 |---|---|
 | Lua | `lua-load`, `lua-load-per-thread`, `lua-prepend-path`, `tune.lua.*`, `http-request` / `http-response` actions `lua.<name>`, `tcp-request ... lua.<name>` ("lua actions require Lua support"), `lua.<name>` fetches and converters in `%[...]`, `use-service` as a section keyword and `tcp-request content use-service` (`http-request use-service prometheus-exporter` works, see below) |
-| SPOE and filters | `filter spoe`, `filter compression`, any `filter` line |
+| SPOE and filters | `filter spoe`, `filter compression`, and any `filter` line other than `filter bwlim-in` / `filter bwlim-out` in per-stream mode (`default-limit` / `default-period`, with `set-bandwidth-limit` in `http-request`, `http-response` and `tcp-request content`); the shared mode (`key` / `table` / `limit` / `period`) is refused |
 | Compression | `compression algo/type/offload/...` |
 | Peers | `peers` sections, `stick-table ... peers <name>` |
 | Cache | `cache` sections, `http-request cache-use`, `http-response cache-store` |

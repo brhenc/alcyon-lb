@@ -19,6 +19,7 @@ fn server_stays_184_bytes() {
 
 #[test]
 fn proxy_stays_1656_bytes() {
+    // C0383's `bwlim_filters` lives in `ProxyIdInfo` (the box), not here.
     assert!(
         size_of::<alcyon_rt::engine::Proxy>() <= 1656,
         "Proxy grew to {} bytes (bound 1656): box the new field",
@@ -91,6 +92,9 @@ fn server_check_state_stays_small() {
 /// from 1528 to 1416 bytes and ratcheting `SessionEntry` down from 1632 to 1520.
 #[test]
 fn session_entry_stays_small() {
+    // C0383's `StreamCore::bwlim` shares the one rare-state box with `req_ws`
+    // (`Option<Box<RareStream>>`), allocated only when a `set-bandwidth-limit` rule
+    // fires or a websocket upgrade is in flight: no size was added.
     let sess = size_of::<alcyon_rt::proxy::TcpSession>();
     assert!(sess <= 1416, "TcpSession grew to {sess} bytes (bound 1416): one is held per client connection, box the new field");
     let n = size_of::<alcyon_rt::engine::SessionEntry>();
@@ -124,6 +128,8 @@ fn h2_role_stays_small() {
 /// with nothing boxed on the H1 path so `TcpSession` stays at 1416 bytes.
 #[test]
 fn stream_core_stays_small() {
+    // C0383's `bwlim` shares the one rare-state box with `req_ws` (see
+    // `session_entry_stays_small`): no size was added.
     let n = size_of::<alcyon_rt::proxy::StreamCore>();
     assert!(
         n <= 1040,

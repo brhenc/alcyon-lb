@@ -214,6 +214,14 @@ pub enum HttpReqAction {
     SetRetries {
         value: RetriesValue,
     },
+    /// `set-bandwidth-limit <name> [limit <size>] [period <time>]`: throttle this stream
+    /// through the `filter bwlim-*` named `name`; each of `limit` and `period` omitted
+    /// takes the filter's `default-limit` / `default-period` (period in ms).
+    SetBandwidthLimit {
+        name: String,
+        limit: Option<u32>,
+        period_ms: Option<u32>,
+    },
     /// `http-request redirect location|prefix|scheme <fmt> [options]`.
     Redirect(RedirectRule),
     StrictMode {
@@ -445,6 +453,14 @@ pub enum HttpResAction {
     SetTimeout {
         timeout_type: String,
         timeout_val: String,
+    },
+    /// `set-bandwidth-limit <name> [limit <size>] [period <time>]`: throttle this stream
+    /// through the `filter bwlim-*` named `name`; each of `limit` and `period` omitted
+    /// takes the filter's `default-limit` / `default-period` (period in ms).
+    SetBandwidthLimit {
+        name: String,
+        limit: Option<u32>,
+        period_ms: Option<u32>,
     },
     /// `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`, as the [`HttpReqAction`]
     /// variants of the same name, run when the response arrives.

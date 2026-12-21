@@ -31,6 +31,86 @@ pub(crate) fn parse_send_name_header(tokens: &[Token], kw: &Token) -> Result<Str
     Ok(name.to_string())
 }
 
+/// `filter bwlim-in|bwlim-out <name> default-limit <size> default-period <time>`:
+/// the per-stream bandwidth filter (C0383). Only the per-stream mode is taken; the
+/// shared mode (`key`/`table`) and every other filter type are refused by name.
+fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+    let Some(kind) = tokens.get(1) else {
+        return Err(ConfigError::new(kw.line, kw.col, "'filter' expects a filter type."));
+    };
+    let direction = match kind.text.as_str() {
+        "bwlim-in" => BwlimDirection::In,
+        "bwlim-out" => BwlimDirection::Out,
+        other => {
+            return Err(ConfigError::new(
+                kind.line,
+                kind.col,
+                format!("'filter {other}' is not supported by Alcyon (only bwlim-in and bwlim-out, in per-stream mode)"),
+            ))
+        }
+    };
+    let Some(name) = tokens.get(2) else {
+        return Err(ConfigError::new(kind.line, kind.col, format!("'filter {}' expects a filter name.", kind.text)));
+    };
+    if filters.iter().any(|f| f.name == name.text) {
+        return Err(ConfigError::new(
+            name.line,
+            name.col,
+            format!("'filter' : bwlim filter '{}' already declared for proxy '{proxy_name}'", name.text),
+        ));
+    }
+    let fail = |at: &Token, msg: String| ConfigError::new(at.line, at.col, msg);
+    let mut default_limit = None;
+    let mut default_period_ms = None;
+    let mut i = 3;
+    while let Some(t) = tokens.get(i) {
+        let Some(value) = tokens.get(i + 1) else {
+            return Err(fail(t, format!("'filter {}' : <{}> option expects a value.", kind.text, t.text)));
+        };
+        match t.text.as_str() {
+            "default-limit" => {
+                default_limit = Some(super::rules_http::parse_size_u32(&value.text).map_err(|m| {
+                    fail(
+                        value,
+                        format!(
+                            "'filter' : '{}' : <default-limit> : invalid size value or unknown fetch method '{}'. {m}",
+                            kind.text, value.text
+                        ),
+                    )
+                })?);
+            }
+            "default-period" => {
+                default_period_ms = Some(super::rules_http::parse_time_ms(&value.text).map_err(|m| {
+                    fail(value, format!("'filter' : '{}' : <default-period> : {m}", kind.text))
+                })?);
+            }
+            "key" | "table" | "limit" | "period" => {
+                return Err(fail(
+                    t,
+                    format!(
+                        "'filter {}' : the shared mode (key/table) is not supported by Alcyon (per-stream mode only)",
+                        kind.text
+                    ),
+                ))
+            }
+            other => {
+                return Err(fail(t, format!("'filter {}' : unknown keyword '{other}'.", kind.text)))
+            }
+        }
+        i += 2;
+    }
+    // `HAProxy` reads a 0 as an option that was not given at all, and names the period
+    // first when both are missing.
+    let Some(default_period_ms) = default_period_ms.filter(|v| *v > 0) else {
+        return Err(ConfigError::new(kw.line, kw.col, format!("'filter' : '{}' : <default-period> option is missing", kind.text)));
+    };
+    let Some(default_limit) = default_limit.filter(|v| *v > 0) else {
+        return Err(ConfigError::new(kw.line, kw.col, format!("'filter' : '{}' : <default-limit> option is missing", kind.text)));
+    };
+    filters.push(BwlimFilter { direction, name: name.text.clone(), default_limit, default_period_ms });
+    Ok(())
+}
+
 pub(crate) fn parse_listen_header(
     tokens: &[Token],
     kw: &Token,
@@ -181,6 +261,7 @@ pub(crate) fn parse_listen_header(
         balance_set: defaults.is_some_and(|d| d.balance.is_some()),
         allbackups: defaults.is_some_and(|d| d.allbackups),
         stick_table: None,
+        bwlim_filters: Vec::new(),
         stick_rules: Vec::new(),
         tcp_req_inspect_delay: defaults.and_then(|d| d.tcp_req_inspect_delay),
         tcp_req_conn_rules: defaults.map_or_else(Vec::new, |d| d.tcp_req_conn_rules.clone()),
@@ -301,6 +382,7 @@ pub(crate) fn parse_frontend_header(
         http_pretend_keepalive: defaults.and_then(|d| d.http_pretend_keepalive),
         log_opts: defaults.map_or(0, |d| d.log_opts),
         stick_table: None,
+        bwlim_filters: Vec::new(),
         stick_rules: Vec::new(),
         tcp_req_inspect_delay: defaults.and_then(|d| d.tcp_req_inspect_delay),
         tcp_req_conn_rules: defaults.map_or_else(Vec::new, |d| d.tcp_req_conn_rules.clone()),
@@ -453,6 +535,7 @@ fn backend_from_parts(
         srvexp: Vec::new(),
         acls: Vec::new(),
         stick_table: None,
+        bwlim_filters: Vec::new(),
         stick_rules: Vec::new(),
         tcp_req_inspect_delay: defaults.and_then(|d| d.tcp_req_inspect_delay),
         tcp_req_content_rules: defaults.map_or_else(Vec::new, |d| d.tcp_req_content_rules.clone()),
@@ -699,6 +782,7 @@ pub(crate) fn parse_listen_directive(
         "declare" => parse_declare(tokens, kw),
         "bind" => parse_listen_bind(proxy, tokens, kw, prefix),
         "stick-table" => parse_stick_table(&mut proxy.stick_table, tokens, kw),
+        "filter" => parse_filter(&mut proxy.bwlim_filters, &proxy.name, tokens, kw),
         "stick" => parse_stick_rule(&mut proxy.stick_rules, tokens, kw),
         _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut proxy.stick_rules, tokens, kw)
@@ -960,6 +1044,7 @@ pub(crate) fn parse_frontend_directive(
         "monitor" => parse_monitor(&mut fe.monitor_fail, tokens, kw),
         "default_backend" => parse_default_backend(&mut fe.default_backend, tokens, kw),
         "stick-table" => parse_stick_table(&mut fe.stick_table, tokens, kw),
+        "filter" => parse_filter(&mut fe.bwlim_filters, &fe.name, tokens, kw),
         // A frontend has no backend capability: `HAProxy` warns and ignores the line.
         "stick" => {
             warn::push(kw.line, WarnStyle::Spaced, &format!("'stick' ignored because frontend '{}' has no backend capability.", fe.name));
@@ -1184,6 +1269,7 @@ pub(crate) fn parse_backend_directive(
         "srvexp" => parse_srvexp(kw),
         "acl" => parse_acl(&mut be.acls, tokens, kw),
         "stick-table" => parse_stick_table(&mut be.stick_table, tokens, kw),
+        "filter" => parse_filter(&mut be.bwlim_filters, &be.name, tokens, kw),
         "stick" => parse_stick_rule(&mut be.stick_rules, tokens, kw),
         _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut be.stick_rules, tokens, kw)

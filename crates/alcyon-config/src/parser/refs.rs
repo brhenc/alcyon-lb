@@ -30,6 +30,10 @@ struct View<'a> {
     /// Incomplete alerts are dropped by `HAProxy` before the mailers reference is resolved,
     /// so they never produce the "unable to find mailers" alert.
     email_alert_complete: bool,
+    /// The names this proxy declares with `filter bwlim-*`.
+    bwlim_filters: Vec<&'a str>,
+    /// The filter names its `set-bandwidth-limit` rules reference, in rule order.
+    bwlim_refs: Vec<&'a str>,
 }
 
 fn tracks<'a>(
@@ -76,10 +80,35 @@ fn tracks<'a>(
     out
 }
 
+/// The `set-bandwidth-limit` filter names a rule list references, in order.
+fn bwlim_refs<'a>(
+    content: &'a [Located<TcpReqContentRule>],
+    http: &'a [Located<HttpReqRule>],
+    http_res: &'a [Located<HttpResRule>],
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for r in content {
+        if let TcpReqContentAction::SetBandwidthLimit { name, .. } = &r.action {
+            out.push(name.as_str());
+        }
+    }
+    for r in http {
+        if let HttpReqAction::SetBandwidthLimit { name, .. } = &r.action {
+            out.push(name.as_str());
+        }
+    }
+    for r in http_res {
+        if let HttpResAction::SetBandwidthLimit { name, .. } = &r.action {
+            out.push(name.as_str());
+        }
+    }
+    out
+}
+
 /// The alerts `HAProxy` prints for the first proxy (in the order of the file) that refers to
 /// something that does not exist: its `default_backend`, then each `use_backend` rule, then
-/// each `track-sc` table. A disabled proxy is not checked, and `HAProxy` stops at the first
-/// proxy in error.
+/// each `track-sc` table, then each `set-bandwidth-limit` filter. A disabled proxy is not
+/// checked, and `HAProxy` stops at the first proxy in error.
 ///
 /// The `defaults` sections come first, whatever the proxies did: `check_config_validity`
 /// walks `defaults_list` before it walks the proxies, and every one of them is answered for
@@ -112,6 +141,8 @@ pub(crate) fn validate_references(
                         has_table: p.stick_table.is_some(),
                         email_alert_mailers: p.email_alert.mailers.as_deref(),
                         email_alert_complete: p.email_alert.is_complete(),
+                        bwlim_filters: p.bwlim_filters.iter().map(|f| f.name.as_str()).collect(),
+                        bwlim_refs: bwlim_refs(&p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                     }
                 }
                 ProxyKind::Frontend => {
@@ -126,6 +157,8 @@ pub(crate) fn validate_references(
                         has_table: p.stick_table.is_some(),
                         email_alert_mailers: p.email_alert.mailers.as_deref(),
                         email_alert_complete: p.email_alert.is_complete(),
+                        bwlim_filters: p.bwlim_filters.iter().map(|f| f.name.as_str()).collect(),
+                        bwlim_refs: bwlim_refs(&p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                     }
                 }
                 ProxyKind::Backend => {
@@ -140,6 +173,8 @@ pub(crate) fn validate_references(
                         has_table: p.stick_table.is_some(),
                         email_alert_mailers: p.email_alert.mailers.as_deref(),
                         email_alert_complete: p.email_alert.is_complete(),
+                        bwlim_filters: p.bwlim_filters.iter().map(|f| f.name.as_str()).collect(),
+                        bwlim_refs: bwlim_refs(&p.tcp_req_content_rules, &p.http_req_rules, &p.http_res_rules),
                     }
                 }
             })
@@ -199,6 +234,12 @@ pub(crate) fn validate_references(
             let t = table.unwrap_or(v.name);
             if !table_exists(t) {
                 proxy_alerts.push((0, format!("Proxy '{}': unable to find table '{t}' referenced by track-sc{n}.", v.name)));
+            }
+        }
+        for name in &v.bwlim_refs {
+            if !v.bwlim_filters.contains(name) {
+                proxy_alerts.push((0, format!("Proxy '{}': unable to find bwlim filter '{name}' referenced by set-bandwidth-limit rule.", v.name)));
+                break;
             }
         }
         if !proxy_alerts.is_empty() {
