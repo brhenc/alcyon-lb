@@ -1109,6 +1109,61 @@ fn validate_spoe_args(config: &Config, registry: &Registry) -> Result<(), String
             }
         }
     }
+    // `send-spoe-group` (C0389, `check_send_spoe_group` in flt_spoe.c): an
+    // arg of a message in the group must be readable where the rule runs,
+    // e.g. `req.len` is not available in `http-response`.
+    let mut check_group = |engine: &str, group: &str, part: &dyn Fn(&str) -> Option<&'static str>| -> Result<(), String> {
+        let Some(filter) = config.frontends.iter().flat_map(|f| &f.spoe_filters).find(|filter| {
+            filter.engine.as_deref().unwrap_or(&filter.agent.id) == engine
+        }) else {
+            return Ok(());
+        };
+        let Some(grp) = filter.groups.iter().find(|g| g.name == group) else {
+            return Ok(());
+        };
+        for message_name in &grp.messages {
+            let Some(message) = filter.messages.iter().find(|m| &m.name == message_name) else { continue };
+            for arg in &message.args {
+                if let Some(fetch) = expr_fetch(&arg.fetch).filter(|f| part(f).is_some()) {
+                    return Err(format!(
+                        "Invalid SPOE message '{}' used by SPOE group '{}': some args extract information from '{}', none of which is available here ('{fetch}')",
+                        message.name, grp.name, part(fetch).unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    for (req, res, tcp, has_backend) in config
+        .frontends
+        .iter()
+        .map(|f| (&f.http_req_rules, &f.http_res_rules, &f.tcp_req_content_rules, false))
+        .chain(config.backends.iter().map(|b| (&b.http_req_rules, &b.http_res_rules, &b.tcp_req_content_rules, true)))
+        .chain(config.listens.iter().map(|l| (&l.http_req_rules, &l.http_res_rules, &l.tcp_req_content_rules, true)))
+    {
+        for rule in req.iter().filter_map(|r| match &r.action {
+            alcyon_config::HttpReqAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_group(rule.0, rule.1, &|fetch| {
+                response_part(fetch)
+                    .or_else(|| server_part(fetch))
+                    .or_else(|| (!has_backend).then(|| backend_part(fetch)).flatten())
+            })?;
+        }
+        for rule in res.iter().filter_map(|r| match &r.action {
+            alcyon_config::HttpResAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_group(rule.0, rule.1, &|fetch| request_part(fetch, true))?;
+        }
+        for rule in tcp.iter().filter_map(|r| match &r.action {
+            alcyon_config::TcpReqContentAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_group(rule.0, rule.1, &response_part)?;
+        }
+    }
     Ok(())
 }
 

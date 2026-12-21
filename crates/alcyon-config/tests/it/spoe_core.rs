@@ -22,8 +22,8 @@
 //!   message '...'`.
 //!
 //! Only `event on-frontend-http-request` is implemented; every other event, every other
-//! `spoe-agent` option, `filter spoe` on backends and the `send-spoe-group` rules are
-//! refused by name.
+//! `spoe-agent` option and `filter spoe` on backends are refused by name. The
+//! `send-spoe-group` rules are C0389 (see `send_spoe_group.rs`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -387,25 +387,25 @@ fn unknown_filter_type_is_refused_by_name() {
 }
 
 #[test]
-fn http_request_send_spoe_group_is_refused_by_name() {
+fn http_request_send_spoe_group_without_filter_names_the_engine() {
+    // C0389: the action parses, but with no `filter spoe` there is no engine
+    // to send through (check_send_spoe_group).
     let cfg = format!(
         "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  http-request send-spoe-group sample sample-grp\n  default_backend be\n\
          backend be\n  server s 127.0.0.1:18082\n"
     );
     let err = parse_str(&cfg).unwrap_err();
-    assert!(err.message.contains("send-spoe-group"), "{err:?}");
-    assert!(err.message.contains("not supported"), "{err:?}");
+    assert!(err.message.contains("unable to find SPOE engine 'sample'"), "{err:?}");
 }
 
 #[test]
-fn tcp_request_content_send_spoe_group_is_refused_by_name() {
+fn tcp_request_content_send_spoe_group_without_filter_names_the_engine() {
     let cfg = format!(
         "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  tcp-request content send-spoe-group sample sample-grp\n  default_backend be\n\
          backend be\n  server s 127.0.0.1:18082\n"
     );
     let err = parse_str(&cfg).unwrap_err();
-    assert!(err.message.contains("send-spoe-group"), "{err:?}");
-    assert!(err.message.contains("not supported"), "{err:?}");
+    assert!(err.message.contains("unable to find SPOE engine 'sample'"), "{err:?}");
 }
 
 #[test]

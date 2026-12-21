@@ -8,8 +8,9 @@
 //! The file is parsed when the filter line is read, as HAProxy does. A `[<id>]` header
 //! scopes the file to one engine: with `engine <id>` only lines under `[<id>]` are read,
 //! without one only the lines before any header are. Only `event on-frontend-http-request`
-//! is implemented; every other event, every other `spoe-agent` option and the
-//! `send-spoe-group` rules are refused by name.
+//! is implemented; every other event and every other `spoe-agent` option is
+//! refused by name. The `send-spoe-group` rules (C0389) are parsed in
+//! `rules_http.rs` / `rules_tcp.rs` and checked in `validate_config`.
 
 use std::time::Duration;
 

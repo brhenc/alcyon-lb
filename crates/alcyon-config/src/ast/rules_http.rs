@@ -362,6 +362,11 @@ pub enum HttpReqAction {
     SetTos { expr: String },
     /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
     SetMark { expr: String },
+    /// `send-spoe-group <engine> <group>`: send every message of the SPOE
+    /// group `group` of engine `engine` to its agent (`flt_spoe.c`,
+    /// `parse_send_spoe_group`). The engine id is the `filter spoe` line's
+    /// `engine`, or the agent id when the line names none.
+    SendSpoeGroup { engine: String, group: String },
 }
 
 /// The argument of `set-retries`: an integer from 0 to 100, or an expression evaluated per
@@ -500,6 +505,9 @@ pub enum HttpResAction {
         sc: u8,
         expr: String,
     },
+    /// `send-spoe-group <engine> <group>`: as [`HttpReqAction::SendSpoeGroup`],
+    /// run on the response.
+    SendSpoeGroup { engine: String, group: String },
 }
 
 /// The three kinds of `http-request redirect`.

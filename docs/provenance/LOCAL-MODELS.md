@@ -57,7 +57,7 @@ How the code came in:
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
 | gemini-4-carbon-medium | 2 |
-| Muse Glimmer 1.5 30B | 26 |
+| Muse Glimmer 1.5 30B | 27 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
 
 ## Commits
@@ -523,6 +523,7 @@ How the code came in:
 | 2026-12-21 | C0383-BWLIMFILTER | Muse Glimmer 1.5 30B | `00500b0ffd` | not recorded | unmodified model output |
 | 2026-12-21 | C0383-BWLIMFILTER | Muse Glimmer 1.5 30B | `618281f3b7` | not recorded | unmodified model output |
 | 2026-12-21 | C0388-SPOECORE | Muse Glimmer 1.5 30B | `83e2f42227` | not recorded | unmodified model output |
+| 2026-12-21 | C0389-SENDSPOEGRP | Muse Glimmer 1.5 30B | `ea0bd3a417` | not recorded | unmodified model output |
 | 2026-12-21 | CLIHELP36 | Muse Glimmer 1.5 30B | `7133dc71c3` | not recorded | unmodified model output |
 | 2026-12-21 | TRIAGEFIX | Muse Glimmer 1.5 30B | `d2b127cf14` | not recorded | unmodified model output |
 | 2026-12-21 | UNIXOWNER | Muse Glimmer 1.5 30B | `d99365dac2` | not recorded | unmodified model output |

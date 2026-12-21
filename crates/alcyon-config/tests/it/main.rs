@@ -132,3 +132,4 @@ mod rv_tracksc_defaults;
 mod guid_prefix;
 mod cli_max_payload;
 mod spoe_core;
+mod send_spoe_group;

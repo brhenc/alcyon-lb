@@ -2631,6 +2631,69 @@ pub(crate) fn validate_config(
             }
         }
     }
+    // `send-spoe-group` (check_send_spoe_group, flt_spoe.c): the engine must
+    // be a `filter spoe` of the rule's own proxy (`flt_find_conf(px, ...)`;
+    // its `engine`, or the agent id when the line names none) and the group
+    // must be one of that engine's groups. Only a frontend holds `filter
+    // spoe` in Alcyon, so a backend's or a listen's rule finds no engine.
+    // The run time resolves the engine by name across proxies, so an engine
+    // id two frontends define is refused for `send-spoe-group`
+    // (docs/differences.md).
+    let check_spoe_group = |own: &[crate::ast::SpoeFilter], px: &str, engine: &str, group: &str| -> Result<(), ConfigError> {
+        let id = |filter: &crate::ast::SpoeFilter| filter.engine.clone().unwrap_or_else(|| filter.agent.id.clone());
+        let Some(filter) = own.iter().find(|filter| id(filter) == engine) else {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("Proxy '{px}': unable to find SPOE engine '{engine}' used by the send-spoe-group '{group}'."),
+            ));
+        };
+        if !filter.groups.iter().any(|g| g.name == group) {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("Proxy '{px}': unable to find SPOE group '{group}' into SPOE engine '{engine}' configuration."),
+            ));
+        }
+        let defined_by = frontends.iter().filter(|f| f.spoe_filters.iter().any(|filter| id(filter) == engine)).count();
+        if defined_by > 1 {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!(
+                    "Proxy '{px}': send-spoe-group '{group}': SPOE engine '{engine}' is defined by more than one frontend, \
+                     which is not implemented (give each frontend's engine its own id)."
+                ),
+            ));
+        }
+        Ok(())
+    };
+    let no_filters: &[crate::ast::SpoeFilter] = &[];
+    for (own, px, req, res, tcp) in frontends
+        .iter()
+        .map(|f| (&f.spoe_filters[..], &f.name, &f.http_req_rules, &f.http_res_rules, &f.tcp_req_content_rules))
+        .chain(backends.iter().map(|b| (no_filters, &b.name, &b.http_req_rules, &b.http_res_rules, &b.tcp_req_content_rules)))
+        .chain(listens.iter().map(|l| (no_filters, &l.name, &l.http_req_rules, &l.http_res_rules, &l.tcp_req_content_rules)))
+    {
+        for rule in req.iter().filter_map(|r| match &r.action {
+            crate::ast::HttpReqAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(own, px, rule.0, rule.1)?;
+        }
+        for rule in res.iter().filter_map(|r| match &r.action {
+            crate::ast::HttpResAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(own, px, rule.0, rule.1)?;
+        }
+        for rule in tcp.iter().filter_map(|r| match &r.action {
+            crate::ast::TcpReqContentAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(own, px, rule.0, rule.1)?;
+        }
+    }
     // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
     // Alcyon does not implement; a mode-http proxy that sets or inherits either is refused.
     for (mode, timeouts) in frontends

@@ -37,6 +37,7 @@ mod http_maxhdr;
 mod http_response_set_timeout;
 mod smax_beconn;
 mod spoe_core;
+mod send_spoe_group;
 mod fullconn_minconn;
 mod socket_stats;
 mod client_timeout_connect;
