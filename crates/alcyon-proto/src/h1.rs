@@ -189,10 +189,13 @@ pub struct H1Parser {
     /// `accept-unsafe-violations-in-http-request` (a `#` or a forbidden byte in the target).
     /// Set by [`Self::index_request_line`], read by the connection to count it.
     pub glitch: bool,
-    /// NEW-IN-3.5: the `http-hardening` profile mask of the listener this connection came
-    /// in on (`HTTP_HRD_*` bits). 0 means no check runs. The parser carries it so the checks
-    /// can be applied while the head is parsed; the listener is the authoritative store.
-    pub hardening: u32,
+    /// NEW-IN-3.5: the `http-hardening` profile of the listener this connection came in
+    /// on, with its found/fixed accounting (behind `fs.hdng.*` / `bs.hdng.*`). `None`
+    /// when the listener has no profile: no check runs and nothing is recorded. A
+    /// profile with mask 0 (`trusted`) still records `found`. The parser carries it
+    /// so the checks can be applied while the head is parsed; the listener is the
+    /// authoritative store.
+    pub hdng: Option<crate::http_hardening::HdngChk>,
     /// Header lines of the request head so far, against [`MAX_REQUEST_HEADERS`].
     pub header_lines: u16,
     /// The effective header-line limit for this head (`tune.http.maxhdr` minus one): the
@@ -422,7 +425,7 @@ impl H1Parser {
             h1_accept_payload_with_any_method: false,
             h1_do_not_close_on_insecure_t_e: false,
             glitch: false,
-            hardening: 0,
+            hdng: None,
             header_lines: 0,
             max_headers: max_headers(),
             last_dropped: false,
@@ -434,10 +437,17 @@ impl H1Parser {
     }
 
     /// Set the `http-hardening` profile mask (NEW-IN-3.5). The mask belongs to the listener; the
-    /// parser holds a copy. Set once at parser creation, it persists across keep-alive requests
-    /// (`reset` does not clear it).
-    pub fn set_hardening(&mut self, mask: u32) {
-        self.hardening = mask;
+    /// parser holds a copy, fresh for each head (`reset` clears the accounting). `None` means
+    /// no profile: no check runs and nothing is recorded.
+    pub fn set_hardening(&mut self, mask: Option<u32>) {
+        self.hdng = mask.map(|rules| crate::http_hardening::HdngChk { rules, ..Default::default() });
+    }
+
+    /// A hardening check whose condition is met: record the flag in `found`, and in
+    /// `fixed` too (returning `true`, enforce) when the profile carries it. `false`
+    /// when there is no profile.
+    fn harden(&mut self, flag: u32) -> bool {
+        self.hdng.as_mut().is_some_and(|h| h.note(flag))
     }
 
     /// Resets the parser for the next HTTP request/response on a reused/keep-alive connection.
@@ -452,6 +462,10 @@ impl H1Parser {
         self.prev_delim_len = 2;
         self.head_rewritten = false;
         self.glitch = false;
+        if let Some(h) = self.hdng.as_mut() {
+            h.found = 0;
+            h.fixed = 0;
+        }
         self.header_lines = 0;
         self.max_headers = max_headers();
         self.last_dropped = false;
@@ -497,8 +511,14 @@ impl H1Parser {
                 conn_upg |= crate::upgrade::tokens(value).any(|t| t.eq_ignore_ascii_case("upgrade"));
             } else if name.eq_ignore_ascii_case("upgrade") {
                 // NEW-IN-3.5: `reject-unexpected-request-upgrade` takes out every token but
-                // `websocket`, `h2c`, `h2` and `webtransport` as well.
-                let clean = if self.hardening & HTTP_HRD_REJ_UNEXP_REQ_UPG != 0 {
+                // `websocket`, `h2c`, `h2` and `webtransport` as well. An unexpected token
+                // records `found` either way (`http_harden` on the token); only the
+                // enforced row takes the tokens out.
+                let unexpected = crate::upgrade::tokens(value).any(|t| {
+                    !t.eq_ignore_ascii_case("websocket") && !t.eq_ignore_ascii_case("webtransport")
+                        && !t.eq_ignore_ascii_case("h2c") && !t.eq_ignore_ascii_case("h2")
+                });
+                let clean = if unexpected && self.harden(HTTP_HRD_REJ_UNEXP_REQ_UPG) {
                     crate::upgrade::clean_value_reject_unexpected(value)
                 } else {
                     crate::upgrade::clean_value(value)
@@ -650,8 +670,8 @@ impl H1Parser {
 
     /// NEW-IN-3.5: `reject-advanced-methods` allows only HEAD/GET/POST/PUT/OPTIONS/DELETE/PATCH/QUERY.
     fn check_advanced_method(&mut self, method: &[u8]) -> io::Result<()> {
-        if self.hardening & HTTP_HRD_REJ_ADV_METH != 0
-            && !matches!(method, b"HEAD" | b"GET" | b"POST" | b"PUT" | b"OPTIONS" | b"DELETE" | b"PATCH" | b"QUERY")
+        if !matches!(method, b"HEAD" | b"GET" | b"POST" | b"PUT" | b"OPTIONS" | b"DELETE" | b"PATCH" | b"QUERY")
+            && self.harden(HTTP_HRD_REJ_ADV_METH)
         {
             self.phase = H1Phase::Error;
             return Err(Refusal::error(405, "advanced method"));
@@ -673,6 +693,12 @@ impl H1Parser {
             ReqLineScan::Complete(span) => span,
         };
         let (method, uri, version) = (&input[span.method], &input[span.uri], &input[span.version]);
+        // NEW-IN-3.5: `http-hardening` rejects a request whose method is not all uppercase
+        // (as `index_request_line` does on the in-place path).
+        if method.iter().any(|&b| b.is_ascii_lowercase()) && self.harden(HTTP_HRD_REJ_LCASE_METHOD) {
+            self.phase = H1Phase::Error;
+            return Err(Refusal::error(400, "lowercase in the request method"));
+        }
         self.check_advanced_method(method)?;
         if method.is_ascii() && uri.is_ascii() && version.is_ascii() {
             // The usual line: kept as bytes, nothing read as text.
@@ -733,6 +759,12 @@ impl H1Parser {
                     self.phase = H1Phase::Error;
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid character in header field value"));
                 }
+                // NEW-IN-3.5: `http-hardening` rejects obs-fold continuation lines (as the
+                // in-place path does); a fold after a dropped header goes with it, unchecked.
+                if !self.last_dropped && self.harden(HTTP_HRD_REJ_HDR_FOLD) {
+                    self.phase = H1Phase::Error;
+                    return Err(Refusal::error(400, "header folding is not accepted"));
+                }
                 if self.last_dropped {
                     // The continuation of a header that is not sent on.
                     self.head_rewritten = true;
@@ -787,6 +819,11 @@ impl H1Parser {
                 }
                 self.head_rewritten = true;
                 self.prev_delim_len = delim_len;
+                return Ok(line_end + delim_len);
+            }
+            // NEW-IN-3.5: `http-hardening` checks on the header name and value, as the
+            // in-place path does; a profile with mask 0 still records `found`.
+            if self.hdng.is_some() && self.harden_header_field(name, value, delim_len)? {
                 return Ok(line_end + delim_len);
             }
             // ASCII goes in as it is; obs-text (RFC 9110 section 5.5) that is not UTF-8 is Latin-1
@@ -857,7 +894,7 @@ impl H1Parser {
             };
             let (method, uri, version) = (&input[span.method.clone()], &input[span.uri.clone()], &input[span.version.clone()]);
             // NEW-IN-3.5: `http-hardening` rejects a request whose method is not all uppercase.
-            if self.hardening & HTTP_HRD_REJ_LCASE_METHOD != 0 && method.iter().any(|&b| b.is_ascii_lowercase()) {
+            if method.iter().any(|&b| b.is_ascii_lowercase()) && self.harden(HTTP_HRD_REJ_LCASE_METHOD) {
                 self.phase = H1Phase::Error;
                 return Err(Refusal::error(400, "lowercase in the request method"));
             }
@@ -898,38 +935,37 @@ impl H1Parser {
     /// NEW-IN-3.5: apply the header-name/value `http-hardening` checks (reject underscore,
     /// reject control character, delete underscore, delete unregistered field). Returns
     /// `Ok(true)` when the header must be dropped (the caller then skips it), `Ok(false)` to
-    /// keep it, and `Err` (a 400) when a reject check fires. Cold: the common path (mask 0)
-    /// never calls it, so the per-header hot path pays only the `!= 0` test.
+    /// keep it, and `Err` (a 400) when a reject check fires. Cold: with no profile the
+    /// caller never calls it, so the per-header hot path pays only the `is_some` test.
     #[cold]
     #[inline(never)]
     fn harden_header_field(
         &mut self,
-        htx: &mut HtxSlice<'_>,
-        name: std::ops::Range<usize>,
-        value: std::ops::Range<usize>,
+        name_bytes: &[u8],
+        value_bytes: &[u8],
         delim_len: usize,
     ) -> io::Result<bool> {
-        let hardening = self.hardening;
-        let name_bytes = &htx.as_ref().buf()[name];
-        let value_bytes = &htx.as_ref().buf()[value];
-        if hardening & HTTP_HRD_REJ_USCORE_HDR_NAM != 0 && name_bytes.iter().any(|&b| b == b'_') {
+        // Each check records `found` when its condition is met; only the
+        // unregistered check is rules-gated before the call (`h1.c` tests
+        // `rules & DEL_UNREG_HDR` first, so no `found` without the row).
+        let underscore = name_bytes.iter().any(|&b| b == b'_');
+        if underscore && self.harden(HTTP_HRD_REJ_USCORE_HDR_NAM) {
             self.phase = H1Phase::Error;
             return Err(Refusal::error(400, "underscore in header field name"));
         }
-        if hardening & HTTP_HRD_REJ_CTL_IN_HDR != 0
-            && value_bytes.iter().any(|&b| (b < 0x20 && b != 9) || b == 0x7f)
-        {
+        if value_bytes.iter().any(|&b| (b < 0x20 && b != 9) || b == 0x7f) && self.harden(HTTP_HRD_REJ_CTL_IN_HDR) {
             self.phase = H1Phase::Error;
             return Err(Refusal::error(400, "control character in header field value"));
         }
-        if hardening & HTTP_HRD_DEL_USCORE_HDR_NAM != 0 && name_bytes.iter().any(|&b| b == b'_') {
+        if underscore && self.harden(HTTP_HRD_DEL_USCORE_HDR_NAM) {
             self.last_dropped = true;
             self.head_rewritten = true;
             self.prev_delim_len = delim_len;
             return Ok(true);
         }
-        if hardening & HTTP_HRD_DEL_UNREG_HDR != 0
+        if self.hdng.as_ref().is_some_and(|h| h.rules & HTTP_HRD_DEL_UNREG_HDR != 0)
             && name_bytes.len() > 1 && name_bytes[1] == b'-' && (name_bytes[0] == b'x' || name_bytes[0] == b'X')
+            && self.harden(HTTP_HRD_DEL_UNREG_HDR)
         {
             self.last_dropped = true;
             self.head_rewritten = true;
@@ -1010,9 +1046,6 @@ impl H1Parser {
             (line, line_end, delim_len)
         };
         let oom = |e| io::Error::new(io::ErrorKind::OutOfMemory, e);
-        // NEW-IN-3.5: read the listener's `http-hardening` mask once per header line, so the
-        // request path never reloads it from `self` for each individual check.
-        let hardening = self.hardening;
         match line {
             Line::Eoh => {
                 htx.finalize_last_header();
@@ -1024,7 +1057,7 @@ impl H1Parser {
             }
             Line::Fold(folded) => {
                 // NEW-IN-3.5: `http-hardening` rejects obs-fold continuation lines.
-                if hardening & HTTP_HRD_REJ_HDR_FOLD != 0 {
+                if self.harden(HTTP_HRD_REJ_HDR_FOLD) {
                     self.phase = H1Phase::Error;
                     return Err(Refusal::error(400, "header folding is not accepted"));
                 }
@@ -1050,11 +1083,16 @@ impl H1Parser {
             }
             Line::Field { name, value, ascii, rewritten } => {
                 htx.finalize_last_header();
-                // NEW-IN-3.5: `http-hardening` checks on the header name and value. When the
-                // profile mask is 0 (no checks, the default) this is a not-taken branch, so the
-                // hot path pays only the test; the checks themselves live in a cold, out-of-line
-                // function (`harden_header_field`) so they do not bloat the hot path.
-                if hardening != 0 && self.harden_header_field(htx, name.clone(), value.clone(), delim_len)? {
+                // NEW-IN-3.5: `http-hardening` checks on the header name and value. With no
+                // profile (`hdng` is `None`) this is a not-taken branch, so the hot path pays
+                // only the test; the checks themselves live in a cold, out-of-line function
+                // (`harden_header_field`) so they do not bloat the hot path. A profile with
+                // mask 0 (`trusted`) still runs them: `found` records the condition.
+                let (name_bytes, value_bytes) = {
+                    let b = htx.as_ref().buf();
+                    (&b[name.clone()], &b[value.clone()])
+                };
+                if self.hdng.is_some() && self.harden_header_field(name_bytes, value_bytes, delim_len)? {
                     return Ok(line_end + delim_len);
                 }
                 let host = name.len() == 4 && htx.as_ref().buf()[name.clone()].eq_ignore_ascii_case(b"host");
@@ -1119,16 +1157,27 @@ impl H1Parser {
                 let (name, value) = parse_header_field_borrowed(trailer_str)?;
                 // NEW-IN-3.5: the trailer rows of `http-hardening` (`http_htx.c`'s
                 // trailer pass): an underscore in the name is refused, then the deletes
-                // skip the trailer. Both directions, as for the header rows.
-                let hardening = self.hardening;
-                if hardening & HTTP_HRD_REJ_USCORE_TLR_NAM != 0 && name.contains('_') {
-                    self.phase = H1Phase::Error;
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "underscore in trailer name"));
+                // skip the trailer. Both directions, as for the header rows. `DEL_ALL_TLR`
+                // is noted for every trailer; the underscore delete only when the
+                // delete-all did not take it; `DEL_UNREG_TLR` is rules-gated first.
+                let underscore = name.contains('_');
+                let mut dropped = self.harden(HTTP_HRD_DEL_ALL_TLR);
+                if underscore {
+                    if self.harden(HTTP_HRD_REJ_USCORE_TLR_NAM) {
+                        self.phase = H1Phase::Error;
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "underscore in trailer name"));
+                    }
+                    if !dropped && self.harden(HTTP_HRD_DEL_USCORE_TLR_NAM) {
+                        dropped = true;
+                    }
                 }
-                let dropped = hardening & HTTP_HRD_DEL_ALL_TLR != 0
-                    || hardening & HTTP_HRD_DEL_USCORE_TLR_NAM != 0 && name.contains('_')
-                    || hardening & HTTP_HRD_DEL_UNREG_TLR != 0
-                        && name.len() > 1 && name.as_bytes()[1] == b'-' && matches!(name.as_bytes()[0], b'x' | b'X');
+                if !dropped
+                    && self.hdng.as_ref().is_some_and(|h| h.rules & HTTP_HRD_DEL_UNREG_TLR != 0)
+                    && name.len() > 1 && name.as_bytes()[1] == b'-' && matches!(name.as_bytes()[0], b'x' | b'X')
+                    && self.harden(HTTP_HRD_DEL_UNREG_TLR)
+                {
+                    dropped = true;
+                }
                 htx.finalize_last_trailer();
                 last_dropped = dropped;
                 if !dropped {
@@ -1145,11 +1194,9 @@ impl H1Parser {
 
 
     fn on_headers_finished(&mut self, htx: &mut HtxSlice<'_>) -> io::Result<()> {
-        // NEW-IN-3.5: read the listener's `http-hardening` mask once per head, not per check.
-        let hardening = self.hardening;
         if !self.is_response {
             // NEW-IN-3.5: `http-hardening` rejects a request with more than one `Host` header.
-            if hardening & HTTP_HRD_REJ_DUP_HOST_HDR != 0 && self.hosts > 1 {
+            if self.hosts > 1 && self.harden(HTTP_HRD_REJ_DUP_HOST_HDR) {
                 self.phase = H1Phase::Error;
                 return Err(Refusal::error(400, "duplicate Host header"));
             }
@@ -1225,13 +1272,13 @@ impl H1Parser {
                 ));
             }
             // NEW-IN-3.5: `http-hardening` rejects a `Content-Length` with a leading zero.
-            if hardening & HTTP_HRD_REJ_CL_LEAD_ZERO != 0 && first.len() > 1 && first.starts_with('0') {
+            if first.len() > 1 && first.starts_with('0') && self.harden(HTTP_HRD_REJ_CL_LEAD_ZERO) {
                 self.phase = H1Phase::Error;
                 return Err(Refusal::error(400, "Content-Length with a leading zero"));
             }
             // NEW-IN-3.5: `reject-duplicate-content-length` refuses any value seen twice,
             // in a second field or in this field's list, equal or not.
-            if hardening & HTTP_HRD_REJ_CL_DUP != 0 && seen_value {
+            if seen_value && self.harden(HTTP_HRD_REJ_CL_DUP) {
                 self.phase = H1Phase::Error;
                 return Err(Refusal::error(400, "duplicate Content-Length"));
             }
@@ -1245,7 +1292,7 @@ impl H1Parser {
                         "conflicting Content-Length list values",
                     ));
                 }
-                if hardening & HTTP_HRD_REJ_CL_DUP != 0 {
+                if self.harden(HTTP_HRD_REJ_CL_DUP) {
                     self.phase = H1Phase::Error;
                     return Err(Refusal::error(400, "duplicate Content-Length"));
                 }
@@ -1336,17 +1383,17 @@ impl H1Parser {
         }
         // NEW-IN-3.5: `http-hardening` rejects a request with both `Content-Length` and
         // `Transfer-Encoding` (instead of dropping the length).
-        if hardening & HTTP_HRD_REJ_CL_TE != 0 && te.present && self.content_length.is_some() {
+        if te.present && self.content_length.is_some() && self.harden(HTTP_HRD_REJ_CL_TE) {
             self.phase = H1Phase::Error;
             return Err(Refusal::error(400, "Content-Length with Transfer-Encoding"));
         }
         // NEW-IN-3.5: `reject-unexpected-request-payload` refuses a chunked body on any
         // method but CONNECT, and a non-zero length on a method with no payload semantics,
         // before the length is dropped below.
-        if hardening & HTTP_HRD_REJ_UNEXP_REQ_PLD != 0
-            && !self.is_response
+        if !self.is_response
             && self.line.is_some_and(|l| !l.connect)
             && (self.is_chunked || self.line.is_some_and(|l| l.payloadless) && self.content_length.is_some_and(|n| n > 0))
+            && self.harden(HTTP_HRD_REJ_UNEXP_REQ_PLD)
         {
             self.phase = H1Phase::Error;
             return Err(Refusal::error(400, "unexpected request payload"));
@@ -1406,13 +1453,13 @@ impl H1Parser {
             // 100-599, and a 1xx or 204 carrying a `Transfer-Encoding` or a non-zero
             // `Content-Length` (`h1_postparse_res_hdrs`).
             if let Some(status) = htx.res_line().map(|r| r.status) {
-                if hardening & HTTP_HRD_REJ_OOR_STATUS != 0 && !(100..=599).contains(&status) {
+                if !(100..=599).contains(&status) && self.harden(HTTP_HRD_REJ_OOR_STATUS) {
                     self.phase = H1Phase::Error;
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "status out of range"));
                 }
-                if hardening & HTTP_HRD_REJ_FORB_PAYLOAD != 0
-                    && ((100..200).contains(&status) || status == 204)
+                if ((100..200).contains(&status) || status == 204)
                     && (te.present || self.content_length.is_some_and(|n| n > 0))
+                    && self.harden(HTTP_HRD_REJ_FORB_PAYLOAD)
                 {
                     self.phase = H1Phase::Error;
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "forbidden payload"));
@@ -2376,7 +2423,7 @@ mod request_target_tests {
         let mut buf = vec![0u8; 4096];
         let mut htx = HtxSlice::new(&mut buf);
         let mut p = H1Parser::new(false);
-        p.set_hardening(mask);
+        p.set_hardening(Some(mask));
         let r = p.parse(bytes, &mut htx);
         let hs: Vec<(String, String)> = htx.as_ref().headers().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         (r, hs)
@@ -2462,7 +2509,7 @@ mod request_target_tests {
             let mut buf = vec![0u8; 4096];
             let mut htx = HtxSlice::new(&mut buf);
             let mut p = H1Parser::new(true);
-            p.set_hardening(mask);
+            p.set_hardening(Some(mask));
             p.parse(bytes, &mut htx)
         };
         for (head, mask) in [
@@ -2488,7 +2535,7 @@ mod request_target_tests {
         let mut buf = vec![0u8; 4096];
         let mut htx = HtxSlice::new(&mut buf);
         let mut p = H1Parser::new(false);
-        p.set_hardening(mask);
+        p.set_hardening(Some(mask));
         let r = p.parse(bytes, &mut htx);
         let ts: Vec<(String, String)> = htx.as_ref().trailers().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         (r, ts)
@@ -2553,5 +2600,153 @@ mod request_target_tests {
         assert!(hs.iter().all(|(k, _)| !k.eq_ignore_ascii_case("upgrade")));
         let (_, hs) = parse_hardened(0, req);
         assert_eq!(hs.iter().find(|(k, _)| k.eq_ignore_ascii_case("upgrade")).map(|(_, v)| v.as_str()), Some("foo"));
+    }
+
+    /// Parse `bytes` on a request parser carrying `mask` (`None`: no profile), returning the
+    /// result and the parser's `http-hardening` accumulator.
+    fn parse_hardened_hdng(mask: Option<u32>, bytes: &[u8]) -> (std::io::Result<usize>, crate::http_hardening::HdngChk) {
+        use super::{H1Parser, HtxSlice};
+        let mut buf = vec![0u8; 4096];
+        let mut htx = HtxSlice::new(&mut buf);
+        let mut p = H1Parser::new(false);
+        p.set_hardening(mask);
+        let r = p.parse(bytes, &mut htx);
+        (r, p.hdng.unwrap_or_default())
+    }
+
+    /// Parse `bytes` on a response parser carrying `mask`, returning the result and the
+    /// accumulator.
+    fn parse_response_hdng(mask: Option<u32>, bytes: &[u8]) -> (std::io::Result<usize>, crate::http_hardening::HdngChk) {
+        use super::{H1Parser, HtxSlice};
+        let mut buf = vec![0u8; 4096];
+        let mut htx = HtxSlice::new(&mut buf);
+        let mut p = H1Parser::new(true);
+        p.set_hardening(mask);
+        let r = p.parse(bytes, &mut htx);
+        (r, p.hdng.unwrap_or_default())
+    }
+
+    /// The `http-hardening` accumulator behind `fs.hdng.found`/`fs.hdng.fixed`: every check
+    /// records the condition in `found`, and in `fixed` only when the profile enforces it.
+    /// Measured on 3.6-dev1: `X_Bad` under `untrusted` logs `20 16` (found 0x04|0x10,
+    /// fixed 0x10), `X-Custom` under `untrusted` logs `0 0` (the unregistered check is
+    /// rules-gated), a rejected response under a server profile logs its reject bit in both.
+    #[test]
+    fn hdng_found_fixed_header_rows() {
+        use super::{HTTP_HRD_DEL_USCORE_HDR_NAM, HTTP_HRD_DEL_UNREG_HDR, HTTP_HRD_REJ_USCORE_HDR_NAM};
+        let req = b"GET / HTTP/1.1\r\nHost: x\r\nX_Bad: 1\r\n\r\n";
+        let (r, h) = parse_hardened_hdng(Some(crate::http_hardening::HTTP_HRD_UNTRUSTED_DEFAULT), req);
+        assert!(r.is_ok());
+        assert_eq!(h.found, HTTP_HRD_REJ_USCORE_HDR_NAM | HTTP_HRD_DEL_USCORE_HDR_NAM);
+        assert_eq!(h.fixed, HTTP_HRD_DEL_USCORE_HDR_NAM);
+        // `trusted` (mask 0, profile present): found recorded, nothing fixed.
+        let (r, h) = parse_hardened_hdng(Some(0), req);
+        assert!(r.is_ok());
+        assert_eq!(h.found, HTTP_HRD_REJ_USCORE_HDR_NAM | HTTP_HRD_DEL_USCORE_HDR_NAM);
+        assert_eq!(h.fixed, 0);
+        // No profile: nothing recorded, the header passes.
+        let (r, h) = parse_hardened_hdng(None, req);
+        assert!(r.is_ok());
+        assert_eq!(h, crate::http_hardening::HdngChk::default());
+        // `X-Custom` under `untrusted`: the unregistered check is rules-gated, so no found.
+        let (_, h) = parse_hardened_hdng(
+            Some(crate::http_hardening::HTTP_HRD_UNTRUSTED_DEFAULT),
+            b"GET / HTTP/1.1\r\nHost: x\r\nX-Custom: 1\r\n\r\n",
+        );
+        assert_eq!(h.found, 0);
+        assert_eq!(h.fixed, 0);
+        // `basic-web` (row 7 on) records both.
+        let (_, h) = parse_hardened_hdng(
+            Some(crate::http_hardening::HTTP_HRD_BASIC_WEB_DEFAULT),
+            b"GET / HTTP/1.1\r\nHost: x\r\nX-Custom: 1\r\n\r\n",
+        );
+        assert_eq!(h.found, HTTP_HRD_DEL_UNREG_HDR);
+        assert_eq!(h.fixed, HTTP_HRD_DEL_UNREG_HDR);
+    }
+
+    /// Rejected requests still carry the reject bit in `fixed` (and `found`) on the
+    /// accumulator; a trusted profile records the condition in `found` only.
+    #[test]
+    fn hdng_fixed_on_reject_rows() {
+        use super::{HTTP_HRD_REJ_ADV_METH, HTTP_HRD_REJ_CL_DUP, HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_HRD_REJ_LCASE_METHOD, HTTP_HRD_REJ_OOR_STATUS};
+        let (r, h) = parse_hardened_hdng(
+            Some(crate::http_hardening::HTTP_HRD_UNTRUSTED_DEFAULT),
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nabcde",
+        );
+        assert!(r.is_err());
+        assert_eq!(h.found & HTTP_HRD_REJ_CL_DUP, HTTP_HRD_REJ_CL_DUP);
+        assert_eq!(h.fixed & HTTP_HRD_REJ_CL_DUP, HTTP_HRD_REJ_CL_DUP);
+        let (r, h) = parse_hardened_hdng(Some(crate::http_hardening::HTTP_HRD_UNTRUSTED_DEFAULT), b"get / HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(r.is_err());
+        assert_eq!(h.fixed & HTTP_HRD_REJ_LCASE_METHOD, HTTP_HRD_REJ_LCASE_METHOD);
+        let (r, h) = parse_hardened_hdng(Some(HTTP_HRD_REJ_ADV_METH), b"BREW / HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(r.is_err());
+        assert_eq!(h.fixed, HTTP_HRD_REJ_ADV_METH);
+        let (r, h) = parse_response_hdng(
+            Some(crate::http_hardening::HTTP_HRD_UNTRUSTED_DEFAULT),
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n",
+        );
+        assert!(r.is_err());
+        assert_eq!(h.found & HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_HRD_REJ_FORB_PAYLOAD);
+        assert_eq!(h.fixed & HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_HRD_REJ_FORB_PAYLOAD);
+        let (r, h) = parse_response_hdng(Some(crate::http_hardening::HTTP_HRD_UNTRUSTED_DEFAULT), b"HTTP/1.1 600 X\r\nContent-Length: 0\r\n\r\n");
+        assert!(r.is_err());
+        assert_eq!(h.fixed & HTTP_HRD_REJ_OOR_STATUS, HTTP_HRD_REJ_OOR_STATUS);
+        // `trusted`: the forbidden payload parses, `found` only.
+        let (r, h) = parse_response_hdng(Some(0), b"HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n");
+        assert!(r.is_ok());
+        assert_eq!(h.found & HTTP_HRD_REJ_FORB_PAYLOAD, HTTP_HRD_REJ_FORB_PAYLOAD);
+        assert_eq!(h.fixed, 0);
+    }
+
+    /// Row 19 records `found` on an unexpected `Upgrade` token even when the profile does
+    /// not enforce the row (HAProxy calls `http_harden` on the token either way).
+    #[test]
+    fn hdng_upgrade_found_without_enforcement() {
+        use super::HTTP_HRD_REJ_UNEXP_REQ_UPG;
+        let req = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: foo, websocket\r\nSec-WebSocket-Key: 123456789012345678901234\r\n\r\n";
+        let (r, h) = parse_hardened_hdng(Some(0), req);
+        assert!(r.is_ok());
+        assert_eq!(h.found & HTTP_HRD_REJ_UNEXP_REQ_UPG, HTTP_HRD_REJ_UNEXP_REQ_UPG);
+        assert_eq!(h.fixed, 0);
+        let (_, h) = parse_hardened_hdng(Some(HTTP_HRD_REJ_UNEXP_REQ_UPG), req);
+        assert_eq!(h.fixed & HTTP_HRD_REJ_UNEXP_REQ_UPG, HTTP_HRD_REJ_UNEXP_REQ_UPG);
+    }
+
+    /// Trailer rows in `parse_trailers`: `DEL_ALL_TLR` records for every trailer, the
+    /// underscore delete only through the reject note, `DEL_UNREG_TLR` only when the
+    /// profile carries it.
+    #[test]
+    fn hdng_trailer_rows() {
+        use super::{HTTP_HRD_DEL_ALL_TLR, HTTP_HRD_DEL_UNREG_TLR, HTTP_HRD_DEL_USCORE_TLR_NAM, HTTP_HRD_REJ_USCORE_TLR_NAM};
+        let parse = |mask: Option<u32>, trailers: &[u8]| {
+            use super::{H1Parser, HtxSlice};
+            let mut buf = vec![0u8; 4096];
+            let mut htx = HtxSlice::new(&mut buf);
+            let mut p = H1Parser::new(false);
+            p.set_hardening(mask);
+            let r = p.parse(&chunked_trailers(trailers), &mut htx);
+            (r, p.hdng.unwrap_or_default())
+        };
+        // The chunked `POST` head itself records `REJ_UNEXP_REQ_PLD` in `found` (a chunked
+        // body on a method that takes one is still the row's condition, recorded whether or
+        // not the profile carries it), so the assertions mask to the trailer rows only.
+        const TLR_ROWS: u32 = HTTP_HRD_REJ_USCORE_TLR_NAM | HTTP_HRD_DEL_USCORE_TLR_NAM
+            | HTTP_HRD_DEL_UNREG_TLR | HTTP_HRD_DEL_ALL_TLR;
+        let (r, h) = parse(Some(HTTP_HRD_DEL_USCORE_TLR_NAM), b"X_Sum: 42\r\n");
+        assert!(r.is_ok());
+        // `DEL_ALL_TLR` is noted for every trailer (`http_harden` unconditionally), the
+        // underscore delete only through the reject note.
+        assert_eq!(h.found & TLR_ROWS, HTTP_HRD_REJ_USCORE_TLR_NAM | HTTP_HRD_DEL_USCORE_TLR_NAM | HTTP_HRD_DEL_ALL_TLR);
+        assert_eq!(h.fixed & TLR_ROWS, HTTP_HRD_DEL_USCORE_TLR_NAM);
+        let (_, h) = parse(Some(HTTP_HRD_DEL_ALL_TLR), b"X_Sum: 42\r\nSum: 2\r\n");
+        assert_eq!(h.found & TLR_ROWS, HTTP_HRD_DEL_ALL_TLR | HTTP_HRD_REJ_USCORE_TLR_NAM);
+        assert_eq!(h.fixed & TLR_ROWS, HTTP_HRD_DEL_ALL_TLR);
+        let (_, h) = parse(Some(0), b"X-Custom: 1\r\n");
+        assert_eq!(h.found & TLR_ROWS, HTTP_HRD_DEL_ALL_TLR, "only the unconditional delete-all note");
+        assert_eq!(h.fixed & TLR_ROWS, 0);
+        let (_, h) = parse(Some(HTTP_HRD_DEL_UNREG_TLR), b"X-Custom: 1\r\n");
+        assert_eq!(h.found & TLR_ROWS, HTTP_HRD_DEL_ALL_TLR | HTTP_HRD_DEL_UNREG_TLR);
+        assert_eq!(h.fixed & TLR_ROWS, HTTP_HRD_DEL_UNREG_TLR);
     }
 }

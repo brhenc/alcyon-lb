@@ -4693,7 +4693,7 @@ impl TcpSession {
         // work the head-copy loop does between the two `new_parser` calls).
         let h1_accept_payload = crate::engine::h1_accept_payload_with_any_method();
         let h1_do_not_close = crate::engine::h1_do_not_close_on_insecure_t_e();
-        let new_parser = |unsafe_ok: bool, hardening: u32| {
+        let new_parser = |unsafe_ok: bool, hardening: Option<u32>| {
             let mut p = alcyon_proto::H1Parser::new(false);
             alcyon_proto::parser::HttpStream::set_accept_unsafe_request(&mut p, unsafe_ok);
             p.h1_accept_payload_with_any_method = h1_accept_payload;
@@ -4701,9 +4701,11 @@ impl TcpSession {
             p.set_hardening(hardening);
             p
         };
+        // No profile (`NO_PROFILE`) keeps `hdng` at `None`: `found` records only when a
+        // profile is set, as `fs.hdng.found` logs `-` without one.
         let hardening = match self.facts.http_hardening_profile {
-            crate::http_hardening::NO_PROFILE => 0,
-            idx => crate::http_hardening::mask_at(idx),
+            crate::http_hardening::NO_PROFILE => None,
+            idx => Some(crate::http_hardening::mask_at(idx)),
         };
         let mut h1_parser = new_parser(self.facts.accept_unsafe_request, hardening);
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there

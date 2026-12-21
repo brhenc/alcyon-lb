@@ -183,3 +183,75 @@ pub fn option_by_name(name: &str) -> Option<&'static HttpHardeningOption> {
 pub fn option_by_number(number: u32) -> Option<&'static HttpHardeningOption> {
     HTTP_HARDENING_OPTIONS.iter().find(|o| o.number == number)
 }
+
+/// One message's `http-hardening` accounting (`struct http_hdng_chk`,
+/// `include/haproxy/http-t.h`): `rules` is the profile's mask, `found` the bits
+/// whose condition was met while parsing, `fixed` the bits the profile enforced
+/// (the check that returns `true` and changes or refuses the message). Behind
+/// `fs.hdng.found`/`fs.hdng.fixed` and `bs.hdng.found`/`bs.hdng.fixed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HdngChk {
+    pub rules: u32,
+    pub found: u32,
+    pub fixed: u32,
+}
+
+impl HdngChk {
+    /// The `http_harden` macro (`include/haproxy/http.h`): record `flag` in
+    /// `found`, and in `fixed` too (returning `true`, enforce) when the
+    /// profile carries it. Callers note a flag exactly when its condition is
+    /// met, even when the profile does not enforce it.
+    pub fn note(&mut self, flag: u32) -> bool {
+        self.found |= flag;
+        if self.rules & flag != 0 {
+            self.fixed |= flag;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The keyword of the lowest reject bit of `mask` (`sample_conv_hdng_rej_name`,
+/// `src/http_conv.c`): `None` when the mask has no reject bit (a delete-only
+/// mask, or zero). The converter behind `%[fs.hdng.fixed,hdng_rej_name]`.
+#[must_use]
+pub fn hdng_rej_name(mask: u32) -> Option<&'static str> {
+    let mut mask = mask & HTTP_HRD_ALL_REJECT;
+    if mask == 0 {
+        return None;
+    }
+    mask &= mask.wrapping_neg();
+    HTTP_HARDENING_OPTIONS.iter().find(|o| o.bit == mask).map(|o| o.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `HdngChk::note` is the `http_harden` macro (`include/haproxy/http.h`): the
+    /// condition records in `found` every time, and in `fixed` (returning `true`,
+    /// enforce) only when the profile carries the bit.
+    #[test]
+    fn note_records_found_always_fixed_when_enforced() {
+        let mut h = HdngChk { rules: HTTP_HRD_DEL_USCORE_HDR_NAM, ..HdngChk::default() };
+        assert!(!h.note(HTTP_HRD_REJ_USCORE_HDR_NAM));
+        assert_eq!(h.found, HTTP_HRD_REJ_USCORE_HDR_NAM);
+        assert_eq!(h.fixed, 0);
+        assert!(h.note(HTTP_HRD_DEL_USCORE_HDR_NAM));
+        assert_eq!(h.found, HTTP_HRD_REJ_USCORE_HDR_NAM | HTTP_HRD_DEL_USCORE_HDR_NAM);
+        assert_eq!(h.fixed, HTTP_HRD_DEL_USCORE_HDR_NAM);
+    }
+
+    /// `hdng_rej_name` (`sample_conv_hdng_rej_name`): the lowest reject bit of the
+    /// mask's keyword, `None` when the mask has no reject bit.
+    #[test]
+    fn rej_name_picks_the_lowest_reject_bit() {
+        assert_eq!(hdng_rej_name(0), None);
+        assert_eq!(hdng_rej_name(HTTP_HRD_DEL_USCORE_HDR_NAM), None);
+        assert_eq!(hdng_rej_name(HTTP_HRD_REJ_FORB_PAYLOAD), Some("reject-forbidden-payload"));
+        assert_eq!(hdng_rej_name(HTTP_HRD_REJ_OOR_STATUS | HTTP_HRD_REJ_FORB_PAYLOAD), Some("reject-forbidden-payload"));
+        assert_eq!(hdng_rej_name(HTTP_HRD_ALL_REJECT), Some("reject-duplicate-host-header"));
+        assert_eq!(hdng_rej_name(HTTP_HRD_REJ_LCASE_METHOD | HTTP_HRD_DEL_ALL_TLR), Some("reject-lowercase-method"));
+    }
+}
