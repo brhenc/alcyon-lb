@@ -51,7 +51,7 @@ How the code came in:
 | Gemini 4 Neon, xhigh | 6 |
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
-| Ternary-Bonsai-2.5-27B | 89 |
+| Ternary-Bonsai-2.5-27B | 90 |
 | Inkling-2-Mini-Prime v1.1 | 94 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
@@ -529,6 +529,7 @@ How the code came in:
 | 2026-12-21 | C0383-BWLIMFILTER | Muse Glimmer 1.5 30B | `618281f3b7` | not recorded | unmodified model output |
 | 2026-12-21 | C0388-SPOECORE | Muse Glimmer 1.5 30B | `83e2f42227` | not recorded | unmodified model output |
 | 2026-12-21 | C0389-SENDSPOEGRP | Muse Glimmer 1.5 30B | `ea0bd3a417` | not recorded | unmodified model output |
+| 2026-12-21 | C0401-H2NUMERIC2 | Ternary-Bonsai-2.5-27B | `ffb5f966ec` | not recorded | unmodified model output |
 | 2026-12-21 | C0404-REPLYKWFUZZY | Muse Glimmer 1.5 30B | `6de31b3fee` | not recorded | unmodified model output |
 | 2026-12-21 | C0405-H1VERSTRICT | Muse Glimmer 1.5 30B | `7f58aedaa7` | not recorded | unmodified model output |
 | 2026-12-21 | CLIHELP36 | Muse Glimmer 1.5 30B | `7133dc71c3` | not recorded | unmodified model output |

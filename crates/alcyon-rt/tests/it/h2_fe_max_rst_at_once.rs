@@ -10,8 +10,10 @@
 //! `n` HEADERS frames (streams 1, 3, 5, ...) with END_HEADERS and no END_STREAM, one
 //! RST_STREAM (CANCEL, code 8) for each of those streams, and a final HEADERS with
 //! END_HEADERS|END_STREAM -- is answered on the final stream (`:status 200`).
-//! Load checks: `5`, `0`, `-1`, `abc`, no argument and `4294967296` are accepted (atoi);
-//! `5 extra` is refused.
+//! Load checks: `5` and `0` are accepted; `-1`, `abc`, no argument and `4294967296` are
+//! refused with `'tune.h2.fe.max-rst-at-once' expects a positive numeric value.`
+//! (`str2uirc`); `5 extra` is refused. The remaining rows (leading zeros, `u32::MAX`,
+//! `1k`, `+5`) are in `tune_h2_numeric.rs`.
 
 use crate::common;
 
@@ -197,21 +199,36 @@ fn l2_zero_is_valid() {
 }
 
 #[test]
-fn l3_negative_is_valid() {
+fn l3_negative_is_refused() {
     let out = load_check(Some("-1"));
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("'tune.h2.fe.max-rst-at-once' expects a positive numeric value."),
+        "stderr: {err}"
+    );
 }
 
 #[test]
-fn l4_garbage_is_valid() {
+fn l4_garbage_is_refused() {
     let out = load_check(Some("abc"));
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("'tune.h2.fe.max-rst-at-once' expects a positive numeric value."),
+        "stderr: {err}"
+    );
 }
 
 #[test]
-fn l5_no_argument_is_valid() {
+fn l5_no_argument_is_refused() {
     let out = load_check(Some(""));
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("'tune.h2.fe.max-rst-at-once' expects a positive numeric value."),
+        "stderr: {err}"
+    );
 }
 
 #[test]
@@ -226,7 +243,12 @@ fn l6_unexpected_argument_is_refused() {
 }
 
 #[test]
-fn l7_u32_max_plus_one_is_valid() {
+fn l7_u32_max_plus_one_is_refused() {
     let out = load_check(Some("4294967296"));
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("'tune.h2.fe.max-rst-at-once' expects a positive numeric value."),
+        "stderr: {err}"
+    );
 }
