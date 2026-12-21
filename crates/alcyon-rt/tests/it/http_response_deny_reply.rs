@@ -8,8 +8,9 @@
 //!
 //! Every expected value was measured on the `HAProxy` 3.5-dev11 oracle with the
 //! configuration from the task (raw-socket client and server, UDP log socket, unix stats
-//! socket), on 2026-11-23. Set `T281_ORACLE=/path/to/haproxy` to run this module against
-//! the oracle: it passes all rows.
+//! socket), on 2026-11-23. The load-time rows below now follow the 3.6-dev1 reply
+//! parser's fuzzy `unknown keyword` text (`reply_kw_fuzzy.rs` covers it in full).
+//! Set `T281_ORACLE=/path/to/haproxy` to run this module against the oracle: it passes all rows.
 //!
 //! ```text
 //! the server answers every request with
@@ -437,14 +438,15 @@ fn deny_reply_load_time() {
     refused("http-response deny status 304 content-type text/plain lf-string x",
             "No body expected for 304 responses");
     refused("http-response deny status 403 deny_status 404",
-            "'http-response deny' expects either 'if' or 'unless' followed by a condition but found 'deny_status'");
+            "unknown keyword 'deny_status' in 'deny'. Maybe you meant 'status' ?");
     refused("http-response deny foo",
-            "'http-response deny' expects either 'if' or 'unless' followed by a condition but found 'foo'");
+            "unknown keyword 'foo' in 'deny'.");
     refused("http-response deny errorfiles nosuch",
             "unknown http-errors section 'nosuch'");
-    // An unknown word after the reply stays refused (corpus 56_response_deny_unknown_argument).
+    // An unknown word after the reply stays refused (corpus 56_response_deny_unknown_argument);
+    // `bogus-word` is too far from every reply keyword for a suggestion.
     refused("http-response deny bogus-word",
-            "'http-response deny' expects either 'if' or 'unless' followed by a condition but found 'bogus-word'");
+            "unknown keyword 'bogus-word' in 'deny'.");
     // The shared parser: the same two checks on http-request deny and http-request return.
     refused("http-request deny status 204 content-type text/plain string x",
             "No body expected for 204 responses");
