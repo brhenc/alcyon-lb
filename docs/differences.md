@@ -411,6 +411,24 @@ received). What differs: dev11's `http-hardening` setting and its per-violation 
 empty host alone. Pinned in
 `crates/alcyon-rt/tests/it/h1_authority.rs` and `content_length_early_reject.rs`.
 
+## `http-hardening`: where each row is enforced (HARDENING36)
+
+The 3.6 `http-hardening` table (19 rows, the `trusted`, `untrusted` and `basic-web` profiles,
+`bind`/`server`/`default-server ... http-hardening <profile>|auto`, `show`/`set http-hardening`)
+parses and shows as HAProxy 3.6 does, and `auto` classifies a bind's client by source address
+with HAProxy's `is_ip_untrusted` table. Enforcement is narrower than HAProxy's:
+
+- **HTTP/1 requests**: every row except row 4 (`reject-underscore-in-trailer-name`).
+- **HTTP/1 responses** (the serving server's profile): rows 15 and 16, and the trailer deletes
+  (rows 6, 8, 9) when the whole trailer section arrives with the head; a trailer section
+  that arrives in a later read is forwarded unfiltered. Rows 3, 5, 7 and 10 to 13 are not
+  applied to responses.
+- **Row 4** rejects nothing on the forwarded chunked path, in either direction.
+- **HTTP/2 and HTTP/3**: no row is applied, on either side (HAProxy applies the header rows
+  there too).
+- `fs.hdng.found`, `fs.hdng.fixed`, `bs.hdng.found`, `bs.hdng.fixed` and `hdng_rej_name` are
+  refused at load (`unknown fetch method`), and `add server ... http-hardening` is refused.
+
 ## `http-request normalize-uri` (T358, T359)
 
 All eight normalizers give HAProxy's answers on the paths measured (`path-strip-dot` and
