@@ -14,6 +14,9 @@ use std::time::Duration;
 pub mod global;
 pub use global::*;
 
+pub mod spoe;
+pub use spoe::*;
+
 pub mod proxy;
 pub use proxy::*;
 

@@ -28,7 +28,7 @@ use std::num::NonZeroU32;
 use crate::proxy_state::{check_expr, Where};
 use alcyon_config::ast::global::WarnStyle;
 use alcyon_config::SectionKind;
-use alcyon_sample::Registry;
+use alcyon_sample::{Expr, Registry};
 
 /// `is_idchar` (`include/haproxy/tools.h`): the characters of a fetch or converter name.
 fn is_idchar(c: char) -> bool {
@@ -1080,9 +1080,31 @@ pub fn validate_config_line(config: &Config) -> Result<(), RuleError> {
         validate_tcp_check_status_codes(config, registry)?;
         validate_stick_rules(config, registry)?;
         validate_pool_conn_name(config, registry)?;
+        validate_spoe_args(config, registry)?;
         validate_formats(config, registry, &line, &kind)
     };
     run().map_err(|text| RuleError { line: line.get(), text, kind: kind.get() })
+}
+
+/// `filter spoe` message `args` fetch expressions (C0388): the fetch must
+/// parse and name a fetch the registry knows, as HAProxy's
+/// `cfg_parse_spoe_message` refuses an unknown fetch method at load.
+fn validate_spoe_args(config: &Config, registry: &Registry) -> Result<(), String> {
+    for fe in &config.frontends {
+        for filter in &fe.spoe_filters {
+            for message in &filter.messages {
+                for arg in &message.args {
+                    let head = arg.fetch.split(['(', ' ', '\t']).next().unwrap_or("");
+                    if Expr::parse_syntax(&arg.fetch).is_err() || !registry.has_fetch(head) {
+                        return Err(format!(
+                            "'args': unknown fetch method '{head}'."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where a `tcp-request`/`tcp-response` condition is evaluated, which is what

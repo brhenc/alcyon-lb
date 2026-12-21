@@ -1347,6 +1347,13 @@ fn parse_http_req_rule_at(
         // its next wakeup on.
         let (nice, cond) = parse_set_nice_arg("http-request", tokens, act_token, false)?;
         return Ok(HttpReqRule { action: HttpReqAction::SetNice(nice), cond });
+    } else if act_str == "send-spoe-group" {
+        // SPOE groups (C0389, held on C0388-SPOECORE): refused by name, not dropped.
+        return Err(ConfigError::new(
+            act_token.line,
+            act_token.col,
+            "'send-spoe-group' is not supported by Alcyon (C0389 implements SPOE groups; C0388 implements the 'on-frontend-http-request' event only)",
+        ));
     } else {
         return Err(ConfigError::new(
             act_token.line,

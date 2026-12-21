@@ -33,8 +33,18 @@ fn lua_is_refused() {
 
 #[test]
 fn spoe_compression_and_filters_are_refused() {
-    refused(&format!("{FE}  filter spoe engine e config /tmp/s.conf\n"), "filter");
-    refused(&format!("{FE}  filter compression\n"), "filter");
+    // `filter spoe` is implemented (C0388-SPOECORE): a missing config file is refused
+    // with the path, not as out of scope. Every other filter type stays refused by name.
+    let err = parse_config(&format!("{FE}  filter spoe engine e config /tmp/s.conf\n"))
+        .expect_err("filter spoe with a missing config file");
+    assert!(err.to_string().contains("/tmp/s.conf"), "got {err:?}");
+    for (cfg, want) in [
+        (&format!("{FE}  filter compression\n"), "unknown filter type 'compression'"),
+        (&format!("{BE}  filter spoe config /tmp/s.conf\n"), "'filter spoe' is only supported in frontend sections"),
+    ] {
+        let err = parse_config(cfg).expect_err("filter line");
+        assert!(err.to_string().contains(want), "{want}: got {err:?}");
+    }
     refused(&format!("{FE}  compression algo gzip\n"), "compression");
     refused(&format!("{BE}  compression type text/html\n"), "compression");
     refused("defaults\n  compression offload\n", "compression");
