@@ -27,6 +27,10 @@ fn datagrams(cfg: &str, dead: usize, expect: usize) -> Vec<String> {
     for i in 0..dead {
         text = text.replace(&format!("@D{i}@"), &common::reserve_addr().to_string());
     }
+    // The first-run timers are laid out by `Engine::new` from the configured
+    // interval (`start_checks`: `mininter * srvpos / nbcheck`), so the short
+    // interval goes in the configuration, not only on the built checks.
+    let text = text.replace(" check\n", " check inter 20\n");
     let config = alcyon_config::parse_str(&text).expect("parse");
     let mut engine = Engine::new(&config, 256).expect("Engine::new");
     for check in &mut engine.checks {

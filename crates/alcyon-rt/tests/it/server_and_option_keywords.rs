@@ -129,14 +129,15 @@ fn alcyon_c_opens_the_ca_file_of_a_tls_server() {
 }
 
 /// A tuning keyword is accepted, and the operator is told it does nothing.
-/// `HAProxy` 3.5-dev8: `server s1 ... slowstart 10s` is valid.
+/// `HAProxy` 3.6-dev1: `server s1 ... strict-maxconn` is valid. (This test used
+/// `slowstart` until C0247 implemented it.)
 #[test]
 fn alcyon_c_warns_about_a_tuning_keyword_it_ignores() {
-    let (code, text) = check("slowstart.cfg", &format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 slowstart 10s\n"));
+    let (code, text) = check("strictmaxconn.cfg", &format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 strict-maxconn\n"));
     assert_eq!(code, Some(0), "{text}");
     assert!(
-        text.contains("warning") && text.contains("slowstart"),
-        "`slowstart` is ignored, and nothing said so:\n{text}"
+        text.contains("warning") && text.contains("strict-maxconn"),
+        "`strict-maxconn` is ignored, and nothing said so:\n{text}"
     );
 }
 
