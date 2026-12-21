@@ -132,3 +132,67 @@ fn set_bandwidth_limit_in_tcp_request_content_throttles() {
     assert_eq!(bytes, HEAD.len() + BODY, "head + body: {bytes}");
     assert!(elapsed >= Duration::from_secs(4), "limited response took {elapsed:?}");
 }
+
+// HTTP/2 (h2c prior knowledge, `proto h2`): the response is framed by
+// `forward_response`, not sent by `process_cli_io`, so `bwlim-out` has to cap
+// there too. Measured on HAProxy 3.6-dev1 (`T281_ORACLE=`, 2026-12-21): both
+// `http-request` and `http-response` `set-bandwidth-limit` take ~5.9 s for the
+// 6000-byte body at 1k/1s, and 0.002 s without a rule.
+
+fn start_h2(body: &str, be: std::net::SocketAddr) -> (std::process::Child, std::net::SocketAddr) {
+    let fe = common::reserve_addr();
+    let cfg = format!(
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 5s\n  timeout client 30s\n  timeout server 30s\n\
+         frontend f\n  bind {fe} proto h2\n{FILTER}{body}  default_backend b\nbackend b\n  server s {be}\n"
+    );
+    let mut f = NamedTempFile::new().expect("tmp");
+    f.write_all(cfg.as_bytes()).expect("write cfg");
+    let mut child = Command::new(bin()).arg("-f").arg(f.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
+    assert!(common::wait_listening(fe), "proxy never listened");
+    (child, fe)
+}
+
+/// Fetches `/` once over h2c and returns `(elapsed, body bytes)`.
+fn fetch_h2(fe: std::net::SocketAddr) -> (Duration, usize) {
+    let t0 = Instant::now();
+    let out = Command::new("curl")
+        .args(["-s", "--http2-prior-knowledge", "-o", "/dev/null", "-w", "%{http_code} %{size_download}", "-m", "30"])
+        .arg(format!("http://{fe}/"))
+        .output()
+        .expect("curl");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut parts = text.split_whitespace();
+    assert_eq!(parts.next(), Some("200"), "curl status: {text:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let size: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (t0.elapsed(), size)
+}
+
+#[test]
+fn h2_http_request_set_bandwidth_limit_throttles() {
+    let be = serve_backend();
+    let (mut child, fe) = start_h2("  http-request set-bandwidth-limit lim limit 1k period 1s\n", be);
+    let (elapsed, bytes) = fetch_h2(fe);
+    common::stop(&mut child);
+    assert_eq!(bytes, BODY, "body: {bytes}");
+    assert!(elapsed >= Duration::from_secs(4), "limited h2 response took {elapsed:?}");
+}
+
+#[test]
+fn h2_http_response_set_bandwidth_limit_throttles() {
+    let be = serve_backend();
+    let (mut child, fe) = start_h2("  http-response set-bandwidth-limit lim limit 1k period 1s\n", be);
+    let (elapsed, bytes) = fetch_h2(fe);
+    common::stop(&mut child);
+    assert_eq!(bytes, BODY, "body: {bytes}");
+    assert!(elapsed >= Duration::from_secs(4), "limited h2 response took {elapsed:?}");
+}
+
+#[test]
+fn h2_without_a_limit_is_not_delayed() {
+    let be = serve_backend();
+    let (mut child, fe) = start_h2("", be);
+    let (elapsed, bytes) = fetch_h2(fe);
+    common::stop(&mut child);
+    assert_eq!(bytes, BODY, "body: {bytes}");
+    assert!(elapsed < Duration::from_secs(2), "unlimited h2 response took {elapsed:?}");
+}

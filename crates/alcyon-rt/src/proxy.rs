@@ -1690,9 +1690,22 @@ pub struct BwlimPair {
 }
 
 impl BwlimPair {
-    pub(crate) fn new() -> Box<Self> {
-        Box::new(BwlimPair { in_: None, out: None, cli_exp: Tick::ETERNITY, srv_exp: Tick::ETERNITY })
+    pub(crate) fn new() -> Self {
+        BwlimPair { in_: None, out: None, cli_exp: Tick::ETERNITY, srv_exp: Tick::ETERNITY }
     }
+}
+
+/// Rare per-stream state, behind one pointer in [`StreamCore`] (C0383 feedback): a
+/// websocket upgrade request or a bandwidth limiter, held together so `StreamCore`
+/// stays at its 1040-byte bound. `None` until either is used; the forward path
+/// checks the `None` only.
+#[derive(Default)]
+pub struct RareStream {
+    /// What the request in flight asked for of a websocket upgrade, for its response
+    /// (`crate::websocket`); `None` for one that asked for no upgrade.
+    pub req_ws: Option<crate::websocket::ReqWs>,
+    /// `filter bwlim-in` / `bwlim-out` armed by a `set-bandwidth-limit` rule (C0383).
+    pub bwlim: Option<BwlimPair>,
 }
 
 /// Per-request / per-stream state factored out of [`TcpSession`] (E3-4).
@@ -1727,9 +1740,9 @@ pub struct StreamCore {
     /// written at the send only if the text goes ([`TcpSession::write_deferred_head`]), its names
     /// in lower case when this holds `Some(true)`. A retry or another server writes it then.
     pub req_head_deferred: Option<bool>,
-    /// What the request in flight asked for of a websocket upgrade, for its response
-    /// (`crate::websocket`); `None` for one that asked for no upgrade.
-    pub req_ws: Option<Box<crate::websocket::ReqWs>>,
+    /// Rare per-stream state (websocket upgrade, bandwidth limiter), behind one
+    /// pointer: `None` until a rule or head needs it.
+    pub rare: Option<Box<RareStream>>,
     pub cli_state: ScState,
     pub srv_state: ScState,
     /// Client to server.
@@ -1751,10 +1764,6 @@ pub struct StreamCore {
     pub max_retries: u16,
     pub srv_exp: Tick,
     pub conn_exp: Tick,
-    /// `filter bwlim-in` / `bwlim-out` armed by a `set-bandwidth-limit` rule (C0383),
-    /// held behind one pointer: `None` until a rule fires, and the forward path checks
-    /// the `None` only.
-    pub bwlim: Option<Box<BwlimPair>>,
     /// Earliest tick at which a failed connect may be retried.
     ///
     /// `HAProxy` calls this the turn-around state (`SC_ST_TAR`). After an asynchronous
@@ -2134,6 +2143,45 @@ macro_rules! conn_ref_of {
 }
 
 impl StreamCore {
+    /// The rare-state box, allocated on first use.
+    pub fn rare_mut(&mut self) -> &mut RareStream {
+        self.rare.get_or_insert_with(|| Box::new(RareStream::default()))
+    }
+
+    /// The bandwidth limiter pair, allocating the rare box and the pair on first use.
+    pub fn bwlim_mut(&mut self) -> &mut BwlimPair {
+        self.rare_mut().bwlim.get_or_insert_with(BwlimPair::new)
+    }
+
+    /// The bandwidth limiter pair, if a `set-bandwidth-limit` rule armed one.
+    pub fn bwlim_as_ref(&self) -> Option<&BwlimPair> {
+        self.rare.as_ref().and_then(|r| r.bwlim.as_ref())
+    }
+
+    /// The bandwidth limiter pair, if a `set-bandwidth-limit` rule armed one.
+    pub fn bwlim_as_mut(&mut self) -> Option<&mut BwlimPair> {
+        self.rare.as_mut().and_then(|r| r.bwlim.as_mut())
+    }
+
+    /// What the request in flight asked for of a websocket upgrade; `None` when no
+    /// rare state is held or the request asked for no upgrade.
+    pub fn req_ws(&self) -> Option<crate::websocket::ReqWs> {
+        self.rare.as_ref().and_then(|r| r.req_ws)
+    }
+
+    /// Record what the request asked for of a websocket upgrade, allocating the
+    /// rare box only when there is one.
+    pub fn set_req_ws(&mut self, ws: Option<crate::websocket::ReqWs>) {
+        match ws {
+            Some(ws) => self.rare_mut().req_ws = Some(ws),
+            None => {
+                if let Some(rare) = self.rare.as_mut() {
+                    rare.req_ws = None;
+                }
+            }
+        }
+    }
+
     /// Moves what fits of a pending local reply (`PendingOut::Raw`) into `rep` and drops the reply once all of it is in `rep` and `rep` has gone
     /// out. True if bytes moved. The HTTP/1 side of `TcpSession::drain_pending_raw_h2`.
     #[inline]
@@ -2394,7 +2442,7 @@ impl StreamCore {
         // have, its connection none while streams are attached (T300).
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.client);
         local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
-        local.cli_exp = local.cli_exp.earliest(self.bwlim.as_ref().map_or(Tick::ETERNITY, |b| b.cli_exp));
+        local.cli_exp = local.cli_exp.earliest(self.bwlim_as_ref().map_or(Tick::ETERNITY, |b| b.cli_exp));
     }
 
     /// [`Self::arm_client`] for a half-closed client, off the common pass.
@@ -2419,7 +2467,7 @@ impl StreamCore {
         }
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.server);
         self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
-        self.srv_exp = self.srv_exp.earliest(self.bwlim.as_ref().map_or(Tick::ETERNITY, |b| b.srv_exp));
+        self.srv_exp = self.srv_exp.earliest(self.bwlim_as_ref().map_or(Tick::ETERNITY, |b| b.srv_exp));
     }
 
     /// [`Self::arm_server`] for a half-closed server, off the common pass.
@@ -2540,7 +2588,7 @@ impl StreamCore {
     #[inline]
     fn expire_server(&mut self, facts: &ConnFacts, now: Tick) -> bool {
         if self.srv_exp.is_expired(now) {
-            if self.bwlim.as_ref().is_some_and(|b| b.srv_exp.is_set() && b.srv_exp.is_expired(now) && !self.srv_exp.is_before(b.srv_exp)) {
+            if self.bwlim_as_ref().is_some_and(|b| b.srv_exp.is_set() && b.srv_exp.is_expired(now) && !self.srv_exp.is_before(b.srv_exp)) {
                 // A `filter bwlim-in` wakeup, not `timeout server`: disarm and let the
                 // advance pass send what the bucket now allows and re-arm.
                 self.srv_exp = Tick::ETERNITY;
@@ -3348,7 +3396,7 @@ impl TcpSession {
                     htx_blocks,
                     htx_head,
                     req_head_deferred,
-                    req_ws,
+                    rare,
                     cli_state,
                     srv_state,
                     req,
@@ -3360,7 +3408,6 @@ impl TcpSession {
                     max_retries: _,
                     srv_exp,
                     conn_exp,
-                    bwlim: _,
                     retry_after,
                     srv_park_exp,
                     target_addr,
@@ -3456,7 +3503,7 @@ impl TcpSession {
         *htx_blocks = 0;
         *htx_head = 0;
         *req_head_deferred = None;
-        *req_ws = None;
+        *rare = None;
         *cli_state = ScState::Ready;
         *srv_state = ScState::Init;
         *req = Buf::unallocated(crate::buf::BufClass::Standard);
@@ -3669,7 +3716,7 @@ impl TcpSession {
                 htx_blocks: 0,
                 htx_head: 0,
                 req_head_deferred: None,
-                req_ws: None,
+                rare: None,
                 cli_state,
                 srv_state: ScState::Init,
                 req: Buf::unallocated(crate::buf::BufClass::Standard),
@@ -3681,7 +3728,6 @@ impl TcpSession {
                 max_retries: retries,
                 srv_exp: Tick::ETERNITY,
                 conn_exp: Tick::ETERNITY,
-                bwlim: None,
                 retry_after: Tick::ETERNITY,
                 srv_park_exp: Tick::ETERNITY,
                 target_addr: None,
@@ -4019,8 +4065,8 @@ impl TcpSession {
         let Some(f) = filters.iter().find(|f| f.name == name) else { return };
         let b = Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), now);
         match f.direction {
-            alcyon_config::BwlimDirection::In => self.core.bwlim.get_or_insert_with(BwlimPair::new).in_ = Some(b),
-            alcyon_config::BwlimDirection::Out => self.core.bwlim.get_or_insert_with(BwlimPair::new).out = Some(b),
+            alcyon_config::BwlimDirection::In => self.core.bwlim_mut().in_ = Some(b),
+            alcyon_config::BwlimDirection::Out => self.core.bwlim_mut().out = Some(b),
         }
     }
 
@@ -4886,7 +4932,15 @@ impl TcpSession {
         };
         let key_written = written.as_ref().is_some_and(|k| slice.add_header("sec-websocket-key", k).is_ok());
         let key_size = written.as_ref().filter(|_| key_written).map_or(0, |k| "sec-websocket-key".len() + k.len()) as u64;
-        self.core.req_ws = (ws != crate::websocket::ReqWs::default()).then(|| Box::new(ws));
+        // Field-disjoint from the `htx_buf` borrow above: write `rare` directly.
+        match (ws != crate::websocket::ReqWs::default()).then_some(ws) {
+            Some(ws) => self.core.rare.get_or_insert_with(|| Box::new(RareStream::default())).req_ws = Some(ws),
+            None => {
+                if let Some(rare) = self.core.rare.as_mut() {
+                    rare.req_ws = None;
+                }
+            }
+        }
         self.core.htx_tail = slice.tail_addr();
         self.core.htx_blocks = slice.num_blocks();
         self.core.htx_buf.note_htx(self.core.htx_tail, self.core.htx_blocks * alcyon_proto::htx::HTX_DESC_SIZE);
@@ -5863,15 +5917,21 @@ impl TcpSession {
         // therefore contributes no send window, which the `window > 0` test below honors.
         let window = if self.req_body_abandoned() { 0 } else { self.rep_window() };
         // `filter bwlim-out` (C0383): what the bucket lets go now; a throttle arms the
-        // client-side wake and leaves the rest in `rep` for the next pass.
-        let window = match self.core.bwlim.as_mut() {
-            Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {
-                let l = p.out.as_mut().unwrap();
-                let allowed = l.allow(now, window);
-                p.cli_exp = if allowed < window { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };
-                allowed
+        // client-side wake and leaves the rest in `rep` for the next pass. An H2/H3
+        // stream's response is framed by the mux bridge instead, which spends the
+        // bucket itself: spending here too would take the allowance twice.
+        let window = if self.is_h2() {
+            window
+        } else {
+            match self.core.bwlim_as_mut() {
+                Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {
+                    let l = p.out.as_mut().unwrap();
+                    let allowed = l.allow(now, window);
+                    p.cli_exp = if allowed < window { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };
+                    allowed
+                }
+                _ => window,
             }
-            _ => window,
         };
         if !self.is_h2() && self.cli_state.can_write() && window > 0 && !self.res_inspect_pending() {
             match self.cli.send(&mut self.cli_xprt, &self.core.rep.readable()[..window])? {
@@ -6079,7 +6139,7 @@ impl TcpSession {
     fn send_req_to_server(&mut self, window: usize, now: Tick) -> io::Result<bool> {
         // `filter bwlim-in` (C0383): what the bucket lets go now; a throttle arms the
         // server-side wake and leaves the rest in `req` for the next pass.
-        let window = match self.core.bwlim.as_mut() {
+        let window = match self.core.bwlim_as_mut() {
             Some(p) if p.in_.as_ref().is_some_and(|l| !l.unlimited()) => {
                 let l = p.in_.as_mut().unwrap();
                 let allowed = l.allow(now, window);
@@ -6463,7 +6523,7 @@ impl TcpSession {
             return true;
         }
         if self.local.cli_exp.is_expired(now) {
-            if self.core.bwlim.as_ref().is_some_and(|b| b.cli_exp.is_set() && b.cli_exp.is_expired(now) && !self.local.cli_exp.is_before(b.cli_exp)) {
+            if self.core.bwlim_as_ref().is_some_and(|b| b.cli_exp.is_set() && b.cli_exp.is_expired(now) && !self.local.cli_exp.is_before(b.cli_exp)) {
                 // A `filter bwlim-out` wakeup, not `timeout client`: disarm and let the
                 // advance pass send what the bucket now allows and re-arm.
                 self.local.cli_exp = Tick::ETERNITY;

@@ -198,7 +198,7 @@ fn print_size_map() {
             field!(alcyon_rt::proxy::StreamCore, htx_blocks),
             field!(alcyon_rt::proxy::StreamCore, htx_head),
             field!(alcyon_rt::proxy::StreamCore, req_head_deferred),
-            field!(alcyon_rt::proxy::StreamCore, req_ws),
+            field!(alcyon_rt::proxy::StreamCore, rare),
             field!(alcyon_rt::proxy::StreamCore, cli_state),
             field!(alcyon_rt::proxy::StreamCore, srv_state),
             field!(alcyon_rt::proxy::StreamCore, req),

@@ -216,7 +216,7 @@ pub fn start_request(core: &mut StreamCore, conn: ConnRef<'_>, mut h2_child: Opt
         DispatchHead::None => {
             // No memory for the head: the transaction is failed at once (S5), with nothing of
             // the request to log or forward.
-            core.req_ws = None;
+            core.set_req_ws(None);
             core.req_headers = None;
             core.req.clear();
             start_txn(core, conn, h2_child, txn::Framing::None, d.req_htx, d.bad_request, true);
@@ -278,10 +278,10 @@ fn start_adopted(core: &mut StreamCore, mut h2_child: Option<&mut H2Child>, rx: 
         // (`h1_process_mux` adds it to a handshake that has none, T505). The mux wrote it among
         // the headers, where the rules see it, as the key the HTTP/1 path writes is (`HAProxy`
         // adds it on output, after the headers the rules add).
-        core.req_ws = facts.ext_connect.then(|| head_ws(htx.header_blocks_where(|_| true).map(|(_, n, v)| (n, v)), facts.key_written)).flatten();
+        core.set_req_ws(facts.ext_connect.then(|| head_ws(htx.header_blocks_where(|_| true).map(|(_, n, v)| (n, v)), facts.key_written)).flatten());
     }
     if !facts.ext_connect {
-        core.req_ws = None;
+        core.set_req_ws(None);
     }
     // A stream's previous list (the connection's spare, T437) is no list of this head's.
     core.req_headers = None;
@@ -312,13 +312,13 @@ fn start_adopted(core: &mut StreamCore, mut h2_child: Option<&mut H2Child>, rx: 
 /// The websocket state of a request head written as blocks (an extended CONNECT): its headers
 /// read as `ReqWs::of` reads them; with `key_written` the mux made the `sec-websocket-key` the
 /// head holds, which the server's `Sec-WebSocket-Accept` is not checked against (it is ours).
-fn head_ws<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>, key_written: bool) -> Option<Box<crate::websocket::ReqWs>> {
+fn head_ws<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>, key_written: bool) -> Option<crate::websocket::ReqWs> {
     let (mut ws, _) = crate::websocket::ReqWs::of(headers, false);
     if key_written {
         ws.sent_key = Some(ws.key);
         ws.key = [0; 24];
     }
-    (ws != crate::websocket::ReqWs::default()).then(|| Box::new(ws))
+    (ws != crate::websocket::ReqWs::default()).then_some(ws)
 }
 
 /// [`start_request`] of a head the HTTP/1 checks refuse (text, [`TextHead`]): forwarded as the
@@ -331,7 +331,7 @@ fn start_text(core: &mut StreamCore, conn: ConnRef<'_>, mut h2_child: Option<&mu
     if core.flags.has(sess_flags::KEEP_REQUEST_LINE) {
         core.strm.log.request_line.set_opt(request_line);
     }
-    core.req_ws = head.facts.ext_connect.then(|| head_ws(head.text_headers(), head.facts.key_written)).flatten();
+    core.set_req_ws(head.facts.ext_connect.then(|| head_ws(head.text_headers(), head.facts.key_written)).flatten());
     core.req_method.set(head.method());
     core.req_uri.set(head.uri());
     if let Some(c) = h2_child.as_deref_mut() {
@@ -610,14 +610,19 @@ fn queued_hint(txn: &HttpTxn, data: &[u8]) -> Option<(usize, usize)> {
 
 /// [`forward_response`] for any mux the bridge drives (T509), the DATA staged in `scratch`.
 #[allow(clippy::too_many_arguments)]
-pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, scratch: &mut Vec<u8>, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_alloc::PoolBox<crate::proxy::PooledRspHead>>) -> bool {
+pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, scratch: &mut Vec<u8>, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_alloc::PoolBox<crate::proxy::PooledRspHead>>, cap: usize) -> bool {
     let id = u64::from(stream_id);
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
     }
+    let mut cap = cap;
     while let Some((h, e)) = queued_hint(txn, rep.readable()) {
+        if h + e > cap {
+            break;
+        }
         mux.send_interim(id, &rep.readable()[..h]);
         rep.consume(h + e);
+        cap -= h + e;
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
@@ -625,6 +630,9 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         // An interim response (`100`, `103`) is a HEADERS frame without the end of the
         // stream; the final response follows (T520). One that is no head the mux can send
         // is dropped.
+        if win > cap {
+            return false;
+        }
         let Some((h, _)) = find_eoh(data) else { return false };
         mux.send_interim(id, &data[..h]);
         txn.response_sent(data, win);
@@ -633,6 +641,11 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
     }
     if let MsgState::Head { body, .. } = txn.rsp {
         let Some((h, e)) = find_eoh(data) else { return false };
+        // A `filter bwlim-out` cap that does not cover the whole head holds it:
+        // a HEADERS frame goes out whole or not at all.
+        if h + e > cap {
+            return false;
+        }
         let end_stream = matches!(body, txn::Framing::None | txn::Framing::Length(0));
         let sent = match rsp_head.take().filter(|ix| ix.len as usize == h + e) {
             Some(ix) => mux.send_head_fields(id, ix.status, indexed_fields(&data[..h + e], &ix), end_stream),
@@ -642,7 +655,7 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
             txn.rsp.consume(data, h + e);
             rep.consume(h + e);
             if !end_stream {
-                return forward_response_mux(mux, stream_id, txn, rep, srv_gone, scratch, late_trailers, rsp_head);
+                return forward_response_mux(mux, stream_id, txn, rep, srv_gone, scratch, late_trailers, rsp_head, cap - (h + e));
             }
         }
         return false;
@@ -654,6 +667,8 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         return false;
     }
     scratch.clear();
+    // The `filter bwlim-out` cap: only this much of `rep` may go this pass.
+    let data = &data[..data.len().min(cap)];
     let mut state = txn.rsp;
     // Already at the trailer section (it was not all here before): nothing to take first.
     let mut used = if state.at_trailer_section() { 0 } else { state.take_body_to_trailers(data, mux.data_budget(id), scratch) };
@@ -713,19 +728,27 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
 /// The response of a stream, as HEADERS then DATA frames, as much as the client's
 /// flow-control windows take. `srv_gone`: the server side has ended. `true` when the
 /// response was cut short by the server and the stream reset for it (`SD`).
-pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_alloc::PoolBox<crate::proxy::PooledRspHead>>) -> bool {
+pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn, rep: &mut Buf, srv_gone: bool, late_trailers: &mut Option<alcyon_alloc::PoolBox<Vec<u8>>>, rsp_head: &mut Option<alcyon_alloc::PoolBox<crate::proxy::PooledRspHead>>, cap: usize) -> bool {
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
     }
+    let mut cap = cap;
     while let Some((h, e)) = queued_hint(txn, rep.readable()) {
+        if h + e > cap {
+            break;
+        }
         h2.send_interim(stream_id, &rep.readable()[..h]);
         rep.consume(h + e);
+        cap -= h + e;
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
     if txn.rsp_interim {
         // An interim response (`100`, `103`) is a HEADERS frame without END_STREAM; the
         // final response follows (T520). One the mux cannot send is dropped.
+        if win > cap {
+            return false;
+        }
         let Some((h, _)) = find_eoh(data) else { return false };
         h2.send_interim(stream_id, &data[..h]);
         txn.response_sent(data, win);
@@ -736,6 +759,11 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         // The head goes out as HEADERS once all of it is here; the body follows as
         // DATA, as much as the client's windows take at a time.
         let Some((h, e)) = find_eoh(data) else { return false };
+        // A `filter bwlim-out` cap that does not cover the whole head holds it:
+        // a HEADERS frame goes out whole or not at all.
+        if h + e > cap {
+            return false;
+        }
         let end_stream = matches!(body, txn::Framing::None | txn::Framing::Length(0));
         let sent = match rsp_head.take().filter(|ix| ix.len as usize == h + e) {
             Some(ix) => h2.send_head_fields(stream_id, ix.status, indexed_fields(&data[..h + e], &ix), end_stream),
@@ -748,7 +776,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
             // its own, a poller round later, it is a second write, and a second small
             // segment Nagle holds until the client's delayed ACK, ~40 ms a request (T186).
             if !end_stream {
-                return forward_response(h2, stream_id, txn, rep, srv_gone, late_trailers, rsp_head);
+                return forward_response(h2, stream_id, txn, rep, srv_gone, late_trailers, rsp_head, cap - (h + e));
             }
         }
         return false;
@@ -756,7 +784,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
     if txn.rsp == MsgState::Tunnel && h2.streams.get(&stream_id).is_some_and(|s| s.ext_connect) {
         // The tunnel of an extended CONNECT (RFC 8441): what the server sends goes as
         // DATA as the windows take it, and its close ends the stream.
-        let n = h2.data_budget(stream_id).min(data.len());
+        let n = h2.data_budget(stream_id).min(data.len()).min(cap);
         let sent = h2.send_data(stream_id, &data[..n], false);
         rep.consume(sent);
         if txn.rsp_htx != txn::HTX_NONE {
@@ -780,6 +808,8 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         txn.rsp = MsgState::Done;
         return false;
     }
+    // The `filter bwlim-out` cap: only this much of `rep` may go this pass.
+    let data = &data[..data.len().min(cap)];
     // Staged in the connection's buffer, kept from one response to the next (T437).
     let mut out = std::mem::take(&mut h2.body_scratch);
     out.clear();
@@ -1306,7 +1336,7 @@ mod tests {
         let mut rep = Buf::with_capacity(256);
         assert!(rep.put(b"HTTP/1.1 204 No Content\r\nx-a: b\r\n\r\n"));
         let tx = h2.tx_buf.len();
-        assert!(!forward_response(&mut h2, 1, &mut txn, &mut rep, false, &mut None, &mut None));
+        assert!(!forward_response(&mut h2, 1, &mut txn, &mut rep, false, &mut None, &mut None, usize::MAX));
         assert!(rep.is_empty(), "the head was taken");
         let frame = &h2.tx_buf[tx..];
         assert!(frame.len() > 9, "a frame was queued");
@@ -1324,7 +1354,7 @@ mod tests {
         let head = b"garbage\r\n\r\n";
         assert!(rep.put(head));
         let tx = h2.tx_buf.len();
-        assert!(!forward_response(&mut h2, 1, &mut txn, &mut rep, false, &mut None, &mut None));
+        assert!(!forward_response(&mut h2, 1, &mut txn, &mut rep, false, &mut None, &mut None, usize::MAX));
         assert_eq!(rep.readable(), head, "nothing of it was taken");
         assert_eq!(txn.rsp, MsgState::Head { left: 0, body: txn::Framing::Length(5) });
         assert_eq!(h2.tx_buf.len(), tx, "no frame");

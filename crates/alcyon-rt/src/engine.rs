@@ -70,9 +70,6 @@ thread_local! {
     static RES_HTX: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     /// Nice value set by `http-request`/`http-response set-nice`, read once `http_step` finishes.
     static PENDING_NICE: Cell<Option<i16>> = const { Cell::new(None) };
-    /// `set-bandwidth-limit` fired by a `http-response` rule: (filter name, limit, period),
-    /// applied by `apply_http_response_rules_in` once the rule list is done, as `set-nice` is.
-    static PENDING_BWLIM: std::cell::RefCell<Option<(Box<str>, Option<u32>, Option<u32>)>> = const { std::cell::RefCell::new(None) };
     /// Active stream log level during response-rule evaluation (`set-log-level`), and
     /// captured levels for `do-log` in `http-response` / `http-after-response`.
     static RES_LOG_LEVEL: Cell<i8> = const { Cell::new(0) };
@@ -2113,6 +2110,10 @@ pub struct ProxyIdInfo {
     pub guid: Option<Box<str>>,
     /// Per-worker backend counter rows for dynamically added backends under `per-thread`.
     pub dyn_rows: Option<Arc<crate::statcnt::DynProxyRows>>,
+    /// `filter bwlim-in|bwlim-out` declarations (C0383): what `set-bandwidth-limit`
+    /// looks a filter's defaults up in. Here, in the box, because `Proxy` is held to
+    /// its size.
+    pub bwlim_filters: Vec<alcyon_config::BwlimFilter>,
 }
 
 /// The proxies, built once by [`Engine::build_shared_state`] and shared by every worker,
@@ -2370,9 +2371,6 @@ pub struct Proxy {
     pub monitor: Option<Box<Monitor>>,
     pub acls: alcyon_sample::Acls,
     pub stick_table: Option<Arc<StickTable>>,
-    /// `filter bwlim-in|bwlim-out` declarations (C0383): what `set-bandwidth-limit`
-    /// looks a filter's defaults up in.
-    pub bwlim_filters: Box<Vec<alcyon_config::BwlimFilter>>,
     pub stick_rules: Vec<StickRule>,
     pub tcp_req_conn_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqConnRule>>,
     pub tcp_req_session_rules: Vec<alcyon_config::Located<alcyon_config::TcpReqSessionRule>>,
@@ -7100,6 +7098,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             )
             .map(Arc::new),
             guid: listen.guid.clone(),
+            bwlim_filters: listen.bwlim_filters.clone(),
             ..ProxyIdInfo::default()
         }),
         name: listen.name.clone(),
@@ -7152,7 +7151,6 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         acls,
         stick_table,
         stick_rules: listen.stick_rules.clone(),
-        bwlim_filters: Box::new(listen.bwlim_filters.clone()),
         tcp_req_conn_rules: listen.tcp_req_conn_rules.clone(),
         tcp_req_session_rules: listen.tcp_req_session_rules.clone(),
         tcp_req_content_rules,
@@ -7331,6 +7329,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             retry_on: alcyon_config::RE_CONN_FAILED,
             first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path().map(|p| p.display().to_string()).or_else(|| b.abstract_bind.as_deref().map(|a| format!("abns@{}", a.name())))).map(|s| s.into_boxed_str()),
             guid: fe.guid.clone(),
+            bwlim_filters: fe.bwlim_filters.clone(),
             ..ProxyIdInfo::default()
         }),
         name: fe.name.clone(),
@@ -7384,7 +7383,6 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         acls,
         stick_table,
         stick_rules: fe.stick_rules.clone(),
-        bwlim_filters: Box::new(fe.bwlim_filters.clone()),
         tcp_req_conn_rules: fe.tcp_req_conn_rules.clone(),
         tcp_req_session_rules: fe.tcp_req_session_rules.clone(),
         tcp_req_content_rules,
@@ -7530,6 +7528,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
             )
             .map(Arc::new),
             guid: be.guid.clone(),
+            bwlim_filters: be.bwlim_filters.clone(),
             ..ProxyIdInfo::default()
         }),
         name: be.name.clone(),
@@ -7582,7 +7581,6 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         acls,
         stick_table,
         stick_rules: be.stick_rules.clone(),
-        bwlim_filters: Box::new(be.bwlim_filters.clone()),
         tcp_req_conn_rules: Vec::new(),
         tcp_req_session_rules: Vec::new(),
         tcp_req_content_rules: be.tcp_req_content_rules.clone(),
@@ -12066,9 +12064,15 @@ fn eval_tcp_req_content_rules(
             alcyon_config::TcpReqContentAction::SetBandwidthLimit { name, limit, period_ms } => {
                 // Disjoint field writes: `ctx` borrows `sess.core.req`, so a whole-`&mut
                 // sess` `set_bandwidth_limit` call cannot be made here.
-                if let Some(f) = proxy.bwlim_filters.iter().find(|f| &f.name == name) {
+                if let Some(f) = proxy.ids.bwlim_filters.iter().find(|f| &f.name == name) {
                     let b = crate::proxy::Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), now);
-                    let pair = sess.core.bwlim.get_or_insert_with(crate::proxy::BwlimPair::new);
+                    // Field-disjoint from the `core.req` borrow above: write `rare` directly.
+                    let pair = sess
+                        .core
+                        .rare
+                        .get_or_insert_with(|| Box::new(crate::proxy::RareStream::default()))
+                        .bwlim
+                        .get_or_insert_with(crate::proxy::BwlimPair::new);
                     match f.direction {
                         alcyon_config::BwlimDirection::In => pair.in_ = Some(b),
                         alcyon_config::BwlimDirection::Out => pair.out = Some(b),
@@ -14105,6 +14109,22 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     }
     ch.stream.body.drop_trailers = cs.core.drop_req_trailers;
     let (mut moved, trailers) = crate::h2_bridge::pump_request_body(h2, &mut ch.stream, &mut cs.core.req);
+    let srv_gone = matches!(cs.core.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
+    // `filter bwlim-out` (C0383): the bucket's allowance for this pass caps what
+    // `forward_response` takes from `rep`; a throttle arms the client's wake and
+    // leaves the rest for the next pass. (`process_cli_io` spends nothing for an
+    // H2 stream, so this is the one accounting.) Computed before the transaction
+    // borrow, which `bwlim_as_mut` would conflict with.
+    let rep_len = cs.core.rep.len();
+    let (cap, throttled) = match cs.core.bwlim_as_mut() {
+        Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {
+            let l = p.out.as_mut().unwrap();
+            let allowed = l.allow(now, rep_len);
+            p.cli_exp = if allowed < rep_len { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };
+            (allowed, allowed < rep_len)
+        }
+        _ => (usize::MAX, false),
+    };
     // A stream's entry has its transaction until it is freed.
     let Some(t) = cs.core.strm.txn.as_mut() else { return moved };
     // What the trailers add to `%U` (and to the request as sent, `req.bytes_out`).
@@ -14124,16 +14144,16 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
         moved = true;
     }
     let before = (cs.core.rep.len(), t.rsp);
-    let srv_gone = matches!(cs.core.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
-    if crate::h2_bridge::forward_response(h2, ch.stream.id, t, &mut cs.core.rep, srv_gone, &mut ch.late_trailers, &mut ch.rsp_head) {
+    if crate::h2_bridge::forward_response(h2, ch.stream.id, t, &mut cs.core.rep, srv_gone, &mut ch.late_trailers, &mut ch.rsp_head, cap) {
         cs.core.strm.log.term = Some(*b"SD");
         moved = true;
     }
     moved |= before != (cs.core.rep.len(), t.rsp);
     // Progress on the stream re-arms its own client timer, as `HAProxy`'s stream channels
-    // see the bytes the mux takes and gives (T300).
+    // see the bytes the mux takes and gives (T300). A `filter bwlim-out` throttle
+    // re-arms it too: the wake is the bucket's, and the stream's pass wakes the owner.
     // The stream is `mode http`, whose fin timeouts are refused, so none here.
-    if moved && matches!(os.cli_state, ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW) {
+    if (moved || throttled) && matches!(os.cli_state, ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW) {
         cs.arm_client(now);
     }
     // A body the rules left without framing is dropped as it comes (T442).
@@ -14195,20 +14215,34 @@ fn h3_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     }
     ch.stream.body.drop_trailers = cs.core.drop_req_trailers;
     let (mut moved, trailers) = crate::h2_bridge::pump_request_body_mux(mux, &mut ch.stream, &mut cs.core.req);
+    let srv_gone = matches!(cs.core.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
+    // `filter bwlim-out` (C0383): as in `h2_bridge_moves`, the bucket's allowance
+    // caps what `forward_response_mux` takes from `rep` this pass. Computed
+    // before the transaction borrow, which `bwlim_as_mut` would conflict with.
+    let rep_len = cs.core.rep.len();
+    let (cap, throttled) = match cs.core.bwlim_as_mut() {
+        Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {
+            let l = p.out.as_mut().unwrap();
+            let allowed = l.allow(now, rep_len);
+            p.cli_exp = if allowed < rep_len { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };
+            (allowed, allowed < rep_len)
+        }
+        _ => (usize::MAX, false),
+    };
     let Some(t) = cs.core.strm.txn.as_mut() else { return moved };
     // What the trailers add to `%U` (and to the request as sent, `req.bytes_out`).
     if t.req_htx != crate::txn::HTX_NONE {
         t.req_htx += trailers;
     }
     let before = (cs.core.rep.len(), t.rsp);
-    let srv_gone = matches!(cs.core.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
-    if crate::h2_bridge::forward_response_mux(mux, ch.stream.id, t, &mut cs.core.rep, srv_gone, &mut h3.body_scratch, &mut ch.late_trailers, &mut ch.rsp_head) {
+    if crate::h2_bridge::forward_response_mux(mux, ch.stream.id, t, &mut cs.core.rep, srv_gone, &mut h3.body_scratch, &mut ch.late_trailers, &mut ch.rsp_head, cap) {
         cs.core.strm.log.term = Some(*b"SD");
         moved = true;
     }
     moved |= before != (cs.core.rep.len(), t.rsp);
-    // `mode http`: no fin timeout (see the stream-start arm above).
-    if moved {
+    // `mode http`: no fin timeout (see the stream-start arm above). A throttle
+    // re-arms the timer too, for the bucket's wake.
+    if moved || throttled {
         cs.arm_client(now);
     }
     cs.drain_request();
@@ -17754,7 +17788,7 @@ impl EngineDispatcher<'_> {
                     }
                     // The websocket handshake against what the request asked for (T281):
                     // nothing to read in a head with no `Upgrade` field but a `101`.
-                    let req_ws = entry.sess.req_ws.as_deref().copied().unwrap_or_default();
+                    let req_ws = entry.sess.req_ws().unwrap_or_default();
                     let verdict = match &index {
                         Some(ix) if status != 101 && !ix.upgrade => crate::websocket::Verdict::Keep,
                         _ => crate::websocket::check_response(&entry.sess.rep.readable()[..total_hdr_len], status, &req_ws, accept),
@@ -18628,7 +18662,7 @@ impl EngineDispatcher<'_> {
                 let no_tracked = crate::proxy::TrackedSc::default();
                 let tracked_sc = &no_tracked;
                 let sc = Some(ScCtx { proxies, tracked: &mut entry.sess.core.tracked_sc, stick: &stick, px_idx: px });
-                let run = |vars: &mut VarStore, tset: &mut Option<Box<crate::proxy::TimeoutsSet>>, t: &mut Timeouts, log: Option<&mut dyn FnMut()>, sc: Option<ScCtx>| {
+                let run = |vars: &mut VarStore, tset: &mut Option<Box<crate::proxy::TimeoutsSet>>, t: &mut Timeouts, log: Option<&mut dyn FnMut()>, sc: Option<ScCtx>, bwlim: Option<(&[alcyon_config::BwlimFilter], &mut Option<Box<crate::proxy::RareStream>>, Tick)>| {
                     run_res_rules(
                         rules,
                         &proxies[px].acls,
@@ -18644,6 +18678,7 @@ impl EngineDispatcher<'_> {
                         sc,
                         log,
                         Some((tset, t)),
+                        bwlim,
                     )
                 };
                 let flow = if let Some(points) = do_log.as_deref_mut() {
@@ -18652,23 +18687,10 @@ impl EngineDispatcher<'_> {
                     // stream held at this rule.
                     let log_level = entry.sess.core.strm.log.log_level;
                     let mut log = || points.push(DoLogPoint::here(alcyon_config::ast::logging::LogProfileStepKind::HttpRes, res_uses_log_level, log_level));
-                    run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, Some(&mut log), sc)
+                    run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, Some(&mut log), sc, Some((&proxies[px].ids.bwlim_filters, &mut entry.sess.core.rare, now)))
                 } else {
-                    run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, None, sc)
+                    run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, None, sc, Some((&proxies[px].ids.bwlim_filters, &mut entry.sess.core.rare, now)))
                 };
-                let pending = PENDING_BWLIM.with(|c| c.borrow_mut().take());
-                // Disjoint field writes: `htx` still borrows `core.rep`, so a whole-`&mut
-                // sess` `set_bandwidth_limit` call cannot be made here.
-                if let Some((name, limit, period_ms)) = pending {
-                    if let Some(f) = proxies[px].bwlim_filters.iter().find(|f| f.name == name.as_ref()) {
-                        let b = crate::proxy::Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), now);
-                        let pair = entry.sess.core.bwlim.get_or_insert_with(crate::proxy::BwlimPair::new);
-                        match f.direction {
-                            alcyon_config::BwlimDirection::In => pair.in_ = Some(b),
-                            alcyon_config::BwlimDirection::Out => pair.out = Some(b),
-                        }
-                    }
-                }
                 match flow {
                     Err(stop) => {
                         stopped = Some(stop);
@@ -20268,7 +20290,7 @@ impl EngineDispatcher<'_> {
                         }
                     }
                     alcyon_config::HttpReqAction::SetBandwidthLimit { name, limit, period_ms } => {
-                        entry.sess.set_bandwidth_limit(&proxies[proxy_idx].bwlim_filters, name, *limit, *period_ms, now);
+                        entry.sess.set_bandwidth_limit(&proxies[proxy_idx].ids.bwlim_filters, name, *limit, *period_ms, now);
                     }
                     alcyon_config::HttpReqAction::SetDst { expr: _ } => {
                         let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
@@ -25018,10 +25040,11 @@ fn run_res_rules<'a, 'c>(
     sc: Option<ScCtx<'_>>,
     do_log: Option<&mut dyn FnMut()>,
     timeouts: Option<(&mut Option<Box<crate::proxy::TimeoutsSet>>, &mut Timeouts)>,
+    bwlim: Option<(&[alcyon_config::BwlimFilter], &mut Option<Box<crate::proxy::RareStream>>, Tick)>,
 ) -> Result<Option<usize>, ResStop> {
     // In place, not a copy of the context per rule (S7).
     let prev = ctx.acls.replace(acls);
-    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, proxies, tracked, vars, wait, sc, do_log, timeouts);
+    let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, proxies, tracked, vars, wait, sc, do_log, timeouts, bwlim);
     ctx.acls = prev;
     flow
 }
@@ -25042,6 +25065,7 @@ fn run_res_rules_in<'a>(
     mut sc: Option<ScCtx<'_>>,
     mut do_log: Option<&mut dyn FnMut()>,
     mut timeouts: Option<(&mut Option<Box<crate::proxy::TimeoutsSet>>, &mut Timeouts)>,
+    mut bwlim: Option<(&[alcyon_config::BwlimFilter], &mut Option<Box<crate::proxy::RareStream>>, Tick)>,
 ) -> Result<Option<usize>, ResStop> {
     let (status, status_msg) = head;
     STRICT_MODE.set(true);
@@ -25098,9 +25122,21 @@ fn run_res_rules_in<'a>(
                 continue;
             }
             ResRule::SetBandwidthLimit(name, limit, period_ms) => {
-                // The caller arms the stream's limiter once the list is done; nothing in
-                // the list reads it, so the order does not show.
-                PENDING_BWLIM.with(|c| *c.borrow_mut() = Some((Box::from(name), limit, period_ms)));
+                // Arm the stream's limiter as the rule fires: `bwlim` borrows only
+                // `core.rare`, disjoint from the response head the rules rewrite.
+                if let Some((filters, rare, now)) = bwlim.as_mut() {
+                    if let Some(f) = filters.iter().find(|f| f.name == name) {
+                        let b = crate::proxy::Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), *now);
+                        let pair = rare
+                            .get_or_insert_with(|| Box::new(crate::proxy::RareStream::default()))
+                            .bwlim
+                            .get_or_insert_with(crate::proxy::BwlimPair::new);
+                        match f.direction {
+                            alcyon_config::BwlimDirection::In => pair.in_ = Some(b),
+                            alcyon_config::BwlimDirection::Out => pair.out = Some(b),
+                        }
+                    }
+                }
                 continue;
             }
             ResRule::SetFcTos(raw, expr) => {
@@ -25311,7 +25347,7 @@ fn eval_after_res_rules<'c>(
         let fe_slots = &proxies[fe_idx].res_capture_slots;
         let caps = res_caps.as_deref_mut().filter(|_| !fe_slots.is_empty()).map(|c| (c, &fe_slots[..]));
         // `http-after-response` carries no `set-timeout`, so no stream timeouts.
-        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, proxies, tracked, vars, None, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()), None)?;
+        run_res_rules(rules, &proxies[px].acls, (&mut *status, &mut *status_msg), ctx, rh, caps, registry, proxies, tracked, vars, None, None, do_log.as_mut().map(|f| &mut **f as &mut dyn FnMut()), None, None)?;
     }
     Ok(())
 }
