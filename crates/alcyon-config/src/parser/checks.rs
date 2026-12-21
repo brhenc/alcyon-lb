@@ -9,8 +9,10 @@ pub(crate) fn refuse_if_check_option(name: &str, kw: &Token) -> Result<(), Confi
             kw.line,
             kw.col,
             format!(
-                "'option {name}' is not supported (only TCP connect health checks are \
-                 implemented); accepting it would silently downgrade the check"
+                "'option {name}' is not supported (the implemented health checks are \
+                 httpchk, tcp-check, ssl-hello-chk, smtpchk, redis-check, mysql-check, \
+                 ldap-check, pgsql-check and spop-check); accepting it would silently \
+                 downgrade the check"
             ),
         ));
     }
@@ -171,6 +173,10 @@ pub(crate) fn parse_proto_check_option(
         }
         "ssl-hello-chk" => {
             *proto_check = Some(ProtoCheckConfig::SslHello);
+            Ok(true)
+        }
+        "spop-check" => {
+            *proto_check = Some(ProtoCheckConfig::Spop);
             Ok(true)
         }
         _ => Ok(false),
@@ -1729,6 +1735,7 @@ fn resolve_section_check_parts(
                 user: user.clone(),
             },
             ProtoCheckConfig::SslHello => ResolvedCheckConfig::SslHello,
+            ProtoCheckConfig::Spop => ResolvedCheckConfig::Spop,
         }
     } else if tcp_check || !tcp_checks.is_empty() {
         let steps = build_resolved_tcp_steps(tcp_checks, server);

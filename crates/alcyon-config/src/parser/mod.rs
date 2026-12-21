@@ -1833,11 +1833,9 @@ pub(crate) fn parse_section_directive(
 /// 7 passing to 1 in one commit, because `thread-groups` appears in nearly every `HAProxy`
 /// reg-test. Refuse what is dangerous to ignore; keep ignoring what is merely unimplemented.
 ///
-/// `external-check` was ignored the same way until T94.
-const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &[
-    "spop-check",
-    "external-check",
-];
+/// `external-check` was ignored the same way until T94. `spop-check` was on this list until
+/// C0377 implemented it (a HAPROXY-HELLO / AGENT-HELLO exchange, `check_reply::spop`).
+const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &["external-check"];
 
 /// Options, other than checks, whose silent absence changes what reaches the server or the
 /// client, or which server is used. The same policy as the list above: by name, with the

@@ -504,6 +504,7 @@ mod queue_fetches;
 mod protobuf_ungrpc;
 mod ungrpc_compressed;
 mod protocol_checks;
+mod spop_check;
 mod proto_major;
 mod proxy_enabled;
 mod proxy_header_log;

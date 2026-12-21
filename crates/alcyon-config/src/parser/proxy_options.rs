@@ -193,6 +193,7 @@ const IMPLEMENTED: &[&str] = &[
     "redis-check",
     "mysql-check",
     "ldap-check",
+    "spop-check",
     // Read by the request parser (T101).
     "http-use-proxy-header",
     // Read by the HTTP/1 request parser (T101).
