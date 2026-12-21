@@ -2118,6 +2118,16 @@ pub struct ProxyIdInfo {
     /// looks a filter's defaults up in. Here, in the box, because `Proxy` is held to
     /// its size.
     pub bwlim_filters: Vec<alcyon_config::BwlimFilter>,
+    /// `filter spoe` declarations of this frontend (C0388): the SPOE config
+    /// files already parsed, with their agents, messages and groups. Empty
+    /// for every proxy without one, so the request path pays one check.
+    pub spoe_filters: Vec<alcyon_config::SpoeFilter>,
+    /// One persistent SPOP connection per `spoe_filters` entry, lazily
+    /// opened on the first `on-frontend-http-request` notification and
+    /// dropped on error. Shared by the threads serving this frontend; the
+    /// lock is held only for the synchronous notify, and only on the
+    /// SPOE path.
+    pub spoe_conns: Arc<std::sync::Mutex<Vec<Option<crate::spoe::SpoeConn>>>>,
 }
 
 /// The proxies, built once by [`Engine::build_shared_state`] and shared by every worker,
@@ -7338,6 +7348,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             first_unix_bind: fe.binds.iter().find_map(|b| b.unix_path().map(|p| p.display().to_string()).or_else(|| b.abstract_bind.as_deref().map(|a| format!("abns@{}", a.name())))).map(|s| s.into_boxed_str()),
             guid: fe.guid.clone(),
             bwlim_filters: fe.bwlim_filters.clone(),
+            spoe_filters: fe.spoe_filters.clone(),
             ..ProxyIdInfo::default()
         }),
         name: fe.name.clone(),
@@ -15179,6 +15190,54 @@ fn cleanup_done<S: StreamSlot>(
     }
 }
 
+/// A fetched sample as a SPOP typed value, for a `spoe-message` arg: signed
+/// values use INT32/INT64, unsigned UINT32/UINT64, as `spoe.c` encodes
+/// SMP_T_SINT/UINT; a method renders as its text, as `meth` fetches do.
+fn spoe_data_from_sample(sample: &Sample) -> crate::spoe::SpoeData {
+    use crate::spoe::SpoeData;
+    match sample {
+        Sample::Bool(b) => SpoeData::Bool(*b),
+        Sample::Sint(v) => {
+            if *v < 0 {
+                if *v >= i32::MIN as i64 {
+                    SpoeData::Int32(*v as i32)
+                } else {
+                    SpoeData::Int64(*v)
+                }
+            } else if *v <= u32::MAX as i64 {
+                SpoeData::UInt32(*v as u32)
+            } else {
+                SpoeData::UInt64(*v as u64)
+            }
+        }
+        Sample::Ipv4(a) => SpoeData::Ipv4(a.octets()),
+        Sample::Ipv6(a) => SpoeData::Ipv6(a.octets()),
+        Sample::Str(s) => SpoeData::Str(s.clone()),
+        Sample::Bin(b) => SpoeData::Bin(b.clone()),
+        Sample::Meth(m) => SpoeData::Str(m.as_str().to_string()),
+    }
+}
+
+/// A decoded AGENT-ACK value back into a sample for a variable write.
+/// `Null` never reaches here (the decoder turns it into an unset); a
+/// UINT64 above `i64::MAX` clamps, as Alcyon's samples carry integers as
+/// `i64`.
+fn spoe_sample_from_data(data: &crate::spoe::SpoeData) -> Option<Sample> {
+    use crate::spoe::SpoeData;
+    Some(match data {
+        SpoeData::Null => return None,
+        SpoeData::Bool(b) => Sample::Bool(*b),
+        SpoeData::Int32(v) => Sample::Sint(*v as i64),
+        SpoeData::UInt32(v) => Sample::Sint(*v as i64),
+        SpoeData::Int64(v) => Sample::Sint(*v),
+        SpoeData::UInt64(v) => Sample::Sint((*v).min(i64::MAX as u64) as i64),
+        SpoeData::Ipv4(v) => Sample::Ipv4(std::net::Ipv4Addr::from(*v)),
+        SpoeData::Ipv6(v) => Sample::Ipv6(std::net::Ipv6Addr::from(*v)),
+        SpoeData::Str(s) => Sample::Str(s.clone()),
+        SpoeData::Bin(b) => Sample::Bin(b.clone()),
+    })
+}
+
 /// `HAProxy`'s `monitor-uri` answer; the connection stays open after it.
 const MONITOR_URI_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 58\r\n\
 cache-control: no-cache\r\ncontent-type: text/html\r\n\r\n\
@@ -19805,6 +19864,107 @@ impl EngineDispatcher<'_> {
         None
     }
 
+    /// `filter spoe` with an `on-frontend-http-request` message (C0388):
+    /// for each filter, evaluate the message's `args` fetches against the
+    /// request, send a HAPROXY-NOTIFY to the agent's `use-backend` server,
+    /// and apply the AGENT-ACK actions as `<scope>.<var-prefix>.<name>`
+    /// variable writes, before any `http-request` rule runs (as
+    /// `flt_spoe.c` fires the event from `http_process_req_common`).
+    ///
+    /// Any failure — no server, connect error, timeout, malformed ACK —
+    /// drops the event and the request proceeds without the agent's
+    /// writes, matching HAProxy, which logs and continues. Only messages
+    /// whose sole event is `on-frontend-http-request` fire here; the
+    /// parser refuses the others.
+    fn run_spoe_frontend_http_request(entry: &mut SessionEntry, proxies: &Proxies, proxy_idx: usize) {
+        use crate::spoe::{SpoeAction, SpoeData};
+        use alcyon_sample::vars::{In, VarRef};
+
+        // Clone the filter list and the connection table first, so the
+        // session can be borrowed mutably below.
+        let filters = proxies[proxy_idx].ids.spoe_filters.clone();
+        let conns = proxies[proxy_idx].ids.spoe_conns.clone();
+        for (filter_idx, filter) in filters.iter().enumerate() {
+            let agent = &filter.agent;
+            let Some(be_idx) = proxies.table().slot_by_name(&agent.use_backend) else { continue };
+            if proxies[be_idx].srv_set().base_len() == 0 {
+                continue;
+            }
+            let addr = proxies[be_idx].srv_set().addr_at(0);
+            let timeout = agent.processing_timeout.unwrap_or(crate::spoe::DEFAULT_PROCESSING_TIMEOUT);
+            let mut guard = match conns.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.len() <= filter_idx {
+                guard.resize_with(filter_idx + 1, || None);
+            }
+            if guard[filter_idx].is_none() {
+                match crate::spoe::SpoeConn::connect(addr, timeout, agent.pipelining) {
+                    Ok(conn) => guard[filter_idx] = Some(conn),
+                    Err(_) => continue,
+                }
+            }
+            for message in &filter.messages {
+                if message.events != [alcyon_config::SpoeEvent::FrontendHttpRequest] {
+                    continue;
+                }
+                // Borrowed per message so the dead-agent reset below can
+                // take the slot back once the notify borrow has ended.
+                let Some(conn) = guard[filter_idx].as_mut() else { break };
+                let (actions, failed) = {
+                    let view = ProxiesView(proxies);
+                    let stick = StickView::new(proxies, &entry.sess.tracked_sc);
+                    let ctx = Self::request_ctx(&entry.sess, &proxies[proxy_idx], &view, &stick);
+                    let registry = sample_registry();
+                    let mut spoe_args = Vec::with_capacity(message.args.len());
+                    for arg in &message.args {
+                        let data = match Expr::parse_syntax(&arg.fetch) {
+                            Ok(expr) => match expr.eval_sample(registry, &ctx.as_ctx()) {
+                                Some(sample) => spoe_data_from_sample(&sample),
+                                // A fetch that fails encodes as NULL, as
+                                // HAProxy sends SMP_T_ANY for it.
+                                None => SpoeData::Null,
+                            },
+                            Err(_) => SpoeData::Null,
+                        };
+                        spoe_args.push((arg.name.clone(), data));
+                    }
+                    match conn.notify(&message.name, &spoe_args) {
+                        Ok(actions) => (Some(actions), false),
+                        // A dead agent: report it so the connection is
+                        // dropped below and the next request reconnects.
+                        Err(_) => (None, true),
+                    }
+                };
+                if failed {
+                    guard[filter_idx] = None;
+                    continue;
+                }
+                let Some(actions) = actions else { continue };
+                for action in actions {
+                    let (scope, name) = match &action {
+                        SpoeAction::SetVar { scope, name, .. } => (*scope, name),
+                        SpoeAction::UnsetVar { scope, name } => (*scope, name),
+                    };
+                    let Some(scope_name) = ["proc", "sess", "txn", "req", "res"].get(scope as usize) else { continue };
+                    let full = format!("{scope_name}.{}.{name}", agent.var_prefix);
+                    let var = VarRef::resolve(&full);
+                    match action {
+                        SpoeAction::SetVar { data, .. } => {
+                            if let Some(sample) = spoe_sample_from_data(&data) {
+                                var.store(&mut entry.sess.core.strm.vars, In::Owned(sample));
+                            }
+                        }
+                        SpoeAction::UnsetVar { .. } => {
+                            var.unset(&mut entry.sess.core.strm.vars);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::too_many_arguments)]
     fn connect_http_backend(
@@ -20923,6 +21083,14 @@ impl EngineDispatcher<'_> {
         // The rules edit the HTX alone: the head is written out of it once, at the server send
         // (`encode_if_modified`, X2).
         let mut eval_http_rules = eval_http_rules_held;
+
+        // `filter spoe` fires `on-frontend-http-request` before any
+        // `http-request` rule, so an agent's set-var is visible to the
+        // rules and to routing (C0388). Not guarded by the rules list:
+        // an agent may run on a frontend with no rules of its own.
+        if !resume_be && !proxies[proxy_idx].ids.spoe_filters.is_empty() {
+            Self::run_spoe_frontend_http_request(entry, proxies, proxy_idx);
+        }
 
         // Execute frontend rules
         if !resume_be && !proxies[proxy_idx].http_req_rules.is_empty() {

@@ -45,7 +45,7 @@ fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Toke
             return Err(ConfigError::new(
                 kind.line,
                 kind.col,
-                format!("'filter {other}' is not supported by Alcyon (only bwlim-in and bwlim-out, in per-stream mode)"),
+                format!("'filter {other}' is not supported by Alcyon (only spoe in frontends, and bwlim-in and bwlim-out in per-stream mode)"),
             ))
         }
     };
@@ -346,6 +346,7 @@ pub(crate) fn parse_frontend_header(
         maxconn: defaults.and_then(|d| d.maxconn).unwrap_or(0),
         rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         inherited_rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
+        spoe_filters: Vec::new(),
         backlog: defaults.and_then(|d| d.backlog).unwrap_or(0),
         default_backend: defaults.and_then(|d| d.default_backend.clone()),
         use_backends: Vec::new(),
@@ -623,6 +624,7 @@ pub(crate) fn parse_listen_directive(
     prefix: &str,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
+        "filter" if tokens.get(1).is_some_and(|t| t.text == "spoe") => refuse_filter(tokens, kw, "listen"),
         "mode" => parse_mode(&mut proxy.mode, tokens, kw).and_then(|()| {
             if proxy.mode == Mode::Log {
                 Err(ConfigError::new(kw.line, kw.col, "mode syslog is only applicable on proxies with backend capability.".to_string()))
@@ -891,6 +893,7 @@ pub(crate) fn parse_frontend_directive(
     prefix: &str,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
+        "filter" if tokens.get(1).is_some_and(|t| t.text == "spoe") => parse_spoe_filter(&mut fe.spoe_filters, tokens, kw),
         "bind" => parse_frontend_bind(fe, tokens, kw, prefix),
         "rate-limit" => {
             let inherited = fe.inherited_rate_limit_sessions;
@@ -1127,6 +1130,7 @@ pub(crate) fn parse_backend_directive(
     cookie_len: usize,
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
+        "filter" if tokens.get(1).is_some_and(|t| t.text == "spoe") => refuse_filter(tokens, kw, "backend"),
         "mode" => parse_mode(&mut be.mode, tokens, kw),
         "fullconn" => {
             let mut fc = be.fullconn.unwrap_or(0);

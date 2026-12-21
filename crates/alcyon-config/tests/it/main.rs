@@ -131,3 +131,4 @@ mod rv_d_scanner;
 mod rv_tracksc_defaults;
 mod guid_prefix;
 mod cli_max_payload;
+mod spoe_core;

@@ -1457,6 +1457,10 @@ pub struct FrontendSection {
     /// The `rate-limit sessions` value this section inherited from its `defaults` (or `None`).
     /// Carried only for the duplicate-override warning; not read by the data path.
     pub inherited_rate_limit_sessions: Option<u32>,
+    /// `filter spoe [engine <id>] config <file>` lines, with the SPOE config files they
+    /// loaded (C0388-SPOECORE). A frontend only: `filter spoe` on a backend or a listen is
+    /// refused.
+    pub spoe_filters: Vec<SpoeFilter>,
 }
 
 impl Default for FrontendSection {
@@ -1535,6 +1539,7 @@ impl Default for FrontendSection {
             clitcpka_intvl: 0,
             rate_limit_sessions: None,
             inherited_rate_limit_sessions: None,
+            spoe_filters: Vec::new(),
         }
     }
 }

@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+//! `filter spoe` (C0388-SPOECORE): the filter line in a `frontend`, and the SPOE config
+//! file's `spoe-agent` / `spoe-message` / `spoe-group` sections.
+//!
+//! Measured on the oracle (3.6-dev1-c28e778eb, 2026-12-21):
+//!
+//! * `[sample]` + `spoe-agent`/`spoe-message`/`spoe-group`, `filter spoe engine sample
+//!   config <file>`: `-c` rc=0;
+//! * `filter spoe config <file>` with a `[header]` in the file: `No SPOE agent found in
+//!   file` (a header scopes the file to one engine); without a header it parses;
+//! * `filter spoe engine other config <file>`: `No SPOE agent found in file`;
+//! * `filter spoe` without `config`: `'spoe' : missing config file`;
+//! * agent without `use-backend`: `No backend declared for SPOE agent ...`;
+//! * unknown keyword in `spoe-agent`: `unknown keyword 'frobnicate' in spoe-agent section.`;
+//! * unknown event: `unknown event 'on-magic'.`; `timeout processing xyz`: `unexpected
+//!   character 'x' in 'timeout processing'`; bad `var-prefix`: `only supports
+//!   [a-zA-Z0-9_.] chars`;
+//! * a second `spoe-agent`: `another spoe-agent section previously defined.`;
+//! * agent naming an undefined message: `SPOE agent '...' try to use undefined SPOE
+//!   message '...'`.
+//!
+//! Only `event on-frontend-http-request` is implemented; every other event, every other
+//! `spoe-agent` option, `filter spoe` on backends and the `send-spoe-group` rules are
+//! refused by name.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use alcyon_config::{parse_str, Config, ConfigError};
+
+const DEFAULTS: &str = "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n";
+
+/// The P1 SPOE config file: engine `sample`, one message, one group, `spoe-be` agent backend.
+const SPOE_CONF: &str = "[sample]\n\
+    spoe-agent sample\n  \
+    messages sample-message\n  \
+    groups sample-grp\n  \
+    option var-prefix spoe\n  \
+    timeout hello 2s\n  \
+    timeout idle 30s\n  \
+    timeout processing 2s\n  \
+    use-backend spoe-be\n\n\
+    spoe-message sample-message\n  \
+    args reqlen=req.len\n  \
+    event on-frontend-http-request\n\n\
+    spoe-group sample-grp\n  \
+    messages sample-message\n";
+
+/// The same file without the `[sample]` header, for a no-engine `filter spoe config`.
+const SPOE_CONF_NO_HEADER: &str = "spoe-agent sample\n  \
+    messages sample-message\n  \
+    groups sample-grp\n  \
+    option var-prefix spoe\n  \
+    timeout hello 2s\n  \
+    timeout idle 30s\n  \
+    timeout processing 2s\n  \
+    use-backend spoe-be\n\n\
+    spoe-message sample-message\n  \
+    args reqlen=req.len\n  \
+    event on-frontend-http-request\n\n\
+    spoe-group sample-grp\n  \
+    messages sample-message\n";
+
+static SPOE_TMP: AtomicUsize = AtomicUsize::new(0);
+
+/// A SPOE config file in the temp dir, removed on drop.
+struct Spf {
+    path: PathBuf,
+}
+
+impl Spf {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Spf {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn spoe_file(contents: &str) -> Spf {
+    let n = SPOE_TMP.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("alcyon-spoe-{}-{n}.conf", std::process::id()));
+    std::fs::write(&path, contents).expect("write spoe");
+    Spf { path }
+}
+
+fn parse_with_filter(conf: &Spf, filter: &str) -> Result<Config, ConfigError> {
+    parse_str(&format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  {filter}\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n\
+         backend spoe-be\n  mode spop\n  server agent 127.0.0.1:18083\n"
+    ))
+}
+
+fn err_of(conf: &Spf, filter: &str) -> ConfigError {
+    parse_with_filter(conf, filter).unwrap_err()
+}
+
+#[test]
+fn p1_engine_filter_parses_the_spoe_file() {
+    let conf = spoe_file(SPOE_CONF);
+    let filter = format!("filter spoe engine sample config {}", conf.path().display());
+    let cfg = parse_with_filter(&conf, &filter).unwrap();
+    assert_eq!(cfg.frontends[0].spoe_filters.len(), 1);
+    let f = &cfg.frontends[0].spoe_filters[0];
+    assert_eq!(f.engine.as_deref(), Some("sample"));
+    assert_eq!(f.agent.id, "sample");
+    assert_eq!(f.agent.use_backend, "spoe-be");
+    assert_eq!(f.agent.var_prefix, "spoe");
+    assert_eq!(f.agent.processing_timeout, Some(Duration::from_secs(2)));
+    assert!(f.agent.pipelining, "pipelining defaults on");
+    assert_eq!(f.agent.messages, vec!["sample-message".to_string()]);
+    assert_eq!(f.agent.groups, vec!["sample-grp".to_string()]);
+    assert_eq!(f.messages.len(), 1);
+    assert_eq!(f.messages[0].name, "sample-message");
+    assert_eq!(f.messages[0].args.len(), 1);
+    assert_eq!(f.messages[0].args[0].name, "reqlen");
+    assert_eq!(f.messages[0].args[0].fetch, "req.len");
+    assert_eq!(f.messages[0].events, vec![alcyon_config::SpoeEvent::FrontendHttpRequest]);
+    assert_eq!(f.groups.len(), 1);
+    assert_eq!(f.groups[0].name, "sample-grp");
+    assert_eq!(f.groups[0].messages, vec!["sample-message".to_string()]);
+}
+
+#[test]
+fn p2_without_the_filter_line_parses_plain() {
+    let cfg = parse_str(&format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n"
+    ))
+    .unwrap();
+    assert!(cfg.frontends[0].spoe_filters.is_empty());
+}
+
+#[test]
+fn no_engine_filter_parses_a_headerless_file() {
+    let conf = spoe_file(SPOE_CONF_NO_HEADER);
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let cfg = parse_with_filter(&conf, &filter).unwrap();
+    assert_eq!(cfg.frontends[0].spoe_filters.len(), 1);
+    assert_eq!(cfg.frontends[0].spoe_filters[0].engine, None);
+}
+
+#[test]
+fn no_engine_filter_with_a_header_finds_no_agent() {
+    let conf = spoe_file(SPOE_CONF);
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("No SPOE agent found in file"), "{err:?}");
+}
+
+#[test]
+fn engine_mismatch_finds_no_agent() {
+    let conf = spoe_file(SPOE_CONF);
+    let filter = format!("filter spoe engine other config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("No SPOE agent found in file"), "{err:?}");
+}
+
+#[test]
+fn filter_spoe_without_config_is_missing_config_file() {
+    let conf = spoe_file(SPOE_CONF);
+    let err = err_of(&conf, "filter spoe");
+    assert!(err.message.contains("missing config file"), "{err:?}");
+}
+
+#[test]
+fn filter_spoe_missing_file_names_the_path() {
+    let conf = spoe_file(SPOE_CONF);
+    let filter = "filter spoe config /tmp/spoe-measure/nope.conf";
+    let err = err_of(&conf, filter);
+    assert!(err.message.contains("/tmp/spoe-measure/nope.conf"), "{err:?}");
+}
+
+#[test]
+fn agent_without_use_backend_is_refused() {
+    let conf = spoe_file("spoe-agent sample\n  timeout processing 1s\n");
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("No backend declared for SPOE agent 'sample'"), "{err:?}");
+}
+
+#[test]
+fn file_without_an_agent_is_refused() {
+    let conf = spoe_file("spoe-message m1\n  event on-frontend-http-request\n");
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("No SPOE agent found in file"), "{err:?}");
+}
+
+#[test]
+fn unknown_agent_keyword_is_refused_by_name() {
+    let conf = spoe_file("spoe-agent sample\n  use-backend spoe-be\n  timeout processing 1s\n  frobnicate 1\n");
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("unknown keyword 'frobnicate' in spoe-agent section"), "{err:?}");
+}
+
+#[test]
+fn unknown_event_is_refused_by_name() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  messages m1\n  use-backend spoe-be\n  timeout processing 1s\n\
+         spoe-message m1\n  args reqlen=req.len\n  event on-magic\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("unknown event 'on-magic'"), "{err:?}");
+}
+
+#[test]
+fn other_events_are_refused_by_name() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  messages m1\n  use-backend spoe-be\n  timeout processing 1s\n\
+         spoe-message m1\n  args reqlen=req.len\n  event on-switching-rules\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("on-switching-rules"), "{err:?}");
+    assert!(err.message.contains("not supported"), "{err:?}");
+}
+
+#[test]
+fn event_conditions_are_refused_by_name() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  messages m1\n  use-backend spoe-be\n  timeout processing 1s\n\
+         spoe-message m1\n  args reqlen=req.len\n  event on-frontend-http-request if { path -m beg / }\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("if"), "{err:?}");
+    assert!(err.message.contains("not supported"), "{err:?}");
+}
+
+#[test]
+fn bad_var_prefix_is_refused() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  use-backend spoe-be\n  timeout processing 1s\n  option var-prefix \"bad-prefix!\"\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("only supports [a-zA-Z0-9_.] chars"), "{err:?}");
+}
+
+#[test]
+fn second_spoe_agent_is_refused() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  use-backend spoe-be\n  timeout processing 1s\n\
+         spoe-agent other\n  use-backend spoe-be\n  timeout processing 1s\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("another spoe-agent section previously defined"), "{err:?}");
+}
+
+#[test]
+fn bad_processing_timeout_is_refused() {
+    let conf = spoe_file("spoe-agent sample\n  use-backend spoe-be\n  timeout processing xyz\n");
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("timeout processing"), "{err:?}");
+}
+
+#[test]
+fn agent_naming_an_undefined_message_is_refused() {
+    let conf = spoe_file("spoe-agent sample\n  messages ghost\n  use-backend spoe-be\n  timeout processing 1s\n");
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("try to use undefined SPOE message 'ghost'"), "{err:?}");
+}
+
+#[test]
+fn group_naming_an_undefined_message_is_refused() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  groups g1\n  use-backend spoe-be\n  timeout processing 1s\n\
+         spoe-group g1\n  messages ghost\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("try to use undefined SPOE message 'ghost'"), "{err:?}");
+}
+
+#[test]
+fn duplicate_message_in_agent_messages_is_refused() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  messages m1 m1\n  use-backend spoe-be\n  timeout processing 1s\n\
+         spoe-message m1\n  event on-frontend-http-request\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("spoe-message 'm1' already used"), "{err:?}");
+}
+
+#[test]
+fn unknown_message_keyword_is_refused_by_name() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  messages m1\n  use-backend spoe-be\n  timeout processing 1s\n\
+         spoe-message m1\n  frobnicate 1\n  event on-frontend-http-request\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("unknown keyword 'frobnicate' in spoe-message section"), "{err:?}");
+}
+
+#[test]
+fn other_agent_options_are_refused_by_name() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  use-backend spoe-be\n  timeout processing 1s\n  option set-on-error failed\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let err = err_of(&conf, &filter);
+    assert!(err.message.contains("set-on-error"), "{err:?}");
+    assert!(err.message.contains("not supported"), "{err:?}");
+}
+
+#[test]
+fn var_prefix_defaults_to_the_agent_id() {
+    let conf = spoe_file("spoe-agent sample\n  use-backend spoe-be\n  timeout processing 1s\n");
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let cfg = parse_with_filter(&conf, &filter).unwrap();
+    assert_eq!(cfg.frontends[0].spoe_filters[0].agent.var_prefix, "sample");
+}
+
+#[test]
+fn no_option_pipelining_is_recorded() {
+    let conf = spoe_file(
+        "spoe-agent sample\n  use-backend spoe-be\n  timeout processing 1s\n  no option pipelining\n",
+    );
+    let filter = format!("filter spoe config {}", conf.path().display());
+    let cfg = parse_with_filter(&conf, &filter).unwrap();
+    assert!(!cfg.frontends[0].spoe_filters[0].agent.pipelining);
+}
+
+#[test]
+fn filter_spoe_in_a_backend_is_refused_by_name() {
+    let conf = spoe_file(SPOE_CONF_NO_HEADER);
+    let cfg = format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  default_backend be\n\
+         backend be\n  filter spoe config {}\n  server s 127.0.0.1:18082\n",
+        conf.path().display()
+    );
+    let err = parse_str(&cfg).unwrap_err();
+    assert!(err.message.contains("'filter spoe'"), "{err:?}");
+    assert!(err.message.contains("frontend"), "{err:?}");
+}
+
+#[test]
+fn filter_spoe_in_a_listen_is_refused_by_name() {
+    let conf = spoe_file(SPOE_CONF_NO_HEADER);
+    let cfg = format!(
+        "{DEFAULTS}listen li\n  bind 127.0.0.1:18081\n  filter spoe config {}\n  server s 127.0.0.1:18082\n",
+        conf.path().display()
+    );
+    let err = parse_str(&cfg).unwrap_err();
+    assert!(err.message.contains("'filter spoe'"), "{err:?}");
+}
+
+#[test]
+fn unknown_filter_type_is_refused_by_name() {
+    let cfg = format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  filter bwlim-in 100 1s\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n"
+    );
+    let err = parse_str(&cfg).unwrap_err();
+    assert!(err.message.contains("bwlim-in"), "{err:?}");
+}
+
+#[test]
+fn http_request_send_spoe_group_is_refused_by_name() {
+    let cfg = format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  http-request send-spoe-group sample sample-grp\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n"
+    );
+    let err = parse_str(&cfg).unwrap_err();
+    assert!(err.message.contains("send-spoe-group"), "{err:?}");
+    assert!(err.message.contains("not supported"), "{err:?}");
+}
+
+#[test]
+fn tcp_request_content_send_spoe_group_is_refused_by_name() {
+    let cfg = format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  tcp-request content send-spoe-group sample sample-grp\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n"
+    );
+    let err = parse_str(&cfg).unwrap_err();
+    assert!(err.message.contains("send-spoe-group"), "{err:?}");
+    assert!(err.message.contains("not supported"), "{err:?}");
+}
+
+#[test]
+fn spop_mode_backend_parses() {
+    let cfg = parse_str(&format!(
+        "{DEFAULTS}backend spoe-be\n  mode spop\n  server agent 127.0.0.1:18083\n"
+    ))
+    .unwrap();
+    assert_eq!(cfg.backends[0].mode, alcyon_config::Mode::Spop);
+}
+
+#[test]
+fn agent_backend_must_use_spop_mode() {
+    let conf = spoe_file(SPOE_CONF_NO_HEADER);
+    let cfg = format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  filter spoe config {}\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n\
+         backend spoe-be\n  server agent 127.0.0.1:18083\n",
+        conf.path().display()
+    );
+    let err = parse_str(&cfg).unwrap_err();
+    assert!(err.message.contains("spoe-be"), "{err:?}");
+    assert!(err.message.contains("SPOP"), "{err:?}");
+}
+
+#[test]
+fn agent_backend_must_exist() {
+    let conf = spoe_file(SPOE_CONF_NO_HEADER);
+    let cfg = format!(
+        "{DEFAULTS}frontend fe\n  bind 127.0.0.1:18081\n  filter spoe config {}\n  default_backend be\n\
+         backend be\n  server s 127.0.0.1:18082\n",
+        conf.path().display()
+    );
+    let err = parse_str(&cfg).unwrap_err();
+    assert!(err.message.contains("spoe-be"), "{err:?}");
+    assert!(err.message.contains("unknown backend"), "{err:?}");
+}

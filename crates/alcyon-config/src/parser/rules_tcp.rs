@@ -798,6 +798,14 @@ fn parse_tcp_req_content_at(
                 let (_, cond) = parse_rule_condition(tokens, 4)?;
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::SetRetries { value }, cond });
             }
+            "send-spoe-group" => {
+                // SPOE groups (C0389, held on C0388-SPOECORE): refused by name, not dropped.
+                return Err(ConfigError::new(
+                    act_tok.line,
+                    act_tok.col,
+                    "'send-spoe-group' is not supported by Alcyon (C0389 implements SPOE groups; C0388 implements the 'on-frontend-http-request' event only)",
+                ));
+            }
             other => {
                 return Err(ConfigError::new(
                     act_tok.line,

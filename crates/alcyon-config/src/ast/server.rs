@@ -409,6 +409,10 @@ pub enum Mode {
     /// Syslog log target: accepts only `udp@` servers and is reached through
     /// `log backend@<name>`, never through HTTP/TCP request routing.
     Log,
+    /// SPOP (Stream Processing Offload Protocol): the backend an SPOE agent is reached
+    /// through (`filter spoe ... use-backend`). Its servers are dialled by the SPOE client,
+    /// never by request routing.
+    Spop,
 }
 
 impl Mode {
@@ -421,6 +425,7 @@ impl Mode {
             Mode::Http => "http",
             Mode::Health => "health",
             Mode::Log => "log",
+            Mode::Spop => "spop",
         }
     }
 }

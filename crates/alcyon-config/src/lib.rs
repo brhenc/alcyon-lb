@@ -60,6 +60,7 @@ pub use ast::{
     TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule, TcpReqSessionAction, TcpReqSessionRule,
     TcpCheckAction, TcpCheckExpectPattern, ResolvedTcpExpectPattern, ResolvedTcpStep,
     TimeoutConfig, UseBackendRule, UseServerRule, Userlist, UserlistUser,
+    SpoeAgent, SpoeEvent, SpoeFilter, SpoeGroup, SpoeMessage, SpoeMessageArg,
 };
 pub use error::ConfigError;
 pub use default_path::{DefaultPath, DefaultPathMode, PathCtx, reset_path_ctx, resolve_path, set_path_ctx};

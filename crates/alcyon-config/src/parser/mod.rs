@@ -124,6 +124,8 @@ pub(crate) mod set_vars_from_map;
 pub(crate) mod rules_http;
 pub(crate) use rules_http::*;
 pub(crate) mod stick;
+pub(crate) mod spoe;
+pub(crate) use spoe::*;
 pub(crate) mod userlist;
 pub(crate) use userlist::*;
 pub(crate) use stick::*;
@@ -1928,6 +1930,7 @@ pub(crate) fn parse_mode(mode: &mut Mode, tokens: &[Token], kw: &Token) -> Resul
         "tcp" => *mode = Mode::Tcp,
         "health" => *mode = Mode::Health,
         "log" => *mode = Mode::Log,
+        "spop" => *mode = Mode::Spop,
         other => {
             return Err(ConfigError::new(
                 mode_token.line,
@@ -2594,6 +2597,38 @@ pub(crate) fn validate_config(
                 1,
                 format!("'option allbackups' on proxy '{name}' is only implemented for 'balance roundrobin', 'static-rr', 'leastconn', 'first' and 'random' in Alcyon"),
             ));
+        }
+    }
+    // `filter spoe`'s `use-backend`: the SPOE agent is reached through a `mode spop`
+    // backend (`flt_spoe.c`, after the SPOE file is parsed).
+    for f in frontends {
+        for filter in &f.spoe_filters {
+            let target = &filter.agent.use_backend;
+            let be_mode = backends
+                .iter()
+                .find(|b| &b.name == target)
+                .map(|b| b.mode)
+                .or_else(|| listens.iter().find(|l| &l.name == target).map(|l| l.mode));
+            let Some(mode) = be_mode else {
+                return Err(ConfigError::new(
+                    1,
+                    1,
+                    format!(
+                        "Proxy {} : unknown backend '{}' used by SPOE agent '{}'",
+                        f.name, target, filter.agent.id
+                    ),
+                ));
+            };
+            if mode != crate::ast::Mode::Spop {
+                return Err(ConfigError::new(
+                    1,
+                    1,
+                    format!(
+                        "Proxy {} : backend '{}' used by SPOE agent '{}' must use SPOP mode.",
+                        f.name, target, filter.agent.id
+                    ),
+                ));
+            }
         }
     }
     // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which

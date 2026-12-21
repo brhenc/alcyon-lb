@@ -66,6 +66,7 @@ pub mod tune;
 pub mod server_state;
 pub mod txn;
 pub mod probe;
+pub mod spoe;
 pub mod txnlog;
 pub mod stream;
 pub mod websocket;
