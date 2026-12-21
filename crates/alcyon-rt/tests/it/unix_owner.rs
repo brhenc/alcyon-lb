@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+//! UNIX socket owner and mode on the three listeners that are not proxy `bind` lines:
+//! the `stats socket` (global), the master CLI (`-S`), and a `log-forward` UNIX `bind`.
+//! Every one goes through the same bind-temporary / change owner and mode / rename
+//! sequence as a proxy `bind`, so the socket never appears at its final path with the
+//! umask's mode, and a failed change is fatal at startup (rows U1-U7, measured on
+//! HAProxy 3.6-dev1).
+//!
+//! `T281_ORACLE=/path/to/haproxy` runs the same tests against HAProxy.
+
+use crate::common;
+
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+fn bin() -> String {
+    std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())
+}
+
+/// The uid/gid of the user running the test, read from `/proc/self/status`.
+fn current_uid_gid() -> (u32, u32) {
+    let mut uid = 0u32;
+    let mut gid = 0u32;
+    for line in std::fs::read_to_string("/proc/self/status").expect("status").lines() {
+        if let Some(v) = line.strip_prefix("Uid:") {
+            uid = v.split_whitespace().next().unwrap().parse().unwrap();
+        }
+        if let Some(v) = line.strip_prefix("Gid:") {
+            gid = v.split_whitespace().next().unwrap().parse().unwrap();
+        }
+    }
+    (uid, gid)
+}
+
+/// The login name of the current uid, from `/etc/passwd`.
+fn current_user() -> String {
+    let uid_s = current_uid_gid().0.to_string();
+    std::fs::read_to_string("/etc/passwd")
+        .expect("passwd")
+        .lines()
+        .find(|l| l.split(':').nth(2) == Some(&uid_s))
+        .and_then(|l| l.split(':').next())
+        .expect("current user in /etc/passwd")
+        .to_string()
+}
+
+fn mode_of(path: &std::path::Path) -> u32 {
+    std::fs::metadata(path).expect("stat socket").mode() & 0o777
+}
+
+fn owner_of(path: &std::path::Path) -> (u32, u32) {
+    let m = std::fs::metadata(path).expect("stat socket");
+    (m.uid(), m.gid())
+}
+
+/// Starts the binary on a config in `dir`, waits for `sock` to appear, and returns the
+/// child (the caller stops it). Panics if the socket never appears.
+fn start_waiting(cfg_text: &str, dir: &std::path::Path, sock: &std::path::Path) -> common::Alcyon {
+    let cfg = dir.join("c.cfg");
+    std::fs::write(&cfg, cfg_text).expect("write cfg");
+    let child = Command::new(bin())
+        .arg("-f")
+        .arg(&cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(common::Alcyon)
+        .expect("spawn");
+    let end = Instant::now() + Duration::from_secs(15);
+    while !sock.exists() {
+        assert!(Instant::now() < end, "socket {} never appeared", sock.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child
+}
+
+/// U1: `stats socket <dir>/s mode 600` starts and the socket is mode 0600.
+#[test]
+fn u1_stats_socket_mode() {
+    let dir = TempDir::new().expect("temp dir");
+    let sock = dir.path().join("s");
+    let mut child = start_waiting(
+        &format!("global\n  stats socket {} mode 600\n", sock.display()),
+        dir.path(),
+        &sock,
+    );
+    assert_eq!(mode_of(&sock), 0o600);
+    common::stop(&mut child);
+}
+
+/// U2: `stats socket <dir>/s uid <uid> gid <gid> mode 640` starts; owner and mode.
+#[test]
+fn u2_stats_socket_uid_gid_mode() {
+    let dir = TempDir::new().expect("temp dir");
+    let sock = dir.path().join("s");
+    let (uid, gid) = current_uid_gid();
+    let mut child = start_waiting(
+        &format!(
+            "global\n  stats socket {} uid {uid} gid {gid} mode 640\n",
+            sock.display()
+        ),
+        dir.path(),
+        &sock,
+    );
+    assert_eq!(owner_of(&sock), (uid, gid));
+    assert_eq!(mode_of(&sock), 0o640);
+    common::stop(&mut child);
+}
+
+/// U3: `stats socket <dir>/s user <user> mode 660` starts; owner is the current uid.
+#[test]
+fn u3_stats_socket_user_mode() {
+    let dir = TempDir::new().expect("temp dir");
+    let sock = dir.path().join("s");
+    let mut child = start_waiting(
+        &format!(
+            "global\n  stats socket {} user {} mode 660\n",
+            sock.display(),
+            current_user()
+        ),
+        dir.path(),
+        &sock,
+    );
+    assert_eq!(owner_of(&sock).0, current_uid_gid().0);
+    assert_eq!(mode_of(&sock), 0o660);
+    common::stop(&mut child);
+}
+
+/// U4: `unix-bind mode 600` in global does not reach the stats socket: with no `mode`
+/// of its own the socket keeps `0o777 & !umask` (0755 under umask 022).
+#[test]
+fn u4_unix_bind_defaults_do_not_reach_stats_socket() {
+    let dir = TempDir::new().expect("temp dir");
+    let sock = dir.path().join("s");
+    let mut child = start_waiting(
+        &format!("global\n  unix-bind mode 600\n  stats socket {}\n", sock.display()),
+        dir.path(),
+        &sock,
+    );
+    let got = mode_of(&sock);
+    common::stop(&mut child);
+    assert_ne!(got, 0o600, "the stats socket took the unix-bind default");
+    assert_eq!(got, 0o755, "the stats socket mode is {:o}, expected 0755 under umask 022", got);
+}
+
+/// U5: a gid the test user is not in refuses the start: the ownership error and the
+/// path are on stderr, and no socket is left at the final path.
+#[test]
+fn u5_stats_socket_bad_gid_refuses_start() {
+    if current_uid_gid().0 == 0 {
+        // Root can chown to any gid: the row only makes sense unprivileged.
+        return;
+    }
+    let dir = TempDir::new().expect("temp dir");
+    let sock = dir.path().join("s");
+    let cfg = dir.path().join("c.cfg");
+    std::fs::write(
+        &cfg,
+        format!("global\n  stats socket {} gid 0\n", sock.display()),
+    )
+    .expect("write cfg");
+    let out = Command::new(bin())
+        .arg("-f")
+        .arg(&cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn")
+        .wait_with_output()
+        .expect("wait");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "the start must fail, stderr: {err}");
+    assert!(
+        err.contains("cannot change UNIX socket ownership (Operation not permitted)"),
+        "stderr: {err}"
+    );
+    assert!(err.contains(&sock.display().to_string()), "stderr: {err}");
+    assert!(!sock.exists(), "no socket may be left at {}", sock.display());
+}
+
+/// U6: a `log-forward` UNIX `bind` with `mode 600` starts and the socket is 0600.
+#[test]
+fn u6_log_forward_bind_mode() {
+    let dir = TempDir::new().expect("temp dir");
+    let lf = dir.path().join("l");
+    let stats = dir.path().join("s");
+    let text = format!(
+        "global\n  thread-groups 1\n  stats socket {stats} mode 600 level admin\n\
+         defaults\n  timeout client 2s\n\
+         ring r1\n  size 1024\n\
+         log-forward lf1\n  bind unix@{lf} mode 600\n  log ring@r1 local0\n",
+        stats = stats.display(),
+        lf = lf.display(),
+    );
+    let mut child = start_waiting(&text, dir.path(), &lf);
+    assert_eq!(mode_of(&lf), 0o600);
+    common::stop(&mut child);
+}
+
+/// U7: `-W -S <dir>/m,mode,600` starts and the master CLI socket is 0600.
+#[test]
+fn u7_master_cli_mode() {
+    let dir = TempDir::new().expect("temp dir");
+    let sock = dir.path().join("m");
+    let cfg = dir.path().join("c.cfg");
+    std::fs::write(
+        &cfg,
+        format!(
+            "global\n  nbthread 1\n  maxconn 100\ndefaults\n  mode http\n  timeout connect 10\n  timeout client 10\n  timeout server 10\nfrontend f\n  bind {}/fe.sock\n",
+            dir.path().display()
+        ),
+    )
+    .expect("write cfg");
+    let mut child = Command::new(bin())
+        .arg("-W")
+        .arg("-S")
+        .arg(format!("{},mode,600", sock.display()))
+        .arg("-f")
+        .arg(&cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn master");
+    let end = Instant::now() + Duration::from_secs(30);
+    while !sock.exists() {
+        assert!(Instant::now() < end, "socket {} never appeared", sock.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(mode_of(&sock), 0o600);
+    common::stop(&mut child);
+}

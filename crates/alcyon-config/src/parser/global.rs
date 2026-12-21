@@ -276,6 +276,77 @@ pub(crate) fn parse_global_directive(
                             }
                             sock.mode = Some(mode_val);
                         }
+                        // `bind_parse_uid`/`bind_parse_gid`/`bind_parse_user`/
+                        // `bind_parse_group` (`src/listener.c`), as on a `bind` line:
+                        // `uid`/`gid` are `atol`, `user`/`group` are resolved with
+                        // `getpwnam`/`getgrnam` at parse time; an unknown name fails the
+                        // load. Applied on the temporary name before the rename.
+                        "uid" => {
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''uid' : missing value'".to_string(),
+                                ));
+                            }
+                            i += 1;
+                            sock.uid = Some(super::server_keywords::atol(word) as i32);
+                        }
+                        "gid" => {
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''gid' : missing value'".to_string(),
+                                ));
+                            }
+                            i += 1;
+                            sock.gid = Some(super::server_keywords::atol(word) as i32);
+                        }
+                        "user" => {
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''user' : missing user name'".to_string(),
+                                ));
+                            }
+                            let found = nix::unistd::User::from_name(word).map(|u| u.map(|u| u.uid.as_raw()));
+                            if let Ok(Some(uid)) = found {
+                                sock.uid = Some(uid as i32);
+                            } else {
+                                return Err(ConfigError::new(
+                                    tokens[i + 1].line,
+                                    tokens[i + 1].col,
+                                    format!("'stats socket' : 'user' : unknown user name '{word}'"),
+                                ));
+                            }
+                            i += 1;
+                        }
+                        "group" => {
+                            let word = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                            if word.is_empty() {
+                                return Err(ConfigError::new(
+                                    tokens[i].line,
+                                    tokens[i].col,
+                                    "'stats socket' : ''group' : missing group name'".to_string(),
+                                ));
+                            }
+                            let found = nix::unistd::Group::from_name(word).map(|g| g.map(|g| g.gid.as_raw()));
+                            if let Ok(Some(gid)) = found {
+                                sock.gid = Some(gid as i32);
+                            } else {
+                                return Err(ConfigError::new(
+                                    tokens[i + 1].line,
+                                    tokens[i + 1].col,
+                                    format!("'stats socket' : 'group' : unknown group name '{word}'"),
+                                ));
+                            }
+                            i += 1;
+                        }
                         "level" => {
                             // `bind_parse_level`: `user`, `operator` or `admin`; `level`
                             // alone is the missing-argument error, not a drop.
@@ -429,6 +500,8 @@ pub(crate) fn parse_global_directive(
                     global.stats_socket = Some(sock.path);
                     global.stats_socket_addr = Some(sock.addr);
                     global.stats_socket_mode = sock.mode;
+                    global.stats_socket_uid = sock.uid;
+                    global.stats_socket_gid = sock.gid;
                     global.stats_socket_level = sock.level;
                     global.stats_socket_expose_fd = sock.expose_fd;
                     global.stats_socket_severity_output = sock.severity_output;

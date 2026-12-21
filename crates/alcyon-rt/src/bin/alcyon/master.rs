@@ -59,6 +59,12 @@ const HELP: &[(&str, &str)] = &[
 pub struct MasterSocket {
     pub path: PathBuf,
     pub mode: Option<u32>,
+    /// `uid <n>` / `user <name>`, resolved at parse time, applied on the temporary
+    /// name before the rename (UNIXOWNER).
+    pub uid: Option<i32>,
+    /// `gid <n>` / `group <name>`, resolved at parse time, applied on the temporary
+    /// name before the rename (UNIXOWNER).
+    pub gid: Option<i32>,
     pub level: Level,
 }
 
@@ -74,6 +80,8 @@ pub fn parse_socket(raw: &str) -> Result<MasterSocket, String> {
     let mut sock = MasterSocket {
         path: PathBuf::from(path),
         mode: None,
+        uid: None,
+        gid: None,
         level: Level::Admin,
     };
     while let Some(kw) = parts.next() {
@@ -101,8 +109,34 @@ pub fn parse_socket(raw: &str) -> Result<MasterSocket, String> {
                     }
                 }
             }
-            "user" | "group" | "uid" | "gid" | "expose-fd" | "maxconn" | "name" | "process"
-            | "accept-netscaler-cip" | "accept-proxy" | "backlog" | "id" | "nice" | "severity-output" => {
+            // `bind_parse_uid`/`bind_parse_gid`/`bind_parse_user`/`bind_parse_group`,
+            // as on a `bind` line: applied on the temporary name before the rename.
+            "uid" => {
+                let v = parts.next().unwrap_or_default();
+                sock.uid = Some(v.parse::<i32>().map_err(|_| format!("'{path} uid' : '{v}' is not an integer."))?);
+            }
+            "gid" => {
+                let v = parts.next().unwrap_or_default();
+                sock.gid = Some(v.parse::<i32>().map_err(|_| format!("'{path} gid' : '{v}' is not an integer."))?);
+            }
+            "user" => {
+                let v = parts.next().unwrap_or_default();
+                let found = nix::unistd::User::from_name(&v).map(|u| u.map(|u| u.uid.as_raw()));
+                match found {
+                    Ok(Some(uid)) => sock.uid = Some(uid as i32),
+                    _ => return Err(format!("'{path} user' : unknown user name '{v}'")),
+                }
+            }
+            "group" => {
+                let v = parts.next().unwrap_or_default();
+                let found = nix::unistd::Group::from_name(&v).map(|g| g.map(|g| g.gid.as_raw()));
+                match found {
+                    Ok(Some(gid)) => sock.gid = Some(gid as i32),
+                    _ => return Err(format!("'{path} group' : unknown group name '{v}'")),
+                }
+            }
+            "expose-fd" | "maxconn" | "name" | "process" | "accept-netscaler-cip"
+            | "accept-proxy" | "backlog" | "id" | "nice" | "severity-output" => {
                 return Err(format!("'{path} {kw}' : '{kw}' is not supported on the master CLI by Alcyon."));
             }
             _ => return Err(format!("'{path} {kw}' : unknown keyword '{kw}'.")),
@@ -253,8 +287,17 @@ pub fn run(sock: Option<&MasterSocket>, args: &[String], start_dir: Option<PathB
         .and_then(|()| private_dir())
         .and_then(|dir| {
             let Some(sock) = sock else { return Ok((dir, None)) };
-            let _ = std::fs::remove_file(&sock.path);
-            let bound = UnixListener::bind(&sock.path);
+            // Bind a temporary name, apply `mode`/`uid`/`gid` on it and rename into
+            // place (the shared helper, as for the `stats socket` and `log-forward`):
+            // a failed change fails the start instead of serving with the wrong
+            // mode (UNIXOWNER).
+            let bound = alcyon_rt::listener::bind_unix_listener_with_opts(
+                &sock.path,
+                128,
+                sock.mode,
+                sock.uid,
+                sock.gid,
+            );
             if bound.is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
             }
@@ -266,10 +309,6 @@ pub fn run(sock: Option<&MasterSocket>, args: &[String], start_dir: Option<PathB
         let _ = writeln!(io::stderr(), "[ALERT]    ({}) : Can't create the master's CLI.", process::id());
         process::exit(1);
     });
-    if let Some((path, mode)) = sock.and_then(|s| s.mode.map(|m| (&s.path, m))) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-    }
     if let Some(l) = listener.as_ref() {
         let _ = l.set_nonblocking(true);
     }

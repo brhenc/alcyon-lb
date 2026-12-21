@@ -720,6 +720,7 @@ mod tune_h2_numeric;
 mod unsafe_request_h1;
 mod unix_bind;
 mod unix_bind_perms;
+mod unix_owner;
 mod transport_edges;
 mod txn_log_actions;
 mod txn_variables_race;

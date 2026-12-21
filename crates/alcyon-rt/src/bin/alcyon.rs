@@ -1189,6 +1189,8 @@ fn main() {
         path: d.join(format!("{}.sock", process::id())).display().to_string(),
         addr: alcyon_config::StatsAddr::Unix(d.join(format!("{}.sock", process::id())).display().to_string()),
         mode: None,
+        uid: None,
+        gid: None,
         level: Some("admin".into()),
         expose_fd: true,
         maxconn: None,
@@ -1198,6 +1200,8 @@ fn main() {
         severity_output: alcyon_config::SeverityOutput::None,
     }));
     let stats_socket_mode = config.global.as_ref().and_then(|g| g.stats_socket_mode);
+    let stats_socket_uid = config.global.as_ref().and_then(|g| g.stats_socket_uid);
+    let stats_socket_gid = config.global.as_ref().and_then(|g| g.stats_socket_gid);
     let stats_timeout = config.global.as_ref().and_then(|g| g.stats_timeout);
     let stats_maxconn = config.global.as_ref().and_then(|g| g.stats_maxconn);
     // A `stats socket` without `level` is operator, as in HAProxy (`bind_conf->level |=
@@ -1322,6 +1326,8 @@ fn main() {
     };
     let bind_cli = |addr: &alcyon_config::StatsAddr,
                     mode: Option<u32>,
+                    uid: Option<i32>,
+                    gid: Option<i32>,
                     backlog: i32,
                     line: usize| -> Result<(alcyon_rt::cli_listener::CliListener, String, Option<PathBuf>), alcyon_rt::engine::BindFailure> {
         use alcyon_config::StatsAddr;
@@ -1344,14 +1350,11 @@ fn main() {
         match addr {
             StatsAddr::Unix(p) => {
                 let path = Path::new(p);
-                match alcyon_rt::engine::bind_unix_listener(path, backlog) {
-                    Ok((l, path)) => {
-                        if let Some(mode) = mode {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-                        }
-                        Ok((l.into(), name, Some(path)))
-                    }
+                // `bind_unix_listener` binds a temporary name, applies `mode`/`uid`/`gid`
+                // on it and renames it into place; a failed change is an error here,
+                // collected with the other bind failures (UNIXOWNER).
+                match alcyon_rt::engine::bind_unix_listener(path, backlog, mode, uid, gid) {
+                    Ok((l, path)) => Ok((l.into(), name, Some(path))),
                     Err(err) => Err(fail("unix_stream", format!("cannot bind UNIX socket ({}) [{p}]", why(&err)))),
                 }
             }
@@ -1405,7 +1408,7 @@ fn main() {
     let mut cli_failures: Vec<alcyon_rt::engine::BindFailure> = Vec::new();
     let stats_socket_backlog = config.global.as_ref().and_then(|g| g.stats_socket_backlog);
     let cli_backlog = stats_socket_backlog.map_or(128, |b| b.max(1) as i32);
-    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode, cli_backlog, cli_socket_line)).transpose() {
+    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode, stats_socket_uid, stats_socket_gid, cli_backlog, cli_socket_line)).transpose() {
         Ok(pre) => pre,
         Err(f) => {
             cli_failures.push(f);
@@ -1415,7 +1418,7 @@ fn main() {
     let mut extra_pre: Vec<_> = Vec::new();
     for x in &extra_sockets {
         let level = x.level.as_deref().and_then(alcyon_rt::applet::CliLevel::parse).unwrap_or(alcyon_rt::applet::CliLevel::Operator);
-        match bind_cli(&x.addr, x.mode, x.backlog.map_or(128, |b| b.max(1) as i32), x.line) {
+        match bind_cli(&x.addr, x.mode, x.uid, x.gid, x.backlog.map_or(128, |b| b.max(1) as i32), x.line) {
             Ok((l, name, file)) => extra_pre.push((l, name, file, level, alcyon_rt::applet::SeverityOutput::from_config(x.severity_output))),
             Err(f) => cli_failures.push(f),
         }
