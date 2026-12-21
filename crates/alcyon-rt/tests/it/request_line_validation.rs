@@ -220,26 +220,24 @@ fn a_bare_lf_then_crlf_ends_the_head() {
     );
 }
 
-/// What `HAProxy` forwards of a request line it accepts: single spaces, and `HTTP/1.1` for a
-/// version from 1.1 up, without the `Connection: keep-alive` of a 1.0 request (`known_diffs`
-/// 054dac49, 56ac0269, 19cb05b3, ...).
+/// What `HAProxy` forwards of a request line it accepts: single spaces, without the
+/// `Connection: keep-alive` of a 1.0 request (`known_diffs` 054dac49, 56ac0269, 19cb05b3,
+/// ...). Since 3.5-dev12 a request version other than `HTTP/1.0` and `HTTP/1.1` is a 400
+/// without `option accept-unsafe-violations-in-http-request` (`h1_process_req_vsn`;
+/// measured on 3.6-dev1, C0405).
 #[test]
 fn an_accepted_request_line_is_forwarded_normalised() {
     let p = proxy();
     check(
         &p,
         &[
-            (
-                b"OPTIONS /api/v1/resource HTTP/2.0\r\nHost: example.com\r\n\r\n",
-                &[200],
-                &[b"OPTIONS /api/v1/resource HTTP/1.1\r\nhost: example.com\r\n\r\n"],
-            ),
-            (b"get  / HTTP/1.2\r\nHost: example.com\r\n\n", &[200], &[b"get / HTTP/1.1\r\nhost: example.com\r\n\r\n"]),
-            (b"POST /index.html HTTP/9.9\r\nHost: example.com\r\n\r\n", &[200], &[b"POST /index.html HTTP/1.1\r\nhost: example.com\r\n\r\n"]),
+            (b"OPTIONS /api/v1/resource HTTP/2.0\r\nHost: example.com\r\n\r\n", &[400], NOTHING),
+            (b"get  / HTTP/1.2\r\nHost: example.com\r\n\n", &[400], NOTHING),
+            (b"POST /index.html HTTP/9.9\r\nHost: example.com\r\n\r\n", &[400], NOTHING),
             (b"GET\t/x\tHTTP/1.1\r\nHost: a\r\n\r\n", &[200], &[b"GET /x HTTP/1.1\r\nhost: a\r\n\r\n"]),
             (b"GET /x  HTTP/1.1\r\nHost: a\r\n\r\n", &[200], &[b"GET /x HTTP/1.1\r\nhost: a\r\n\r\n"]),
             (b"GET /x HTTP/1.0\r\nHost: a\r\n\r\n", &[200], &[b"GET /x HTTP/1.0\r\nhost: a\r\nconnection: keep-alive\r\n\r\n"]),
-            (b"GET /x HTTP/0.9\r\nHost: a\r\n\r\n", &[200], &[b"GET /x HTTP/0.9\r\nhost: a\r\nconnection: keep-alive\r\n\r\n"]),
+            (b"GET /x HTTP/0.9\r\nHost: a\r\n\r\n", &[400], NOTHING),
             (b"\r\n\nGET /x HTTP/1.1\r\nHost: a\r\n\r\n", &[200], &[b"GET /x HTTP/1.1\r\nhost: a\r\n\r\n"]),
         ],
     );
