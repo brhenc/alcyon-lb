@@ -5139,22 +5139,10 @@ fn progress_spop_check(
     now: Tick,
     duration: u32,
 ) -> io::Result<CheckStep> {
-    let Some(raw_fd) = check.run.check_fd else {
-        cleanup_check_socket(check, fdtab, poller);
-        let next = check.schedule_next(now);
-        return Ok(CheckStep::pending(Some(next)));
-    };
-    let Some(sock) = check.sock.as_ref() else {
-        cleanup_check_socket(check, fdtab, poller);
-        let next = check.schedule_next(now);
-        return Ok(CheckStep::pending(Some(next)));
-    };
-
-    let CheckSubState::SpopRunning {
-        mut phase,
-        mut send_offset,
-        mut recv_buf,
-    } = check.run.sub_state.clone()
+    // The caller sets `SpopRunning` on a connected check socket; anything else
+    // abandons the run, as the other protocol checks do.
+    let (Some(raw_fd), Some(sock), CheckSubState::SpopRunning { mut phase, mut send_offset, mut recv_buf }) =
+        (check.run.check_fd, check.sock.as_ref(), check.run.sub_state.clone())
     else {
         cleanup_check_socket(check, fdtab, poller);
         let next = check.schedule_next(now);
@@ -5200,21 +5188,15 @@ fn progress_spop_check(
         let _ = poller.modify(sock.as_fd(), u64::try_from(raw_fd).unwrap_or(0), true, false);
     }
 
-    if phase == 1 {
-        // True once nothing more is coming: the server closed, or one buffer is full.
-        let eof = recv_check_reply(&mut check.xprt, sock.as_fd(), &mut recv_buf);
-
-        let Some(v) = check_reply::spop(&recv_buf, eof) else {
-            fdtab.clear_ready(raw_fd, true, false);
-            check.run.sub_state = CheckSubState::SpopRunning { phase, send_offset, recv_buf };
-            return Ok(CheckStep::pending(Some(check.exp)));
-        };
-        return Ok(finish_reply(check, fdtab, poller, now, duration, v));
-    }
-
-    cleanup_check_socket(check, fdtab, poller);
-    let next = check.schedule_next(now);
-    Ok(CheckStep::pending(Some(next)))
+    // Phase 1, the only other phase: read the AGENT-HELLO. True once nothing
+    // more is coming: the server closed, or one buffer is full.
+    let eof = recv_check_reply(&mut check.xprt, sock.as_fd(), &mut recv_buf);
+    let Some(v) = check_reply::spop(&recv_buf, eof) else {
+        fdtab.clear_ready(raw_fd, true, false);
+        check.run.sub_state = CheckSubState::SpopRunning { phase, send_offset, recv_buf };
+        return Ok(CheckStep::pending(Some(check.exp)));
+    };
+    Ok(finish_reply(check, fdtab, poller, now, duration, v))
 }
 
 #[cfg(test)]

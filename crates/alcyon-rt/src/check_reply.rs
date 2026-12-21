@@ -295,9 +295,7 @@ pub fn spop(b: &[u8], eof: bool) -> Option<Verdict> {
     let mut off = 0usize;
     while off < body.len() {
         let Some((key_len, next)) = decode_varint(body, off) else { return Some(invalid()) };
-        let Ok(key_len) = usize::try_from(key_len) else {
-            return Some(invalid());
-        };
+        let Ok(key_len) = usize::try_from(key_len) else { return Some(invalid()) };
         off = next;
         if key_len == 0 || off + key_len > body.len() {
             return Some(invalid());
@@ -721,6 +719,148 @@ mod tests {
         f[..4].copy_from_slice(&n);
         let v = spop(&f, false).expect("decided");
         assert_eq!((v.ok, v.status), (false, "L7RSP"));
+    }
+
+    /// `encode_varint` (include/haproxy/intops.h), for building replies.
+    fn varint(mut i: u64) -> Vec<u8> {
+        if i < 240 {
+            return vec![u8::try_from(i).unwrap()];
+        }
+        let mut out = vec![u8::try_from(i & 0xff).unwrap() | 240];
+        i = (i - 240) >> 4;
+        while i >= 128 {
+            out.push(u8::try_from(i & 0xff).unwrap() | 128);
+            i = (i - 128) >> 7;
+        }
+        out.push(u8::try_from(i).unwrap());
+        out
+    }
+
+    /// A frame of type `ty` and `flags` around a raw item body.
+    fn spop_raw(ty: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![ty];
+        payload.extend_from_slice(&flags.to_be_bytes());
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(body);
+        let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    fn info(frame: &[u8]) -> String {
+        let v = spop(frame, false).expect("decided");
+        assert!(!v.ok, "{frame:?} must fail");
+        assert_eq!((v.status, v.desc), ("L7RSP", "Layer7 invalid response"));
+        v.info.expect("info")
+    }
+
+    #[test]
+    fn spop_reply_decoding_follows_tcpcheck_spop_expect_hello() {
+        const VSN: (&str, u8, &[u8]) = ("version", 8, b"2.0");
+        const MFS: (&str, u8, &[u8]) = ("max-frame-size", 3, &[0xfc, 0xf0, 0x06]);
+        const CAPS: (&str, u8, &[u8]) = ("capabilities", 8, b"");
+        let inv = "invalid frame received";
+        let hello_ok = spop_frame(101, &[VSN, MFS, CAPS]);
+        let body_ok = &hello_ok[11..];
+
+        // Header: a frame type other than AGENT-HELLO/DISCONNECT, flags other than FIN.
+        assert_eq!(info(&spop_raw(103, 1, body_ok)), inv);
+        assert_eq!(info(&spop_raw(101, 3, body_ok)), inv);
+        // Items: a truncated key length, an empty key, a key with no type byte.
+        assert_eq!(info(&spop_raw(101, 1, &[0xf0])), inv);
+        assert_eq!(info(&spop_raw(101, 1, &[0])), inv);
+        assert_eq!(info(&spop_raw(101, 1, b"\x01x")), inv);
+        // A varint with more than ten bytes is undecodable, not a shift overflow.
+        let mut long = vec![1, b'x', 3, 0xf0];
+        long.extend([0x80u8; 10]);
+        assert_eq!(info(&spop_raw(101, 1, &long)), inv);
+
+        // version: not "MAJOR.MINOR" is invalid, a non-string or overlong value is
+        // invalid, another version is unsupported.
+        assert_eq!(info(&spop_frame(101, &[("version", 8, b"x.y"), MFS, CAPS])), inv);
+        assert_eq!(info(&spop_frame(101, &[("version", 3, &[2]), MFS, CAPS])), inv);
+        assert_eq!(info(&spop_raw(101, 1, b"\x07version\x08\x32ab")), inv);
+        assert_eq!(info(&spop_frame(101, &[("version", 8, b"2.1"), MFS, CAPS])), "unsupported version");
+        // max-frame-size: an integer in 256..=16380; a string is invalid.
+        assert_eq!(
+            info(&spop_frame(101, &[VSN, ("max-frame-size", 3, &[100]), CAPS])),
+            "max-frame-size too big or too small"
+        );
+        assert_eq!(info(&spop_frame(101, &[VSN, ("max-frame-size", 8, b"4096"), CAPS])), inv);
+        assert_eq!(info(&spop_frame(101, &[VSN, MFS, ("capabilities", 3, &[0])])), inv);
+        // Each mandatory item, missing.
+        assert_eq!(info(&spop_frame(101, &[MFS, CAPS])), "version value not found");
+        assert_eq!(info(&spop_frame(101, &[VSN, CAPS])), "max-frame-size value not found");
+
+        // Unknown items of every type are skipped (a recognised key in the wrong
+        // frame too); an unknown type is invalid.
+        let ok = spop_frame(
+            101,
+            &[
+                ("n", 0, b""),
+                ("t", 0x11, b""),
+                ("i", 2, &[0xf5, 0x01]),
+                ("u", 5, &[7]),
+                ("v4", 6, &[127, 0, 0, 1]),
+                ("v6", 7, &[0; 16]),
+                ("s", 8, b"str"),
+                ("b", 9, b"\x00\x01"),
+                ("status-code", 3, &[1]),
+                VSN,
+                MFS,
+                CAPS,
+            ],
+        );
+        assert!(spop(&ok, false).expect("decided").ok);
+        assert_eq!(info(&spop_frame(101, &[("x", 10, b""), VSN, MFS, CAPS])), inv);
+        assert_eq!(info(&spop_frame(101, &[("x", 6, &[1, 2]), VSN, MFS, CAPS])), inv);
+
+        // AGENT-DISCONNECT: the status code names the SPOP error, 14 and above are
+        // "unknown"; the agent's message, when there is one, wins; a non-integer
+        // code, a non-string or a message over 255 bytes is invalid.
+        let texts = [
+            "normal",
+            "I/O error",
+            "a timeout occurred",
+            "frame is too big",
+            "invalid frame received",
+            "version value not found",
+            "max-frame-size value not found",
+            "capabilities value not found",
+            "unsupported version",
+            "max-frame-size too big or too small",
+            "fragmentation not supported",
+            "invalid interlaced frames",
+            "frame-id not found",
+            "resource allocation error",
+            "an unknown error occurred",
+        ];
+        for (code, text) in texts.iter().enumerate() {
+            let code = u64::try_from(code).unwrap();
+            assert_eq!(info(&spop_frame(102, &[("status-code", 3, &varint(code))])), *text);
+        }
+        assert_eq!(info(&spop_frame(102, &[("status-code", 3, &varint(300))])), "an unknown error occurred");
+        assert_eq!(
+            info(&spop_frame(102, &[("status-code", 3, &[2]), ("message", 8, b"bye")])),
+            "bye"
+        );
+        assert_eq!(info(&spop_frame(102, &[("status-code", 8, b"2")])), inv);
+        assert_eq!(info(&spop_frame(102, &[("message", 3, &[2])])), inv);
+        let mut big = vec![7];
+        big.extend_from_slice(b"message");
+        big.push(8);
+        big.extend(varint(256));
+        big.extend([b'm'; 256]);
+        assert_eq!(info(&spop_raw(102, 1, &big)), inv);
+    }
+
+    #[test]
+    fn spop_version_strings() {
+        assert_eq!(spop_version(b" 2.0 "), Some(2000));
+        assert_eq!(spop_version(b"10.999"), Some(10_999));
+        for bad in [&b"0.5"[..], b"2", b".5", b"2.", b"2.1000", b"2.0x", b""] {
+            assert_eq!(spop_version(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]

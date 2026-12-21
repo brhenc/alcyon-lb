@@ -9,6 +9,8 @@
 //! S3 spop-check vs an SPOP agent:  succeeded, reason: Layer7 check passed, code: 0, info: "SPOA server is ok"
 //! S4 spop-check vs a plain HTTP server: failed, reason: Layer7 invalid response, info: "invalid frame received"
 //! S5 plain check vs the HTTP server:    succeeded, reason: Layer4 check passed
+//! S6 spop-check vs an agent that never answers (`timeout check 300ms`):
+//!    Server b/h is DOWN, reason: Layer7 timeout, check duration: 300ms
 //! ```
 //!
 //! The AGENT-HELLO responder is in-process (no Python dependency): it reads
@@ -93,6 +95,12 @@ fn spop_agent(mut stream: TcpStream) {
 /// A plain HTTP server: answers anything with an HTTP response, no SPOP frame.
 fn http_server(mut stream: TcpStream) {
     let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+}
+
+/// Reads the HAPROXY-HELLO and never answers.
+fn silent_agent(mut stream: TcpStream) {
+    let _ = read_frame(&mut stream);
+    thread::sleep(Duration::from_secs(3));
 }
 
 /// A fake server: `handler` runs per connection.
@@ -184,4 +192,10 @@ fn spop_check_fails_on_a_plain_http_answer() {
 fn plain_check_passes_on_the_same_http_server() {
     let line = check_line("", &fake(http_server).to_string());
     assert_line(&line, &["succeeded, reason: Layer4 check passed"]);
+}
+
+#[test]
+fn spop_check_times_out_on_an_agent_that_never_answers() {
+    let line = check_line("  option spop-check", &fake(silent_agent).to_string());
+    assert_line(&line, &["failed, reason: Layer7 timeout"]);
 }
