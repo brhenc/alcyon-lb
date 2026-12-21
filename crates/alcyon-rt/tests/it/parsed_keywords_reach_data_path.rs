@@ -140,9 +140,11 @@ fn strace_setsockopt(cfg: &str, probe: SocketAddr) -> String {
         let _ = c.write_all(b"x");
         // The options of the connecting socket are set before its `connect`: wait for the
         // connect to the server to show in the log (strace writes as it goes), not for a
-        // fixed time that a loaded host overruns.
+        // fixed time that a loaded host overruns. The implicit `default` resolvers (C0241)
+        // connect their UDP sockets to the nameservers too: port 53 is not the server.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while std::time::Instant::now() < deadline && !std::fs::read_to_string(log.path()).unwrap_or_default().contains("connect(") {
+        let server_connect = |t: &str| t.lines().any(|l| l.contains("connect(") && !l.contains("htons(53)"));
+        while std::time::Instant::now() < deadline && !server_connect(&std::fs::read_to_string(log.path()).unwrap_or_default()) {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
