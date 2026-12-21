@@ -448,7 +448,7 @@ pub struct ShowEvents {
     pub from_end: bool,
 }
 
-/// Parses what follows `show events`. `-w` (wait for more events) is refused: a CLI
+/// Parses what follows `show events`. `-w` and `-u` (wait for more events) are refused: a CLI
 /// session here answers a command once.
 ///
 /// # Errors
@@ -465,6 +465,8 @@ pub fn parse_show_events(args: &[&str]) -> Result<ShowEvents, String> {
                     // Seeks to the end: with no `-w` there is nothing to show.
                     'n' => out.from_end = true,
                     'w' => return Err("show events: option -w (wait for new events) is not implemented".to_string()),
+                    // 3.6: `-w` that the client going away does not interrupt (`sink.c`).
+                    'u' => return Err("show events: option -u (uninterruptible wait for new events) is not implemented".to_string()),
                     other => return Err(format!("show events: unknown option -{other}")),
                 }
             }
@@ -597,6 +599,10 @@ mod tests {
         assert!(parse_show_events(&["-n"]).expect("ok").from_end);
         assert!(parse_show_events(&["-w"]).is_err());
         assert!(parse_show_events(&["-x"]).is_err());
+        // `-u` (3.6) is `-w` uninterruptible: refused as not implemented, like `-w`, not as
+        // an option the help text (which lists it) never heard of.
+        let Err(e) = parse_show_events(&["-u"]) else { panic!("-u accepted") };
+        assert!(e.contains("not implemented"), "{e}");
         assert!(parse_show_events(&["a", "b"]).is_err());
         let p = parse_show_events(&["-0s", "r"]).expect("ok");
         assert_eq!((p.delim, p.sanitize, p.sink.as_deref()), (0, true, Some("r")));
