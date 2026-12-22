@@ -24,6 +24,7 @@ pub mod fix;
 mod h1_clean;
 pub mod hash;
 pub mod ja4;
+mod jwe;
 pub mod localtime;
 pub mod matcher;
 pub mod patref;

@@ -1699,6 +1699,8 @@ enum ConvRef {
     /// the SPKI bytes of one certificate, or `None` when the certificate could not be loaded
     /// (the converter then returns -5, as HAProxy does for a missing or garbage certificate).
     Cert(Arc<JwtCertState>),
+    /// A `jwt_decrypt_*` converter with its key read once at load time (C0351).
+    Jwe(Arc<crate::jwe::Key>),
 }
 
 /// The fetch and converters of an expression resolved once to function pointers, so the
@@ -7946,6 +7948,15 @@ impl Registry {
             },
         });
 
+        // `jwt_decrypt_secret(<secret>)` (C0351). The key is read once, by `compile_with`
+        // (`ConvRef::Jwe`); this function is the by-name path, which reads it per eval.
+        self.register_converter(ConvDesc {
+            name: "jwt_decrypt_secret",
+            in_type: TypeSpec::Exact(SampleType::Bin),
+            out_type: TypeSpec::Exact(SampleType::Bin),
+            func: |smp, args| jwt_decrypt(smp, &crate::jwe::Key::from_args("jwt_decrypt_secret", args)?.ok()?),
+        });
+
         // `aes_cbc_enc(<bits>,<nonce>,<key>[,<aad>])`, `aes_cbc_dec` (same arguments),
         // `aes_gcm_enc(<bits>,<nonce>,<key>,<tag var>[,<aad>])` and
         // `aes_gcm_dec(<bits>,<nonce>,<key>,<tag>[,<aad>])`: `sample_conv_aes_cbc`
@@ -8269,6 +8280,7 @@ fn run_conv<'a>(ctx: &SampleContext, mut smp: Smp<'a>, in_type: TypeSpec, func: 
         ConvRef::WithCtx(f) => f(ctx, smp.into_sample(), c_args).map(Smp::from_sample),
         ConvRef::Map(m) => eval_compiled_map(m, smp),
         ConvRef::Cert(state) => jwt_verify_cert_eval(smp.into_sample(), c_args, state).map(Smp::from_sample),
+        ConvRef::Jwe(key) => jwt_decrypt(smp.into_sample(), key).map(Smp::from_sample),
     }
 }
 
@@ -8315,6 +8327,9 @@ impl Registry {
                     // refused by `check_converter_args` at load time.
                     let cert_path = args.get(1).map(String::as_str).unwrap_or("");
                     cref = ConvRef::Cert(Arc::new(load_jwt_cert(cert_path)));
+                } else if let Some(key) = crate::jwe::Key::from_args(cname, args) {
+                    // `check_converter_args` refused the configuration if this is an error.
+                    cref = ConvRef::Jwe(Arc::new(key.ok()?));
                 }
             }
             convs.push((in_type, cref));
@@ -10279,6 +10294,12 @@ fn jwt_verify_cert_eval(smp: Sample, args: &[String], state: &JwtCertState) -> O
     Some(Sample::Sint(i64::from(ok)))
 }
 
+/// A `jwt_decrypt_*` converter: the token's plain text, or no sample.
+fn jwt_decrypt(smp: Sample, key: &crate::jwe::Key) -> Option<Sample> {
+    let Sample::Bin(token) = smp else { return None };
+    key.decrypt(&token).map(Sample::Bin)
+}
+
 /// The digest and block size `hmac` computes for an `OpenSSL` message digest name
 /// (`EVP_get_digestbyname`: case-insensitive, with the `SHA-256` and `SHA2-256` aliases).
 fn hmac_digest(alg: &str) -> Option<(fn(&[u8]) -> Vec<u8>, usize)> {
@@ -10507,7 +10528,7 @@ fn check_aes_args(name: &str, args: &[String]) -> Option<String> {
 
 /// A variable `vars_check_arg` accepts: a scope, a dot and a name of letters, digits, `_`
 /// and `.` (measured: `txn.a.b` yes, `txn.`, `txn.a-b`, `TXN.x` no).
-fn is_var_ref(arg: &str) -> bool {
+pub(crate) fn is_var_ref(arg: &str) -> bool {
     ["proc.", "sess.", "txn.", "req.", "res.", "check."].iter().any(|p| {
         arg.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.')))
     })
@@ -10644,6 +10665,9 @@ pub fn check_converter_args(name: &str, args: &[String]) -> Option<String> {
                 return Some("invalid args in converter 'jwt_verify_cert' : the certificate argument must be a literal path, not a variable.".to_string());
             }
             None
+        }
+        "jwt_decrypt_secret" => {
+            crate::jwe::Key::from_args(name, args)?.err().map(|e| format!("invalid args in converter '{name}' : {e}."))
         }
         "set-var" if args.first().is_none_or(String::is_empty) => {
             Some("invalid args in converter 'set-var' : Empty variable name cannot be accepted.".to_string())

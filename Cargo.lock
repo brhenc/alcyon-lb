@@ -27,6 +27,7 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -199,6 +200,8 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -232,6 +235,7 @@ dependencies = [
  "base64 0.22.1",
  "ebtree",
  "rcgen",
+ "ringalcyon",
  "rustix 0.38.44",
  "rustls 0.23.45",
  "rustls 0.24.0-dev.3",
@@ -239,6 +243,7 @@ dependencies = [
  "rustls-ring",
  "rustls-ringalcyon",
  "rustls-webpki 0.104.0-alpha.8",
+ "subtle",
  "tempfile",
  "tracing",
  "zeroize",
@@ -721,6 +726,7 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
+ "zeroize",
 ]
 
 [[package]]

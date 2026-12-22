@@ -21,6 +21,7 @@ pub mod client_verify;
 pub mod config;
 pub mod conn;
 pub mod ja4;
+pub mod jwe;
 pub mod jws;
 pub mod provider;
 pub mod resolver;
