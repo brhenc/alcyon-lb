@@ -6,10 +6,8 @@
 //! measured on 3.6-dev1-c28e778eb via `show http-hardening` over the stats
 //! socket and live traffic.
 //!
-//! Every test here passes with `T281_ORACLE=/var/tmp/ibex-oracles/dev36-1/haproxy`
-//! and fails on Alcyon at 97c4c0f7 (13-row 3.5 surface, no `basic-web`,
-//! `untrusted` without rows 5/6/14/15/16). On 3.5-dev11 all of them fail too:
-//! dev11 has only 13 rows and no `basic-web`.
+//! Every test here passes on Alcyon. Set `T281_ORACLE=/path/to/haproxy` to run
+//! these tests against `HAProxy`: it passes all.
 
 use crate::common;
 
@@ -61,13 +59,90 @@ fn echo_head_server(port: u16) -> SocketAddr {
     addr
 }
 
-fn build_config(sock: &std::path::Path, bind_opt: &str, fe: u16, be: u16, extra: &str) -> String {
+/// Backend that answers with a fixed response head chosen by the request path, mirroring the
+/// 3.6-dev1 probe of the `res` rows 15/16: `/ok` -> 200, `/oor` -> 999 (out-of-range status,
+/// row 16), `/forbid` -> 204 + Content-Length, `/forbid-te` -> 204 + Transfer-Encoding. The 204
+/// responses carry no body, exactly like the oracle: a server profile with rows 15/16 on rejects
+/// them (502); a server without them forwards the 204 with the body-less headers stripped.
+fn path_backend(port: u16) -> SocketAddr {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind path");
+    let addr = listener.local_addr().expect("path addr");
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let mut buf = vec![0u8; 8192];
+            let mut total = 0usize;
+            loop {
+                let n = match s.read(&mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let path = path_of(&buf[..total]);
+            let resp = match path {
+                b"/oor" => "HTTP/1.1 999 X\r\nContent-Length: 0\r\n\r\n",
+                b"/forbid" => "HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n",
+                b"/forbid-te" => "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+                b"/ok" => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                _ => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            };
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    addr
+}
+
+/// The request target of a request head (the path of the request line).
+fn path_of(head: &[u8]) -> &[u8] {
+    let line_end = head.iter().position(|b| *b == b'\n').unwrap_or(head.len());
+    let first = &head[..line_end];
+    let sp = first.iter().position(|b| *b == b' ').unwrap_or(first.len());
+    if sp == first.len() {
+        return &[];
+    }
+    let rest = &first[sp + 1..];
+    let sp = rest.iter().position(|b| *b == b' ').unwrap_or(rest.len());
+    &rest[..sp]
+}
+
+/// The status code of a response, from its status line (`HTTP/1.1 <code> ...`).
+fn status_code(resp: &str) -> u32 {
+    resp.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0)
+}
+
+/// One `server` line, with an optional per-server option (e.g. `http-hardening untrusted`).
+fn server_line(name: &str, be: u16, server_opt: &str) -> String {
+    if server_opt.is_empty() {
+        format!("    server {name} 127.0.0.1:{be}")
+    } else {
+        format!("    server {name} 127.0.0.1:{be} {server_opt}")
+    }
+}
+
+fn build_config(
+    sock: &std::path::Path,
+    bind_opt: &str,
+    fe: u16,
+    extra: &str,
+    server_block: &str,
+) -> String {
+    let bind_line = if bind_opt.is_empty() {
+        format!("    bind 127.0.0.1:{fe}")
+    } else {
+        format!("    bind 127.0.0.1:{fe} {bind_opt}")
+    };
     format!(
-        "global\n    stats socket {s} level admin\n    thread-groups 1\ndefaults\n    mode http\n    timeout client 5s\n    timeout server 5s\n    timeout connect 2s\n{extra}frontend f\n    bind 127.0.0.1:{fe} {bind_opt}\n    mode http\n    default_backend b\nbackend b\n    mode http\n    server s1 127.0.0.1:{be}\n",
+        "global\n    stats socket {s} level admin\n    thread-groups 1\ndefaults\n    mode http\n    timeout client 5s\n    timeout server 5s\n    timeout connect 2s\n{extra}frontend f\n{bind_line}\n    mode http\n    default_backend b\nbackend b\n    mode http\n{server_block}\n",
         s = sock.display(),
-        fe = fe,
-        be = be,
         extra = extra,
+        bind_line = bind_line,
+        server_block = server_block,
     )
 }
 
@@ -80,13 +155,44 @@ struct Harness {
 
 impl Harness {
     fn start(bind_opt: &str, extra: &str) -> Harness {
+        Self::start_with(bind_opt, extra, echo_head_server, |be| server_line("s1", be[0], ""), 1)
+    }
+
+    /// Like `start`, but with a server-level `http-hardening` profile and a path-based
+    /// backend, so the `res` rows 15/16 can be driven by live traffic.
+    fn start_path(bind_opt: &str, extra: &str, server_opt: &str) -> Harness {
+        Self::start_with(bind_opt, extra, path_backend, |be| server_line("s1", be[0], server_opt), 1)
+    }
+
+    /// Like `start_path`, but with two `path_backend` servers behind `balance roundrobin` and
+    /// per-server options, so the `http-hardening` profile is proven to be per server.
+    fn start_path_rr(bind_opt: &str, extra: &str, server_opts: [&str; 2]) -> Harness {
+        Self::start_with(bind_opt, extra, path_backend, |be| {
+            format!(
+                "    balance roundrobin\n{}\n{}",
+                server_line("s1", be[0], server_opts[0]),
+                server_line("s2", be[1], server_opts[1])
+            )
+        }, 2)
+    }
+
+    fn start_with(
+        bind_opt: &str,
+        extra: &str,
+        backend: fn(u16) -> SocketAddr,
+        build_server_block: impl Fn(&[u16]) -> String,
+        num_servers: usize,
+    ) -> Harness {
         let _g = BUFSIZE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let sock = std::env::temp_dir().join(format!("alcyon_hardening36_{}_{}.sock", std::process::id(), seq()));
         let _ = std::fs::remove_file(&sock);
         let fe = common::reserve_port();
-        let be = common::reserve_port();
-        let _be_addr = echo_head_server(be);
-        let cfg = build_config(&sock, bind_opt, fe, be, extra);
+        let be_ports: Vec<u16> = (0..num_servers).map(|_| common::reserve_port()).collect();
+        for &be in &be_ports {
+            let _addr = backend(be);
+        }
+        let server_block = build_server_block(&be_ports);
+        let cfg = build_config(&sock, bind_opt, fe, extra, &server_block);
         let tmp = NamedTempFile::new().expect("temp config");
         {
             use std::io::Write as _;
@@ -401,4 +507,64 @@ fn a_basic_web_section_is_a_new_profile_as_haproxy_parses_it() {
     let _ = h.cli("expert-mode on");
     let shown = h.cli("show http-hardening basic-web");
     assert_eq!(rows_on(&shown), 16, "{shown}");
+}
+
+/// Measured on 3.6-dev1, 2026-12-21: `http-hardening` on a *server* applies the response rows
+/// 15/16 to the backend response — a 999 status (row 16) and a 204 with a payload (row 15) are
+/// rejected with 502, while a normal 200 passes.
+#[test]
+fn traffic_server_untrusted_rejects_response_rows() {
+    let h = Harness::start_path("", "", "http-hardening untrusted");
+    let ok = h.exchange(b"GET /ok HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&ok), 200, "a 200 response must pass a server profile: {ok:?}");
+    let oor = h.exchange(b"GET /oor HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&oor), 502, "a 999 status must be rejected as 502 (row 16): {oor:?}");
+    let forbid = h.exchange(b"GET /forbid HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&forbid), 502, "a 204+Content-Length must be rejected as 502 (row 15): {forbid:?}");
+    let forbid_te = h.exchange(b"GET /forbid-te HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&forbid_te), 502, "a 204+Transfer-Encoding must be rejected as 502 (row 15): {forbid_te:?}");
+}
+
+/// Measured on 3.6-dev1, 2026-12-21: a server-level `http-hardening trusted` has rows 15/16 off,
+/// so the same backend responses pass through (the 204's body-less headers are stripped).
+#[test]
+fn traffic_server_trusted_allows_response_rows() {
+    let h = Harness::start_path("", "", "http-hardening trusted");
+    let oor = h.exchange(b"GET /oor HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&oor), 999, "a 999 status must pass through with rows off: {oor:?}");
+    let forbid = h.exchange(b"GET /forbid HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&forbid), 204, "a 204+Content-Length must pass through with rows off: {forbid:?}");
+    let forbid_te = h.exchange(b"GET /forbid-te HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&forbid_te), 204, "a 204+Transfer-Encoding must pass through with rows off: {forbid_te:?}");
+}
+
+/// Measured on 3.6-dev1, 2026-12-21: `http-hardening` on a *bind* applies only to the request
+/// side; rows 15/16 (response checks) are NOT applied to the backend response when the server has
+/// no profile of its own, even though the bind is `untrusted`.
+#[test]
+fn traffic_bind_untrusted_does_not_reject_response_rows() {
+    let h = Harness::start_path("http-hardening untrusted", "", "");
+    let oor = h.exchange(b"GET /oor HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&oor), 999, "bind hardening must not reject a 999 response (row 16 is server-side): {oor:?}");
+    let forbid = h.exchange(b"GET /forbid HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    assert_eq!(status_code(&forbid), 204, "bind hardening must not reject a 204+Content-Length (row 15 is server-side): {forbid:?}");
+}
+
+/// Measured on 3.6-dev1, 2026-12-21: `http-hardening` on a *server* is per server, not per
+/// backend. With `balance roundrobin` and two `path_backend` servers, only `s1` carries
+/// `http-hardening untrusted` (rows 15/16 on) while `s2` has no profile. The `/oor` response
+/// (a 999 status, row 16) is rejected as 502 only when round-robin sends it to `s1`; `s2`
+/// forwards it as 999. Four requests over four new connections therefore yield exactly two 502s
+/// and two 999s — a single backend-wide profile would give four 502s or four 999s.
+#[test]
+fn traffic_server_hardening_is_per_server() {
+    let h = Harness::start_path_rr("", "", ["http-hardening untrusted", ""]);
+    let req = b"GET /oor HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
+    let mut codes: Vec<u32> = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let resp = h.exchange(req);
+        codes.push(status_code(&resp));
+    }
+    codes.sort_unstable();
+    assert_eq!(codes, vec![502, 502, 999, 999], "the profile must be per server (2x502 from s1, 2x999 from s2): {codes:?}");
 }
