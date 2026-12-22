@@ -833,3 +833,4 @@ mod tune_stick_counters;
 mod quic_fused_h3;
 mod maxsslconn;
 mod config_errors_1221;
+mod spoe_types_1221;
