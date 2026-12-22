@@ -3,6 +3,50 @@
 (`docs/tradeoff.md` does not exist, so the table is here; `docs/milestones.md` "Resource
 parameters" is the source of the targets.)
 
+## Re-measure 2026-12-22 (621b141f, 3.6-dev1 oracle)
+
+- Date: 2026-12-22, 19:13-19:38 (practical topologies before that, 3 runs each). Commit:
+  621b141f, the code pushed in e8e655c9 (621b141f only adds `tools/soak/`). Alcyon built in a
+  detached worktree with `CARGO_TARGET_DIR=/var/tmp/claude-m1-target CARGO_INCREMENTAL=0
+  cargo build --release --bin alcyon` (mold linker).
+- HAProxy: `~/reference/haproxy/haproxy` 3.6-dev1-c28e778eb 2026/12/17.
+- Machine: 64 CPUs, performance governor, no `wwm.exe`; both measuring locks held for the whole
+  run. Load 1-min 3.1-4.6. Not quiet: bonsai1's llama-server (1080 Ti, pid 1592696) and its
+  Claude Code session were running. Memory and fd rows are unaffected; timing ratios may carry
+  a few percent of noise.
+- Scripts: `tools/measure/m1_*.py`, `RUNS=3`, medians; `m1_reload.py single`,
+  `m1_reload.py soak --sizes 1000`, `m1_uneven_load.py`. Logs: `/tmp/claude-m1-1222/logs/`.
+
+| parameter | Alcyon | HAProxy | ratio | target | verdict |
+|---|---|---|---|---|---|
+| RSS per idle keep-alive conn, 10k | 1804 B | 1034 B | 1.74 | ≤ 2× | PASS |
+| RSS per active conn, 1 MB body, 1k | 7148 B | 4542 B | 1.57 | ≤ 2× | PASS (was 2.31 MISS, T318) |
+| Throughput, 1 conn, small | 11970 rps | 11402 rps | 1.05 | ≥ 0.8× | PASS |
+| Throughput, 50 conns, small | 34719 rps | 35529 rps | 0.98 | ≥ 0.8× | PASS |
+| Throughput, 1 conn, 64 KB | 4703 rps | 4880 rps | 0.96 | ≥ 0.8× | PASS |
+| Throughput, 50 conns, 64 KB | 11843 rps | 12009 rps | 0.99 | ≥ 0.8× | PASS |
+| Latency p99 at 18185 rps (origin direct p99 1136 µs) | 1196 µs | 1250 µs | 0.96 | ≤ 1.5× | PASS (added p99 60 vs 114 µs) |
+| CPU per request, h2 | 33.2 µs | 37.6 µs | 0.88 | ≤ 1.5× | PASS |
+| CPU per TLS handshake | 174 µs | 342 µs | 0.51 | ≤ 1.5× | PASS |
+| File descriptors per connection | 1.01 | 1.01 | 1.00 | equal | PASS |
+| Startup time, 10k backends | 0.198 s | 0.203 s | 0.98 | ≤ 2× | PASS |
+| Reload, 1k backends: new accepting / peak RSS | 0.05 s / 46.9 MB | 0.11 s / 89.1 MB | 0.48 / 0.53 | ≤ 2× | PASS (failed requests 0 vs 232) |
+| Reload, 10k backends: new accepting / peak RSS | 0.24 s / 217 MB | 0.22 s / 258 MB | 1.06 / 0.84 | ≤ 2× | PASS |
+| Reload soak, 100 reloads, 1k backends, wrk2 | 0 errors, worker RSS +0.8 MB | 4400 socket timeouts | - | no failures | PASS |
+| Uneven load, wrk backend conns/s, nbthread 16 | 9.79 | 11.49 | 0.85 | within 10% | PASS (fewer) |
+| Uneven load, burst backend conns/s, nbthread 16 | 3.14 | 2.84 | 1.11 | within 10% | borderline: 32 vs 29 conns; HAProxy's own runs span 28-33; re-run pending |
+
+Not measured in this run (the 2026-10-12 figures below stand): RSS at startup by backend count
+and nbthread, h1 CPU per request (`tools/measure/run.sh`), allocations per request.
+
+Practical topologies (`tools/practical/*/run.sh`, with and without `--haproxy`, 3 runs each):
+01-node, 02-nginx-h2, 03-httpd, 04-nginx-front and 05-node-cluster 0 failed on both proxies in
+every run. 06-browsers: 42 passed / 1 failed / 1 skipped in runs 1 and 2 and 43/0/1 in run 3, the
+same on both proxies; the one failure is `chrome reload-reuses-conn` (Chrome opened a new
+connection on reload), so it is Chrome's behaviour and not a divergence.
+
+## Run of 2026-10-12
+
 - Date: 2026-10-12, 08:14-10:00. Commit: ae4fc11f (Alcyon built with
   `CARGO_TARGET_DIR=/home/bhenc/ibex-targets/T294 CARGO_INCREMENTAL=0 cargo build --release --bin alcyon`).
 - HAProxy: `/home/bhenc/reference/haproxy/haproxy` 3.5-dev8-885761-29, also the origin server
