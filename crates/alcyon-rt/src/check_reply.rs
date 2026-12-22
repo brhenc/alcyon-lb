@@ -736,6 +736,16 @@ mod tests {
         out
     }
 
+    /// The test encoder and `decode_varint` agree on one, two and three bytes.
+    #[test]
+    fn varint_encoder_round_trips_through_the_decoder() {
+        assert_eq!(varint(300), [0xfc, 0x03]);
+        assert_eq!(varint(70_000), [0xf0, 0x88, 0x21]);
+        for v in [0, 239, 240, 300, 2_287, 2_288, 70_000, 1 << 40] {
+            assert_eq!(decode_varint(&varint(v), 0), Some((v, varint(v).len())), "{v}");
+        }
+    }
+
     /// A frame of type `ty` and `flags` around a raw item body.
     fn spop_raw(ty: u8, flags: u32, body: &[u8]) -> Vec<u8> {
         let mut payload = vec![ty];

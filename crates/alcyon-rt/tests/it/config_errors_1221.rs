@@ -371,3 +371,44 @@ fn r5_a_unix_bind_whose_temporary_name_is_too_long_does_not_start() {
     );
     assert!(err.contains(&want), "R5 bind: want {want:?}\n{err}");
 }
+
+/// R6. `deny_status` as the first word of `http-request deny` sets the status
+/// (3.6-dev1 answers 404); `return deny_status` is refused (`unknown keyword
+/// 'deny_status' in 'return'. Maybe you meant 'status' ?`).
+#[test]
+fn r6_deny_status_is_the_first_word_of_deny_only() {
+    use std::io::{Read, Write};
+    let dir = tmpdir("r6");
+    let port = crate::common::reserve_port();
+    let (code, err) = check(
+        dir.path(),
+        &format!("{DEFAULTS}frontend f\n  bind 127.0.0.1:{port}\n  http-request return deny_status 404\n"),
+    );
+    assert_eq!(code, 1, "R6 return: {err}");
+    assert!(err.contains("unknown keyword 'deny_status' in 'return'. Maybe you meant 'status' ?"), "R6 return: {err}");
+
+    let cfg = dir.path().join("r6.cfg");
+    std::fs::write(&cfg, format!("{DEFAULTS}frontend f\n  bind 127.0.0.1:{port}\n  http-request deny deny_status 404\n"))
+        .unwrap();
+    let mut child = Command::new(bin())
+        .arg("-f")
+        .arg(&cfg)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut s = loop {
+        if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "R6: not listening");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    crate::common::stop(&mut child);
+    assert!(raw.starts_with("HTTP/1.1 404"), "R6 deny: {raw}");
+}
