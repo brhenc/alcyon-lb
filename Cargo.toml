@@ -130,6 +130,13 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.alcyon-crypt]
 opt-level = 3
+# The key derivations of encrypted private keys (alcyon-tls `enckey`), slow for the same reason.
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.sha1]
+opt-level = 3
 
 # `alcyon_alloc::wipe` runs on every released buffer; at opt-level 0 its volatile stores cost
 # ~0.3 ms per 16 KB and stalled the h2 upload test (T437 5b).

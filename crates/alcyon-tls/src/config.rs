@@ -1164,6 +1164,11 @@ impl<'a> Der<'a> {
         self.pos >= self.buf.len()
     }
 
+    /// The tag of the next element, without reading it.
+    pub(crate) fn peek_tag(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
+    }
+
     fn byte(&mut self) -> Option<u8> {
         let b = *self.buf.get(self.pos)?;
         self.pos += 1;

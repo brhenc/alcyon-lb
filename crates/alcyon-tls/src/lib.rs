@@ -20,6 +20,7 @@ pub mod cipher_names;
 pub mod client_verify;
 pub mod config;
 pub mod conn;
+pub mod enckey;
 pub mod ja4;
 pub mod jws;
 pub mod provider;
