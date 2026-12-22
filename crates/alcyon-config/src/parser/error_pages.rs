@@ -388,10 +388,8 @@ pub(crate) fn parse_error_body_args(
             // does not know it, so for `return` and `http-error` it falls
             // through to the unknown-keyword arm below.
             // `deny_status` (first word of a deny/tarpit only) and `status` share one check.
-            word @ ("deny_status" | "status") if i + 1 < limit
-                && (word == "status"
-                    || (i == start
-                        && owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit")))) => {
+            word @ ("deny_status" | "status") if i + 1 < limit && (word == "status" || (i == start
+                && owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit")))) => {
                 let code = parse_u16(&tokens[i + 1], "deny_status")?;
                 if !(200..=599).contains(&code) {
                     return Err(ConfigError::new(

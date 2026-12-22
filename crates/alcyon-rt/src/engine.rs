@@ -12626,7 +12626,7 @@ fn ocsp_check_status(client_cert: Option<&[u8]>) -> (&'static str, i64) {
     let Some(der) = client_cert else {
         return ("inapplicable", 0);
     };
-    if alcyon_tls::x509::ocsp_uri(der).is_none() {
+    if alcyon_tls::x509::ocsp_uri(der).is_none() {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         return ("inapplicable", 0);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     }
     ("unknown", 8)  // covercheck: waived C-BATCH1221-challenge-defensive-residue
