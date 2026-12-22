@@ -124,7 +124,7 @@ pub fn parse_socket(raw: &str) -> Result<MasterSocket, String> {
                 let found = nix::unistd::User::from_name(&v).map(|u| u.map(|u| u.uid.as_raw()));
                 match found {
                     Ok(Some(uid)) => sock.uid = Some(uid as i32),
-                    _ => return Err(format!("'{path} user' : unknown user name '{v}'")),
+                    _ => return Err(format!("'{path} user' : ''user' : unknown user name '{v}''")),
                 }
             }
             "group" => {
@@ -132,7 +132,7 @@ pub fn parse_socket(raw: &str) -> Result<MasterSocket, String> {
                 let found = nix::unistd::Group::from_name(&v).map(|g| g.map(|g| g.gid.as_raw()));
                 match found {
                     Ok(Some(gid)) => sock.gid = Some(gid as i32),
-                    _ => return Err(format!("'{path} group' : unknown group name '{v}'")),
+                    _ => return Err(format!("'{path} group' : ''group' : unknown group name '{v}''")),
                 }
             }
             "expose-fd" | "maxconn" | "name" | "process" | "accept-netscaler-cip"

@@ -130,9 +130,9 @@ fn stats_socket_owner_options_are_checked_at_parse_time() {
         ("uid", "'stats socket' : ''uid' : missing value'"),
         ("gid", "'stats socket' : ''gid' : missing value'"),
         ("user", "'stats socket' : ''user' : missing user name'"),
-        ("user nosuchuser9", "'stats socket' : 'user' : unknown user name 'nosuchuser9'"),
+        ("user nosuchuser9", "'stats socket' : ''user' : unknown user name 'nosuchuser9''"),
         ("group", "'stats socket' : ''group' : missing group name'"),
-        ("group nosuchgroup9", "'stats socket' : 'group' : unknown group name 'nosuchgroup9'"),
+        ("group nosuchgroup9", "'stats socket' : ''group' : unknown group name 'nosuchgroup9''"),
     ] {
         let msg = sock(opts).expect_err(opts).message;
         assert!(msg.contains(want), "{opts}: {msg}");

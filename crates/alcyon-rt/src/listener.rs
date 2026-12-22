@@ -433,7 +433,7 @@ impl Listener {
         if temp_os.as_bytes().len() >= UNIX_SUN_PATH_MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "name too long for UNIX socket (limit usually 97)",
+                UNIX_NAME_TOO_LONG,
             ));
         }
         let tempname = PathBuf::from(temp_os);
@@ -829,6 +829,10 @@ impl Listener {
     }
 }
 
+/// The error a UNIX bind gives when `<path>.<pid>.tmp` does not fit `sun_path`: `HAProxy`'s
+/// `sock_unix_bind_receiver` prints it alone, not inside `cannot bind UNIX socket (...)`.
+pub const UNIX_NAME_TOO_LONG: &str = "name too long for UNIX socket (limit usually 97)";
+
 /// Binds a plain [`std::os::unix::net::UnixListener`] at `path` through the same
 /// temporary-name sequence as [`Listener::bind_unix_with_opts`]: bind and listen on
 /// `<path>.<pid>.tmp`, apply `mode`/`uid`/`gid` on the temporary name with
@@ -857,7 +861,7 @@ pub fn bind_unix_listener_with_opts(
     if temp_os.as_bytes().len() >= UNIX_SUN_PATH_MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "name too long for UNIX socket (limit usually 97)",
+            UNIX_NAME_TOO_LONG,
         ));
     }
     let tempname = PathBuf::from(temp_os);

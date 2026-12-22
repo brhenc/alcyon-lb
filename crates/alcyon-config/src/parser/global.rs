@@ -380,7 +380,7 @@ pub(crate) fn parse_global_directive(
                                 return Err(ConfigError::new(
                                     tokens[i + 1].line,
                                     tokens[i + 1].col,
-                                    format!("'stats socket' : 'user' : unknown user name '{word}'"),
+                                    format!("'stats socket' : ''user' : unknown user name '{word}''"),
                                 ));
                             }
                             i += 1;
@@ -401,7 +401,7 @@ pub(crate) fn parse_global_directive(
                                 return Err(ConfigError::new(
                                     tokens[i + 1].line,
                                     tokens[i + 1].col,
-                                    format!("'stats socket' : 'group' : unknown group name '{word}'"),
+                                    format!("'stats socket' : ''group' : unknown group name '{word}''"),
                                 ));
                             }
                             i += 1;
