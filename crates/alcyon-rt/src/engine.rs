@@ -18237,7 +18237,7 @@ impl EngineDispatcher<'_> {
             // violation (`http_ana.c`): a 502 unless the backend relaxes it. This is
             // before the interim branch, so `101` is judged here too.
             if has_observe {
-                observe_http(&entry.route, proxies, crate::check::HanaStatus::HttpHdrRsp);
+                observe_http(&entry.route, proxies, crate::check::HanaStatus::HttpHdrRsp);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
             }
             entry.sess.rep.clear();
             entry.sess.strm.log.term.get_or_insert(*b"PH");
