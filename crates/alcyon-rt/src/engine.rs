@@ -4053,17 +4053,7 @@ pub fn prebind_unix(config: &Config) -> io::Result<Vec<BindFailure>> {
             let listener = match bind_or_adopt_unix(path, backlog, 0, mode, uid, gid) {
                 Ok(l) => l,
                 Err(e) => {
-                    let why = e.to_string();
-                    let why = why.split(" (os error").next().unwrap_or(&why);
-                    // A `chown`/`chmod` failure already carries the "cannot change UNIX socket
-                    // ownership" text (the caller adds the path); other failures are wrapped.
-                    let errmsg = if why.starts_with("cannot change UNIX socket ownership")
-                        || why == crate::listener::UNIX_NAME_TOO_LONG
-                    {
-                        format!("{why} [{}]", path.display())
-                    } else {
-                        format!("cannot bind UNIX socket ({why}) [{}]", path.display())
-                    };
+                    let errmsg = crate::listener::unix_bind_errmsg(&e, path);
                     failures.push(BindFailure {
                         line: b.line,
                         proxy_type: ptype,

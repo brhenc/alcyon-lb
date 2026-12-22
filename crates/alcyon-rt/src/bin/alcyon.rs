@@ -1362,10 +1362,7 @@ fn main() {
                 // collected with the other bind failures (UNIXOWNER).
                 match alcyon_rt::engine::bind_unix_listener(path, backlog, mode, uid, gid) {
                     Ok((l, path)) => Ok((l.into(), name, Some(path))),
-                    Err(err) if why(&err) == alcyon_rt::listener::UNIX_NAME_TOO_LONG => {
-                        Err(fail("unix_stream", format!("{} [{p}]", why(&err))))
-                    }
-                    Err(err) => Err(fail("unix_stream", format!("cannot bind UNIX socket ({}) [{p}]", why(&err)))),
+                    Err(err) => Err(fail("unix_stream", alcyon_rt::listener::unix_bind_errmsg(&err, path))),
                 }
             }
             StatsAddr::Abstract { name: n, padded } => {

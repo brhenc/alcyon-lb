@@ -400,7 +400,10 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
                 // master CLI): the socket never appears at `path` with the umask's
                 // mode, and a failed change fails the start (UNIXOWNER).
                 let listener = unix_listener(path, section.backlog.unwrap_or(128) as i32, *mode, uid.map(|u| u as i32), gid.map(|g| g as i32))
-                    .map_err(|e| bind_error(&section.name, path, &e))?;
+                    .map_err(|e| {
+                        let errmsg = crate::listener::unix_bind_errmsg(&e, std::path::Path::new(path));
+                        io::Error::new(e.kind(), format!("Binding for frontend {}: protocol unix_stream: {errmsg}.", section.name))
+                    })?;
                 listener.set_nonblocking(true)?;
                 let fwd = Arc::clone(&fwd);
                 spawn(&format!("logfwd-{}", section.name), move || {

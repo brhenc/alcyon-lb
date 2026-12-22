@@ -398,25 +398,13 @@ impl Listener {
         })
     }
 
-    /// Binds a UNIX domain stream listening socket at `path` safely:
-    /// - refuses paths whose `<path>.<pid>.tmp` staging name does not fit `sun_path` (< 108 bytes);
-    /// - fails closed if `path` or `<path>.<pid>.tmp` already exists and is not a socket
-    ///   (regular file, symlink, FIFO, directory);
-    /// - binds and listens on `<path>.<pid>.tmp` (inheriting `0777 & ~umask`), then places it
-    ///   at `path` with `RENAME_NOREPLACE` when `path` was absent or atomic `rename` after
-    ///   re-checking that `path` is still a socket.
-    ///
-    /// When `uid` or `gid` is set, `chown` is applied to the socket file; when `mode` is set,
-    /// `chmod` is applied. Both are applied on the temporary name **before** the rename, as
-    /// `HAProxy`'s `sock_unix_bind_receiver` does, so the socket never appears at `path` with
-    /// the wrong mode or owner. The owner/mode settings come from the bind's `mode`/`uid`/`gid`
-    /// options, with the global `unix-bind` options as the fallback (combined by the caller via
-    /// `BindConfig::effective_unix_opts`).
+    /// Binds a UNIX domain stream listening socket at `path` for a proxy, through
+    /// [`bind_unix_listener_with_opts`]. The owner/mode settings come from the bind's
+    /// `mode`/`uid`/`gid` options, with the global `unix-bind` options as the fallback
+    /// (combined by the caller via `BindConfig::effective_unix_opts`).
     ///
     /// # Errors
-    /// Refuses overlong paths, existing non-sockets, and OS socket/bind/listen/rename errors; a
-    /// `chown`/`chmod` failure is reported as `cannot change UNIX socket ownership` (the path is
-    /// appended by the caller, matching `HAProxy`).
+    /// Those of [`bind_unix_listener_with_opts`].
     pub fn bind_unix_with_opts(
         path: &Path,
         backlog: i32,
@@ -425,77 +413,7 @@ impl Listener {
         uid: Option<i32>,
         gid: Option<i32>,
     ) -> io::Result<Self> {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::FileTypeExt;
-
-        let mut temp_os = path.as_os_str().to_os_string();
-        temp_os.push(format!(".{}.tmp", std::process::id()));
-        if temp_os.as_bytes().len() >= UNIX_SUN_PATH_MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                UNIX_NAME_TOO_LONG,
-            ));
-        }
-        let tempname = PathBuf::from(temp_os);
-
-        // Fail closed on any existing non-socket at the target path (regular file, symlink,
-        // FIFO, directory): never delete or replace anything that is not a socket.
-        let target_exists = match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if !meta.file_type().is_socket() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("cannot replace non-socket at '{}'", path.display()),
-                    ));
-                }
-                true
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
-        };
-
-        // Same fail-closed check for a pre-existing tempname (planted file, symlink, FIFO, dir).
-        if let Ok(meta) = std::fs::symlink_metadata(&tempname) {
-            if !meta.file_type().is_socket() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("cannot replace non-socket temp path '{}'", tempname.display()),
-                ));
-            }
-            std::fs::remove_file(&tempname)?;
-        }
-
-        let fd = net::socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-            None,
-        )?;
-        let addr = net::SocketAddrUnix::new(&tempname)?;
-        net::bind_unix(&fd, &addr)?;
-        let mut cleanup = TempSocketGuard(&tempname, true);
-        net::listen(&fd, backlog)?;
-
-        // Apply the socket file's ownership and permissions on the temporary name, before the
-        // rename, as `HAProxy` does (`sock_unix_bind_receiver`): `chown` only when a uid or gid
-        // is set, `chmod` only when a mode is set. A failure is reported as
-        // "cannot change UNIX socket ownership" (the caller appends the path).
-        apply_unix_socket_owner_mode(&tempname, mode, uid, gid)?;
-
-        // Replace an existing socket atomically; if target was absent (or ceased to be a
-        // socket concurrently), require RENAME_NOREPLACE so a racing non-socket is never clobbered.
-        if target_exists && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
-            std::fs::rename(&tempname, path)?;
-        } else {
-            rustix::fs::renameat_with(
-                rustix::fs::CWD,
-                &tempname,
-                rustix::fs::CWD,
-                path,
-                rustix::fs::RenameFlags::NOREPLACE,
-            )?;
-        }
-        cleanup.1 = false;
+        let fd = OwnedFd::from(bind_unix_listener_with_opts(path, backlog, mode, uid, gid)?);
 
         Ok(Listener {
             fd,
@@ -833,19 +751,68 @@ impl Listener {
 /// `sock_unix_bind_receiver` prints it alone, not inside `cannot bind UNIX socket (...)`.
 pub const UNIX_NAME_TOO_LONG: &str = "name too long for UNIX socket (limit usually 97)";
 
-/// Binds a plain [`std::os::unix::net::UnixListener`] at `path` through the same
-/// temporary-name sequence as [`Listener::bind_unix_with_opts`]: bind and listen on
-/// `<path>.<pid>.tmp`, apply `mode`/`uid`/`gid` on the temporary name with
-/// [`apply_unix_socket_owner_mode`], then rename into place. The socket therefore never
-/// appears at `path` with the umask's mode, and a failed owner/mode change is an error
-/// (the caller makes it fatal), as `HAProxy`'s `sock_unix_bind_receiver` does. Used by
-/// the listeners that are not proxy `bind` lines: the `stats socket`, the master CLI
-/// and `log-forward` UNIX `bind`s.
+/// Runs one filesystem step of a UNIX bind; a failure reads `<what> (<OS error text>)`.
+fn unix_step(what: &str, res: io::Result<()>) -> io::Result<()> {
+    res.map_err(|e| io::Error::new(e.kind(), format!("{what} ({})", os_error_text(&e))))
+}
+
+/// The error's text without Rust's ` (os error N)` suffix, as `strerror` gives it.
+fn os_error_text(err: &io::Error) -> String {
+    let text = err.to_string();
+    text.split(" (os error").next().unwrap_or(&text).to_string()
+}
+
+/// Removes what an earlier process left at `path`; nothing there is not an error.
+fn unlink_previous(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        res => unix_step(UNIX_UNLINK_FAILED, res),
+    }
+}
+
+const UNIX_UNLINK_FAILED: &str = "error when trying to unlink previous UNIX socket";
+const UNIX_PRESERVE_FAILED: &str = "error when trying to preserve previous UNIX socket";
+const UNIX_SWITCH_FAILED: &str = "cannot switch final and temporary UNIX sockets";
+const UNIX_OWNER_FAILED: &str = "cannot change UNIX socket ownership";
+
+/// The alert text for a failed UNIX bind of `path`, as `sock_unix_bind_receiver` words it:
+/// the steps that have a message of their own print it alone, any other failure is
+/// `cannot bind UNIX socket (<why>)`; the path follows in brackets.
+#[must_use]
+pub fn unix_bind_errmsg(err: &io::Error, path: &Path) -> String {
+    let why = os_error_text(err);
+    let own = [
+        UNIX_NAME_TOO_LONG,
+        UNIX_UNLINK_FAILED,
+        UNIX_PRESERVE_FAILED,
+        UNIX_SWITCH_FAILED,
+        UNIX_OWNER_FAILED,
+    ];
+    if own.iter().any(|m| why.starts_with(m)) {
+        format!("{why} [{}]", path.display())
+    } else {
+        format!("cannot bind UNIX socket ({why}) [{}]", path.display())
+    }
+}
+
+/// Binds a plain [`std::os::unix::net::UnixListener`] at `path` with the sequence of
+/// `HAProxy`'s `sock_unix_bind_receiver`: remove leftovers at `<path>.<pid>.tmp` and
+/// `<path>.<pid>.bak`, bind and listen on the temporary name, apply `mode`/`uid`/`gid` to it
+/// with [`apply_unix_socket_owner_mode`], then rename it over `path`, whatever is there: a
+/// socket, a regular file, a symlink (its target is untouched) or a FIFO. The socket
+/// therefore never appears at `path` with the umask's mode, and a failed owner/mode change
+/// is an error (the caller makes it fatal). Used by every listener with a path: the proxy
+/// `bind` lines, the `stats socket`, the master CLI and the `log-forward` `bind`s.
+///
+/// `HAProxy` keeps a hard link to the old entry at `<path>.<pid>.bak` until the rename. A
+/// failed `rename` leaves `path` as it was, so there is nothing to restore here: the link is
+/// made for what it refuses (a directory, a file `fs.protected_hardlinks` guards) and
+/// removed at once.
 ///
 /// # Errors
-/// Path too long for `sun_path`, an existing non-socket at `path` or at the temporary
-/// name, an OS bind/listen/rename error, or a failed owner/mode change
-/// (`cannot change UNIX socket ownership ...`).
+/// Path too long for `sun_path`, a directory or an entry that cannot be linked at `path`, a
+/// directory at the temporary or backup name, an OS bind/listen/rename error, or a failed
+/// owner/mode change. [`unix_bind_errmsg`] words them.
 pub fn bind_unix_listener_with_opts(
     path: &Path,
     backlog: i32,
@@ -854,33 +821,28 @@ pub fn bind_unix_listener_with_opts(
     gid: Option<i32>,
 ) -> io::Result<std::os::unix::net::UnixListener> {
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::FileTypeExt;
 
-    let mut temp_os = path.as_os_str().to_os_string();
-    temp_os.push(format!(".{}.tmp", std::process::id()));
-    if temp_os.as_bytes().len() >= UNIX_SUN_PATH_MAX {
+    let sibling = |ext: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{}.{ext}", std::process::id()));
+        PathBuf::from(name)
+    };
+    let tempname = sibling("tmp");
+    if tempname.as_os_str().as_bytes().len() >= UNIX_SUN_PATH_MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             UNIX_NAME_TOO_LONG,
         ));
     }
-    let tempname = PathBuf::from(temp_os);
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.file_type().is_socket() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("cannot replace non-socket at '{}'", path.display()),
-            ));
+    let backname = sibling("bak");
+    unlink_previous(&tempname)?;
+    unlink_previous(&backname)?;
+    match std::fs::hard_link(path, &backname) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        res => {
+            unix_step(UNIX_PRESERVE_FAILED, res)?;
+            unlink_previous(&backname)?;
         }
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&tempname) {
-        if !meta.file_type().is_socket() {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            return Err(io::Error::new(  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                io::ErrorKind::AlreadyExists,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                format!("cannot replace non-socket temp path '{}'", tempname.display()),  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            ));
-        }
-        std::fs::remove_file(&tempname)?;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     }
     let fd = net::socket_with(
         AddressFamily::UNIX,
@@ -893,7 +855,7 @@ pub fn bind_unix_listener_with_opts(
     let mut cleanup = TempSocketGuard(&tempname, true);
     net::listen(&fd, backlog)?;
     apply_unix_socket_owner_mode(&tempname, mode, uid, gid)?;
-    std::fs::rename(&tempname, path)?;
+    unix_step(UNIX_SWITCH_FAILED, std::fs::rename(&tempname, path))?;
     cleanup.1 = false;
     Ok(std::os::unix::net::UnixListener::from(fd))
 }
@@ -933,7 +895,7 @@ pub(crate) fn apply_unix_socket_owner_mode(path: &Path, mode: Option<u32>, uid: 
 /// using the OS error text as the reason, matching `HAProxy`'s wording.
 fn ownership_error(msg: &str) -> io::Error {
     let why = msg.split_once(": ").map(|(_, rest)| rest).unwrap_or(msg);
-    io::Error::new(io::ErrorKind::Other, format!("cannot change UNIX socket ownership ({why})"))
+    io::Error::new(io::ErrorKind::Other, format!("{UNIX_OWNER_FAILED} ({why})"))
 }
 
 use crate::raw::{from_any, to_any};
@@ -1081,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn unix_bind_accept_adopt_and_fail_closed_checks() {
+    fn unix_bind_accept_adopt_and_replace_checks() {
         use std::os::unix::fs::symlink;
         use std::os::unix::net::UnixStream;
 
@@ -1111,28 +1073,27 @@ mod tests {
         drop(adopted);
         drop(l);
 
-        // Fail closed on regular file, symlink, directory, and planted non-socket tempname.
+        // A regular file and a symlink are replaced (the symlink's target is kept), as is a
+        // file at the temporary name; a directory is refused.
         let reg = dir.path().join("regular");
         std::fs::write(&reg, b"keep-me").expect("write");
-        assert!(Listener::bind_unix(&reg, 16, 0).is_err());
-        assert_eq!(std::fs::read(&reg).expect("read"), b"keep-me");
-
         let link = dir.path().join("link");
         symlink(&reg, &link).expect("symlink");
-        assert!(Listener::bind_unix(&link, 16, 0).is_err());
-        assert!(std::fs::symlink_metadata(&link).expect("lstat").file_type().is_symlink());
+        assert!(Listener::bind_unix(&link, 16, 0).is_ok());
+        assert_eq!(std::fs::read(&reg).expect("read"), b"keep-me");
+
+        let replaced_file = dir.path().join("replaced");
+        std::fs::write(&replaced_file, b"data").expect("write");
+        let planted_tmp = PathBuf::from(format!("{}.{}.tmp", replaced_file.display(), std::process::id()));
+        std::fs::write(&planted_tmp, b"sentinel").expect("write planted tmp");
+        let _on_file = Listener::bind_unix(&replaced_file, 16, 0).expect("bind over a file");
+        assert!(!planted_tmp.exists());
+        UnixStream::connect(&replaced_file).expect("connect to the replaced path");
 
         let subdir = dir.path().join("subdir");
         std::fs::create_dir(&subdir).expect("mkdir");
         assert!(Listener::bind_unix(&subdir, 16, 0).is_err());
         assert!(subdir.is_dir());
-
-        let planted_target = dir.path().join("planted.sock");
-        let planted_tmp = PathBuf::from(format!("{}.{}.tmp", planted_target.display(), std::process::id()));
-        std::fs::write(&planted_tmp, b"sentinel").expect("write planted tmp");
-        assert!(Listener::bind_unix(&planted_target, 16, 0).is_err());
-        assert_eq!(std::fs::read(&planted_tmp).expect("read planted"), b"sentinel");
-        assert!(!planted_target.exists());
 
         // Missing parent directory and non-directory parent (ENOTDIR) fail.
         assert!(Listener::bind_unix(&dir.path().join("missing/s.sock"), 16, 0).is_err());

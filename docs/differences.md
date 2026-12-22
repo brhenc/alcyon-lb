@@ -1179,15 +1179,6 @@ What stays refused at load (compared to HAProxy 3.5-dev11):
 * **UNIX `server` addresses:** `server s unix@<path>` and `server s /<path>` remain refused
   until T655 U2.
 
-Deliberate security difference at bind time (stricter than HAProxy):
-
-* **Refusal to overwrite non-sockets:** HAProxy replaces an existing entry at the bind path
-  via `link` + `rename`, which overwrites regular files, symlinks (and dangling symlinks) and
-  FIFOs. Alcyon checks the path (and its `<path>.<pid>.tmp` staging name) with `lstat` before
-  binding and uses `RENAME_NOREPLACE` when the target was absent; it refuses to start and
-  leaves any existing non-socket untouched. Existing stale or live UNIX sockets are replaced
-  atomically.
-
 ## `bind ... shards <n>|by-thread|by-group`: refused at load
 
 HAProxy 3.5-dev11 accepts `shards` on a `bind` line: `shards 2` creates two listeners on the

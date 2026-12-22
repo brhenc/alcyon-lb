@@ -561,8 +561,7 @@ backend b
 fn bind_socket_options_survive_disable_enable() {
     let origin_port = origin().port;
     let p1 = common::reserve_port();
-    // A fresh name in a private directory: Alcyon refuses to replace a non-socket at a
-    // UNIX bind path, `stats socket` included (docs/differences.md), so not a temp file.
+    // A fresh name in a private directory.
     let sock_dir = tempfile::tempdir().expect("tempdir");
     let socket_path = sock_dir.path().join("stats.sock");
     let config = format!(
