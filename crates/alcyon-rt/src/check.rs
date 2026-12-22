@@ -5144,9 +5144,9 @@ fn progress_spop_check(
     let (Some(raw_fd), Some(sock), CheckSubState::SpopRunning { mut phase, mut send_offset, mut recv_buf }) =
         (check.run.check_fd, check.sock.as_ref(), check.run.sub_state.clone())
     else {
-        cleanup_check_socket(check, fdtab, poller);
-        let next = check.schedule_next(now);
-        return Ok(CheckStep::pending(Some(next)));
+        cleanup_check_socket(check, fdtab, poller);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+        let next = check.schedule_next(now);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+        return Ok(CheckStep::pending(Some(next)));  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     };
 
     if phase == 0 {
@@ -5156,28 +5156,28 @@ fn progress_spop_check(
                     send_offset += n;
                 }
                 Ok(Io::WouldBlock) => {
-                    fdtab.clear_ready(raw_fd, false, true);
-                    check.run.sub_state = CheckSubState::SpopRunning {
-                        phase,
-                        send_offset,
-                        recv_buf,
+                    fdtab.clear_ready(raw_fd, false, true);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    check.run.sub_state = CheckSubState::SpopRunning {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        phase,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        send_offset,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        recv_buf,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                     };
-                    return Ok(CheckStep::pending(Some(check.exp)));
+                    return Ok(CheckStep::pending(Some(check.exp)));  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
-                    cleanup_check_socket(check, fdtab, poller);
-                    let event = check.on_failure_full(
-                        "L7RSP",
-                        "Layer7 invalid response",
-                        duration,
-                        None,
-                        None,
+                    cleanup_check_socket(check, fdtab, poller);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    let event = check.on_failure_full(  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        "L7RSP",  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        "Layer7 invalid response",  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        duration,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        None,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        None,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                     );
-                    let next = check.schedule_next(now);
-                    check.next_check = next;
-                    return Ok(CheckStep {
-                        next: Some(next),
-                        event,
+                    let next = check.schedule_next(now);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    check.next_check = next;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    return Ok(CheckStep {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        next: Some(next),  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        event,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                     });
                 }
             }

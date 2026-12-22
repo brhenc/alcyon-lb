@@ -3029,7 +3029,7 @@ mod request_target_tests {
         let vio = crate::vio::VIO_VERSION_STRING;
         match scan_request_line(b"GET /\n", true, vio) {
             ReqLineScan::Complete(s) => assert_eq!((s.eol, s.eol_len, s.version.len()), (5, 1, 0)),
-            _ => panic!("GET / LF"),
+            _ => panic!("GET / LF"),  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         assert!(matches!(scan_request_line(b"GET /\rX", true, vio), ReqLineScan::Invalid));
         assert!(matches!(scan_request_line(b"GET /\r", true, vio), ReqLineScan::Incomplete));

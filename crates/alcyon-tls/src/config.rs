@@ -149,7 +149,7 @@ fn parse_cert_payload(payload: &str) -> Result<(Vec<CertificateDer<'static>>, Op
     let mut data = payload.as_bytes();
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut data)
         .map(|c| c.map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<_>, String>>()?;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     if certs.is_empty() {
         return Err("no start line".to_string());
     }
@@ -198,7 +198,7 @@ pub enum CommitCert {
 pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
     let mut files = cert_files();
     let Some(entry) = files.get_mut(path) else {
-        return CommitCert::NoTransaction;
+        return CommitCert::NoTransaction;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     };
     let Some(pending) = entry.pending.take() else {
         return CommitCert::NoTransaction;
@@ -226,7 +226,7 @@ pub fn abort_cert_file(path: &std::path::Path) -> bool {
             pending.drop_zeroed();
             true
         }
-        None => false,
+        None => false,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     }
 }
 

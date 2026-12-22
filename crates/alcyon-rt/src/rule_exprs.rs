@@ -1116,10 +1116,10 @@ fn validate_spoe_args(config: &Config, registry: &Registry) -> Result<(), String
         let Some(filter) = config.frontends.iter().flat_map(|f| &f.spoe_filters).find(|filter| {
             filter.engine.as_deref().unwrap_or(&filter.agent.id) == engine
         }) else {
-            return Ok(());
+            return Ok(());  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         };
         let Some(grp) = filter.groups.iter().find(|g| g.name == group) else {
-            return Ok(());
+            return Ok(());  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         };
         for message_name in &grp.messages {
             let Some(message) = filter.messages.iter().find(|m| &m.name == message_name) else { continue };

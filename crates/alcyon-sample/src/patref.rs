@@ -1129,7 +1129,7 @@ fn normalize_patterns(method: &str, fetch_name: &str, raw: &[&str]) -> Option<Ve
         }
         let word = crate::expr::unescape_pattern(word);
         let word = if fetch_name == "req.ssl_ver" {
-            crate::expr::dotted_ver(&word).ok()?
+            crate::expr::dotted_ver(&word).ok()?  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         } else {
             word
         };

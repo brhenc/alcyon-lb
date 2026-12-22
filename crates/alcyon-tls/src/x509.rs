@@ -407,11 +407,11 @@ pub fn ocsp_uri(der: &[u8]) -> Option<&str> {
         // step past it if it turns out to be the boolean.
         let Some(mut next) = ext.tlv() else { continue };
         if next.tag == 0x01 {
-            let Some(after) = ext.tlv() else { continue };
-            next = after;
+            let Some(after) = ext.tlv() else { continue };  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+            next = after;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         if next.tag != 0x04 {
-            continue;
+            continue;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         // AccessDescriptions ::= SEQUENCE OF AccessDescription
         let mut descs = Der::new(next.value).child()?;

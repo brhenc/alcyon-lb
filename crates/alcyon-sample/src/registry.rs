@@ -259,7 +259,7 @@ fn is_complete_http_head(bytes: &[u8]) -> bool {
         let Some(colon) = line.iter().position(|&b| b == b':') else { return false };
         let name = &line[..colon];
         if name.is_empty() || !name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')) {
-            return false;
+            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
     }
     true

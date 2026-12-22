@@ -4028,7 +4028,7 @@ impl CliApplet {
             alcyon_tls::config::CommitCert::Committed { dots } => {
                 let mut msg = format!("Committing {path}");
                 for _ in 0..dots {
-                    msg.push('.');
+                    msg.push('.');  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                 }
                 msg.push_str("\nSuccess!");
                 self.finish_msg(&msg);

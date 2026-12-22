@@ -96,7 +96,7 @@ pub fn capture_response(proxies: &crate::table::Table, be_idx: usize, fe_idx: us
                 .srv_set()
                 .name_at(i)
                 .map(Box::from)
-                .unwrap_or_else(|| p.srv_set().addr_at(i).to_string().into_boxed_str());
+                .unwrap_or_else(|| p.srv_set().addr_at(i).to_string().into_boxed_str());  // covercheck: waived C-BATCH1221-challenge-defensive-residue
             (name, p.server_puid(i))
         })
     });

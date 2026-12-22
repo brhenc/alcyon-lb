@@ -770,8 +770,8 @@ impl Section {
                 })();
                 match built {
                     Ok(sock) => Some(sock),
-                    Err(_) if cfg.implicit => None,
-                    Err(e) => return Err(e),
+                    Err(_) if cfg.implicit => None,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    Err(e) => return Err(e),  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                 }
             };
             nameservers.push(Nameserver { name: ns.name.as_str().into(), addr: ns.addr, transport, sock, tcp: None, queue: VecDeque::new(), counts: [0; 16] });

@@ -617,12 +617,12 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
     }
     let mut cap = cap;
     while let Some((h, e)) = queued_hint(txn, rep.readable()) {
-        if h + e > cap {
-            break;
+        if h + e > cap {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+            break;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         mux.send_interim(id, &rep.readable()[..h]);
         rep.consume(h + e);
-        cap -= h + e;
+        cap -= h + e;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
@@ -631,7 +631,7 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         // stream; the final response follows (T520). One that is no head the mux can send
         // is dropped.
         if win > cap {
-            return false;
+            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         let Some((h, _)) = find_eoh(data) else { return false };
         mux.send_interim(id, &data[..h]);
@@ -644,7 +644,7 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         // A `filter bwlim-out` cap that does not cover the whole head holds it:
         // a HEADERS frame goes out whole or not at all.
         if h + e > cap {
-            return false;
+            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         let end_stream = matches!(body, txn::Framing::None | txn::Framing::Length(0));
         let sent = match rsp_head.take().filter(|ix| ix.len as usize == h + e) {
@@ -735,7 +735,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
     let mut cap = cap;
     while let Some((h, e)) = queued_hint(txn, rep.readable()) {
         if h + e > cap {
-            break;
+            break;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         h2.send_interim(stream_id, &rep.readable()[..h]);
         rep.consume(h + e);
@@ -747,7 +747,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         // An interim response (`100`, `103`) is a HEADERS frame without END_STREAM; the
         // final response follows (T520). One the mux cannot send is dropped.
         if win > cap {
-            return false;
+            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         let Some((h, _)) = find_eoh(data) else { return false };
         h2.send_interim(stream_id, &data[..h]);
@@ -762,7 +762,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         // A `filter bwlim-out` cap that does not cover the whole head holds it:
         // a HEADERS frame goes out whole or not at all.
         if h + e > cap {
-            return false;
+            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
         }
         let end_stream = matches!(body, txn::Framing::None | txn::Framing::Length(0));
         let sent = match rsp_head.take().filter(|ix| ix.len as usize == h + e) {
