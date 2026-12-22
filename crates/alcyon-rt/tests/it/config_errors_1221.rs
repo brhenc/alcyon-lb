@@ -167,6 +167,74 @@ fn r3_a_missing_map_is_refused_in_backends_and_listens() {
     }
 }
 
+/// R3. `tcp-request connection set-vars-from-map` with a missing map in a listen. 3.6-dev1
+/// (exit 1): `parsing [cfg:N] : failed to open pattern file </nonexistent_c0412.map>`.
+#[test]
+fn r3_a_missing_map_on_a_connection_rule_is_refused() {
+    let dir = tmpdir("r3c");
+    let port = crate::common::reserve_port();
+    let cfg = format!(
+        "{DEFAULTS}listen b\n  bind 127.0.0.1:{port}\n  \
+         tcp-request connection set-vars-from-map(txn,/nonexistent_c0412.map)\n  \
+         server s 127.0.0.1:1\n"
+    );
+    let (code, err) = check(dir.path(), &cfg);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("failed to open pattern file </nonexistent_c0412.map>"),
+        "{err}"
+    );
+}
+
+/// R4. The master CLI socket owned by the running user, or by its group, by name. 3.6-dev1
+/// starts (`Loading success.`) and the socket belongs to that user and group.
+#[test]
+fn r4_master_socket_owned_by_a_known_user_or_group_starts() {
+    use std::os::unix::fs::MetadataExt;
+    let uid = nix::unistd::getuid();
+    let gid = nix::unistd::getgid();
+    let user = nix::unistd::User::from_uid(uid)
+        .unwrap()
+        .expect("user")
+        .name;
+    let group = nix::unistd::Group::from_gid(gid)
+        .unwrap()
+        .expect("group")
+        .name;
+    for (kw, name) in [("user", user), ("group", group)] {
+        let dir = tmpdir("r4k");
+        let port = crate::common::reserve_port();
+        let sock = dir.path().join("m.sock");
+        let path = dir.path().join("cfg.txt");
+        std::fs::write(&path, format!("{DEFAULTS}{}", listen(port))).unwrap();
+        let mut child = Command::new(bin())
+            .arg("-W")
+            .arg("-S")
+            .arg(format!("{},{kw},{name}", sock.display()))
+            .arg("-f")
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !sock.exists() && std::time::Instant::now() < deadline {
+            assert!(child.try_wait().unwrap().is_none(), "R4 {kw}: exited early");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let meta = std::fs::symlink_metadata(&sock);
+        // SIGTERM, not SIGKILL: the master then stops its worker too.
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status();
+        let _ = child.wait();
+        let meta = meta.unwrap_or_else(|e| panic!("R4 {kw}: no socket: {e}"));
+        assert_eq!(meta.uid(), uid.as_raw(), "R4 {kw}");
+        assert_eq!(meta.gid(), gid.as_raw(), "R4 {kw}");
+    }
+}
+
 /// R4. The master CLI socket with an owner that does not resolve. 3.6-dev1 (exit 1):
 /// `'<path> user' : ''user' : unknown user name 'nosuchuserx''` then
 /// `Can't create the master's CLI.` (and the same for `group`).
