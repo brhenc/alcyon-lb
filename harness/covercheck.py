@@ -28,6 +28,12 @@ merge-base with main (everything the branch would bring in); on main, or on a br
 nothing of its own, HEAD when the tree is dirty (the uncommitted change) and HEAD^ when it is
 clean (what the last commit changed; for a merge, everything the merge brought in).
 
+A defensive line no test can reach (a poisoned lock, a failing syscall) is waived where it
+stands, naming the challenges/ file where the user accepted it:
+    return Err(e);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+or a block between `// covercheck: waived-begin C-...` and `// covercheck: waived-end`. A
+marker naming no existing challenge waives nothing; the gate prints the waived count.
+
 It used to be `origin/main`. This repository is pushed rarely, so on a local main 18 commits
 ahead of origin that judged every change since the last push, reviewed and merged work
 included. To audit a range of merges, set the base explicitly:
@@ -642,21 +648,67 @@ def _repo_lines(f: str) -> list[str]:
         return []
 
 
+_WAIVE = re.compile(r"//\s*covercheck:\s*waived(-begin|-end)?(?:\s+(\S+))?")
+_CHALLENGE_NAME = re.compile(r"^C-[A-Za-z0-9._-]+$")
+
+
+def challenge_exists(name: str) -> bool:
+    """A waiver names a file in challenges/ (without `.md`): the user's acceptance, on record."""
+    return bool(_CHALLENGE_NAME.match(name)) and \
+        os.path.isfile(os.path.join(REPO, "challenges", name + ".md"))
+
+
+def waived_lines(text: list[str], exists=challenge_exists) -> dict[int, str]:
+    """Line number -> challenge, for the lines a waiver marker covers. `// covercheck: waived
+    C-...` at the end of a line waives that line; `// covercheck: waived-begin C-...` up to
+    `// covercheck: waived-end` waives the lines between. A marker whose challenge file does
+    not exist, or a block never closed, waives nothing."""
+    out: dict[int, str] = {}
+    block: tuple[str, list[int]] | None = None
+    for n, line in enumerate(text, 1):
+        m = _WAIVE.search(line)
+        kind, name = (m.group(1), m.group(2)) if m else (None, None)
+        if m and kind == "-begin":
+            block = (name, []) if name and exists(name) else None
+        elif m and kind == "-end":
+            if block:
+                out.update({k: block[0] for k in block[1]})
+            block = None
+        elif block:
+            block[1].append(n)
+        elif m and name and exists(name):
+            out[n] = name
+    return out
+
+
 def misses(changed: dict[str, set[int]], execd: dict[str, set[int]],
-           hitmap: dict[str, set[int]], source=_repo_lines) -> dict[str, list[int]]:
+           hitmap: dict[str, set[int]], source=_repo_lines, challenge_exists=challenge_exists,
+           waived: dict[str, int] | None = None) -> dict[str, list[int]]:
     """The changed lines the compiler instrumented that no test executed, by file. A line
     that is only closing punctuation (`}`, `});`) is not judged: rustc 1.100 gives such a
     brace its own counter, zero when the `if` before it was never false, though the
-    brace holds no statement (the body above it carries the verdict)."""
+    brace holds no statement (the body above it carries the verdict). A line under a
+    waiver marker (`waived_lines`) is not judged either; `waived` gets the count per
+    challenge, for the report."""
     m = {}
     for f, ls in changed.items():
         cand = sorted((ls & execd.get(f, set())) - hitmap.get(f, set()))
         if cand:
             text = source(f)
             cand = [n for n in cand if not (0 < n <= len(text) and _BRACE_ONLY.match(text[n - 1]))]
+            w = waived_lines(text, challenge_exists) if cand else {}
+            for n in cand:
+                if n in w and waived is not None:
+                    waived[w[n]] = waived.get(w[n], 0) + 1
+            cand = [n for n in cand if n not in w]
         if cand:
             m[f] = cand
     return m
+
+
+def print_waived(waived: dict[str, int]) -> None:
+    for c, n in sorted(waived.items()):
+        print(f"covercheck: {n} unexecuted lines waived by challenges/{c}.md")
 
 
 def main() -> int:
@@ -708,7 +760,9 @@ def main() -> int:
         return 0  # reported above; an unavailable tool is not a gate failure
 
     # Only judge lines the compiler actually instrumented.
-    missed = misses(changed, execd, hitmap)
+    waived: dict[str, int] = {}
+    missed = misses(changed, execd, hitmap, waived=waived)
+    print_waived(waived)
     executable = sum(len(ls & execd.get(f, set())) for f, ls in changed.items())
     hit = executable - sum(len(v) for v in missed.values())
     if scoped:
