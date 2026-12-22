@@ -39,7 +39,8 @@ show fd [-!plcfbs]* [num]               : dump list of file descriptors in use o
 show version                            : show version of the current process
 operator                                : lower the level of the current CLI session to operator
 user                                    : lower the level of the current CLI session to user
-wait {-h|<delay_ms>} cond [args...]     : wait the specified delay or condition (-h to see list)
+wait {-h|[-u] <delay_ms>} cond [args...] : wait the specified delay or condition (-h to see list)
+kill <target>                           : kill matching CLI jobs
 show resolvers [id]                     : dumps counters from all resolvers section and associated name servers
 add backend <backend>                   : add a new backend
 del backend <backend>                   : delete a backend
@@ -75,7 +76,7 @@ dump stats-file                         : dump stats for restore
 show filter classes [global|request|response] : display all filter classes
 show filter instance <px> <class[/id]> : display a filter instance of a proxy
 show filter instances <px> [global|request|response] : display the filter instances of a proxy
-show events [-0hnrsw]* [<sink>]         : show event sink state
+show events [-0hnrswu]* [<sink>]        : show event sink state
 add acl [@<ver>] <acl> <pattern>        : add an acl entry
 clear acl [@<ver>] <acl>                : clear the contents of this acl
 commit acl @<ver> <acl>                 : commit the ACL at this version

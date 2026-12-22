@@ -8,15 +8,15 @@
 //! one gives them back), and is `0` for a request the proxy answered itself (`http-request
 //! return` / `redirect`). `res.bytes_out` counts the response bytes sent to the client the
 //! same way (rewrites included); a reply the proxy made in place of the server's
-//! (`http-request return`, `http-request redirect`, `http-response deny`) counts twice its
-//! HTX size -- `http_forward_proxy_resp` and the stream send both advance `scf->bytes_out`
-//! (`src/http_ana.c`, `src/stconn.c`) -- and `0` before anything was flushed to the client,
+//! (`http-request return`, `http-request redirect`, `http-response deny`) counts once its
+//! HTX size -- 3.5.0 reverted the double counting of haproxy-generated responses
+//! (`http_ana: Increment scf bytes_out value if an haproxy error is sent`) -- and `0` before anything was flushed to the client,
 //! which is what an `http-after-response` rule sees. In `mode tcp` the two fetches count
 //! the relayed bytes to the server and from it.
 //!
 //! One proxy per row, all rows driven in parallel (`Connection: close`, one log line each).
-//! Every expected value was measured on the HAProxy 3.5-dev11 oracle; run with
-//! `T281_ORACLE=/var/tmp/qwen-next-eval/oracle/haproxy` to re-verify. The oracle is the
+//! Every expected value was measured on the HAProxy 3.6-dev1 oracle; run with
+//! `T281_ORACLE=/var/tmp/ibex-oracles/dev36-1/haproxy` to re-verify. The oracle is the
 //! judge: a row it does not pass is a wrong row, not a pass.
 
 use crate::common;
@@ -49,7 +49,7 @@ struct Row {
     want: (i64, i64, i64, i64, i64, i64),
 }
 
-/// The rows measured on the oracle (3.5-dev11), `log-format "%U %[req.bytes_in]
+/// The rows measured on the oracle (3.6-dev1), `log-format "%U %[req.bytes_in]
 /// %[req.bytes_out] %B %[res.bytes_in] %[res.bytes_out]"`.
 const ROWS: &[Row] = &[
     // A plain relay sends the message the proxy parsed: both hops count the same HTX.
@@ -63,11 +63,11 @@ const ROWS: &[Row] = &[
     Row { name: "req set-header on post", mode: "http", extra: "http-request set-header x-p 1", kind: Kind::Post, want: (60, 60, 64, 51, 51, 51) },
     // The chunked framing is decoded: it counts neither in nor out.
     Row { name: "res set-header on chunked", mode: "http", extra: "http-response set-header x-c 1", kind: Kind::Chunked, want: (41, 41, 41, 64, 64, 68) },
-    // Answered in place: nothing went to a server, the reply to the client twice its size.
-    Row { name: "http-request return", mode: "http", extra: "http-request return status 200 content-type text/plain string ok", kind: Kind::Get, want: (41, 41, 0, 0, 0, 146) },
-    // The server's reply is counted in; the proxy's own 403 goes out twice its size.
-    Row { name: "http-response deny", mode: "http", extra: "http-response deny status 403", kind: Kind::Get, want: (41, 41, 41, 51, 51, 112) },
-    Row { name: "http-request redirect", mode: "http", extra: "http-request redirect location /go", kind: Kind::Get, want: (41, 41, 0, 0, 0, 168) },
+    // Answered in place: nothing went to a server, the reply to the client once its size.
+    Row { name: "http-request return", mode: "http", extra: "http-request return status 200 content-type text/plain string ok", kind: Kind::Get, want: (41, 41, 0, 0, 0, 73) },
+    // The server's reply is counted in; the proxy's own 403 goes out once its size.
+    Row { name: "http-response deny", mode: "http", extra: "http-response deny status 403", kind: Kind::Get, want: (41, 41, 41, 51, 51, 56) },
+    Row { name: "http-request redirect", mode: "http", extra: "http-request redirect location /go", kind: Kind::Get, want: (41, 41, 0, 0, 0, 84) },
     // `mode tcp`: relayed bytes, to the server and back.
     Row { name: "tcp relay", mode: "tcp", extra: "", kind: Kind::Tcp, want: (6, 6, 6, 7, 7, 7) },
     // Before the flush an `http-after-response` rule sees nothing sent yet (both `0`); the

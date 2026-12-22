@@ -18,14 +18,18 @@
 
 use crate::client_verify::{BindClientVerifier, BindClientVerifyOpts};
 use crate::config::{
-    cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, shared_key, spoken_versions, unix_now,
-    versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, SESSION_CACHE_SIZE, SESSION_LIFETIME,
+    cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, register_ca_file, shared_key,
+    spoken_versions, unix_now, versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap,
+    SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
+use crate::cipher_names::openssl_cipher_id_by_name;
 use crate::provider;
 use crate::resolver::AlcyonCertResolver;
 use crate::TlsCryptoProvider;
 use alcyon_config::ast::{BindConfig, BindVerify};
 use rustls24::crypto::{CryptoProvider, Credentials, Identity, SelectedCredential, TicketProducer};
+use rustls24::server::{PreferClientOrder, PreferServerOrder};
+use std::borrow::Cow;
 use rustls24::pki_types::ServerName;
 use rustls24::server::danger::ClientVerifier;
 use rustls24::server::{ClientHello, ServerCredentialResolver, ServerSessionKey, StoresServerSessions};
@@ -34,6 +38,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use rustls24;
+
+/// The two selectors, as `'static` references for `ServerConfig::cipher_suite_selector`. The
+/// server picks by the client's order only when the bind asks for it (`prefer-client-ciphers`);
+/// otherwise it picks by its own order, which is what HAProxy does.
+static PREFER_SERVER_ORDER: PreferServerOrder = PreferServerOrder;
+static PREFER_CLIENT_ORDER: PreferClientOrder = PreferClientOrder;
 
 /// The provider of a version range (`ssl-min-ver` / `ssl-max-ver`); `None` when it rules out
 /// every version this build speaks.
@@ -46,7 +56,30 @@ fn provider_between(
     (!v.is_empty()).then(|| provider::of(kind, v.tls12, v.tls13))
 }
 
-/// A ticket key made by the provider for one rotation period of the outer rotator.
+/// The provider `p` with its `kx_groups` filtered to the named groups, in the order the
+/// list gave them. The groups are load-time configuration, so this runs once per
+/// configuration build, never per connection.
+fn filtered_provider(
+    p: Arc<CryptoProvider>,
+    names: &[&'static str],
+) -> Result<Arc<CryptoProvider>, String> {
+    let mut groups: Vec<&'static dyn rustls24::crypto::kx::SupportedKxGroup> = Vec::with_capacity(names.len());
+    for name in names {
+        // The names are validated by `parse_curves_list`, so this is a defensive fallback.
+        let Some(id) = alcyon_config::curve::iana_id_by_name(name) else {
+            return Err(format!("unable to set SSL curves list to '{name}'"));
+        };
+        let group = rustls24::crypto::kx::NamedGroup(id as u16);
+        let Some(g) = p.kx_groups.iter().find(|g| g.name() == group) else {
+            return Err(format!("unable to set SSL curves list to '{name}'"));
+        };
+        groups.push(*g);
+    }
+    let mut filtered = (*p).clone();
+    filtered.kx_groups = groups.into();
+    Ok(Arc::new(filtered))
+}
+
 #[derive(Debug)]
 struct TicketKey(Arc<dyn TicketProducer>);
 
@@ -92,6 +125,28 @@ impl TicketProducer for Hint {
     }
     fn lifetime(&self) -> Duration {
         Duration::from_secs(u64::from(self.lifetime))
+    }
+}
+
+/// A ticketer over the file's ring: the key name selects the decryption key, the
+/// second-to-last encrypts (HAProxy's `ssl_tlsext_ticket_key_cb`). The ring is shared by
+/// every bind naming the file; nothing per connection.
+#[derive(Debug)]
+struct FileRingTicketer {
+    producer: crate::ticket_keys::RingTicketProducer,
+}
+
+impl rustls24::crypto::TicketProducer for FileRingTicketer {
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.producer.encrypt(plain)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        self.producer.decrypt(cipher)
+    }
+
+    fn lifetime(&self) -> Duration {
+        self.producer.lifetime()
     }
 }
 
@@ -200,16 +255,21 @@ impl CertResolver {
     /// The certificate a `ClientHello` gets: by its SNI, else the default.
     #[must_use]
     pub fn credentials_for(&self, hello: &ClientHello<'_>) -> Option<Arc<Credentials>> {
-        // `resolve_domain` falls back to the default itself.
-        hello.server_name().map_or_else(|| self.default_cert(), |name| self.resolve_domain(name.as_ref()))
+        match hello.server_name() {
+            Some(name) => self.resolve_domain(name.as_ref()),
+            // `strict-sni` refuses a handshake with no SNI; otherwise the default is served.
+            None => (!self.strict_sni()).then(|| self.default_cert()).flatten(),
+        }
     }
 
     /// The configured path/name of the certificate a `ClientHello` gets: by its SNI, else the
     /// default's. What `ssl_fc_crtname` reads.
     #[must_use]
     pub fn name_for(&self, hello: &ClientHello<'_>) -> Option<Arc<str>> {
-        // `path_for_domain` falls back to the default itself.
-        hello.server_name().map_or_else(|| self.default_path(), |name| self.path_for_domain(name.as_ref()))
+        match hello.server_name() {
+            Some(name) => self.path_for_domain(name.as_ref()),
+            None => (!self.strict_sni()).then(|| self.default_path()).flatten(),
+        }
     }
 }
 
@@ -235,6 +295,9 @@ pub struct BindTls {
     pub client_verifier: Option<Arc<BindClientVerifier>>,
     /// The crypto provider both configurations run on (T460).
     pub provider: TlsCryptoProvider,
+    /// The plaintext-record limit of the connections this bind serves (0 = no limit):
+    /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`. Read by `TlsCtx::accept`.
+    pub maxrecord: u32,
     /// The session-ID cache size (`tune.ssl.cachesize`; 20000 by default, 0 disables the cache).
     session_cache_size: usize,
     /// The session/ticket lifetime in seconds (`tune.ssl.lifetime`; 7200 by default).
@@ -253,7 +316,7 @@ impl BindTls {
     /// A bind of these parts, which a swap does not build again.
     #[must_use]
     pub fn from_parts(config: Arc<ServerConfig>, no_alpn: Arc<ServerConfig>, resolver: Arc<CertResolver>, provider: TlsCryptoProvider) -> Self {
-        Self { config, no_alpn, resolver, client_verifier: None, provider, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, other: std::sync::OnceLock::new(), store_map: Arc::new(CrtStoreMap::new()) }
+        Self { config, no_alpn, resolver, client_verifier: None, provider, maxrecord: 0, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, other: std::sync::OnceLock::new(), store_map: Arc::new(CrtStoreMap::new()) }
     }
 
     /// What a handshake starting now uses: this bind, or its build on the provider a swap made
@@ -407,24 +470,49 @@ impl BindTls {
     }
 }
 
-/// The rustls `max_fragment_size` for a plaintext limit, or `None` for no limit.
-///
-/// rustls's `max_fragment_size` is the largest record on the wire, including the five-byte
-/// record header; when the record is encrypted it caps the plaintext at
-/// `max_fragment_size - 5 - encryption_overhead`, and for TLS 1.3 (AES-GCM / ChaCha20-Poly1305)
-/// that overhead is 17 (one content-type byte plus the 16-byte AEAD tag). So a plaintext limit
-/// of `n` maps to `n + 5 + 17`. The accepted range is 32..=16389, which expresses plaintext
-/// limits of 10..=16367; below 10 rustls floors at its minimum (10 bytes), and above 16367 the
-/// natural maximum record already fits, so both map to no explicit limit. (For TLS 1.2 the
-/// overhead is larger, so the effective limit is a touch tighter, which still never lets a
-/// record exceed the limit.)
-fn max_fragment_size_for(plaintext_limit: usize) -> Option<usize> {
-    match plaintext_limit {
-        0 => None,
-        n if n < 10 => Some(32),
-        n if n <= 16367 => Some(n + 22),
-        _ => None,
+/// The provider for this bind: the provider's own suite lists, restricted to the names the
+/// bind asked for (`ciphers` for TLS 1.2, `ciphersuites` for TLS 1.3), in the bind's order.
+/// Names are validated against the provider at load, so the lookups here cannot fail.
+fn provider_with_ciphers(kind: TlsCryptoProvider, tls12: bool, tls13: bool, plan: &BindPlan) -> Result<Arc<CryptoProvider>, String> {
+    let prov = provider::of(kind, tls12, tls13);
+    if plan.ciphers.is_none() && plan.ciphersuites.is_none() {
+        return Ok(prov);
     }
+    let mut p = (*prov).clone();
+    if let Some(raw) = &plan.ciphers {
+        let names: Vec<&str> = raw.split([',', ':']).map(str::trim).filter(|t| !t.is_empty()).collect();
+        if names.is_empty() {
+            return Err(format!("unable to set SSL cipher list to '{raw}'"));
+        }
+        let mut v: Vec<&'static rustls24::Tls12CipherSuite> = Vec::with_capacity(names.len());
+        for name in names {
+            // OpenSSL also takes cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, ...): Alcyon
+            // does not, and says so.
+            let id = openssl_cipher_id_by_name(name).ok_or_else(|| {
+                format!("unable to set SSL cipher list to '{raw}' (Alcyon takes suite names only, and '{name}' is none; OpenSSL cipher strings such as 'HIGH' or '!aNULL' are not supported)")
+            })?;
+            let suite = p.tls12_cipher_suites.iter().find(|s| s.common.suite.0 == id).cloned()
+                .ok_or_else(|| format!("unable to set SSL cipher list to '{raw}'"))?;
+            v.push(suite);
+        }
+        p.tls12_cipher_suites = Cow::Owned(v);
+    }
+    if let Some(raw) = &plan.ciphersuites {
+        let names: Vec<&str> = raw.split(':').map(str::trim).filter(|t| !t.is_empty()).collect();
+        if names.is_empty() {
+            return Err(format!("unable to set TLS 1.3 cipher suites to '{raw}'"));
+        }
+        let mut v: Vec<&'static rustls24::Tls13CipherSuite> = Vec::with_capacity(names.len());
+        for name in names {
+            let id = openssl_cipher_id_by_name(name)
+                .ok_or_else(|| format!("unable to set TLS 1.3 cipher suites to '{raw}'"))?;
+            let suite = p.tls13_cipher_suites.iter().find(|s| s.common.suite.0 == id).cloned()
+                .ok_or_else(|| format!("unable to set TLS 1.3 cipher suites to '{raw}'"))?;
+            v.push(suite);
+        }
+        p.tls13_cipher_suites = Cow::Owned(v);
+    }
+    Ok(Arc::new(p))
 }
 
 fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> Result<BindTls, String> {
@@ -432,8 +520,20 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     // whatever the suites.
     let keys = provider::of(kind, true, true);
     let mut resolver = CertResolver::empty();
-    let mut is_first = true;
-    for (certs, key, file_path) in &plan.pairs {
+    // The default certificate is the `default-crt` one when the bind names one, else the
+    // first `crt` (HAProxy's implicit default). HAProxy ranks the two candidates by signature
+    // priority (ECDSA > RSA > DSA), ties broken by insertion order, so the stronger of the two
+    // wins rather than the later one. It is registered in the SNI tree like any other
+    // certificate.
+    let default_idx = match plan.default_crt_idx {
+        Some(d) if d != 0 => {
+            let first = crate::config::cert_sig_priority(plan.pairs[0].0[0].as_ref());
+            let explicit = crate::config::cert_sig_priority(plan.pairs[d].0[0].as_ref());
+            if explicit > first { d } else { 0 }
+        }
+        _ => 0,
+    };
+    for (idx, (certs, key, file_path)) in plan.pairs.iter().enumerate() {
         let identity = Arc::new(Identity::from_cert_chain(certs.clone()).map_err(|_| wrong_tag(file_path))?);
         let signing = keys.key_provider.load_private_key(key.clone_key()).map_err(|e| format!("Invalid private key: {e:?}"))?;
         // rustls-ring's three signing keys (RSA, ECDSA, Ed25519) all know their public half, so
@@ -445,16 +545,16 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
         })?;
         let creds = Arc::new(creds);
         let path: Arc<str> = Arc::from(file_path.to_string_lossy().into_owned());
-        if is_first {
+        if idx == default_idx {
             resolver.set_default_cert_with_path(Arc::clone(&creds), Some(Arc::clone(&path)));
-            is_first = false;
         }
         for domain in cert_names(certs) {
             resolver.add_cert_with_path(&domain, Arc::clone(&creds), Some(Arc::clone(&path)));
         }
     }
+    resolver.set_strict_sni(plan.strict_sni);
     let resolver = Arc::new(resolver);
-    let prov = provider::of(kind, tls12, tls13);
+    let prov = provider_with_ciphers(kind, tls12, tls13, plan)?;
     let (builder_with_auth, client_verifier) = match plan.verify {
         BindVerify::None => (ServerConfig::builder(prov).with_no_client_auth(), None),
         BindVerify::Optional | BindVerify::Required => {
@@ -470,6 +570,9 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
                     hint_subjects = ca_roots.subjects();
                 }
                 roots.roots.extend(ca_roots.roots);
+                // Record the CA file for `show ssl ca-file`: a bind uses it, so the oracle
+                // reports it `Used`.
+                register_ca_file(ca_path.to_path_buf(), true);
             }
             if let Some(cv_path) = plan.ca_verify_file.as_deref() {
                 let cv_roots = load_server_ca(cv_path)
@@ -504,10 +607,12 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     let mut config = builder_with_auth
         .with_server_credential_resolver(Arc::clone(&resolver) as Arc<dyn ServerCredentialResolver>)
         .map_err(|e| format!("Protocol version error: {e:?}"))?;
+    config.cipher_suite_selector = if plan.prefer_client_ciphers {
+        &PREFER_CLIENT_ORDER
+    } else {
+        &PREFER_SERVER_ORDER
+    };
     config.alpn_protocols = plan.alpn.iter().map(|p| p.clone().into()).collect();
-    // Cap the size of the records the server sends (and thus of the plaintext each carries),
-    // from the global `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
-    config.max_fragment_size = max_fragment_size_for(plan.maxrecord);
     // Session resumption as `HAProxy` has it by default: stateless
     // tickets, and a session-ID cache of `tune.ssl.cachesize` (20000) entries. A cache size of
     // 0 disables the session-ID cache entirely (no session ID is offered).
@@ -521,11 +626,18 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     // The keys rotate every half lifetime, at least every second: a period of 0 would rotate on
     // every ticket and leave none decryptable (`tune.ssl.lifetime 1`).
     if plan.tls_tickets {
-    config.ticketer = Some(Arc::new(Hint {
-        rotator: rustls24::TicketRotator::new(Duration::from_secs(u64::from((plan.session_lifetime / 2).max(1))), ticket_key_of(kind))
-            .map_err(|e| format!("session ticket keys: {e}"))?,
-        lifetime: plan.session_lifetime,
-    }));
+        if let Some(ring) = plan.ticket_keys.as_ref() {
+            config.ticketer = Some(Arc::new(FileRingTicketer {
+                // tune.ssl.lifetime: the hint, and the age past which a ticket is refused.
+                producer: crate::ticket_keys::RingTicketProducer::new(std::sync::Arc::clone(ring), plan.session_lifetime),
+            }));
+        } else {
+            config.ticketer = Some(Arc::new(Hint {
+                rotator: rustls24::TicketRotator::new(Duration::from_secs(u64::from((plan.session_lifetime / 2).max(1))), ticket_key_of(kind))
+                    .map_err(|e| format!("session ticket keys: {e}"))?,
+                lifetime: plan.session_lifetime,
+            }));
+        }
     }
     let mut no_alpn = config.clone();
     no_alpn.alpn_protocols.clear();
@@ -533,6 +645,7 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     bind_tls.client_verifier = client_verifier;
     bind_tls.session_cache_size = plan.session_cache_size;
     bind_tls.session_lifetime = plan.session_lifetime;
+    bind_tls.maxrecord = plan.maxrecord as u32;
     Ok(bind_tls)
 }
 
@@ -692,11 +805,20 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
             spoken_versions()
         ));
     };
+    let provider = match options.curves.as_deref() {
+        Some(names) => filtered_provider(provider, names)?,
+        None => provider,
+    };
     let verifier: Arc<dyn rustls24::client::danger::ServerVerifier> = if options.verify_required {
         ServerVerifier::from_options(options, &provider)?
     } else {
         Arc::new(NoServerAuth { provider: Arc::clone(&provider) })
     };
+    // Record the CA file for `show ssl ca-file`, with `verify none` too (the oracle lists it then
+    // as well): only a server uses it, so the oracle reports it `Unused` (review, C0217).
+    if let Some(ca_path) = options.ca_file.as_deref() {
+        register_ca_file(ca_path.to_path_buf(), false);
+    }
     let builder = ClientConfig::builder(provider).dangerous().with_custom_certificate_verifier(verifier);
     let mut config = if let Some(ref crt_path) = options.client_crt {
         let extra_files = options.ssl_load_extra_files.unwrap_or_default();
@@ -709,9 +831,6 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
         builder.with_no_client_auth().map_err(|e| format!("Protocol version error: {e:?}"))?
     };
     config.alpn_protocols = options.alpn.iter().map(|p| p.clone().into()).collect();
-    // Cap the size of the records this backend's TLS sends, from the global
-    // `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
-    config.max_fragment_size = max_fragment_size_for(options.maxrecord);
     if options.no_reuse {
         config.resumption = rustls24::client::Resumption::disabled();
     }
@@ -760,6 +879,54 @@ mod tests {
         assert!(Arc::ptr_eq(&Arc::clone(&ring).into_current(), &alcyon), "the other build");
         provider::set_active(TlsCryptoProvider::Ring);
         assert!(Arc::ptr_eq(&Arc::clone(&ring).into_current(), &ring), "back");
+    }
+
+    /// A backend config built with `curves secp384r1` must keep its groups after a swap:
+    /// the swap rebuilds every registered configuration on the new provider, and the
+    /// rebuilt one must carry the same `kx_groups`.
+    #[test]
+    fn a_swap_keeps_the_configured_curves_on_the_rebuilt_config() {
+        struct Holder {
+            opts: BackendTlsOptions,
+            built: std::sync::OnceLock<Arc<ClientConfig>>,
+        }
+        impl provider::Rebuild for Holder {
+            fn prepare(self: Arc<Self>, p: TlsCryptoProvider) -> Result<Option<provider::Publish>, String> {
+                if p == provider::active() {
+                    return Ok(None);
+                }
+                let built = build_backend_client_config_with(&self.opts, p)?;
+                Ok(Some(Box::new(move || {
+                    let _ = self.built.set(built);
+                })))
+            }
+        }
+        let opts = BackendTlsOptions { verify_required: false, curves: Some(vec!["secp384r1"]), ..Default::default() };
+        let home = build_backend_client_config_with(&opts, TlsCryptoProvider::Ring).expect("home");
+        assert_eq!(home.provider().kx_groups.len(), 1, "the home build carries secp384r1");
+        let holder = Arc::new(Holder { opts, built: std::sync::OnceLock::new() });
+        provider::register(Arc::downgrade(&holder) as std::sync::Weak<dyn provider::Rebuild>);
+        // A swap onto the provider the configuration was built for is a no-op.
+        assert!(provider::Rebuild::prepare(Arc::clone(&holder), TlsCryptoProvider::Ring).expect("prepare").is_none());
+        let was = provider::active();
+        provider::set_active(TlsCryptoProvider::Ring);
+        let built = provider::swap(TlsCryptoProvider::RingAlcyon).expect("swap");
+        assert!(built >= 1, "the swap built the configuration");
+        let rebuilt = holder.built.get().expect("the rebuilt config");
+        assert_eq!(rebuilt.provider().kx_groups.len(), 1, "the rebuilt config keeps its groups");
+        assert_eq!(rebuilt.provider().kx_groups[0].name(), rustls24::crypto::kx::NamedGroup(24), "secp384r1");
+        provider::set_active(was);
+    }
+
+    #[test]
+    fn filtered_provider_refuses_a_name_it_cannot_resolve_and_a_group_the_provider_lacks() {
+        let provider = provider::of(TlsCryptoProvider::Ring, true, true);
+        // A name the table cannot resolve (defensive: `parse_curves_list` refuses these earlier).
+        let err = filtered_provider(std::sync::Arc::clone(&provider), &["not-a-curve"]).unwrap_err();
+        assert_eq!(err, "unable to set SSL curves list to 'not-a-curve'");
+        // A group the provider does not offer (secp521r1 is OpenSSL-only).
+        let err = filtered_provider(provider, &["secp521r1"]).unwrap_err();
+        assert_eq!(err, "unable to set SSL curves list to 'secp521r1'");
     }
 
     #[test]

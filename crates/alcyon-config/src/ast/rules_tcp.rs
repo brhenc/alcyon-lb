@@ -44,6 +44,9 @@ pub enum TcpReqConnAction {
     SetVar { var_name: String, expr: String },
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as
+    /// [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
 }
 
 /// Rule pairing a TCP-request connection action with an optional condition.
@@ -109,12 +112,18 @@ pub enum TcpReqContentAction {
     /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
     TrackSc { slot: u8, expr: String, table: Option<String> },
     SetVar { var_name: String, expr: String },
+    /// `do-ocsp-request status-var <var> [reason-var <var>]` (C0385).
+    DoOcspRequest(crate::ast::DoOcspRequest),
     /// `do-resolve(<var>,<resolvers>[,ipv4|ipv6]) <expr>` (T489).
     DoResolve(crate::ast::DoResolve),
     SetVarFmt { var_name: String, fmt: String },
     UnsetVar { var_name: String },
     /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`crate::ast::rules_http::HttpReqAction::SetVarsFromMap`].
     SetVarsFromMap { scope: String, file: String, type_: String },
+    /// `set-bandwidth-limit <name> [limit <size>] [period <time>]`: throttle this stream
+    /// through the `filter bwlim-*` named `name`; each of `limit` and `period` omitted
+    /// takes the filter's `default-limit` / `default-period` (period in ms).
+    SetBandwidthLimit { name: String, limit: Option<u32>, period_ms: Option<u32> },
     SetSrc { expr: String },
     SetDst { expr: String },
     SetSrcPort { expr: String },
@@ -153,8 +162,29 @@ pub enum TcpReqContentAction {
     /// `set-log-level <level>|silent`: the stream's log level from the next line on, as
     /// `s->logs.level`: -1 for `silent`, the level's syslog number plus one for a name.
     SetLogLevel(i8),
+    /// `set-nice <n>`: the stream's task nice, clamped to -1024..=1024 at load, as
+    /// `s->task->nice`.
+    SetNice(i16),
+    /// `set-priority-class <expr>`: the stream's queue class, clamped to +-2047, as
+    /// [`HttpReqAction::SetPriorityClass`].
+    SetPriorityClass {
+        expr: String,
+    },
+    /// `set-priority-offset <expr>`: the stream's queue offset, clamped to +-524287, as
+    /// [`HttpReqAction::SetPriorityOffset`].
+    SetPriorityOffset {
+        expr: String,
+    },
+    /// Replaces the stream's retry budget, as [`HttpReqAction::SetRetries`].
+    SetRetries {
+        value: RetriesValue,
+    },
     UseService { service: String },
     Lua { name: String },
+    /// `send-spoe-group <engine> <group>`: as
+    /// [`crate::ast::rules_http::HttpReqAction::SendSpoeGroup`], run on the
+    /// request content.
+    SendSpoeGroup { engine: String, group: String },
 }
 
 /// What a `tcp-response content` rule can do in Alcyon: the parser refuses every other
@@ -188,6 +218,9 @@ pub enum TcpResAction {
     SetMark { expr: String },
     /// Send the stream's line for the `tcp-res-cont` step.
     DoLog,
+    /// `set-nice <n>`: the stream's task nice, clamped to -1024..=1024 at load, as
+    /// `s->task->nice`.
+    SetNice(i16),
     ScIncGpc0 { sc: u8 },
     ScIncGpc1 { sc: u8 },
     ScSetGpt0 { sc: u8, expr: String },

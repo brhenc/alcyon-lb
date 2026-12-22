@@ -65,23 +65,6 @@ const OMITTED: &[&str] = &[
     "haproxy_backend_agg_server_check_status",
     "haproxy_backend_agg_server_status",
     "haproxy_server_check_status",
-    // Alcyon has no resolvers
-    "haproxy_resolver_any_err",
-    "haproxy_resolver_cname",
-    "haproxy_resolver_cname_error",
-    "haproxy_resolver_invalid",
-    "haproxy_resolver_nx",
-    "haproxy_resolver_other",
-    "haproxy_resolver_outdated",
-    "haproxy_resolver_refused",
-    "haproxy_resolver_send_error",
-    "haproxy_resolver_sent",
-    "haproxy_resolver_tcp_fallback",
-    "haproxy_resolver_timeout",
-    "haproxy_resolver_too_big",
-    "haproxy_resolver_truncated",
-    "haproxy_resolver_update",
-    "haproxy_resolver_valid",
 ];
 
 struct Run {
@@ -254,7 +237,9 @@ fn the_query_string_picks_the_scope_and_a_bad_one_is_a_400() {
     assert_eq!(only(&mut run, "scope=server"), BTreeSet::from(["server".to_string()]));
     assert_eq!(only(&mut run, "scope=frontend&scope=backend"), BTreeSet::from(["frontend".to_string(), "backend".to_string()]));
     let all = only(&mut run, "no-maint&extra-counters");
-    assert_eq!(all, BTreeSet::from(["process", "frontend", "backend", "server"].map(String::from)));
+    // No `resolvers` section: the implicit `default` one (C0241) is a scope of its own, as
+    // HAProxy 3.5-dev10 with USE_PROMEX scrapes it (16 families, `resolver="default"`).
+    assert_eq!(all, BTreeSet::from(["process", "frontend", "backend", "server", "resolver"].map(String::from)));
     // `scope=` is a valid, empty scrape.
     let empty = run.get("/metrics?scope=");
     assert!(empty.starts_with("HTTP/1.1 200 OK\r\n") && body_of(&empty).is_empty(), "{empty}");

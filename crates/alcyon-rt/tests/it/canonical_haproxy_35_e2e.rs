@@ -91,8 +91,11 @@ impl MockServer {
                         }
                     }
 
-                    // Ignore health check probes (TCP connects that disconnect without data)
-                    if req_buf.is_empty() {
+                    // Ignore health check probes: TCP connects that disconnect without data,
+                    // or, on a `send-proxy-v2` server, only the PROXY v2 LOCAL header that
+                    // HAProxy's checks send (`srv->check.send_proxy |= srv->pp_opts`). The
+                    // first server's first check runs at once (`start_checks`: srvpos 0).
+                    if req_buf.is_empty() || is_proxy_v2_local_only(&req_buf) {
                         continue;
                     }
 
@@ -130,6 +133,15 @@ impl MockServer {
             let _ = handle.join();
         }
     }
+}
+
+/// A buffer that is exactly one PROXY v2 header with the LOCAL command (a health check).
+fn is_proxy_v2_local_only(buf: &[u8]) -> bool {
+    const SIG: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
+    buf.len() >= 16
+        && buf.starts_with(SIG)
+        && buf[12] == 0x20
+        && buf.len() == 16 + usize::from(u16::from_be_bytes([buf[14], buf[15]]))
 }
 
 /// Harness encapsulating the canonical configuration with ephemeral localhost endpoints.

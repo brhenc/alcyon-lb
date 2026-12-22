@@ -27,6 +27,7 @@ pub mod version {
 }
 
 pub mod applet;
+pub mod http_hardening;
 pub mod cli_unknown;
 pub mod buf;
 pub mod buf_wait;
@@ -44,6 +45,7 @@ pub mod globalconn;
 pub mod ratelimit;
 pub mod dgram;
 pub mod engine;
+pub mod errors;
 pub mod fdtab;
 pub(crate) mod hdrs_bin;
 pub mod lb;
@@ -64,6 +66,7 @@ pub mod tune;
 pub mod server_state;
 pub mod txn;
 pub mod probe;
+pub mod spoe;
 pub mod txnlog;
 pub mod stream;
 pub mod websocket;

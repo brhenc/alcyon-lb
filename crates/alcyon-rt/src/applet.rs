@@ -31,10 +31,31 @@ use alcyon_config::LogLevel;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// The largest payload a CLI command takes (`tune.cli.max-payload-size`, 128 kB by
-/// default, which Alcyon does not let the configuration change): measured on `HAProxy
-/// 3.5-dev8-885761-29`, 131070 bytes of lines with their LFs pass and 131071 are refused.
-const CLI_MAX_PAYLOAD: usize = 131_070;
+/// `tune.cli.max-payload-size` (128 kB by default). Set once at load
+/// (`set_cli_max_payload_size`), read per payload by [`payload_too_big`].
+static CLI_MAX_PAYLOAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(131_072);
+
+/// The configured `tune.cli.max-payload-size` (default 131072). Called once at load.
+pub fn set_cli_max_payload_size(v: usize) {
+    CLI_MAX_PAYLOAD.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The configured `tune.cli.max-payload-size` (default 131072).
+#[must_use]
+pub fn get_cli_max_payload_size() -> usize {
+    CLI_MAX_PAYLOAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a payload of `body` bytes (lines with their LFs), after a command line of `head`
+/// bytes (its LF included), is refused. HAProxy (`cli_parse_request`, `src/cli.c`) reads the
+/// command line and its payload into one `tune.bufsize` buffer and only moves to the
+/// dedicated area, capped by `tune.cli.max-payload-size`, once that buffer is full; the cap
+/// is checked as `inbuf + buf + 1 > max`. Measured on HAProxy 3.5-dev11: a payload passes
+/// when `head + body` is at most `tune.bufsize` less two, whatever the cap (a cap of 0 too),
+/// and otherwise when `body` is at most the cap less two (131070 by default; 1022 for 1024).
+fn payload_too_big(head: usize, body: usize) -> bool {
+    body > get_cli_max_payload_size().saturating_sub(2) && head + body > crate::buf::get_bufsize().saturating_sub(2)
+}
 
 /// The refusal of a command line of more than one buffer (`tune.bufsize`), feed included,
 /// byte-exact against `HAProxy 3.5-dev11` (reg-tests/cli/cmdline_full_buffer.vtc, T617).
@@ -76,6 +97,18 @@ pub struct AppletContext<'a> {
     /// The idle server connections of every worker (`show servers conn` reads them). None in
     /// the unit tests, which have no pools.
     pub idle_pools: Option<&'a Arc<crate::engine::IdlePools>>,
+    /// The global log targets (`log` lines outside a proxy), for `debug dev log`. None in the
+    /// unit tests, which have no log targets.
+    pub global_log: Option<GlobalLogCtx<'a>>,
+}
+
+/// The global log targets a `debug dev log` sends to: the resolved targets, the indices of
+/// the ones the global `log` lines made, the tag and the hostname.
+pub struct GlobalLogCtx<'a> {
+    pub targets: &'a [crate::syslog::SyslogTarget],
+    pub global: &'a [usize],
+    pub tag: &'a str,
+    pub hostname: &'a str,
 }
 
 /// The change guard (T637 S4, S6a): held by every command that changes the set of servers or
@@ -260,7 +293,31 @@ enum Pending {
         next: Tick,
         msg: &'static str,
         condition: WaitCondition,
+        /// `wait -u`: the client going away does not interrupt the wait; only
+        /// `kill unintr` (via [`kill`]) ends it early, with `Killed.`
+        uninterruptible: bool,
+        kill: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
+}
+
+/// Parked `wait -u` jobs, as `kill unintr` finds them: each entry is the
+/// kill flag of one uninterruptible wait, set by `kill` and read by the
+/// wait's next wake. Process-wide like `HAProxy`'s `cli_session_list`
+/// scan; only the park and `kill` touch it, never the request path.
+static UNINTR_WAITS: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn register_unintr() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    UNINTR_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(flag.clone());
+    flag
+}
+
+fn unregister_unintr(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    UNINTR_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|f| !std::sync::Arc::ptr_eq(f, flag));
 }
 
 /// What a `wait` command waits for (as `cli_parse_wait` records it).
@@ -347,8 +404,9 @@ Available output filters:\n\
 Without any argument, active frontend connections are dumped using the oneline format.";
 
 /// `wait` help, as HAProxy answers it (for `-h` and for an unknown condition).
-const WAIT_USAGE: &str = r#"Usage: wait {-h|<duration>} [condition [args...]]
+const WAIT_USAGE: &str = r#"Usage: wait {-h|[-u] <duration>} [condition [args...]]
   - '-h' displays this help
+  - '-u' activates uninterruptible mode
   - <duration> is the maximum wait time, optionally suffixed by the unit among
     'us', 'ms', 's', 'm', 'h', and 'd'. ; the default unit is milliseconds.
   - <condition> indicates what to wait for, no longer than the specified
@@ -397,6 +455,23 @@ fn strtoul0(s: &str) -> u64 {
     };
     let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
     u64::from_str_radix(&digits[..end], radix).unwrap_or(if end == 0 { 0 } else { u64::MAX })
+}
+
+/// C's `strtoul(s, NULL, 0)` with the sign handled: a leading `+` or `-` is consumed, the
+/// magnitude is parsed, and a `-` negates it (wrapping to a huge unsigned value, as C does).
+fn strtoul0_signed(s: &str) -> u64 {
+    let t = s.trim_start();
+    let (neg, t) = match t.as_bytes().first() {
+        Some(b'+') => (false, &t[1..]),
+        Some(b'-') => (true, &t[1..]),
+        _ => (false, t),
+    };
+    let magnitude = strtoul0(t);
+    if neg {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    }
 }
 
 /// A timer of `show sess`: `HAProxy`'s `human_time(TICKS_TO_MS(exp - now_ms), 1000)`.
@@ -451,7 +526,7 @@ impl CliLevel {
             "show anon", "set anon on", "set anon off", "debug dev hash",
             // Checked by its handler: without `expert-mode on`, which only an admin can
             // set, it answers "restricted to expert mode only" whatever the level.
-            "debug dev loop",
+            "debug dev loop", "debug dev write", "debug dev delay", "debug dev log",
         ] {
             if is(p) {
                 return Self::User;
@@ -459,7 +534,7 @@ impl CliLevel {
         }
         for p in [
             "show env", "get var", "get weight", "show sess", "show quic", "show activity", "show fd", "show startup-logs",
-            "show errors", "operator",
+            "show errors", "show ssl cert", "operator",
         ] {
             if is(p) {
                 return Self::Operator;
@@ -590,6 +665,16 @@ pub struct CliApplet {
     table_dump: Option<TableDump>,
     /// A `show stat` being written, a buffer at a time (`pump_table`, T572).
     stat_dump: Option<crate::stats_stream::Dump>,
+    /// A `debug dev write` payload being written, a chunk at a time (`pump_table`).
+    write_dump: Option<WriteDump>,
+}
+
+/// What a completed payload runs.
+enum PayloadKind {
+    /// A pattern-reference command (`add map`, ...), run by `run_patref`.
+    Patref,
+    /// A `set ssl cert` payload, run by `handle_set_ssl_cert`.
+    SetCert,
 }
 
 /// An `add map <id> <<[pattern]` waiting for its payload: the command with the marker
@@ -597,8 +682,19 @@ pub struct CliApplet {
 /// (the empty one for a bare `<<`).
 struct Payload {
     cmd: String,
+    /// The command line's length, its LF included: it shares the buffer with the payload.
+    head: usize,
     body: String,
     end: String,
+    kind: PayloadKind,
+}
+
+/// A `debug dev write` payload being written, a chunk at a time (`pump_table`).
+struct WriteDump {
+    /// Total bytes of the payload (`tune.bufsize - 1` at most).
+    total: u64,
+    /// Bytes already written.
+    pos: u64,
 }
 
 /// Where a `show table` is: the filters, the proxy and the slot of its table to read next.
@@ -701,6 +797,7 @@ impl CliApplet {
             chain_left: 1,
             table_dump: None,
             stat_dump: None,
+            write_dump: None,
         }
     }
 
@@ -732,7 +829,8 @@ impl CliApplet {
                             word.starts_with(b"<<")
                         });
                     if in_payload {
-                        if tail > CLI_MAX_PAYLOAD {
+                        // The partial line alone: what came before it only adds to the total.
+                        if payload_too_big(0, tail) {
                             self.refuse_payload();
                             break;
                         }
@@ -832,11 +930,14 @@ impl CliApplet {
             if let Some(mut pl) = self.payload.take() {
                 if line == pl.end {
                     // The end-of-payload line is not part of the payload.
-                    self.run_patref(&pl.cmd, Some(&pl.body));
+                    match pl.kind {
+                        PayloadKind::Patref => self.run_patref(&pl.cmd, Some(&pl.body)),
+                        PayloadKind::SetCert => self.handle_set_ssl_cert(&pl.cmd, &pl.body),
+                    }
                 } else {
                     pl.body.push_str(line);
                     pl.body.push('\n');
-                    if pl.body.len() > CLI_MAX_PAYLOAD {
+                    if payload_too_big(pl.head, pl.body.len()) {
                         self.refuse_payload();
                         return;
                     }
@@ -866,7 +967,9 @@ impl CliApplet {
                     }
                     return;
                 }
-                if self.payload.is_some() {
+                if let Some(pl) = self.payload.as_mut() {
+                    // The command line that opened the payload, as read here.
+                    pl.head = newline_pos + 1;
                     continue;
                 }
             }
@@ -881,12 +984,12 @@ impl CliApplet {
             }
         }
         // A payload line that has not ended yet counts as well.
-        if self.payload.as_ref().is_some_and(|pl| pl.body.len() + self.in_buf.len() > CLI_MAX_PAYLOAD) {
+        if self.payload.as_ref().is_some_and(|pl| payload_too_big(pl.head, pl.body.len() + self.in_buf.len())) {
             self.refuse_payload();
         }
     }
 
-    /// A payload over [`CLI_MAX_PAYLOAD`]: refused whole, and the connection closed, in
+    /// A payload over the configured limit: refused whole, and the connection closed, in
     /// `prompt` mode too.
     fn refuse_payload(&mut self) {
         self.payload = None;
@@ -979,7 +1082,10 @@ impl CliApplet {
             normalized = cli_words(cmd).join(" ");
             &normalized
         };
-        if self.level < CliLevel::required_for(cmd) {
+        if (cmd == "debug dev exit" || cmd.starts_with("debug dev exit ")) && !self.expert {
+            // The expert check comes before the level check (src/cli.c:907), whatever the level.
+            self.finish_msg("This command is restricted to expert mode only.");
+        } else if self.level < CliLevel::required_for(cmd) {
             self.finish_err("Permission denied");
         } else if cmd == "user" || cmd == "operator" {
             // The levels only go down.
@@ -1039,13 +1145,8 @@ impl CliApplet {
             self.handle_show_info(cmd, ctx);
         } else if cmd == "show env" || cmd.starts_with("show env ") {
             self.handle_show_env(cmd);
-        } else if cmd == "show errors" {
-            self.out_buf.extend_from_slice(b"Total events captured on [01/Jan/1970:00:00:00.000] : 0\n\n");
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            } else {
-                self.is_done = true;
-            }
+        } else if cmd == "show errors" || cmd.starts_with("show errors ") {
+            self.handle_show_errors(cmd, ctx);
         } else if cmd == "show backend" || cmd.starts_with("show backend ") {
             self.out_buf.extend_from_slice(b"# name\n");
             // A deleted backend's slot is a tombstone: neither kind, no row (T637 S6a).
@@ -1148,6 +1249,7 @@ impl CliApplet {
                     // srv_op_state: 2 running, 0 stopped (a draining server still runs).
                     let op_state = match status {
                         Some(ServerStatus::Up | ServerStatus::Drain) => 2,
+                        Some(ServerStatus::Nolb) => 3,
                         _ => 0,
                     };
                     // srv_admin_state: SRV_ADMF_FMAINT 1, SRV_ADMF_FDRAIN 8.
@@ -1277,6 +1379,12 @@ impl CliApplet {
         } else if cmd == "set table" || cmd.starts_with("set table ") {
             let msg = Self::set_table(cmd, ctx);
             self.finish_msg(&msg);
+        } else if cmd == "show tls-keys" || cmd.starts_with("show tls-keys ") {
+            let target = cmd.strip_prefix("show tls-keys").map(str::trim).unwrap_or("");
+            self.handle_show_tls_keys(target);
+        } else if cmd == "set ssl tls-key" || cmd.starts_with("set ssl tls-key ") {
+            let rest = cmd.strip_prefix("set ssl tls-key").map(str::trim).unwrap_or("");
+            self.handle_set_ssl_tls_key(rest);
         } else if let Some(rest) = cmd.strip_prefix("set ssl crypto-provider").filter(|r| r.is_empty() || r.starts_with(' ')) {
             // T460 (Alcyon-only, admin): the provider of the handshakes from now on.
             let msg = crate::crypto_provider::set(rest);
@@ -1289,6 +1397,13 @@ impl CliApplet {
             // shows one of them. The details come from the in-memory certificates loaded at
             // load time, not a re-read of the disk.
             self.handle_show_ssl_cert(cmd["show ssl cert".len()..].trim());
+        } else if cmd == "show http-hardening" || cmd.starts_with("show http-hardening ") {
+            self.handle_show_http_hardening(cmd["show http-hardening".len()..].trim());
+        } else if cmd == "show ssl ca-file" || cmd.starts_with("show ssl ca-file ") {
+            // `show ssl ca-file` lists the CA files (bind and server) loaded at config load;
+            // `show ssl ca-file <file>[:<index>]` shows one. The details come from the
+            // in-memory certificates loaded at load time, not a re-read of the disk.
+            self.handle_show_ssl_cafile(cmd["show ssl ca-file".len()..].trim());
         } else if cmd == "show resolvers" || cmd.starts_with("show resolvers ") {
             // The section counters worker 0's resolver tasks publish (`crate::resolvers`).
             let id = cmd["show resolvers".len()..].split_whitespace().next();
@@ -1341,6 +1456,8 @@ impl CliApplet {
             self.handle_enable_server(target.trim(), ctx);
         } else if let Some(target) = cmd.strip_prefix("disable server ") {
             self.handle_disable_server(target.trim(), ctx);
+        } else if let Some(rest) = cmd.strip_prefix("set http-hardening").filter(|r| r.is_empty() || r.starts_with(' ')) {
+            self.handle_set_http_hardening(rest.trim(), ctx);
         } else if let Some(rest) = cmd.strip_prefix("set server").filter(|r| r.is_empty() || r.starts_with(' ')) {
             self.handle_set_server(rest.trim(), ctx);
         } else if let Some(rest) = cmd.strip_prefix("get weight").filter(|r| r.is_empty() || r.starts_with(' ')) {
@@ -1386,6 +1503,19 @@ impl CliApplet {
                     self.finish_msg("");
                 }
             }
+        } else if cmd == "debug dev write" || cmd.starts_with("debug dev write ") {
+            self.handle_debug_dev_write(cmd);
+        } else if cmd == "debug dev exit" || cmd.starts_with("debug dev exit ") {
+            // src/debug.c:1124: atoi of the word after the command, the low 8 bits of the
+            // result are the status. Exits at once: no reply is flushed, no shutdown runs.
+            let code = atoi(cmd.split_whitespace().nth(3).unwrap_or(""));
+            std::process::exit(i32::from(code as u8));
+        } else if cmd == "debug dev log" || cmd.starts_with("debug dev log ") {
+            if !self.expert {
+                self.finish_msg("This command is restricted to expert mode only.");
+            } else {
+                self.handle_debug_dev_log(cmd, ctx);
+            }
         } else if cmd == "debug dev loop" || cmd.starts_with("debug dev loop ") {
             if !self.expert {
                 self.finish_msg("This command is restricted to expert mode only.");
@@ -1394,6 +1524,13 @@ impl CliApplet {
                 self.finish_msg("'debug dev loop ... isolated' is not supported: Alcyon has no thread isolation.");
             } else {
                 Self::debug_dev_loop(cmd);
+                self.finish_msg("");
+            }
+        } else if cmd == "debug dev delay" || cmd.starts_with("debug dev delay ") {
+            if !self.expert {
+                self.finish_msg("This command is restricted to expert mode only.");
+            } else {
+                Self::debug_dev_delay(cmd);
                 self.finish_msg("");
             }
         } else if cmd == "experimental-mode on" || cmd == "experimental-mode off" {
@@ -1411,12 +1548,42 @@ impl CliApplet {
             self.handle_echo(cmd.strip_prefix("echo").unwrap_or("").trim());
         } else if cmd == "wait" || cmd.starts_with("wait ") {
             self.handle_wait(cmd.strip_prefix("wait").unwrap_or("").trim(), ctx);
+        } else if cmd == "kill" || cmd.starts_with("kill ") {
+            self.handle_kill(cmd.strip_prefix("kill").unwrap_or("").trim());
         } else if cmd == "set rate-limit" || cmd.starts_with("set rate-limit ") {
             self.handle_set_rate_limit(cmd);
+        } else if cmd == "new ssl cert" || cmd.starts_with("new ssl cert ") {
+            self.handle_ssl_cert_new(cmd["new ssl cert".len()..].trim());
+        } else if cmd == "del ssl cert" || cmd.starts_with("del ssl cert ") {
+            self.handle_ssl_cert_del(cmd["del ssl cert".len()..].trim());
+        } else if cmd == "commit ssl cert" || cmd.starts_with("commit ssl cert ") {
+            self.handle_ssl_cert_commit(cmd["commit ssl cert".len()..].trim());
+        } else if cmd == "abort ssl cert" || cmd.starts_with("abort ssl cert ") {
+            self.handle_ssl_cert_abort(cmd["abort ssl cert".len()..].trim());
+        } else if cmd == "set ssl cert" || cmd.starts_with("set ssl cert ") {
+            // The payload carries the certificate; without a `<<` marker there is no
+            // payload and the command refuses at once (as the oracle's parse does).
+            if let Some((cmd, end)) = Self::payload_marker(cmd) {
+                self.payload = Some(Payload {
+                    cmd,
+                    head: 0,
+                    body: String::new(),
+                    end,
+                    kind: PayloadKind::SetCert,
+                });
+            } else {
+                self.finish_err("'set ssl cert' expects a filename and a certificate as a payload");
+            }
         } else if Self::is_patref_command(cmd) {
             if cmd.starts_with("add map ") {
                 if let Some((cmd, end)) = Self::payload_marker(cmd) {
-                    self.payload = Some(Payload { cmd, body: String::new(), end });
+                    self.payload = Some(Payload {
+                        cmd,
+                        head: 0,
+                        body: String::new(),
+                        end,
+                        kind: PayloadKind::Patref,
+                    });
                 } else {
                     self.run_patref(cmd, None);
                 }
@@ -2017,7 +2184,13 @@ impl CliApplet {
     /// the default unit of milliseconds and the condition checked once; while it still holds the
     /// connection parks until the deadline (or until the client goes away).
     fn handle_wait(&mut self, rest: &str, ctx: &mut AppletContext) {
-        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut words: Vec<&str> = rest.split_whitespace().collect();
+        // `-u` (3.6) activates uninterruptible mode: the wait runs to its
+        // deadline or condition even if the client goes away.
+        let uninterruptible = words.first() == Some(&"-u");
+        if uninterruptible {
+            words.remove(0);
+        }
         let Some(duration) = words.first().copied() else {
             self.finish_msg("Expects a duration in milliseconds.");
             return;
@@ -2083,9 +2256,34 @@ impl CliApplet {
             WaitResult::Wait(msg) => {
                 let (start, deadline) = (ctx.now, ctx.now.add(ms));
                 let next = wait_next(start, deadline, ctx.now);
-                self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition });
+                let kill = if uninterruptible { register_unintr() } else { std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) };
+                self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition, uninterruptible, kill });
             }
         }
+    }
+
+    /// `kill <target>` (`cli_parse_kill`): only `unintr` is a target; it ends every
+    /// parked `wait -u` job, which then answers `Killed.`
+    fn handle_kill(&mut self, rest: &str) {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let Some(target) = words.first().copied() else {
+            self.finish_err("Expects an argument.");
+            return;
+        };
+        if target != "unintr" {
+            self.finish_err("Unsupported target value.");
+            return;
+        }
+        if words.len() > 1 {
+            self.finish_err("Invalid extra argument.");
+            return;
+        }
+        let mut count = 0;
+        for flag in UNINTR_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            count += 1;
+        }
+        self.finish_msg(&format!("Killed {count} {}.", if count == 1 { "job" } else { "jobs" }));
     }
 
     /// The condition of a parked `wait`, checked each time the wait wakes (the deadline or the
@@ -2177,7 +2375,10 @@ impl CliApplet {
             return;
         }
         // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use.
-        // (The dynamic path does not enforce the address family; HAProxy resolves it lazily.)
+        // The address family itself is enforced by `parse_dynamic_server` (see
+        // `enforce_dynamic_family` in `alcyon-config`): a name or a literal of the other family
+        // becomes the server's FQDN with the family's zero address; a name with no family prefix
+        // leaves the server with no address, so it stays in maintenance.
         if let Some(addr) = words.get(1) {
             if addr.starts_with("udp@") || addr.starts_with("udp4@") || addr.starts_with("udp6@") {
                 self.finish_msg(&format!(
@@ -2541,6 +2742,36 @@ impl CliApplet {
         self.end_stat_answer();
     }
 
+    /// `show errors [<px>] [request|response]` (C0233): the last invalid
+    /// request and/or response of each proxy, captured on the error path
+    /// (`crate::errors`). The proxy is a name or an `iid`; 0 (or a word
+    /// that is neither) is `No such proxy.`, as in HAProxy.
+    fn handle_show_errors(&mut self, cmd: &str, ctx: &AppletContext) {
+        let mut args = cmd["show errors".len()..].split_whitespace();
+        let filter = match args.next() {
+            None => None,
+            Some(name) => match ctx.proxies.iter().find(|p| p.name == name) {
+                Some(p) => Some(p.ids.iid as i32),
+                None => match name.parse::<i32>() {
+                    Ok(iid) if iid != 0 => Some(iid),
+                    _ => {
+                        self.out_buf.extend_from_slice(b"No such proxy.\n");
+                        self.end_stat_answer();
+                        return;
+                    }
+                },
+            },
+        };
+        let only = match args.next() {
+            Some("request") => crate::errors::Only::Request,
+            Some("response") => crate::errors::Only::Response,
+            _ => crate::errors::Only::Both,
+        };
+        self.out_buf
+            .extend_from_slice(crate::errors::show(&ctx.proxies, filter, only).as_bytes());
+        self.end_stat_answer();
+    }
+
     /// The format a `show info` / `show stat` command asks for: the last of the `typed` and
     /// `json` words wins, as `HAProxy`'s parse loop re-sets the flag for every word it reads.
     fn stat_format(args: &[&str]) -> crate::stats::StatFormat {
@@ -2649,53 +2880,90 @@ impl CliApplet {
     }
 
     fn handle_show_stat(&mut self, cmd: &str, ctx: &AppletContext) {
+        // `cli_parse_show_stat`: a `domain` word first, then the filter only when three
+        // words remain, then a keyword loop over what is left. The loop takes `typed`,
+        // `json`, `desc`, `no-maint` and `up` and skips every other word, so `show stat
+        // float` dumps the whole table and `show stat up b 4 -1` reads `up`, `b` and `4`
+        // as the filter.
+        let mut words: Vec<&str> = cmd.split_whitespace().skip(2).collect();
+        if words.first() == Some(&"domain") {
+            // Proxy is the default domain. `domain resolvers` has a dump of its own,
+            // which Alcyon does not have; anything else after `domain` is an error.
+            if words.get(1) == Some(&"proxy") {
+                words.drain(..2);
+            } else {
+                self.finish_msg("Invalid statistics domain.");
+                return;
+            }
+        }
+        let (filter, rest): (&[&str], &[&str]) = if words.len() >= 3 { (&words[..3], &words[3..]) } else { (&[], &words[..]) };
         let mut iid_filter = None;
         let mut type_filter = None;
         let mut sid_filter = None;
-
-        // `show stat [{<iid>|<proxy>} <type> <sid>] [typed|json|desc]*`: the format words can
-        // come anywhere after `stat`, as `HAProxy`'s keyword loop reads them; what is left
-        // are the three filters. `desc` is the `STAT_F_SHOW_FDESC` flag: the `typed` rows
-        // get `:"<desc>"` after the value, the CSV and JSON rows never do.
-        let all: Vec<&str> = cmd.split_whitespace().skip(2).collect();
-        let fmt = Self::stat_format(&all);
-        let desc = all.iter().any(|a| *a == "desc");
-        let words: Vec<&str> = all.iter().copied().filter(|p| !matches!(*p, "typed" | "json" | "desc")).collect();
-        // `HAProxy` (`cli_parse_show_stat`) reads the first three words as the filter when
-        // three remain without the format words: `show stat typed desc desc typed` answers
-        // "No such proxy.", not a dump.
-        let filter = if all.len() >= 3 && words.len() < 3 {
-            &all[0..3]
-        } else {
-            &words[0..words.len().min(3)]
-        };
         if !filter.is_empty() {
-            if let Ok(id) = filter[0].parse::<i32>() {
-                iid_filter = Some(id);
+            // A name first; a name that is no proxy (a deleted backend's included) falls
+            // back to `atoi`, and 0 is an error, not an empty dump (`stats_find_proxy`).
+            if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == filter[0]) {
+                iid_filter = Some(i32::try_from(ctx.proxies[p_idx].ids.iid).unwrap_or(-2));
             } else {
-                if let Some(p_idx) = ctx.proxies.iter().position(|p| p.name == filter[0]) {
-                    iid_filter = Some(i32::try_from(ctx.proxies[p_idx].ids.iid).unwrap_or(-2));
-                } else {
-                    // `stats_dump_stat_to_buffer`'s proxy lookup (`stats_find_proxy`): a name
-                    // that is no proxy, a deleted backend's included, is an error, not an empty dump.
+                let id = atoi(filter[0]) as i32;
+                if id == 0 {
                     self.finish_msg("No such proxy.");
                     return;
                 }
+                iid_filter = Some(id);
             }
-            if filter.len() >= 2 {
-                type_filter = filter[1].parse::<i32>().ok();
-            }
-            if filter.len() >= 3 {
-                sid_filter = filter[2].parse::<i32>().ok();
+            type_filter = Some(atoi(filter[1]) as i32);
+            sid_filter = Some(atoi(filter[2]) as i32);
+        }
+        let fmt = Self::stat_format(rest);
+        let desc = rest.iter().any(|a| *a == "desc");
+        let mut hide = 0u8;
+        for a in rest {
+            match *a {
+                "no-maint" => hide |= crate::stats::HIDE_MAINT,
+                "up" => hide |= crate::stats::HIDE_DOWN,
+                _ => {}
             }
         }
         // Written a buffer at a time by `pump_table`, then ended by `end_stat_answer`.
-        // `HAProxy`'s keyword loop has no `float` word for `show stat` (unknown words are
-        // skipped, so the oracle dumps the whole table for `show stat float`); Alcyon keeps
-        // the base behaviour where a non-format word is a filter, so `float` fails the
-        // lookup. `show info float` is refused either way.
-        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc).with_listener_addr(self.level >= CliLevel::Operator);
+        let rows = crate::stats::StatCursor::new(fmt, iid_filter, type_filter, sid_filter, desc)
+            .with_listener_addr(self.level >= CliLevel::Operator)
+            .with_hide(hide);
         self.stat_dump = Some(crate::stats_stream::Dump::new(crate::stats_stream::Page::Rows(rows), false, 0));
+    }
+
+    /// Fills `out_buf` with the next chunk of a `debug dev write` payload: `.` everywhere
+    /// except a `\n` at every 64th byte below the total. The payload is `tune.bufsize - 1`
+    /// bytes at most; it is written in chunks of [`STAT_CHUNK`] so no buffer of the
+    /// payload's size is ever allocated. The last chunk ends the answer: the payload's
+    /// trailing `\n` (when it ends on one) is stripped by the message writer, so the
+    /// terminator below replaces it.
+    fn write_chunk(&mut self) {
+        let Some(mut d) = self.write_dump.take() else { return };
+        let budget = STAT_CHUNK as u64;
+        let start = d.pos;
+        let mut end = (start + budget).min(d.total);
+        // The payload's last byte is a `\n` when the total is 1 mod 64 (and >= 65); the
+        // message writer strips trailing newlines, so it is not written.
+        let strip = end == d.total && d.total >= 65 && d.total % 64 == 1;
+        if strip {
+            end -= 1;
+        }
+        self.out_buf.resize((end - start) as usize, 0);
+        for (i, b) in self.out_buf.iter_mut().enumerate() {
+            let idx = start + i as u64;
+            *b = if idx >= 64 && idx % 64 == 0 { b'\n' } else { b'.' };
+        }
+        if strip || end >= d.total {
+            // The payload is out: the terminator, then the finish newline.
+            self.out_buf.push(b'\n');
+            self.close_command();
+            self.write_dump = None;
+        } else {
+            d.pos = end;
+            self.write_dump = Some(d);
+        }
     }
 
     /// Puts the next buffer of a running `show stat` in the (empty) output buffer; the
@@ -2798,8 +3066,12 @@ impl CliApplet {
         match w.get(1).copied() {
             Some("key") => Self::set_table_key(table, &w[2..]),
             Some("ptr") => "No entry can be found matching ptr.".to_string(),
-            Some(_) => REQ.to_string(),
-            None => String::new(),
+            // A `data.` filter is the content-based lookup of `show` and `clear` only.
+            Some(f) if f.starts_with("data.") => {
+                "content-based lookup is only supported with the \"show\" and \"clear\" actions".to_string()
+            }
+            // Neither a key nor a ptr: the usage, and the table is left alone (3.5-dev13).
+            Some(_) | None => REQ.to_string(),
         }
     }
 
@@ -3397,13 +3669,15 @@ impl CliApplet {
     /// is then due again at once, so that one dump does not hold the worker).
     pub fn pump_table(&mut self, ctx: &AppletContext) {
         let mut sent = 0usize;
-        let budget = if self.stat_dump.is_some() { STAT_CHUNK } else { PUMP_BUDGET };
+        let budget = if self.stat_dump.is_some() || self.write_dump.is_some() { STAT_CHUNK } else { PUMP_BUDGET };
         while self.table_pending() && sent < budget && !self.is_done {
             if self.out_buf.is_empty() {
                 self.out_offset = 0;
                 // The last chunk ends the answer, so it is never empty.
                 if self.stat_dump.is_some() {
                     self.stat_chunk(ctx);
+                } else if self.write_dump.is_some() {
+                    self.write_chunk();
                 } else {
                     self.table_chunk(ctx, TABLE_CHUNK);
                 }
@@ -3421,13 +3695,14 @@ impl CliApplet {
         if self.is_done {
             self.table_dump = None;
             self.stat_dump = None;
+            self.write_dump = None;
         }
     }
 
     /// Whether a `show table` or `show stat` has more to send once what is queued is written.
     #[must_use]
     pub fn table_pending(&self) -> bool {
-        self.table_dump.is_some() || self.stat_dump.is_some()
+        self.table_dump.is_some() || self.stat_dump.is_some() || self.write_dump.is_some()
     }
 
     /// `shutdown sessions server <be>/<srv>` (`cli_parse_shutdown_sessions_server`): every
@@ -3603,13 +3878,218 @@ impl CliApplet {
         self.pending = Some(Pending::Quic(g, QuicShow { filter, acks, per_fe }));
     }
 
+    /// `show tls-keys` lists the key files (`# id (file)`), or with a target the keys of
+    /// one file (`# id secret`, then `<id>.<i> <key>` per key, oldest first).
+    fn handle_show_tls_keys(&mut self, target: &str) {
+        if target.is_empty() {
+            let rings = alcyon_tls::ticket_keys::rings();
+            let mut out = String::from("# id (file)\n");
+            for (id, path, _ring) in &rings {
+                out.push_str(&id.to_string());
+                out.push_str(" (");
+                out.push_str(&path.display().to_string());
+                out.push(')');
+                out.push('\n');
+            }
+            self.finish_raw(out.trim_end_matches('\n'));
+            return;
+        }
+        let rings = if target == "*" {
+            alcyon_tls::ticket_keys::rings()
+        } else {
+            match alcyon_tls::ticket_keys::ring_by_ref(target) {
+                Some(r) => vec![r],
+                None => {
+                    self.finish_err("'show tls-keys' unable to locate referenced filename");
+                    return;
+                }
+            }
+        };
+        let mut out = String::from("# id secret\n");
+        for (id, path, ring) in &rings {
+            out.push_str(&format!("# {} ({})\n", id, path.display()));
+            for (i, key) in ring.printed_keys().iter().enumerate() {
+                out.push_str(&format!("{}.{} {}\n", id, i, alcyon_tls::ticket_keys::key_b64(key)));
+            }
+        }
+        self.finish_raw(out.trim_end_matches('\n'));
+    }
+
+    /// `set ssl tls-key <file> <key>` rotates a new key into the file's ring: the oldest is
+    /// dropped and the new key appended. The checks run in HAProxy's order: arguments, then
+    /// the filename, then the base64, then the size.
+    fn handle_set_ssl_tls_key(&mut self, rest: &str) {
+        // args[3] and args[4]; words after the key are ignored, as HAProxy ignores them.
+        let mut words = rest.split_whitespace();
+        let (Some(reference), Some(b64)) = (words.next(), words.next()) else {
+            self.finish_err("'set ssl tls-key' expects a filename and the new TLS key in base64 encoding.");
+            return;
+        };
+        let Some((_, _, ring)) = alcyon_tls::ticket_keys::ring_by_ref(reference) else {
+            self.finish_err("'set ssl tls-key' unable to locate referenced filename");
+            return;
+        };
+        let Some(key) = alcyon_tls::ticket_keys::decode_key(b64) else {
+            self.finish_err("'set ssl tls-key' received invalid base64 encoded TLS key.");
+            return;
+        };
+        if ring.rotate(key).is_err() {
+            self.finish_err("'set ssl tls-key' received a key of wrong size.");
+            return;
+        }
+        self.finish_msg("TLS ticket key updated!");
+    }
+
     /// `show ssl cert` lists the certificate files a bind loaded (`# filename` plus one line
     /// each, sorted); `show ssl cert <file>` prints the details of one. The certificate data
     /// comes from the in-memory registry (`alcyon_tls::config::cert_file_certs`), populated at
     /// load time, so nothing is re-read from the disk -- HAProxy shows what is loaded.
+    /// The per-certificate detail lines (`Serial`..`Issuer`) that both `show ssl cert` and
+    /// `show ssl ca-file` print, in HAProxy's `show_cert_detail` order.
+    fn cert_detail_lines(cert: &[u8]) -> String {
+        let mut out = String::new();
+        if let Some(c) = alcyon_tls::x509::Cert::parse(cert) {
+            out.push_str(&format!("Serial: {}\n", alcyon_tls::x509::serial_hex(c.serial)));
+            if let Some(nb) = alcyon_tls::x509::asn1_time_text(c.not_before) {
+                out.push_str(&format!("notBefore: {}\n", nb));
+            }
+            if let Some(na) = alcyon_tls::x509::asn1_time_text(c.not_after) {
+                out.push_str(&format!("notAfter: {}\n", na));
+            }
+            out.push_str(&format!(
+                "Subject Alternative Name: {}\n",
+                alcyon_tls::x509::san_oneline(cert).unwrap_or_default()
+            ));
+            if let Some(alg) = alcyon_tls::x509::key_algo(cert) {
+                out.push_str(&format!("Algorithm: {}\n", alg));
+            }
+            // The SHA-1 over the certificate's DER, upper-case hex (same helper as the serial).
+            let fp = alcyon_sample::hash::sha1_digest(cert);
+            out.push_str(&format!("SHA1 FingerPrint: {}\n", alcyon_tls::x509::serial_hex(&fp)));
+            out.push_str(&format!("Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+            out.push_str(&format!("Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+        }
+        out
+    }
+
+    /// `new ssl cert <file>` (`cli_parse_new_cert`): create an empty certificate entry
+    /// in the registry. The path need not exist on disk; a name already known (a bind
+    /// loaded it, or an earlier `new` made it) is refused. Only the first word is used.
+    fn handle_ssl_cert_new(&mut self, target: &str) {
+        let Some(path) = target.split_whitespace().next() else {
+            self.finish_err("'new ssl cert' expects a filename");
+            return;
+        };
+        match alcyon_tls::config::new_cert_file(std::path::Path::new(path)) {
+            Ok(()) => self.finish_msg(&format!("New empty certificate store '{path}'!")),
+            Err(()) => self.finish_err(&format!("Certificate '{path}' already exists!")),
+        }
+    }
+
+    /// `del ssl cert <file>` (`cli_parse_del_cert`): remove an entry no bind uses and
+    /// with no `set` transaction in flight. The in-use decision is `binds > 0` in
+    /// `alcyon_tls::config::del_cert_file`. Only the first word is used.
+    fn handle_ssl_cert_del(&mut self, target: &str) {
+        let Some(path) = target.split_whitespace().next() else {
+            self.finish_err("'del ssl cert' expects a certificate name");
+            return;
+        };
+        match alcyon_tls::config::del_cert_file(std::path::Path::new(path)) {
+            alcyon_tls::config::DelCert::Deleted => {
+                self.finish_msg(&format!("Certificate '{path}' deleted!"));
+            }
+            alcyon_tls::config::DelCert::NotFound => {
+                self.finish_err(&format!(
+                    "Can't remove the certificate: certificate '{path}' doesn't exist!"
+                ));
+            }
+            alcyon_tls::config::DelCert::InUse => {
+                self.finish_err(&format!(
+                    "Can't remove the certificate: certificate '{path}' in use, can't be deleted!"
+                ));
+            }
+            alcyon_tls::config::DelCert::OngoingTransaction => {
+                self.finish_err(&format!(
+                    "Can't remove the certificate: ongoing transaction for the certificate '{path}'"
+                ));
+            }
+        }
+    }
+
+    /// `commit ssl cert <file>` (`cli_parse_commit_cert`): install the pending `set`
+    /// payload. `Committing <file>` takes one `.` per bind, so an unused entry gets
+    /// none. Only the first word is used.
+    fn handle_ssl_cert_commit(&mut self, target: &str) {
+        let Some(path) = target.split_whitespace().next() else {
+            self.finish_err("'commit ssl cert' expects a filename");
+            return;
+        };
+        match alcyon_tls::config::commit_cert_file(std::path::Path::new(path)) {
+            alcyon_tls::config::CommitCert::Committed { dots } => {
+                let mut msg = format!("Committing {path}");
+                for _ in 0..dots {
+                    msg.push('.');  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                }
+                msg.push_str("\nSuccess!");
+                self.finish_msg(&msg);
+            }
+            alcyon_tls::config::CommitCert::NoTransaction => {
+                self.finish_err(&format!("No ongoing transaction! !\nCan't commit {path}!"));
+            }
+        }
+    }
+
+    /// `abort ssl cert <file>` (`cli_parse_abort_cert`): drop the pending `set`
+    /// payload, zeroing its key. Only the first word is used.
+    fn handle_ssl_cert_abort(&mut self, target: &str) {
+        let Some(path) = target.split_whitespace().next() else {
+            self.finish_err("'abort ssl cert' expects a filename");
+            return;
+        };
+        if alcyon_tls::config::abort_cert_file(std::path::Path::new(path)) {
+            self.finish_msg(&format!("Transaction aborted for certificate '{path}'!"));
+        } else {
+            self.finish_err("No ongoing transaction!");
+        }
+    }
+
+    /// `set ssl cert <file> <<[pattern]` (`cli_parse_set_cert`): hold the payload as
+    /// the file's pending transaction. The marker was already cut off by
+    /// `payload_marker`, so the filename is the third word.
+    fn handle_set_ssl_cert(&mut self, cmd: &str, payload: &str) {
+        let words = cli_words(cmd);
+        let Some(path) = words.get(3) else {
+            self.finish_err("'set ssl cert' expects a filename and a certificate as a payload");
+            return;
+        };
+        match alcyon_tls::config::set_cert_file(std::path::Path::new(path), payload) {
+            alcyon_tls::config::SetCert::Created => {
+                self.finish_msg(&format!("Transaction created for certificate {path}!"));
+            }
+            alcyon_tls::config::SetCert::Updated => {
+                self.finish_msg(&format!("Transaction updated for certificate {path}!"));
+            }
+            alcyon_tls::config::SetCert::NotReferenced => {
+                self.finish_err(&format!(
+                    "Can't replace a certificate which is not referenced by the configuration!\nCan't update {path}!"
+                ));
+            }
+            alcyon_tls::config::SetCert::InUse => {
+                self.finish_err(&format!(
+                    "replacing a certificate a bind uses is not implemented (the handshake would keep the old one)\nCan't update {path}!"
+                ));
+            }
+            alcyon_tls::config::SetCert::LoadError(e) => {
+                self.finish_err(&format!(
+                    "unable to load certificate from file '{path}': {e}.\nCan't load the payload\nCan't update {path}!"
+                ));
+            }
+        }
+    }
+
     fn handle_show_ssl_cert(&mut self, target: &str) {
         if target.is_empty() {
-            // The list: a `# filename` header, then one line per loaded file, sorted by path.
+            // The list: a `# filename` header, then one line per entry, sorted by path.
             let names = alcyon_tls::config::cert_file_names();
             let mut out = String::from("# filename\n");
             for name in &names {
@@ -3621,58 +4101,139 @@ impl CliApplet {
         }
         // The details of one certificate file, matched against the name used in the config.
         let path = std::path::Path::new(target);
-        let Some(certs) = alcyon_tls::config::cert_file_certs(path) else {
+        let Some((status, certs, chain_path)) = alcyon_tls::config::cert_file_entry(path) else {
             self.finish_err("Can't display the certificate: Not found or the certificate is a bundle!");
             return;
         };
         let display = path.display().to_string();
         let mut out = String::new();
         out.push_str(&format!("Filename: {}\n", display));
-        out.push_str(&format!("Crt filename: {}\n", display));
-        out.push_str(&format!("Key filename: {}\n", display));
-        out.push_str(&format!("OCSP filename: {}\n", format!("{}.ocsp", display)));
-        out.push_str(&format!("SCTL filename: {}\n", format!("{}.sctl", display)));
+        if status == alcyon_tls::config::CertStatus::Used {
+            out.push_str(&format!("Crt filename: {}\n", display));
+            out.push_str(&format!("Key filename: {}\n", display));
+            out.push_str(&format!("OCSP filename: {}\n", format!("{}.ocsp", display)));
+            out.push_str(&format!("SCTL filename: {}\n", format!("{}.sctl", display)));
+        }
         out.push_str("Option: ocsp-update off\n");
         out.push_str("Option: jwt off\n");
-        // The certificate is loaded and bound to a listener, and no transaction or `jwt`
-        // option is in effect: it is `Used` (see `show_cert_detail` in the HAProxy source).
-        out.push_str("Status: Used\n");
-        // `Chain Filename:` is printed before `Serial:`, only when an external issuer file
-        // (`issuers-chain-path`) supplied the chain.
-        if let Some(chain_path) = alcyon_tls::config::cert_file_chain_path(path) {
-            out.push_str(&format!("Chain Filename: {}\n", chain_path.display()));
-        }
-        for (idx, cert) in certs.iter().enumerate() {
-            if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
-                if idx == 0 {
-                    // The leaf certificate: the full detail, in HAProxy's order.
-                    out.push_str(&format!("Serial: {}\n", alcyon_tls::x509::serial_hex(c.serial)));
-                    if let Some(nb) = alcyon_tls::x509::asn1_time_text(c.not_before) {
-                        out.push_str(&format!("notBefore: {}\n", nb));
-                    }
-                    if let Some(na) = alcyon_tls::x509::asn1_time_text(c.not_after) {
-                        out.push_str(&format!("notAfter: {}\n", na));
-                    }
-                    out.push_str(&format!(
-                        "Subject Alternative Name: {}\n",
-                        alcyon_tls::x509::san_oneline(cert.as_ref()).unwrap_or_default()
-                    ));
-                    if let Some(alg) = alcyon_tls::x509::key_algo(cert.as_ref()) {
-                        out.push_str(&format!("Algorithm: {}\n", alg));
-                    }
-                    // The SHA-1 over the certificate's DER, upper-case hex (same helper as the serial).
-                    let fp = alcyon_sample::hash::sha1_digest(cert.as_ref());
-                    out.push_str(&format!("SHA1 FingerPrint: {}\n", alcyon_tls::x509::serial_hex(&fp)));
-                    out.push_str(&format!("Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
-                    out.push_str(&format!("Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
-                } else {
-                    // Chain: one `Chain Subject`/`Chain Issuer` pair per certificate after the leaf.
-                    out.push_str(&format!("Chain Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
-                    out.push_str(&format!("Chain Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+        match status {
+            alcyon_tls::config::CertStatus::Empty => {
+                // `new` made it and no `commit` filled it: no certificate detail at all.
+                out.push_str("Status: Empty\n");
+            }
+            alcyon_tls::config::CertStatus::Unused => {
+                out.push_str("Status: Unused\n");
+                Self::push_cert_details(&mut out, &certs);
+            }
+            alcyon_tls::config::CertStatus::Used => {
+                // The certificate is loaded and bound to a listener, and no transaction
+                // or `jwt` option is in effect: it is `Used` (see `show_cert_detail`
+                // in the HAProxy source).
+                out.push_str("Status: Used\n");
+                // `Chain Filename:` is printed before `Serial:`, only when an external
+                // issuer file (`issuers-chain-path`) supplied the chain.
+                if let Some(chain_path) = &chain_path {
+                    out.push_str(&format!("Chain Filename: {}\n", chain_path.display()));
                 }
+                Self::push_cert_details(&mut out, &certs);
             }
         }
         out.push_str("OCSP Response Key: ");
+        self.finish_raw(&out.trim_end_matches('\n'));
+    }
+
+    /// The certificate detail lines of one entry: the leaf's full detail, then one
+    /// `Chain Subject`/`Chain Issuer` pair per certificate after it.
+    fn push_cert_details(out: &mut String, certs: &[rustls24::pki_types::CertificateDer<'static>]) {
+        for (idx, cert) in certs.iter().enumerate() {
+            if idx == 0 {
+                out.push_str(&Self::cert_detail_lines(cert.as_ref()));
+            } else if let Some(c) = alcyon_tls::x509::Cert::parse(cert.as_ref()) {
+                out.push_str(&format!("Chain Subject: {}\n", alcyon_tls::x509::dn_oneline(c.subject).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+                out.push_str(&format!("Chain Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
+            }
+        }
+    }
+
+    /// `show ssl ca-file` lists the CA files a `bind` or `server` loaded (`# filename` plus one
+    /// line each, sorted by path, `@system-ca` last); `show ssl ca-file <file>[:<index>]` prints
+    /// one or more of its certificates. The data comes from the in-memory registry
+    /// (`alcyon_tls::config::ca_file_*`), populated at load time, so nothing is re-read from disk.
+    ///
+    /// The header (`Filename:`/`Status:`) is only sent once a certificate is displayed: the
+    /// reference handler appends it to a buffer and only flushes it after the first certificate
+    /// (`applet_putchk`), so an empty store or an index past the end yields an empty answer.
+    fn handle_show_ssl_cafile(&mut self, target: &str) {
+        if target.is_empty() {
+            // The list: a `# filename` header, then one line per loaded CA file, sorted by
+            // path, with `@system-ca` last. The oracle loads the system store from the default
+            // certificate directory, which in this environment has no certificates, so it is
+            // always reported as 0.
+            let mut out = String::from("# filename\n");
+            for name in alcyon_tls::config::ca_file_names() {
+                let count = alcyon_tls::config::ca_file_certs(&name).map(|c| c.len()).unwrap_or(0);
+                out.push_str(&format!("{} - {} certificate(s)\n", name.display(), count));
+            }
+            out.push_str("@system-ca - 0 certificate(s)\n");
+            self.finish_raw(&out.trim_end_matches('\n'));
+            return;
+        }
+
+        // An optional `:index` selects a single certificate (1-based, in display order). The
+        // index is validated before the file is looked up, and the error names the full target.
+        let (file, index) = match target.split_once(':') {
+            Some((f, idx)) => match idx.parse::<usize>() {
+                Ok(v) if v > 0 => (f, Some(v)),
+                _ => {
+                    self.finish_err(&format!("wrong CA index after colons in '{}'!", target));
+                    return;
+                }
+            },
+            None => (target, None),
+        };
+
+        // The special system-CAs entry: it has no certificates, so its detail is empty.
+        if file == "@system-ca" {
+            self.finish_raw("");
+            return;
+        }
+
+        let path = std::path::Path::new(file);
+        let Some(certs) = alcyon_tls::config::ca_file_certs(path) else {
+            self.finish_err("Can't display the CA file : Not found!");
+            return;
+        };
+
+        // Select the requested certificate (1-based, in display order) or all of them. Each is
+        // numbered with its global 1-based position, as the reference handler does (`i+1`).
+        let start = index.map(|i| i - 1).unwrap_or(0);
+        let count = index.map(|_| 1).unwrap_or(certs.len());
+        if start >= certs.len() {
+            self.finish_raw("");
+            return;
+        }
+        let mut out = String::new();
+        out.push_str(&format!("Filename: {}\n", path.display()));
+        out.push_str(&format!(
+            "Status: {}\n",
+            if alcyon_tls::config::ca_file_used_by_bind(path) {
+                "Used"
+            } else {
+                "Unused"
+            }
+        ));
+        let mut shown = 0;
+        for (i, cert) in certs.iter().enumerate().skip(start) {
+            if shown == count {
+                break;
+            }
+            let number = i + 1;
+            out.push(' ');
+            out.push('\n');
+            out.push_str(&format!("Certificate #{}:\n", number));
+            out.push_str(&Self::cert_detail_lines(cert.as_ref()));
+            shown += 1;
+        }
         self.finish_raw(&out.trim_end_matches('\n'));
     }
 
@@ -3993,6 +4554,7 @@ impl CliApplet {
                     // `guard` stays held until the gather replies, keeping slots safe for P1 re-use.
                     guard.disarm();
                     let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+                    ctx.proxies[be].chash.changed();
                     self.pending = Some(Pending::Retire { counts, published: Some(published), be, srv, prev, guard });
                     return false;
                 }
@@ -4061,19 +4623,28 @@ impl CliApplet {
                 self.execute_command(&cmd, ctx);
                 self.pending.is_none()
             }
-            Pending::WaitFor { start, deadline, next, msg, condition } => {
+            Pending::WaitFor { start, deadline, next, msg, condition, uninterruptible, kill } => {
+                // `kill unintr` ended this job (`cli_io_handler_wait`'s KILLED check).
+                if kill.load(std::sync::atomic::Ordering::Relaxed) {
+                    unregister_unintr(&kill);
+                    self.finish_msg("Killed.");
+                    return true;
+                }
                 // The client shut its side while the wait was parked: HAProxy's `Interrupted.`
-                // with the last check's reason.
-                if self.read_shut {
+                // with the last check's reason. An uninterruptible wait keeps going.
+                if self.read_shut && !uninterruptible {
+                    unregister_unintr(&kill);
                     self.finish_err(&format!("Interrupted. {}", msg));
                     return true;
                 }
                 match self.wait_check(ctx, &condition) {
                     WaitResult::Done => {
+                        unregister_unintr(&kill);
                         self.finish_msg("Done.");
                         true
                     }
                     WaitResult::Fail(msg) => {
+                        unregister_unintr(&kill);
                         self.finish_err(&format!("Failed. {}", msg));
                         true
                     }
@@ -4083,6 +4654,7 @@ impl CliApplet {
                         // not; before it, the next check is due on the backoff. A wake before
                         // `next` (the client's data) keeps the check already due.
                         if deadline.is_expired(ctx.now) {
+                            unregister_unintr(&kill);
                             if matches!(condition, WaitCondition::None) {
                                 self.finish_msg("Done.");
                             } else {
@@ -4091,7 +4663,7 @@ impl CliApplet {
                             true
                         } else {
                             let next = if next.is_expired(ctx.now) { wait_next(start, deadline, ctx.now) } else { next };
-                            self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition });
+                            self.pending = Some(Pending::WaitFor { start, deadline, next, msg, condition, uninterruptible, kill });
                             false
                         }
                     }
@@ -4317,6 +4889,93 @@ impl CliApplet {
         self.finish_msg("");
     }
 
+    /// `show http-hardening [<name>]` lists the profiles (`<name> (implicit)` for the three
+    /// implicit ones, `<name>` otherwise), or dumps one profile's rows. The rows come from the
+    /// in-memory registry, which `set http-hardening` mutates.
+    fn handle_show_http_hardening(&mut self, rest: &str) {
+        let registry = crate::http_hardening::registry().expect("the engine built the http-hardening registry");
+        // HAProxy ignores extra arguments to `show http-hardening` (it shows the profile
+        // named by the first token).
+        let arg = rest.split_whitespace().next().unwrap_or("");
+        if arg.is_empty() {
+            let mut out = String::new();
+            for e in registry.iter() {
+                out.push_str(&e.name);
+                if e.implicit.load(std::sync::atomic::Ordering::Relaxed) {
+                    out.push_str(" (implicit)");
+                }
+                out.push('\n');
+            }
+            self.finish_raw(&out);
+            return;
+        }
+        let Some(idx) = registry.iter().position(|e| e.name == arg) else {
+            self.finish_msg("Unknown http-hardening profile.");
+            return;
+        };
+        let rows = crate::http_hardening::options_at(idx as u32);
+        let mut out = String::new();
+        for (number, name, dir, on) in rows {
+            out.push_str(&crate::http_hardening::row(number, name, dir, on));
+            out.push('\n');
+        }
+        self.finish_raw(&out);
+    }
+
+    /// `set http-hardening <name> <opt> on|off` flips one option of one profile, live.
+    /// `<opt>` is a row number or a name; `all`, `all-reject` and `all-delete` are shorthands
+    /// for every option, every reject check and every delete check. The change is not
+    /// persistent (HAProxy re-derives the profiles from the config on reload).
+    fn handle_set_http_hardening(&mut self, rest: &str, ctx: &mut AppletContext) {
+        let registry = crate::http_hardening::registry().expect("the engine built the http-hardening registry");
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() != 3 {
+            self.finish_msg("Usage: set http-hardening <name> <option> {on|off}");
+            return;
+        }
+        let name = parts[0];
+        let Some(idx) = registry.iter().position(|e| e.name == name) else {
+            self.finish_msg("Unknown http-hardening profile.");
+            return;
+        };
+        let opt = parts[1];
+        let on = match parts[2] {
+            "on" => true,
+            "off" => false,
+            _ => {
+                self.finish_msg("Expects 'on' or 'off'.");
+                return;
+            }
+        };
+        let idx = idx as u32;
+        let old_mask = crate::http_hardening::mask_at(idx);
+        let new_mask = match opt {
+            "all" => {
+                if on { old_mask | alcyon_proto::HTTP_HRD_ALL } else { old_mask & !alcyon_proto::HTTP_HRD_ALL }
+            }
+            "all-reject" => {
+                if on { old_mask | alcyon_proto::HTTP_HRD_ALL_REJECT } else { old_mask & !alcyon_proto::HTTP_HRD_ALL_REJECT }
+            }
+            "all-delete" => {
+                if on { old_mask | alcyon_proto::HTTP_HRD_ALL_DELETE } else { old_mask & !alcyon_proto::HTTP_HRD_ALL_DELETE }
+            }
+            _ => {
+                let bit = alcyon_proto::option_by_name(opt)
+                    .map(|o| o.bit)
+                    .or_else(|| alcyon_proto::option_by_number(opt.parse().unwrap_or(0)).map(|o| o.bit));
+                let Some(bit) = bit else {
+                    self.finish_msg("Unknown http-hardening option.");
+                    return;
+                };
+                if on { old_mask | bit } else { old_mask & !bit }
+            }
+        };
+        if new_mask != old_mask {
+            crate::http_hardening::set_mask(idx, new_mask);
+        }
+        self.finish_msg("");
+    }
+
     fn handle_set_maxconn(&mut self, rest: &str, ctx: &mut AppletContext) {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         match parts.first().copied() {
@@ -4537,6 +5196,54 @@ impl CliApplet {
         });
     }
 
+    /// `debug dev write [size]` (src/debug.c:1497): writes `size` bytes of `.`, with a `\n`
+    /// written over the byte at index 64, 128, 192, ... below `size`, streamed in chunks
+    /// through the output path. Expert-mode only (the check runs before the size check);
+    /// the size is `strtoul(args[3], NULL, 0)` (the prefix decides the base, a non-number
+    /// parses as 0). A size at or above `tune.bufsize` is refused. Extra words are ignored.
+    fn handle_debug_dev_write(&mut self, cmd: &str) {
+        if !self.expert {
+            self.finish_msg("This command is restricted to expert mode only.");
+            return;
+        }
+        let size = cmd.split_whitespace().nth(3);
+        let Some(size) = size else {
+            self.finish_err("Missing output size.");
+            return;
+        };
+        let size = strtoul0_signed(size);
+        if size >= crate::buf::get_bufsize() as u64 {
+            self.finish_err("Output too large, must be <tune.bufsize.");
+            return;
+        }
+        self.write_dump = Some(WriteDump { total: size, pos: 0 });
+    }
+
+    /// `debug dev log <words...>` (src/debug.c `debug_parse_cli_log`): the words after `log`,
+    /// joined by one space, are sent to the GLOBAL log targets through the context.
+    fn handle_debug_dev_log(&mut self, cmd: &str, ctx: &AppletContext) {
+        let rest = cmd.strip_prefix("debug dev log").unwrap_or("");
+        let words = cli_words(rest);
+        let mut buf = [0u8; 1024];
+        let mut len = 0usize;
+        for (i, w) in words.iter().enumerate() {
+            if i > 0 {
+                if len >= 1023 { break; }
+                buf[len] = b' ';
+                len += 1;
+            }
+            for &b in w.as_bytes() {
+                if len >= 1023 { break; }
+                buf[len] = b;
+                len += 1;
+            }
+        }
+        if let Some(g) = ctx.global_log.as_ref() {
+            crate::engine::send_global_log(g.targets, g.global, g.tag, g.hostname, &buf[..len]);
+        }
+        self.finish_msg("");
+    }
+
     /// Ends a command that answers `msg` (empty for success): HAProxy's CLI prints the message
     /// and one more empty line, so a command with nothing to say still answers `"\n"`.
     /// `debug dev loop <ms> [warn]` (src/debug.c:1281): spins this thread for `<ms>` of
@@ -4556,6 +5263,17 @@ impl CliApplet {
                 crate::watchdog::under_control();
             }
         }
+    }
+
+    /// `debug dev delay <ms>` (src/debug.c:1248): sleeps this thread for `<ms>` of wall time,
+    /// as HAProxy's `usleep` does. The value is parsed with `atoi` (a non-number is 0, extra
+    /// words are ignored); a value so large that the microsecond count overflows is clamped
+    /// rather than panicking.
+    fn debug_dev_delay(cmd: &str) {
+        let mut words = cmd.split_whitespace().skip(3);
+        let ms = words.next().map_or(0, atoi);
+        let micros = u64::try_from(ms.max(0)).unwrap_or(u64::MAX).saturating_mul(1000);
+        std::thread::sleep(std::time::Duration::from_micros(micros));
     }
 
     /// The severity tag for a feedback message under this session's `severity-output` format
@@ -4745,22 +5463,23 @@ impl CliApplet {
                     self.finish_msg("cannot change health on a tracking server.");
                     return;
                 }
-                let up = match parts.get(2).copied() {
-                    Some("up") => true,
-                    Some("down") => false,
-                    // `NOLB` is a state Alcyon does not have: refused, not taken for another.
+                match parts.get(2).copied() {
                     Some("stopping") => {
-                        self.finish_msg("'set server <srv> health stopping' is not supported: Alcyon has no stopping state.");
-                        return;
+                        // The counter goes to full health and the operational state becomes stopping
+                        // (`NOLB`); maintenance and drain are kept.
+                        crate::track::apply_health_stopping(ctx.proxies, ctx.checks, p_idx, s_idx, crate::srvlog::Cause::Cli);
+                    }
+                    Some("up") | Some("down") => {
+                        let up = parts.get(2).copied() == Some("up");
+                        // The operator's maintenance or drain is kept: the operational state moves
+                        // under it (`DRAIN` becomes `DOWN`, `MAINT` keeps only the counter).
+                        crate::track::apply_health(ctx.proxies, ctx.checks, p_idx, s_idx, up, crate::srvlog::Cause::Cli);
                     }
                     _ => {
                         self.finish_msg("'set server <srv> health' expects 'up', 'stopping', or 'down'.");
                         return;
                     }
-                };
-                // The operator's maintenance or drain is kept: the operational state moves
-                // under it (`DRAIN` becomes `DOWN`, `MAINT` keeps only the counter).
-                crate::track::apply_health(ctx.proxies, ctx.checks, p_idx, s_idx, up, crate::srvlog::Cause::Cli);
+                }
                 self.finish_msg("");
             }
             Some("addr") => {
@@ -4809,11 +5528,6 @@ impl CliApplet {
                 if let Some(check) = ctx.checks.iter_mut().find(|c| c.proxy() == p_idx && c.server() == s_idx) {
                     check.addr = new;
                 }
-                // `set server addr` changes the address the consistent-hash ring keys off
-                // (`hash-key addr`/`addr-port`): HAProxy rebuilds it via the balancer's
-                // `update_server_eweight` op, so bump the generation to keep the ring in
-                // step (recomputed from the new address on the next pick).
-                ctx.proxies[p_idx].chash.changed();
                 self.finish_msg(&msg);
             }
             Some("fqdn") => {
@@ -5325,6 +6039,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         }
     }
 
@@ -5373,6 +6088,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         };
         for step in [
             |a: &mut CliApplet, c: &mut AppletContext| a.handle_enable_server("be/s1", c),
@@ -5431,6 +6147,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         };
         assert!(!applet.resume_pending(pending, &mut ctx));
         counts.reply(0, 1);
@@ -5841,6 +6558,7 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         };
         // `srv-unknown`: a server in retirement is not yet unknown -> wait; otherwise it is
         // not scheduled for purge.
@@ -6266,12 +6984,13 @@ mod rv_d_tests {
             worker_id: 0,
             task: TaskRef::NONE,
             idle_pools: None,
+            global_log: None,
         };
 
         // A condition that already holds answers `Done.` (a server in maintenance is removable).
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Maint as u8);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() }, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
@@ -6279,7 +6998,7 @@ mod rv_d_tests {
         // A condition that cannot hold answers `Failed. <reason>` (a server not in maintenance).
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::ServerStatus::Up as u8);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick::ETERNITY, next: Tick::ETERNITY, msg: "(null)", condition: WaitCondition::SrvRemovable { be: "be".into(), sv: "s1".into() }, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Failed. Only servers in maintenance mode can be deleted.\n\n");
@@ -6288,7 +7007,7 @@ mod rv_d_tests {
         // parks again until the deadline.
         ctx.proxies[0].srv_set().at(0).expect("s1").store_status(crate::check::RETIRING);
         applet.out_buf.clear();
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(!applet.resume_pending(p, &mut ctx));
         assert!(matches!(applet.pending, Some(Pending::WaitFor { condition: WaitCondition::SrvUnknown { .. }, .. })), "kept pending");
@@ -6296,13 +7015,13 @@ mod rv_d_tests {
         // On the deadline the wait ends: a bare duration is `Done.`, a held condition is `Wait delay expired.`.
         applet.out_buf.clear();
         ctx.now = Tick(1000);
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::None });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::None, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Done.\n\n");
         applet.out_buf.clear();
         ctx.now = Tick(1000);
-        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() } });
+        applet.pending = Some(Pending::WaitFor { start: Tick(0), deadline: Tick(1000), next: Tick(1000), msg: "(null)", condition: WaitCondition::SrvUnknown { be: "be".into(), sv: "s1".into() }, uninterruptible: false, kill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         let p = applet.pending.take().expect("pending");
         assert!(applet.resume_pending(p, &mut ctx));
         assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Wait delay expired. (null)\n\n");

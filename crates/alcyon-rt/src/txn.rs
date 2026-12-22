@@ -687,7 +687,7 @@ impl MsgState {
     /// `HAProxy` skips the trailer blocks when it writes the message out; one that is not
     /// whole yet is left as it is, to be cut when the rest of it has come (the section is
     /// never forwarded in parts, see [`Chunk::at_boundary`]).
-    pub fn canonical_chunk_lines(&self, data: &mut [u8], drop_trailers: bool) -> usize {
+    pub fn canonical_chunk_lines(&self, data: &mut [u8], drop_trailers: bool, hardening: u32) -> usize {
         let mut i = 0;
         let mut c = match *self {
             MsgState::Head { left, body: Framing::Chunked } => {
@@ -742,7 +742,7 @@ impl MsgState {
                 // A trailer section held whole is written out as HAProxy writes its HTX
                 // trailers (T363f); a partial one is left for when it is whole.
                 if let (n, Ok(None)) = c.scan(&data[i..], &mut 0, false) {
-                    w += normalize_trailer_section(data, i, n, w);
+                    w += normalize_trailer_section(data, i, n, w, hardening);
                     return keep_rest(data, i + n, w);
                 }
             }
@@ -803,7 +803,7 @@ impl MsgState {
 /// The output never outgrows the input, so it is written in place: where `HAProxy` adds a
 /// byte the input has not got (`x:v`, `x:`, a line ended by a lone LF) it is left out, the
 /// field meaning the same. Nothing is allocated.
-fn normalize_trailer_section(data: &mut [u8], from: usize, len: usize, to: usize) -> usize {
+fn normalize_trailer_section(data: &mut [u8], from: usize, len: usize, to: usize, hardening: u32) -> usize {
     let is_blank = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
     let end = from + len;
     let (mut r, mut w) = (from, to);
@@ -815,6 +815,23 @@ fn normalize_trailer_section(data: &mut [u8], from: usize, len: usize, to: usize
             return w + n - to;
         }
         let name_len = data[r..end].iter().position(|&b| b == b':').unwrap_or(0);
+        // A trailer the hardening mask deletes (rows 6, 8, 9) is cut whole; row 4's
+        // refusal has no channel here, as `canonical_chunk_lines` only rewrites.
+        if hardening != 0
+            && (hardening & alcyon_proto::http_hardening::HTTP_HRD_DEL_ALL_TLR != 0
+                || hardening & alcyon_proto::http_hardening::HTTP_HRD_DEL_USCORE_TLR_NAM != 0
+                    && data[r..r + name_len].contains(&b'_')
+                || hardening & alcyon_proto::http_hardening::HTTP_HRD_DEL_UNREG_TLR != 0
+                    && name_len > 1 && data[r + 1] == b'-' && matches!(data[r], b'x' | b'X'))
+        {
+            // The value runs to a line end that no blank follows, as below.
+            let mut le = r + name_len + 1;
+            while data[le] != b'\n' || matches!(data[le + 1], b' ' | b'\t') {
+                le += 1;
+            }
+            r = le + 1;
+            continue;
+        }
         // The value runs to a line end that no blank follows.
         let vs = r + name_len + 1;
         let mut le = vs;
@@ -1638,7 +1655,7 @@ pub fn status_of(head: &str) -> u16 {
 /// (the proxy passes its own setting to [`alcyon_proto::h1::scan_request_line`]).
 #[must_use]
 pub fn request_version_invalid(buf: &[u8]) -> bool {
-    alcyon_proto::h1::scan_request_line(buf, false) == alcyon_proto::h1::ReqLineScan::Invalid
+    alcyon_proto::h1::scan_request_line(buf, false, 0) == alcyon_proto::h1::ReqLineScan::Invalid
 }
 
 /// Whether the request line in `buf` is one `HAProxy` answers with a 414 (T282): once its
@@ -2474,7 +2491,7 @@ impl HttpTxn {
     }
 
     /// `res.bytes_out`: the response's HTX size plus the rules' edits (a reply the proxy
-    /// made counts twice, through `res_adj`).
+    /// made counts once, through `res_adj`).
     #[inline(always)]
     #[must_use]
     pub fn res_out(&self) -> u64 {
@@ -3194,7 +3211,7 @@ mod tests {
     /// What `canonical_chunk_lines` leaves of `data` from state `s`.
     fn canonical(s: MsgState, data: &[u8]) -> Vec<u8> {
         let mut d = data.to_vec();
-        let n = s.canonical_chunk_lines(&mut d, false);
+        let n = s.canonical_chunk_lines(&mut d, false, 0);
         d.truncate(n);
         d
     }
@@ -3205,7 +3222,7 @@ mod tests {
     fn a_trailer_section_is_cut_when_whole() {
         let drop = |data: &[u8]| {
             let mut d = data.to_vec();
-            let n = MsgState::Body(Body::Chunked(CHUNK_START)).canonical_chunk_lines(&mut d, true);
+            let n = MsgState::Body(Body::Chunked(CHUNK_START)).canonical_chunk_lines(&mut d, true, 0);
             d.truncate(n);
             d
         };
@@ -3338,7 +3355,7 @@ mod tests {
     /// Writes `section` (after a last-chunk line) through [`MsgState::canonical_chunk_lines`].
     fn trailers_of(section: &[u8]) -> Vec<u8> {
         let mut body = [b"0\r\n".as_slice(), section].concat();
-        let n = MsgState::Body(Body::Chunked(CHUNK_START)).canonical_chunk_lines(&mut body, false);
+        let n = MsgState::Body(Body::Chunked(CHUNK_START)).canonical_chunk_lines(&mut body, false, 0);
         body.truncate(n);
         body
     }
@@ -3368,5 +3385,28 @@ mod tests {
     #[test]
     fn a_trailer_line_ended_by_a_lone_lf_has_no_room_for_the_space() {
         assert_eq!(trailers_of(b"X-A:v\n\r\n"), b"0\r\nx-a:v\n\r\n");
+    }
+
+    /// Trailer delete rows 6/8/9 in the forwarded section: an underscore name, an `X-`
+    /// name, or every trailer is cut from the section the mask says so; without the
+    /// mask the section is written as before.
+    #[test]
+    fn trailer_deletes_follow_the_hardening_mask() {
+        use alcyon_proto::http_hardening::{HTTP_HRD_DEL_ALL_TLR, HTTP_HRD_DEL_UNREG_TLR, HTTP_HRD_DEL_USCORE_TLR_NAM};
+        let section = b"X_Sum: 42\r\nX-Custom: 1\r\nSum: 2\r\n\r\n";
+        let with = |mask: u32| {
+            let mut body = [b"0\r\n".as_slice(), section].concat();
+            let n = MsgState::Body(Body::Chunked(CHUNK_START)).canonical_chunk_lines(&mut body, false, mask);
+            body.truncate(n);
+            body
+        };
+        assert_eq!(with(HTTP_HRD_DEL_USCORE_TLR_NAM), b"0\r\nx-custom: 1\r\nsum: 2\r\n\r\n");
+        assert_eq!(with(HTTP_HRD_DEL_UNREG_TLR), b"0\r\nx_sum: 42\r\nsum: 2\r\n\r\n");
+        assert_eq!(with(HTTP_HRD_DEL_ALL_TLR), b"0\r\n\r\n");
+        assert_eq!(
+            with(HTTP_HRD_DEL_USCORE_TLR_NAM | HTTP_HRD_DEL_UNREG_TLR),
+            b"0\r\nsum: 2\r\n\r\n"
+        );
+        assert_eq!(with(0), b"0\r\nx_sum: 42\r\nx-custom: 1\r\nsum: 2\r\n\r\n");
     }
 }

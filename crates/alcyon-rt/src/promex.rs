@@ -511,7 +511,7 @@ fn gen_row(c: &Ctx<'_>, kind: Kind, p_idx: usize, s_idx: usize, buf: &mut String
     buf.clear();
     match kind {
         Kind::Front => crate::stats::write_frontend_row(buf, Csv, proxy, c.pid, iid, false),
-        Kind::Back => crate::stats::write_backend_row(buf, Csv, proxy, c.pid, iid, true, false),
+        Kind::Back => crate::stats::write_backend_row(buf, Csv, proxy, c.pid, iid, true, false, None),
         Kind::Server => {
             let check = crate::track::check_view(proxy, c.checks, p_idx, s_idx);
             crate::stats::write_server_row(buf, Csv, proxy, s_idx, check, c.pid, iid, proxy.server_puid(s_idx), true, false);
@@ -689,8 +689,8 @@ pub fn scrape_chunk(cur: &mut Cursor, proxies: &crate::table::Table, checks: &[S
 pub fn pump(sess: &mut crate::proxy::TcpSession, proxies: &crate::table::Table, checks: &[ServerCheckState], pid: u32) {
     let Some(mut cur) = sess.scrape() else { return };
     // `writable` compacts a buffer whose consumed head leaves the tail exhausted.
-    let uri = sess.req_uri.as_deref().unwrap_or("");
-    let n = scrape_chunk(&mut cur, proxies, checks, pid, uri, sess.rep.writable());
+    let uri = sess.core.req_uri.as_deref().unwrap_or("");
+    let n = scrape_chunk(&mut cur, proxies, checks, pid, uri, sess.core.rep.writable());
     sess.rep.commit(n);
     sess.set_scrape(if cur.finished { None } else { Some(cur) });
 }

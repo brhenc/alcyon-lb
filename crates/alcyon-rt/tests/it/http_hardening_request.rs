@@ -6,15 +6,15 @@
 //!
 //! A `http-hardening <name>` section turns individual checks on or off; a `bind ...
 //! http-hardening <name>` line applies the profile to the requests received on that
-//! listener. The profiles `trusted` (everything off) and `untrusted` (five reject checks
-//! on) always exist.
+//! listener. The profiles `trusted` (everything off), `untrusted` (ten rows on in 3.6,
+//! rows 5 and 6 added) and `basic-web` always exist.
 //!
 //! The test server reads the request head and answers `200` with the head it received as
 //! its body, then closes. Each request is sent on a new connection from `127.0.0.1`.
 //! Header names are compared case-insensitively (HAProxy lowercases them, Alcyon keeps
 //! their case).
 //!
-//! Every expected value was measured on `HAProxy` 3.5-dev11 (11-30). Set
+//! Every expected value was measured on `HAProxy` 3.6-dev1 (12-20). Set
 //! `T281_ORACLE=/path/to/haproxy` to run these tests against `HAProxy`: it passes all.
 
 use crate::common;
@@ -225,7 +225,7 @@ row!(h2_trusted, "", "http-hardening trusted", BASE);
 row!(h3_untrusted, "", "http-hardening untrusted", &[
     ("dup", "200", Some("GET / HTTP/1.1\r\nhost: x")),
     ("lc", "400", None),
-    ("us", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nmy_hdr: 1\r\nok: 2")),
+    ("us", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nok: 2")),
     ("xh", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nx-foo: 1\r\nx-bar: 2\r\nxy: 3")),
     ("cl0", "400", None),
     ("clte", "400", None),
@@ -316,7 +316,7 @@ row!(h12_rej_cl_lead_zero, "http-hardening p\n    reject-content-length-leading-
 row!(h13_from_untrusted, "http-hardening p from untrusted\n    reject-lowercase-method off", "http-hardening p", &[
     ("dup", "200", Some("GET / HTTP/1.1\r\nhost: x")),
     ("lc", "200", Some("get / HTTP/1.1\r\nhost: x")),
-    ("us", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nmy_hdr: 1\r\nok: 2")),
+    ("us", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nok: 2")),
     ("xh", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nx-foo: 1\r\nx-bar: 2\r\nxy: 3")),
     ("cl0", "400", None),
     ("clte", "400", None),
@@ -336,7 +336,7 @@ row!(h14_all_on_reject_off, "http-hardening p\n    all on\n    all-reject off", 
 row!(h15_untrusted_dup_host, "http-hardening untrusted\n    reject-duplicate-host-header on", "http-hardening untrusted", &[
     ("dup", "400", None),
     ("lc", "400", None),
-    ("us", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nmy_hdr: 1\r\nok: 2")),
+    ("us", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nok: 2")),
     ("xh", "200", Some("GET / HTTP/1.1\r\nhost: x\r\nx-foo: 1\r\nx-bar: 2\r\nxy: 3")),
     ("cl0", "400", None),
     ("clte", "400", None),

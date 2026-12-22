@@ -31,12 +31,8 @@ fn parse_tcp_req_connection_at(
             TcpVarAction::Set { var_name, expr } => TcpReqConnAction::SetVar { var_name, expr },
             TcpVarAction::SetFmt { var_name, fmt } => TcpReqConnAction::SetVarFmt { var_name, fmt },
             TcpVarAction::Unset { var_name } => TcpReqConnAction::UnsetVar { var_name },
-            TcpVarAction::SetVarsFromMap { .. } => {
-                return Err(ConfigError::new(
-                    act_tok.line,
-                    act_tok.col,
-                    "'tcp-request connection set-vars-from-map' is not supported",
-                ))
+            TcpVarAction::SetVarsFromMap { scope, file, type_ } => {
+                TcpReqConnAction::SetVarsFromMap { scope, file, type_ }
             }
         };
         return Ok(TcpReqConnRule { action, cond });
@@ -414,7 +410,7 @@ pub(crate) fn parse_tcp_var(tokens: &[Token]) -> Result<Option<(TcpVarAction, Op
     } else if let Some(var_name) = spec("unset-var(") {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
         Ok(Some((TcpVarAction::Unset { var_name }, cond)))
-    } else if let Some((scope, file, type_)) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act)? {
+    } else if let Some((scope, file, type_)) = super::set_vars_from_map::parse_set_vars_from_map(act)? {
         let (_, cond) = parse_rule_condition(tokens, 3)?;
         Ok(Some((TcpVarAction::SetVarsFromMap { scope, file, type_ }, cond)))
     } else {
@@ -477,7 +473,7 @@ fn parse_tcp_res_content_at(
     let name = act.split('(').next().unwrap_or(act);
     if matches!(
         name,
-        "send-spoe-group" | "set-nice" | "set-bandwidth-limit"
+        "send-spoe-group" | "set-bandwidth-limit"
     ) {
         return Err(ConfigError::new(at.line, at.col, format!("'tcp-response content {name}' is not implemented")));
     }
@@ -502,6 +498,7 @@ fn parse_tcp_res_content_at(
             TcpResAction::SetVarsFromMap { scope, file, type_ }
         }
         TcpReqContentAction::SetLogLevel(level) => TcpResAction::SetLogLevel(level),
+        TcpReqContentAction::SetNice(nice) => TcpResAction::SetNice(nice),
         TcpReqContentAction::DoLog => TcpResAction::DoLog,
         TcpReqContentAction::SetFcTos { expr } => TcpResAction::SetFcTos { expr },
         TcpReqContentAction::SetFcMark { expr } => TcpResAction::SetFcMark { expr },
@@ -530,7 +527,7 @@ fn parse_tcp_res_content_at(
                     "'tcp-response content' expects 'accept', 'reject', 'silent-drop', 'close', \
                      'set-var(*)', 'set-var-fmt(*)', 'unset-var(*)', 'sc-inc-gpc0(*)', \
                      'sc-inc-gpc1(*)', 'sc-set-gpt0(*)', 'sc-inc-gpc(*)', 'sc-add-gpc(*)', \
-                     'sc-set-gpt(*)', 'set-log-level' or 'do-log' (got '{act}')"
+                     'sc-set-gpt(*)', 'set-log-level', 'set-nice' or 'do-log' (got '{act}')"
                 ),
             ))
         }
@@ -671,6 +668,12 @@ fn parse_tcp_req_content_at(
                 }
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::SetFcMark { expr }, cond });
             }
+            "set-bandwidth-limit" => {
+                let (name, limit, period_ms, next) =
+                    super::rules_http::parse_set_bandwidth_limit_args("tcp-request content", tokens, act_tok, 3)?;
+                let (_, cond) = parse_rule_condition(tokens, next)?;
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetBandwidthLimit { name, limit, period_ms }, cond });
+            }
             "set-bc-tos" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
@@ -730,6 +733,10 @@ fn parse_tcp_req_content_at(
                 let (_, cond) = parse_rule_condition(tokens, 3)?;
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::DoLog, cond });
             }
+            "do-ocsp-request" => {
+                let (conf, cond) = super::rules_http::parse_do_ocsp_request("tcp-request content", tokens, act_tok, 3)?;
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::DoOcspRequest(conf), cond });
+            }
             "set-log-level" => {
                 // One argument, `silent` or a level name, then the condition.
                 let side = if tokens.first().is_some_and(|t| t.text == "tcp-response") {
@@ -739,6 +746,75 @@ fn parse_tcp_req_content_at(
                 };
                 let (level, cond) = super::rules_http::parse_set_log_level_arg(side, tokens, act_tok, true)?;
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::SetLogLevel(level), cond });
+            }
+            "set-nice" => {
+                // `stream_parse_set_nice` (src/stream.c): one integer, atoi-style, clamped
+                // to -1024..=1024, then the optional condition.
+                let side = if tokens.first().is_some_and(|t| t.text == "tcp-response") {
+                    "tcp-response content"
+                } else {
+                    "tcp-request content"
+                };
+                let (nice, cond) = super::rules_http::parse_set_nice_arg(side, tokens, act_tok, true)?;
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetNice(nice), cond });
+            }
+            "set-priority-class" | "set-priority-offset" => {
+                // `tcp_action_set_priority` (src/tcp_act.c): one fetch, then the condition.
+                // A missing fetch is refused here; an unknown one is refused when the
+                // expression is compiled, as for the other TCP actions.
+                let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
+                if expr.is_empty() {
+                    return Err(ConfigError::new(act_tok.line, act_tok.col, "missing fetch method"));
+                }
+                let action = if act_str == "set-priority-class" {
+                    TcpReqContentAction::SetPriorityClass { expr }
+                } else {
+                    TcpReqContentAction::SetPriorityOffset { expr }
+                };
+                return Ok(TcpReqContentRule { action, cond });
+            }
+            "set-retries" => {
+                // `stream_parse_set_retries` (src/stream.c): an integer as `strtol(.., 0)`
+                // reads it, in 0..=100, else an expression. The section checks are where
+                // the section is known: `parse_frontend_section`, `parse_defaults_section`.
+                let Some(arg) = tokens.get(3).filter(|t| !matches!(t.text.as_str(), "" | "if" | "unless")) else {
+                    return Err(ConfigError::new(
+                        act_tok.line,
+                        act_tok.col,
+                        "expects exactly 1 argument (an expression or an integer between 1 and 100)",
+                    ));
+                };
+                let value = match strtol0(&arg.text) {
+                    Some(n) if (0..=100).contains(&n) => RetriesValue::Fixed(u16::try_from(n).unwrap_or(0)),
+                    Some(_) => {
+                        return Err(ConfigError::new(
+                            arg.line,
+                            arg.col,
+                            "expects an expression or an integer between 1 and 100",
+                        ))
+                    }
+                    None => RetriesValue::Expr(arg.text.clone()),
+                };
+                let (_, cond) = parse_rule_condition(tokens, 4)?;
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetRetries { value }, cond });
+            }
+            "send-spoe-group" => {
+                // `parse_send_spoe_group` (flt_spoe.c): exactly two arguments,
+                // then an optional `if`/`unless` condition.
+                if tokens.len() < 5 {
+                    return Err(ConfigError::new(
+                        act_tok.line,
+                        act_tok.col,
+                        "send-spoe-group expects 2 arguments: <engine-id> <group-id>",
+                    ));
+                }
+                let engine = tokens[3].text.clone();
+                let group = tokens[4].text.clone();
+                let (_, cond) = parse_rule_condition(tokens, 5)?;
+                return Ok(TcpReqContentRule {
+                    action: TcpReqContentAction::SendSpoeGroup { engine, group },
+                    cond,
+                });
             }
             other => {
                 return Err(ConfigError::new(

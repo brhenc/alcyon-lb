@@ -214,7 +214,7 @@ run_closed() {
 }
 
 # --- run ------------------------------------------------------------------------------
-export CARGO_TARGET_DIR ALCYON_GATE_SLOT CARGO_INCREMENTAL
+export CARGO_TARGET_DIR ALCYON_GATE_SLOT CARGO_INCREMENTAL ALCYON_VIA_GATE
 # A gate counts every suite failure: the host waivers are for runs on other hosts (harness/suite.py).
 unset ALCYON_SUITE_HOST_FLAKES ALCYON_SUITE_HOST_FAILURES
 CARGO_INCREMENTAL=0
@@ -222,6 +222,7 @@ CARGO_TARGET_DIR=$(slot_target "$SLOT")
 # Per-slot ports for stages with fixed ones (diff-fuzz): two gates side by side collided on
 # 18400 (2026-11-01, "Address already in use").
 ALCYON_GATE_SLOT=$SLOT
+ALCYON_VIA_GATE=$SLOT   # checkin.sh refuses to run without it (E1)
 mkdir -p "$CARGO_TARGET_DIR"
 [ $EXCLUSIVE = 1 ] || export ALCYON_GATE_SKIP_MEASURE=1
 echo "gate: CARGO_TARGET_DIR=$CARGO_TARGET_DIR ALCYON_GATE_SKIP_MEASURE=${ALCYON_GATE_SKIP_MEASURE:-} ${EXTRA_ENV[*]}"

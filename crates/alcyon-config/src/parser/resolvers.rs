@@ -116,6 +116,9 @@ pub(crate) fn parse_resolvers_directive(r: &mut ResolversSection, tokens: &[Toke
             {
                 r.resolve_retries = server_keywords::atol(a).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             }
+            if r.resolve_retries <= 0 {
+                return Err(err(kw, format!("'resolve_retries' expects a strictly positive integer as argument (was '{a}').")));
+            }
         }
         "timeout" => {
             let which = arg(tokens, 1);
@@ -130,6 +133,9 @@ pub(crate) fn parse_resolvers_directive(r: &mut ResolversSection, tokens: &[Toke
                 return Err(err(kw, format!("'timeout {which}' expects <time> as argument.")));
             }
             let d = parse_resolver_time(kw, time, || format!("<{time}> to <timeout {which}>"), &format!("<timeout {which}>"))?;
+            if d.is_zero() {
+                return Err(err(kw, format!("<timeout {which}> must not be null.")));
+            }
             if which == "retry" {
                 r.timeout_retry = d;
             } else {
@@ -296,6 +302,24 @@ pub fn parse_resolv_conf(r: &mut ResolversSection, path: &str) -> Result<Vec<Str
     Ok(warnings)
 }
 
+/// `resolvers_create_default` (`resolvers.c`, `REGISTER_PRE_CHECK`): appends the implicit
+/// `default` section built from `path` when no section is named `default` and this is not
+/// the master process. Dropped **silently** when the file cannot be read or yields no
+/// usable `nameserver` line: no alert, no warning, and the per-line warnings of
+/// `parse_resolv_conf` are discarded with it. `path` is [`RESOLV_CONF`] in `parse_str`,
+/// a fixture in the tests.
+pub(crate) fn add_implicit_default(resolvers: &mut Vec<ResolversSection>, path: &str) {
+    if super::in_master_process() || resolvers.iter().any(|r| r.name == "default") {
+        return;
+    }
+    let mut sec = ResolversSection::new("default".to_string(), 0);
+    sec.implicit = true;
+    if parse_resolv_conf(&mut sec, path).is_err() || sec.nameservers.is_empty() {
+        return;
+    }
+    resolvers.push(sec);
+}
+
 /// `cfg_post_check_resolvers`: a section without a nameserver draws a warning.
 pub(crate) fn check_resolvers(sections: &[ResolversSection]) {
     for r in sections.iter().filter(|r| r.nameservers.is_empty()) {
@@ -367,4 +391,71 @@ pub(crate) fn parse_do_resolve(
         }
     };
     Ok((crate::ast::DoResolve { var_name, resolvers, section_idx: 0, prefer_ipv4, expr }, cond))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(tag: &str, text: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("alcyon_c0241_{tag}_{}.conf", std::process::id()));
+        std::fs::write(&path, text).expect("write fixture");
+        path
+    }
+
+    #[test]
+    fn implicit_default_from_a_file_with_nameservers() {
+        let path = fixture("good", "# comment\nnameserver 127.0.0.53\nsearch example.com\nnameserver 8.8.8.8\n");
+        let mut sections = Vec::new();
+        add_implicit_default(&mut sections, path.to_str().expect("utf8 path"));
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].name, "default");
+        assert!(sections[0].implicit);
+        assert_eq!(
+            sections[0].nameservers.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            ["127.0.0.53", "8.8.8.8"]
+        );
+        assert!(sections[0].nameservers.iter().all(|n| n.addr.port() == 53 && n.from_resolv_conf));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn implicit_default_is_dropped_silently_without_nameservers() {
+        for (tag, text) in [
+            ("empty", ""),
+            ("no_nameserver", "search example.com\noptions edns0\n"),
+            ("bad_address", "nameserver not-an-address\nnameserver\n"),
+        ] {
+            let path = fixture(tag, text);
+            let mut sections = Vec::new();
+            add_implicit_default(&mut sections, path.to_str().expect("utf8 path"));
+            assert!(sections.is_empty(), "{tag}: no section when the file yields nothing usable");
+            let _ = std::fs::remove_file(&path);
+        }
+        let mut sections = Vec::new();
+        add_implicit_default(&mut sections, "/definitely/not/there/resolv.conf");
+        assert!(sections.is_empty(), "an unreadable file drops the section silently");
+    }
+
+    #[test]
+    fn implicit_default_never_replaces_a_declared_one() {
+        let path = fixture("declared", "nameserver 127.0.0.53\n");
+        let mut sections = vec![ResolversSection::new("default".to_string(), 7)];
+        add_implicit_default(&mut sections, path.to_str().expect("utf8 path"));
+        assert_eq!(sections.len(), 1);
+        assert!(!sections[0].implicit);
+        assert_eq!(sections[0].line, 7);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn implicit_default_is_not_created_in_the_master_process() {
+        let path = fixture("master", "nameserver 127.0.0.53\n");
+        super::super::set_master_process(true);
+        let mut sections = Vec::new();
+        add_implicit_default(&mut sections, path.to_str().expect("utf8 path"));
+        super::super::set_master_process(false);
+        assert!(sections.is_empty(), "the `-W` master creates no implicit section");
+        let _ = std::fs::remove_file(&path);
+    }
 }

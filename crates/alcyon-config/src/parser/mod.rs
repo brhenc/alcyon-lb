@@ -27,6 +27,7 @@ use crate::ast::{LogForwardSection, LogProfileSection, MailersSection, RingSecti
     StickRule, StickRuleType, StickTableConfigAst, TcpCheckAction, TcpCheckExpectPattern, TcpCheckExpectStatus, ResolvedTcpExpectPattern,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpResAction, TcpResContentRule,
     TcpReqSessionAction, TcpReqSessionRule, TimeoutConfig, UseBackendRule, UseServerRule,
+    BwlimDirection, BwlimFilter,
 };
 use crate::error::ConfigError;
 use crate::lexer::{lex, Token};
@@ -114,6 +115,7 @@ pub(crate) use http_hardening::*;
 pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
+pub mod ticket_keys;
 pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
 pub(crate) mod rules_tcp;
@@ -122,6 +124,8 @@ pub(crate) mod set_vars_from_map;
 pub(crate) mod rules_http;
 pub(crate) use rules_http::*;
 pub(crate) mod stick;
+pub(crate) mod spoe;
+pub(crate) use spoe::*;
 pub(crate) mod userlist;
 pub(crate) use userlist::*;
 pub(crate) use stick::*;
@@ -814,6 +818,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         list.resolve().map_err(|(line, msg)| ConfigError::new(line, 1, msg))?;
     }
 
+    // The implicit `default` section (`resolvers_create_default`): before the checks
+    // that look sections up by name, so `resolvers default` and `do-resolve(...,default)`
+    // find it when no section declares it.
+    resolvers::add_implicit_default(&mut resolvers, resolvers::RESOLV_CONF);
     resolvers::check_resolvers(&resolvers);
     check_do_resolve(&mut listens, &mut frontends, &mut backends, &resolvers)?;
     check_server_resolvers(&listens, &backends, &resolvers)?;
@@ -846,6 +854,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
             proxy_warnings
         },
         healthchecks: healthchecks.clone(),
+        http_hardening_profiles: crate::ast::take_http_hardening_profiles(),
     };
     register_checks_from_config(&config);
 
@@ -933,6 +942,22 @@ thread_local! {
     /// `-dr`: a server whose name does not resolve starts in maintenance instead of failing
     /// the load (`GTUNE_RESOLVE_DONTFAIL`).
     static RESOLVE_DONTFAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// This process is the `-W` master (no worker child yet): the implicit `default`
+    /// resolvers section is not created in it (`resolvers_create_default`'s `if (master)`).
+    static MASTER_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next [`parse_str`] on this thread runs in the `-W` master process.
+pub fn set_master_process(on: bool) {
+    MASTER_PROCESS.with(|c| c.set(on));
+}
+
+/// Whether the next [`parse_str`] on this thread runs in the `-W` master process.
+pub(crate) fn in_master_process() -> bool {
+    MASTER_PROCESS.with(|c| c.get())
 }
 
 thread_local! {
@@ -1262,7 +1287,7 @@ fn resolve_server_ssl(ssl: &mut ServerSsl) {
 }
 
 /// Decodes one base64 block (ignoring ASCII whitespace) into DER bytes; `None` if malformed.
-fn decode_pem_base64(body: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_pem_base64(body: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u8> {
         match b {
             b'A'..=b'Z' => Some(b - b'A'),
@@ -1564,11 +1589,19 @@ fn apply_ssl_default_versions(
         }
     }
     let default = global.ssl_default_server_versions;
-    let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
-    for ssl in servers.filter_map(|s| s.ssl.as_mut()) {
+    let mut servers: Vec<&mut Server> = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut())).collect();
+    for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
         let range = crate::ast::TlsRange { min: ssl.min_ver, max: ssl.max_ver }.or(default);
         ssl.min_ver = range.min;
         ssl.max_ver = range.max;
+    }
+    // The global curves default: a server that names no `curves` of its own gets it.
+    if let Some(default_curves) = &global.ssl_default_server_curves {
+        for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
+            if ssl.curves.is_none() {
+                ssl.curves = Some(default_curves.clone());
+            }
+        }
     }
     Ok(())
 }
@@ -1823,11 +1856,9 @@ pub(crate) fn parse_section_directive(
 /// 7 passing to 1 in one commit, because `thread-groups` appears in nearly every `HAProxy`
 /// reg-test. Refuse what is dangerous to ignore; keep ignoring what is merely unimplemented.
 ///
-/// `external-check` was ignored the same way until T94.
-const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &[
-    "spop-check",
-    "external-check",
-];
+/// `external-check` was ignored the same way until T94. `spop-check` was on this list until
+/// C0377 implemented it (a HAPROXY-HELLO / AGENT-HELLO exchange, `check_reply::spop`).
+const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &["external-check"];
 
 /// Options, other than checks, whose silent absence changes what reaches the server or the
 /// client, or which server is used. The same policy as the list above: by name, with the
@@ -1837,10 +1868,6 @@ const CHECK_OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[&str] = &[
 ///
 /// None of these appears in a reg-test that passed before T94.
 const OPTIONS_THAT_MUST_NOT_BE_IGNORED: &[(&str, &str)] = &[
-    (
-        "allbackups",
-        "Alcyon sends traffic to the first available backup server only, not to all of them",
-    ),
 ];
 
 
@@ -1903,6 +1930,7 @@ pub(crate) fn parse_mode(mode: &mut Mode, tokens: &[Token], kw: &Token) -> Resul
         "tcp" => *mode = Mode::Tcp,
         "health" => *mode = Mode::Health,
         "log" => *mode = Mode::Log,
+        "spop" => *mode = Mode::Spop,
         other => {
             return Err(ConfigError::new(
                 mode_token.line,
@@ -2546,6 +2574,126 @@ pub(crate) fn validate_config(
     frontends: &[FrontendSection],
     backends: &[BackendSection],
 ) -> Result<(), ConfigError> {
+    // `option allbackups` is implemented for `roundrobin`, `static-rr`, `leastconn`,
+    // `first` and `random` (any `hash-type`): another algorithm would still send
+    // everything to the first backup, which the option exists to prevent.
+    for (name, balance, allbackups) in listens
+        .iter()
+        .map(|l| (&l.name, l.balance, l.allbackups))
+        .chain(backends.iter().map(|b| (&b.name, b.balance, b.allbackups)))
+    {
+        if allbackups
+            && !matches!(
+                balance,
+                crate::ast::BalanceAlgorithm::RoundRobin
+                    | crate::ast::BalanceAlgorithm::StaticRr
+                    | crate::ast::BalanceAlgorithm::Leastconn
+                    | crate::ast::BalanceAlgorithm::First
+                    | crate::ast::BalanceAlgorithm::Random(_)
+            )
+        {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("'option allbackups' on proxy '{name}' is only implemented for 'balance roundrobin', 'static-rr', 'leastconn', 'first' and 'random' in Alcyon"),
+            ));
+        }
+    }
+    // `filter spoe`'s `use-backend`: the SPOE agent is reached through a `mode spop`
+    // backend (`flt_spoe.c`, after the SPOE file is parsed).
+    for f in frontends {
+        for filter in &f.spoe_filters {
+            let target = &filter.agent.use_backend;
+            let be_mode = backends
+                .iter()
+                .find(|b| &b.name == target)
+                .map(|b| b.mode)
+                .or_else(|| listens.iter().find(|l| &l.name == target).map(|l| l.mode));
+            let Some(mode) = be_mode else {
+                return Err(ConfigError::new(
+                    1,
+                    1,
+                    format!(
+                        "Proxy {} : unknown backend '{}' used by SPOE agent '{}'",
+                        f.name, target, filter.agent.id
+                    ),
+                ));
+            };
+            if mode != crate::ast::Mode::Spop {
+                return Err(ConfigError::new(
+                    1,
+                    1,
+                    format!(
+                        "Proxy {} : backend '{}' used by SPOE agent '{}' must use SPOP mode.",
+                        f.name, target, filter.agent.id
+                    ),
+                ));
+            }
+        }
+    }
+    // `send-spoe-group` (check_send_spoe_group, flt_spoe.c): the engine must
+    // be a `filter spoe` of the rule's own proxy (`flt_find_conf(px, ...)`;
+    // its `engine`, or the agent id when the line names none) and the group
+    // must be one of that engine's groups. Only a frontend holds `filter
+    // spoe` in Alcyon, so a backend's or a listen's rule finds no engine.
+    // The run time resolves the engine by name across proxies, so an engine
+    // id two frontends define is refused for `send-spoe-group`
+    // (docs/differences.md).
+    let check_spoe_group = |own: &[crate::ast::SpoeFilter], px: &str, engine: &str, group: &str| -> Result<(), ConfigError> {
+        let id = |filter: &crate::ast::SpoeFilter| filter.engine.clone().unwrap_or_else(|| filter.agent.id.clone());
+        let Some(filter) = own.iter().find(|filter| id(filter) == engine) else {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("Proxy '{px}': unable to find SPOE engine '{engine}' used by the send-spoe-group '{group}'."),
+            ));
+        };
+        if !filter.groups.iter().any(|g| g.name == group) {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!("Proxy '{px}': unable to find SPOE group '{group}' into SPOE engine '{engine}' configuration."),
+            ));
+        }
+        let defined_by = frontends.iter().filter(|f| f.spoe_filters.iter().any(|filter| id(filter) == engine)).count();
+        if defined_by > 1 {
+            return Err(ConfigError::new(
+                1,
+                1,
+                format!(
+                    "Proxy '{px}': send-spoe-group '{group}': SPOE engine '{engine}' is defined by more than one frontend, \
+                     which is not implemented (give each frontend's engine its own id)."
+                ),
+            ));
+        }
+        Ok(())
+    };
+    let no_filters: &[crate::ast::SpoeFilter] = &[];
+    for (own, px, req, res, tcp) in frontends
+        .iter()
+        .map(|f| (&f.spoe_filters[..], &f.name, &f.http_req_rules, &f.http_res_rules, &f.tcp_req_content_rules))
+        .chain(backends.iter().map(|b| (no_filters, &b.name, &b.http_req_rules, &b.http_res_rules, &b.tcp_req_content_rules)))
+        .chain(listens.iter().map(|l| (no_filters, &l.name, &l.http_req_rules, &l.http_res_rules, &l.tcp_req_content_rules)))
+    {
+        for rule in req.iter().filter_map(|r| match &r.action {
+            crate::ast::HttpReqAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(own, px, rule.0, rule.1)?;
+        }
+        for rule in res.iter().filter_map(|r| match &r.action {
+            crate::ast::HttpResAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(own, px, rule.0, rule.1)?;
+        }
+        for rule in tcp.iter().filter_map(|r| match &r.action {
+            crate::ast::TcpReqContentAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        }) {
+            check_spoe_group(own, px, rule.0, rule.1)?;
+        }
+    }
     // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
     // Alcyon does not implement; a mode-http proxy that sets or inherits either is refused.
     for (mode, timeouts) in frontends

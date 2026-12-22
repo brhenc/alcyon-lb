@@ -30,7 +30,7 @@ use crate::common;
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -534,6 +534,10 @@ fn h2_streams_read_the_connection_socket() {
             buf.drain(..9 + len);
         }
     }
+    // Close the client socket before the soft stop: HAProxy waits for open
+    // connections and the 5 s stop deadline would expire with it held.
+    let _ = c.shutdown(Shutdown::Both);
+    drop(c);
     common::stop(&mut child);
 
     first.sort_unstable();

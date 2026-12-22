@@ -108,6 +108,21 @@ pub fn health_transition(cur: u8, up: bool) -> u8 {
     }
 }
 
+/// The state of a server that is `cur` once `set server health stopping` moves its
+/// operational state: maintenance is kept, a drain is kept, anything else becomes stopping
+/// (`NOLB`). The counter is set by `ServerCheckState::set_stopping`.
+#[must_use]
+pub fn health_transition_stopping(cur: u8) -> u8 {
+    if cur == DRAIN_DOWN {
+        return cur;
+    }
+    match ServerStatus::from(cur) {
+        ServerStatus::Maint => cur,
+        ServerStatus::Drain => cur,
+        _ => ServerStatus::Nolb as u8,
+    }
+}
+
 impl From<u8> for ServerStatus {
     fn from(v: u8) -> Self {
         match v {
@@ -121,7 +136,7 @@ impl From<u8> for ServerStatus {
 }
 
 /// Health check configuration parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ServerCheckConfig {
     /// Time between consecutive health checks.
     pub inter: Duration,
@@ -148,6 +163,46 @@ pub struct ServerCheckConfig {
     /// An HTTP check goes as an h2 stream: `check-proto h2`, or the server's `proto h2`
     /// without a `check-proto` (T540; over TLS, `h2` selected in ALPN does it too).
     pub h2: bool,
+    /// `global.spread_checks` (0..=50): percent jitter on every reschedule
+    /// (`src/check.c`), 0 when unset. A global, not a server parameter: `start_checks`
+    /// stores it on the shared config once at start-up, so `schedule_next` reads it
+    /// without a field on `ServerCheckState` (whose size is bounded). Excluded from
+    /// the `PartialEq` below: every config is built with 0, so the dedup in
+    /// `server_check_configs` must not split on it.
+    pub spread_pct: std::sync::atomic::AtomicU8,
+}
+
+impl Clone for ServerCheckConfig {
+    fn clone(&self) -> Self {
+        Self {
+            inter: self.inter,
+            fastinter_ms: self.fastinter_ms,
+            downinter_ms: self.downinter_ms,
+            rise: self.rise,
+            fall: self.fall,
+            init_state: self.init_state,
+            timeout: self.timeout,
+            check_port: self.check_port,
+            check_addr: self.check_addr,
+            h2: self.h2,
+            spread_pct: std::sync::atomic::AtomicU8::new(self.spread_pct.load(std::sync::atomic::Ordering::Relaxed)),
+        }
+    }
+}
+
+impl PartialEq for ServerCheckConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.inter == other.inter
+            && self.fastinter_ms == other.fastinter_ms
+            && self.downinter_ms == other.downinter_ms
+            && self.rise == other.rise
+            && self.fall == other.fall
+            && self.init_state == other.init_state
+            && self.timeout == other.timeout
+            && self.check_port == other.check_port
+            && self.check_addr == other.check_addr
+            && self.h2 == other.h2
+    }
 }
 
 impl Default for ServerCheckConfig {
@@ -163,6 +218,7 @@ impl Default for ServerCheckConfig {
             check_port: None,
             check_addr: None,
             h2: false,
+            spread_pct: std::sync::atomic::AtomicU8::new(0),
         }
     }
 }
@@ -226,6 +282,11 @@ pub enum CheckSubState {
         recv_buf: Vec<u8>,
     },
     SslHelloRunning {
+        phase: u8,
+        send_offset: usize,
+        recv_buf: Vec<u8>,
+    },
+    SpopRunning {
         phase: u8,
         send_offset: usize,
         recv_buf: Vec<u8>,
@@ -470,6 +531,47 @@ impl CheckEvent {
     pub const fn is_transition(self) -> bool {
         matches!(self, CheckEvent::WentUp | CheckEvent::WentDown)
     }
+}
+
+/// The check PRNG: `ha_random32()` / `statistical_prng()` (`src/check.c`) reads a
+/// splitmix64 counter seeded once from the clock and pid. Checks only need jitter
+/// that keeps starts from lining up, so a process-wide atomic counter suffices.
+static CHECK_PRNG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn random_u32() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if CHECK_PRNG.load(Relaxed) == 0 {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
+            ^ ((std::process::id() as u64) << 32)
+            ^ 0x9E37_79B9_7F4A_7C15;
+        let _ = CHECK_PRNG.compare_exchange(0, seed, Relaxed, Relaxed);
+    }
+    let next = CHECK_PRNG.fetch_add(0x9E37_79B9_7F4A_7C15, Relaxed).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = next;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as u32
+}
+
+/// `rv -= 2 * rv * (rand / 4294967295.0)` (`src/check.c`): a jitter in
+/// `[-range, +range]`, truncated toward zero as the C `(int)` cast does.
+pub(crate) fn spread_delta(range: u32) -> i64 {
+    let r = i64::from(range);
+    r - 2 * r * i64::from(random_u32()) / 4_294_967_295
+}
+
+/// Jitters `base` by up to `pct` percent, as `src/check.c` does on every
+/// reschedule: `rv = base * pct / 100`, then [`spread_delta`], so the result
+/// lands in `[base - rv, base + rv]` and never below 0.
+#[must_use]
+pub(crate) fn spread_ms(base: u32, pct: u8) -> u32 {
+    if pct == 0 || base == 0 {
+        return base;
+    }
+    let range = base * u32::from(pct) / 100;
+    i64::from(base).saturating_add(spread_delta(range)).max(0) as u32
 }
 
 impl ServerCheckState {
@@ -769,6 +871,16 @@ impl ServerCheckState {
         }
     }
 
+    /// `set server health stopping`: the counter goes to full health, as for `health up`
+    /// (`cli_parse_set_server`, `src/server.c`), and the operational state becomes stopping
+    /// (`NOLB`), unless the server is in maintenance or draining.
+    pub fn set_stopping(&mut self) {
+        self.health = self.full_health();
+        if self.admin != ServerStatus::Drain && self.status != ServerStatus::Maint && self.status != ServerStatus::Drain {
+            self.status = ServerStatus::Nolb;
+        }
+    }
+
     /// The value published in `Proxy::server_statuses`: the status, or [`DRAIN_DOWN`].
     #[must_use]
     pub fn published(&self) -> u8 {
@@ -861,7 +973,7 @@ impl ServerCheckState {
     #[must_use]
     pub fn schedule_next(&self, now: Tick) -> Tick {
         let ms = u32::try_from(self.interval().as_millis()).unwrap_or(u32::MAX);
-        now.add(ms)
+        now.add(spread_ms(ms, self.config.spread_pct.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// `srv_getinter()` (`src/check.c`): `inter` while fully healthy, `downinter` once the
@@ -1486,7 +1598,7 @@ fn server_state_header(check: &ServerCheckState, proxies: &crate::table::Table) 
         px.name,
         me.map_or("", |s| s.name()),
         crate::engine::log_hostname(),
-        me.and_then(|s| s.weight()).unwrap_or(1),
+        me.and_then(|s| s.effective_weight()).unwrap_or(1),
         total_weight(px),
         me.map_or(0, |s| s.actconn()),
         be_streams,
@@ -2209,6 +2321,7 @@ pub fn step_check(
                 | CheckSubState::MysqlRunning { .. }
                 | CheckSubState::PgsqlRunning { .. } => ("L7TOUT", "Layer7 timeout", None),
                 CheckSubState::SslHelloRunning { .. } => ("L6TOUT", "Layer6 timeout", None),
+                CheckSubState::SpopRunning { .. } => ("L7TOUT", "Layer7 timeout", None),
                 CheckSubState::TcpRunning { step_idx, .. } => {
                     tcp_timeout_status(tcp_steps_of(check), *step_idx)
                 }
@@ -2375,6 +2488,14 @@ pub fn step_check(
                             };
                             progress_ssl_hello_check(check, fdtab, poller, now, duration)
                         }
+                        Some(ResolvedCheckConfig::Spop) => {
+                            check.run.sub_state = CheckSubState::SpopRunning {
+                                phase: 0,
+                                send_offset: 0,
+                                recv_buf: Vec::new(),
+                            };
+                            progress_spop_check(check, fdtab, poller, now, duration)
+                        }
                         _ => {
                             cleanup_check_socket(check, fdtab, poller);
                             let next = check.schedule_next(now);
@@ -2426,6 +2547,9 @@ pub fn step_check(
             }
             CheckSubState::SslHelloRunning { .. } => {
                 progress_ssl_hello_check(check, fdtab, poller, now, duration)
+            }
+            CheckSubState::SpopRunning { .. } => {
+                progress_spop_check(check, fdtab, poller, now, duration)
             }
             CheckSubState::Idle => {
                 cleanup_check_socket(check, fdtab, poller);
@@ -2487,7 +2611,8 @@ pub fn step_check(
             | ResolvedCheckConfig::Ldap
             | ResolvedCheckConfig::Mysql { .. }
             | ResolvedCheckConfig::Pgsql { .. }
-            | ResolvedCheckConfig::SslHello => {
+            | ResolvedCheckConfig::SslHello
+            | ResolvedCheckConfig::Spop => {
                 match connect_check(proxies, check, None, true) {
                     Ok((sock, _)) => {
                         let raw_fd = sock.as_raw_fd();
@@ -4987,6 +5112,93 @@ fn progress_ssl_hello_check(
     Ok(CheckStep::pending(Some(next)))
 }
 
+/// The HAPROXY-HELLO frame `option spop-check` sends, byte for byte as
+/// `do_parse_spop_check_opt`'s `spop_req` (src/tcpcheck.c): length 78, type 1,
+/// FIN only, stream/frame ids 0, then `supported-versions="2.0"`,
+/// `max-frame-size=16380`, `capabilities=""`, `healthcheck=true`.
+const SPOP_HELLO: &[u8] = &[
+    0x00, 0x00, 0x00, 0x4e, // frame length
+    0x01, // HAPROXY-HELLO
+    0x00, 0x00, 0x00, 0x01, // flags: FIN
+    0x00, 0x00, // stream-id, frame-id
+    0x12, b's', b'u', b'p', b'p', b'o', b'r', b't', b'e', b'd', b'-', b'v', b'e', b'r', b's', b'i', b'o', b'n', b's',
+    0x08, 0x03, b'2', b'.', b'0',
+    0x0e, b'm', b'a', b'x', b'-', b'f', b'r', b'a', b'm', b'e', b'-', b's', b'i', b'z', b'e',
+    0x03, 0xfc, 0xf0, 0x06, // 16380 as a varint
+    0x0c, b'c', b'a', b'p', b'a', b'b', b'i', b'l', b'i', b't', b'i', b'e', b's',
+    0x08, 0x00,
+    0x0b, b'h', b'e', b'a', b'l', b't', b'h', b'c', b'h', b'e', b'c', b'k',
+    0x11, // T_BOOL with the true flag
+];
+
+#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+fn progress_spop_check(
+    check: &mut ServerCheckState,
+    fdtab: &mut FdTab,
+    poller: &mut Poller,
+    now: Tick,
+    duration: u32,
+) -> io::Result<CheckStep> {
+    // The caller sets `SpopRunning` on a connected check socket; anything else
+    // abandons the run, as the other protocol checks do.
+    let (Some(raw_fd), Some(sock), CheckSubState::SpopRunning { mut phase, mut send_offset, mut recv_buf }) =
+        (check.run.check_fd, check.sock.as_ref(), check.run.sub_state.clone())
+    else {
+        cleanup_check_socket(check, fdtab, poller);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+        let next = check.schedule_next(now);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+        return Ok(CheckStep::pending(Some(next)));  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+    };
+
+    if phase == 0 {
+        while send_offset < SPOP_HELLO.len() {
+            match check.xprt.send(sock.as_fd(), &SPOP_HELLO[send_offset..]) {
+                Ok(Io::Done(n)) => {
+                    send_offset += n;
+                }
+                Ok(Io::WouldBlock) => {
+                    fdtab.clear_ready(raw_fd, false, true);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    check.run.sub_state = CheckSubState::SpopRunning {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        phase,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        send_offset,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        recv_buf,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    };
+                    return Ok(CheckStep::pending(Some(check.exp)));  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                }
+                Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    cleanup_check_socket(check, fdtab, poller);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    let event = check.on_failure_full(  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        "L7RSP",  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        "Layer7 invalid response",  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        duration,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        None,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        None,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    );
+                    let next = check.schedule_next(now);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    check.next_check = next;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    return Ok(CheckStep {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        next: Some(next),  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                        event,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    });
+                }
+            }
+        }
+        phase = 1;
+        send_offset = 0;
+        fdtab.set_interest(raw_fd, Interest::READ);
+        let _ = poller.modify(sock.as_fd(), u64::try_from(raw_fd).unwrap_or(0), true, false);
+    }
+
+    // Phase 1, the only other phase: read the AGENT-HELLO. True once nothing
+    // more is coming: the server closed, or one buffer is full.
+    let eof = recv_check_reply(&mut check.xprt, sock.as_fd(), &mut recv_buf);
+    let Some(v) = check_reply::spop(&recv_buf, eof) else {
+        fdtab.clear_ready(raw_fd, true, false);
+        check.run.sub_state = CheckSubState::SpopRunning { phase, send_offset, recv_buf };
+        return Ok(CheckStep::pending(Some(check.exp)));
+    };
+    Ok(finish_reply(check, fdtab, poller, now, duration, v))
+}
+
 #[cfg(test)]
     /// S3: a finished check's run goes to the `check_run` pool and the next check takes it.
     #[test]
@@ -5464,6 +5676,45 @@ mod tests {
         assert_eq!(health_transition(DRAIN_DOWN, true), drain);
         assert_eq!(health_transition(down, true), up);
         assert_eq!(health_transition(up, false), down);
+    }
+
+    /// `set server health stopping` on a server that is up, down, draining or in maintenance
+    /// (`health_transition_stopping`): maintenance and drain are kept, anything else becomes
+    /// stopping.
+    #[test]
+    fn health_transition_stopping_keeps_drain_and_maintenance() {
+        let (up, drain, down) = (ServerStatus::Up as u8, ServerStatus::Drain as u8, ServerStatus::Down as u8);
+        assert_eq!(health_transition_stopping(ServerStatus::Maint as u8), ServerStatus::Maint as u8);
+        assert_eq!(health_transition_stopping(drain), drain);
+        assert_eq!(health_transition_stopping(DRAIN_DOWN), DRAIN_DOWN);
+        assert_eq!(health_transition_stopping(up), ServerStatus::Nolb as u8);
+        assert_eq!(health_transition_stopping(down), ServerStatus::Nolb as u8);
+    }
+
+    /// `set_stopping` sets the counter to full health and moves the operational state to
+    /// stopping, unless the server is in maintenance or draining.
+    #[test]
+    fn set_stopping_sets_full_health_and_moves_the_state() {
+        let config = ServerCheckConfig { rise: 2, fall: 2, ..ServerCheckConfig::default() };
+        let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), config, Tick(0));
+        s.status = ServerStatus::Up;
+        s.health = 0;
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Nolb);
+        assert_eq!(s.health, 3);
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Nolb);
+        s.status = ServerStatus::Drain;
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Drain);
+        s.status = ServerStatus::Maint;
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Maint);
+        s.status = ServerStatus::Down;
+        s.admin = ServerStatus::Drain;
+        s.set_stopping();
+        assert_eq!(s.status, ServerStatus::Down);
+        assert_eq!(s.published(), DRAIN_DOWN);
     }
 
     /// The `status` column of a server whose check is off but which runs: `no check`.
@@ -6144,6 +6395,28 @@ mod hana_tests {
         assert!(s.on_health_adjust(alcyon_config::OnErrorMode::FastInter, HanaStatus::L4Err, 1).is_none());
         assert_eq!(s.on_health_adjust(alcyon_config::OnErrorMode::FailCheck, HanaStatus::L4Err, 1), Some(CheckEvent::WentDown));
         assert_eq!(s.on_health_adjust(alcyon_config::OnErrorMode::FailCheck, HanaStatus::L4Err, 1), Some(CheckEvent::Failed));
+    }
+
+    /// `spread_ms` jitters within ±pct of the base and never below 0; 0% is exact.
+    #[test]
+    fn spread_ms_stays_within_range() {
+        assert_eq!(spread_ms(2000, 0), 2000);
+        assert_eq!(spread_ms(0, 50), 0);
+        for _ in 0..200 {
+            let v = spread_ms(2000, 50);
+            assert!((1000..=3000).contains(&v), "{v}");
+            let v = spread_ms(100, 50);
+            assert!(v <= 150 && v <= 100 + 50, "{v}");
+        }
+    }
+
+    /// `spread_delta` is bounded by the range it is given.
+    #[test]
+    fn spread_delta_is_bounded() {
+        for _ in 0..200 {
+            let d = spread_delta(500);
+            assert!((-500..=500).contains(&d), "{d}");
+        }
     }
 
     /// A timeout while a step that is not an expect was running (the request still

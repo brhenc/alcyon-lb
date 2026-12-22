@@ -129,14 +129,15 @@ fn alcyon_c_opens_the_ca_file_of_a_tls_server() {
 }
 
 /// A tuning keyword is accepted, and the operator is told it does nothing.
-/// `HAProxy` 3.5-dev8: `server s1 ... slowstart 10s` is valid.
+/// `HAProxy` 3.6-dev1: `server s1 ... strict-maxconn` is valid. (This test used
+/// `slowstart` until C0247 implemented it.)
 #[test]
 fn alcyon_c_warns_about_a_tuning_keyword_it_ignores() {
-    let (code, text) = check("slowstart.cfg", &format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 slowstart 10s\n"));
+    let (code, text) = check("strictmaxconn.cfg", &format!("{DEFAULTS}backend b\n  server s1 127.0.0.1:8080 strict-maxconn\n"));
     assert_eq!(code, Some(0), "{text}");
     assert!(
-        text.contains("warning") && text.contains("slowstart"),
-        "`slowstart` is ignored, and nothing said so:\n{text}"
+        text.contains("warning") && text.contains("strict-maxconn"),
+        "`strict-maxconn` is ignored, and nothing said so:\n{text}"
     );
 }
 
@@ -361,12 +362,14 @@ fn option_redispatch_in_defaults_is_inherited() {
 
 /// An option that changes what reaches the server is refused rather than ignored.
 /// `HAProxy` 3.5-dev8 accepts `option allbackups` in a backend and sends traffic to all the
-/// backup servers; Alcyon does not. (`option forwarded` was the example until T124 implemented
-/// it, `http-drop-request-trailers` until T381, `srvtcpka` and `tcpka` until TCPKA.) A
-/// tuning option is accepted with a warning.
+/// backup servers; Alcyon does that for `roundrobin`, `static-rr`, `leastconn`, `first`
+/// and `random` and refuses the option with a hash algorithm (the example used to be
+/// `leastconn`, until it was implemented). (`option forwarded` was the example until
+/// T124 implemented it, `http-drop-request-trailers` until T381, `srvtcpka` and `tcpka`
+/// until TCPKA.) A tuning option is accepted with a warning.
 #[test]
 fn alcyon_c_refuses_an_option_it_cannot_honour_and_warns_about_tuning() {
-    let (code, text) = check("trailers.cfg", &format!("{DEFAULTS}backend b\n  option allbackups\n  server s1 127.0.0.1:8080\n"));
+    let (code, text) = check("trailers.cfg", &format!("{DEFAULTS}backend b\n  balance uri\n  option allbackups\n  server s1 127.0.0.1:8080\n"));
     assert_ne!(code, Some(0), "`option allbackups` was accepted and would do nothing:\n{text}");
     assert!(text.contains("allbackups"), "{text}");
 

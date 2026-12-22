@@ -11,6 +11,11 @@ use crate::{
 /// are 512 bytes, held while the stream (or its reuse, `Send::free`) lives
 const RETAINED_SEGMENTS: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    static IN_ORDER_ACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Buffer of outgoing retransmittable stream data
 #[derive(Default, Debug)]
 pub(super) struct SendBuffer {
@@ -78,6 +83,14 @@ impl SendBuffer {
     pub(super) fn ack(&mut self, mut range: Range<u64>) {
         // Clamp the range to data which is still tracked
         let base_offset = self.offset - self.unacked_len as u64;
+        if self.acks.is_empty() && range.start <= base_offset {
+            #[cfg(test)]
+            IN_ORDER_ACKS.with(|c| c.set(c.get() + 1));
+            if range.end > base_offset {
+                self.advance_unacked((range.end - base_offset) as usize);
+            }
+            return;
+        }
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
@@ -85,32 +98,34 @@ impl SendBuffer {
 
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
             let prefix = self.acks.pop_min().unwrap();
-            let mut to_advance = (prefix.end - prefix.start) as usize;
+            self.advance_unacked((prefix.end - prefix.start) as usize);
+        }
+    }
 
-            self.unacked_len -= to_advance;
-            while to_advance > 0 {
-                let front = self
-                    .unacked_segments
-                    .front_mut()
-                    .expect("Expected buffered data");
+    fn advance_unacked(&mut self, mut to_advance: usize) {
+        self.unacked_len -= to_advance;
+        while to_advance > 0 {
+            let front = self
+                .unacked_segments
+                .front_mut()
+                .expect("Expected buffered data");
 
-                if front.len() <= to_advance {
-                    to_advance -= front.len();
-                    self.unacked_segments.pop_front();
-                    self.front_trimmed = 0;
+            if front.len() <= to_advance {
+                to_advance -= front.len();
+                self.unacked_segments.pop_front();
+                self.front_trimmed = 0;
 
-                    // Shrink a deque a burst grew, but not below `RETAINED_SEGMENTS`: an emptied
-                    // deque freed here was allocated again by the next write (Alcyon T543)
-                    let cap = self.unacked_segments.capacity();
-                    if cap > RETAINED_SEGMENTS && self.unacked_segments.len() * 4 < cap {
-                        self.unacked_segments
-                            .shrink_to(RETAINED_SEGMENTS.max(self.unacked_segments.len()));
-                    }
-                } else {
-                    front.advance(to_advance);
-                    self.front_trimmed += to_advance;
-                    to_advance = 0;
+                // Shrink a deque a burst grew, but not below `RETAINED_SEGMENTS`: an emptied
+                // deque freed here was allocated again by the next write (Alcyon T543)
+                let cap = self.unacked_segments.capacity();
+                if cap > RETAINED_SEGMENTS && self.unacked_segments.len() * 4 < cap {
+                    self.unacked_segments
+                        .shrink_to(RETAINED_SEGMENTS.max(self.unacked_segments.len()));
                 }
+            } else {
+                front.advance(to_advance);
+                self.front_trimmed += to_advance;
+                to_advance = 0;
             }
         }
     }
@@ -433,6 +448,66 @@ mod tests {
         buf.ack(0..16);
         assert_eq!(aggregate_unacked(&buf), &MSG[23..]);
         assert!(buf.acks.is_empty());
+    }
+
+    #[test]
+    fn in_order_ack_bypasses_acks_range_set() {
+        let mut buf = SendBuffer::new();
+        buf.write(Bytes::from_static(b"0123456789"));
+        buf.write(Bytes::from_static(b"abcdefghij"));
+
+        // In-order prefix: bypasses self.acks
+        let before = IN_ORDER_ACKS.with(|c| c.get());
+        buf.ack(0..5);
+        assert_eq!(
+            IN_ORDER_ACKS.with(|c| c.get()) - before,
+            1,
+            "in-order ACK when self.acks is empty must take the fast path"
+        );
+        assert_eq!(aggregate_unacked(&buf), b"56789abcdefghij");
+        assert!(buf.acks.is_empty());
+
+        // Out-of-order range: must use self.acks
+        let before = IN_ORDER_ACKS.with(|c| c.get());
+        buf.ack(10..15);
+        assert_eq!(
+            IN_ORDER_ACKS.with(|c| c.get()) - before,
+            0,
+            "out-of-order ACK must not take the in-order fast path"
+        );
+        assert_eq!(aggregate_unacked(&buf), b"56789abcdefghij");
+        assert!(!buf.acks.is_empty());
+
+        // Gap-filling ACK while self.acks is non-empty: must merge through self.acks
+        let before = IN_ORDER_ACKS.with(|c| c.get());
+        buf.ack(5..10);
+        assert_eq!(
+            IN_ORDER_ACKS.with(|c| c.get()) - before,
+            0,
+            "ACK when self.acks is non-empty must merge with buffered out-of-order acks"
+        );
+        assert_eq!(aggregate_unacked(&buf), b"fghij");
+        assert!(buf.acks.is_empty());
+
+        // Duplicate ACK of already-acked data while self.acks is empty: fast no-op
+        let before = IN_ORDER_ACKS.with(|c| c.get());
+        buf.ack(0..5);
+        assert_eq!(
+            IN_ORDER_ACKS.with(|c| c.get()) - before,
+            1,
+            "duplicate ACK below base_offset must take the fast path"
+        );
+        assert_eq!(aggregate_unacked(&buf), b"fghij");
+
+        // Final in-order chunk: empties buffer via fast path
+        let before = IN_ORDER_ACKS.with(|c| c.get());
+        buf.ack(15..20);
+        assert_eq!(
+            IN_ORDER_ACKS.with(|c| c.get()) - before,
+            1,
+            "final in-order ACK must take the fast path"
+        );
+        assert!(buf.is_fully_acked());
     }
 
     fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {

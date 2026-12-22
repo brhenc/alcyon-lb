@@ -570,6 +570,48 @@ class BraceOnlyLines(unittest.TestCase):
                          {"a.rs": [6]})
 
 
+class WaivedLines(unittest.TestCase):
+    """2026-12-22, batch-1221: defensive arms (a poisoned lock, a failing socket call, a full
+    buffer) no black-box test reaches. The user accepts them in a challenges/ file; the code
+    says so where it stands, with a marker naming that file. A marker naming no challenge
+    waives nothing, so the waiver cannot be written without the record."""
+
+    C = "C-TEST-challenge-x"
+    SRC = ["fn f() {",
+           "    a();  // covercheck: waived C-TEST-challenge-x",
+           "    b();",
+           "    // covercheck: waived-begin C-TEST-challenge-x",
+           "    c();",
+           "    d();",
+           "    // covercheck: waived-end",
+           "    e();  // covercheck: waived C-NO-SUCH",
+           "}"]
+
+    def run_misses(self, waived=None):
+        changed = {"a.rs": {2, 3, 5, 6, 8}}
+        execd = {"a.rs": {2, 3, 5, 6, 8}}
+        return covercheck.misses(changed, execd, {}, source=lambda f: self.SRC,
+                                 challenge_exists=lambda c: c == self.C, waived=waived)
+
+    def test_marked_lines_naming_a_challenge_are_not_misses(self):
+        self.assertEqual(self.run_misses(), {"a.rs": [3, 8]})
+
+    def test_waived_lines_are_counted_by_challenge(self):
+        w = {}
+        self.run_misses(w)
+        self.assertEqual(w, {self.C: 3})
+
+    def test_an_unclosed_block_waives_nothing(self):
+        src = ["    // covercheck: waived-begin C-TEST-challenge-x", "    c();"]
+        self.assertEqual(covercheck.misses({"a.rs": {2}}, {"a.rs": {2}}, {}, source=lambda f: src,
+                                           challenge_exists=lambda c: True), {"a.rs": [2]})
+
+    def test_the_repository_challenge_lookup(self):
+        self.assertTrue(covercheck.challenge_exists("C-BYTESOUT-challenge-insreq-exception"))
+        self.assertFalse(covercheck.challenge_exists("C-NO-SUCH"))
+        self.assertFalse(covercheck.challenge_exists("../README"))
+
+
 class ScopedMode(unittest.TestCase):
     """T609: `covercheck.py --tests <crate>:<target>[:<filter>]` judges the changed lines by
     the selected tests only, prints the candidates and always exits 0 (advisory)."""

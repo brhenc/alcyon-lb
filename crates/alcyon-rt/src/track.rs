@@ -173,6 +173,8 @@ pub fn combine(own: ServerStatus, target: ServerStatus) -> ServerStatus {
         ServerStatus::Down
     } else if own == ServerStatus::Drain || target == ServerStatus::Drain {
         ServerStatus::Drain
+    } else if own == ServerStatus::Nolb || target == ServerStatus::Nolb {
+        ServerStatus::Nolb
     } else {
         ServerStatus::Up
     }
@@ -243,6 +245,12 @@ fn record_state_change(
     let (was_down, down) = (down_of(before), down_of(after));
     if let Some(c) = px.srv_counters(s) {
         c.state_changed(was_down, down);
+    }
+    // Coming back from stopped (`Down` or `Maint`) to running starts the
+    // `slowstart` warm-up (`srv_set_running` -> `STARTING`).
+    let stopped_of = |v: u8| matches!(ServerStatus::from(v), ServerStatus::Down | ServerStatus::Maint);
+    if stopped_of(before) && !stopped_of(after) {
+        px.srv_set().mark_up_since(s);
     }
     let pc = px.txn_counters();
     // The backend is down when no server of it is up; its own `lastchg`, `downtime` and
@@ -460,6 +468,7 @@ pub fn set_admin(proxies: &(impl crate::table::ProxyList + ?Sized), checks: &mut
 pub enum CheckOp {
     Admin(ServerStatus),
     Health(bool),
+    HealthStopping,
     Enabled(bool),
     HealthAdjust {
         on_error: alcyon_config::OnErrorMode,
@@ -600,6 +609,7 @@ fn adopt(ops: &mut Vec<(u32, CheckOp)>, p: usize, checks: &mut [crate::check::Se
         match op {
             CheckOp::Admin(to) => c.set_admin_status(to),
             CheckOp::Health(up) => c.set_health(up),
+            CheckOp::HealthStopping => c.set_stopping(),
             CheckOp::Enabled(on) => c.enabled = on,
             CheckOp::HealthAdjust { on_error, status, consecutive } => {
                 c.on_health_adjust(on_error, status, consecutive);
@@ -706,6 +716,22 @@ pub fn apply_health(proxies: &(impl crate::table::ProxyList + ?Sized), checks: &
     }
 }
 
+/// `set server health stopping` on server `s` of proxy `p` (not a tracker): the operational
+/// state becomes stopping (`NOLB`), the counter goes to full health, the admin state stays.
+pub fn apply_health_stopping(proxies: &(impl crate::table::ProxyList + ?Sized), checks: &mut [crate::check::ServerCheckState], p: usize, s: usize, cause: Cause<'_>) {
+    let Some(px) = proxies.get(p) else { return };
+    let mut ops = lock_ops(px);
+    adopt(&mut ops, p, checks);
+    if let Some(c) = checks.iter_mut().find(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED") {
+        c.set_stopping();
+        publish_view(px, c);
+        set_raw(proxies, p, s, c.published(), Kind::Op, cause);
+    } else if let Some(cur) = px.srv_set().at(s).and_then(|v| v.raw_status()) {
+        queue(&mut ops, px, s, CheckOp::HealthStopping);
+        set_raw(proxies, p, s, crate::check::health_transition_stopping(cur), Kind::Op, cause);
+    }
+}
+
 /// Applies an observed-traffic `health_adjust` trigger (`error-limit` reached) from a worker
 /// thread: queues [`CheckOp::HealthAdjust`] for the check owner, and for `mark-down` also
 /// immediately marks the server down in `Proxy::server_statuses`.
@@ -805,6 +831,26 @@ mod tests {
         let l = lines(&proxies);
         assert_eq!(l.len(), 1, "{l:?}");
         assert!(l[0].starts_with("Server b/s1 is DOWN, changed from CLI."), "{l:?}");
+    }
+
+    /// `set server health stopping` on a server whose check the caller holds: the counter goes
+    /// to full health, the operational state becomes stopping, and the published status is `NOLB`.
+    #[test]
+    fn health_stopping_from_the_check_owner_sets_full_health() {
+        let (proxies, mut check) = setup();
+        let p = check.proxy();
+        publish_check(&proxies, &mut check);
+        drop(lines(&proxies));
+
+        apply_health_stopping(&proxies, std::slice::from_mut(&mut check), p, 0, Cause::Cli);
+        assert_eq!(check.status, ServerStatus::Nolb);
+        assert_eq!(status(&proxies, p), ServerStatus::Nolb as u8);
+
+        // A change from another worker (empty slice) is queued and taken by the owner.
+        apply_health_stopping(&proxies, &mut [], p, 0, Cause::Cli);
+        assert_eq!(status(&proxies, p), ServerStatus::Nolb as u8);
+        adopt_for(&proxies, &mut check);
+        assert_eq!(check.status, ServerStatus::Nolb);
     }
 
     /// A check that passes after an `hdown` made on another worker brings a `rise 1` server

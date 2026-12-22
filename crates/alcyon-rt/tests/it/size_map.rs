@@ -66,10 +66,10 @@ fn print_struct(name: &str, total_size: usize, align: usize, mut fields: Vec<Fie
 #[test]
 #[ignore = "prints a report; run by hand"]
 fn print_size_map() {
-    use alcyon_proto::mux_h2::{H2MuxContext, H2StreamCtx, StreamEntry, StreamMap};
+    use alcyon_proto::mux_h2::{H2MuxContext, H2Stream, H2StreamCtx, StreamEntry, StreamMap};
     use alcyon_rt::buf::Buf;
-    use alcyon_rt::engine::{Proxy, ProxyIdInfo, RateCtr, SessionEntry};
-    use alcyon_rt::proxy::{H2Child, ReqText, TcpSession};
+    use alcyon_rt::engine::{Proxy, ProxyIdInfo, RateCtr, Route, SessionEntry};
+    use alcyon_rt::proxy::{ConnFacts, H2Child, ReqText, StreamLocal, TcpSession};
     use alcyon_rt::srv_rt::{ServerAddrs, ServerMaxconns, ServerNames, ServerWeights};
     use alcyon_rt::srv_set::{ServerArrays, ServerIdArrays};
     use alcyon_rt::stream::Stream;
@@ -83,115 +83,152 @@ fn print_size_map() {
         vec![
             field!(SessionEntry, sess),
             field!(SessionEntry, task),
-            field!(SessionEntry, proxy_idx),
-            field!(SessionEntry, backend_idx),
-            field!(SessionEntry, srv_backend_idx),
-            field!(SessionEntry, target_server_idx),
             field!(SessionEntry, cli_raw_fd),
-            field!(SessionEntry, srv_raw_fd),
             field!(SessionEntry, cli_interest),
-            field!(SessionEntry, srv_interest),
-            field!(SessionEntry, actconn_reclaimed),
-            field!(SessionEntry, stats_done),
-            field!(SessionEntry, be_counted),
             field!(SessionEntry, connect_log_due),
+            field!(SessionEntry, actconn_reclaimed),
             field!(SessionEntry, rate_max_due),
-            field!(SessionEntry, srv_served),
-            field!(SessionEntry, bs_id),
-            field!(SessionEntry, log_line),
-            field!(SessionEntry, log_err),
-            field!(SessionEntry, log_sd),
-            field!(SessionEntry, buf_wait),
+            field!(SessionEntry, stats_done),
+            field!(SessionEntry, route),
             field!(SessionEntry, parked),
         ],
     );
 
     print_struct(
-        "alcyon_rt::proxy::TcpSession (pub fields; private: cli: ClientSide)",
+        "alcyon_rt::engine::Route",
+        size_of::<Route>(),
+        align_of::<Route>(),
+        vec![
+            field!(Route, proxy_idx),
+            field!(Route, backend_idx),
+            field!(Route, srv_backend_idx),
+            field!(Route, target_server_idx),
+            field!(Route, srv_raw_fd),
+            field!(Route, srv_interest),
+            field!(Route, be_counted),
+            field!(Route, srv_served),
+            field!(Route, bs_id),
+            field!(Route, log_line),
+            field!(Route, log_err),
+            field!(Route, log_sd),
+            field!(Route, buf_wait),
+        ],
+    );
+
+    print_struct(
+        "alcyon_rt::proxy::TcpSession (pub fields; private: cli: ClientSide; facts and local below)",
         size_of::<TcpSession>(),
         align_of::<TcpSession>(),
         vec![
-            field!(TcpSession, parser_kind),
+            field!(TcpSession, core),
+            field!(TcpSession, facts),
+            field!(TcpSession, local),
             field!(TcpSession, cli_xprt),
-            field!(TcpSession, srv),
-            field!(TcpSession, srv_xprt),
-            field!(TcpSession, mode),
-            field!(TcpSession, client_addr),
-            field!(TcpSession, so_name),
-            field!(TcpSession, so_id),
             field!(TcpSession, proxy_hdr_err),
             field!(TcpSession, cliexp),
             field!(TcpSession, srvexp),
-            field!(TcpSession, req_uri),
-            field!(TcpSession, req_method),
-            field!(TcpSession, req_body_htx),
-            field!(TcpSession, req_headers),
-            field!(TcpSession, htx_buf),
-            field!(TcpSession, htx_tail),
-            field!(TcpSession, htx_blocks),
-            field!(TcpSession, htx_head),
-            field!(TcpSession, req_head_deferred),
-            field!(TcpSession, req_ws),
-            field!(TcpSession, cli_state),
-            field!(TcpSession, srv_state),
-            field!(TcpSession, req),
-            field!(TcpSession, rep),
-            field!(TcpSession, timeouts),
-            field!(TcpSession, be_tunnel_ms),
-            field!(TcpSession, be_queue_ms),
-            field!(TcpSession, queue),
-            field!(TcpSession, conn_retries),
-            field!(TcpSession, max_retries),
-            field!(TcpSession, cli_exp),
-            field!(TcpSession, http_request_ms),
             field!(TcpSession, keep_alive_ms),
             field!(TcpSession, req_exp),
-            field!(TcpSession, srv_exp),
-            field!(TcpSession, conn_exp),
-            field!(TcpSession, retry_after),
-            field!(TcpSession, srv_park_exp),
-            field!(TcpSession, target_addr),
-            field!(TcpSession, bc_src),
-            field!(TcpSession, bc_err),
             field!(TcpSession, bytes_in),
             field!(TcpSession, bytes_out),
-            field!(TcpSession, stick_acct_in),
             field!(TcpSession, glitches_credited),
-            field!(TcpSession, stick_out_pending),
-            field!(TcpSession, ending),
             field!(TcpSession, accept_proxy),
-            field!(TcpSession, client_proto),
-            field!(TcpSession, flags),
-            field!(TcpSession, has_htx),
-            field!(TcpSession, htx_modified),
-            field!(TcpSession, req_head_pending),
             field!(TcpSession, cli_cant_recv),
-            field!(TcpSession, srv_cant_recv),
-            field!(TcpSession, passes_ran_out),
-            field!(TcpSession, is_first_req),
             field!(TcpSession, req_idle),
-            field!(TcpSession, accept_unsafe_request),
-            field!(TcpSession, drop_req_trailers),
-            field!(TcpSession, bc_flags),
             field!(TcpSession, proxy_info),
-            field!(TcpSession, server_addr),
-            field!(TcpSession, send_proxy_header),
-            field!(TcpSession, created_at),
-            field!(TcpSession, pending_resp),
-            field!(TcpSession, fc_src),
-            field!(TcpSession, fc_dst),
             field!(TcpSession, sess_addr),
-            field!(TcpSession, inspect_exp),
-            field!(TcpSession, dr_wait),
-            field!(TcpSession, res_inspect),
-            field!(TcpSession, strm),
-            field!(TcpSession, tracked_sc),
-            field!(TcpSession, bufsize),
-            field!(TcpSession, maxrewrite),
             field!(TcpSession, h2_ctx),
             field!(TcpSession, h2_idle_start),
             field!(TcpSession, h2_role),
             field!(TcpSession, h2_flood_config),
+        ],
+    );
+
+    print_struct(
+        "alcyon_rt::proxy::ConnFacts",
+        size_of::<ConnFacts>(),
+        align_of::<ConnFacts>(),
+        vec![
+            field!(ConnFacts, parser_kind),
+            field!(ConnFacts, mode),
+            field!(ConnFacts, so_name),
+            field!(ConnFacts, so_id),
+            field!(ConnFacts, http_hardening_profile),
+            field!(ConnFacts, http_request_ms),
+            field!(ConnFacts, client_proto),
+            field!(ConnFacts, accept_unsafe_request),
+            field!(ConnFacts, fc_src),
+            field!(ConnFacts, fc_dst),
+            field!(ConnFacts, bufsize),
+            field!(ConnFacts, maxrewrite),
+        ],
+    );
+
+    print_struct(
+        "alcyon_rt::proxy::StreamLocal",
+        size_of::<StreamLocal>(),
+        align_of::<StreamLocal>(),
+        vec![
+            field!(StreamLocal, client_addr),
+            field!(StreamLocal, server_addr),
+            field!(StreamLocal, timeouts),
+            field!(StreamLocal, cli_exp),
+            field!(StreamLocal, stick_acct_in),
+            field!(StreamLocal, stick_out_pending),
+            field!(StreamLocal, passes_ran_out),
+            field!(StreamLocal, is_first_req),
+            field!(StreamLocal, created_at),
+            field!(StreamLocal, inspect_exp),
+        ],
+    );
+
+    print_struct(
+        "alcyon_rt::proxy::StreamCore",
+        size_of::<alcyon_rt::proxy::StreamCore>(),
+        align_of::<alcyon_rt::proxy::StreamCore>(),
+        vec![
+            field!(alcyon_rt::proxy::StreamCore, srv),
+            field!(alcyon_rt::proxy::StreamCore, srv_xprt),
+            field!(alcyon_rt::proxy::StreamCore, req_uri),
+            field!(alcyon_rt::proxy::StreamCore, req_method),
+            field!(alcyon_rt::proxy::StreamCore, req_body_htx),
+            field!(alcyon_rt::proxy::StreamCore, req_headers),
+            field!(alcyon_rt::proxy::StreamCore, htx_buf),
+            field!(alcyon_rt::proxy::StreamCore, htx_tail),
+            field!(alcyon_rt::proxy::StreamCore, htx_blocks),
+            field!(alcyon_rt::proxy::StreamCore, htx_head),
+            field!(alcyon_rt::proxy::StreamCore, req_head_deferred),
+            field!(alcyon_rt::proxy::StreamCore, rare),
+            field!(alcyon_rt::proxy::StreamCore, cli_state),
+            field!(alcyon_rt::proxy::StreamCore, srv_state),
+            field!(alcyon_rt::proxy::StreamCore, req),
+            field!(alcyon_rt::proxy::StreamCore, rep),
+            field!(alcyon_rt::proxy::StreamCore, be_tunnel_ms),
+            field!(alcyon_rt::proxy::StreamCore, be_queue_ms),
+            field!(alcyon_rt::proxy::StreamCore, queue),
+            field!(alcyon_rt::proxy::StreamCore, conn_retries),
+            field!(alcyon_rt::proxy::StreamCore, max_retries),
+            field!(alcyon_rt::proxy::StreamCore, srv_exp),
+            field!(alcyon_rt::proxy::StreamCore, conn_exp),
+            field!(alcyon_rt::proxy::StreamCore, retry_after),
+            field!(alcyon_rt::proxy::StreamCore, srv_park_exp),
+            field!(alcyon_rt::proxy::StreamCore, target_addr),
+            field!(alcyon_rt::proxy::StreamCore, bc_src),
+            field!(alcyon_rt::proxy::StreamCore, bc_err),
+            field!(alcyon_rt::proxy::StreamCore, ending),
+            field!(alcyon_rt::proxy::StreamCore, flags),
+            field!(alcyon_rt::proxy::StreamCore, has_htx),
+            field!(alcyon_rt::proxy::StreamCore, htx_modified),
+            field!(alcyon_rt::proxy::StreamCore, req_head_pending),
+            field!(alcyon_rt::proxy::StreamCore, srv_cant_recv),
+            field!(alcyon_rt::proxy::StreamCore, drop_req_trailers),
+            field!(alcyon_rt::proxy::StreamCore, bc_flags),
+            field!(alcyon_rt::proxy::StreamCore, send_proxy_header),
+            field!(alcyon_rt::proxy::StreamCore, pending_resp),
+            field!(alcyon_rt::proxy::StreamCore, dr_wait),
+            field!(alcyon_rt::proxy::StreamCore, res_inspect),
+            field!(alcyon_rt::proxy::StreamCore, strm),
+            field!(alcyon_rt::proxy::StreamCore, tracked_sc),
         ],
     );
 
@@ -260,7 +297,6 @@ fn print_size_map() {
             field!(H2Child, tls),
             field!(H2Child, quic_ack),
             field!(H2Child, req_abs),
-            field!(H2Child, sess_vars_at_start),
         ],
     );
 
@@ -331,7 +367,6 @@ fn print_size_map() {
             field!(H2MuxContext, graceful_goaway_sent),
             field!(H2MuxContext, highest_opened),
             field!(H2MuxContext, body_scratch),
-            field!(H2MuxContext, spare_htx),
             field!(H2MuxContext, take_rx_head),
             field!(H2MuxContext, ws_key),
         ],
@@ -456,9 +491,10 @@ fn print_size_map() {
     );
 
     eprintln!("\n=== Auxiliary & Private-Field Sizes ===");
-    eprintln!("StreamMap<(u32, H2StreamCtx)>: size={}, align={}", size_of::<StreamMap>(), align_of::<StreamMap>());
-    eprintln!("StreamEntry<'_, H2StreamCtx, u32>: size={}, align={}", size_of::<StreamEntry<'_>>(), align_of::<StreamEntry<'_>>());
+    eprintln!("StreamMap<(u32, H2Stream)>: size={}, align={}", size_of::<StreamMap>(), align_of::<StreamMap>());
+    eprintln!("StreamEntry<'_, H2Stream, u32>: size={}, align={}", size_of::<StreamEntry<'_>>(), align_of::<StreamEntry<'_>>());
     eprintln!("(u32, H2StreamCtx): size={}, align={}", size_of::<(u32, H2StreamCtx)>(), align_of::<(u32, H2StreamCtx)>());
+    eprintln!("(u32, H2Stream): size={}, align={}", size_of::<(u32, H2Stream)>(), align_of::<(u32, H2Stream)>());
     eprintln!("alcyon_rt::proxy::ClientSide: size={}, align={}", size_of::<alcyon_rt::proxy::ClientSide>(), align_of::<alcyon_rt::proxy::ClientSide>());
     eprintln!("alcyon_proto::hpack::DecodedFields: size={}, align={}", size_of::<alcyon_proto::hpack::DecodedFields>(), align_of::<alcyon_proto::hpack::DecodedFields>());
     eprintln!("alcyon_rt::srv_set::ServerArrays: size={}, align={}", size_of::<ServerArrays>(), align_of::<ServerArrays>());

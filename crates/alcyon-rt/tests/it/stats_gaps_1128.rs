@@ -11,6 +11,7 @@ use crate::common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -51,6 +52,10 @@ fn rows(level: &str, body: &str, traffic: &[&[u8]]) -> Vec<std::collections::Has
     c.write_all(b"show stat\n").unwrap();
     let mut out = Vec::new();
     let _ = c.read_to_end(&mut out);
+    // Close the CLI socket before the soft stop: HAProxy waits for open CLI
+    // connections and the 5 s stop deadline would expire with it held.
+    let _ = c.shutdown(Shutdown::Both);
+    drop(c);
     common::stop(&mut child);
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&cfg);

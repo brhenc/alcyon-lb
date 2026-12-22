@@ -2,9 +2,10 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 //! The `echo` and `wait` commands on the stats socket. Every answer was measured on `HAProxy`
-//! 3.5-dev11 over `stats socket <sock> level admin`; `T281_ORACLE=<haproxy>` runs this file
+//! 3.6-dev1 over `stats socket <sock> level admin`; `T281_ORACLE=<haproxy>` runs this file
 //! against it. `wait` yields to the scheduler and is woken by a deadline timer, so it must not
 //! stall the CLI worker; when the client shuts its side the wait answers `Interrupted. (null)`.
+//! 3.6 added `wait -u` (uninterruptible mode) to the usage text.
 
 use crate::common;
 
@@ -110,7 +111,7 @@ fn start() -> Rig {
     Rig { sock, _p: p }
 }
 
-const USAGE: &str = "Usage: wait {-h|<duration>} [condition [args...]]\n  - '-h' displays this help\n  - <duration> is the maximum wait time, optionally suffixed by the unit among\n    'us', 'ms', 's', 'm', 'h', and 'd'. ; the default unit is milliseconds.\n  - <condition> indicates what to wait for, no longer than the specified\n    duration. Supported conditions are:\n    - <none> : by default, just sleep for the specified duration.\n    - srv-removable <px>/<sv> : wait for this server to become removable.\n    - srv-unknown <px>/<sv> : wait for this server name to be available.\n    - be-removable <px> : wait for this backend to become removable.\n    - be-unknown <px> : wait for this backend name to become available.\n\n";
+const USAGE: &str = "Usage: wait {-h|[-u] <duration>} [condition [args...]]\n  - '-h' displays this help\n  - '-u' activates uninterruptible mode\n  - <duration> is the maximum wait time, optionally suffixed by the unit among\n    'us', 'ms', 's', 'm', 'h', and 'd'. ; the default unit is milliseconds.\n  - <condition> indicates what to wait for, no longer than the specified\n    duration. Supported conditions are:\n    - <none> : by default, just sleep for the specified duration.\n    - srv-removable <px>/<sv> : wait for this server to become removable.\n    - srv-unknown <px>/<sv> : wait for this server name to be available.\n    - be-removable <px> : wait for this backend to become removable.\n    - be-unknown <px> : wait for this backend name to become available.\n\n";
 
 macro_rules! check {
     ($what:expr, $got:expr, $want:expr) => {
@@ -185,6 +186,15 @@ fn wait_duration() {
 fn wait_duration_ms() {
     let r = start();
     check!("wait 500ms", cli(&r.sock, "wait 500ms"), "Done.\n\n");
+}
+
+#[test]
+fn wait_uninterruptible_flag() {
+    let r = start();
+    let (out, elapsed) = cli_timed(&r.sock, "wait -u 200");
+    check!("wait -u 200 answer", out, "Done.\n\n");
+    let secs = elapsed.as_secs_f64();
+    assert!(secs >= 0.1 && secs <= 1.6, "wait -u 200 took {secs:.3}s, expected ~0.2s");
 }
 
 #[test]

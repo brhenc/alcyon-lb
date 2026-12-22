@@ -65,6 +65,10 @@ pub struct ResolversSection {
     pub hold: ResolverHolds,
     /// `accepted_payload_size` (default 512, 12 to 65535).
     pub accepted_payload_size: u16,
+    /// Built by the parser from `/etc/resolv.conf` as `HAProxy`'s implicit
+    /// `default` section (`resolvers_create_default`), not declared. Its
+    /// nameserver socket problems are never reported at run time.
+    pub implicit: bool,
 }
 
 impl ResolversSection {
@@ -81,8 +85,19 @@ impl ResolversSection {
             timeout_retry: s(1),
             hold: ResolverHolds { valid: s(10), nx: s(30), other: s(30), refused: s(30), timeout: s(30), obsolete: Duration::ZERO },
             accepted_payload_size: 512,
+            implicit: false,
         }
     }
+}
+
+/// A `do-ocsp-request [status-var <var>] [reason-var <var>]` action of `http-request` or
+/// `tcp-request content` (`parse_do_ocsp_request`, `ssl_ocsp.c:2156`): the OCSP status of
+/// the client's certificate is written into `status_var` and the check's error reason into
+/// `reason_var` when given. A `status-var` is mandatory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoOcspRequest {
+    pub status_var: String,
+    pub reason_var: Option<String>,
 }
 
 /// A `do-resolve(<var>,<resolvers>[,<options>]) <expr>` action of `http-request` or

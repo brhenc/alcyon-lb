@@ -85,14 +85,15 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),
     kw!("namespace", Arg::Word, ROUTE),
     kw!("shard", Arg::Word, Ignore("peers only")),
-    kw!("slowstart", Arg::Delay, Ignore("the warm-up of a server coming back up")),
+    // `slowstart` is implemented in `server.rs` (C0247).
     // `source` is implemented in `server.rs` (T281); `usesrc` and `interface` stay refused here.
     kw!("strict-maxconn", Arg::None, Ignore("whether idle connections count against maxconn")),
     kw!("usesrc", Arg::None, ROUTE),
     // `interface` is `SO_BINDTODEVICE`; it needs privileges and Alcyon has no equivalent.
     kw!("interface", Arg::Word, Refuse("Alcyon does not implement SO_BINDTODEVICE; connections would be made on the wrong interface")),
     // src/check.c
-    kw!("check-pool-conn-name", Arg::Word, Ignore("health checks reusing idle connections")),
+    // Refused, not ignored, until checks can reuse pooled connections (case C0254).
+    kw!("check-pool-conn-name", Arg::Word, Refuse("health checks reusing idle pooled connections are not implemented yet")),
     kw!("check-reuse-pool", Arg::None, Ignore("health checks reusing idle connections")),
     // `check-send-proxy` / `no-check-send-proxy` are read in `server.rs` (T305).
     // `fastinter` and `downinter` are read in `server.rs` (T207) and paced in `check.rs`.
@@ -103,7 +104,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("ciphers", Arg::Word, TLS),
     kw!("ciphersuites", Arg::Word, TLS),
     kw!("client-sigalgs", Arg::Word, TLS),
-    kw!("curves", Arg::Word, TLS),
     kw!("ktls", Arg::Word, TLS),
     kw!("no-renegotiate", Arg::None, TLS),
     kw!("no-tls-tickets", Arg::None, TLS),
@@ -180,6 +180,47 @@ pub(crate) fn parse_server_delay(arg: &Token, kw: &str, server: Option<&str>) ->
         let name = server.unwrap_or("(null)");
         format!("{prefix}{what} in argument <{a}> to <{kw}> of server {name}, maximum value is 2147483647 ms (~24.8 days)..")
     })
+}
+
+/// `slowstart <time>` (`srv_parse_slowstart`, src/server.c): a time in ms as
+/// `parse_time_err(.., TIME_UNIT_MS)` reads it (`us` rounded up), stored in
+/// seconds rounded up (`(ms + 999) / 1000`); over 2147483647 ms an overflow, a
+/// non-numeric word an "unexpected character". `server` is `None` on a
+/// `default-server` line, whose name HAProxy words `(null)`.
+pub(crate) fn parse_slowstart(arg: &Token, server: Option<&str>) -> Result<u32, ConfigError> {
+    let prefix = server_prefix(server);
+    let name = server.unwrap_or("(null)");
+    let text = &arg.text;
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let bad_char = |c: char| {
+        ConfigError::new(
+            arg.line,
+            arg.col,
+            format!("{prefix}unexpected character '{c}' in 'slowstart' argument of server {name}.."),
+        )
+    };
+    if digits == 0 {
+        return Err(bad_char(text.chars().next().unwrap_or('\0')));
+    }
+    let value: u128 = text[..digits].parse().unwrap_or(u128::MAX);
+    let (mul, div): (u128, u128) = match &text[digits..] {
+        s if s.is_empty() || s.starts_with("ms") => (1, 1),
+        s if s.starts_with("us") => (1, 1000),
+        s if s.starts_with('s') => (1000, 1),
+        s if s.starts_with('m') => (60_000, 1),
+        s if s.starts_with('h') => (3_600_000, 1),
+        s if s.starts_with('d') => (86_400_000, 1),
+        s => return Err(bad_char(s.chars().next().unwrap_or('\0'))),
+    };
+    let ms = value.saturating_mul(mul).saturating_add(div - 1) / div;
+    if ms >= 0x8000_0000 {
+        return Err(ConfigError::new(
+            arg.line,
+            arg.col,
+            format!("{prefix}overflow in argument <{text}> to <slowstart> of server {name}, maximum value is 2147483647 ms (~24.8 days).."),
+        ));
+    }
+    Ok(u32::try_from((ms + 999) / 1000).unwrap_or(u32::MAX))
 }
 
 /// C's `atol`: leading blanks, a sign, then the digits there are; anything else is 0.

@@ -109,17 +109,18 @@ fn parse_authority(rest: &str) -> (usize, &str, &str) {
 /// `h1_validate_connect_authority`: the authority-form of a CONNECT must be exactly
 /// `host:port`. On success, the value `Host` must be given, when it is to be normalised.
 /// Its failures are the `invalid-connect-authority` violation (`HTTP_VIO_AUTH_CONNECT_INV`):
-/// refused, unless the violation is accepted, in which case the request is let through as
-/// received (no `Host` normalisation).
-fn validate_connect(authority: &str, host: Option<&str>, accept_unsafe: bool) -> io::Result<Option<String>> {
+/// refused, unless the option and the bit in `acc_vio` accept the violation, in which case
+/// the request is let through as received (no `Host` normalisation).
+fn validate_connect(authority: &str, host: Option<&str>, accept_unsafe: bool, acc_vio: u32) -> io::Result<Option<String>> {
+    let accepted = accept_unsafe && acc_vio & crate::vio::VIO_AUTH_CONNECT_INV != 0;
     let uri_port = match host_port(authority).filter(|p| !p.is_empty()) {
         Some(p) => p,
-        None => return if accept_unsafe { Ok(None) } else { Err(invalid("CONNECT authority without a port")) },
+        None => return if accepted { Ok(None) } else { Err(invalid("CONNECT authority without a port")) },
     };
     let uri_host = strip_port(authority, Some(uri_port));
     if uri_host.is_empty() {
         // Refused, unless the violation is accepted: then it is let through as received.
-        return if accept_unsafe { Ok(None) } else { Err(invalid("CONNECT authority without a host")) };
+        return if accepted { Ok(None) } else { Err(invalid("CONNECT authority without a host")) };
     }
     let Some(host_hdr) = host else { return Ok(None) };
     let hport = host_port(host_hdr);
@@ -128,14 +129,14 @@ fn validate_connect(authority: &str, host: Option<&str>, accept_unsafe: bool) ->
         Some(p) if !p.is_empty() => {
             if !h.eq_ignore_ascii_case(uri_host) || p != uri_port {
                 // Refused, unless the violation is accepted: then let through as received.
-                return if accept_unsafe { Ok(None) } else { Err(invalid("Host does not match the CONNECT authority")) };
+                return if accepted { Ok(None) } else { Err(invalid("Host does not match the CONNECT authority")) };
             }
             Ok(is_default_port(None, uri_port).then(|| h.to_string()))
         }
         _ => {
             if !is_default_port(None, uri_port) || !h.eq_ignore_ascii_case(uri_host) {
                 // Refused, unless the violation is accepted: then let through as received.
-                return if accept_unsafe { Ok(None) } else { Err(invalid("Host does not match the CONNECT authority")) };
+                return if accepted { Ok(None) } else { Err(invalid("Host does not match the CONNECT authority")) };
             }
             Ok(None)
         }
@@ -174,8 +175,8 @@ fn host_value<'a>(view: &HtxSliceRef<'a>, i: usize) -> Option<&'a [u8]> {
 /// # Errors
 /// The request is invalid (HAProxy answers 400): two `Host` values that differ, a CONNECT
 /// target without a port, or an authority that does not match `Host`.
-pub fn check_and_normalize(htx: &mut HtxSlice<'_>, accept_unsafe: bool) -> io::Result<bool> {
-    check_and_normalize_with(htx, accept_unsafe, Known::default())
+pub fn check_and_normalize(htx: &mut HtxSlice<'_>, accept_unsafe: bool, acc_vio: u32) -> io::Result<bool> {
+    check_and_normalize_with(htx, accept_unsafe, acc_vio, Known::default())
 }
 
 /// What the parser already knows of the head it hands to [`check_and_normalize_with`]
@@ -209,7 +210,7 @@ impl Target {
 ///
 /// # Errors
 /// As [`check_and_normalize`].
-pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, known: Known) -> io::Result<bool> {
+pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, acc_vio: u32, known: Known) -> io::Result<bool> {
     let one_host = known.one_host;
     let mut rewritten = false;
 
@@ -242,7 +243,7 @@ pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, kno
     // `http_msg_rquri2`); it is checked first so that no form of target escapes it.
     let target = known.target.or_else(|| htx.as_ref().req_line_bytes().map(|r| Target::of(r.uri)));
     debug_assert!(known.target.is_none() || known.target == htx.as_ref().req_line_bytes().map(|r| Target::of(r.uri)), "the parser's target");
-    if !accept_unsafe && target.is_some_and(|t| t.fragment) {
+    if !(accept_unsafe && acc_vio & crate::vio::VIO_URL_FRAG != 0) && target.is_some_and(|t| t.fragment) {
         return Err(invalid("a fragment in the request target"));
     }
     // The first `Host` of any request (`h1_parse_msg_hdrs`).
@@ -275,7 +276,7 @@ pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, kno
             return Err(invalid("a target without a scheme on a method other than CONNECT"));
         }
         let (start, authority, path) = parse_authority(&uri);
-        if !accept_unsafe && has_forbidden_char(authority.as_bytes()) {
+        if !(accept_unsafe && acc_vio & crate::vio::VIO_AUTH_UNPARSABLE != 0) && has_forbidden_char(authority.as_bytes()) {
             return Err(invalid("a forbidden character in the CONNECT authority"));
         }
         // RFC9112#3.2.3: the authority-form is `uri-host:port` and only that. The
@@ -283,10 +284,10 @@ pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, kno
         // before it (`a@host:port`), or a path, query or fragment after it, would make
         // it differ from the target the rules see: refused (`h1_headers_to_hdr_list`
         // checks the authority against the whole target, `HTTP_VIO_AUTH_CONNECT_INV`).
-        if !accept_unsafe && (start != 0 || !path.is_empty()) {
+        if !(accept_unsafe && acc_vio & crate::vio::VIO_AUTH_CONNECT_INV != 0) && (start != 0 || !path.is_empty()) {
             return Err(invalid("a CONNECT target that is not exactly host:port"));
         }
-        if let Some(h) = validate_connect(authority, host.as_deref(), accept_unsafe)? {
+        if let Some(h) = validate_connect(authority, host.as_deref(), accept_unsafe, acc_vio)? {
             for &i in &host_idx {
                 htx.replace_block_value(i, h.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
             }
@@ -306,24 +307,28 @@ pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, kno
     }
     let rest = &uri[scheme.len()..];
     let (auth_at, authority, path) = parse_authority(rest);
-    if !accept_unsafe && has_forbidden_char(authority.as_bytes()) {
+    if !(accept_unsafe && acc_vio & crate::vio::VIO_AUTH_UNPARSABLE != 0) && has_forbidden_char(authority.as_bytes()) {
         return Err(invalid("a forbidden character in the request authority"));
     }
     // RFC 9110 4.2.1/4.2.2: an http(s) URI with an empty host is invalid, whatever its port or
     // userinfo (dev11, `4aa4c3d27`): the target the rules see (no host) would differ from the
     // one some servers read in the URI.
-    if !accept_unsafe && strip_port(authority, host_port(authority)).is_empty() && (scheme.eq_ignore_ascii_case("http://") || scheme.eq_ignore_ascii_case("https://")) {
+    if !(accept_unsafe && acc_vio & crate::vio::VIO_AUTH_EMPTY_HOST != 0)
+        && strip_port(authority, host_port(authority)).is_empty()
+        && (scheme.eq_ignore_ascii_case("http://") || scheme.eq_ignore_ascii_case("https://"))
+    {
         return Err(invalid("an http(s) target with an empty host"));
     }
     // `mismatch-authority-host` (`HTTP_VIO_AUTH_HOST_DIFF`): a `Host` that differs from the
-    // authority and is not equivalent to it. Refused, unless the violation is accepted.
+    // authority and is not equivalent to it. Refused, unless the option and the bit accept it.
     // An empty authority host is the `empty-authority-host` violation (checked above), so it is
     // not flagged here: each violation is caught by its own check.
     if let Some(h) = host.as_deref() {
         if !strip_port(authority, host_port(authority)).is_empty()
             && !authority.eq_ignore_ascii_case(h)
             && !mismatch_is_equivalent(scheme, authority, h)
-            && !accept_unsafe {
+            && !(accept_unsafe && acc_vio & crate::vio::VIO_AUTH_HOST_DIFF != 0)
+        {
             return Err(invalid("Host does not match the request authority"));
         }
     }
@@ -389,7 +394,7 @@ mod tests {
         htx.push_req_line(method, uri, "HTTP/1.1").unwrap();
         htx.push_header("host", "h:80").unwrap();
         htx.push_eoh().unwrap();
-        check_and_normalize(&mut htx, false)
+        check_and_normalize(&mut htx, false, 0)
     }
 
     /// The H1 request-line parser refuses these two before this runs; `HAProxy`'s

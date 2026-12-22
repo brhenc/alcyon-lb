@@ -733,6 +733,9 @@ fn main() {
         alcyon_config::env::set_file(&config_files[0].display().to_string());
     }
     alcyon_config::set_resolve_dontfail(opts.ignore_resolve_fail);
+    // The `-W` master (this process, before any worker child) does not create the
+    // implicit `resolvers default` section; workers do.
+    alcyon_config::set_master_process(opts.master_worker && master_dir.is_none());
     // Set up the `default-path` context: the file starts of the merged configuration and the
     // working directory (after any `-C`), so the relative paths named in the configuration are
     // resolved against the right base when they are read. Alcyon does not `chdir()`, so every
@@ -799,10 +802,10 @@ fn main() {
     // goes out with the load ones, in the order of the lines, and `zero-warning` refuses it.
     let cond_msgs: Vec<alcyon_config::ast::global::LoadWarning> = alcyon_rt::cond_warnings(&config)
         .into_iter()
-        .map(|(line, text)| alcyon_config::ast::global::LoadWarning {
+        .map(|(line, text, style)| alcyon_config::ast::global::LoadWarning {
             line: line as usize,
             text,
-            style: alcyon_config::ast::global::WarnStyle::Spaced,
+            style,
             alert: false,
         })
         .collect();
@@ -831,6 +834,7 @@ fn main() {
                 alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
             }
             WarnStyle::Spaced => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
+            WarnStyle::SpacedQuote => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : '{}'.", w.text),
             WarnStyle::SpacedBlank => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}\n", w.text),
             WarnStyle::Tight => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}]: {}", w.text.replace("{file}", &file)),
             WarnStyle::At => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : [{file}:{line}] : {}", w.text),
@@ -1072,22 +1076,6 @@ fn main() {
         apply_renice(global);
     }
 
-    // 9b. The ACL and map files the configuration reads become the objects `show map`,
-    //     `add acl` and the other runtime commands work on, numbered in the order written.
-    alcyon_sample::patref::scan_config(&combined_config, &|line| {
-        let (file, l) = locate(&config_starts, line);
-        (file.to_string(), l)
-    }, &|path, line| {
-        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
-        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
-        // sees the resolved path.
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let (file, _) = locate(&config_starts, line);
-        config.global.as_ref()
-            .map(|g| g.default_path.resolve(path, &file, &cwd))
-            .unwrap_or_else(|| path.to_string())
-    });
-
     // 10. Enforce memory limits if requested (-m <megabytes>): a budget for `maxconn`
     //     (`engine::apply_memmax`) and `RLIMIT_DATA`, set below (tradeoff.md 6.25).
     if let Some(megs) = opts.memory_limit_mb {
@@ -1129,6 +1117,7 @@ fn main() {
         config.global.as_ref().and_then(|g| g.description.as_deref()),
     );
     alcyon_rt::stats::NBTHREAD.store(nbthread as u32, std::sync::atomic::Ordering::Relaxed);
+    alcyon_rt::stats::set_max_ssl_conns(config.global.as_ref().and_then(|g| g.maxsslconn).unwrap_or(0));
 
     // The soft limit on open files goes up to `maxsock` before any socket is opened;
     // `maxsock` counts `maxconn`, settled first.
@@ -1187,6 +1176,8 @@ fn main() {
         path: d.join(format!("{}.sock", process::id())).display().to_string(),
         addr: alcyon_config::StatsAddr::Unix(d.join(format!("{}.sock", process::id())).display().to_string()),
         mode: None,
+        uid: None,
+        gid: None,
         level: Some("admin".into()),
         expose_fd: true,
         maxconn: None,
@@ -1196,6 +1187,8 @@ fn main() {
         severity_output: alcyon_config::SeverityOutput::None,
     }));
     let stats_socket_mode = config.global.as_ref().and_then(|g| g.stats_socket_mode);
+    let stats_socket_uid = config.global.as_ref().and_then(|g| g.stats_socket_uid);
+    let stats_socket_gid = config.global.as_ref().and_then(|g| g.stats_socket_gid);
     let stats_timeout = config.global.as_ref().and_then(|g| g.stats_timeout);
     let stats_maxconn = config.global.as_ref().and_then(|g| g.stats_maxconn);
     // A `stats socket` without `level` is operator, as in HAProxy (`bind_conf->level |=
@@ -1253,6 +1246,26 @@ fn main() {
             process::exit(1);
         }
     };
+    // 9b. The ACL and map files the configuration reads become the objects `show map`,
+    //     `add acl` and the other runtime commands work on, numbered in the order written.
+    //     Runs after `build_shared_state`, which compiles the ACL expressions and creates the
+    //     live inline references: `scan_config` adopts those (users, ids in configuration
+    //     order) instead of recording a second, unreachable copy, so a CLI change reaches
+    //     the matcher (C0228).
+    alcyon_sample::patref::scan_config(&combined_config, &|line| {
+        let (file, l) = locate(&config_starts, line);
+        (file.to_string(), l)
+    }, &|path, line| {
+        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
+        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
+        // sees the resolved path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let (file, _) = locate(&config_starts, line);
+        config.global.as_ref()
+            .map(|g| g.default_path.resolve(path, &file, &cwd))
+            .unwrap_or_else(|| path.to_string())
+    });
+
     // The `-m` limit (`RLIMIT_DATA`) is set once the startup state is built, the proxies'
     // tables as the config above: whether a 1 MB limit set before them left room for them
     // depended on the host's heap layout, and when it did not the start aborted ("memory
@@ -1320,6 +1333,8 @@ fn main() {
     };
     let bind_cli = |addr: &alcyon_config::StatsAddr,
                     mode: Option<u32>,
+                    uid: Option<i32>,
+                    gid: Option<i32>,
                     backlog: i32,
                     line: usize| -> Result<(alcyon_rt::cli_listener::CliListener, String, Option<PathBuf>), alcyon_rt::engine::BindFailure> {
         use alcyon_config::StatsAddr;
@@ -1342,13 +1357,13 @@ fn main() {
         match addr {
             StatsAddr::Unix(p) => {
                 let path = Path::new(p);
-                match alcyon_rt::engine::bind_unix_listener(path, backlog) {
-                    Ok((l, path)) => {
-                        if let Some(mode) = mode {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-                        }
-                        Ok((l.into(), name, Some(path)))
+                // `bind_unix_listener` binds a temporary name, applies `mode`/`uid`/`gid`
+                // on it and renames it into place; a failed change is an error here,
+                // collected with the other bind failures (UNIXOWNER).
+                match alcyon_rt::engine::bind_unix_listener(path, backlog, mode, uid, gid) {
+                    Ok((l, path)) => Ok((l.into(), name, Some(path))),
+                    Err(err) if why(&err) == alcyon_rt::listener::UNIX_NAME_TOO_LONG => {
+                        Err(fail("unix_stream", format!("{} [{p}]", why(&err))))
                     }
                     Err(err) => Err(fail("unix_stream", format!("cannot bind UNIX socket ({}) [{p}]", why(&err)))),
                 }
@@ -1403,7 +1418,7 @@ fn main() {
     let mut cli_failures: Vec<alcyon_rt::engine::BindFailure> = Vec::new();
     let stats_socket_backlog = config.global.as_ref().and_then(|g| g.stats_socket_backlog);
     let cli_backlog = stats_socket_backlog.map_or(128, |b| b.max(1) as i32);
-    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode, cli_backlog, cli_socket_line)).transpose() {
+    let mut cli_pre = match cli_socket.as_ref().map(|a| bind_cli(a, stats_socket_mode, stats_socket_uid, stats_socket_gid, cli_backlog, cli_socket_line)).transpose() {
         Ok(pre) => pre,
         Err(f) => {
             cli_failures.push(f);
@@ -1413,7 +1428,7 @@ fn main() {
     let mut extra_pre: Vec<_> = Vec::new();
     for x in &extra_sockets {
         let level = x.level.as_deref().and_then(alcyon_rt::applet::CliLevel::parse).unwrap_or(alcyon_rt::applet::CliLevel::Operator);
-        match bind_cli(&x.addr, x.mode, x.backlog.map_or(128, |b| b.max(1) as i32), x.line) {
+        match bind_cli(&x.addr, x.mode, x.uid, x.gid, x.backlog.map_or(128, |b| b.max(1) as i32), x.line) {
             Ok((l, name, file)) => extra_pre.push((l, name, file, level, alcyon_rt::applet::SeverityOutput::from_config(x.severity_output))),
             Err(f) => cli_failures.push(f),
         }

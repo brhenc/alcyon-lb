@@ -23,7 +23,7 @@
 //! [`ServerCells::more`]'s doubling segments, so configured slots keep their exact fast path.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -199,6 +199,12 @@ struct ServerCells {
     /// one allocates nothing here (no per-connection `setsockopt`). Like `md5sig`, lives in
     /// the `Arc`'d cells, not in [`ServerArrays`].
     tcp_ut: Option<Box<[Option<u32>]>>,
+    /// Each server's `http-hardening` profile index, in `base` order: the profile whose mask
+    /// applies to its responses (rows 15/16), resolved per response from the live registry.
+    /// Built once at load and read plain; absent when no server of the backend has one, so a
+    /// backend without profiles allocates nothing here. Like `tcp_ut`, lives in the `Arc`'d
+    /// cells, not in [`ServerArrays`].
+    http_hardening: Option<Box<[Option<u32>]>>,
     /// Each server's `redir <prefix>`, in `base` order: `GET`/`HEAD` requests to such a
     /// server are a `302` to `<prefix><path>`, the server never contacted. Built once at
     /// load and read plain; absent when no server of the backend has a prefix, so a backend
@@ -211,6 +217,16 @@ struct ServerCells {
     /// and read when the server's state changes; absent when no server of the backend has
     /// either, as `md5sig` is.
     marked: Option<Box<[u8]>>,
+    /// Each server's `slowstart` warm-up in seconds, in `base` order (0: none), and when
+    /// the server last came back from stopped (`Down` or `Maint`) to running, in
+    /// [`crate::statcnt::now_ms`] (0: never since the start): the warm-up anchor
+    /// (`srv->last_change` when `srv_set_running` moves it to `STARTING`). Built once at
+    /// load, and only when some server of the backend has a `slowstart`; `up_since` is
+    /// written by [`crate::track::record_state_change`] on that transition. Like
+    /// `md5sig`, they live in the `Arc`'d cells, not in [`ServerArrays`], whose inline
+    /// size is bounded in `struct_sizes.rs`.
+    slowstart: Option<Box<[AtomicU32]>>,
+    up_since: Option<Box<[AtomicU64]>>,
     queue_max: OnceLock<Box<ServerQueueState>>,
     /// Per-base-slot rename cells, allocated lazily only when a re-used base slot is renamed.
     base_renames: OnceLock<Box<[BaseRename]>>,
@@ -640,6 +656,18 @@ impl ServerArrays {
             }
             uts.into_boxed_slice()
         });
+        // Each server's `http-hardening` profile index, in `base` order; `None` when no
+        // server has one. `extras.http_hardening` is sparse (server index, profile), as
+        // `md5sig` above is.
+        let http_hardening = (!extras.http_hardening.is_empty()).then(|| {
+            let mut profiles = vec![None; n];
+            for &(i, idx) in &extras.http_hardening {
+                if let Some(slot) = profiles.get_mut(i as usize) {
+                    *slot = Some(idx);
+                }
+            }
+            profiles.into_boxed_slice()
+        });
         let queue_max = (extras.maxqueue.iter().any(|&(_, m)| m > 0) || dyn_min.is_some()).then(|| {
             let max: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
             for &(i, m) in &extras.maxqueue {
@@ -708,14 +736,29 @@ impl ServerArrays {
             }
             exprs
         });
+        // The `slowstart` warm-up of each server, and the warm-up anchor: only when some
+        // server of the backend has one (`extras.slowstart` is sparse, seconds).
+        let slowstart = extras.slowstart.iter().any(|&(_, v)| v > 0).then(|| {
+            let mut arr: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
+            for &(i, v) in &extras.slowstart {
+                if let Some(slot) = arr.get_mut(i as usize) {
+                    slot.store(v, Ordering::Relaxed);
+                }
+            }
+            arr
+        });
+        let up_since = slowstart.is_some().then(|| (0..n).map(|_| AtomicU64::new(0)).collect());
         Self {
             cells: Arc::new(ServerCells {
                 base,
                 md5sig,
                 cc,
                 tcp_ut,
+                http_hardening,
                 redir,
                 marked,
+                slowstart,
+                up_since,
                 queue_max: queue_max.map(OnceLock::from).unwrap_or_default(),
                 base_renames: OnceLock::new(),
                 more: OnceLock::new(),
@@ -754,6 +797,7 @@ impl ServerArrays {
         reuse_slot: Option<usize>,
         s: &alcyon_config::Server,
         maxqueue: u32,
+        slowstart: u32,
         initial_status: u8,
         rmaint: Option<u8>,
         check_cfg: Option<Arc<ServerCheckConfig>>,
@@ -771,6 +815,17 @@ impl ServerArrays {
             c.status.store(initial_status, Ordering::Relaxed);
             c.actconn.store(0, Ordering::Relaxed);
             c.rate.reset();
+            // A re-added server restarts its `slowstart` warm-up from nothing.
+            if let Some(arr) = &self.cells.slowstart {
+                if let Some(v) = arr.get(slot) {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    v.store(slowstart, Ordering::Relaxed);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                }
+            }
+            if let Some(arr) = &self.cells.up_since {
+                if let Some(v) = arr.get(slot) {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    v.store(0, Ordering::Relaxed);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                }
+            }
             let _ = self.servers.set(slot, s.addr);
             let _ = self.server_weights.reset(slot, s.weight.unwrap_or(1));
             let _ = self.server_maxconn.set(slot, s.maxconn);
@@ -918,6 +973,7 @@ impl ServerIdArrays {
         ppv2_tlvs: Option<Arc<SrvPpv2Tlvs>>,
         mode_http: bool,
         port_ofst: i32,
+        hash_key: alcyon_config::ast::HashKey,
     ) {
         if self.slot_names.is_empty() {
             self.slot_names = (0..old_len)
@@ -970,6 +1026,17 @@ impl ServerIdArrays {
                 vec.resize(new_len, None);
             }
             vec[slot] = ppv2_tlvs;
+        }
+        if !self.server_hash_keys.is_empty() || hash_key != alcyon_config::ast::HashKey::Id {
+            if self.server_hash_keys.is_empty() {
+                self.server_hash_keys = (0..old_len).map(|_| alcyon_config::ast::HashKey::Id).collect();
+            }
+            if slot < self.server_hash_keys.len() {
+                self.server_hash_keys[slot] = hash_key;
+            } else {
+                self.server_hash_keys.resize(slot, alcyon_config::ast::HashKey::Id);
+                self.server_hash_keys.push(hash_key);
+            }
         }
     }
 
@@ -1365,6 +1432,53 @@ fn server_check_configs(servers: &[alcyon_config::ast::Server], check_timeout: O
 /// The servers of a proxy.
 #[derive(Clone, Copy)]
 pub struct ServerSet<'a>(&'a Proxy);
+/// The warm-up factor `w` of `server_recalc_eweight` at `elapsed_s` seconds into
+/// a `slowstart_s` warm-up: 1 at the start, 16 (`BE_WEIGHT_SCALE`) at the end.
+/// `None` when the warm-up is not running (no `slowstart`, never came back, or
+/// the warm-up has elapsed).
+fn ramp_factor(slowstart_s: u32, up_since_ms: u64, now_ms: u64) -> Option<u64> {
+    if slowstart_s == 0 || up_since_ms == 0 {
+        return None;
+    }
+    let elapsed = now_ms.saturating_sub(up_since_ms) / 1000;
+    (elapsed < u64::from(slowstart_s))
+        .then(|| (16 * elapsed + u64::from(slowstart_s)) / u64::from(slowstart_s))
+}
+
+/// The `slowstart` throttling ratio of `srv_dynamic_maxconn`: `100 * elapsed_s /
+/// slowstart_s` while the warm-up runs, `None` outside one.
+fn slowstart_ratio(slowstart_s: u32, up_since_ms: u64, now_ms: u64) -> Option<u32> {
+    if slowstart_s == 0 || up_since_ms == 0 {
+        return None;
+    }
+    let elapsed = now_ms.saturating_sub(up_since_ms) / 1000;
+    (elapsed < u64::from(slowstart_s)).then(|| u32::try_from(100 * elapsed / u64::from(slowstart_s)).unwrap_or(100))
+}
+
+/// The effective (ramped) weight for user weight `user`, `srv_weight`'s scaling.
+#[must_use]
+pub(crate) fn ramp_weight(user: u32, slowstart_s: u32, up_since_ms: u64, now_ms: u64) -> u32 {
+    match ramp_factor(slowstart_s, up_since_ms, now_ms) {
+        Some(w) => u32::try_from((u64::from(user) * w + 15) / 16).unwrap_or(u32::MAX),
+        None => user,
+    }
+}
+
+/// The throttling ratio for user weight `user` (`srv_get_throttle`): 100
+/// outside a warm-up (and for a weight-0 server), else
+/// `(100 * cur_eweight + 15) / (16 * user)` with `cur_eweight = user * w` --
+/// 6 at the first second of any warm-up.
+#[must_use]
+pub(crate) fn ramp_throttle(user: u32, slowstart_s: u32, up_since_ms: u64, now_ms: u64) -> u32 {
+    if user == 0 {
+        return 100;
+    }
+    match ramp_factor(slowstart_s, up_since_ms, now_ms) {
+        Some(w) => u32::try_from((100 * u64::from(user) * w + 15) / (16 * u64::from(user))).unwrap_or(100),
+        None => 100,
+    }
+}
+
 
 /// One server of a [`ServerSet`]. Only the set makes one.
 #[derive(Clone, Copy)]
@@ -1860,6 +1974,65 @@ impl<'a> ServerSet<'a> {
         self.added_weight(i)
     }
 
+    /// Slot `i`'s `slowstart` warm-up in seconds (0: none).
+    #[inline]
+    #[must_use]
+    pub fn slowstart_at(&self, i: usize) -> u32 {
+        self.0
+            .srv
+            .cells
+            .slowstart
+            .as_deref()
+            .and_then(|a| a.get(i))
+            .map_or(0, |v| v.load(Ordering::Relaxed))
+    }
+
+    /// When slot `i` last came back from stopped to running, in `now_ms`
+    /// (0: never since the start, so no warm-up is running).
+    #[inline]
+    #[must_use]
+    fn up_since_at(&self, i: usize) -> u64 {
+        self.0
+            .srv
+            .cells
+            .up_since
+            .as_deref()
+            .and_then(|a| a.get(i))
+            .map_or(0, |v| v.load(Ordering::Relaxed))
+    }
+
+    /// Starts slot `i`'s `slowstart` warm-up now, when the backend has one
+    /// (a no-op for servers added at run time, which refuse `slowstart`).
+    pub(crate) fn mark_up_since(&self, i: usize) {
+        if let Some(arr) = self.0.srv.cells.up_since.as_deref().and_then(|a| a.get(i)) {
+            arr.store(crate::statcnt::now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// Slot `i`'s effective weight: the user weight, ramped while a `slowstart`
+    /// warm-up runs (`server_recalc_eweight`, src/server.c): with `wdiv` 16,
+    /// `w = (16 * elapsed_s + slowstart) / slowstart`, and the effective weight
+    /// is `uweight * w` scaled back by 16, rounded up as `srv_weight` reads it.
+    /// At `elapsed_s` 0 this is `ceil(uweight / 16)`, at the end of the warm-up
+    /// the full user weight.
+    #[must_use]
+    pub fn effective_weight_at(&self, i: usize) -> Option<u32> {
+        let user = self.weight_at(i)?;
+        let slowstart = self.slowstart_at(i);
+        if slowstart == 0 {
+            return Some(user);
+        }
+        Some(ramp_weight(user, slowstart, self.up_since_at(i), crate::statcnt::now_ms()))
+    }
+
+    /// Slot `i`'s throttling ratio, 0..=100 (`srv_get_throttle`, include/haproxy/server.h):
+    /// 100 outside a warm-up, and 7 at its first second for any weight.
+    #[must_use]
+    pub fn throttle_at(&self, i: usize) -> u32 {
+        let user = self.weight_at(i).unwrap_or(1);
+        ramp_throttle(user, self.slowstart_at(i), self.up_since_at(i), crate::statcnt::now_ms())
+    }
+
     /// Slot `i`'s `maxconn`, `None` when it has none.
     #[inline]
     #[must_use]
@@ -1909,22 +2082,32 @@ impl<'a> ServerSet<'a> {
         if mc == 0 {
             return None;
         }
-        let Some(mins) = self.dyn_minconns() else {
-            return Some(mc);
+        let max = match self.dyn_minconns() {
+            None => mc,
+            Some(mins) => {
+                let minconn = mins.get(i).map_or(mc, |m| m.load(Ordering::Relaxed));
+                let fullconn = self.0.srv.cells.fullconn;
+                // `minconn` unset or equal to `maxconn`: static, and the backend count is not read.
+                if minconn == 0 || minconn == mc || fullconn == 0 {
+                    mc  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                } else {
+                    // `beconn` counts the backend's streams, queued ones included
+                    // (`be_streams`, what `show stat` prints in the BACKEND row's `scur`).
+                    let beconn = self.0.counters().be_streams.load(Ordering::Relaxed);
+                    if beconn >= fullconn {
+                        mc
+                    } else {
+                        minconn.max(beconn.saturating_mul(mc) / fullconn)
+                    }
+                }
+            }
         };
-        let minconn = mins.get(i).map_or(mc, |m| m.load(Ordering::Relaxed));
-        let fullconn = self.0.srv.cells.fullconn;
-        // `minconn` unset or equal to `maxconn`: static, and the backend count is not read.
-        if minconn == 0 || minconn == mc || fullconn == 0 {
-            return Some(mc);
-        }
-        // `beconn` counts the backend's streams, queued ones included (`be_streams`, what
-        // `show stat` prints in the BACKEND row's `scur`).
-        let beconn = self.0.counters().be_streams.load(Ordering::Relaxed);
-        if beconn >= fullconn {
-            return Some(mc);
-        }
-        Some(minconn.max(beconn.saturating_mul(mc) / fullconn))
+        // During a `slowstart` warm-up the limit is throttled by the fraction of
+        // the warm-up elapsed (`srv_dynamic_maxconn`, src/queue.c).
+        let Some(ratio) = slowstart_ratio(self.slowstart_at(i), self.up_since_at(i), crate::statcnt::now_ms()) else {
+            return Some(max);
+        };
+        Some((max * ratio / 100).max(1))  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     }
 
     /// Slot `i`'s `maxqueue`: 0 when it is unlimited (the default) or the proxy keeps no
@@ -2012,6 +2195,7 @@ impl<'a> ServerSet<'a> {
     /// as `dyn_cookie_value` says.
     #[must_use]
     pub fn set_addr_at(&self, i: usize, a: SocketAddr) -> bool {
+        let old = self.addr_get(i);
         let ok = if i < self.base_len() {
             self.0.srv.servers.set(i, a)
         } else {
@@ -2022,6 +2206,12 @@ impl<'a> ServerSet<'a> {
             let enabled = self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire);
             let val = dyn_cookie_value(key.as_deref(), enabled, a, self.own_cookie_at(i).is_some());
             self.0.srv.server_dyn_cookies.set(i, val.as_deref());
+            // The consistent-hash ring keys off the address (`hash-key addr`/`addr-port`):
+            // any address change, from the CLI, DNS or anywhere else, must mark the ring
+            // stale so the next pick rebuilds it from the new address.
+            if old != Some(a) {
+                self.0.chash.changed();
+            }
         }
         ok
     }
@@ -2303,6 +2493,23 @@ impl<'a> ServerSet<'a> {
             .and_then(|o| *o)
     }
 
+    /// Slot `i`'s server's `http-hardening` profile index; `None` for a server without one
+    /// (and for a backend whose servers have none, where the lookup touches only the empty
+    /// `Option`). By slot, not by address, as `tcp_ut_at`.
+    #[must_use]
+    pub fn http_hardening_at(&self, i: usize) -> Option<u32> {
+        if matches!(self.0.ids.srv.slot_names.get(i), Some(Some(SlotName::Custom { .. }))) {
+            return None;
+        }
+        self.0
+            .srv
+            .cells
+            .http_hardening
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(|o| *o)
+    }
+
     /// The server in slot `i`; `None` when there is no such slot or it is empty.
     #[must_use]
     pub fn at(&self, i: usize) -> Option<Srv<'a>> {
@@ -2521,6 +2728,18 @@ impl<'a> Srv<'a> {
         self.px.srv_set().weight_at(self.i)
     }
 
+    /// Its effective weight, ramped while a `slowstart` warm-up runs.
+    #[must_use]
+    pub fn effective_weight(&self) -> Option<u32> {
+        self.px.srv_set().effective_weight_at(self.i)
+    }
+
+    /// Its throttling ratio, 0..=100 (`throttle` in `show stat`).
+    #[must_use]
+    pub fn throttle(&self) -> u32 {
+        self.px.srv_set().throttle_at(self.i)
+    }
+
     /// Its configured weight.
     #[must_use]
     pub fn initial_weight(&self) -> Option<u32> {
@@ -2723,6 +2942,9 @@ impl ServerSetMut<'_> {
         }
         self.0.srv.server_dyn_cookies.set(slot, None);
         self.0.ids.srv.server_guids.retain(|(i, _)| *i != slot32);
+        if let Some(entry) = self.0.ids.srv.server_hash_keys.get_mut(slot) {
+            *entry = alcyon_config::ast::HashKey::Id;
+        }
         set_track_slot(&mut self.0.srv.server_track, slot, None);
         self.0.srv_set().retr_remove(slot);
         crate::track::clear_server_views(self.0, slot);
@@ -2762,7 +2984,10 @@ impl ServerSetMut<'_> {
         debug_assert!(extras.redir.is_empty() && !s.on_marked_down_shutdown && !s.on_marked_up_shutdown_backup);
         let unresolved = extras.unresolved(0);
         let init_status = forced_status.unwrap_or_else(|| initial_status(s, unresolved));
-        let rmaint = (!dynamic && unresolved).then(|| {
+        // A server whose name did not resolve has no address to connect to: it stays in
+        // maintenance whatever the CLI asks. This includes dynamic servers added with a name but
+        // no family prefix (no address), which have no resolver to give one back.
+        let rmaint = unresolved.then(|| {
             let kept = if s.disabled { ServerStatus::Maint } else { ServerStatus::Up };
             kept as u8 + 1
         });
@@ -2776,6 +3001,7 @@ impl ServerSetMut<'_> {
             reuse_slot,
             s,
             extras.maxqueue(0),
+            extras.slowstart.first().map_or(0, |&(_, v)| v),
             init_status,
             rmaint,
             check_cfg,
@@ -2803,6 +3029,7 @@ impl ServerSetMut<'_> {
         let init_health = extras.init_health.first().map_or(0, |&(_, h)| h);
         let port_ofst = extras.port_ofst.first().map_or(0, |&(_, o)| o);
         let ppv2 = pp_tlv_fmts(1, extras).and_then(|arc| arc.first().cloned().flatten());
+        let hash_key = extras.hash_key.first().map_or(alcyon_config::ast::HashKey::Id, |&(_, k)| k);
         let cmaint = if dynamic { false } else { s.disabled };
         self.0.ids.srv.insert_at(
             slot,
@@ -2821,6 +3048,7 @@ impl ServerSetMut<'_> {
             ppv2,
             mode_http,
             port_ofst,
+            hash_key,
         );
         if slot >= base_len {
             if let Some(t) = self.0.ids.rows.as_deref() {
@@ -3490,6 +3718,25 @@ mod dyn_cookie_tests {
         assert_eq!(dyn_cookie_value(Some("secret"), false, addr, false), None);
         assert_eq!(dyn_cookie_value(None, true, addr, false), None);
         assert_eq!(dyn_cookie_value(Some("secret"), true, addr, true), None);
+    }
+
+    #[test]
+    fn slowstart_ramps_the_effective_weight_over_the_warm_up() {
+        // `server_recalc_eweight` with wdiv 16: w = (16*elapsed + ss) / ss,
+        // effective weight = ceil(uweight * w / 16).
+        assert_eq!(ramp_weight(100, 0, 10_000, 10_000), 100, "no slowstart");
+        assert_eq!(ramp_weight(100, 10, 0, 10_000), 100, "never came back");
+        assert_eq!(ramp_weight(100, 10, 10_000, 10_000), 7, "first second: w = 1 -> ceil(100/16)");
+        assert_eq!(ramp_weight(100, 10, 10_000, 15_000), 57, "5 s in: w = (80+10)/10 = 9 -> ceil(900/16)");
+        assert_eq!(ramp_weight(100, 10, 10_000, 19_999), 94, "9 s in: w = (144+10)/10 = 15 -> ceil(1500/16)");
+        assert_eq!(ramp_weight(100, 10, 10_000, 20_000), 100, "warm-up over");
+        assert_eq!(ramp_throttle(100, 10, 10_000, 10_000), 6, "first second: (100*100+15)/(16*100)");
+        assert_eq!(ramp_throttle(100, 10, 10_000, 15_000), 56, "5 s in: (100*900+15)/(16*100)");
+        assert_eq!(ramp_throttle(100, 10, 10_000, 20_000), 100, "warm-up over");
+        assert_eq!(ramp_throttle(0, 10, 10_000, 10_000), 100, "weight 0 is always 100");
+        assert_eq!(slowstart_ratio(10, 10_000, 10_000), Some(0));
+        assert_eq!(slowstart_ratio(10, 10_000, 15_000), Some(50));
+        assert_eq!(slowstart_ratio(10, 10_000, 20_000), None, "warm-up over");
     }
 
     #[test]

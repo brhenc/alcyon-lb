@@ -214,6 +214,14 @@ pub enum HttpReqAction {
     SetRetries {
         value: RetriesValue,
     },
+    /// `set-bandwidth-limit <name> [limit <size>] [period <time>]`: throttle this stream
+    /// through the `filter bwlim-*` named `name`; each of `limit` and `period` omitted
+    /// takes the filter's `default-limit` / `default-period` (period in ms).
+    SetBandwidthLimit {
+        name: String,
+        limit: Option<u32>,
+        period_ms: Option<u32>,
+    },
     /// `http-request redirect location|prefix|scheme <fmt> [options]`.
     Redirect(RedirectRule),
     StrictMode {
@@ -225,6 +233,8 @@ pub enum HttpReqAction {
         var_name: String,
         expr: String,
     },
+    /// `do-ocsp-request status-var <var> [reason-var <var>]` (C0385, `ocsp_action_do_ocsp_request`).
+    DoOcspRequest(crate::ast::DoOcspRequest),
     /// `do-resolve(<var>,<resolvers>[,ipv4|ipv6]) <expr>` (T489, `resolv_action_do_resolve`).
     DoResolve(crate::ast::DoResolve),
     SetVarFmt {
@@ -353,6 +363,11 @@ pub enum HttpReqAction {
     SetTos { expr: String },
     /// `set-mark <n|expr>`: deprecated alias for `set-fc-mark`.
     SetMark { expr: String },
+    /// `send-spoe-group <engine> <group>`: send every message of the SPOE
+    /// group `group` of engine `engine` to its agent (`flt_spoe.c`,
+    /// `parse_send_spoe_group`). The engine id is the `filter spoe` line's
+    /// `engine`, or the agent id when the line names none.
+    SendSpoeGroup { engine: String, group: String },
 }
 
 /// The argument of `set-retries`: an integer from 0 to 100, or an expression evaluated per
@@ -445,6 +460,14 @@ pub enum HttpResAction {
         timeout_type: String,
         timeout_val: String,
     },
+    /// `set-bandwidth-limit <name> [limit <size>] [period <time>]`: throttle this stream
+    /// through the `filter bwlim-*` named `name`; each of `limit` and `period` omitted
+    /// takes the filter's `default-limit` / `default-period` (period in ms).
+    SetBandwidthLimit {
+        name: String,
+        limit: Option<u32>,
+        period_ms: Option<u32>,
+    },
     /// `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`, as the [`HttpReqAction`]
     /// variants of the same name, run when the response arrives.
     /// `track-sc<n> <fetch> [table <name>]`: the slot, the fetch, the table.
@@ -483,6 +506,9 @@ pub enum HttpResAction {
         sc: u8,
         expr: String,
     },
+    /// `send-spoe-group <engine> <group>`: as [`HttpReqAction::SendSpoeGroup`],
+    /// run on the response.
+    SendSpoeGroup { engine: String, group: String },
 }
 
 /// The three kinds of `http-request redirect`.
@@ -557,6 +583,8 @@ pub enum HttpAfterResAction {
         file: String,
         key: String,
     },
+    /// `set-vars-from-map(<scope>,<file>[,<type>])`, as [`HttpReqAction::SetVarsFromMap`].
+    SetVarsFromMap { scope: String, file: String, type_: String },
     /// `do-log`: send the stream's log line for the `http-after-res` step, with no argument.
     DoLog,
     /// `set-log-level <level|silent>`, as [`HttpReqAction::SetLogLevel`]. `HAProxy` lists it

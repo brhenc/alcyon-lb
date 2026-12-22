@@ -20,6 +20,20 @@ pub fn tokens(value: &str) -> impl Iterator<Item = &str> {
 /// first one taken out are joined by `,` alone (`foo , h2c , bar` becomes `foo ,bar`).
 #[must_use]
 pub fn clean_value(value: &str) -> Option<String> {
+    clean_value_drop(value, |w| w.eq_ignore_ascii_case(b"h2c") || w.eq_ignore_ascii_case(b"h2"))
+}
+
+/// An `Upgrade` value as `h1_parse_upgrade_header` rewrites it with
+/// `reject-unexpected-request-upgrade` on: every token but `websocket`, `h2c`, `h2` and
+/// `webtransport` is taken out as well.
+#[must_use]
+pub fn clean_value_reject_unexpected(value: &str) -> Option<String> {
+    // `h2c` and `h2` go in both modes; here every other token but `websocket` and
+    // `webtransport` goes as well.
+    clean_value_drop(value, |w| !w.eq_ignore_ascii_case(b"websocket") && !w.eq_ignore_ascii_case(b"webtransport"))
+}
+
+fn clean_value_drop(value: &str, drop: impl Fn(&[u8]) -> bool) -> Option<String> {
     let b = value.as_bytes();
     if b.is_empty() {
         return Some(String::new());
@@ -63,7 +77,7 @@ pub fn clean_value(value: &str) -> Option<String> {
             }
             word = rest;
         }
-        if word.eq_ignore_ascii_case(b"h2c") || word.eq_ignore_ascii_case(b"h2") {
+        if drop(word) {
             if contiguous {
                 out.extend_from_slice(&b[..out_end]);
                 contiguous = false;
@@ -104,5 +118,17 @@ mod tests {
         assert_eq!(clean_value(""), Some(String::new()));
         // A comma inside a quoted string (with an escaped quote) does not end a word.
         assert_eq!(clean_value(r#""a,\"b,c", h2c"#), Some(r#""a,\"b,c""#.into()));
+    }
+
+    #[test]
+    fn reject_unexpected_tokens_take_out_everything_but_the_known_four() {
+        assert_eq!(clean_value_reject_unexpected("websocket"), None);
+        assert_eq!(clean_value_reject_unexpected("webtransport"), None);
+        assert_eq!(clean_value_reject_unexpected("foo"), Some(String::new()));
+        assert_eq!(clean_value_reject_unexpected("foo, websocket"), Some("websocket".into()));
+        assert_eq!(clean_value_reject_unexpected("h2c, webtransport, foo"), Some("webtransport".into()));
+        assert_eq!(clean_value_reject_unexpected("h2, foo, bar"), Some(String::new()));
+        assert_eq!(clean_value_reject_unexpected("WebSocket, Foo"), Some("WebSocket".into()));
+        assert_eq!(clean_value_reject_unexpected("foo , h2c , bar"), Some(String::new()));
     }
 }

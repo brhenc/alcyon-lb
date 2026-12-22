@@ -718,3 +718,107 @@ fn a_zero_global_limit_refuses_every_stream() {
 fn a_zero_frontend_limit_falls_back_to_the_global_one() {
     assert_limit_two(&start_proxy_cfg("\ttune.h2.max-concurrent-streams 2\n\ttune.h2.fe.max-concurrent-streams 0\n", ""));
 }
+
+// ---- E3-1: the streams of a connection share its session variables, live. ----
+
+/// The rules of the E3-1 tests: `/set` and `/unset` change `sess.x` and answer at once; a
+/// `/slow` stream (its server answers after 300 ms) answers with what it reads of `sess.x`
+/// then, and every stream logs it at its end.
+const SESS_RULES: &str = "\tlog global\n\
+     \tlog-format \"E31 path=%HP ts=%ts sessx=%[var(sess.x)]\"\n\
+     \thttp-request set-var(txn.slow) bool(true) if { path_beg /slow }\n\
+     \thttp-request set-var(sess.x) str(set) if { path /set }\n\
+     \thttp-request unset-var(sess.x) if { path /unset }\n\
+     \thttp-request return status 200 content-type text/plain lf-string \"done\" if { path /set } || { path /unset }\n\
+     \thttp-response return status 200 content-type text/plain lf-string \"<%[var(sess.x)]>\" if { var(txn.slow) -m bool }\n";
+
+/// [`start_proxy`] with [`SESS_RULES`], its log lines sent to the returned socket.
+fn start_sess_proxy() -> (Proxy, std::net::UdpSocket) {
+    start_sess_proxy_extra("")
+}
+
+/// [`start_sess_proxy`] with `extra` frontend lines (e.g. `option logasap`).
+fn start_sess_proxy_extra(extra: &str) -> (Proxy, std::net::UdpSocket) {
+    let logs = std::net::UdpSocket::bind("127.0.0.1:0").expect("log socket");
+    let port = logs.local_addr().expect("addr").port();
+    let p = start_proxy_cfg(&format!("\tlog 127.0.0.1:{port} local0\n"), &format!("{extra}{SESS_RULES}"));
+    (p, logs)
+}
+
+/// The `E31` log lines that came within `limit`, until one for `want` came.
+fn sess_logs(logs: &std::net::UdpSocket, want: &str, limit: Duration) -> Vec<String> {
+    logs.set_read_timeout(Some(Duration::from_millis(50))).ok();
+    let (t0, mut out, mut buf) = (Instant::now(), Vec::new(), [0u8; 2048]);
+    while t0.elapsed() < limit && !out.iter().any(|l: &String| l.contains(want)) {
+        if let Ok(n) = logs.recv(&mut buf) {
+            let l = String::from_utf8_lossy(&buf[..n]).to_string();
+            if let Some(i) = l.find("E31 ") {
+                out.push(l[i..].trim_end().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// A `sess.` variable a stream sets is seen at once by another stream of the connection
+/// still served (its response rules and its log line at its end), not only by the next
+/// streams. Measured on `HAProxy` 3.5-dev11 (`T280_ORACLE=`,
+/// review/h3-design-2026-12-13/oracle-e3): `/slow` answers `<set>` and logs `sessx=set`.
+#[test]
+fn a_session_variable_set_by_a_stream_is_seen_by_a_concurrent_one() {
+    let (p, logs) = start_sess_proxy();
+    let mut s = p.client(&[]);
+    let bodies = get_all(&mut s, 1, &["/slow", "/set"]);
+    assert_eq!(String::from_utf8_lossy(&bodies[&1]), "<set>", "the /slow stream reads what /set set meanwhile");
+    let lines = sess_logs(&logs, "/slow ", Duration::from_secs(2));
+    assert!(lines.iter().any(|l| l.contains("/slow ") && l.contains("sessx=set")), "{lines:?}");
+    drop(s);
+}
+
+/// A `sess.` variable a stream unsets is gone at once for another stream of the connection
+/// still served. Measured on `HAProxy` 3.5-dev11 (`T280_ORACLE=`): `<>`, `sessx=-`.
+#[test]
+fn a_session_variable_unset_by_a_stream_is_gone_for_a_concurrent_one() {
+    let (p, logs) = start_sess_proxy();
+    let mut s = p.client(&[]);
+    get_all(&mut s, 1, &["/set"]);
+    let bodies = get_all(&mut s, 3, &["/slow", "/unset"]);
+    assert_eq!(String::from_utf8_lossy(&bodies[&3]), "<>", "the /slow stream reads what /unset removed meanwhile");
+    let lines = sess_logs(&logs, "/slow ", Duration::from_secs(2));
+    assert!(lines.iter().any(|l| l.contains("/slow ") && l.contains("sessx=-")), "{lines:?}");
+    drop(s);
+}
+
+/// The concurrent set, as above, with `option logasap`: the `/slow` log line is emitted
+/// as soon as its response is ready, and still reads what `/set` set meanwhile. Measured
+/// on `HAProxy` 3.5-dev11 (`T280_ORACLE=`).
+#[test]
+fn a_session_variable_set_by_a_stream_is_seen_by_a_concurrent_one_with_logasap() {
+    let (p, logs) = start_sess_proxy_extra("\toption logasap\n");
+    let mut s = p.client(&[]);
+    let bodies = get_all(&mut s, 1, &["/slow", "/set"]);
+    assert_eq!(String::from_utf8_lossy(&bodies[&1]), "<set>", "the /slow stream reads what /set set meanwhile");
+    let lines = sess_logs(&logs, "/slow ", Duration::from_secs(2));
+    assert!(lines.iter().any(|l| l.contains("/slow ") && l.contains("sessx=set")), "{lines:?}");
+    drop(s);
+}
+
+/// A stream whose connection the client closes while its server has not answered ends and
+/// logs, with the session variables the connection had. Measured on `HAProxy` 3.5-dev11
+/// (`T280_ORACLE=`): `sessx=set` on the `/slow` line.
+#[test]
+fn a_stream_whose_connection_closes_logs_the_session_variables() {
+    let (p, logs) = start_sess_proxy();
+    let mut s = p.client(&[]);
+    get_all(&mut s, 1, &["/set"]);
+    s.write_all(&frame(0x01, 0x05, 3, &hpack_get("/slow"))).expect("headers");
+    thread::sleep(Duration::from_millis(100));
+    drop(s);
+    let lines = sess_logs(&logs, "/slow ", Duration::from_secs(2));
+    assert!(lines.iter().any(|l| l.contains("/slow ") && l.contains("sessx=set")), "{lines:?}");
+    // The proxy serves on: a new connection's streams see no variable of the closed one.
+    let mut s = p.client(&[]);
+    let bodies = get_all(&mut s, 1, &["/slow"]);
+    assert_eq!(String::from_utf8_lossy(&bodies[&1]), "<>");
+    drop(s);
+}

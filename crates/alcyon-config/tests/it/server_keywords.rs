@@ -136,7 +136,9 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("agent-port 9000", Accepts),
     ("agent-send foo", Accepts),
     ("check", Accepts),
-    ("check-pool-conn-name foo", Accepts),
+    // Refused: health checks reusing idle pooled connections need C0254, which is
+    // not in place, so the keyword must not be silently ignored (C0368).
+    ("check-pool-conn-name foo", Refuses),
     ("check-proto h1", Accepts),
     ("check-proto h2", Accepts),
     ("check-reuse-pool", Accepts),
@@ -167,7 +169,7 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("ciphersuites TLS_AES_128_GCM_SHA256", Refuses),
     ("client-sigalgs RSA-PSS+SHA256", Refuses),
     ("crl-file /etc/ssl/crl.pem", Accepts),
-    ("curves X25519", Refuses),
+    ("curves X25519", Accepts),
     ("crt /etc/ssl/client.pem", Accepts),
     ("force-sslv3", Refuses),
     ("force-tlsv10", Refuses),
@@ -493,4 +495,34 @@ fn socks4_port_is_mandatory_and_not_zero() {
     for arg in [":1080", "stream+:1080"] {
         server_line(&format!("socks4 {arg}")).unwrap_or_else(|e| panic!("socks4 {arg}: {}", e.message));
     }
+}
+
+/// `server ... http-hardening <name>` (NEW-IN-3.6, slice 3): the profile index is kept
+/// sparsely in `server_extras`, inherited from `default-server`, and `auto` is refused on
+/// a server (it only means something on a bind, from the client address).
+#[test]
+fn server_http_hardening() {
+    let cfg = server_line("http-hardening untrusted").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), Some(0));
+    let cfg = server_line("http-hardening basic-web").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), Some(2));
+    let cfg = default_server_line("http-hardening trusted").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), Some(1));
+    // The server's own keyword overrides the inherited one.
+    let cfg = parse_str("defaults\n  mode http\nbackend b\n  default-server http-hardening untrusted\n  server s1 127.0.0.1:8080 http-hardening basic-web\n").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), Some(2));
+    // No keyword anywhere: nothing stored.
+    let cfg = server_line("").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
+    // `auto` is accepted and keeps the profile unset (backend connections
+    // resolve to `trusted`), on a server and on `default-server` alike.
+    let cfg = server_line("http-hardening auto").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
+    let cfg = default_server_line("http-hardening auto").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
+    // An explicit server `auto` overrides an inherited `default-server` profile.
+    let cfg = parse_str("defaults\n  mode http\nbackend b\n  default-server http-hardening untrusted\n  server s1 127.0.0.1:8080 http-hardening auto\n").unwrap();
+    assert_eq!(cfg.backends[0].server_extras.http_hardening(0), None);
+    // Unknown names are refused.
+    assert!(server_line("http-hardening nosuch").is_err());
 }

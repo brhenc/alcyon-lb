@@ -69,6 +69,7 @@ pub mod conn;
 pub mod endpoint;
 pub mod exp;
 pub mod ffi_h1;
+pub mod fuzzy;
 pub mod h1;
 pub mod h1_encode;
 pub mod http_hardening;
@@ -92,6 +93,7 @@ pub mod session;
 pub mod stream;
 pub mod transport;
 pub mod upgrade;
+pub mod vio;
 
 pub use actions::{
     build_synthetic_response, default_body_for_status, format_log_format_string,
@@ -106,22 +108,33 @@ pub use http_hardening::{
     HTTP_HRD_ALL,
     HTTP_HRD_ALL_DELETE,
     HTTP_HRD_ALL_REJECT,
+    HTTP_HRD_BASIC_WEB_DEFAULT,
     HTTP_HRD_DEFAULT,
     HTTP_HRD_DEL_ALL_TLR,
     HTTP_HRD_DEL_UNREG_HDR,
     HTTP_HRD_DEL_UNREG_TLR,
     HTTP_HRD_DEL_USCORE_HDR_NAM,
     HTTP_HRD_DEL_USCORE_TLR_NAM,
+    HTTP_HRD_REJ_ADV_METH,
+    HTTP_HRD_REJ_CL_DUP,
     HTTP_HRD_REJ_CL_LEAD_ZERO,
     HTTP_HRD_REJ_CL_TE,
     HTTP_HRD_REJ_CTL_IN_HDR,
     HTTP_HRD_REJ_DUP_HOST_HDR,
+    HTTP_HRD_REJ_FORB_PAYLOAD,
     HTTP_HRD_REJ_HDR_FOLD,
     HTTP_HRD_REJ_LCASE_METHOD,
+    HTTP_HRD_REJ_OOR_STATUS,
+    HTTP_HRD_REJ_UNEXP_REQ_PLD,
+    HTTP_HRD_REJ_UNEXP_REQ_UPG,
     HTTP_HRD_REJ_USCORE_HDR_NAM,
     HTTP_HRD_REJ_USCORE_TLR_NAM,
     HTTP_HRD_TRUSTED_DEFAULT,
     HTTP_HRD_UNTRUSTED_DEFAULT,
+    HTTP_HARDENING_OPTIONS,
+    HttpHardeningOption,
+    option_by_name,
+    option_by_number,
 };
 pub use parser::{
     available, build, Differential, DifferentialStream, HttpParser, HttpStream, Mismatch,

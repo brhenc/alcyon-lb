@@ -173,7 +173,7 @@ without it. HAProxy accepts them (when built with the feature).
 | family | refused keywords |
 |---|---|
 | Lua | `lua-load`, `lua-load-per-thread`, `lua-prepend-path`, `tune.lua.*`, `http-request` / `http-response` actions `lua.<name>`, `tcp-request ... lua.<name>` ("lua actions require Lua support"), `lua.<name>` fetches and converters in `%[...]`, `use-service` as a section keyword and `tcp-request content use-service` (`http-request use-service prometheus-exporter` works, see below) |
-| SPOE and filters | `filter spoe`, `filter compression`, any `filter` line |
+| SPOE and filters | `filter compression`, and any `filter` line other than `filter spoe` in a frontend and `filter bwlim-in` / `filter bwlim-out` in per-stream mode (`default-limit` / `default-period`, with `set-bandwidth-limit` in `http-request`, `http-response` and `tcp-request content`); the bwlim shared mode (`key` / `table` / `limit` / `period`) is refused. `filter spoe` is supported (C0388) for the `on-frontend-http-request` event only: SPOP connections (`mode spop` backends), `spoe-agent` / `spoe-message` / `spoe-group` config files, and AGENT-ACK `set-var` / `unset-var` writes as `<scope>.<var-prefix>.<name>`. `send-spoe-group` (C0389) is supported in `tcp-request content`, `http-request` and `http-response`: the group's messages go out over the engine's connection and ACK actions are applied as above, with the engine and group checked at load in the rule's own frontend, as HAProxy does (a backend or listen rule finds no engine, since only a frontend holds `filter spoe`). An engine id that two frontends define is refused for `send-spoe-group` (HAProxy keeps each rule on its own frontend's agent; Alcyon resolves the engine by name at run time). Other SPOE events (`on-client-session`, `on-switching-rules`, TCP/HTTP backend and response events), `send-spoe-group` in `tcp-response content`, `send-spoe`, and `filter spoe` in backend/listen sections are refused by name. When an agent's `timeout processing` is unset, HAProxy waits indefinitely; Alcyon bounds the wait to 30s so a dead agent cannot stall a worker thread. |
 | Compression | `compression algo/type/offload/...` |
 | Peers | `peers` sections, `stick-table ... peers <name>` |
 | Cache | `cache` sections, `http-request cache-use`, `http-response cache-store` |
@@ -218,13 +218,13 @@ Not refused, on purpose:
   `tcp4@`, `tcp6@`, `stream+` send everything over TCP; `udp@`, `udp4@`, `udp6@`, `dgram+` are UDP
   without fallback. The queries of a TCP connection are numbered 1, 2, 3 as in HAProxy (T489). A
   TCP port nobody listens on is not a `snd_error` (measured: the queries count `sent`, the
-  resolution times out), as in HAProxy. HAProxy also
-  creates an implicit `default` section (from `/etc/resolv.conf`, used by its httpclient); Alcyon has
-  no httpclient and does not (user, 2026-10-25). `show resolvers` (T485) therefore lacks the block
-  HAProxy 3.5-dev8 ends with, even for a configuration with no `resolvers` section at all:
-  `Resolvers section default` / ` nameserver 127.0.0.53:` and the sixteen counters at 0 (the first
-  `nameserver` of `/etc/resolv.conf`; `show stat domain resolvers` has the row `127.0.0.53,default,0,...`).
-  With no section Alcyon prints `No resolvers found` (HAProxy never does). The counters are the
+  resolution times out), as in HAProxy. As in HAProxy, Alcyon creates an implicit `default`
+  section from `/etc/resolv.conf` when no section is named `default` (C0241; not in the `-W`
+  master, and dropped silently when the file cannot be read or has no usable `nameserver`
+  line), so `show resolvers` (T485) ends with its block even for a configuration with no
+  `resolvers` section at all: `Resolvers section default` / ` nameserver 127.0.0.53:` and the
+  sixteen counters at 0 (the first `nameserver` of `/etc/resolv.conf`; `show stat domain
+  resolvers` has the row `127.0.0.53,default,0,...`). The counters are the
   sixteen of `show resolvers` per nameserver, bumped where `resolv_process_responses` bumps them,
   also readable as `haproxy_resolver_<counter>{resolver=,nameserver=}` (the name `send_error` for
   `snd_error`; scrape with `scope=resolver`; the reference binary here has no exporter, so the
@@ -267,14 +267,24 @@ Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/tls_ha
   sequential probes, run after run, so it is not a concurrency maximum there (it looks like a
   sum over threads). Alcyon reports the real maximum of concurrent sessions: 1 at most, since a
   failed handshake never makes a session.
-- `strict-sni` is refused at load (HAProxy answers a ClientHello with no or an unknown SNI with
-  alert `unrecognized_name` and logs `callback failed`). Implementing it needs the certificate
-  resolver to refuse instead of falling back to the default certificate: a feature, not scheduled.
+- `strict-sni` and `default-crt` are implemented as the oracle does (alert 112 + `callback failed`
+  for an unknown SNI, the `default-crt` certificate as the fallback, the `both 'default-crt' and
+  'strict-sni'` warning). One difference remains: `ssl_fc_sni` returns the SNI as the client sent
+  it (HAProxy) or lowercased (Alcyon, rustls normalizes it).
 - Whether a client that leaves mid-handshake is `Connection closed during SSL handshake` or a
   bare `SSL handshake failure` depends in HAProxy on whether the FIN came with the bytes or
   alone. Alcyon follows the same rule (a whole handshake record read, then a FIN in a read of its
   own, not queued behind the data at `MSG_PEEK` time) and so can differ from HAProxy on a
   race between the two.
+
+## `set ssl cert` on a certificate a bind uses is refused (C0226, until C0225)
+
+`new ssl cert`, `set ssl cert` / `commit ssl cert` / `abort ssl cert` on an entry `new` made,
+`del ssl cert` and the `show ssl cert` states (`Empty`, `Unused`, `Used`) answer as HAProxy
+does. HAProxy's `commit` on a certificate a bind loaded rebuilds that bind's certificate.
+Alcyon cannot rebuild a bind's handshake certificate yet, so it refuses the `set` on such a
+file (`replacing a certificate a bind uses is not implemented ... Can't update <file>!`) rather
+than accept a commit that `show ssl cert` would report and no handshake would serve.
 
 ## An IP address as the SNI to a server is not sent (T538)
 
@@ -388,8 +398,8 @@ in HAProxy).
 | `rate-limit sessions` (frontend) | accepted | **refused at load** (unknown keyword) | limit per source with a stick table (`sc_conn_rate`) until implemented (T349) |
 | `timeout client-fin` | accepted | **refused at load** | remove it; half-closed clients wait for `timeout client` (T349) |
 | Idle HTTP/2 connection after a request | GOAWAY after `timeout http-keep-alive` (else `http-request`, else `client`) | GOAWAY after `timeout client` only: an idle h2 connection lives longer (5.7 s vs 1.7 s with client 6s, http-request 4s, keep-alive 2s) | set `timeout client` close to the keep-alive you want for h2 until fixed (T349) |
-| `tcp-request inspect-delay` + `tcp-request content accept if { req.proto_http }` (or `req.len`, `req.payload`) when the first segment is short | waits for more data up to the inspect delay | **decides on the partial data and resets at once** | avoid content rules that need the whole head on slow links until fixed (T349) |
-| A content `reject` after the inspect delay | FIN after the inspect delay | RST at once | (T349) |
+| `tcp-request inspect-delay` + `tcp-request content accept if { req.proto_http }` (or `req.len`, `req.payload`) when the first segment is short | waits for more data up to the inspect delay | implemented (C0236): a fetch that may still change is a MISS until the delay expires; `req.proto_http` parses a complete buffered head in TCP mode | — |
+| A content `reject` after the inspect delay | FIN after the inspect delay | FIN at the inspect delay (C0236) | — |
 | h2 HEADERS without END_HEADERS at `timeout http-request` | GOAWAY, then close | close without GOAWAY | none needed |
 | After a `wait-for-body` 408 | keeps the connection | closes it | none needed |
 | Stalled HTTP/1 upload | 400 at 2x `timeout client` | 400 at 1x `timeout client` (stricter) (VV-9) | none needed |
@@ -409,6 +419,24 @@ received). What differs: dev11's `http-hardening` setting and its per-violation 
 (`empty-authority-host` and the rest) do not exist in Alcyon, so there is no way to accept the
 empty host alone. Pinned in
 `crates/alcyon-rt/tests/it/h1_authority.rs` and `content_length_early_reject.rs`.
+
+## `http-hardening`: where each row is enforced (HARDENING36)
+
+The 3.6 `http-hardening` table (19 rows, the `trusted`, `untrusted` and `basic-web` profiles,
+`bind`/`server`/`default-server ... http-hardening <profile>|auto`, `show`/`set http-hardening`)
+parses and shows as HAProxy 3.6 does, and `auto` classifies a bind's client by source address
+with HAProxy's `is_ip_untrusted` table. Enforcement is narrower than HAProxy's:
+
+- **HTTP/1 requests**: every row except row 4 (`reject-underscore-in-trailer-name`).
+- **HTTP/1 responses** (the serving server's profile): rows 15 and 16, and the trailer deletes
+  (rows 6, 8, 9) when the whole trailer section arrives with the head; a trailer section
+  that arrives in a later read is forwarded unfiltered. Rows 3, 5, 7 and 10 to 13 are not
+  applied to responses.
+- **Row 4** rejects nothing on the forwarded chunked path, in either direction.
+- **HTTP/2 and HTTP/3**: no row is applied, on either side (HAProxy applies the header rows
+  there too).
+- `fs.hdng.found`, `fs.hdng.fixed`, `bs.hdng.found`, `bs.hdng.fixed` and `hdng_rej_name` are
+  refused at load (`unknown fetch method`), and `add server ... http-hardening` is refused.
 
 ## `http-request normalize-uri` (T358, T359)
 
@@ -829,7 +857,7 @@ Left out, because Alcyon does not count them (printing 0 would pass a default fo
 | `haproxy_{frontend,backend,server}_{req,res}_bytes_{in,out}_total` | bytes by direction are not tracked |
 | `haproxy_server_{idle,private_idle,unsafe_idle,safe_idle,used,need}_connections_current` | no per-server connection pool gauges |
 | `haproxy_{backend,server}_last_session_seconds` | `lastsess` is not tracked |
-| `haproxy_resolver_*` | present once a `resolvers` section is configured (T485); HAProxy always has the implicit `default` section, Alcyon does not build it |
+| `haproxy_resolver_*` | present once a `resolvers` section is configured (T485); the implicit `default` section (C0241) is built like any other, so its rows appear too |
 | `haproxy_frontend_intercepted_requests_total`, `haproxy_{frontend,backend}_http_cache_hint_hits_total` | not tracked |
 | `haproxy_backend_agg_server_status`, `_agg_server_check_status`, `_agg_check_status`, `haproxy_server_check_status`, `haproxy_server_agent_*` | per-state check/agent aggregates; Alcyon has no agent checks |
 
@@ -998,13 +1026,32 @@ them (the oracle checks and counts `cps_lim`/`sps_lim`/`ssl_lim` only in src/lis
 ## `ssl-default-{bind,server}-{options,ciphers,ciphersuites,curves}`: refused at load (T655 T0, tradeoff 6.38)
 
 HAProxy hands these to OpenSSL. Alcyon refuses `ssl-default-{bind,server}-ciphers`,
-`-ciphersuites` and `-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
+`-ciphersuites` and `ssl-default-bind-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
 only the version words (`ssl-min-ver`, `ssl-max-ver`, `force-tlsvN`, `no-tlsvN`); any other word
-(`strict-sni`, `no-tls-tickets`, `prefer-client-ciphers`, ...) is refused naming the word. Before this
-they were accepted and dropped: a `strict-sni` default served an unknown SNI. `strict-sni` returns as an
-implementation in a later T655 slice (S1). The oracle accepts all of them. Reg-tests that now fail at
-load: `ssl/ssl_ciphersuites.vtc`, `ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`,
-`quic/ssl_curves_selection.vtc`, `checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
+(`no-tls-tickets`, `prefer-client-ciphers`, ...) is refused naming the word. `strict-sni` is
+accepted and implemented on the `bind` line only; the `ssl-default-{bind,server}-options` form
+is refused naming the word. The oracle accepts all of them. Reg-tests that now fail at load: `ssl/ssl_ciphersuites.vtc`,
+`ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`, `quic/ssl_curves_selection.vtc`,
+`checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
+
+`ssl-default-server-curves` is implemented: it sets the key-exchange groups of every `server` line that
+names none of its own (the server line's `curves` overrides it), filtered through the provider's
+`kx_groups`. A group the provider lacks is refused, naming the group (Alcyon's ring providers offer only
+`X25519`, `secp256r1` and `secp384r1`; OpenSSL also has `secp521r1`, `X448`, `X25519MLKEM768`, ...,
+so a list naming one of those is refused here where the oracle negotiates it). `curves` on a `server`
+line is implemented the same way; `curves` on a `listen` line and `ssl-default-bind-curves` stay refused.
+
+## `bind ... ssl`: `ciphers`, `ciphersuites` and `prefer-client-ciphers` (C0354)
+
+`ciphers` restricts the TLS 1.2 suites a bind offers (OpenSSL names, comma or colon separated,
+in the bind's order), `ciphersuites` the TLS 1.3 ones (IANA names, colon separated), and
+`prefer-client-ciphers` makes the server pick by the client's order; without it the server picks
+by its own order, as HAProxy does. The names are validated against the rustls provider at load:
+a name the provider lacks is refused naming the raw list (`unable to set SSL cipher list to '<raw>'`,
+`unable to set TLS 1.3 cipher suites to '<raw>'`), and a list with no name is refused the same way.
+OpenSSL cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, `DEFAULT`, `@SECLEVEL=2`, ...), which the
+oracle accepts, are refused: `ciphers` takes suite names only, and the refusal says so.
+The `add server` and `ssl-default-*-ciphers`/`-ciphersuites` refusals above are unchanged.
 
 ## An idle process: what still wakes it (T659)
 
@@ -1141,6 +1188,23 @@ Deliberate security difference at bind time (stricter than HAProxy):
   leaves any existing non-socket untouched. Existing stale or live UNIX sockets are replaced
   atomically.
 
+## `bind ... shards <n>|by-thread|by-group`: refused at load
+
+HAProxy 3.5-dev11 accepts `shards` on a `bind` line: `shards 2` creates two listeners on the
+same address, each serving a fair share of the threads attached to the bind (measured: 2
+listening sockets on the port with `nbthread 4`, `thread-groups 1`); `shards by-thread`
+creates one per thread (4 sockets, one per thread); `shards by-group` creates one per thread
+group (1 socket with `thread-groups 1`). `shards 0` is refused ("invalid value 0, allowed
+range is 1..1024 or 'by-thread'") and `shards` on a server line is refused ("unknown keyword
+'shards'").
+
+Alcyon does not implement sharded listeners. Its listener model is one `SO_REUSEPORT` socket
+per thread per bind (`crates/alcyon-rt/src/listener.rs`), not one socket per shard shared by a
+share of threads, which is what `shards` requires: implementing it would mean replacing the
+accept path with HAProxy's accept-ring model. The keyword is therefore refused at load with
+`'shards' is not supported: shards are not implemented.` (all three forms, and any argument).
+`shards` on a server line is refused as an unknown keyword, as on HAProxy.
+
 ## `mailers` sections and `email-alert`: accepted, and ignored (no Lua mailer)
 
 HAProxy 3.5 dropped the built-in mail sender. A `mailers` section and a proxy's
@@ -1206,3 +1270,14 @@ row: `dreq`, `ereq`, `eresp`, `wretr`, `wredis`, `srv_abrt`, `comp_*`, `conn_tot
 
 Alcyon preloads `stot`, `bin`, `bout`, `hrsp_*`, `lbtot`, `econ` and `cli_abrt`. The other
 columns are skipped without a warning and start at 0. Case C0197-STATSFILE-COLS wires them.
+
+## `option allbackups` is implemented for `balance roundrobin` only (ALLBKRR)
+
+With `option allbackups` (in the backend, or inherited from `defaults`), HAProxy balances over
+all usable backups when no active server is usable, using the backend's algorithm and the
+backups' weights. Alcyon does this for `balance roundrobin` (a second weighted round-robin
+state for the backups, and `be_conn_free`, `nbsrv` and the weights counting every usable
+backup). For any other `balance` algorithm the configuration is refused at load with
+"'option allbackups' on proxy '<name>' is only implemented for 'balance roundrobin' in
+Alcyon", because the option would be accepted and traffic would still go to the first backup
+only. Later cases lift the refusal one algorithm at a time.

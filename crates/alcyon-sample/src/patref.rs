@@ -23,7 +23,7 @@ use crate::matcher::Matcher;
 use crate::pattable::PatTable;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Whether a reference backs an ACL or a map.
@@ -131,9 +131,14 @@ struct GenSet {
 /// A pattern file, as loaded and as changed since.
 #[derive(Debug)]
 pub struct PatRef {
-    pub id: usize,
+    /// The id, set at load and renumbered in configuration order by [`scan_config`]; it is
+    /// read from the request/CLI threads, so it is an atomic.
+    id: AtomicUsize,
     pub kind: RefKind,
     pub file: String,
+    /// The match methods (fetches) that read this reference: `entry_cnt` is the entries
+    /// times the distinct methods, as `HAProxy`'s `entry_cnt` counts one per method.
+    methods: Mutex<Vec<String>>,
     users: Mutex<Vec<String>>,
     /// Modification time and size of the file when it was read.
     stamp: Mutex<Option<(Option<std::time::SystemTime>, u64)>>,
@@ -144,6 +149,24 @@ pub struct PatRef {
     /// The prepared generations (`prepare`, `@<ver>`, `commit`).
     gens: Mutex<GenSet>,
     version: AtomicU64,
+    /// Whether any CLI or rule action has changed this reference since it was made:
+    /// set by [`changed`](Self::changed), read with an `Acquire` load by an inline
+    /// expression's matcher, which answers from its statically compiled patterns
+    /// while this is clear and reads the live table once it is set (AGENTS.md
+    /// rule 8: no lock read on the request path). A file reference's matcher has no
+    /// static copy, so it reads the table either way.
+    written: AtomicBool,
+    /// Whether a matcher reads this reference's entries, so a CLI change reaches the
+    /// request path: a file reference's (and an inline expression's, when
+    /// [`crate::expr::Expr::parse`] created it and bound a reader to it). A reference
+    /// [`scan_config`] recorded only to number and list it has no matcher, and a change
+    /// to it is refused rather than answered with success and dropped.
+    live: bool,
+    /// The proxy whose ACLs were being compiled when [`crate::expr::Expr::parse`] made
+    /// this reference (set by [`with_build_proxy`]), so [`scan_config`]'s adoption can
+    /// tell two identical expressions in different proxies apart; `None` for a reference
+    /// made outside a proxy's ACLs (a rule's inline condition, a file).
+    proxy: Option<String>,
 }
 
 /// Locks, taking the data of a lock a panicking thread poisoned: the registry holds plain
@@ -167,6 +190,8 @@ static NEXT_ENTRY: AtomicU64 = AtomicU64::new(0x5581_0000);
 /// a reference's entries, keys, values, users or stamp.
 pub(crate) fn poisoned() -> bool {
     // One line: a closure that runs only with references loaded still counts as executed.
+    // `methods` is not checked: it is only written by the single-threaded config scan, so it
+    // cannot be poisoned, unlike the other fields the CLI changes at run time.
     REFS.is_poisoned() || lock(&REFS).iter().any(|r| r.entries.is_poisoned() || r.map_keys.is_poisoned() || r.map_vals.is_poisoned() || r.users.is_poisoned() || r.stamp.is_poisoned() || r.gens.is_poisoned())
 }
 
@@ -217,7 +242,7 @@ fn parse_lines(content: &str) -> Vec<(String, String)> {
 }
 
 impl PatRef {
-    fn new(id: usize, kind: RefKind, file: &str, pairs: Vec<(String, String)>) -> Self {
+    fn new(id: usize, kind: RefKind, file: &str, pairs: Vec<(String, String)>, live: bool) -> Self {
         // HAProxy's `pat_ref_new` starts with an empty generation tree; a loaded file
         // creates the node of generation 0 on its first append. An append never deletes a
         // node (a `del` leaves an emptied one), so the node set is tracked on its own.
@@ -226,9 +251,10 @@ impl PatRef {
             nodes.insert(0);
         }
         Self {
-            id,
+            id: AtomicUsize::new(id),
             kind,
             file: file.to_string(),
+            methods: Mutex::new(Vec::new()),
             users: Mutex::new(Vec::new()),
             stamp: Mutex::new(None),
             map_keys: Mutex::new(MapKeys::Str),
@@ -236,6 +262,9 @@ impl PatRef {
             entries: RwLock::new(table_of(pairs)),
             gens: Mutex::new(GenSet { curr: 0, next: 0, nodes, versions: Vec::new() }),
             version: AtomicU64::new(1),
+            written: AtomicBool::new(false),
+            live,
+            proxy: None,
         }
     }
 
@@ -244,6 +273,21 @@ impl PatRef {
     pub fn generations(&self) -> (u32, u32) {
         let st = lock(&self.gens);
         (st.curr, st.next)
+    }
+
+    /// The reference's id, set once at load in configuration order.
+    #[must_use]
+    pub fn id(&self) -> usize {
+        self.id.load(Ordering::Acquire)
+    }
+
+    /// Remember the match method (fetch) that reads this reference: `entry_cnt` counts one
+    /// entry per distinct method, as in `HAProxy`.
+    pub fn add_method(&self, method: &str) {
+        let mut m = lock(&self.methods);
+        if !m.contains(&method.to_string()) {
+            m.push(method.to_string());
+        }
     }
 
     /// `prepare`: a new generation, started empty with the current table's readers. The
@@ -355,6 +399,15 @@ impl PatRef {
         self.version.load(Ordering::Acquire)
     }
 
+    /// Whether any CLI or rule action has changed this reference since it was made
+    /// (see [`changed`](Self::changed)). An inline expression's matcher uses this as
+    /// its write-free fast path: clear means the patterns are still the ones written
+    /// in the configuration.
+    #[must_use]
+    pub fn written(&self) -> bool {
+        self.written.load(Ordering::Acquire)
+    }
+
     /// A copy of the entries, in the order they were added.
     #[must_use]
     pub fn entries(&self) -> Vec<PatEntry> {
@@ -376,17 +429,31 @@ impl PatRef {
 
     fn changed(&self) {
         self.version.fetch_add(1, Ordering::AcqRel);
+        // The first change retires every inline matcher's static copy of the
+        // patterns; it reads the live table from here on.
+        self.written.store(true, Ordering::Release);
     }
 
+    /// A reference no matcher reads (one [`scan_config`] recorded only to number and list
+    /// it) cannot be changed: the change would be answered with success and dropped
+    /// (AGENTS.md rule 5). A reference [`crate::expr::Expr::parse`] created for an inline
+    /// expression is live -- its matcher reads the entries through a reader, as a file
+    /// reference's does -- so `add`/`del`/`clear` reach the next request.
+    /// [`check_key`](Self::check_key) validates first, so a bad pattern gets `HAProxy`'s
+    /// own refusal (`add acl #3 y` on `src`).
     fn writable(&self) -> Result<(), String> {
-        if self.file.is_empty() {
+        if !self.live {
             return Err("the inline patterns of an ACL cannot be changed at runtime (not supported); use an ACL file with -f".to_string());
         }
         Ok(())
     }
 
     fn check_key(&self, key: &str) -> Result<(), String> {
-        self.writable()?;
+        self.check_key_syntax(key)?;
+        self.writable()
+    }
+
+    fn check_key_syntax(&self, key: &str) -> Result<(), String> {
         match self.kind {
             RefKind::Map => match map_key_error(*lock(&self.map_keys), key, false) {
                 Some(e) => Err(format!("{e}.")),
@@ -394,12 +461,22 @@ impl PatRef {
             },
             RefKind::Acl => {
                 let readers = read(&self.entries).reader_methods();
-                for (method, ci) in readers {
+                // An inline expression has no reader registered: it validates against the
+                // match method of its fetch, as `HAProxy` does (`add acl #3 y` on `src` is
+                // refused as a bad IP).
+                let methods = if readers.is_empty() {
+                    lock(&self.methods).clone()
+                } else {
+                    Vec::new()
+                };
+                for (method, ci) in readers.iter().map(|(m, ci)| (m.as_str(), *ci)).chain(
+                    methods.iter().map(|m| (m.as_str(), false)),
+                ) {
                     if method == "reg" {
                         // `HAProxy`'s answer to `add acl` with a regex PCRE2 refuses.
                         alcyon_regex::UserRegex::with_case_nocapture(key, ci).map_err(|e| format!("{}.", regex_refusal(key, &e)))?;
                     } else {
-                        Matcher::compile_with_flags(&method, key, ci)?;
+                        Matcher::compile_with_flags(method, key, ci).map_err(|e| format!("{e}."))?;
                     }
                 }
                 Ok(())
@@ -513,7 +590,7 @@ pub fn acl_file(path: &str) -> Result<Arc<PatRef>, String> {
         Some(ref p) => read_acl_file(p).ok_or_else(failed)?,
         None => Vec::new(),
     };
-    let r = Arc::new(PatRef::new(refs.len(), RefKind::Acl, &name, pairs));
+    let r = Arc::new(PatRef::new(refs.len(), RefKind::Acl, &name, pairs, true));
     *lock(&r.stamp) = stamp;
     refs.push(Arc::clone(&r));
     Ok(r)
@@ -536,14 +613,51 @@ fn read_acl_file(path: &str) -> Option<Vec<(String, String)>> {
     )
 }
 
-/// A reference for an ACL expression's inline patterns (it has no file). It is listed so
-/// that ids are numbered as `HAProxy` numbers them, but its entries cannot be changed at
-/// runtime.
-fn acl_expr(desc: String) {
+thread_local! {
+    /// The proxy whose ACLs [`crate::expr::Expr::parse`] is compiling, set by
+    /// [`with_build_proxy`] while a proxy's ACLs are built: [`inline_ref`] stamps the
+    /// reference it makes with it. Build is single-threaded and the stamp is only read
+    /// by the config scan that follows it.
+    static BUILD_PROXY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `name` as the proxy being built, so an inline reference [`inline_ref`]
+/// makes during it carries the proxy (see [`PatRef::proxy`]).
+pub fn with_build_proxy<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let prev = BUILD_PROXY.with(|c| c.borrow_mut().replace(name.to_string()));
+    let out = f();
+    BUILD_PROXY.with(|c| *c.borrow_mut() = prev);
+    out
+}
+
+/// A reference for an ACL expression's inline patterns (it has no file), created by
+/// [`crate::expr::Expr::parse`] and bound to the expression's matcher with a reader: the
+/// one copy of the patterns, so `add`/`del`/`clear acl #<id>` change what the next
+/// request matches, as `HAProxy`'s `pat_ref_add` on the expression's own reference does.
+/// [`scan_config`] adopts it (its where and its id) once the configuration is loaded.
+pub(crate) fn inline_ref(patterns: &[String]) -> Arc<PatRef> {
     let mut refs = lock(&REFS);
-    let r = Arc::new(PatRef::new(refs.len(), RefKind::Acl, "", Vec::new()));
+    let pairs: Vec<(String, String)> = patterns.iter().map(|p| (p.clone(), String::new())).collect();
+    let mut r = PatRef::new(refs.len(), RefKind::Acl, "", pairs, true);
+    r.proxy = BUILD_PROXY.with(|c| c.borrow().clone());
+    let r = Arc::new(r);
+    refs.push(Arc::clone(&r));
+    r
+}
+
+/// A reference for an ACL expression's inline patterns (it has no file), recorded by
+/// [`scan_config`] when no parse created the live one (a validation-only pass, or a scan
+/// with no engine built): it is listed so that ids are numbered as `HAProxy` numbers
+/// them, but no matcher reads it, so its entries cannot be changed at runtime.
+/// `patterns` are the patterns written inline, recorded so that `show acl #<id>` lists
+/// them.
+fn acl_expr(desc: String, patterns: &[&str]) -> Arc<PatRef> {
+    let mut refs = lock(&REFS);
+    let pairs: Vec<(String, String)> = patterns.iter().map(|p| (p.to_string(), String::new())).collect();
+    let r = Arc::new(PatRef::new(refs.len(), RefKind::Acl, "", pairs, false));
     r.add_user(desc);
-    refs.push(r);
+    refs.push(Arc::clone(&r));
+    r
 }
 
 /// `regex '<key>' is invalid (error=<why>, erroffset=<n>)`, as `HAProxy` words a regex PCRE2
@@ -688,7 +802,7 @@ pub fn map_file_typed(path: &str, keys: MapKeys, vals: MapVals, user: Option<Str
             .as_deref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map_or_else(Vec::new, |c| parse_lines(&c));
-        let r = Arc::new(PatRef::new(refs.len(), RefKind::Map, &name, pairs));
+        let r = Arc::new(PatRef::new(refs.len(), RefKind::Map, &name, pairs, true));
         *lock(&r.map_keys) = keys;
         *lock(&r.map_vals) = vals;
         refs.push(Arc::clone(&r));
@@ -723,7 +837,9 @@ pub fn resolve_map(path: &str, keys: MapKeys, vals: MapVals) -> Option<Arc<PatRe
 /// Every registered reference of `kind`, in id order.
 #[must_use]
 pub fn list(kind: RefKind) -> Vec<Arc<PatRef>> {
-    lock(&REFS).iter().filter(|x| x.kind == kind).cloned().collect()
+    let mut v = lock(&REFS).iter().filter(|x| x.kind == kind).cloned().collect::<Vec<_>>();
+    v.sort_by_key(|r| r.id());
+    v
 }
 
 /// The registered reference named `ident`, by `file` or by `#<id>`; `None` when none
@@ -742,9 +858,56 @@ fn find(kind: RefKind, ident: &str) -> Result<Arc<PatRef>, String> {
     let refs = list(kind);
     if let Some(id) = ident.strip_prefix('#') {
         let id: usize = id.parse().map_err(|_| unknown())?;
-        refs.into_iter().find(|r| r.id == id).ok_or_else(unknown)
+        refs.into_iter().find(|r| r.id() == id).ok_or_else(unknown)
     } else {
         lookup(kind, ident).ok_or_else(unknown)
+    }
+}
+
+/// The reference an `add` names. `HAProxy`'s `cli_parse_add_map` looks it up by id or
+/// file alone (`pat_ref_lookup_ref`), then refuses an `add acl` on a reference holding
+/// samples -- a map's id, as `add acl #3 /y` on the map's reference.
+fn find_for_add(kind: RefKind, ident: &str) -> Result<Arc<PatRef>, String> {
+    match find(kind, ident) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            if kind == RefKind::Acl && find_any("ACL", ident).is_ok_and(|r| r.kind == RefKind::Map) {
+                return Err("This ACL is shared with a map containing samples. You must use the command 'add map' to add values.".to_string());
+            }
+            Err(e)
+        }
+    }
+}
+
+/// `get map` and `get acl` look the reference up by id or file without filtering by kind
+/// (`HAProxy`'s `pat_ref_lookup_ref`): a `get map` on an ACL's id answers from its entries,
+/// and the error names the requested kind, not the one found.
+fn find_any(name: &str, ident: &str) -> Result<Arc<PatRef>, String> {
+    let unknown = || format!("Unknown {name} identifier. Please use #<id> or <file>.");
+    let refs = list(RefKind::Acl).into_iter().chain(list(RefKind::Map)).collect::<Vec<_>>();
+    if let Some(id) = ident.strip_prefix('#') {
+        let id: usize = id.parse().map_err(|_| unknown())?;
+        refs.into_iter().find(|r| r.id() == id).ok_or_else(unknown)
+    } else {
+        let file = ident.strip_prefix("file@").or_else(|| ident.strip_prefix("opt@")).unwrap_or(ident);
+        refs.into_iter().find(|r| r.file == file).ok_or_else(unknown)
+    }
+}
+
+/// The match method of an inline ACL fetch or a map converter, as `HAProxy` derives it: the
+/// `map_*` converter's suffix is the method, `src`/`dst` match on IPs, a fetch ending in a
+/// match-method suffix uses it, and everything else is a string. This is what `entry_cnt`
+/// counts per method, and what `add acl` validates the patterns against. Load-time only.
+fn match_method_of(fetch: &str) -> String {
+    if let Some(suffix) = fetch.strip_prefix("map_") {
+        return suffix.to_string();
+    }
+    match fetch {
+        "src" | "dst" => "ip".to_string(),
+        _ => match fetch.rsplit_once('_') {
+            Some((_, suffix)) if matches!(suffix, "beg" | "end" | "sub" | "dir" | "dom" | "reg" | "len") => suffix.to_string(),
+            _ => "str".to_string(),
+        },
     }
 }
 
@@ -753,12 +916,22 @@ fn find(kind: RefKind, ident: &str) -> Result<Arc<PatRef>, String> {
 /// line of `text` into the file and line it came from; `resolve` turns a relative path named
 /// at `line` into the absolute path to read (the global `default-path` decides the base).
 pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolve: &dyn Fn(&str, usize) -> String) {
+    // First line at which each reference is read, and whether it is a file: the ids are
+    // renumbered in configuration order (line, file before inline) so they match `HAProxy`'s.
+    let mut ordered: Vec<(Arc<PatRef>, usize, bool)> = Vec::new();
+    // The section the current line is in (`frontend`/`backend`/`listen` header): an
+    // adoption matches on it, so identical expressions in different proxies keep their
+    // own references (see [`PatRef::proxy`]).
+    let mut section: Option<String> = None;
     for (n, raw) in text.lines().enumerate() {
         let line = raw.split(" #").next().unwrap_or(raw);
         let line = if line.trim_start().starts_with('#') { "" } else { line };
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
+        }
+        if matches!(tokens[0], "frontend" | "backend" | "listen") {
+            section = tokens.get(1).map(|s| s.to_string());
         }
         let (file, fline) = locate(n + 1);
         // Each ACL expression is a reference of its own (patterns written inline), after the
@@ -776,15 +949,65 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
         }
         for group in groups {
             let Some(fetch) = group.first() else { continue };
-            for w in group.windows(2) {
-                if w[0] == "-f" {
-                    if let Ok(r) = acl_file(&resolve(w[1], n + 1)) {
-                        r.add_user(format!("acl at file '{file}' line {fline}"));
+            let name = fetch.split('(').next().unwrap_or(fetch);
+            // The patterns written inline, and the files the `-f` options name: the file
+            // reference's method is the fetch's (or the `-m` one), and the inline patterns are
+            // recorded so that `show acl #<id>` lists them. The flags are `parse_acl_expr`'s:
+            // `-i`, `-n`, `-M`, `-f <file>`, `-m <method>`, `-u <id>`; after `--` every word
+            // is a pattern.
+            let mut patterns: Vec<&str> = Vec::new();
+            let mut files: Vec<Arc<PatRef>> = Vec::new();
+            let mut method = None;
+            let mut case_insensitive = false;
+            let mut i = 1;
+            let mut flags = true;
+            while i < group.len() {
+                let w = group[i];
+                match w {
+                    "-f" if flags && i + 1 < group.len() => {
+                        if let Ok(r) = acl_file(&resolve(group[i + 1], n + 1)) {
+                            r.add_user(format!("acl at file '{file}' line {fline}"));
+                            files.push(r);
+                        }
+                        i += 2;
+                    }
+                    "-m" if flags && i + 1 < group.len() => {
+                        method = Some(group[i + 1].to_string());
+                        i += 2;
+                    }
+                    "-i" if flags => {
+                        case_insensitive = true;
+                        i += 1;
+                    }
+                    "-n" | "-M" | "-u" if flags => i += if w == "-u" { 2 } else { 1 },
+                    "--" if flags => {
+                        flags = false;
+                        i += 1;
+                    }
+                    _ => {
+                        patterns.push(w);
+                        i += 1;
                     }
                 }
             }
-            let name = fetch.split('(').next().unwrap_or(fetch);
-            acl_expr(format!("acl '{name}' file '{file}' line {fline}"));
+            let method_override = method.clone();
+            let method = method.unwrap_or_else(|| match_method_of(name));
+            let n_files = files.len();
+            for r in files {
+                r.add_method(&method);
+                record_first(&mut ordered, r, n + 1, true);
+            }
+            // The live reference `Expr::parse` created for this group, adopted so that
+            // its id and where are numbered in configuration order; the recorded
+            // reference is the fallback when no parse made one.
+            let desc = format!("acl '{name}' file '{file}' line {fline}");
+            if let Some(adopted) = adopt_inline(&ordered, &desc, fetch, method_override.as_deref(), &patterns, n_files, case_insensitive, section.as_deref()) {
+                record_first(&mut ordered, adopted, n + 1, false);
+            } else {
+                let r = acl_expr(desc, &patterns);
+                r.add_method(&method);
+                record_first(&mut ordered, r, n + 1, false);
+            }
         }
         // `map(<file>,...)`, `map_beg(<file>,...)`, ...: the sample converters register the
         // files they read. The `set-map(<file>)` and `del-map(<file>)` actions do not: like
@@ -807,26 +1030,141 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
             let end = args.find([',', ')']).unwrap_or(args.len());
             let path = args[..end].trim_matches(['"', '\'']);
             if !path.is_empty() {
-                let _ = map_file_typed(&resolve(path, n + 1), keys, vals, Some(format!("map at file '{file}' line {fline}")));
+                if let Some(r) = map_file_typed(&resolve(path, n + 1), keys, vals, Some(format!("map at file '{file}' line {fline}"))) {
+                    r.add_method(&match_method_of(name));
+                    record_first(&mut ordered, r, n + 1, true);
+                }
             }
         }
     }
+    // Renumber every reference in configuration order: line, with a file before the inline
+    // expression on the same line. The references `scan_config` did not meet keep the order
+    // they were registered in (they get the largest lines).
+    let meta = |r: &Arc<PatRef>| ordered
+        .iter()
+        .find(|(x, _, _)| Arc::ptr_eq(x, r))
+        .map(|(_, l, f)| (*l, *f))
+        .unwrap_or((usize::MAX, false));
+    let all: Vec<Arc<PatRef>> = list(RefKind::Acl).into_iter().chain(list(RefKind::Map)).collect();
+    let mut sorted: Vec<(usize, bool, Arc<PatRef>)> = all.into_iter().map(|r| (meta(&r).0, meta(&r).1, r)).collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (!a.1).cmp(&!b.1)));
+    for (i, (_, _, r)) in sorted.iter().enumerate() {
+        r.id.store(i, Ordering::Relaxed);
+    }
+}
+
+/// The live reference [`crate::expr::Expr::parse`] created for this group, if any: the
+/// one whose single reader is the group's method and case flag and whose entries are
+/// exactly the group's patterns as the parse normalized them, and which no earlier group
+/// has adopted. Adopting it gives it the group's where and its id in configuration
+/// order, as the file references get theirs. `None` when no parse made one (a
+/// validation-only pass, or a scan with no engine built): the caller records a
+/// listing-only reference instead.
+fn adopt_inline(
+    ordered: &[(Arc<PatRef>, usize, bool)],
+    desc: &str,
+    fetch: &str,
+    forced: Option<&str>,
+    raw_patterns: &[&str],
+    n_files: usize,
+    case_insensitive: bool,
+    section: Option<&str>,
+) -> Option<Arc<PatRef>> {
+    // The method and patterns as `Expr::parse_with` computes them: an ACL keyword's own
+    // method, else the fetch's (or its last converter's) output type; the `int`
+    // operators folded in. A group the parse refused (an unknown `-m`, a bad range)
+    // makes no live reference, so a failure here is no adoption.
+    let mut segments = fetch.split(',');
+    let raw_name = segments.next().unwrap_or(fetch).split('(').next().unwrap_or(fetch);
+    let converters: Vec<(String, Vec<String>)> = segments
+        .map(|s| (s.split('(').next().unwrap_or(s).to_string(), Vec::new()))
+        .collect();
+    let (canonical, default_method) = crate::expr::acl_keyword(raw_name)
+        .map_or((raw_name, "found"), |(f, m)| (f, m));
+    let canonical = crate::expr::fetch_alias(canonical).unwrap_or(canonical);
+    let has_patterns = n_files > 0 || !raw_patterns.is_empty();
+    let method = if let Some(forced) = forced {
+        forced
+    } else if has_patterns && default_method == "found" {
+        crate::expr::default_match_method(canonical, &converters)
+    } else {
+        default_method
+    };
+    if !has_patterns || method == "found" {
+        return None;
+    }
+    let patterns = normalize_patterns(method, canonical, raw_patterns)?;
+    list(RefKind::Acl).into_iter().find(|r| {
+        r.live
+            && r.file.is_empty()
+            // When both know their proxy, an identical expression in another proxy is
+            // not this group's: the proxies build in listen/backend/frontend order, not
+            // configuration order, so first-match alone swaps them (C0228).
+            && !matches!((section, r.proxy.as_deref()), (Some(s), Some(p)) if s != p)
+            && !ordered.iter().any(|(x, _, _)| Arc::ptr_eq(x, r))
+            && {
+                let readers = read(&r.entries).reader_methods();
+                readers.len() == 1 && readers[0] == (method.to_string(), case_insensitive)
+                    && r.entries().into_iter().map(|e| e.key).collect::<Vec<_>>() == patterns
+            }
+    }).map(|r| {
+        r.add_user(desc.to_string());
+        r.add_method(method);
+        r
+    })
+}
+
+/// The patterns of a group as [`crate::expr::Expr::parse_with`] stores them: unescaped,
+/// with the `int` operators (`eq`, `ge`, ...) folded into ranges.
+fn normalize_patterns(method: &str, fetch_name: &str, raw: &[&str]) -> Option<Vec<String>> {
+    if method != "int" {
+        return Some(raw.iter().map(|w| crate::expr::unescape_pattern(w)).collect());
+    }
+    let mut op = "eq";
+    let mut out = Vec::with_capacity(raw.len());
+    for word in raw {
+        if matches!(*word, "eq" | "ge" | "gt" | "le" | "lt") {
+            op = word;
+            continue;
+        }
+        let word = crate::expr::unescape_pattern(word);
+        let word = if fetch_name == "req.ssl_ver" {
+            crate::expr::dotted_ver(&word).ok()?  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+        } else {
+            word
+        };
+        out.push(crate::expr::int_pattern_with_op(op, &word).ok()?);
+    }
+    Some(out)
+}
+
+/// Add a reference to `ordered` the first time it is met (its first line), keeping the
+/// configuration order.
+fn record_first(ordered: &mut Vec<(Arc<PatRef>, usize, bool)>, r: Arc<PatRef>, line: usize, is_file: bool) {
+    if ordered.iter().any(|(x, _, _)| Arc::ptr_eq(x, &r)) {
+        return;
+    }
+    ordered.push((r, line, is_file));
 }
 
 /// `# id (file) description` and one line per reference.
 fn show_list(kind: RefKind) -> String {
     let mut out = String::from("# id (file) description\n");
     for r in list(kind) {
-        let users = lock(&r.users).join(", ");
+        // `HAProxy` writes `used by X, by Y` (a `by` before each user); an inline
+        // expression has a single user, so the join leaves it alone.
+        let users = lock(&r.users).join(", by ");
         // `entry_cnt` is `ref->entry_cnt`: the entries of every generation, not only the
-        // current one (a `prepare` + `add @<ver>` raises it before the `commit`).
+        // current one (a `prepare` + `add @<ver>` raises it before the `commit`), each counted
+        // once per distinct method that reads the reference.
         let n = {
             let st = lock(&r.gens);
-            read(&r.entries).len() + st.versions.iter().map(|(_, t)| t.len()).sum::<usize>()
+            let entries = read(&r.entries).len() + st.versions.iter().map(|(_, t)| t.len()).sum::<usize>();
+            entries * lock(&r.methods).len().max(1)
         };
         let (curr, next) = r.generations();
         let what = if r.file.is_empty() { users } else { format!("pattern loaded from file '{}' used by {users}", r.file) };
-        let _ = writeln!(out, "{} ({}) {what}. curr_ver={curr} next_ver={next} entry_cnt={n}", r.id, r.file);
+        let _ = writeln!(out, "{} ({}) {what}. curr_ver={curr} next_ver={next} entry_cnt={n}", r.id(), r.file);
     }
     out
 }
@@ -864,7 +1202,7 @@ pub fn get_map(id: Option<&str>, key: Option<&str>, limit: usize) -> String {
     let (Some(id), Some(key)) = (id, key) else {
         return missing.to_string();
     };
-    let r = match find(RefKind::Map, id) {
+    let r = match find_any("map", id) {
         Ok(r) => r,
         Err(e) => return format!("{e}\n"),
     };
@@ -914,14 +1252,21 @@ pub fn get_map(id: Option<&str>, key: Option<&str>, limit: usize) -> String {
             if line.len() + 8 + k.len() <= limit {
                 line.push_str(&format!(", key=\"{k}\""));
             }
-            // `smp_to_type` names of the stored value's sample type.
-            let value_type = match vals {
-                MapVals::Str => "str",
-                MapVals::Int => "sint",
-                MapVals::Ip => if v.contains(':') { "ipv6" } else { "ipv4" },
-            };
-            if line.len() + 19 + value_type.len() + v.len() <= limit {
-                line.push_str(&format!(", value=\"{v}\", type=\"{value_type}\""));
+            if v.is_empty() {
+                // An entry without a value (an ACL pattern) answers `value=none`.
+                if line.len() + 12 <= limit {
+                    line.push_str(", value=none");
+                }
+            } else {
+                // `smp_to_type` names of the stored value's sample type.
+                let value_type = match vals {
+                    MapVals::Str => "str",
+                    MapVals::Int => "sint",
+                    MapVals::Ip => if v.contains(':') { "ipv6" } else { "ipv4" },
+                };
+                if line.len() + 19 + value_type.len() + v.len() <= limit {
+                    line.push_str(&format!(", value=\"{v}\", type=\"{value_type}\""));
+                }
             }
         }
     }
@@ -1066,7 +1411,7 @@ fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Resul
             if rest.len() < want {
                 return Err(usage);
             }
-            let r = find(kind, rest[0])?;
+            let r = find_for_add(kind, rest[0])?;
             let val = if kind == RefKind::Map { rest[2] } else { "" };
             match gen {
                 None => r.add(rest[1], val)?,
@@ -1140,11 +1485,18 @@ fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Resul
 
 /// An ACL's `-f` file as a matcher: the patterns of the file, compiled once per method in
 /// the file's table and kept up to date entry by entry when the CLI changes the file.
+/// An inline expression's matcher is the same, but keeps a statically compiled copy of
+/// the patterns it was written with, and answers from that copy while the reference
+/// has not been changed: an `Acquire` load of [`PatRef::written`](PatRef::written)
+/// is the whole request-path cost, no lock (AGENTS.md rule 8).
 #[derive(Debug)]
 pub struct FileMatcher {
     pat: Arc<PatRef>,
     /// The reader's index in the table.
     reader: usize,
+    /// The patterns written inline, compiled once: `Some` only for an inline
+    /// expression's matcher, `None` for a `-f` file's, which has no static copy.
+    static_matchers: Option<Vec<Matcher>>,
 }
 
 impl FileMatcher {
@@ -1152,13 +1504,48 @@ impl FileMatcher {
     /// A pattern of the file does not compile with `method`.
     pub fn new(pat: Arc<PatRef>, method: &str, case_insensitive: bool) -> Result<Self, String> {
         let reader = write(&pat.entries).reader(method, case_insensitive)?;
-        Ok(Self { pat, reader })
+        Ok(Self { pat, reader, static_matchers: None })
+    }
+
+    /// An inline expression's matcher, bound to its reference's reader and keeping a
+    /// static copy of `patterns` for the fast path. The reader is registered first,
+    /// as for a file, so a pattern the method cannot compile is refused the same way.
+    ///
+    /// # Errors
+    /// A pattern does not compile with `method`.
+    pub fn new_inline(pat: Arc<PatRef>, patterns: &[String], method: &str, case_insensitive: bool) -> Result<Self, String> {
+        let reader = write(&pat.entries).reader(method, case_insensitive)?;
+        let mut static_matchers = Vec::with_capacity(patterns.len());
+        for p in patterns {
+            static_matchers.push(Matcher::compile_with_flags(method, p, case_insensitive)?);
+        }
+        Ok(Self { pat, reader, static_matchers: Some(static_matchers) })
+    }
+
+    /// The static copy, while the reference is still exactly as written; `None` for a
+    /// `-f` file, and for an inline reference the CLI has changed.
+    fn static_list(&self) -> Option<&[Matcher]> {
+        self.static_matchers.as_deref().filter(|_| !self.pat.written.load(Ordering::Acquire))
     }
 
     /// Whether any pattern of the file matches `sample`, as the file is now.
     #[must_use]
     pub fn matches(&self, sample: &crate::sample::Sample) -> bool {
+        if let Some(list) = self.static_list() {
+            return list.iter().any(|m| m.matches(sample));
+        }
         read(&self.pat.entries).compiled(self.reader).any(|m| m.matches(sample))
+    }
+
+    /// Whether any pattern of the file matches `sample`, as the file is now: on the
+    /// `Smp` directly, so the request path pays no conversion (and no spare string) for
+    /// a pattern read from a reference.
+    #[must_use]
+    pub fn matches_smp(&self, sample: &crate::sample::Smp) -> bool {
+        if let Some(list) = self.static_list() {
+            return list.iter().any(|m| m.matches_smp(sample));
+        }
+        read(&self.pat.entries).compiled(self.reader).any(|m| m.matches_smp(sample))
     }
 
     /// Whether the file has no pattern now.
@@ -1170,12 +1557,18 @@ impl FileMatcher {
     /// The shortest pattern (for payload waiting decisions).
     #[must_use]
     pub fn min_pattern_len(&self) -> usize {
+        if let Some(list) = self.static_list() {
+            return list.iter().map(Matcher::min_pattern_len).min().unwrap_or(1);
+        }
         read(&self.pat.entries).compiled(self.reader).map(Matcher::min_pattern_len).min().unwrap_or(1)
     }
 
     /// Whether a miss may become a hit with more payload.
     #[must_use]
     pub fn may_match_later(&self, ends_with_newline: bool) -> bool {
+        if let Some(list) = self.static_list() {
+            return list.iter().any(|m| m.may_match_later(ends_with_newline));
+        }
         read(&self.pat.entries).compiled(self.reader).any(|m| m.may_match_later(ends_with_newline))
     }
 }
@@ -1185,6 +1578,13 @@ mod tests {
     use super::*;
     use crate::sample::Sample;
 
+    /// The references are process-wide and [`scan_config`] renumbers them all, so a test
+    /// that holds an id must not run beside one that scans.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn tmp(name: &str, text: &str) -> String {
         let p = std::env::temp_dir().join(format!("alcyon-t171-{}-{name}", std::process::id()));
         std::fs::write(&p, text).expect("write");
@@ -1193,6 +1593,7 @@ mod tests {
 
     #[test]
     fn a_file_matcher_follows_the_commands() {
+        let _serial = serial();
         let path = tmp("a.acl", "/x\n");
         let r = acl_file(&path).expect("file");
         let m = Matcher::File(Arc::new(FileMatcher::new(Arc::clone(&r), "beg", false).expect("matcher")));
@@ -1228,8 +1629,37 @@ mod tests {
         assert!(acl_file(&reread).expect("file").entries().is_empty(), "edited by the CLI: kept");
     }
 
+    /// An inline expression's matcher answers from its statically compiled patterns
+    /// until the first change to its reference (FB-C0228): no lock read on the
+    /// request path. A table edit that does not go through `changed` stays invisible
+    /// to the static path, which is what proves the path is taken; the first `add`
+    /// flips the flag and the live table answers from then on.
+    #[test]
+    fn an_inline_matcher_takes_the_static_path_until_a_change() {
+        let _serial = serial();
+        let patterns: Vec<String> = vec!["/x".to_string()];
+        let r = inline_ref(&patterns);
+        assert!(!r.written());
+        let m = FileMatcher::new_inline(Arc::clone(&r), &patterns, "beg", false).expect("matcher");
+        let s = |t: &str| Sample::Str(t.to_string());
+        assert!(m.matches(&s("/x1")) && !m.matches(&s("/z")));
+        assert!(m.matches_smp(&crate::sample::Smp::of_sample(&s("/x1"))));
+        {
+            let mut t = write(&r.entries);
+            t.insert(next_entry_id(), "/z", "");
+        }
+        assert!(!m.matches(&s("/z1")), "the static copy must not see the unannounced insert");
+        assert_eq!(m.min_pattern_len(), 2);
+        r.add("/z", "").expect("add");
+        assert!(r.written());
+        assert!(m.matches(&s("/z1")), "the first change must reach the next match");
+        r.del("/x").expect("del");
+        assert!(!m.matches(&s("/x1")), "a del must reach the next match too");
+    }
+
     #[test]
     fn key_parsers_follow_haproxy_at_the_edges() {
+        let _serial = serial();
         // strl2llrc rejects what overflows, however many digits
         assert_eq!(int_key_error("99999999999999999999999999999999999999999"), Some("'99999999999999999999999999999999999999999' is not a number".to_string()));
         // an empty key is "not a valid number range" (pat_parse_int)
@@ -1242,6 +1672,7 @@ mod tests {
 
     #[test]
     fn a_map_file_that_cannot_be_read_is_refused_unless_virtual_or_optional() {
+        let _serial = serial();
         // T343, measured on HAProxy 3.5-dev8: "failed to open pattern file </nonexistent>.";
         // `virt@` and `opt@` maps load without a file.
         let args = ["/nonexistent".to_string()];
@@ -1254,13 +1685,14 @@ mod tests {
 
     #[test]
     fn map_keys_are_checked_by_the_converter_that_reads_them() {
+        let _serial = serial();
         let ints = tmp("i.map", "1 one\n");
         let ips = tmp("ip.map", "10.0.0.0/8 ten\n");
         let regs = tmp("r.map", "^/a x\n");
         let ri = map_file(&ints, MapKeys::Int, None).expect("map");
         let rp = map_file(&ips, MapKeys::Ip, Some("map at file 'c' line 1".to_string())).expect("map");
         let rr = map_file(&regs, MapKeys::Reg, None).expect("map");
-        let run = |r: &PatRef, key: &str| command("add", RefKind::Map, &[&format!("#{}", r.id), key, "v"], None);
+        let run = |r: &PatRef, key: &str| command("add", RefKind::Map, &[&format!("#{}", r.id()), key, "v"], None);
         assert_eq!(run(&ri, "7"), "");
         assert_eq!(run(&ri, "5-9"), "");
         assert_eq!(run(&ri, "x"), "'x' is not a number.\n");
@@ -1268,7 +1700,7 @@ mod tests {
         assert_eq!(run(&rp, "foo"), "'foo' is not a valid IPv4 or IPv6 address.\n");
         assert_eq!(run(&rr, "^/b.*"), "");
         assert!(run(&rr, "[").starts_with("regex '[' is invalid"));
-        let sel = |r: &PatRef| format!("#{}", r.id);
+        let sel = |r: &PatRef| format!("#{}", r.id());
         let id = format!("#0x{:x}", ri.entries()[0].id);
         assert_eq!(command("set", RefKind::Map, &[&sel(&ri), &id, "uno"], None), "");
         assert_eq!(command("set", RefKind::Map, &[&sel(&ri), "#0xdead", "x"], None), "key or pattern not found.\n");
@@ -1283,6 +1715,7 @@ mod tests {
     /// payload line (the lines before it stay added).
     #[test]
     fn map_values_are_checked_by_the_converters_output_type() {
+        let _serial = serial();
         let f = tmp("vi.map", "a 1\nb xx\n");
         let args = [f.clone()];
         let why = |n: &str| crate::registry::check_converter_args(n, &args);
@@ -1293,7 +1726,7 @@ mod tests {
         assert_eq!(why("map_str_key"), None);
         let ok = tmp("vok.map", "a 1\n");
         let ri = map_file_typed(&ok, MapKeys::Str, MapVals::Int, None).expect("map");
-        let id = format!("#{}", ri.id);
+        let id = format!("#{}", ri.id());
         assert_eq!(command("add", RefKind::Map, &[&id, "k", "xx"], None), "unable to parse 'xx'.\n");
         assert_eq!(command("add", RefKind::Map, &[&id, "k", "-5"], None), "");
         assert_eq!(command("set", RefKind::Map, &[&id, "k", "yy"], None), "unable to parse 'yy'.\n");
@@ -1302,13 +1735,14 @@ mod tests {
         assert!(shown.contains(" p1 7") && !shown.contains("p2") && !shown.contains("p3"), "{shown}");
         let ip = tmp("vip.map", "a 1.2.3.4\n");
         let rp = map_file_typed(&ip, MapKeys::Str, MapVals::Ip, None).expect("map");
-        let id = format!("#{}", rp.id);
+        let id = format!("#{}", rp.id());
         assert_eq!(command("add", RefKind::Map, &[&id, "k", "zz"], None), "unable to parse 'zz'.\n");
         assert_eq!(command("add", RefKind::Map, &[&id, "k", "::1"], None), "");
     }
 
     #[test]
     fn converter_map_knows_only_map_converters() {
+        let _serial = serial();
         assert_eq!(converter_map("map"), Some((MapKeys::Str, MapVals::Str)));
         assert_eq!(converter_map("map_ip_int"), Some((MapKeys::Ip, MapVals::Int)));
         assert_eq!(converter_map("map_foo"), None);
@@ -1318,22 +1752,41 @@ mod tests {
 
     #[test]
     fn the_scan_registers_acl_and_map_files_in_the_order_written() {
+        let _serial = serial();
         let acl = tmp("s.acl", "/s\n");
         let map = tmp("s.map", "k v\n");
         let (mi, mp, mr) = (tmp("s_i.map", "1 a\n"), tmp("s_p.map", "1.1.1.1 a\n"), tmp("s_r.map", "^a b\n"));
         let text = format!("frontend f\n  acl a path -f {acl}\n  http-request set-var(txn.x) path,map_beg({map},d)\n  use_backend b if {{ path -f {acl} }} # c\n  http-request set-var(txn.y) path,map_int({mi},0),map_ip({mp},0),map_reg({mr},0)\n");
         scan_config(&text, &|l| ("c.cfg".to_string(), l), &|p, _| p.to_string());
         let shown = command("show", RefKind::Acl, &[], None);
-        assert!(shown.contains("used by acl at file 'c.cfg' line 2, acl at file 'c.cfg' line 4"), "{shown}");
+        assert!(shown.contains("used by acl at file 'c.cfg' line 2, by acl at file 'c.cfg' line 4"), "{shown}");
         assert!(shown.contains("acl 'path' file 'c.cfg' line 2."), "{shown}");
         let maps = command("show", RefKind::Map, &[], None);
         for f in [&mi, &mp, &mr] {
             assert!(maps.contains(&format!("({f}) pattern loaded from file '{f}' used by map at file 'c.cfg' line 5")), "{maps}");
         }
         assert!(maps.contains(&format!("({map}) pattern loaded from file '{map}' used by map at file 'c.cfg' line 3")), "{maps}");
-        // The inline patterns of an expression are not changeable: refused, not ignored.
+        // The inline patterns of an expression are not changeable: refused, not ignored
+        // (a pattern its method refuses still gets that refusal first).
         let expr = list(RefKind::Acl).into_iter().find(|r| r.file.is_empty()).expect("an expression ref");
-        let out = command("add", RefKind::Acl, &[&format!("#{}", expr.id), "/q"], None);
+        let out = command("add", RefKind::Acl, &[&format!("#{}", expr.id()), "/q"], None);
         assert!(out.contains("cannot be changed at runtime"), "{out}");
+    }
+
+    /// `parse_acl_expr`'s flags are not patterns; after `--` every word is one, and `-m`
+    /// names the method `add acl` validates by.
+    #[test]
+    fn inline_acl_flags_are_skipped() {
+        let _serial = serial();
+        let text = "frontend f\n  acl fl src -m ip -n -M -u 7 -i -- 10.0.0.1 10.0.0.2\n";
+        scan_config(text, &|l| ("flags.cfg".to_string(), l), &|p, _| p.to_string());
+        let expr = list(RefKind::Acl)
+            .into_iter()
+            .find(|r| lock(&r.users).iter().any(|u| u.contains("'flags.cfg'")))
+            .expect("the flags.cfg expression");
+        let keys: Vec<String> = expr.entries().into_iter().map(|e| e.key).collect();
+        assert_eq!(keys, ["10.0.0.1", "10.0.0.2"]);
+        let out = command("add", RefKind::Acl, &[&format!("#{}", expr.id()), "nope"], None);
+        assert_eq!(out, "'nope' is not a valid IPv4 or IPv6 address.\n");
     }
 }

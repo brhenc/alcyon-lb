@@ -19,6 +19,32 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "default_backend" => parse_default_backend(&mut defaults.default_backend, tokens, kw),
+        "disabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'disabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            defaults.disabled = true;
+            Ok(())
+        }
+        "enabled" => {
+            if let Some(extra) = tokens.get(1) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'enabled' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            defaults.disabled = false;
+            Ok(())
+        }
+        "monitor-uri" => parse_monitor_uri(&mut defaults.monitor_uri, tokens, kw),
+        "log-steps" => {
+            // HAProxy accepts `log-steps` in defaults and it has no effect on the
+            // frontends (measured on 3.6-dev1: one log line per request, test
+            // `defaults_proxy_kw::l1`; steps apply only where `to_log == LW_LOGSTEPS`).
+            // Validate the value, drop it, and warn rather than apply it silently.
+            parse_log_steps(&mut None, tokens, kw)?;
+            warn::push(kw.line, crate::ast::global::WarnStyle::Bare, &format!(
+                "'log-steps' in 'defaults' has no effect and is ignored; set it on the frontend instead."
+            ));
+            Ok(())
+        }
         "timeout" => parse_timeout_directive(&mut defaults.timeouts, tokens, kw, &TimeoutCap::Both),
         "retries" => {
             let mut r = defaults.retries.unwrap_or(0);
@@ -91,6 +117,11 @@ pub(crate) fn parse_defaults_directive(
         "stats" => parse_stats_directive(&mut defaults.stats, tokens, kw, true),
         "errorfile" | "errorfiles" | "http-error" | "errorloc" | "errorloc302" | "errorloc303" => {
             parse_proxy_error_page(&mut defaults.error_files, &mut defaults.error_replies, tokens, kw)
+        }
+        // `stream_parse_set_retries`: a retry budget belongs to a backend (named
+        // defaults; the anonymous one refuses every `tcp-request content` below).
+        "tcp-request" if defaults.name.is_some() && tokens.get(1).is_some_and(|t| t.text == "content") && tokens.get(2).is_some_and(|t| t.text == "set-retries") => {
+            Err(ConfigError::new(kw.line, kw.col, "'tcp-request' is not allowed in 'defaults' sections"))
         }
         "tcp-request" => {
             if tokens.len() < 2 {
@@ -299,11 +330,14 @@ pub(crate) fn parse_option_defaults(
         "http-buffer-request" => defaults.buffer_request = true,
         "http-use-proxy-header" => defaults.use_proxy_header = true,
         "abortonclose" => defaults.abortonclose = Some(true),
+        "idle-close-on-response" => defaults.idle_close_on_response = Some(true),
         "nolinger" => defaults.nolinger = Some(true),
+        "http-pretend-keepalive" => defaults.http_pretend_keepalive = Some(true),
         "http-server-close" => defaults.http_mode = HttpMode::ServerClose,
         "httpclose" => defaults.http_mode = HttpMode::Close,
         "persist" => defaults.persist = true,
         "checkcache" => defaults.checkcache = true,
+        "allbackups" => defaults.allbackups = true,
         "prefer-last-server" => defaults.prefer_last_server = true,
         "http-keep-alive" => defaults.http_mode = HttpMode::KeepAlive,
         "dontlognull" => defaults.dontlognull = true,
@@ -353,11 +387,14 @@ pub(crate) fn parse_no_defaults(defaults: &mut DefaultsSection, tokens: &[Token]
         Some("http-buffer-request") => defaults.buffer_request = false,
         Some("http-use-proxy-header") => defaults.use_proxy_header = false,
         Some("abortonclose") => defaults.abortonclose = Some(false),
+        Some("idle-close-on-response") => defaults.idle_close_on_response = Some(false),
         Some("nolinger") => defaults.nolinger = Some(false),
+        Some("http-pretend-keepalive") => defaults.http_pretend_keepalive = Some(false),
         Some("http-server-close") if defaults.http_mode == HttpMode::ServerClose => defaults.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if defaults.http_mode == HttpMode::Close => defaults.http_mode = HttpMode::KeepAlive,
         Some("persist") => defaults.persist = false,
         Some("checkcache") => defaults.checkcache = false,
+        Some("allbackups") => defaults.allbackups = false,
         Some("prefer-last-server") => defaults.prefer_last_server = false,
         Some("dontlognull") => defaults.dontlognull = false,
         Some("socket-stats") => defaults.socket_stats = false,

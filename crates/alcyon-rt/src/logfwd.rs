@@ -395,14 +395,12 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
                 }
             }
             LogForwardBind::Unix { path, mode, uid, gid } => {
-                let _ = std::fs::remove_file(path);
-                let listener = unix_listener(path, section.backlog.unwrap_or(128) as i32).map_err(|e| bind_error(&section.name, path, &e))?;
-                crate::listener::apply_unix_socket_owner_mode(
-                    std::path::Path::new(path),
-                    *mode,
-                    uid.map(|u| u as i32),
-                    gid.map(|g| g as i32),
-                ).map_err(|e| bind_error(&section.name, path, &e))?;
+                // Bind a temporary name, apply `mode`/`uid`/`gid` on it and rename
+                // into place (the shared helper, as for the `stats socket` and the
+                // master CLI): the socket never appears at `path` with the umask's
+                // mode, and a failed change fails the start (UNIXOWNER).
+                let listener = unix_listener(path, section.backlog.unwrap_or(128) as i32, *mode, uid.map(|u| u as i32), gid.map(|g| g as i32))
+                    .map_err(|e| bind_error(&section.name, path, &e))?;
                 listener.set_nonblocking(true)?;
                 let fwd = Arc::clone(&fwd);
                 spawn(&format!("logfwd-{}", section.name), move || {
@@ -430,14 +428,11 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
     Ok(())
 }
 
-/// A UNIX stream listener bound to `path`, listening with `backlog`.
-fn unix_listener(path: &str, backlog: i32) -> io::Result<UnixListener> {
-    use rustix::net::{self as net, AddressFamily, SocketFlags, SocketType};
-    let fd = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
-    let addr = net::SocketAddrUnix::new(path)?;
-    net::bind_unix(&fd, &addr)?;
-    net::listen(&fd, backlog)?;
-    Ok(UnixListener::from(fd))
+/// A UNIX stream listener bound at `path`, listening with `backlog`, through the
+/// temporary-name sequence of [`crate::listener::bind_unix_listener_with_opts`]
+/// (`mode`/`uid`/`gid` applied on the temporary name before the rename).
+fn unix_listener(path: &str, backlog: i32, mode: Option<u32>, uid: Option<i32>, gid: Option<i32>) -> io::Result<UnixListener> {
+    crate::listener::bind_unix_listener_with_opts(std::path::Path::new(path), backlog, mode, uid, gid)
 }
 
 fn bind_error(section: &str, addr: &str, e: &io::Error) -> io::Error {

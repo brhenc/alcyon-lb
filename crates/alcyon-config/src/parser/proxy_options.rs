@@ -170,6 +170,8 @@ const IMPLEMENTED: &[&str] = &[
     "prefer-last-server",
     // A cacheable response that sets a cookie is answered 502 (T388).
     "checkcache",
+    // Balance across all usable backups when every active server is down.
+    "allbackups",
     "log-health-checks",
     // A connection that carried nothing is not logged (T128).
     "dontlognull",
@@ -191,6 +193,7 @@ const IMPLEMENTED: &[&str] = &[
     "redis-check",
     "mysql-check",
     "ldap-check",
+    "spop-check",
     // Read by the request parser (T101).
     "http-use-proxy-header",
     // Read by the HTTP/1 request parser (T101).
@@ -215,6 +218,11 @@ const IMPLEMENTED: &[&str] = &[
     "tcpka",
     // `option nolinger`: close sockets with SO_LINGER {1,0} instead of a FIN (T281).
     "nolinger",
+    // The soft-stop idle-close path in `Engine::begin_soft_stop` (T281).
+    "idle-close-on-response",
+    // `option http-pretend-keepalive`: pretend keep-alive on the server request while
+    // still closing the server connection after the response (T281).
+    "http-pretend-keepalive",
 ];
 
 fn find(name: &str) -> Option<&'static OptSpec> {

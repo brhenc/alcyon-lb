@@ -70,6 +70,7 @@ dependencies = [
  "alcyon-regex",
  "nix",
  "thiserror 1.0.69",
+ "zeroize",
 ]
 
 [[package]]
@@ -185,6 +186,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "alcyon-alloc",
+ "alcyon-config",
  "alcyon-crypt",
  "alcyon-proto",
  "alcyon-regex",
@@ -227,6 +229,7 @@ dependencies = [
  "alcyon-crypt",
  "alcyon-proto",
  "alcyon-sched",
+ "base64 0.22.1",
  "ebtree",
  "rcgen",
  "rustix 0.38.44",
@@ -238,6 +241,7 @@ dependencies = [
  "rustls-webpki 0.104.0-alpha.8",
  "tempfile",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

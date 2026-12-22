@@ -437,6 +437,21 @@ pub fn description() -> Option<String> {
 
 pub static NBTHREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
+/// `global maxsslconn <n>`: the cap on concurrent TLS connections (front + back), 0 = unlimited.
+/// Set once at startup from the config; read on the TLS connection path.
+pub static MAX_SSL_CONNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the `maxsslconn` cap (`0` = unlimited). Called once at startup.
+pub fn set_max_ssl_conns(n: u32) {
+    MAX_SSL_CONNS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `maxsslconn` cap (`0` = unlimited).
+#[must_use]
+pub fn max_ssl_conns() -> u32 {
+    MAX_SSL_CONNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// T320: TLS connections open now, client and server side (`CurrSslConns`).
 pub static SSL_CURR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// T320: TLS connections set up since start, client and server side (`CumSslConns`).
@@ -472,6 +487,28 @@ impl SslConnCount {
         SSL_CURR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SSL_CUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(())
+    }
+
+    /// `HAProxy`'s `increment_sslconn`: the cap is checked with a CAS on the live count, so
+    /// at the limit the connection is rejected without bumping `CurrSslConns` or
+    /// `CumSslConns`. `None` means rejected.
+    pub fn try_new() -> Option<Self> {
+        let max = MAX_SSL_CONNS.load(std::sync::atomic::Ordering::Relaxed);
+        if max == 0 {
+            return Some(Self::new());
+        }
+        let max = u64::from(max);
+        match SSL_CURR.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |curr| (curr < max).then_some(curr + 1),
+        ) {
+            Ok(_) => {
+                SSL_CUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(Self(()))
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -765,7 +802,7 @@ fn fill_info_pairs(
     p.put("CurrConns", format_args!("{}", active_conns));
     p.put("CumConns", format_args!("{}", cum_conns));
     p.put("CumReq", format_args!("{}", cum_reqs));
-    p.put("MaxSslConns", format_args!("{}", "0"));
+    p.put("MaxSslConns", format_args!("{}", max_ssl_conns()));
     p.put("CurrSslConns", format_args!("{}", SSL_CURR.load(std::sync::atomic::Ordering::Relaxed)));
     p.put("CumSslConns", format_args!("{}", SSL_CUM.load(std::sync::atomic::Ordering::Relaxed)));
     p.put("Maxpipes", format_args!("{}", "0"));
@@ -1123,7 +1160,10 @@ pub(crate) fn write_server_row(
     let is_backup = srv.is_some_and(|s| s.backup());
     let (act, bck) = if is_backup { (0, 1) } else { (1, 0) };
     let scur = srv.map_or(0, |s| s.actconn());
-    let weight = srv.and_then(|s| s.weight()).unwrap_or(1);
+    // `weight` is the effective weight (ramped by `slowstart`); `uweight` below is the
+    // user weight (`mkf_u32(FN_AVG, sv->cur_eweight ...)` vs `sv->uweight`, stats.c).
+    let weight = srv.and_then(|s| s.effective_weight()).unwrap_or(1);
+    let uweight = srv.and_then(|s| s.weight()).unwrap_or(1);
     let slim = Opt(srv.and_then(|s| s.maxconn()));
 
     let mut r = StatRow::new();
@@ -1150,7 +1190,13 @@ pub(crate) fn write_server_row(
     r.set("rate_max", n.rate_max);
     r.set("lastchg", proxy.ids.server_lastchg(s_idx, c.last_chg.load(std::sync::atomic::Ordering::Relaxed)));
     fill_counters(&mut r, &n, c, proxy.mode == alcyon_config::Mode::Http, true);
-    r.set("uweight", weight);
+    r.set("uweight", uweight);
+    // `throttle` is filled only during a slowstart warm-up of a server that is not draining
+    // (`SRV_ST_STARTING && !server_is_draining`, stats-proxy.c); elsewhere it is empty, and
+    // `typed`/`json` leave it out.
+    if let Some(t) = srv.map(|s| s.throttle()).filter(|&t| t < 100 && uweight != 0) {
+        r.set("throttle", t);
+    }
     let (wretr, wredis, econ) = proxy.srv_set().retr(s_idx);
     r.set("econ", econ);
     r.set("wretr", wretr);
@@ -1210,7 +1256,28 @@ pub(crate) fn write_server_row(
     r.emit(out, fmt, desc);
 }
 
-pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy, _pid: u32, iid: u32, legends: bool, desc: bool) {
+/// A BACKEND row's `status` text, written straight into the row's field (no `String`):
+/// `UP`/`DOWN`, then ` (UNPUB)`, then ` (usable/total)` (`stats_fill_be_line`).
+struct BackendStatus {
+    down: bool,
+    unpublished: bool,
+    counts: Option<(u32, u32)>,
+}
+
+impl std::fmt::Display for BackendStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.down { "DOWN" } else { "UP" })?;
+        if self.unpublished {
+            f.write_str(" (UNPUB)")?;
+        }
+        if let Some((nbup, nbsrv)) = self.counts {
+            write!(f, " ({nbup}/{nbsrv})")?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy, _pid: u32, iid: u32, legends: bool, desc: bool, counts: Option<(u32, u32)>) {
     use std::sync::atomic::Ordering::Relaxed;
     let c = proxy.ids.tc.get().map_or(&*EMPTY, |p| &p.be);
     let n = crate::statcnt::snapshot(proxy, crate::statcnt::BE);
@@ -1228,16 +1295,30 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     let bck = (0..proxy.srv_set().len()).filter(|&i| backup(i) && up(i)).count();
     // `update_backend_weight`: the sum of the usable active weights; once no active server
     // is usable, the weight of the *first* usable backup (`px->lbprm.fbck`, set by
-    // `recount_servers`), not the sum of all backups.
-    let weight: u32 = if act > 0 {
+    // `recount_servers`), not the sum of all backups. `weight` is the effective
+    // (slowstart-ramped) sum, `uweight` the user-weight sum.
+    // No collected index list: a stats row (and a promex scrape) allocates nothing.
+    let sum_active = |effective: bool| -> u32 {
         (0..proxy.srv_set().len())
             .filter(|&i| !backup(i) && up(i))
-            .map(|i| proxy.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1))
+            .map(|i| {
+                proxy.srv_set().at(i).and_then(|s| {
+                    if effective { s.effective_weight() } else { s.weight() }
+                }).unwrap_or(1)
+            })
             .sum()
+    };
+    let (weight, uweight) = if act > 0 {
+        (sum_active(true), sum_active(false))
     } else {
-        (0..proxy.srv_set().len())
-            .find(|&i| backup(i) && up(i))
-            .map_or(0, |i| proxy.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1))
+        match (0..proxy.srv_set().len()).find(|&i| backup(i) && up(i)) {
+            Some(i) => {
+                let w = proxy.srv_set().at(i).and_then(|s| s.effective_weight()).unwrap_or(1);
+                let u = proxy.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1);
+                (w, u)
+            }
+            None => (0, 0),
+        }
     };
     let scur: u32 = (0..proxy.srv_set().len()).map(|i| proxy.srv_set().at(i).map_or(0, |s| s.actconn())).sum();
     // `show_stats_line`: the backend is `DOWN` when it holds servers yet none is usable
@@ -1263,16 +1344,11 @@ pub(crate) fn write_backend_row(out: &mut String, fmt: StatFormat, proxy: &Proxy
     r.set("eresp", n.eresp);
     r.set("wretr", proxy.counters().retries_count.load(Relaxed));
     r.set("wredis", proxy.counters().redispatches.load(Relaxed));
-    let status = if be_down { "DOWN" } else { "UP" };
-    r.set("status", status);
-    if proxy.unpublished.get() {
-        // `unpublish backend` took the backend out of the switching rules: `stats-proxy.c`
-        // appends ` (UNPUB)` to its status. The stats dump is the CLI's own path, so it
-        // spells the pair out.
-        r.set("status", &format!("{status} (UNPUB)"));
-    }
+    // `stats_fill_be_line`: the base status, then ` (UNPUB)` when unpublished, then
+    // ` (usable/total)` when `up` or `no-maint` asked for the counts.
+    r.set("status", BackendStatus { down: be_down, unpublished: proxy.unpublished.get(), counts });
     r.set("weight", weight);
-    r.set("uweight", weight);
+    r.set("uweight", uweight);
     r.set("act", act);
     r.set("bck", bck);
     r.set("chkdown", ld(&c.chkdown));
@@ -1367,6 +1443,10 @@ pub struct StatCursor {
     /// The page's `;scope=` text, NUL-terminated (`STAT_SCOPE_TXT_MAXLEN` + 1): the proxies
     /// whose name does not hold it are skipped whole. Empty for the CLI's `show stat`.
     scope: [u8; 21],
+    /// The CLI's `up` / `no-maint` words (`HIDE_DOWN` / `HIDE_MAINT`): server rows in
+    /// maintenance or down are skipped, and a BACKEND row's status gains `(usable/total)`.
+    /// Zero for every dump but the CLI's `show stat`.
+    hide: u8,
 }
 
 const ST_HEADER: u8 = 0;
@@ -1378,10 +1458,31 @@ const ST_BACKEND: u8 = 5;
 const ST_END: u8 = 6;
 const ST_DONE: u8 = 7;
 
+/// The CLI's `show stat` `no-maint` word (`STAT_F_HIDE_MAINT`): maintenance rows are skipped.
+pub(crate) const HIDE_MAINT: u8 = 1;
+/// The CLI's `show stat` `up` word (`STAT_F_HIDE_DOWN`): down and maintenance rows are skipped.
+pub(crate) const HIDE_DOWN: u8 = 2;
+
+/// The state a server row displays: the check view's when the server is checked,
+/// else its stored status (`write_server_row` reads them the same way). `None`
+/// when neither is recorded, which the row shows as up.
+fn server_effective_status(proxy: &Proxy, checks: &[ServerCheckState], p: usize, s: usize) -> Option<ServerStatus> {
+    crate::stats_html::check_of(proxy, checks, p, s)
+        .map(|c| c.status)
+        .or_else(|| proxy.srv_set().at(s).and_then(|srv| srv.raw_status()).map(ServerStatus::from))
+}
+
 impl StatCursor {
     #[must_use]
     pub fn new(fmt: StatFormat, iid: Option<i32>, typ: Option<i32>, sid: Option<i32>, desc: bool) -> StatCursor {
-        StatCursor { fmt, iid, typ, sid, step: ST_HEADER, px: u32::MAX, s: 0, l: 0, rows: 0, legends: true, desc, listeners: true, li_addr: true, scope: [0; 21] }
+        StatCursor { fmt, iid, typ, sid, step: ST_HEADER, px: u32::MAX, s: 0, l: 0, rows: 0, legends: true, desc, listeners: true, li_addr: true, scope: [0; 21], hide: 0 }
+    }
+
+    /// The CLI's `up` / `no-maint` words: [`HIDE_DOWN`] / [`HIDE_MAINT`] bits on the dump.
+    #[must_use]
+    pub fn with_hide(mut self, hide: u8) -> StatCursor {
+        self.hide = hide;
+        self
     }
 
     /// A `show stat` of a connection below `operator` level leaves the `addr` of the listener and
@@ -1531,6 +1632,18 @@ impl StatCursor {
                     if self.sid.is_some_and(|f| f != -1 && u32::try_from(f).ok() != Some(sid)) {
                         continue;
                     }
+                    if self.hide != 0 {
+                        // `STAT_F_HIDE_MAINT` skips maintenance servers; `STAT_F_HIDE_DOWN`
+                        // skips maintenance and down ones (`stats-proxy.c`): a server with no
+                        // check stays in, as its state is not `SRV_ST_STOPPED`.
+                        let status = server_effective_status(p, checks, i, s);
+                        let maint = p.server_rmaint(s) || status == Some(ServerStatus::Maint);
+                        if (self.hide & HIDE_MAINT != 0 && maint)
+                            || (self.hide & HIDE_DOWN != 0 && (maint || status == Some(ServerStatus::Down)))
+                        {
+                            continue;
+                        }
+                    }
                     write_server_row(out, self.fmt, p, s, crate::stats_html::check_of(p, checks, i, s), pid, p.ids.iid, sid, self.legends, self.desc);
                     break;
                 }
@@ -1538,7 +1651,22 @@ impl StatCursor {
                     self.step = ST_PROXY;
                     let p = &proxies[i];
                     if p.has_backend && self.type_wanted(1) {
-                        write_backend_row(out, self.fmt, p, pid, p.ids.iid, self.legends, self.desc);
+                        // With `up` or `no-maint` the status gains `(usable/total)`: the
+                        // servers whose state is not `SRV_ST_STOPPED` over all of them
+                        // (`stats_fill_be_computesrv`).
+                        let counts = (self.hide != 0).then(|| {
+                            let mut nbup = 0u32;
+                            let mut nbsrv = 0u32;
+                            for s in 0..p.srv_set().len() {
+                                nbsrv += 1;
+                                let status = server_effective_status(p, checks, i, s);
+                                if status != Some(ServerStatus::Down) && status != Some(ServerStatus::Maint) {
+                                    nbup += 1;
+                                }
+                            }
+                            (nbup, nbsrv)
+                        });
+                        write_backend_row(out, self.fmt, p, pid, p.ids.iid, self.legends, self.desc, counts);
                         break;
                     }
                 }
@@ -1663,6 +1791,7 @@ mod tests {
             desc: None,
             balance: alcyon_config::BalanceAlgorithm::RoundRobin,
             balance_set: true,
+            allbackups: false,
             default_backend: None,
             use_backends: Vec::new(),
             use_servers: Vec::new(),
@@ -1689,6 +1818,7 @@ mod tests {
             rate_limit_sessions: 0,
             abortonclose: true,
             nolinger: false,
+            idle_close_on_response: false,
             h1_adjust: 0,
             h1_case: std::sync::Arc::default(),
             h1_lower: false,

@@ -33,7 +33,13 @@ fn run_oracle(oracle: &Path, config_path: &Path) -> (Verdict, String) {
         Err(e) => panic!("Failed to execute oracle binary at {}: {e}", oracle.display()),
     };
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if output.status.success() {
+    // Since 3.5-dev13 `-c` exits 2 on a configuration with no error that has nothing to
+    // listen on ("... has no error but will not start (no listener) => exit(2)."). That is
+    // a verdict on starting, not on parsing, which is what this compares; the binary's
+    // exit status is case C0400.
+    let will_not_start = output.status.code() == Some(2)
+        && String::from_utf8_lossy(&output.stdout).contains("has no error but will not start");
+    if output.status.success() || will_not_start {
         (Verdict::Accept, stderr)
     } else {
         (Verdict::Reject, stderr)
@@ -855,13 +861,34 @@ frontend fe
         err_cpu.message
     );
 
-    let unsupp_rst = "global\n\ttune.h2.fe.max-rst-at-once 20\n";
-    let err_rst = parse_config(unsupp_rst).unwrap_err();
-    assert!(
-        err_rst.message.contains("tune.h2.fe.max-rst-at-once"),
-        "expected max-rst-at-once refusal, got: {}",
-        err_rst.message
-    );
+    let rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").expect("max-rst-at-once parses");
+    assert_eq!(rst.global.as_ref().unwrap().h2_max_rst_at_once, Some(20));
+
+    // `tune.h2.fe.max-frames-at-once` (3.6) parses and is stored. The `be.` variants of it
+    // and of `glitches-threshold` are refused, as `tune.h2.be.max-concurrent-streams` is:
+    // Alcyon opens no HTTP/2 connection to a server, so there is nothing for them to limit.
+    let fe = parse_config("global\n\ttune.h2.fe.max-frames-at-once 10\n").expect("fe max-frames-at-once parses");
+    assert_eq!(fe.global.as_ref().unwrap().h2_fe_max_frames_at_once, Some(10));
+    for be in ["tune.h2.be.glitches-threshold 100", "tune.h2.be.max-frames-at-once 20"] {
+        let err = parse_config(&format!("global\n\t{be}\n")).unwrap_err();
+        assert!(err.message.contains("is not supported") && err.message.contains("HTTP/1.1"), "{be:?}: {err:?}");
+    }
+
+    for bad in [
+        "global\n\ttune.h2.fe.glitches-threshold 5 6\n",
+        "global\n\ttune.h2.fe.glitches-threshold -1\n",
+        "global\n\ttune.h2.fe.glitches-threshold abc\n",
+        "global\n\ttune.h2.fe.glitches-threshold 4294967296\n",
+        "global\n\ttune.h2.fe.max-frames-at-once 4294967296\n",
+        "global\n\ttune.h2.fe.max-frames-at-once 5x\n",
+        "global\n\ttune.h2.fe.max-frames-at-once -1\n",
+    ] {
+        let err = parse_config(bad).unwrap_err();
+        assert!(
+            err.message.contains("expects a positive numeric value.") || err.message.contains("cannot handle unexpected argument"),
+            "{bad:?}: {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -926,8 +953,8 @@ global
     let unsupp_cpu = parse_config("global\n\ttune.glitches.kill.cpu-usage 80\n").unwrap_err();
     assert!(unsupp_cpu.message.contains("tune.glitches.kill.cpu-usage"));
 
-    let unsupp_rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").unwrap_err();
-    assert!(unsupp_rst.message.contains("tune.h2.fe.max-rst-at-once"));
+    let rst = parse_config("global\n\ttune.h2.fe.max-rst-at-once 20\n").expect("max-rst-at-once parses");
+    assert_eq!(rst.global.as_ref().unwrap().h2_max_rst_at_once, Some(20));
 
     // `log-format` is implemented since T53, `log-format-sd` since T303.
     let sd = parse_config("frontend fe\n\tbind 127.0.0.1:80\n\tlog-format-sd %ci:%cp\n").expect("log-format-sd loads");

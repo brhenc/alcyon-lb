@@ -215,7 +215,7 @@ pub(crate) fn parse_server(
     // No port is port 0: the server connects to the stream's destination port
     // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt). A `+`/`-` port is the same
     // thing with an offset, which `parse_server_addr` returns fourth.
-    let (addr, is_quic, fqdn, port_ofst, family, is_udp, unix_path) = parse_server_addr(&tokens[2], Some(0))?;
+    let (addr, is_quic, fqdn, port_ofst, family, is_udp, unix_path) = parse_server_addr(&tokens[2], Some(0), false)?;
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
@@ -298,6 +298,7 @@ pub(crate) fn parse_server(
     let mut check_proto = base.and_then(|d| d.check_proto);
     let mut proto_h2 = base.is_some_and(|d| d.proto_h2);
     let mut weight = base.and_then(|d| d.weight);
+    let mut slowstart = base.and_then(|d| d.slowstart);
     let mut backup = base.is_some_and(|d| d.backup);
     let mut tfo = base.is_some_and(|d| d.tfo);
     let mut non_stick = base.is_some_and(|d| d.non_stick);
@@ -306,6 +307,7 @@ pub(crate) fn parse_server(
     let mut cookie = base.and_then(|d| d.cookie.clone());
     let mut redir = base.and_then(|d| d.redir.clone());
     let mut pool_conn_name = base.and_then(|d| d.pool_conn_name.clone());
+    let mut http_hardening = base.and_then(|d| d.http_hardening);
     let mut proxy_v2_options = base.map_or(0, |d| d.proxy_v2_options);
     let mut ssl = base.map(|d| d.ssl.clone()).unwrap_or_default();
     let mut disabled = base.is_some_and(|d| d.disabled);
@@ -425,6 +427,13 @@ pub(crate) fn parse_server(
                     weight = Some(parse_u32(&tokens[i], "weight")?);
                 }
             }
+            "slowstart" => {
+                slowstart = Some(server_keywords::parse_slowstart(
+                    server_kw_arg(tokens, i, who, "expects a delay as argument.")?,
+                    who,
+                )?);
+                i += 1;
+            }
             "maxconn" => {
                 i += 1;
                 if i < tokens.len() {
@@ -531,6 +540,12 @@ pub(crate) fn parse_server(
                 // `srv_parse_pool_conn_name`: the sample expression is stored as text and
                 // validated + compiled at load (an unknown fetch fails then, as in HAProxy).
                 pool_conn_name = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
+                i += 1;
+            }
+            "http-hardening" => {
+                // Assigned unconditionally (not `Some(...)`): an explicit `auto`
+                // clears an inherited `default-server` profile, as it does in HAProxy.
+                http_hardening = parse_server_http_hardening(tokens, i, who)?;
                 i += 1;
             }
             "proxy-v2-options" => {
@@ -738,6 +753,9 @@ pub(crate) fn parse_server(
             extras.minconn.push((index, mc));
         }
     }
+    if let Some(ss) = slowstart {
+        extras.slowstart.push((index, ss));
+    }
     if let Some(key) = md5sig {
         extras.md5sig.push((index, key.into_boxed_str()));
     }
@@ -749,6 +767,9 @@ pub(crate) fn parse_server(
     }
     if let Some(expr) = pool_conn_name {
         extras.pool_conn_name.push((index, expr.into_boxed_str()));
+    }
+    if let Some(hardening) = http_hardening {
+        extras.http_hardening.push((index, hardening));
     }
     if let Some(ms) = tcp_ut {
         extras.tcp_ut.push((index, ms));
@@ -1352,6 +1373,15 @@ fn parse_server_ssl_keyword(
         }
         // rustls never offers these: what the keyword asks for is already the case.
         "no-sslv3" | "no-tlsv10" | "no-tlsv11" => i,
+        "curves" => {
+            let v = arg(": missing the curves list.")?;
+            let list = crate::curve::parse_curves_list(&v.text).map_err(|e| {
+                let server = who.unwrap_or("");
+                ConfigError::new(kw.line, kw.col, format!("{prefix}{e} for server '{server}'."))
+            })?;
+            ssl.curves = Some(list);
+            i + 1
+        }
         "ssl-reuse" => {
             ssl.no_reuse = false;
             i
@@ -1407,6 +1437,24 @@ fn validate_server_ssl(ssl: &ServerSsl, check_port: Option<u16>, kw: &Token, who
         }
     }
     Ok(no_ca)
+}
+
+/// `server ... http-hardening <name>`: the profile index, as on a `bind` line.
+/// `auto` is accepted and keeps the profile unset (`None`): a backend connection
+/// is always on the back side, so the mux fallback picks `trusted` -- the same
+/// outcome as writing nothing, but it overrides a `default-server` profile.
+fn parse_server_http_hardening(tokens: &[Token], i: usize, server: Option<&str>) -> Result<Option<u32>, ConfigError> {
+    let arg = server_kw_arg(tokens, i, server, "expects <name> as argument.")?;
+    if arg.text == "auto" {
+        return Ok(None);
+    }
+    crate::ast::http_hardening::profile_index(&arg.text).map(Some).ok_or_else(|| {
+        ConfigError::new(
+            arg.line,
+            arg.col,
+            format!("{}'http-hardening' : unknown http-hardening profile '{}' (it must be declared before).", server_prefix(server), arg.text),
+        )
+    })
 }
 
 /// `proto <mux>` and `check-proto <mux>`: the protocol spoken to the server, HTTP/1.1 or,
@@ -1692,6 +1740,13 @@ fn parse_default_server_settings(
                     cfg.weight = Some(parse_u32(&tokens[i], "weight")?);
                 }
             }
+            "slowstart" => {
+                cfg.slowstart = Some(server_keywords::parse_slowstart(
+                    server_kw_arg(tokens, i, None, "expects a delay as argument.")?,
+                    None,
+                )?);
+                i += 1;
+            }
             "maxconn" => {
                 i += 1;
                 if i < tokens.len() {
@@ -1830,6 +1885,10 @@ fn parse_default_server_settings(
                         "'pool-conn-name' expects <value> as argument.",
                     ));
                 }
+            }
+            "http-hardening" => {
+                cfg.http_hardening = parse_server_http_hardening(tokens, i, None)?;
+                i += 1;
             }
             "tcp-ut" => {
                 // `default-server` has no address, so `srv_parse_tcp_ut` validates the
@@ -2536,6 +2595,7 @@ pub const DYNAMIC_SERVER_HELP_KEYWORDS: &[&str] = &[
     "fastinter",
     "force-tlsv12",
     "force-tlsv13",
+    "hash-key",
     "id",
     "inter",
     "maxconn",
@@ -2642,9 +2702,12 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     }
     let tok = |text: &str| Token { text: text.to_string(), line: 1, col: 1 };
     let addr_tok = tok(args[1]);
-    // `add server` does not enforce the address family (HAProxy resolves it lazily); the udp
-    // transport is rejected by the CLI handler, which knows the backend's mode.
-    let (addr, is_quic, fqdn, port_ofst, _family, _is_udp, unix) = parse_server_addr(&addr_tok, Some(0)).map_err(|e| e.message)?;
+    // `add server` enforces the address family chosen by the `tcp4@`/`tcp6@`/`ipv4@`/`ipv6@`
+    // prefix (see `enforce_dynamic_family` in `address.rs`): a name, or a literal of the other
+    // family, is kept as the server's FQDN with the family's zero address, and a name with no
+    // family prefix leaves the server with no address. The udp transport is rejected by the CLI
+    // handler, which knows the backend's mode.
+    let (addr, is_quic, fqdn, port_ofst, family, _is_udp, unix) = parse_server_addr(&addr_tok, Some(0), true).map_err(|e| e.message)?;
     // A UNIX socket path reaches the connect side only through the configuration load (the
     // set's `server_unix`); refuse it here rather than register a server that would connect
     // to its placeholder address.
@@ -2699,6 +2762,7 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     let mut proxy_v2_options = 0u8;
     let mut disabled = false;
     let mut puid = 0u32;
+    let mut hash_key = crate::ast::HashKey::Id;
 
     let mut i = 3;
     while i < tokens.len() {
@@ -2734,7 +2798,6 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                 | "tls-tickets"
                 | "guid"
                 | "ws"
-                | "hash-key"
                 | "idle-ping"
                 | "init-state"
                 | "minconn"
@@ -2920,6 +2983,10 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
                 puid = id;
                 i += 1;
             }
+            "hash-key" => {
+                hash_key = parse_hash_key(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
             "tfo" => tfo = true,
             "no-tfo" => tfo = false,
             "backup" => backup = true,
@@ -2972,12 +3039,16 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         extras.ppv2_tlvs.push((0, ppv2_tlvs));
     }
     if let Some(name) = fqdn {
+        // On the dynamic path a name is never resolved (there are no `resolvers`): with a family
+        // prefix the server keeps the family's zero address and is usable, so it is not
+        // unresolved; without a family it has no address at all and stays in maintenance, as
+        // `srv_get_addr` in HAProxy keeps it there (`SRV_ADMF_RMAINT`).
         extras.names.push(crate::ast::ServerName {
             index: 0,
             line: 1,
             fqdn: name.into_boxed_str(),
             init_addr: crate::ast::InitAddr::default(),
-            unresolved: false,
+            unresolved: family.is_none(),
             resolvers: None,
             resolve: crate::ast::ResolveOpts::default(),
             last_addr: None,
@@ -3029,6 +3100,9 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     };
     if port_ofst != 0 {
         extras.port_ofst.push((0, port_ofst));
+    }
+    if hash_key != crate::ast::HashKey::Id {
+        extras.hash_key.push((0, hash_key));
     }
     Ok((server, extras))
 }

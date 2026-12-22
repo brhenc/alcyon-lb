@@ -156,6 +156,9 @@ pub struct DefaultServerConfig {
     /// `set-proxy-v2-tlv-fmt(<id>) [<fmt>]`, in line order.
     pub ppv2_tlvs: Vec<ProxyV2Tlv>,
     pub weight: Option<u32>,
+    /// `slowstart`: the warm-up in seconds after the server comes back up
+    /// (`srv_parse_slowstart` stores `(ms + 999) / 1000`); 0 is no warm-up.
+    pub slowstart: Option<u32>,
     pub backup: bool,
     /// `tfo` / `no-tfo`: TCP Fast Open on the connection to the server.
     pub tfo: bool,
@@ -172,6 +175,10 @@ pub struct DefaultServerConfig {
     /// `pool-conn-name <expr>`: idle backend connections are partitioned by the evaluated
     /// sample expression (see `srv_parse_pool_conn_name` / `be_calculate_conn_hash`).
     pub pool_conn_name: Option<String>,
+    /// `http-hardening <name>`: the index of the profile applied to the responses from the
+    /// servers that inherit it, or `None` when none is set (including `auto`, which
+    /// keeps the profile unset and so resolves to `trusted` on the back side).
+    pub http_hardening: Option<u32>,
     /// `disabled` / `enabled`: servers declared after start in maintenance.
     pub disabled: bool,
     /// `on-marked-down shutdown-sessions`: the server's streams end the moment it is marked
@@ -361,6 +368,9 @@ pub struct ServerSsl {
     pub check_ssl: Option<bool>,
     /// `check-sni <name>`.
     pub check_sni: Option<String>,
+    /// `curves <list>`: the key-exchange groups this server offers, as canonical IANA
+    /// names, in the order the list gave them. `None` when the server line names none.
+    pub curves: Option<Vec<&'static str>>,
     /// `check-alpn <protos>`.
     pub check_alpn: Vec<String>,
     /// `no-check-sni-auto`: without `check-sni`, do not send the `http-check` Host header.
@@ -403,6 +413,10 @@ pub enum Mode {
     /// Syslog log target: accepts only `udp@` servers and is reached through
     /// `log backend@<name>`, never through HTTP/TCP request routing.
     Log,
+    /// SPOP (Stream Processing Offload Protocol): the backend an SPOE agent is reached
+    /// through (`filter spoe ... use-backend`). Its servers are dialled by the SPOE client,
+    /// never by request routing.
+    Spop,
 }
 
 impl Mode {
@@ -415,6 +429,7 @@ impl Mode {
             Mode::Http => "http",
             Mode::Health => "health",
             Mode::Log => "log",
+            Mode::Spop => "spop",
         }
     }
 }
@@ -597,6 +612,11 @@ pub struct ServerExtras {
     /// floor. Sparse, as most servers have none: kept here, not in `Server`, whose size
     /// is bounded in `struct_sizes.rs`.
     pub minconn: Vec<(u32, u32)>,
+    /// The `slowstart` warm-up in seconds of each server that sets one (its own, or its
+    /// `default-server`'s; `srv_parse_slowstart` stores `(ms + 999) / 1000`), 0 being no
+    /// warm-up. Sparse, as most servers have none: kept here, not in `Server`, whose size
+    /// is bounded in `struct_sizes.rs`.
+    pub slowstart: Vec<(u32, u32)>,
     /// The `tcp-md5sig <key>` of each server that sets one (`srv->tcp_md5sig`): the RFC
     /// 2385 signature key applied with `setsockopt(TCP_MD5SIG)` on the outgoing socket
     /// before `connect` (`alcyon-rt`). Sparse, as most servers have none: kept here, not
@@ -624,6 +644,11 @@ pub struct ServerExtras {
     /// value is stored here. Sparse, as most servers have none: kept here, not in `Server`,
     /// whose size is bounded in `struct_sizes.rs`.
     pub tcp_ut: Vec<(u32, u32)>,
+    /// The `http-hardening <name>` profile index of each server that has one (its own, or
+    /// inherited from `default-server`): the `http-hardening` checks applied to the
+    /// responses from that server. Sparse, as most servers have none: kept here, not in
+    /// `Server`, whose size is bounded in `struct_sizes.rs`.
+    pub http_hardening: Vec<(u32, u32)>,
     /// The port offset of each server whose address has a `+N`/`-N` port (`SRV_F_MAPPORTS`
     /// with an offset): the proxy connects to the client's destination port plus this.
     /// Sparse, as most servers have a fixed port: kept here, not in `Server`, whose size is
@@ -690,6 +715,13 @@ impl ServerExtras {
     #[must_use]
     pub fn minconn(&self, idx: usize) -> u32 {
         self.minconn.iter().find(|(i, _)| *i as usize == idx).map_or(0, |(_, m)| *m)
+    }
+
+    /// The `http-hardening` profile index on server `idx` after `default-server`
+    /// inheritance, or `None` when none was written for it.
+    #[must_use]
+    pub fn http_hardening(&self, idx: usize) -> Option<u32> {
+        self.http_hardening.iter().find(|(i, _)| *i as usize == idx).map(|(_, h)| *h)
     }
 
     /// The name the address of server `idx` was written as, if it was one.
@@ -887,6 +919,7 @@ impl Server {
             proxy_v2_options: self.proxy_v2_options,
             ppv2_tlvs: extras.ppv2_tlvs.iter().find(|(i, _)| at(*i)).map(|(_, t)| t.clone()).unwrap_or_default(),
             weight: self.weight,
+            slowstart: extras.slowstart.iter().find(|(i, _)| at(*i)).map(|&(_, v)| v),
             backup: self.backup,
             tfo: self.tfo,
             non_stick: extras.non_stick.iter().any(|i| at(*i)),
@@ -894,6 +927,7 @@ impl Server {
             redir: extras.redir.iter().find(|(i, _)| at(*i)).map(|(_, r)| r.to_string()),
             cc: extras.cc.iter().find(|(i, _)| at(*i)).map(|(_, c)| c.to_string()),
             pool_conn_name: extras.pool_conn_name.iter().find(|(i, _)| at(*i)).map(|(_, e)| e.to_string()),
+            http_hardening: extras.http_hardening(index),
             disabled: self.disabled,
             on_marked_down_shutdown: self.on_marked_down_shutdown,
             on_marked_up_shutdown_backup: self.on_marked_up_shutdown_backup,

@@ -158,6 +158,55 @@ fn expect_cond_at(tokens: &[Token], at: usize, act_token: &Token) -> Result<Opti
     expect_cond_in("http-request", tokens, at, act_token)
 }
 
+/// `do-ocsp-request [status-var <var>] [reason-var <var>]` (`parse_do_ocsp_request`,
+/// `ssl_ocsp.c:2156`): the two options may come in either order, a `status-var` is
+/// mandatory, and a condition may follow. `next` is the index just past the action
+/// keyword (2 for `http-request`, 3 for `tcp-request content`).
+pub(crate) fn parse_do_ocsp_request(
+    list: &str,
+    tokens: &[Token],
+    act_token: &Token,
+    next: usize,
+) -> Result<(crate::ast::DoOcspRequest, Option<AclCondition>), ConfigError> {
+    let mut status_var: Option<String> = None;
+    let mut reason_var: Option<String> = None;
+    let mut i = next;
+    while let Some(t) = tokens.get(i) {
+        match t.text.as_str() {
+            "status-var" | "reason-var" => {
+                let Some(name) = tokens.get(i + 1) else {
+                    return Err(ConfigError::new(
+                        t.line,
+                        t.col,
+                        format!(
+                            "error detected while parsing '{list} do-ocsp-request' rule : expects a variable name after '{}'.",
+                            t.text
+                        ),
+                    ));
+                };
+                if t.text == "status-var" {
+                    status_var = Some(name.text.clone());
+                } else {
+                    reason_var = Some(name.text.clone());
+                }
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    let Some(status_var) = status_var else {
+        return Err(ConfigError::new(
+            act_token.line,
+            act_token.col,
+            format!(
+                "error detected while parsing '{list} do-ocsp-request' rule : a 'status-var' is mandatory."
+            ),
+        ));
+    };
+    let cond = expect_cond_in(list, tokens, i, act_token)?;
+    Ok((crate::ast::DoOcspRequest { status_var, reason_var }, cond))
+}
+
 /// [`expect_cond_at`] for the rule list `list` (`http-request`, `http-response`).
 fn expect_cond_in(list: &str, tokens: &[Token], at: usize, act_token: &Token) -> Result<Option<AclCondition>, ConfigError> {
     match tokens.get(at) {
@@ -292,8 +341,12 @@ fn atoi_word(text: &str) -> i32 {
 
 /// The argument of `set-nice` (`stream_parse_set_nice`, `src/stream.c`): exactly one, an
 /// integer read `atoi`-style and clamped to -1024..=1024, then the optional condition.
-fn parse_set_nice_arg(list: &str, tokens: &[Token], act_token: &Token) -> Result<(i16, Option<AclCondition>), ConfigError> {
-    let Some(arg) = tokens.get(2) else {
+pub(crate) fn parse_set_nice_arg(list: &str, tokens: &[Token], act_token: &Token, tcp_trailing: bool) -> Result<(i16, Option<AclCondition>), ConfigError> {
+    // The argument follows the action keyword wherever it sits: `http-request|response`
+    // rules keep it at `tokens[2]`, `tcp-request|response content` rules one further along
+    // (`tokens[3]`).
+    let act_idx = tokens.iter().position(|t| std::ptr::eq(t, act_token)).unwrap_or(1);
+    let Some(arg) = tokens.get(act_idx + 1) else {
         return Err(ConfigError::new(
             act_token.line,
             act_token.col,
@@ -301,7 +354,12 @@ fn parse_set_nice_arg(list: &str, tokens: &[Token], act_token: &Token) -> Result
         ));
     };
     let nice = atoi_word(&arg.text).clamp(-1024, 1024);
-    Ok((nice as i16, expect_cond_in(list, tokens, 3, act_token)?))
+    let cond = if tcp_trailing {
+        super::parse_rule_condition(tokens, act_idx + 2).map(|(_, cond)| cond)?
+    } else {
+        expect_cond_in(list, tokens, act_idx + 2, act_token)?
+    };
+    Ok((nice as i16, cond))
 }
 
 /// The optional `rst-ttl <1-255>` of a `silent-drop` rule, `tokens[at]` on: the TTL and the
@@ -467,7 +525,7 @@ fn parse_headers_bin(
 
 /// `strtol(s, &end, 0)` with `*end == '\0'`: decimal, `0x` hex or leading-`0` octal, with
 /// an optional sign; `None` if anything is left over.
-fn strtol0(s: &str) -> Option<i64> {
+pub(crate) fn strtol0(s: &str) -> Option<i64> {
     let (neg, digits) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
         Some(b'+') => (false, &s[1..]),
@@ -509,7 +567,7 @@ pub(crate) fn parse_time_ms(text: &str) -> Result<u32, String> {
 
 /// A size as `parse_size_err` reads it: digits, then an optional `k`, `m` or `g` (either
 /// case), the result within 32 bits. An overflow names the character that overflowed.
-fn parse_size_u32(text: &str) -> Result<u32, String> {
+pub(crate) fn parse_size_u32(text: &str) -> Result<u32, String> {
     if !text.starts_with(|c: char| c.is_ascii_digit()) {
         return Err(format!("unexpected character '{}'.", text.chars().next().unwrap_or('\0')));
     }
@@ -537,6 +595,59 @@ fn parse_size_u32(text: &str) -> Result<u32, String> {
         return Err(format!("unexpected character '{extra}'."));
     }
     value.checked_mul(1 << shift).ok_or_else(|| format!("unexpected character '{unit}'."))
+}
+
+/// `set-bandwidth-limit <name> [limit <size>] [period <time>]` (`list` is the rule list,
+/// `arg_at` where the name stands): the arguments come in either order, a repeated one
+/// replaces the one before, and each omitted one takes the filter's default at run time.
+/// Gives the name, the two arguments and the index where the condition starts.
+pub(crate) fn parse_set_bandwidth_limit_args(
+    list: &str,
+    tokens: &[Token],
+    act_token: &Token,
+    arg_at: usize,
+) -> Result<(String, Option<u32>, Option<u32>, usize), ConfigError> {
+    let Some(name) = tokens.get(arg_at).filter(|t| t.text != "if" && t.text != "unless") else {
+        return Err(ConfigError::new(
+            act_token.line,
+            act_token.col,
+            format!("error detected while parsing '{list} set-bandwidth-limit' rule : expects a filter name."),
+        ));
+    };
+    let name = name.text.clone();
+    let mut limit = None;
+    let mut period_ms = None;
+    let mut i = arg_at + 1;
+    while let Some(t) = tokens.get(i).filter(|t| t.text != "if" && t.text != "unless") {
+        let Some(value) = tokens.get(i + 1) else {
+            return Err(ConfigError::new(
+                t.line,
+                t.col,
+                format!("error detected while parsing '{list} set-bandwidth-limit' rule : '{kind}' expects a value.", kind = t.text),
+            ));
+        };
+        match t.text.as_str() {
+            "limit" => {
+                limit = Some(parse_size_u32(&value.text).map_err(|_| ConfigError::new(
+                    value.line,
+                    value.col,
+                    format!("'limit': invalid size value or unknown fetch method '{}'.", value.text),
+                ))?);
+            }
+            "period" => {
+                period_ms = Some(parse_time_ms(&value.text).map_err(|m| ConfigError::new(value.line, value.col, format!("'period': {m}")))?);
+            }
+            other => {
+                return Err(ConfigError::new(
+                    t.line,
+                    t.col,
+                    format!("error detected while parsing '{list} set-bandwidth-limit' rule : unknown keyword '{other}'."),
+                ))
+            }
+        }
+        i += 2;
+    }
+    Ok((name, limit, period_ms, i))
 }
 
 /// `wait-for-body time <time> [ at-least <bytes> ] [ if|unless <cond> ]` for
@@ -726,10 +837,12 @@ fn parse_http_req_rule_at(
         for i in 2..limit {
             let word = tokens[i].text.as_str();
             if word == "deny_status" && i != 2 {
+                // Not the first argument, `deny_status` goes through
+                // `http_parse_http_reply`, which does not know it.
                 return Err(ConfigError::new(
                     tokens[i].line,
                     tokens[i].col,
-                    format!("'http-request {act_str}' expects either 'if' or 'unless' followed by a condition but found 'deny_status'."),
+                    super::error_pages::unknown_reply_keyword("deny_status", act_str),
                 ));
             }
             if (word == "status" || word == "deny_status") && i + 1 < limit {
@@ -1067,6 +1180,13 @@ fn parse_http_req_rule_at(
             action: HttpReqAction::SetRetries { value },
             cond,
         });
+    } else if act_str == "set-bandwidth-limit" {
+        let (name, limit, period_ms, next) = parse_set_bandwidth_limit_args("http-request", tokens, act_token, 2)?;
+        let cond = expect_cond_at(tokens, next, act_token)?;
+        return Ok(HttpReqRule {
+            action: HttpReqAction::SetBandwidthLimit { name, limit, period_ms },
+            cond,
+        });
     } else if act_str == "redirect" {
         let (rule, cond) = parse_req_redirect(tokens)?;
         return Ok(HttpReqRule { action: HttpReqAction::Redirect(rule), cond });
@@ -1082,6 +1202,9 @@ fn parse_http_req_rule_at(
             action: HttpReqAction::DisableL7Retry,
             cond,
         });
+    } else if act_str == "do-ocsp-request" {
+        let (conf, cond) = parse_do_ocsp_request("http-request", tokens, act_token, 2)?;
+        return Ok(HttpReqRule { action: HttpReqAction::DoOcspRequest(conf), cond });
     } else if act_str == "do-resolve" || act_str.starts_with("do-resolve(") {
         let (dr, cond) = super::resolvers::parse_do_resolve("http-request", tokens, 2)?;
         return Ok(HttpReqRule { action: HttpReqAction::DoResolve(dr), cond });
@@ -1105,7 +1228,7 @@ fn parse_http_req_rule_at(
         };
         return Ok(HttpReqRule { action, cond });
     } else if act_str.starts_with("set-vars-from-map(") {
-        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act_token)?
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(act_token)?
             .expect("set-vars-from-map action");
         let cond = expect_cond_in("http-request", tokens, 2, act_token)?;
         return Ok(HttpReqRule {
@@ -1341,8 +1464,22 @@ fn parse_http_req_rule_at(
     } else if act_str == "set-nice" {
         // `stream_parse_set_nice` (src/stream.c): the stream's task runs with the nice from
         // its next wakeup on.
-        let (nice, cond) = parse_set_nice_arg("http-request", tokens, act_token)?;
+        let (nice, cond) = parse_set_nice_arg("http-request", tokens, act_token, false)?;
         return Ok(HttpReqRule { action: HttpReqAction::SetNice(nice), cond });
+    } else if act_str == "send-spoe-group" {
+        // `parse_send_spoe_group` (flt_spoe.c): exactly two arguments, then
+        // an optional `if`/`unless` condition.
+        if tokens.len() < 4 {
+            return Err(ConfigError::new(
+                act_token.line,
+                act_token.col,
+                "send-spoe-group expects 2 arguments: <engine-id> <group-id>",
+            ));
+        }
+        let engine = tokens[2].text.clone();
+        let group = tokens[3].text.clone();
+        let cond = expect_cond_in("http-request", tokens, 4, act_token)?;
+        return Ok(HttpReqRule { action: HttpReqAction::SendSpoeGroup { engine, group }, cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,
@@ -1446,6 +1583,13 @@ fn parse_http_res_rule_at(
             action: HttpResAction::SetStatus { status, reason },
             cond,
         });
+    } else if act_str == "set-bandwidth-limit" {
+        let (name, limit, period_ms, next) = parse_set_bandwidth_limit_args("http-response", tokens, act_token, 2)?;
+        let cond = expect_cond_in("http-response", tokens, next, act_token)?;
+        return Ok(HttpResRule {
+            action: HttpResAction::SetBandwidthLimit { name, limit, period_ms },
+            cond,
+        });
     } else if act_str == "capture" {
         let (expr, id, cond) = parse_res_capture(tokens, act_token, "http-response")?;
         return Ok(HttpResRule { action: HttpResAction::Capture { expr, id }, cond });
@@ -1514,7 +1658,7 @@ fn parse_http_res_rule_at(
             cond,
         });
     } else if act_str.starts_with("set-vars-from-map(") {
-        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(tokens, act_token)?
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(act_token)?
             .expect("set-vars-from-map action");
         let cond = expect_cond_in("http-response", tokens, 2, act_token)?;
         return Ok(HttpResRule {
@@ -1571,10 +1715,12 @@ fn parse_http_res_rule_at(
         for i in 2..limit {
             let word = tokens[i].text.as_str();
             if word == "deny_status" && i != 2 {
+                // Not the first argument, `deny_status` goes through
+                // `http_parse_http_reply`, which does not know it.
                 return Err(ConfigError::new(
                     tokens[i].line,
                     tokens[i].col,
-                    "'http-response deny' expects either 'if' or 'unless' followed by a condition but found 'deny_status'.".to_string(),
+                    super::error_pages::unknown_reply_keyword("deny_status", "deny"),
                 ));
             }
             if (word == "status" || word == "deny_status") && i + 1 < limit {
@@ -1636,7 +1782,7 @@ fn parse_http_res_rule_at(
         let (level, cond) = parse_set_log_level_arg("http-response", tokens, act_token, false)?;
         return Ok(HttpResRule { action: HttpResAction::SetLogLevel(level), cond });
     } else if act_str == "set-nice" {
-        let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token)?;
+        let (nice, cond) = parse_set_nice_arg("http-response", tokens, act_token, false)?;
         return Ok(HttpResRule { action: HttpResAction::SetNice(nice), cond });
     } else if act_str == "set-fc-tos" || act_str == "set-tos" {
         // `set-tos` is the deprecated name of `set-fc-tos` (see HAProxy tcp_act.c).
@@ -1744,6 +1890,20 @@ fn parse_http_res_rule_at(
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
         return Ok(HttpResRule { action: HttpResAction::ScSetGpt { idx, sc, expr }, cond });
+    } else if act_str == "send-spoe-group" {
+        // `parse_send_spoe_group` (flt_spoe.c): exactly two arguments, then
+        // an optional `if`/`unless` condition.
+        if tokens.len() < 4 {
+            return Err(ConfigError::new(
+                act_token.line,
+                act_token.col,
+                "send-spoe-group expects 2 arguments: <engine-id> <group-id>",
+            ));
+        }
+        let engine = tokens[2].text.clone();
+        let group = tokens[3].text.clone();
+        let cond = expect_cond_in("http-response", tokens, 4, act_token)?;
+        return Ok(HttpResRule { action: HttpResAction::SendSpoeGroup { engine, group }, cond });
     } else {
         return Err(ConfigError::new(
             act_token.line,
@@ -2217,6 +2377,14 @@ fn parse_http_after_res_rule_at(
         // No value is 0: `strtol` reads nothing and the end of the line is what it stopped at.
         let expr = if expr.is_empty() { "0".to_string() } else { expr };
         return Ok(HttpAfterResRule { action: HttpAfterResAction::ScSetGpt { idx, sc, expr }, cond });
+    } else if act_str.starts_with("set-vars-from-map(") {
+        let (scope, file, type_) = super::set_vars_from_map::parse_set_vars_from_map(act_token)?
+            .expect("set-vars-from-map action");
+        let cond = expect_cond_in("http-after-response", tokens, 2, act_token)?;
+        return Ok(HttpAfterResRule {
+            action: HttpAfterResAction::SetVarsFromMap { scope, file, type_ },
+            cond,
+        });
     } else {
         return Err(ConfigError::new(
             act_token.line,

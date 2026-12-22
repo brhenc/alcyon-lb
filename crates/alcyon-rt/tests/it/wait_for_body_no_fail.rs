@@ -54,7 +54,10 @@ fn body_server() -> SocketAddr {
                                 if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                                     head_end = Some(p + 4);
                                 }
-                            } else {
+                            }
+                            // Judged on the read that completed the head too: a loaded proxy
+                            // forwards head and body in one write (T660: a 504 after 5 s).
+                            if head_end.is_some() {
                                 let head = String::from_utf8_lossy(&buf[..head_end.unwrap()]).into_owned();
                                 let lower = head.to_ascii_lowercase();
                                 let want = lower

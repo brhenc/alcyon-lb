@@ -19,12 +19,18 @@ use crate::ast::{
     HTTP_HRD_DEL_UNREG_TLR,
     HTTP_HRD_DEL_USCORE_HDR_NAM,
     HTTP_HRD_DEL_USCORE_TLR_NAM,
+    HTTP_HRD_REJ_ADV_METH,
+    HTTP_HRD_REJ_CL_DUP,
     HTTP_HRD_REJ_CL_LEAD_ZERO,
     HTTP_HRD_REJ_CL_TE,
     HTTP_HRD_REJ_CTL_IN_HDR,
     HTTP_HRD_REJ_DUP_HOST_HDR,
+    HTTP_HRD_REJ_FORB_PAYLOAD,
     HTTP_HRD_REJ_HDR_FOLD,
     HTTP_HRD_REJ_LCASE_METHOD,
+    HTTP_HRD_REJ_OOR_STATUS,
+    HTTP_HRD_REJ_UNEXP_REQ_PLD,
+    HTTP_HRD_REJ_UNEXP_REQ_UPG,
     HTTP_HRD_REJ_USCORE_HDR_NAM,
     HTTP_HRD_REJ_USCORE_TLR_NAM,
     HTTP_HRD_TRUSTED_DEFAULT,
@@ -53,6 +59,12 @@ fn hardening_keyword_mask(name: &str) -> Option<u32> {
         "reject-ctl-in-header-trailer" => Some(HTTP_HRD_REJ_CTL_IN_HDR),
         "reject-content-length-with-te" => Some(HTTP_HRD_REJ_CL_TE),
         "reject-content-length-leading-zero" => Some(HTTP_HRD_REJ_CL_LEAD_ZERO),
+        "reject-duplicate-content-length" => Some(HTTP_HRD_REJ_CL_DUP),
+        "reject-forbidden-payload" => Some(HTTP_HRD_REJ_FORB_PAYLOAD),
+        "reject-out-of-range-status" => Some(HTTP_HRD_REJ_OOR_STATUS),
+        "reject-advanced-methods" => Some(HTTP_HRD_REJ_ADV_METH),
+        "reject-unexpected-request-payload" => Some(HTTP_HRD_REJ_UNEXP_REQ_PLD),
+        "reject-unexpected-request-upgrade" => Some(HTTP_HRD_REJ_UNEXP_REQ_UPG),
         "all-reject" => Some(HTTP_HRD_ALL_REJECT),
         "all-delete" => Some(HTTP_HRD_ALL_DELETE),
         "all" => Some(HTTP_HRD_ALL),
@@ -60,8 +72,9 @@ fn hardening_keyword_mask(name: &str) -> Option<u32> {
     }
 }
 
-/// The implicit profile the name refers to, if any (`trusted`/`untrusted`), for the
-/// self-inheritance check.
+/// The implicit profile a section of that name reopens, if any, for the self-inheritance
+/// check. Only `untrusted` and `trusted` are reopened (`cfg_parse_http_hardening`, 3.6-dev1):
+/// a `basic-web` section is a new profile, so `from basic-web` there copies the implicit one.
 fn implicit_mask_for(name: &str) -> Option<u32> {
     match name {
         "untrusted" => Some(HTTP_HRD_UNTRUSTED_DEFAULT),
@@ -157,12 +170,15 @@ pub(crate) fn parse_http_hardening_header(
         }
     }
 
-    // Use the implicit profile's defaults, or inherit, or start empty.
-    let mask = match (name, base_mask) {
-        ("untrusted", _) => HTTP_HRD_UNTRUSTED_DEFAULT,
-        ("trusted", _) => HTTP_HRD_TRUSTED_DEFAULT,
-        (_, Some(mask)) => mask,
-        (_, None) => HTTP_HRD_DEFAULT,
+    // Use the implicit profile's defaults, inherit, or start empty. A `basic-web` section
+    // starts empty too: HAProxy reopens only `untrusted` and `trusted`.
+    let mask = match base_mask {
+        Some(mask) => mask,
+        None => match name {
+            "untrusted" => HTTP_HRD_UNTRUSTED_DEFAULT,
+            "trusted" => HTTP_HRD_TRUSTED_DEFAULT,
+            _ => HTTP_HRD_DEFAULT,
+        },
     };
 
     Ok(HttpHardeningProfile {

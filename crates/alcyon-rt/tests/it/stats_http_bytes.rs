@@ -9,11 +9,11 @@
 //! (`stream_process_counters`): `reqbin`/`resbin` are `bin`/`bout`; `reqbout` is the request
 //! after the `http-request` rules of the frontend and the backend, 0 when no server got it;
 //! `resbout` the response after the `http-response` rules, a reply the proxy made counted
-//! twice (`http_ana.c` credits it when built, the mux again when sent). `mode tcp` counts
-//! wire bytes on both sides.
+//! once (3.5.0 reverted the double counting of haproxy-generated responses). `mode tcp`
+//! counts wire bytes on both sides.
 //!
-//! Every expected value was measured on the 3.5-dev11 oracle
-//! (`/var/tmp/qwen-next-eval/oracle/haproxy`, 2026-11-29). Set `T281_ORACLE=/path/to/haproxy`
+//! Every expected value was measured on the 3.6-dev1 oracle
+//! (`/var/tmp/ibex-oracles/dev36-1/haproxy`). Set `T281_ORACLE=/path/to/haproxy`
 //! to run the oracle's test against `HAProxy`: it passes. The per-thread test is Alcyon-only
 //! (`tune.alcyon.counters` is not a `HAProxy` keyword).
 //!
@@ -29,11 +29,11 @@
 //! | `GET /proxy HTTP/1.0` (sent with `connection: keep-alive`, not counted) | 43 | 65 | 51 | 61 |
 //! | `GARBAGE` (400 from the mux, no stream) | 0 | 0 | 0 | 0 |
 //! | `GET /conn`, a rule sets `Connection: close` (counted: 10 + 5) | 42 | 42 + 22 + 15 = 79 | 51 | 61 |
-//! | `GET /deny` (403) | 42 | 0 | 0 | 2 x 192 = 384 |
-//! | `GET /redir` (302) | 43 | 0 | 0 | 2 x 83 = 166 |
-//! | `GET /local` (`return`) | 43 | 0 | 0 | 2 x 73 = 146 |
-//! | `GET /rdeny` (`http-response deny`, 502) | 43 | 65 | 51 | 2 x 209 = 418 |
-//! | `GET /dead` (refused, 503) | 42 | 0 | 0 | 2 x 217 = 434 |
+//! | `GET /deny` (403) | 42 | 0 | 0 | 192 |
+//! | `GET /redir` (302) | 43 | 0 | 0 | 83 |
+//! | `GET /local` (`return`) | 43 | 0 | 0 | 73 |
+//! | `GET /rdeny` (`http-response deny`, 502) | 43 | 65 | 51 | 209 |
+//! | `GET /dead` (refused, 503) | 42 | 0 | 0 | 217 |
 //! | `mode tcp`, 49 bytes | 49 | 49 | 59 | 59 |
 
 use crate::common;
@@ -213,12 +213,12 @@ const COLS: [&str; 6] = ["bin", "bout", "reqbin", "reqbout", "resbin", "resbout"
 
 /// The rows and their six byte columns, as the oracle printed them.
 const WANT: [(&str, &str, [u64; 6]); 9] = [
-    ("f_http", "FRONTEND", [538, 408, 538, 545, 408, 1975]),
-    ("f_http", "l1", [538, 408, 538, 545, 408, 1975]),
-    ("be_http", "s1", [368, 408, 368, 545, 408, 845]),
-    ("be_http", "BACKEND", [368, 408, 368, 545, 408, 845]),
-    ("be_dead", "sd", [42, 0, 42, 0, 0, 434]),
-    ("be_dead", "BACKEND", [42, 0, 42, 0, 0, 434]),
+    ("f_http", "FRONTEND", [538, 408, 538, 545, 408, 1201]),
+    ("f_http", "l1", [538, 408, 538, 545, 408, 1201]),
+    ("be_http", "s1", [368, 408, 368, 545, 408, 636]),
+    ("be_http", "BACKEND", [368, 408, 368, 545, 408, 636]),
+    ("be_dead", "sd", [42, 0, 42, 0, 0, 217]),
+    ("be_dead", "BACKEND", [42, 0, 42, 0, 0, 217]),
     ("l_tcp", "FRONTEND", [49, 59, 49, 49, 59, 59]),
     ("l_tcp", "st1", [49, 59, 49, 49, 59, 59]),
     ("l_tcp", "BACKEND", [49, 59, 49, 49, 59, 59]),

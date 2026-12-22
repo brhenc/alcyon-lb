@@ -110,10 +110,8 @@ const MATRIX: &[(&str, &str, &str)] = &[
 /// effect (f, b, l, d). Elsewhere `HAProxy` itself ignores them with a warning, or refuses
 /// them, and Alcyon does the same.
 const ALCYON_REFUSES: &[(&str, &str)] = &[
-    // Checks Alcyon cannot run: the server would get a bare TCP connect and be reported UP.
-    ("spop-check", "bld"),
-    // Which server is used.
-    ("allbackups", "bld"),
+    // `option allbackups` is implemented for `balance roundrobin` (the default here), so it
+    // loads in b, l and d; with another algorithm it is refused (`option_allbackups.rs`).
 ];
 
 const SECTIONS: [char; 4] = ['f', 'b', 'l', 'd'];

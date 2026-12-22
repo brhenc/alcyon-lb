@@ -472,9 +472,52 @@ fn a_keepalive_stream_run_checks_timers_only_when_one_is_due() {
 #[test]
 #[cfg(debug_assertions)]
 fn an_h3_owner_and_its_stream_wake_each_other_in_the_same_pass() {
+    const N: u64 = 40;
+    let c = h3_counts(N);
+    #[allow(clippy::cast_precision_loss)]
+    let per = c.passes as f64 / N as f64;
+    println!("h3: {per:.2} passes a request, {} in-pass owner wakes", c.wakes);
+    // The pass count of a request is bimodal with the phase of the client and engine threads
+    // (4.0 or 5.0 on a quiet host, T614), so it is printed and not asserted: what L2 changed is
+    // counted. Every request's stream wakes its owner (its release at least) for the pass it
+    // is in; before L2 each of these wakes went to the next pass (counted 0).
+    assert!(c.wakes >= N, "{} in-pass owner wakes for {N} requests: the owner and its stream wake each other a pass late", c.wakes);
+}
+
+/// H3-E0: the owner of a QUIC connection queues itself for another pass after a stream's
+/// request or response moved only when something is left for that pass -- response bytes the
+/// stream still holds, or output quinn did not take. A keep-alive GET's small response goes to
+/// quinn whole, with its FIN: no such pass. Before, every request queued two (its request and
+/// its response moved), and the owner stepped about 6.5 times a request (6.2-6.9 over 8 runs),
+/// 5.0 since (4.97-5.00 over 6): the step count is printed, not asserted (ACK timing moves it).
+#[test]
+#[cfg(debug_assertions)]
+fn an_h3_owner_queues_itself_again_only_when_output_is_left() {
+    const N: u64 = 40;
+    let c = h3_counts(N);
+    #[allow(clippy::cast_precision_loss)]
+    let (steps, requeues, passes) = (c.steps as f64 / N as f64, c.requeues as f64 / N as f64, c.passes as f64 / N as f64);
+    println!("h3: {steps:.2} owner steps a request, {requeues:.2} self-queued, {passes:.2} passes");
+    assert!(c.requeues < N / 4, "{requeues:.2} self-queued owner passes a request: the owner queues an empty pass after each response");
+}
+
+/// The debug counters of the engine's thread over `n` keep-alive HTTP/3 requests (after a
+/// warm-up): passes, in-pass owner wakes, owner steps, owner self-queued passes.
+#[cfg(debug_assertions)]
+struct H3Counts {
+    passes: u64,
+    wakes: u64,
+    steps: u64,
+    requeues: u64,
+}
+
+/// [`H3Counts`] of `n` requests on one connection. The engine runs on a thread of its own
+/// here (the client drives quinn by hand); its counters are read from what it publishes
+/// after each pass.
+#[cfg(debug_assertions)]
+fn h3_counts(n: u64) -> H3Counts {
     use crate::h3_mux_drain::{get, Client as H3Client};
     use std::sync::atomic::AtomicU64;
-    const N: u64 = 40;
     let srv = TcpListener::bind("127.0.0.1:0").expect("bind backend");
     let srv_addr = srv.local_addr().expect("addr");
     let quic = common::reserve_addr();
@@ -486,16 +529,17 @@ fn an_h3_owner_and_its_stream_wake_each_other_in_the_same_pass() {
          frontend fe\n  bind quic4@{quic} ssl crt {crt} alpn h3\n  default_backend be\n\
          backend be\n  server s1 {srv_addr}\n"
     );
-    let passes = Arc::new(AtomicU64::new(0));
-    let wakes = Arc::new(AtomicU64::new(0));
+    let counts = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let eng = {
-        let (running, passes, wakes) = (Arc::clone(&running), Arc::clone(&passes), Arc::clone(&wakes));
+        let (running, counts) = (Arc::clone(&running), Arc::clone(&counts));
         thread::spawn(move || {
             let mut engine = Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 64).expect("Engine::new");
             while running.load(Ordering::Relaxed) {
                 let _ = engine.run_once();
-                passes.store(on_this_thread()[Op::Pass as usize], Ordering::Relaxed);
-                wakes.store(on_this_thread()[Op::H3OwnerWakeNow as usize], Ordering::Relaxed);
+                let c = on_this_thread();
+                for (slot, op) in counts.iter().zip([Op::Pass, Op::H3OwnerWakeNow, Op::H3OwnerStep, Op::H3OwnerRequeue]) {
+                    slot.store(c[op as usize], Ordering::Relaxed);
+                }
             }
         })
     };
@@ -511,27 +555,19 @@ fn an_h3_owner_and_its_stream_wake_each_other_in_the_same_pass() {
     }
     // The ACKs and timers of the warm-up settle.
     thread::sleep(Duration::from_millis(50));
-    let p0 = passes.load(Ordering::Relaxed);
-    let w0 = wakes.load(Ordering::Relaxed);
-    let mut runs = 0u64;
-    let started = Instant::now();
-    for _ in 0..N {
+    let at = || counts.iter().map(|a| a.load(Ordering::Relaxed)).collect::<Vec<_>>();
+    let c0 = at();
+    for _ in 0..n {
         one();
-        runs += 1;
     }
-    let p1 = passes.load(Ordering::Relaxed);
-    let w1 = wakes.load(Ordering::Relaxed);
-    #[allow(clippy::cast_precision_loss)]
-    let per = (p1 - p0) as f64 / runs as f64;
-    println!("h3: {per:.2} passes a request ({:?} for {N}), {} in-pass owner wakes", started.elapsed(), w1 - w0);
+    // The last response's ACK reaches the owner.
+    thread::sleep(Duration::from_millis(50));
+    let c1 = at();
     running.store(false, Ordering::Relaxed);
     let _ = eng.join();
     let _ = be.join();
-    // The pass count of a request is bimodal with the phase of the client and engine threads
-    // (4.0 or 5.0 on a quiet host, T614), so it is printed and not asserted: what L2 changed is
-    // counted. Every request's stream wakes its owner (its release at least) for the pass it
-    // is in; before L2 each of these wakes went to the next pass (counted 0).
-    assert!(w1 - w0 >= runs, "{} in-pass owner wakes for {runs} requests: the owner and its stream wake each other a pass late", w1 - w0);
+    drop(c);
+    H3Counts { passes: c1[0] - c0[0], wakes: c1[1] - c0[1], steps: c1[2] - c0[2], requeues: c1[3] - c0[3] }
 }
 
 /// (stream runs, `op`) counted over `n` requests after a warm-up, with `get` one request.

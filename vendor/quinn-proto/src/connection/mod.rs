@@ -555,12 +555,7 @@ impl Connection {
                 continue;
             }
 
-            let mut ack_eliciting = !self.spaces[space_id].pending.is_empty(&self.streams)
-                || self.spaces[space_id].ping_pending
-                || self.spaces[space_id].immediate_ack_pending;
-            if space_id == SpaceId::Data {
-                ack_eliciting |= self.can_send_1rtt(frame_space_1rtt);
-            }
+            let mut ack_eliciting = can_send.other;
 
             pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
 
@@ -1518,18 +1513,30 @@ impl Connection {
             }
         };
 
-        // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+        // The common ACK has one range: its packets are walked in `sent_packets` directly. With
+        // more ranges, avoid DoS from unreasonably huge ack ranges by filtering out just the new
+        // acks first.
+        let single = ack.single_range();
         let mut newly_acked = ArrayRangeSet::new();
-        for range in ack.iter() {
-            self.packet_number_filter.check_ack(space, range.clone())?;
-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
-                newly_acked.insert_one(pn);
+        match &single {
+            Some(range) => {
+                self.packet_number_filter.check_ack(space, range.clone())?;
+            }
+            None => {
+                for range in ack.iter() {
+                    self.packet_number_filter.check_ack(space, range.clone())?;
+                    for (&pn, _) in self.spaces[space].sent_packets.range(range) {
+                        newly_acked.insert_one(pn);
+                    }
+                }
+                if newly_acked.is_empty() {
+                    return Ok(());
+                }
             }
         }
-
-        if newly_acked.is_empty() {
-            return Ok(());
-        }
+        let mut elts = newly_acked.elts();
+        let mut next_single = single.as_ref().map(|range| *range.start());
+        let mut newly_acked_len = 0u64;
 
         let mut ack_eliciting_acked = false;
         // For `judge`: new ack-eliciting packets, the time the first was sent, whether one was
@@ -1537,48 +1544,74 @@ impl Connection {
         // above and below the previous largest
         let (mut eliciting, mut first_sent, mut explained) = (0u64, None, false);
         let (mut new_above, mut new_below) = (0usize, false);
-        for packet in newly_acked.elts() {
+        loop {
+            let (packet, info) = match (&single, next_single) {
+                (Some(range), Some(from)) => {
+                    match self.spaces[space].take_first_in_range(from, *range.end()) {
+                        Some((pn, info)) => {
+                            #[cfg(test)]
+                            SINGLE_RANGE_FAST_TAKES.with(|c| c.set(c.get() + 1));
+                            next_single = pn.checked_add(1);
+                            (pn, info)
+                        }
+                        None => break,
+                    }
+                }
+                (Some(_), None) => break,
+                (None, _) => {
+                    let Some(pn) = elts.next() else {
+                        break;
+                    };
+                    let Some(info) = self.spaces[space].take(pn) else {
+                        continue;
+                    };
+                    (pn, info)
+                }
+            };
+            newly_acked_len += 1;
             if let Some((frame_pn, prev, _)) = judge {
                 match packet > prev {
                     true => new_above += 1,
                     false => new_below = true,
                 }
-                explained |= packet <= frame_pn || self.ack_frequency.immediate_ack_pn == Some(packet);
+                explained |=
+                    packet <= frame_pn || self.ack_frequency.immediate_ack_pn == Some(packet);
             }
-            if let Some(info) = self.spaces[space].take(packet) {
-                if judge.is_some() && info.ack_eliciting {
-                    eliciting += 1;
-                    first_sent.get_or_insert(info.time_sent);
-                }
-                if let Some(acked) = info.largest_acked {
-                    // Assume ACKs for all packets below the largest acknowledged in `packet` have
-                    // been received. This can cause the peer to spuriously retransmit if some of
-                    // our earlier ACKs were lost, but allows for simpler state tracking. See
-                    // discussion at
-                    // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
-                    self.spaces[space].pending_acks.subtract_below(acked);
-                }
-                ack_eliciting_acked |= info.ack_eliciting;
-
-                // Notify MTU discovery that a packet was acked, because it might be an MTU probe
-                let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
-                if mtu_updated {
-                    self.path
-                        .congestion
-                        .on_mtu_update(self.path.mtud.current_mtu());
-                }
-
-                // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
-                if self.ack_frequency.on_acked(packet) {
-                    self.stats.ack.ack_frequency_threshold = self
-                        .config
-                        .ack_frequency_config
-                        .as_ref()
-                        .map(|c| c.ack_eliciting_threshold.into_inner());
-                }
-
-                self.on_packet_acked(now, info);
+            if judge.is_some() && info.ack_eliciting {
+                eliciting += 1;
+                first_sent.get_or_insert(info.time_sent);
             }
+            if let Some(acked) = info.largest_acked {
+                // Assume ACKs for all packets below the largest acknowledged in `packet` have
+                // been received. This can cause the peer to spuriously retransmit if some of
+                // our earlier ACKs were lost, but allows for simpler state tracking. See
+                // discussion at
+                // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
+                self.spaces[space].pending_acks.subtract_below(acked);
+            }
+            ack_eliciting_acked |= info.ack_eliciting;
+
+            // Notify MTU discovery that a packet was acked, because it might be an MTU probe
+            let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
+            if mtu_updated {
+                self.path
+                    .congestion
+                    .on_mtu_update(self.path.mtud.current_mtu());
+            }
+
+            // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
+            if self.ack_frequency.on_acked(packet) {
+                self.stats.ack.ack_frequency_threshold = self
+                    .config
+                    .ack_frequency_config
+                    .as_ref()
+                    .map(|c| c.ack_eliciting_threshold.into_inner());
+            }
+
+            self.on_packet_acked(now, info);
+        }
+        if newly_acked_len == 0 {
+            return Ok(());
         }
 
         if let Some((_, _, above)) = judge {
@@ -1636,7 +1669,7 @@ impl Connection {
                 // reordering.
                 if new_largest {
                     let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
+                    self.process_ecn(now, space, newly_acked_len, ecn, sent);
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
@@ -1759,13 +1792,23 @@ impl Connection {
     }
 
     fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) {
+        let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
+        self.spaces[pn_space].loss_time = None;
+        if !self.spaces[pn_space]
+            .sent_packets
+            .has_below(largest_acked_packet)
+        {
+            #[cfg(test)]
+            LOSS_DETECT_SKIPS.with(|c| c.set(c.get() + 1));
+            return;
+        }
+
         let mut lost_packets = Vec::<u64>::new();
         let mut lost_mtu_probe = None;
         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
         let rtt = self.path.rtt.conservative();
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
-        let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
         let packet_threshold = self.config.packet_threshold as u64;
         let mut size_of_lost_packets = 0u64;
 
@@ -1779,7 +1822,6 @@ impl Connection {
         let mut in_persistent_congestion = false;
 
         let space = &mut self.spaces[pn_space];
-        space.loss_time = None;
 
         for (&packet, info) in space.sent_packets.range(0..largest_acked_packet) {
             if prev_packet != Some(packet.wrapping_sub(1)) {
@@ -4195,8 +4237,266 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 }
 
 #[cfg(test)]
+thread_local! {
+    static SINGLE_RANGE_FAST_TAKES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LOSS_DETECT_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cid_generator::HashedConnectionIdGenerator;
+    use crate::crypto::{
+        CryptoError, ExportKeyingMaterialError, HeaderKey, Keys, PacketKey, Session as _,
+    };
+    use std::any::Any;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    struct DummyHeaderKey;
+    impl HeaderKey for DummyHeaderKey {
+        fn decrypt(&self, _pn_offset: usize, _packet: &mut [u8]) {}
+        fn encrypt(&self, _pn_offset: usize, _packet: &mut [u8]) {}
+        fn sample_size(&self) -> usize {
+            16
+        }
+    }
+
+    struct DummyPacketKey;
+    impl PacketKey for DummyPacketKey {
+        fn encrypt(&self, _packet: u64, _buf: &mut [u8], _header_len: usize) {}
+        fn decrypt(
+            &self,
+            _packet: u64,
+            _header: &[u8],
+            _payload: &mut BytesMut,
+        ) -> Result<(), CryptoError> {
+            Ok(())
+        }
+        fn tag_len(&self) -> usize {
+            16
+        }
+        fn confidentiality_limit(&self) -> u64 {
+            u64::MAX
+        }
+        fn integrity_limit(&self) -> u64 {
+            u64::MAX
+        }
+    }
+
+    struct DummySession;
+    impl crypto::Session for DummySession {
+        fn initial_keys(&self, _dst_cid: &ConnectionId, _side: Side) -> Keys {
+            Keys {
+                header: crypto::KeyPair {
+                    local: Box::new(DummyHeaderKey),
+                    remote: Box::new(DummyHeaderKey),
+                },
+                packet: crypto::KeyPair {
+                    local: Box::new(DummyPacketKey),
+                    remote: Box::new(DummyPacketKey),
+                },
+            }
+        }
+        fn handshake_data(&self) -> Option<Box<dyn Any>> {
+            None
+        }
+        fn peer_identity(&self) -> Option<Box<dyn Any>> {
+            None
+        }
+        fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+            None
+        }
+        fn early_data_accepted(&self) -> Option<bool> {
+            None
+        }
+        fn is_handshaking(&self) -> bool {
+            false
+        }
+        fn read_handshake(&mut self, _buf: &[u8]) -> Result<bool, TransportError> {
+            Ok(false)
+        }
+        fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+            Ok(None)
+        }
+        fn write_handshake(&mut self, _buf: &mut Vec<u8>) -> Option<Keys> {
+            None
+        }
+        fn next_1rtt_keys(&mut self) -> Option<crypto::KeyPair<Box<dyn PacketKey>>> {
+            None
+        }
+        fn is_valid_retry(
+            &self,
+            _orig_dst_cid: &ConnectionId,
+            _header: &[u8],
+            _payload: &[u8],
+        ) -> bool {
+            false
+        }
+        fn export_keying_material(
+            &self,
+            _output: &mut [u8],
+            _label: &[u8],
+            _context: &[u8],
+        ) -> Result<(), ExportKeyingMaterialError> {
+            Ok(())
+        }
+    }
+
+    fn test_connection(now: Instant) -> Connection {
+        let cid = ConnectionId::new(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let remote = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let cid_gen = HashedConnectionIdGenerator::new();
+        let mut conn = Connection::new(
+            Arc::new(EndpointConfig::default()),
+            Arc::new(TransportConfig::default()),
+            cid,
+            cid,
+            cid,
+            remote,
+            None,
+            Box::new(DummySession),
+            &cid_gen,
+            now,
+            1,
+            false,
+            [0u8; 32],
+            SideArgs::Server {
+                server_config: Arc::new(crate::ServerConfig::new(
+                    Arc::new(DummyServerCrypto),
+                    Arc::new(DummyTokenKey),
+                )),
+                pref_addr_cid: None,
+                path_validated: true,
+            },
+        );
+        conn.state = State::Established;
+        conn.highest_space = SpaceId::Data;
+        conn.packet_number_filter = PacketNumberFilter::disabled();
+        conn
+    }
+
+    struct DummyServerCrypto;
+    impl crypto::ServerConfig for DummyServerCrypto {
+        fn initial_keys(
+            &self,
+            _version: u32,
+            _dst_cid: &ConnectionId,
+        ) -> Result<Keys, crypto::UnsupportedVersion> {
+            Ok(DummySession.initial_keys(&ConnectionId::new(&[]), Side::Server))
+        }
+        fn retry_tag(
+            &self,
+            _version: u32,
+            _orig_dst_cid: &ConnectionId,
+            _packet: &[u8],
+        ) -> [u8; 16] {
+            [0; 16]
+        }
+        fn start_session(
+            self: Arc<Self>,
+            _version: u32,
+            _params: &TransportParameters,
+        ) -> Box<dyn crypto::Session> {
+            Box::new(DummySession)
+        }
+    }
+
+    struct DummyTokenKey;
+    impl crypto::HandshakeTokenKey for DummyTokenKey {
+        fn aead_from_hkdf(&self, _random_bytes: &[u8]) -> Box<dyn crypto::AeadKey> {
+            unreachable!()
+        }
+    }
+
+    fn encode_ack(ranges: &[std::ops::Range<u64>]) -> frame::Ack {
+        let mut set = ArrayRangeSet::new();
+        for r in ranges {
+            set.insert(r.clone());
+        }
+        let mut buf = Vec::new();
+        frame::Ack::encode(0, &set, None, &mut buf);
+        let mut iter = frame::Iter::new(Bytes::from(buf)).unwrap();
+        match iter.next().unwrap().unwrap() {
+            Frame::Ack(ack) => ack,
+            other => panic!("expected ACK frame, got {other:?}"),
+        }
+    }
+
+    fn record_sent(conn: &mut Connection, now: Instant, pns: std::ops::Range<u64>) {
+        for pn in pns {
+            let pkt = SentPacket {
+                path_generation: 0,
+                time_sent: now,
+                size: 1200,
+                ack_eliciting: true,
+                largest_acked: None,
+                retransmits: ThinRetransmits::default(),
+                stream_frames: frame::StreamMetaVec::new(),
+            };
+            conn.path.in_flight.bytes += u64::from(pkt.size);
+            conn.path.in_flight.ack_eliciting += u64::from(pkt.ack_eliciting);
+            conn.spaces[SpaceId::Data].sent(pn, pkt);
+            conn.spaces[SpaceId::Data].next_packet_number = pn + 1;
+        }
+    }
+
+    #[test]
+    fn an_in_order_ack_takes_the_fast_path() {
+        let now = Instant::now();
+        let mut conn = test_connection(now);
+        record_sent(&mut conn, now, 0..3);
+
+        // 1. In-order single-range ACK covering 0..2: takes directly, skips loss scan
+        let takes_before = SINGLE_RANGE_FAST_TAKES.with(|c| c.get());
+        let skips_before = LOSS_DETECT_SKIPS.with(|c| c.get());
+        conn.on_ack_received(now, SpaceId::Data, encode_ack(&[0..2]))
+            .unwrap();
+        assert_eq!(
+            SINGLE_RANGE_FAST_TAKES.with(|c| c.get()) - takes_before,
+            2,
+            "in-order single-range ACK of 2 packets must take both via fast path"
+        );
+        assert_eq!(
+            LOSS_DETECT_SKIPS.with(|c| c.get()) - skips_before,
+            1,
+            "in-order ACK with no unacked packet below largest_acked must skip loss scan"
+        );
+        assert_eq!(conn.spaces[SpaceId::Data].sent_packets.len(), 1);
+        assert!(conn.spaces[SpaceId::Data].sent_packets.get(&2).is_some());
+
+        // 2. Out-of-order single-range ACK covering 4..5 (leaving 2, 3 below 4):
+        //    still uses single-range take, but MUST NOT skip loss scan
+        record_sent(&mut conn, now, 3..5);
+        let takes_before = SINGLE_RANGE_FAST_TAKES.with(|c| c.get());
+        let skips_before = LOSS_DETECT_SKIPS.with(|c| c.get());
+        conn.on_ack_received(now, SpaceId::Data, encode_ack(&[4..5]))
+            .unwrap();
+        assert_eq!(
+            SINGLE_RANGE_FAST_TAKES.with(|c| c.get()) - takes_before,
+            1,
+            "single-range ACK of packet 4 must use single-range take"
+        );
+        assert_eq!(
+            LOSS_DETECT_SKIPS.with(|c| c.get()) - skips_before,
+            0,
+            "ACK with unacked packets below largest_acked must run loss detection"
+        );
+        assert!(conn.spaces[SpaceId::Data].loss_time.is_some());
+
+        // 3. Multi-range ACK covering 2..3 and 5..6: takes general path (0 fast takes)
+        record_sent(&mut conn, now, 5..7);
+        let takes_before = SINGLE_RANGE_FAST_TAKES.with(|c| c.get());
+        conn.on_ack_received(now, SpaceId::Data, encode_ack(&[2..3, 5..6]))
+            .unwrap();
+        assert_eq!(
+            SINGLE_RANGE_FAST_TAKES.with(|c| c.get()) - takes_before,
+            0,
+            "multi-range ACK must use the general path, not single-range fast takes"
+        );
+        assert!(conn.spaces[SpaceId::Data].sent_packets.get(&2).is_none());
+        assert!(conn.spaces[SpaceId::Data].sent_packets.get(&5).is_none());
+        assert!(conn.spaces[SpaceId::Data].sent_packets.get(&6).is_some());
+    }
 
     #[test]
     fn negotiate_max_idle_timeout_commutative() {

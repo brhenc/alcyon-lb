@@ -466,15 +466,20 @@ impl Rule {
     }
 }
 
-/// The [`PatOp`] of a pattern-file action rule, or `None` when no registered reference
-/// answers the file it names (`patref::lookup`, which strips `file@`/`opt@` as `HAProxy`'s
-/// `pat_ref_lookup` does): the rule keeps the condition it was given and does nothing, as
-/// `HAProxy`'s action does.
+/// The [`PatOp`] of a pattern-file action rule, or `None` when no reference answers the
+/// file it names: `patref::lookup` first (stripping `file@`/`opt@` as `HAProxy`'s
+/// `pat_ref_lookup` does), then the loading lookup, which creates a `virt@`/`opt@`
+/// reference empty and reads a plain file that is on disk. The build runs before
+/// `patref::scan_config`, so a file a later rule's converter would load is not
+/// registered yet (C0228); a plain file that is not on disk still answers with `None`,
+/// and the rule does nothing, as `HAProxy`'s action does.
 fn pat_op(kind: PatOpKind, file: &str, key: &str, value: Option<&str>) -> Option<PatOp> {
     use alcyon_sample::patref::RefKind;
     let ref_ = match kind {
-        PatOpKind::AddAcl | PatOpKind::DelAcl => patref::lookup(RefKind::Acl, file),
-        PatOpKind::DelMap | PatOpKind::SetMap => patref::lookup(RefKind::Map, file),
+        PatOpKind::AddAcl | PatOpKind::DelAcl => patref::lookup(RefKind::Acl, file).or_else(|| patref::acl_file(file).ok()),
+        PatOpKind::DelMap | PatOpKind::SetMap => {
+            patref::lookup(RefKind::Map, file).or_else(|| patref::resolve_map(file, patref::MapKeys::Str, patref::MapVals::Str))
+        }
     }?;
     Some(PatOp { kind, ref_, key: Format::compile(key, false), value: value.map(|v| Format::compile(v, false)) })
 }
@@ -627,6 +632,9 @@ pub fn http_after_res(rules: &[alcyon_config::Located<alcyon_config::HttpAfterRe
             HttpAfterResAction::ScIncGpc0 { .. }
             | HttpAfterResAction::ScIncGpc1 { .. }
             | HttpAfterResAction::ScIncGpc { .. } => Rule::new(r.cond.as_ref(), acls, None, None),
+            // `set-vars-from-map` carries no sample or pattern: the action is read
+            // from the AST at run time.
+            HttpAfterResAction::SetVarsFromMap { .. } => Rule::new(r.cond.as_ref(), acls, None, None),
         })
         .collect()
 }
@@ -797,7 +805,10 @@ pub fn tcp_req_content(rules: &[alcyon_config::Located<alcyon_config::TcpReqCont
                 | TcpReqContentAction::SetTos { expr }
                 | TcpReqContentAction::SetMark { expr }
                 | TcpReqContentAction::SetBcTos { expr }
-                | TcpReqContentAction::SetBcMark { expr } => (Some(expr.as_str()), None),
+                | TcpReqContentAction::SetBcMark { expr }
+                | TcpReqContentAction::SetPriorityClass { expr }
+                | TcpReqContentAction::SetPriorityOffset { expr }
+                | TcpReqContentAction::SetRetries { value: alcyon_config::RetriesValue::Expr(expr) } => (Some(expr.as_str()), None),
                 TcpReqContentAction::SetVarFmt { fmt, .. } => (None, Some((fmt.as_str(), false))),
                 _ => (None, None),
             };

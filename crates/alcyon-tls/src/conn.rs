@@ -260,6 +260,10 @@ pub struct TlsCtx {
     tls12: bool,
     /// The server accepted the `ClientHello` (the session no longer waits for it).
     hello_seen: bool,
+    /// The plaintext-record limit of this connection (`tune.ssl.maxrecord` /
+    /// `tune.ssl.hard-maxrecord`): every record this connection sends carries at most this
+    /// many plaintext bytes. 0 means no limit.
+    maxrecord: u32,
 }
 
 impl Drop for TlsCtx {
@@ -295,13 +299,17 @@ impl TlsCtx {
             hello_tap: None,
             tls12: false,
             hello_seen: false,
+            maxrecord: 0,
         }
     }
 
     /// A server session, waiting for its `ClientHello`.
     #[must_use]
     pub fn accept(bind: Arc<BindTls>) -> Self {
-        Self::new(true, Some(Session::Hello(ServerHandshake::start(), bind)), None)
+        let maxrecord = bind.maxrecord;
+        let mut ctx = Self::new(true, Some(Session::Hello(ServerHandshake::start(), bind)), None);
+        ctx.maxrecord = maxrecord;
+        ctx
     }
 
     /// A client session to `name`, its `ClientHello` queued. A session rustls refuses to make
@@ -314,6 +322,12 @@ impl TlsCtx {
         // The key share was just generated (T462).
         alcyon_alloc::scrub_stack();
         ctx
+    }
+
+    /// Sets the plaintext-record limit of this connection (0 = no limit). Called once, when
+    /// the connection is built, before any write.
+    pub fn set_maxrecord(&mut self, n: u32) {
+        self.maxrecord = n;
     }
 
     /// The client's first flight. Not inlined, so that its frames are below the scrub.
@@ -595,6 +609,16 @@ impl TlsCtx {
         self.tls_info.client_cert.as_deref()
     }
 
+    /// The DER of the chain the peer presented, as `SSL_get_peer_cert_chain` gives it: towards
+    /// a server the whole chain, leaf first; on a bind the certificates after the client's
+    /// leaf. The copies the handshake already made into `tls_info.client_chain`; `None` for a
+    /// peer that presented no certificate (or, on a bind, only its leaf).
+    #[inline]
+    #[must_use]
+    pub fn peer_chain(&self) -> Option<&[u8]> {
+        self.tls_info.client_chain.as_deref()
+    }
+
     /// The handshake is done: what it settled, for the logs and the `ssl_*` fetches.
     fn finish(&mut self, outputs: ConnectionOutputs, sni: Option<String>) {
         self.handshake_done = true;
@@ -618,6 +642,22 @@ impl TlsCtx {
         if let Some(identity) = outputs.peer_identity() {
             if let rustls24::crypto::Identity::X509(x) = identity.identity() {
                 info.client_cert = Some(x.end_entity.as_ref().to_vec());
+                // The chain the peer sent, as OpenSSL's `SSL_get_peer_cert_chain` gives it: on
+                // a bind the certificates the client sent after its leaf (`ssl_c_chain_der`;
+                // none when it sent only the leaf), towards a server the whole chain, leaf
+                // first, the order the handshake verified it in (`ssl_s_chain_der`).
+                let leaf = (!self.is_server).then_some(&x.end_entity);
+                if leaf.is_some() || !x.intermediates.is_empty() {
+                    let total = leaf.map_or(0, |l| l.len()) + x.intermediates.iter().map(|i| i.len()).sum::<usize>();
+                    let mut chain = Vec::with_capacity(total);
+                    if let Some(l) = leaf {
+                        chain.extend_from_slice(l.as_ref());
+                    }
+                    for i in &x.intermediates {
+                        chain.extend_from_slice(i.as_ref());
+                    }
+                    info.client_chain = Some(chain);
+                }
             }
         }
         if info.peer_verify == VerifyResult::NotRequested {
@@ -691,6 +731,8 @@ impl TlsCtx {
     /// # Errors
     /// The send side is closed or broken.
     pub fn write_plain(&mut self, src: &[u8]) -> Result<usize, Error> {
+        let limit = self.maxrecord;
+        let src = if limit > 0 && src.len() > limit as usize { &src[..limit as usize] } else { src };
         if self.tx_sent > 0 {
             // Room at the front: what is on the wire already need not be kept.
             self.tx_hw = self.tx_hw.max(self.tx.len());

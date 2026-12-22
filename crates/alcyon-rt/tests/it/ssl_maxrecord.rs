@@ -102,6 +102,8 @@ const PY_HELPER: &str = r#"import socket, ssl, sys, threading
 
 def main():
     port = int(sys.argv[1])
+    pin_version = sys.argv[2] if len(sys.argv) > 2 else None
+    pin_cipher = sys.argv[3] if len(sys.argv) > 3 else None
     received = []
     tap_port = [0]
     ready = threading.Event()
@@ -152,6 +154,10 @@ def main():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    if pin_version == "tls12":
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    if pin_cipher:
+        ctx.set_ciphers(pin_cipher)
     s = socket.create_connection(("127.0.0.1", tp))
     ss = ctx.wrap_socket(s, server_hostname="localhost")
     ss.settimeout(3)
@@ -184,6 +190,11 @@ if __name__ == "__main__":
 /// Starts the proxy with `global_opts`, waits for it to listen, runs the tap exchange, and returns
 /// the app-data record lengths the proxy sent.
 fn wire_records(global_opts: &str) -> Vec<usize> {
+    wire_records_pinned(global_opts, None, None)
+}
+
+/// As [`wire_records`], with the client pinned to a version (`"tls12"`) and/or a cipher.
+fn wire_records_pinned(global_opts: &str, version: Option<&str>, cipher: Option<&str>) -> Vec<usize> {
     let dir = certs();
     let cert = dir.path().join("both.pem");
     let body = body_file();
@@ -204,7 +215,11 @@ fn wire_records(global_opts: &str) -> Vec<usize> {
     }
     let mut py = NamedTempFile::new().expect("py");
     py.write_all(PY_HELPER.as_bytes()).expect("py");
-    let out = Command::new("python3").arg(py.path()).arg(port.to_string()).output().expect("python3");
+    let mut py_cmd = Command::new("python3");
+    py_cmd.arg(py.path()).arg(port.to_string());
+    if let Some(v) = version { py_cmd.arg(v); } else { py_cmd.arg(""); }
+    if let Some(c) = cipher { py_cmd.arg(c); } else { py_cmd.arg(""); }
+    let out = py_cmd.output().expect("python3");
     common::stop(&mut child);
     if !out.status.success() {
         panic!("python3 tap failed: stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -251,6 +266,59 @@ fn r3_hard_maxrecord() {
 fn r4_hard_wins() {
     // The hard cap wins over the (larger) maxrecord.
     wire_row("tune.ssl.maxrecord 5000\n  tune.ssl.hard-maxrecord 1000", 1017, 12);
+}
+
+/// One wire row with a pinned client (version and/or cipher): the largest record must be
+/// exactly `limit_wire` and the response must be split into a contiguous run of `expected_run`
+/// records at that size.
+fn wire_row_pinned(global_opts: &str, version: Option<&str>, cipher: Option<&str>, limit_wire: usize, expected_run: usize) {
+    let lens = wire_records_pinned(global_opts, version, cipher);
+    let largest = *lens.iter().max().expect("no app-data records");
+    assert_eq!(largest, limit_wire, "largest record is {largest}, expected {limit_wire}; all: {lens:?}");
+    let run = longest_run_at(&lens, limit_wire);
+    assert_eq!(run, expected_run, "longest run of {limit_wire}-byte records is {run}, expected {expected_run}; all: {lens:?}");
+}
+
+#[test]
+fn t1_tls12_aes128_gcm_hard_maxrecord() {
+    // TLS 1.2 AES-GCM: 8-byte explicit nonce + 16-byte tag = 24 bytes of overhead.
+    wire_row_pinned("tune.ssl.hard-maxrecord 1000", Some("tls12"), Some("ECDHE-ECDSA-AES128-GCM-SHA256"), 1024, 12);
+}
+
+#[test]
+fn t2_tls12_chacha20_hard_maxrecord() {
+    // TLS 1.2 ChaCha20-Poly1305: 16-byte tag only.
+    wire_row_pinned("tune.ssl.hard-maxrecord 1000", Some("tls12"), Some("ECDHE-ECDSA-CHACHA20-POLY1305"), 1016, 12);
+}
+
+#[test]
+fn t3_tls12_chacha20_maxrecord() {
+    wire_row_pinned("tune.ssl.maxrecord 1400", Some("tls12"), Some("ECDHE-ECDSA-CHACHA20-POLY1305"), 1416, 8);
+}
+
+#[test]
+fn t4_tls13_hard_maxrecord_below_10() {
+    // A limit of 5: no application-data record after the handshake may exceed 22 bytes. The
+    // session tickets the proxy sends before the response are not split (they are handshake
+    // messages), so only the records from the start of the response run onward are checked.
+    let lens = wire_records_pinned("tune.ssl.hard-maxrecord 5", None, None);
+    assert!(!lens.is_empty(), "no app-data records");
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let (mut cur_start, mut cur) = (0usize, 0usize);
+    for (i, &l) in lens.iter().enumerate() {
+        if l == 22 {
+            if cur == 0 { cur_start = i; }
+            cur += 1;
+            if cur > best_len { best_len = cur; best_start = cur_start; }
+        } else {
+            cur = 0;
+        }
+    }
+    assert!(best_len > 0, "no records at the limit size; all: {lens:?}");
+    for &l in &lens[best_start..] {
+        assert!(l <= 22, "record of {l} bytes exceeds the limit (22); all: {lens:?}");
+    }
 }
 
 #[test]

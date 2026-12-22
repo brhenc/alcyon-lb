@@ -251,6 +251,10 @@ mod tests {
     /// or not, is the page the one-shot renderer makes.
     #[test]
     fn a_streamed_page_is_the_one_shot_page_at_any_buffer_size() {
+        // `lastchg` counts seconds since a server changed (or since the start): pin this
+        // thread's clock, as one loop pass does, so a page that takes a second to stream on a
+        // loaded host still matches the one rendered before it.
+        crate::txnlog::set_loop_now(std::time::Instant::now());
         let proxies = proxies(12, 37);
         let checks: Vec<ServerCheckState> = Vec::new();
         let cfg = alcyon_config::StatsConfig::default();
@@ -280,17 +284,9 @@ mod tests {
             // A page of MBs (the JSON rows) in 64-byte buffers would take seconds.
             for size in [MIN_ROOM, 100, 1000, 4096, 16384, 1 << 24].into_iter().filter(|&n| !big || n >= 4096) {
                 for chunked in [true, false] {
-                    // `lastchg` counts seconds: a page that took one to stream is made again.
-                    let attempt = || {
-                        let (page, want) = make();
-                        let (got, calls) = stream_all(Dump::new(page, chunked, 0), &ctx, size);
-                        (if chunked { dechunk(&got) } else { got }, want, calls, page)
-                    };
-                    let mut r = attempt();
-                    for _ in 0..2 {
-                        if r.0 != r.1.as_bytes() { r = attempt(); }
-                    }
-                    let (got, want, calls, page) = r;
+                    let (page, want) = make();
+                    let (got, calls) = stream_all(Dump::new(page, chunked, 0), &ctx, size);
+                    let got = if chunked { dechunk(&got) } else { got };
                     let at = got.iter().zip(want.as_bytes()).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
                     assert!(got == want.as_bytes(), "{page:?} in buffers of {size}, chunked {chunked}: {} bytes, want {}; from {at}: {:?}", got.len(), want.len(), &want[at.saturating_sub(80)..(at + 40).min(want.len())]);
                     assert!(size > 16384 || calls >= want.len() / size, "{calls} buffers of {size} for {} bytes", want.len());

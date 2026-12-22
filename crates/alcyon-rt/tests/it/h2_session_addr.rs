@@ -14,7 +14,7 @@
 use crate::common;
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
@@ -91,6 +91,10 @@ fn every_h2_stream_reads_the_session_addresses() {
             buf.drain(..9 + len);
         }
     }
+    // Close the client socket before the soft stop: HAProxy waits for open
+    // connections and the 5 s stop deadline would expire with it held.
+    let _ = c.shutdown(Shutdown::Both);
+    drop(c);
     common::stop(&mut child);
 
     first.sort_unstable();

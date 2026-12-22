@@ -38,7 +38,7 @@ fn status(p: &Proxy, i: usize) -> ServerStatus {
 /// `srv_currently_usable`: running, and with a weight to take traffic (a server drained
 /// from the CLI has its weight taken away in `HAProxy`).
 fn usable(p: &Proxy, i: usize) -> bool {
-    status(p, i) == ServerStatus::Up && p.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1) > 0
+    status(p, i) == ServerStatus::Up && p.srv_set().at(i).and_then(|s| s.effective_weight()).unwrap_or(1) > 0
 }
 
 fn is_backup(p: &Proxy, i: usize) -> bool {
@@ -54,12 +54,12 @@ fn cur_sess(p: &Proxy, i: usize) -> u32 {
     p.srv_set().at(i).map_or(0, |s| s.actconn())
 }
 
-/// The usable active servers, and the first usable backup (`lbprm.fbck`: Alcyon has no
-/// `option allbackups`, so the first one is the one that takes traffic).
+/// The usable active servers, and the first usable backup (`lbprm.fbck`, `recount_servers`:
+/// the one that takes the traffic alone; none with `option allbackups`, where they all do).
 fn recount(p: &Proxy) -> (usize, Option<usize>) {
     let n = p.srv_set().len();
     let act = (0..n).filter(|&i| !is_backup(p, i) && usable(p, i)).count();
-    let fbck = (0..n).find(|&i| is_backup(p, i) && usable(p, i));
+    let fbck = if p.allbackups { None } else { (0..n).find(|&i| is_backup(p, i) && usable(p, i)) };
     (act, fbck)
 }
 
@@ -76,6 +76,9 @@ impl<'a> ProxiesView<'a> {
 pub fn usable_servers(p: &Proxy) -> i64 {
     match recount(p) {
         (0, Some(_)) => 1,
+        // No usable active server and no `fbck`: the usable backups (`srv_bck`), 0 without any.
+        (0, None) => i64::try_from((0..p.srv_set().len()).filter(|&i| is_backup(p, i) && usable(p, i)).count())
+            .unwrap_or(i64::MAX),
         (act, _) => i64::try_from(act).unwrap_or(i64::MAX),
     }
 }
@@ -84,10 +87,11 @@ pub fn usable_servers(p: &Proxy) -> i64 {
 /// when there are none (`update_backend_weight`).
 #[must_use]
 pub fn total_weight(p: &Proxy) -> u32 {
-    let weight = |i: usize| p.srv_set().at(i).and_then(|s| s.weight()).unwrap_or(1);
+    let weight = |i: usize| p.srv_set().at(i).and_then(|s| s.effective_weight()).unwrap_or(1);
     match recount(p) {
         (0, Some(b)) => weight(b),
-        (0, None) => 0,
+        // `tot_wbck`: all the usable backups, 0 when there is none (`update_backend_weight`).
+        (0, None) => (0..p.srv_set().len()).filter(|&i| is_backup(p, i) && usable(p, i)).map(weight).sum(),
         _ => (0..p.srv_set().len()).filter(|&i| !is_backup(p, i) && usable(p, i)).map(weight).sum(),
     }
 }
@@ -144,7 +148,7 @@ impl ProxyState for ProxiesView<'_> {
         let (act, fbck) = recount(p);
         let mut free = 0i64;
         for i in 0..p.srv_set().len() {
-            if !usable(p, i) || (is_backup(p, i) && (act > 0 || fbck != Some(i))) {
+            if !usable(p, i) || (is_backup(p, i) && (act > 0 || (fbck != Some(i) && !p.allbackups))) {
                 continue;
             }
             match p.srv_set().at(i).and_then(|s| s.maxconn()) {
@@ -164,7 +168,7 @@ impl ProxyState for ProxiesView<'_> {
             cur_sess: cur_sess(p, i),
             maxconn: me.maxconn(),
             sess_rate: me.sess_rate().map_or(0, |r| to_i64(r.rate())),
-            weight: me.weight().unwrap_or(1),
+            weight: me.effective_weight().unwrap_or(1),
             iweight: me.initial_weight().unwrap_or(1),
             uweight: me.weight().unwrap_or(1),
             queue_len: p.srv_set().queue_len(i),
@@ -249,32 +253,48 @@ fn to_i64(v: u64) -> i64 {
 #[derive(Debug)]
 pub struct StickView<'a> {
     proxies: &'a crate::table::Table,
-    /// `None` when nothing is tracked (the usual case): no `RefCell`, no clone, no
-    /// zero-fill. `track` initializes it on the first write.
-    tracked: std::cell::OnceCell<std::cell::RefCell<crate::proxy::TrackedSc>>,
+    /// `None` when nothing is tracked on the stream itself (the usual case): no `RefCell`, no
+    /// clone, no zero-fill. `track` initializes it on the first write; reads fall back to the
+    /// live owner connection's slots (`proxy::with_owner_sc`, E3-2).
+    tracked: std::cell::OnceCell<std::cell::RefCell<crate::proxy::TrackedScInner>>,
 }
 
 impl<'a> StickView<'a> {
     #[must_use]
     pub fn new(proxies: &'a crate::table::Table, tracked: &crate::proxy::TrackedSc) -> Self {
-        // Nothing tracked (the usual case): no key to clone.
+        // Nothing tracked on this stream (the usual case): no key to clone.
         let cell = std::cell::OnceCell::new();
-        if !tracked.is_empty() {
-            let _ = cell.set(std::cell::RefCell::new(tracked.clone()));
+        if let Some(inner) = tracked.as_inner().filter(|t| !t.is_empty()) {
+            let _ = cell.set(std::cell::RefCell::new(inner.clone()));
         }
         Self { proxies, tracked: cell }
     }
 
     /// Slot `slot` now tracks `key` in the table of proxy `t_idx`.
     pub fn track(&self, slot: usize, t_idx: usize, key: &StickKey) {
-        let r = self.tracked.get_or_init(|| std::cell::RefCell::new(crate::proxy::TrackedSc::default()));
+        let r = self.tracked.get_or_init(|| std::cell::RefCell::new(crate::proxy::TrackedScInner::default()));
         r.borrow_mut().set(slot, Some((t_idx, key.clone())));
     }
 
-    /// The slots, or `None` when nothing is tracked.
+    /// The stream's own slots, or `None` when nothing is tracked on the stream itself.
     #[inline]
-    fn slots(&self) -> Option<std::cell::Ref<'_, crate::proxy::TrackedSc>> {
+    fn slots(&self) -> Option<std::cell::Ref<'_, crate::proxy::TrackedScInner>> {
         self.tracked.get().map(|r| r.borrow())
+    }
+
+    /// Run `f` with the `(table_idx, key)` tracked in `slot`: the stream's own slot first,
+    /// falling back to the connection's owner slot (E3-2).
+    #[inline]
+    fn with_slot<R>(&self, slot: usize, f: impl FnOnce(usize, &StickKey) -> Option<R>) -> Option<R> {
+        if let Some(slots) = self.slots() {
+            if let Some((t_idx, key)) = slots.get(slot) {
+                return f(*t_idx, key);
+            }
+        }
+        crate::proxy::with_owner_sc(|owner| {
+            let (t_idx, key) = owner.get(slot)?;
+            f(*t_idx, key)
+        })?
     }
 }
 
@@ -330,32 +350,32 @@ fn entry_value(table: &StickTable, key: &StickKey, data: StickData) -> Option<i6
 impl StickState for StickView<'_> {
     /// `smp_fetch_sc_stkctr`.
     fn tracked(&self, slot: usize, table: Option<&str>, data: StickData) -> Option<i64> {
-        let slots = self.slots()?;
-        let (t_idx, key) = slots.get(slot)?;
-        let px = self.proxies.get(*t_idx)?;
-        let tracked = px.stick_table.as_ref()?;
-        let Some(name) = table else { return entry_value(tracked, key, data) };
-        // An alternate table: the same key, looked up there, unless its key type differs.
-        let alt_px = self.proxies.iter().find(|p| p.name == name)?;
-        let alt = alt_px.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        entry_value(alt, key, data)
+        self.with_slot(slot, |t_idx, key| {
+            let px = self.proxies.get(t_idx)?;
+            let tracked = px.stick_table.as_ref()?;
+            let Some(name) = table else { return entry_value(tracked, key, data) };
+            // An alternate table: the same key, looked up there, unless its key type differs.
+            let alt_px = self.proxies.iter().find(|p| p.name == name)?;
+            let alt = alt_px.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            entry_value(alt, key, data)
+        })
     }
 
     /// `smp_fetch_sc_key` and `smp_fetch_sc_tracked`.
     fn tracked_key(&self, slot: usize, table: Option<&str>) -> Option<Sample> {
-        let slots = self.slots()?;
-        let (t_idx, key) = slots.get(slot)?;
-        let tracked = self.proxies.get(*t_idx)?.stick_table.as_ref()?;
-        let Some(name) = table else { return Some(key_sample(key)) };
-        // An alternate table of the same key type: tracked there whether or not the entry exists.
-        let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        Some(key_sample(key))
+        self.with_slot(slot, |t_idx, key| {
+            let tracked = self.proxies.get(t_idx)?.stick_table.as_ref()?;
+            let Some(name) = table else { return Some(key_sample(key)) };
+            // An alternate table of the same key type: tracked there whether or not the entry exists.
+            let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            Some(key_sample(key))
+        })
     }
 
     /// `smp_fetch_src_stkctr`, which looks the entry up and never creates it.
@@ -382,15 +402,15 @@ impl StickState for StickView<'_> {
     /// `smp_fetch_sc_inc_gpc0` and its siblings: the tracked entry, or the one of the same
     /// key in an alternate table, which is looked up and not created.
     fn write_tracked(&self, slot: usize, table: Option<&str>, op: StickOp) -> Option<i64> {
-        let slots = self.slots()?;
-        let (t_idx, key) = slots.get(slot)?;
-        let tracked = self.proxies.get(*t_idx)?.stick_table.as_ref()?;
-        let Some(name) = table else { return apply_op(tracked, key, true, op) };
-        let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
-        if alt.config().key_type != tracked.config().key_type {
-            return None;
-        }
-        apply_op(alt, key, false, op)
+        self.with_slot(slot, |t_idx, key| {
+            let tracked = self.proxies.get(t_idx)?.stick_table.as_ref()?;
+            let Some(name) = table else { return apply_op(tracked, key, true, op) };
+            let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
+            if alt.config().key_type != tracked.config().key_type {
+                return None;
+            }
+            apply_op(alt, key, false, op)
+        })
     }
 }
 
@@ -1068,6 +1088,16 @@ fn check_set_vars_from_map(config: &Config) -> Result<(), String> {
                 check(r.line.get(), &file)?;
             }
         }
+        for r in &fe.http_after_res_rules {
+            if let alcyon_config::HttpAfterResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &fe.tcp_req_conn_rules {
+            if let alcyon_config::TcpReqConnAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
         for r in &fe.tcp_req_session_rules {
             if let alcyon_config::TcpReqSessionAction::SetVarsFromMap { file, .. } = &r.rule.action {
                 check(r.line.get(), &file)?;
@@ -1090,6 +1120,11 @@ fn check_set_vars_from_map(config: &Config) -> Result<(), String> {
                 check(r.line.get(), &file)?;
             }
         }
+        for r in &be.http_after_res_rules {
+            if let alcyon_config::HttpAfterResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
         for r in &be.tcp_req_content_rules {
             if let alcyon_config::TcpReqContentAction::SetVarsFromMap { file, .. } = &r.rule.action {
                 check(r.line.get(), &file)?;
@@ -1104,6 +1139,16 @@ fn check_set_vars_from_map(config: &Config) -> Result<(), String> {
     for li in &config.listens {
         for r in &li.http_req_rules {
             if let alcyon_config::HttpReqAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &li.http_after_res_rules {
+            if let alcyon_config::HttpAfterResAction::SetVarsFromMap { file, .. } = &r.rule.action {
+                check(r.line.get(), &file)?;
+            }
+        }
+        for r in &li.tcp_req_conn_rules {
+            if let alcyon_config::TcpReqConnAction::SetVarsFromMap { file, .. } = &r.rule.action {
                 check(r.line.get(), &file)?;
             }
         }
