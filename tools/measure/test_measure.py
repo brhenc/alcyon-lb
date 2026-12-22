@@ -512,3 +512,26 @@ class TestInsreqGateRef(unittest.TestCase):
         r = judge({"keepalive": 35769, "rules": 50644}, {"keepalive": 35135, "rules": 50644})
         self.assertAlmostEqual(r["keepalive"], 1.804, places=2)
         self.assertEqual(r["rules"], 0.0)
+
+
+class TestInsreqGateExport(unittest.TestCase):
+    """insreq_gate.export_tree: the exported files are newer than any earlier build in the
+    shared cache target, or cargo keeps the last build's binary for every later sha."""
+
+    def test_exported_files_are_dated_now_not_at_the_commit(self):
+        from insreq_gate import export_tree
+        import time
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "r"
+            repo.mkdir()
+            env = dict(os.environ, GIT_AUTHOR_DATE="2020-01-01T00:00:00Z",
+                       GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "a.rs").write_text("fn main() {}\n")
+            subprocess.run(git + ["add", "a.rs"], check=True)
+            subprocess.run(git + ["commit", "-q", "-m", "a"], check=True, env=env)
+            before = time.time() - 5
+            export_tree(repo, "HEAD", Path(d) / "src")
+            self.assertGreater((Path(d) / "src" / "a.rs").stat().st_mtime, before)

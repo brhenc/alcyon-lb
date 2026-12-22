@@ -139,6 +139,18 @@ def build_env(target: Path) -> Dict[str, str]:
     return env
 
 
+def export_tree(repo: Path, sha: str, src: Path) -> None:
+    """`sha`'s files in a fresh `src`, dated now (`tar -m`): `git archive` dates them at the
+    commit, older than the shared cache target's last build, and cargo then calls that build
+    fresh and hands back its binary as `sha`'s."""
+    shutil.rmtree(src, ignore_errors=True)
+    src.mkdir()
+    arch = subprocess.Popen(["git", "archive", sha], cwd=repo, stdout=subprocess.PIPE)
+    subprocess.run(["tar", "-x", "-m", "-C", str(src)], stdin=arch.stdout, check=True)
+    if arch.wait() != 0:
+        raise RuntimeError(f"git archive {sha} failed")
+
+
 def cached_binary(sha: str) -> Path:
     """A release-perf alcyon of `sha`, built by this rustc, cached by both."""
     cache = cache_dir()
@@ -151,12 +163,7 @@ def cached_binary(sha: str) -> Path:
             print(f"insreq-quick: {sha[:12]}: cached {bin_path}")
             return bin_path
         src = cache / f"src-{key}"
-        shutil.rmtree(src, ignore_errors=True)
-        src.mkdir()
-        arch = subprocess.Popen(["git", "archive", sha], cwd=REPO, stdout=subprocess.PIPE)
-        subprocess.run(["tar", "-x", "-C", str(src)], stdin=arch.stdout, check=True)
-        if arch.wait() != 0:
-            raise RuntimeError(f"git archive {sha} failed")
+        export_tree(REPO, sha, src)
         print(f"insreq-quick: building {sha[:12]} (release-perf, fat LTO)", flush=True)
         t0 = time.time()
         # A reference from before the rename (2026-11-08) has no `alcyon` binary.
