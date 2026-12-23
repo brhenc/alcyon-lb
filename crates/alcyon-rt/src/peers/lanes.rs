@@ -15,15 +15,17 @@
 //! than it was, and what the old one still held would come after what is newer.
 
 use super::session::RETRY;
+use std::net::SocketAddr;
 use std::time::Instant;
 
 #[derive(Debug, Default)]
 pub(super) struct Group {
     /// 0 when there is none.
     epoch: u64,
-    /// How many lanes it has, and whether this side connects them.
+    /// How many lanes it has, and where this side connects them to: all to one address. `None`
+    /// when the peer connects them.
     count: usize,
-    ours: bool,
+    to: Option<SocketAddr>,
     /// The epoch each thread is at work for, 0 for none.
     at_work: Vec<u64>,
     /// When its size was agreed, and how many of its lanes were open since.
@@ -53,10 +55,10 @@ impl Group {
     }
 
     /// The first lane begins a group.
-    pub(super) fn begin(&mut self, epoch: u64, ours: bool) {
+    pub(super) fn begin(&mut self, epoch: u64, to: Option<SocketAddr>) {
         debug_assert!(self.is_quiet());
         let at_work = std::mem::take(&mut self.at_work);
-        *self = Self { epoch, ours, at_work, all_confirmed: self.all_confirmed, alone: self.alone, ..Self::new(0) };
+        *self = Self { epoch, to, at_work, all_confirmed: self.all_confirmed, alone: self.alone, ..Self::new(0) };
         self.at_work[0] = epoch;
     }
 
@@ -80,20 +82,25 @@ impl Group {
 
     /// Whether the peer may open `lane` of the group `epoch`.
     pub(super) fn awaits(&self, lane: usize, epoch: u64) -> bool {
-        self.is(epoch) && !self.ours && self.is_free(lane)
+        self.is(epoch) && self.to.is_none() && self.is_free(lane)
     }
 
     fn is_free(&self, lane: usize) -> bool {
         lane < self.count && self.at_work[lane] == 0
     }
 
-    /// `lane` goes to work when it is to be connected from here: for which group.
-    pub(super) fn connects(&mut self, lane: usize) -> Option<u64> {
-        let connects = self.epoch != 0 && self.ours && self.is_free(lane);
-        connects.then(|| {
-            self.at_work[lane] = self.epoch;
-            self.epoch
-        })
+    /// `lane` goes to work when it is to be connected from here: for which group, and to where.
+    pub(super) fn connects(&mut self, lane: usize) -> Option<(u64, SocketAddr)> {
+        let to = self.to.filter(|_| self.epoch != 0 && self.is_free(lane))?;
+        self.at_work[lane] = self.epoch;
+        Some((self.epoch, to))
+    }
+
+    /// The peer is at `new` now: whether the group is with the address before.
+    pub(super) fn moved(&mut self, new: SocketAddr) -> bool {
+        // What could not be done there may be possible here.
+        self.alone = false;
+        self.to.is_some_and(|to| to != new)
     }
 
     /// `lane` goes to work on a connection of the peer.
@@ -120,7 +127,7 @@ impl Group {
         let ends = epoch != 0 && self.is(epoch);
         if ends {
             self.epoch = 0;
-            self.alone = alone && self.ours;
+            self.alone = alone && self.to.is_some();
         }
         ends
     }
@@ -177,11 +184,12 @@ mod tests {
     fn the_next_group_waits_for_the_last_lane_of_the_one_before() {
         let now = Instant::now();
         let mut g = Group::new(3);
+        let to = SocketAddr::from(([127, 0, 0, 1], 1));
         assert_eq!(g.wanted(), 3);
-        g.begin(7, true);
+        g.begin(7, Some(to));
         assert_eq!(g.connects(1), None, "nothing is agreed yet");
         g.agreed(2, now);
-        assert_eq!((g.connects(1), g.connects(1), g.connects(2)), (Some(7), None, None));
+        assert_eq!((g.connects(1), g.connects(1), g.connects(2)), (Some((7, to)), None, None));
         assert!(!g.takes(1, 7) && !g.is_overdue(now) && g.is_overdue(now + RETRY));
         assert!(g.end(7, true) && !g.end(7, true), "once");
         g.leave(0);
@@ -189,19 +197,22 @@ mod tests {
         g.leave(1);
         assert!(g.is_quiet());
         assert_eq!((g.wanted(), g.wanted()), (1, 3), "one session, then lanes again");
+        g.begin(8, Some(to));
+        assert!(g.end(8, true) && !g.moved(to) && g.moved(SocketAddr::from(([127, 0, 0, 2], 1))));
+        assert_eq!(g.wanted(), 3, "lanes may be possible there");
     }
 
     #[test]
     fn what_a_group_that_is_over_learned_does_not_count() {
         let mut g = Group::new(2);
-        g.begin(7, false);
+        g.begin(7, None);
         g.agreed(2, Instant::now());
         assert!(g.teaches(7) && g.has_lesson());
         assert_eq!(g.learned(7, true), None);
         assert!(g.end(7, true));
         assert!(!g.teaches(7) && g.learned(7, true).is_none());
         g.leave(0);
-        g.begin(8, false);
+        g.begin(8, None);
         assert!(!g.has_lesson() && g.wanted() == 2, "it was the peer's");
         assert_eq!(g.learned(8, false), Some(false));
     }

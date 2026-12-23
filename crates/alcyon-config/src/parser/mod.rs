@@ -865,7 +865,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
 
     peers::finish_tls(&mut peers, global.as_ref())?;
     let mut section_tables = peers::take_tables(&mut peers);
-    let peers = peers::finish(peers, &mut listens, &mut frontends, &mut backends, &mut section_tables)?;
+    let mut peers = peers::finish(peers, &mut listens, &mut frontends, &mut backends, &mut section_tables)?;
     stick::allocate_server_id(&mut listens, &mut frontends, &mut backends, &mut section_tables);
     validate_config(global.as_ref(), &listens, &frontends, &backends, &section_tables, &proxy_order, &guid_lines)?;
     stats::finish_stats_auth(&mut listens, &mut frontends, &mut backends)?;
@@ -881,10 +881,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     resolvers::add_implicit_default(&mut resolvers, resolvers::RESOLV_CONF);
     resolvers::check_resolvers(&resolvers);
     check_do_resolve(&mut listens, &mut frontends, &mut backends, &resolvers)?;
-    check_server_resolvers(&listens, &backends, &resolvers)?;
+    check_server_resolvers(&listens, &backends, &peers, &resolvers)?;
     check_server_healthchecks(&listens, &backends, &healthchecks)?;
     crate::server_state_file::read_names(global.as_ref(), &mut listens, &mut backends);
-    let mut init_notices = resolve_server_addrs(&mut listens, &mut backends)?;
+    let mut init_notices = resolve_server_addrs(&mut listens, &mut backends, &mut peers)?;
 
     let config = Config {
         global,
@@ -980,7 +980,12 @@ fn check_server_healthchecks(listens: &[ListenSection], backends: &[BackendSecti
     if alerts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(alerts)) }
 }
 
-fn check_server_resolvers(listens: &[ListenSection], backends: &[BackendSection], sections: &[crate::ast::ResolversSection]) -> Result<(), ConfigError> {
+fn check_server_resolvers(
+    listens: &[ListenSection],
+    backends: &[BackendSection],
+    peers: &[crate::ast::PeersSection],
+    sections: &[crate::ast::ResolversSection],
+) -> Result<(), ConfigError> {
     let all = listens
         .iter()
         .filter(|l| !l.disabled)
@@ -993,6 +998,12 @@ fn check_server_resolvers(listens: &[ListenSection], backends: &[BackendSection]
                 let srv = servers.get(*idx as usize).map_or("", |s| s.id.as_str());
                 alerts.push((0, format!("{kind} '{px}', server '{srv}': unable to find required resolvers '{sec}'")));
             }
+        }
+    }
+    for (section, peer) in peers.iter().flat_map(|s| s.remotes.iter().map(move |p| (s, p))) {
+        let wanted = peer.follow.as_ref().and_then(|f| f.resolvers.as_deref());
+        if let Some(sec) = wanted.filter(|sec| !sections.iter().any(|r| r.name == *sec)) {
+            alerts.push((peer.line, format!("{{at}} : peers '{}', peer '{}': unable to find required resolvers '{sec}'", section.name, peer.name)));
         }
     }
     if alerts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(alerts)) }
@@ -1080,10 +1091,12 @@ pub fn set_resolve_dontfail(on: bool) {
 /// what `server_state_file::read_names` found for it. Returns the
 /// notices to print; a server no method gives an address fails the load with `HAProxy`'s
 /// alerts, every such server's, then one summary (A.t0, d6).
-fn resolve_server_addrs(listens: &mut [ListenSection], backends: &mut [BackendSection]) -> Result<Vec<crate::ast::global::LoadWarning>, ConfigError> {
-    use crate::ast::global::{LoadWarning, WarnStyle};
-    use crate::ast::InitAddrMethod as M;
-    let dontfail = RESOLVE_DONTFAIL.with(std::cell::Cell::get);
+/// The same for the peers with `resolvers` (T684), which wait for them without an address.
+fn resolve_server_addrs(
+    listens: &mut [ListenSection],
+    backends: &mut [BackendSection],
+    peers: &mut [crate::ast::PeersSection],
+) -> Result<Vec<crate::ast::global::LoadWarning>, ConfigError> {
     let mut notices = Vec::new();
     let mut alerts: Vec<(usize, String)> = Vec::new();
     let sections = listens
@@ -1094,74 +1107,14 @@ fn resolve_server_addrs(listens: &mut [ListenSection], backends: &mut [BackendSe
     for (px, servers, extras) in sections {
         for entry in &mut extras.names {
             let Some(srv) = servers.get_mut(entry.index as usize) else { continue };
-            let name = &*entry.fqdn;
-            let line = entry.line as usize;
             // The first slot of a `server-template` is named by its prefix (A.t12).
             let who = entry.template.as_deref().map_or_else(|| format!("server {px}/{}", srv.id), |t| format!("server-template {px}/{t}"));
-            let mut methods = entry.init_addr;
-            if methods.methods == 0 {
-                // `last,libc`. With `resolvers`, `none`, so that the resolver gives the
-                // address (`srv_iterate_initaddr`).
-                methods.push(M::Last);
-                methods.push(M::Libc);
-                if entry.resolvers.is_some() {
-                    methods.push(M::None);
-                }
-            }
-            if dontfail {
-                methods.push(M::None);
-            }
-            let mut failed = false;
-            let mut done = false;
-            for m in methods.iter() {
-                match m {
-                    // The server-state file's address (`srv_apply_lastaddr`); none: skipped.
-                    M::Last => match entry.last_addr.as_deref().map(str::parse::<std::net::IpAddr>) {
-                        Some(Ok(ip)) => {
-                            srv.addr.set_ip(ip);
-                            done = true;
-                        }
-                        Some(Err(_)) => failed = true,
-                        None => {}
-                    },
-                    // An SRV name (`_...`) is no host name: libc is no method for it.
-                    M::Libc if name.starts_with('_') => {}
-                    M::Libc => match address::libc_resolve_family(name, entry.family) {
-                        Some(ip) => {
-                            srv.addr.set_ip(ip);
-                            done = true;
-                        }
-                        None => failed = true,
-                    },
-                    M::None => {
-                        entry.unresolved = true;
-                        if failed {
-                            let text = format!("{{at}} : '{who}' : could not resolve address '{name}', disabling server.");
-                            notices.push(LoadWarning { line, alert: false, text, style: WarnStyle::Notice });
-                        }
-                        done = true;
-                    }
-                    M::Ip => {
-                        if let Some(ip) = methods.ip {
-                            srv.addr.set_ip(ip);
-                        }
-                        if failed {
-                            let text = format!(
-                                "{{at}} : '{who}' : could not resolve address '{name}', falling back to configured address."
-                            );
-                            notices.push(LoadWarning { line, alert: false, text, style: WarnStyle::Notice });
-                        }
-                        done = true;
-                    }
-                }
-                if done {
-                    break;
-                }
-            }
-            if !done {
-                let what = if failed { "could not resolve" } else { "no method found to resolve" };
-                alerts.push((line, format!("{{at}} : '{who}' : {what} address '{name}'.")));
-            }
+            first_addr(entry, &mut srv.addr, &who, "disabling server", &mut notices, &mut alerts);
+        }
+    }
+    for p in peers.iter_mut().flat_map(|s| &mut s.remotes) {
+        if let Some(entry) = &mut p.follow {
+            first_addr(entry, &mut p.addr, &format!("peer {}", p.name), "waiting for 'resolvers'", &mut notices, &mut alerts);
         }
     }
     if alerts.is_empty() {
@@ -1169,6 +1122,86 @@ fn resolve_server_addrs(listens: &mut [ListenSection], backends: &mut [BackendSe
     }
     alerts.push((0, "Failed to initialize server(s) addr.".to_string()));
     Err(ConfigError::alerts(alerts))
+}
+
+/// The first address of one name; `without` says what comes of having none.
+fn first_addr(
+    entry: &mut crate::ast::ServerName,
+    addr: &mut std::net::SocketAddr,
+    who: &str,
+    without: &str,
+    notices: &mut Vec<crate::ast::global::LoadWarning>,
+    alerts: &mut Vec<(usize, String)>,
+) {
+    use crate::ast::global::{LoadWarning, WarnStyle};
+    use crate::ast::InitAddrMethod as M;
+    let dontfail = RESOLVE_DONTFAIL.with(std::cell::Cell::get);
+    let name = &*entry.fqdn;
+    let line = entry.line as usize;
+    let mut methods = entry.init_addr;
+    if methods.methods == 0 {
+        // `last,libc`. With `resolvers`, `none`, so that the resolver gives the
+        // address (`srv_iterate_initaddr`).
+        methods.push(M::Last);
+        methods.push(M::Libc);
+        if entry.resolvers.is_some() {
+            methods.push(M::None);
+        }
+    }
+    if dontfail {
+        methods.push(M::None);
+    }
+    let mut failed = false;
+    let mut done = false;
+    for m in methods.iter() {
+        match m {
+            // The server-state file's address (`srv_apply_lastaddr`); none: skipped.
+            M::Last => match entry.last_addr.as_deref().map(str::parse::<std::net::IpAddr>) {
+                Some(Ok(ip)) => {
+                    addr.set_ip(ip);
+                    done = true;
+                }
+                Some(Err(_)) => failed = true,
+                None => {}
+            },
+            // An SRV name (`_...`) is no host name: libc is no method for it.
+            M::Libc if name.starts_with('_') => {}
+            M::Libc => match address::libc_resolve_family(name, entry.family) {
+                Some(ip) => {
+                    addr.set_ip(ip);
+                    done = true;
+                }
+                None => failed = true,
+            },
+            M::None => {
+                entry.unresolved = true;
+                if failed {
+                    let text = format!("{{at}} : '{who}' : could not resolve address '{name}', {without}.");
+                    notices.push(LoadWarning { line, alert: false, text, style: WarnStyle::Notice });
+                }
+                done = true;
+            }
+            M::Ip => {
+                if let Some(ip) = methods.ip {
+                    addr.set_ip(ip);
+                }
+                if failed {
+                    let text = format!(
+                        "{{at}} : '{who}' : could not resolve address '{name}', falling back to configured address."
+                    );
+                    notices.push(LoadWarning { line, alert: false, text, style: WarnStyle::Notice });
+                }
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if !done {
+        let what = if failed { "could not resolve" } else { "no method found to resolve" };
+        alerts.push((line, format!("{{at}} : '{who}' : {what} address '{name}'.")));
+    }
 }
 
 /// `path` under `base` when it is relative (`ssl_sock_load_cert_file`, `ssl_store_load_locations_file`

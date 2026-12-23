@@ -266,6 +266,7 @@ mod converter_load_refusals;
 mod checkcache;
 mod cookie_persistence;
 mod peers;
+mod peers_dns;
 mod peers_lanes;
 mod persist_rules;
 mod counters_per_thread;

@@ -1116,7 +1116,7 @@ pub(crate) fn parse_server_template(
 
 /// `init-addr <method>[,...]` (`srv_parse_init_addr`). A missing argument is an empty
 /// list, as in `HAProxy`: the default methods then apply.
-fn parse_init_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<crate::ast::InitAddr, ConfigError> {
+pub(super) fn parse_init_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<crate::ast::InitAddr, ConfigError> {
     use crate::ast::InitAddrMethod as M;
     let prefix = server_keywords::server_prefix(who);
     let tok = &tokens[i];
@@ -1151,7 +1151,7 @@ fn parse_init_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<crat
 /// `resolve-prefer`, `resolve-net` and `resolve-opts` into `opts`, checked as `HAProxy` checks
 /// them (`srv_parse_resolve_*`). They act with a server's `resolvers` (T484,
 /// `resolvers::pick`). Returns whether the keyword took its argument.
-fn parse_resolve_keyword(opts: &mut crate::ast::ResolveOpts, tokens: &[Token], i: usize, who: Option<&str>) -> Result<bool, ConfigError> {
+pub(super) fn parse_resolve_keyword(opts: &mut crate::ast::ResolveOpts, tokens: &[Token], i: usize, who: Option<&str>) -> Result<bool, ConfigError> {
     let prefix = server_keywords::server_prefix(who);
     let tok = &tokens[i];
     let kw = tok.text.as_str();

@@ -11,6 +11,7 @@
 //! to the one that took its address over and teaches it all it knows, and exits only then.
 
 mod accept;
+mod address;
 mod lanes;
 mod link;
 mod members;
@@ -20,7 +21,9 @@ mod show;
 mod stream;
 
 use crate::engine::Proxy;
-use alcyon_config::ast::{PeerConnect, SocketTuning};
+use address::Address;
+pub(crate) use address::{followers, Follower};
+use alcyon_config::ast::{PeerConnect, ServerName, SocketTuning};
 use alcyon_config::{Config, PeersSection};
 use alcyon_stick_table::StickTable;
 use alcyon_tls::config::CrtStoreMap;
@@ -112,7 +115,9 @@ struct Shown {
 /// A peer, as the other threads see it.
 pub(crate) struct Peer {
     pub(crate) name: String,
-    pub(crate) addr: SocketAddr,
+    addr: Address,
+    /// `resolvers` of its line.
+    follow: Option<Box<ServerName>>,
     /// The part of the tables it is sent, 0 for all.
     part: i32,
     connect: PeerConnect,
@@ -129,7 +134,8 @@ impl Peer {
     fn new(name: &str, addr: SocketAddr, lanes: usize, tables: usize) -> io::Result<Self> {
         Ok(Self {
             name: name.to_owned(),
-            addr,
+            addr: Address::new(addr, true),
+            follow: None,
             part: 0,
             connect: PeerConnect::default(),
             tls: None,
@@ -296,7 +302,11 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
     let peer = |name: &str, addr, part, connect: &PeerConnect, tls| {
         Ok::<_, io::Error>(Peer { part, tls, connect: PeerConnect { tls: None, ..connect.clone() }, ..Peer::new(name, addr, lanes, tables.len())? })
     };
-    let remotes = section.remotes.iter().zip(peers_tls).map(|(p, tls)| peer(&p.name, p.addr, p.part, &p.connect, tls)).collect::<io::Result<Vec<_>>>()?;
+    let remotes = section.remotes.iter().zip(peers_tls).map(|(p, tls)| {
+        let known = p.follow.as_ref().is_none_or(|f| !f.unresolved);
+        Ok(Peer { addr: Address::new(p.addr, known), follow: p.follow.clone(), ..peer(&p.name, p.addr, p.part, &p.connect, tls)? })
+    });
+    let remotes = remotes.collect::<io::Result<Vec<_>>>()?;
     // An IPv6 address takes IPv4 too, unless the line or the system says otherwise.
     let tuning = SocketTuning { v6only: Some(section.sock.v6only.unwrap_or(false)), ..section.sock.clone() };
     let bind = || {
