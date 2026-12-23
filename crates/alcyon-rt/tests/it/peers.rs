@@ -1252,8 +1252,7 @@ impl Cluster {
     fn started(binaries: &[&Path]) -> Self {
         let names = ["a", "b", "c", "d"];
         let peers: Vec<_> = binaries.iter().zip(names).map(|(_, name)| (name, common::reserve_addr())).collect();
-        let servers: Vec<_> = (1..=3).map(|i| (format!("s{i}"), a_server_named(format!("s{i}")))).collect();
-        let servers: String = servers.iter().map(|(name, addr)| format!("  server {name} {addr}\n")).collect();
+        let servers = [1, 2, 3].map(|i| format!("  server s{i} {}\n", a_server_named(format!("s{i}")))).concat();
         let backend = format!(
             "  default_backend app\nbackend app\n  balance roundrobin\n  stick-table type string len 32 size 10k expire 5m peers mesh\n  \
              stick on hdr(x-key)\n{servers}backend t\n"

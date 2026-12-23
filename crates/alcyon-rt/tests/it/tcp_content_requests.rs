@@ -87,7 +87,7 @@ impl Proxy {
 fn leaves(sections: &str, parts: &[&str], wanted: &[(&str, u32)]) {
     let wanted: Vec<_> = wanted.iter().map(|&(k, n)| (k.to_string(), n)).collect();
     let haproxy = common::reference("haproxy/haproxy");
-    for binary in haproxy.iter().map(|p| p.as_path()).chain([Path::new(env!("CARGO_BIN_EXE_alcyon"))]) {
+    for binary in haproxy.iter().map(std::path::PathBuf::as_path).chain([Path::new(env!("CARGO_BIN_EXE_alcyon"))]) {
         let proxy = Proxy::start(binary, sections);
         proxy.send(parts);
         let counted = proxy.counted();
@@ -182,7 +182,7 @@ fn what_is_no_request_is_not_waited_for() {
     let sections = tracks("path", "").replace("delay 1s", "delay 4s") + "  tcp-request content reject\n";
     for bytes in ["\x16\x03\x01", "hello\r\n", "GET /u HTTP/1.1\r\nno colon\r\n"] {
         let haproxy = common::reference("haproxy/haproxy");
-        for binary in haproxy.iter().map(|p| p.as_path()).chain([Path::new(env!("CARGO_BIN_EXE_alcyon"))]) {
+        for binary in haproxy.iter().map(std::path::PathBuf::as_path).chain([Path::new(env!("CARGO_BIN_EXE_alcyon"))]) {
             let proxy = Proxy::start(binary, &sections);
             let took = proxy.send(&[bytes]);
             assert!(took < Duration::from_secs(2), "{} waited {took:?} after {bytes:?}", binary.display());
