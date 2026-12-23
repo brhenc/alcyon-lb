@@ -16,7 +16,7 @@ D = os.path.dirname(os.path.abspath(__file__))
 LAB = os.environ.get("ALCYON_LAB_DIR", "/root/alcyon-test")  # the lab VM's tools: haterm, haload, lab.pem
 HATERM, HALOAD = f"{LAB}/haterm", f"{LAB}/haload"
 H1, H2, TLS = 10080, 10081, 10443
-CRT = os.environ.get("BATTERY_CRT", f"{LAB}/lab.pem")  # TLS bind only if this exists
+CRT = os.environ.get("BATTERY_CRT", f"{LAB}/lab.pem")  # the TLS bind; its scenarios refuse to run without it
 # name: (attack processes, legit protocol).  An attack process is either
 #   (client scenario, port, workers)            -> clients.py attack ... (one Python process)
 #   ("haload", port, scheme, [haload args])     -> haload as a rate-capped flood engine (-R)
@@ -344,5 +344,9 @@ if __name__ == "__main__":
         os.makedirs(outdir, exist_ok=True)
         os.system("ulimit -n 100000")
         import resource; resource.setrlimit(resource.RLIMIT_NOFILE, (100000, 100000))
-        for n in (sys.argv[6:] or list(SCEN)):
+        names = sys.argv[6:] or list(SCEN)
+        # Without the bind every TLS client fails to connect, and the rows look like results.
+        if not os.path.exists(CRT) and (no := [n for n in names if f"{TLS}" in repr(SCEN[n]) or SCEN[n][1].endswith("s")]):
+            sys.exit(f"battery: no certificate at {CRT} (BATTERY_CRT), needed by: {' '.join(no)}")
+        for n in names:
             run_one(binary, label, outdir, secs, n)
