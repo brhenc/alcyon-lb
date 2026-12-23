@@ -11,7 +11,7 @@
 //! one way only (one `Transfer-Encoding` or one `Content-Length`, no obs-fold) with exactly
 //! its own body behind its head -- a second request smuggled in the body shows up there.
 //!
-//! The expected values were measured on `HAProxy` 3.5-dev8. Set
+//! The expected values were measured on `HAProxy` 3.6-dev1. Set
 //! `T276_ORACLE=/path/to/haproxy` to run the same cases against it: it passes all.
 
 use crate::common;
@@ -384,7 +384,7 @@ fn chunk_syntax() {
             chunked("ck_leading_zeros", b"0005\r\nhello\r\n0\r\n\r\n", Forwarded(b"hello")),
             chunked("ck_ext", b"5;a=b;c=\"d e\"\r\nhello\r\n0\r\n\r\n", Forwarded(b"hello")),
             chunked("ck_space_before_ext", b"5 ;a=b\r\nhello\r\n0\r\n\r\n", Forwarded(b"hello")),
-            chunked("ck_space_after_size", b"5 \r\nhello\r\n0\r\n\r\n", Forwarded(b"hello")),
+            chunked("ck_space_after_size", b"5 \r\nhello\r\n0\r\n\r\n", Refused(400)),
             chunked("ck_tab_after_size", b"5\t;a\r\nhello\r\n0\r\n\r\n", Forwarded(b"hello")),
             chunked("ck_zero_ext_only", b"0;x\r\n\r\n", Forwarded(b"")),
             chunked("ck_size_13hex", b"0000000000005\r\nhello\r\n0\r\n\r\n", Forwarded(b"hello")),

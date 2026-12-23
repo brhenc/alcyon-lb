@@ -58,11 +58,9 @@ pub enum Body {
 pub enum Chunk {
     /// In the chunk size, `digits` hex digits of it read so far.
     Size { size: u64, digits: u8 },
-    /// Blanks after the size.
-    SizeWs { size: u64 },
-    /// In a chunk extension, `len` bytes of it so far; inside a quoted string, and just
-    /// after a backslash in one.
-    Ext { size: u64, len: u16, quote: bool, escape: bool },
+    /// After the size and before the CR, at `at` of the extensions, `len` bytes of them so
+    /// far.
+    Ext { size: u64, len: u16, at: Ext },
     SizeLf { size: u64 },
     Data(u64),
     DataCr,
@@ -78,6 +76,55 @@ pub enum Chunk {
     TrailerValueLf { len: u16, fields: u8 },
     /// A CR began the blank line that ends the trailer section.
     TrailerEndLf,
+}
+
+/// Position inside the extensions of a chunk (RFC 9112 section 7.1.1):
+/// `*( BWS ";" BWS name [ BWS "=" BWS ( token / quoted-string ) ] )`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ext {
+    /// Blanks that only a `;` may follow: after the size or a value.
+    Blank,
+    /// After a `;`, before the name.
+    BeforeName,
+    Name,
+    /// Blanks after a name.
+    AfterName,
+    /// After the `=`, before the value.
+    BeforeValue,
+    Token,
+    Quoted,
+    /// Just after a backslash in a quoted string.
+    Escaped,
+    /// Just after the closing quote.
+    Closed,
+}
+
+impl Ext {
+    /// The position after `b`, which is not the CR that ends the line; `None` when the
+    /// grammar has no such byte here.
+    fn next(self, b: u8) -> Option<Ext> {
+        Some(match (self, b) {
+            (Ext::Escaped, b'\t' | b' '..=b'~' | 0x80..) => Ext::Quoted,
+            (Ext::Quoted, b'"') => Ext::Closed,
+            (Ext::Quoted, b'\\') => Ext::Escaped,
+            (Ext::Quoted, b'\t' | b' '..=b'~' | 0x80..) => Ext::Quoted,
+            (Ext::Quoted | Ext::Escaped, _) => return None,
+            (Ext::Blank | Ext::Name | Ext::AfterName | Ext::Token | Ext::Closed, b';') => Ext::BeforeName,
+            (Ext::Name | Ext::AfterName, b'=') => Ext::BeforeValue,
+            (Ext::BeforeValue, b'"') => Ext::Quoted,
+            (Ext::Name, b' ' | b'\t') => Ext::AfterName,
+            (Ext::Token | Ext::Closed, b' ' | b'\t') => Ext::Blank,
+            (_, b' ' | b'\t') => self,
+            (Ext::BeforeName | Ext::Name, _) if is_tchar(b) => Ext::Name,
+            (Ext::BeforeValue | Ext::Token, _) if is_tchar(b) => Ext::Token,
+            _ => return None,
+        })
+    }
+
+    /// Whether the line may end here: after a name or a value, no blank between.
+    fn may_end(self) -> bool {
+        matches!(self, Ext::Name | Ext::Token | Ext::Closed)
+    }
 }
 
 const CHUNK_START: Chunk = Chunk::Size { size: 0, digits: 0 };
@@ -187,8 +234,8 @@ impl Chunk {
     /// when more has arrived. A violation counts only up to the boundary before it.
     ///
     /// The syntax is `HAProxy`'s (`h1_parse_chunk_size`, and the header parser for the
-    /// trailer section): the size 1 or more hex digits, below 2^52, then blanks, then an
-    /// extension of non-control characters with balanced quotes, ended by CRLF; data then
+    /// trailer section): the size 1 or more hex digits, below 2^52, then extensions
+    /// ([`Ext`]), ended by CRLF with no blank before it; data then
     /// CRLF; trailer fields with a token name, a colon and no NUL or lone CR in the value,
     /// none of [`FORBIDDEN_TRAILERS`], each line ended by CRLF or LF (tasks/T276, V&V VV-2).
     ///
@@ -222,29 +269,14 @@ impl Chunk {
                         }
                     }
                     _ if digits == 0 => Err(()),
-                    b' ' | b'\t' => Ok(Chunk::SizeWs { size }),
-                    b';' => Ok(Chunk::Ext { size, len: 1, quote: false, escape: false }),
-                    b'\r' => Ok(Chunk::SizeLf { size }),
-                    _ => Err(()),
-                },
-                Chunk::SizeWs { size } => match b {
-                    b' ' | b'\t' => Ok(Chunk::SizeWs { size }),
-                    b';' => Ok(Chunk::Ext { size, len: 1, quote: false, escape: false }),
+                    b' ' | b'\t' => Ok(Chunk::Ext { size, len: 1, at: Ext::Blank }),
+                    b';' => Ok(Chunk::Ext { size, len: 1, at: Ext::BeforeName }),
                     b'\r' => Ok(Chunk::SizeLf { size }),
                     _ => Err(()),
                 },
                 Chunk::Ext { len, .. } if len >= MAX_CHUNK_LINE => Err(()),
-                Chunk::Ext { size, len, quote, escape } => match b {
-                    // A control character ends the extension: it must be the CR of its
-                    // CRLF, outside any quoted string.
-                    b'\r' if !quote && !escape => Ok(Chunk::SizeLf { size }),
-                    _ if (b < 0x20 && b != b'\t') || b == 0x7f => Err(()),
-                    _ if escape => Ok(Chunk::Ext { size, len: len + 1, quote, escape: false }),
-                    b'\\' if quote => Ok(Chunk::Ext { size, len: len + 1, quote, escape: true }),
-                    b'\\' => Err(()),
-                    b'"' => Ok(Chunk::Ext { size, len: len + 1, quote: !quote, escape: false }),
-                    _ => Ok(Chunk::Ext { size, len: len + 1, quote, escape }),
-                },
+                Chunk::Ext { size, at, .. } if b == b'\r' && at.may_end() => Ok(Chunk::SizeLf { size }),
+                Chunk::Ext { size, len, at } => at.next(b).map(|at| Chunk::Ext { size, len: len + 1, at }).ok_or(()),
                 Chunk::SizeLf { size } => match b {
                     b'\n' => Ok(end_of_size(size)),
                     _ => Err(()),
