@@ -537,12 +537,15 @@ impl<'a> Peer<'a> {
             Next::Sleep
         } else if wrote {
             Next::Gather
-        } else if self.own().sleeps.load(Ordering::Acquire) {
+        } else if self.own().sleeps.load(Ordering::Acquire) == self.link.lanes() {
             Next::Sleep
         } else {
             // The next change wakes this thread; one that came before is found by another pass.
-            self.own().sleeps.store(true, Ordering::Release);
-            self.section.tables.iter().for_each(|t| t.table.heard());
+            // One that slept as a lane of another number of them heard of other entries.
+            self.own().sleeps.store(self.link.lanes(), Ordering::Release);
+            for t in &self.section.tables {
+                self.link.shards().for_each(|shard| t.table.heard(shard));
+            }
             Next::Now
         }
     }

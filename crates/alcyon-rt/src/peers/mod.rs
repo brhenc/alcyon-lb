@@ -86,14 +86,15 @@ pub(crate) struct Info {
 struct Lane {
     inbox: Mutex<Option<Incoming>>,
     wake: OwnedFd,
-    /// It found nothing to send: the next change has to wake it.
-    sleeps: AtomicBool,
+    /// It found nothing to send, as one of this many lanes: the next change of an entry it sends
+    /// has to wake it. 0 while it is at work.
+    sleeps: AtomicUsize,
     shown: Mutex<Shown>,
 }
 
 impl Lane {
     fn new() -> io::Result<Self> {
-        Ok(Self { inbox: Mutex::default(), wake: event()?, sleeps: AtomicBool::new(false), shown: Mutex::default() })
+        Ok(Self { inbox: Mutex::default(), wake: event()?, sleeps: AtomicUsize::new(0), shown: Mutex::default() })
     }
 
     fn wake(&self) {
@@ -168,6 +169,18 @@ pub(crate) struct Section {
 impl Section {
     fn wake_all(&self) {
         self.remotes.iter().chain([&self.local]).for_each(Peer::wake);
+    }
+
+    /// An entry of `shard` changed.
+    fn changed(&self, shard: usize) {
+        for (at, lane) in self.remotes.iter().flat_map(|r| r.lanes.iter().enumerate()) {
+            // A thread that is at work, or cannot send, is left alone; so is one that does not
+            // send this entry.
+            let lanes = lane.sleeps.load(Ordering::Acquire);
+            if lanes > 0 && shard % lanes == at && lane.sleeps.swap(0, Ordering::AcqRel) > 0 {
+                lane.wake();
+            }
+        }
     }
 
     /// The peer at `index`: the remote ones, then the local one.
@@ -311,10 +324,9 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
     for shared in &s.tables {
         // Weak: the section holds the table.
         let section = Arc::downgrade(&s);
-        shared.table.on_change(move || {
+        shared.table.on_change(move |shard| {
             if let Some(s) = section.upgrade() {
-                // A thread that is at work, or cannot send, is left alone.
-                s.remotes.iter().flat_map(|r| &r.lanes).filter(|l| l.sleeps.swap(false, Ordering::AcqRel)).for_each(Lane::wake);
+                s.changed(shard);
             }
         });
     }

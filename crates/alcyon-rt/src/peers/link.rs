@@ -186,6 +186,15 @@ impl Link {
         *self = Self { tables: std::mem::take(&mut self.tables), downgraded, lane: self.lane, lanes: self.lanes, ..Self::new(0, self.part) };
     }
 
+    pub(crate) fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    /// The shards whose entries this lane sends.
+    pub(crate) fn shards(&self) -> impl Iterator<Item = usize> + use<> {
+        (self.lane..SHARDS).step_by(self.lanes)
+    }
+
     /// The next session is lane `lane` of `lanes` and goes on from `reached`, what the peer has of
     /// each table.
     pub(crate) fn enter(&mut self, lane: usize, lanes: usize, reached: &[Reached]) {
@@ -199,7 +208,7 @@ impl Link {
     /// Leaves in `reached` what the peer has of the shards of this lane.
     pub(crate) fn leave(&self, reached: &mut [Reached]) {
         for (t, r) in self.tables.iter().zip(reached) {
-            for shard in (self.lane..SHARDS).step_by(self.lanes) {
+            for shard in self.shards() {
                 r[shard] = t.progress.reached()[shard];
             }
         }

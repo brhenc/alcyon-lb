@@ -427,5 +427,15 @@ two are enough. With HAProxy at the other end there is one session, and what hol
 | 20,000 | Alcyon | 28.7-30.3 | 29.2-30.2 | 34.0 |
 | 20,000 | HAProxy | 40 | 45.5 | |
 
-At low rates 8 lanes cost a third more CPU than 1: each wakes up for the few changes it has. That is a reason to
-set no more lanes than needed (2 to 4).
+At low rates 8 lanes cost a third more CPU than 1 in that build: a change woke every lane of a peer. Since then it
+wakes only the lane that sends it. Old and new build in turn, 3 runs of 4 s each, at 21:00 with a soak running on the
+same machine, so only an indication (the CPU clock counts in steps of 2.5 us per request at 1,000/s):
+
+| Requests per second | 1 lane | 8 lanes, before | 8 lanes, now |
+|---|---|---|---|
+| 1,000 | 82-88 | 102-115 | 95-102 |
+| 20,000 | 26-32 | 31-34 | 32-35 |
+
+About a third of the extra cost at 1,000/s is gone, and at 20,000/s no difference shows. 8 lanes still cost more than
+1, which is a reason to set no more than needed (2 to 4). A single new key reaches the other node as fast as before:
+median 1.8 ms and at most 2.9 ms in 1,000 with 8 lanes (before: 1.9 and 3.1).

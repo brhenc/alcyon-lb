@@ -54,9 +54,9 @@ impl Peer {
     }
 
     fn pull(&mut self, t: &StickTable) -> Vec<(u32, u32)> {
-        t.heard();
         let mut got = Vec::new();
         for (shard, at) in self.0.iter_mut().enumerate() {
+            t.heard(shard);
             t.collect(shard);
             while let Some((position, entry)) = next_change(t, shard, *at) {
                 assert!(position > *at);
@@ -179,16 +179,39 @@ fn the_sender_is_woken_once_until_it_listens() {
     let t = table(10);
     let woken = Arc::new(AtomicUsize::new(0));
     let w = Arc::clone(&woken);
-    t.on_change(move || {
+    t.on_change(move |_| {
         w.fetch_add(1, Ordering::Relaxed);
     });
-    bump(&t, 1);
-    bump(&t, 2);
+    let k = same_shard(&t, 2);
+    bump(&t, k[0]);
+    bump(&t, k[1]);
     assert_eq!(woken.load(Ordering::Relaxed), 1);
     let mut peer = Peer::new();
     assert_eq!(peer.pull(&t).len(), 2);
-    bump(&t, 1);
+    bump(&t, k[0]);
     assert_eq!(woken.load(Ordering::Relaxed), 2);
+}
+
+/// Each shard may have a sender of its own, which hears of its changes only.
+#[test]
+fn the_sender_is_told_which_shard_changed() {
+    let t = table(100);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let to = Arc::clone(&told);
+    t.on_change(move |shard| to.lock().unwrap().push(shard));
+    let shard = |k: u32| shard_for(t.encode_key(&StickKey::Integer(k.into())).as_slice());
+    let told = || std::mem::take(&mut *told.lock().unwrap());
+    let one = same_shard(&t, 3);
+    let other: Vec<_> = (1..).filter(|&k| shard(k) == (shard(1) + 1) % SHARDS).take(2).collect();
+    bump(&t, one[0]);
+    bump(&t, other[0]);
+    assert_eq!(told(), [shard(one[0]), shard(other[0])]);
+    t.heard(shard(one[0]));
+    bump(&t, other[1]);
+    assert_eq!(told(), [0; 0], "nobody has listened to that one");
+    bump(&t, one[1]);
+    bump(&t, one[2]);
+    assert_eq!(told(), [shard(one[0])]);
 }
 
 #[test]

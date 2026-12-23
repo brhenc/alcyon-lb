@@ -119,6 +119,30 @@ fn what_was_not_acknowledged_is_sent_again() {
     assert_eq!(b.sum(0), 150);
 }
 
+/// After the last id comes 1, and a peer that counts for itself would come to 0.
+#[test]
+fn the_id_is_said_when_they_go_round() {
+    let (mut a, mut b) = (Node::new(&["t"]), Node::new(&["t"]));
+    begin(&mut a, &mut b);
+    a.link.tables[0].progress.count_from(u32::MAX - 2);
+    a.count(0, 0..5);
+    let (sent, _) = a.send(MAX);
+    let (mut rest, mut said) = (&sent[..], Vec::new());
+    while let Some((message, used)) = frame::next(rest, MAX).unwrap() {
+        if let Message::Update(update) = message {
+            said.push(update.has_id);
+        }
+        rest = &rest[used..];
+    }
+    assert_eq!(said, [true, false, true, false, false], "the first, and 1");
+    b.receive(&sent);
+    talk(&mut a, &mut b, MAX);
+    assert_eq!((b.sum(0), a.link.tables[0].progress.last_ids()), (5, (3, 3)));
+    // All of it was acknowledged: a new session has nothing to send again.
+    begin(&mut a, &mut b);
+    assert_eq!(talk(&mut a, &mut b, MAX).0, 0);
+}
+
 #[test]
 fn a_lesson_gives_all_there_is_and_the_changes_follow() {
     for (complete, size) in [(true, MAX), (false, 300)] {

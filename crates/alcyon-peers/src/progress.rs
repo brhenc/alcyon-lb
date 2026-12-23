@@ -60,6 +60,12 @@ impl<const N: usize> Progress<N> {
         self.last_id.checked_add(1).unwrap_or(1)
     }
 
+    /// As if `last_id` updates were sent: a test cannot send the four billion before the ids go round.
+    #[doc(hidden)]
+    pub fn count_from(&mut self, last_id: u32) {
+        self.last_id = last_id;
+    }
+
     /// The id of the last update of the session and of the last one acknowledged, 0 for none.
     #[must_use]
     pub fn last_ids(&self) -> (u32, u32) {

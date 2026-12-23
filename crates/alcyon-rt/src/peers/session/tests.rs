@@ -17,6 +17,10 @@ const AT_ONCE: usize = 200;
 
 /// `a`, whose only peer is `b`, with a table of `entries`.
 fn section(entries: u64) -> Section {
+    section_with(entries, 1)
+}
+
+fn section_with(entries: u64, lanes: usize) -> Section {
     let config = StickTableConfig {
         name: "t".into(),
         key_type: KeyType::Integer,
@@ -36,7 +40,7 @@ fn section(entries: u64) -> Section {
         accept_proxy: false,
         tls: None,
         tables: vec![Shared { table, name: "t".into(), parts: Parts::default() }],
-        remotes: vec![crate::peers::Peer::new("b", addr, 1, 1).unwrap()],
+        remotes: vec![crate::peers::Peer::new("b", addr, lanes, 1).unwrap()],
         resync: Mutex::new(resync::Resync::new(Instant::now(), false, 1)),
         updates_at_once: AT_ONCE,
         bufsize: BUFSIZE,
@@ -47,14 +51,19 @@ fn section(entries: u64) -> Section {
 
 /// A session `b` asked for, with `rest` sent right after its hello, and the end `b` has.
 fn session(section: &Section, rest: Vec<u8>) -> (Peer<'_>, TcpStream) {
+    lane(section, 0, None, rest)
+}
+
+/// The same for one lane of several.
+fn lane(section: &Section, lane: usize, lanes: Option<Lanes>, rest: Vec<u8>) -> (Peer<'_>, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let b = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (sock, _) = listener.accept().unwrap();
     sock.set_nonblocking(true).unwrap();
     rustix::net::sockopt::set_socket_send_buffer_size(&sock, 4096).unwrap();
     let now = Instant::now();
-    let mut peer = Peer::new(section, 0, 0, now);
-    peer.take(Incoming { sock: Stream::new(sock), minor: MINOR, lanes: None, rest }, now);
+    let mut peer = Peer::new(section, 0, lane, now);
+    peer.take(Incoming { sock: Stream::new(sock), minor: MINOR, lanes, rest }, now);
     (peer, b)
 }
 
@@ -133,4 +142,45 @@ fn a_group_that_ended_meanwhile_is_not_waited_for() {
     assert!(!s.resync().ask(0, now), "it teaches");
     peer.taught_by(peer.epoch.wrapping_add(1));
     assert!(s.resync().ask(0, now), "it left, and may be asked when it is back");
+}
+
+/// Passes until there is nothing to do.
+fn sleeps(peer: &mut Peer<'_>) {
+    for _ in 0..1000 {
+        if matches!(peer.pass(Instant::now()), Next::Sleep) {
+            assert!(runs(peer));
+            let _ = rustix::io::read(&peer.own().wake, &mut [0u8; 8]);
+            return;
+        }
+    }
+    panic!("there is always something to do");
+}
+
+/// A change is one lane's to send. The others sleep on: with many lanes and few requests, waking
+/// them all costs more than the sending.
+#[test]
+fn a_change_wakes_the_lane_that_sends_it() {
+    let s = Arc::new(section_with(0, 4));
+    s.resync().learned(0, true, Instant::now());
+    let table = &s.tables[0].table;
+    let section = Arc::downgrade(&s);
+    table.on_change(move |shard| section.upgrade().unwrap().changed(shard));
+    let mut key = 0;
+    // The lanes there are, then another number of them in the next session.
+    for count in [4, 2, 4] {
+        let mut lanes: Vec<_> = (0..count)
+            .map(|i| lane(&s, i, Some(Lanes { count, lane: i, epoch: 7 + u64::try_from(count).unwrap() }), Vec::new()))
+            .collect();
+        for _ in 0..40 {
+            lanes.iter_mut().for_each(|(l, _)| sleeps(l));
+            let ends = || (0..StickTable::SYNC_SHARDS).map(|shard| table.collect(shard)).collect::<Vec<_>>();
+            let before = ends();
+            table.record_request(&StickKey::Integer(key), 0, 0).unwrap();
+            key += 1;
+            let shard = ends().iter().zip(&before).position(|(now, then)| now != then).unwrap();
+            let woken: Vec<_> = lanes.iter().map(|(l, _)| rustix::io::read(&l.own().wake, &mut [0u8; 8]).is_ok()).collect();
+            assert_eq!(woken, (0..count).map(|i| i == shard % count).collect::<Vec<_>>(), "shard {shard} of {count} lanes");
+        }
+        lanes.iter_mut().for_each(|(l, _)| l.close(Instant::now()));
+    }
 }

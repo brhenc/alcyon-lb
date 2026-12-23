@@ -79,6 +79,8 @@ impl SlotSync {
 struct SyncShard {
     /// The last slot pushed.
     stack: AtomicU32,
+    /// The sender was told there is something to collect here, and has not started to.
+    told: AtomicBool,
     /// The last position of the log, or [`FILING`].
     last: AtomicU64,
     log: Mutex<Log>,
@@ -104,20 +106,18 @@ const WINDOW: u64 = 1 << 31;
 #[cfg(test)]
 mod tests;
 
-type Wake = Box<dyn Fn() + Send + Sync>;
+type Wake = Box<dyn Fn(usize) + Send + Sync>;
 
 pub(super) struct SyncState {
     /// The values of an entry in wire order: the type, and which one of an array.
     values: Box<[(DataType, usize)]>,
     shards: Box<[SyncShard]>,
-    /// The sender was told there is something to collect, and has not started to.
-    told: AtomicBool,
     wake: OnceLock<Wake>,
 }
 
 impl std::fmt::Debug for SyncState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SyncState").field("shards", &self.shards).field("told", &self.told).finish_non_exhaustive()
+        f.debug_struct("SyncState").field("shards", &self.shards).finish_non_exhaustive()
     }
 }
 
@@ -125,11 +125,12 @@ impl SyncState {
     fn new(first: u64, window: u64, stored: Stored) -> Self {
         let shard = || SyncShard {
             stack: AtomicU32::new(NO_NODE),
+            told: AtomicBool::new(false),
             last: AtomicU64::new(first),
             log: Mutex::new(Log { order: Eb32Tree::with_capacity(0), last: first, window }),
         };
         let values = DataType::ALL.into_iter().flat_map(|d| (0..stored.elements(d) as usize).map(move |i| (d, i))).collect();
-        Self { values, shards: (0..SHARDS).map(|_| shard()).collect(), told: AtomicBool::new(false), wake: OnceLock::new() }
+        Self { values, shards: (0..SHARDS).map(|_| shard()).collect(), wake: OnceLock::new() }
     }
 
     fn log(&self, shard: usize) -> MutexGuard<'_, Log> {
@@ -149,7 +150,8 @@ impl SyncState {
         if slot.sync.flags.fetch_or(STACKED, Ordering::AcqRel) & STACKED != 0 {
             return;
         }
-        let stack = &self.shards[usize::from(slot.shard_idx.load(Ordering::Relaxed))].stack;
+        let shard = usize::from(slot.shard_idx.load(Ordering::Relaxed));
+        let SyncShard { stack, told, .. } = &self.shards[shard];
         let mut head = stack.load(Ordering::Relaxed);
         loop {
             slot.sync.next.store(head, Ordering::Relaxed);
@@ -158,9 +160,9 @@ impl SyncState {
                 Err(now) => head = now,
             }
         }
-        if !self.told.swap(true, Ordering::AcqRel) {
+        if !told.swap(true, Ordering::AcqRel) {
             if let Some(wake) = self.wake.get() {
-                wake();
+                wake(shard);
             }
         }
     }
@@ -316,19 +318,19 @@ impl StickTable {
     /// How many shards the changes are kept by.
     pub const SYNC_SHARDS: usize = SHARDS;
 
-    /// Has `wake` called when an entry changes, once until [`Self::heard`]. It is called on the
-    /// request path, by any thread and maybe under a lock of the table: it must not use the table.
+    /// Has `wake` called with the shard of an entry that changes, once until [`Self::heard`] for
+    /// that shard. It is called on the request path, by any thread and maybe under a lock of the table: it must not use the table.
     /// Only the first call counts.
-    pub fn on_change(&self, wake: impl Fn() + Send + Sync + 'static) {
+    pub fn on_change(&self, wake: impl Fn(usize) + Send + Sync + 'static) {
         if let Some(sync) = &self.sync {
             let _ = sync.wake.set(Box::new(wake));
         }
     }
 
-    /// The sender is about to collect the changes: the next one wakes it again.
-    pub fn heard(&self) {
+    /// The sender is about to collect the changes of `shard`: the next one wakes it again.
+    pub fn heard(&self, shard: usize) {
         if let Some(sync) = &self.sync {
-            sync.told.swap(false, Ordering::AcqRel);
+            sync.shards[shard].told.swap(false, Ordering::AcqRel);
         }
     }
 
