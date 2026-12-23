@@ -1436,6 +1436,9 @@ fn parse_http_req_rule_at(
     } else if act_str == "wait-for-body" {
         let (time, at_least, no_fail, large_buffer, cond) = parse_wait_for_body(tokens, "http-request", act_token)?;
         return Ok(HttpReqRule { action: HttpReqAction::WaitForBody { time_ms: Some(time), at_least, no_fail, large_buffer }, cond });
+    } else if act_str == "wait-for-handshake" {
+        let cond = expect_cond_in("http-request", tokens, 2, act_token)?;
+        return Ok(HttpReqRule { action: HttpReqAction::WaitForHandshake, cond });
     } else if act_str == "pause" {
         let (time_ms, expr, cond) = parse_pause(tokens, "http-request", act_token)?;
         return Ok(HttpReqRule { action: HttpReqAction::Pause { time_ms, expr }, cond });

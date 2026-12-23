@@ -5,8 +5,8 @@
 //!
 //! On a frontend TLS connection it returns a boolean: `0` when no TLS 1.3 early data (0-RTT)
 //! was received, `1` when early data was received; on a plaintext frontend connection it
-//! yields no sample (absent in a header, false in an ACL). Alcyon/rustls does not enable
-//! 0-RTT early data, so the boolean is always `0`; the row that matters is the plaintext one.
+//! yields no sample (absent in a header, false in an ACL). No bind here
+//! has `allow-0rtt` (`zero_rtt.rs` does), so the boolean is always `0`.
 //!
 //! Measured on HAProxy 3.5-dev11 (`T281_ORACLE=<haproxy>` runs this file against the oracle):
 //!

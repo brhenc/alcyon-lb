@@ -620,6 +620,8 @@ pub(crate) struct BindPlan {
     /// `no-tls-tickets`: issue no TLS 1.2 session tickets (RFC 5077); the session cache is
     /// kept either way, so session-ID resumption still works.
     pub(crate) tls_tickets: bool,
+    /// `allow-0rtt`: the most early data taken from one connection, `None` for none.
+    pub(crate) early_data: Option<u32>,
     /// The maximum number of bytes of plaintext in one record (0 for no limit), from the global
     /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
     pub(crate) maxrecord: usize,
@@ -665,6 +667,7 @@ impl BindPlan {
             ca_ignore_err: X509ErrMask::EMPTY,
             no_ca_names: false,
             tls_tickets: true,
+            early_data: None,
             maxrecord: 0,
             keylog: false,
             session_cache_size: SESSION_CACHE_SIZE,
@@ -795,6 +798,7 @@ impl BindPlan {
             ca_ignore_err: bind.ca_ignore_err(),
             no_ca_names: bind.no_ca_names(),
             tls_tickets: bind.tls_tickets.unwrap_or(true),
+            early_data: bind.allow_0rtt,
             maxrecord: bind.ssl_maxrecord,
             keylog: bind.ssl_keylog,
             session_cache_size,
@@ -1693,6 +1697,7 @@ mod ticket_keys_for_tests {
             min_ver: None,
             max_ver: None,
             tls_tickets: None,
+            allow_0rtt: None,
             tls_ticket_keys: Some(path.to_path_buf()),
             strict_sni: false,
             default_crt: None,

@@ -307,6 +307,9 @@ pub enum HttpReqAction {
         no_fail: bool,
         large_buffer: bool,
     },
+    /// `wait-for-handshake`: a request that came in TLS early data waits here until the
+    /// handshake is done, when it can no longer be a replay. Nothing to wait for otherwise.
+    WaitForHandshake,
     /// `pause <time|expr>`: the rules after this one wait `time_ms` (or, with `expr`, the
     /// milliseconds it gives; none when it has no value or is not above 0).
     Pause {

@@ -844,6 +844,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     check_bind_client_auth(&listens, &frontends, &log_forwards)?;
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
     check_rings(&mut rings, global.as_ref().and_then(|g| g.ssl_server_verify) == Some(SslVerify::None))?;
+    apply_early_data(global.as_ref(), &mut listens, &mut frontends)?;
     if let Some(g) = global.as_ref() {
         apply_ssl_default_versions(g, &mut listens, &mut frontends, &mut backends)?;
         apply_ssl_maxrecord(g, &mut listens, &mut frontends, &mut backends);
@@ -1647,6 +1648,45 @@ fn apply_ssl_default_versions(
                 ssl.curves = Some(default_curves.clone());
             }
         }
+    }
+    Ok(())
+}
+
+/// The early data one connection may send with the default `tune.bufsize` and `tune.maxrewrite`.
+pub(crate) const EARLY_DATA_DEFAULT: u32 = 16384 - 1024;
+
+/// The most early data one connection may send whatever `tune.bufsize` says: it is held in one
+/// chunk of the TLS output pool (two records) until it is read.
+const EARLY_DATA_CAP: usize = 2 * (16384 + 512);
+
+/// The binds with `allow-0rtt`: their limit, and the settings that cannot go with it. Alcyon
+/// takes early data only with a session it holds and forgets at the first use, which is what
+/// makes a replayed first flight harmless, so what removes those sessions is refused. Runs
+/// before the global defaults fill in `tls_tickets`: only a bind's own `tls-tickets` conflicts.
+fn apply_early_data(
+    global: Option<&GlobalSection>,
+    listens: &mut [ListenSection],
+    frontends: &mut [FrontendSection],
+) -> Result<(), ConfigError> {
+    let bufsize = global.and_then(|g| g.bufsize).unwrap_or(16384);
+    let maxrewrite = global.and_then(|g| g.maxrewrite).unwrap_or(1024);
+    // Less than a request buffer: one that early data filled would stop the reads the client's
+    // `Finished` comes in.
+    let limit = bufsize.saturating_sub(maxrewrite.max(1)).clamp(1, EARLY_DATA_CAP);
+    let no_cache = global.and_then(|g| g.tune_ssl_cachesize) == Some(0);
+    let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
+    for bind in binds.filter(|b| b.ssl && b.allow_0rtt.is_some()) {
+        let why = if bind.quic {
+            "is not supported on a QUIC bind"
+        } else if bind.tls_tickets == Some(true) || bind.tls_ticket_keys.is_some() {
+            "needs single use sessions: it cannot be used with 'tls-tickets' or 'tls-ticket-keys'"
+        } else if no_cache {
+            "needs the session cache: it cannot be used with 'tune.ssl.cachesize 0'"
+        } else {
+            bind.allow_0rtt = Some(u32::try_from(limit).unwrap_or(EARLY_DATA_DEFAULT));
+            continue;
+        };
+        return Err(ConfigError::new(1, 1, format!("bind '{}' : 'allow-0rtt' {why} in Alcyon.", bind.addr)));
     }
     Ok(())
 }
