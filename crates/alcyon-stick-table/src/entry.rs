@@ -4,6 +4,7 @@
 //! Stick table entry definitions and tracked metrics.
 
 use crate::rate::SlidingRate;
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
@@ -47,7 +48,7 @@ impl From<&str> for StickKey {
 }
 
 /// Stack-friendly encoded key buffer so request-path lookups avoid heap allocation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyBytes {
     Inline { buf: [u8; 64], len: u8 },
     Heap(Vec<u8>),
@@ -69,7 +70,35 @@ impl KeyBytes {
     }
 }
 
+/// A key a table can be asked for: a [`StickKey`], encoded when it is needed, or one that is
+/// encoded already ([`KeyBytes`]) and costs nothing more.
+pub trait EncodeKey {
+    /// The encoded key, of at most `cut_len` bytes if it is a string or binary one.
+    fn encoded(&self, cut_len: usize) -> Cow<'_, KeyBytes>;
+}
+
+impl EncodeKey for StickKey {
+    #[inline]
+    fn encoded(&self, cut_len: usize) -> Cow<'_, KeyBytes> {
+        Cow::Owned(self.encode_cut(cut_len))
+    }
+}
+
+/// The key was cut by the table it was encoded for ([`crate::table::StickTable::encode_key`]).
+impl EncodeKey for KeyBytes {
+    #[inline]
+    fn encoded(&self, _cut_len: usize) -> Cow<'_, KeyBytes> {
+        Cow::Borrowed(self)
+    }
+}
+
 impl StickKey {
+    /// The encoding of `text`, cut to `cut_len`, for a key that is all ASCII: it is cut anywhere.
+    #[inline]
+    pub(crate) fn encode_ascii(text: &[u8], cut_len: usize) -> KeyBytes {
+        Self::from_tag_and_bytes(0x04, &text[..text.len().min(cut_len)])
+    }
+
     #[inline]
     fn from_tag_and_bytes(tag: u8, bytes: &[u8]) -> KeyBytes {
         let total = 1 + bytes.len();

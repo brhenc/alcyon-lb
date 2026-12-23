@@ -4,7 +4,7 @@
 //! Sharded Stick Table storage engine backed by per-shard `ebtree` key/expiry indexes,
 //! pre-allocated generational slab slots, and lock-free atomic counters/expiry.
 
-use crate::entry::{KeyBytes, StickEntryData, StickKey};
+use crate::entry::{EncodeKey, KeyBytes, StickEntryData, StickKey};
 use crate::rate::SlidingRate;
 use ebtree::{Eb32Tree, EbMbTree};
 use std::collections::VecDeque;
@@ -298,6 +298,23 @@ impl EntryFine {
         }
     }
 
+    fn tick_tracker(&mut self, session: bool, now: Instant) {
+        if let Some(r) = self.conn_rate.as_mut() { r.tick_at(1, now); }
+        if session {
+            if let Some(r) = self.sess_rate.as_mut() { r.tick_at(1, now); }
+        }
+    }
+
+    fn tick_request(&mut self, bytes_in: u64, bytes_out: u64, now: Instant) {
+        if let Some(r) = self.http_req_rate.as_mut() { r.tick_at(1, now); }
+        self.tick_bytes(bytes_in, bytes_out, now);
+    }
+
+    fn tick_bytes(&mut self, bytes_in: u64, bytes_out: u64, now: Instant) {
+        if let Some(r) = self.bytes_in_rate.as_mut() { r.tick_at(bytes_in, now); }
+        if let Some(r) = self.bytes_out_rate.as_mut() { r.tick_at(bytes_out, now); }
+    }
+
     fn reset_in_place(&mut self, now: Instant) {
         let reset_opt = |opt: &mut Option<SlidingRate>| {
             if let Some(r) = opt {
@@ -377,6 +394,32 @@ impl StickSlot {
             trackers: AtomicU32::new(0),
             sync: sync::SlotSync::new(),
             fine: Mutex::new(fine),
+        }
+    }
+
+    #[inline]
+    fn count_tracker(&self, session: bool) {
+        self.conn_cnt.fetch_add(1, Ordering::Relaxed);
+        self.conn_cur.fetch_add(1, Ordering::Relaxed);
+        if session {
+            self.sess_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        self.trackers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn count_request(&self, bytes_in: u64, bytes_out: u64) {
+        self.http_req_cnt.fetch_add(1, Ordering::Relaxed);
+        self.count_bytes(bytes_in, bytes_out);
+    }
+
+    #[inline]
+    fn count_bytes(&self, bytes_in: u64, bytes_out: u64) {
+        if bytes_in > 0 {
+            self.bytes_in_cnt.fetch_add(bytes_in, Ordering::Relaxed);
+        }
+        if bytes_out > 0 {
+            self.bytes_out_cnt.fetch_add(bytes_out, Ordering::Relaxed);
         }
     }
 
@@ -904,16 +947,47 @@ impl StickTable {
         self
     }
 
+    /// The length of a `binary` key, and the most a `string` one keeps (`len`).
+    #[must_use]
+    pub fn key_len(&self) -> usize {
+        self.key_len
+    }
+
+    /// `key` as this table keeps it: cut to its `len`, encoded. What a tracker holds, so that no
+    /// later use of the entry encodes the key again.
+    #[must_use]
     #[inline]
-    fn encode_key(&self, key: &StickKey) -> KeyBytes {
+    pub fn encode_key(&self, key: &StickKey) -> KeyBytes {
         key.encode_cut(self.key_len)
+    }
+
+    /// [`Self::encode_key`] of the string key `text`, which must be ASCII, without making the
+    /// `String`.
+    #[must_use]
+    #[inline]
+    pub fn encode_ascii(&self, text: &[u8]) -> KeyBytes {
+        debug_assert!(text.is_ascii());
+        StickKey::encode_ascii(text, self.key_len)
+    }
+
+    /// Whether a key of this table is one of `other` as it is: the same type and, for the
+    /// types that have one, the same `len` (`smp_fetch_sc_stkctr`).
+    #[must_use]
+    pub fn same_keys(&self, other: &Self) -> bool {
+        let sized = matches!(self.config.key_type, KeyType::String | KeyType::Binary);
+        self.config.key_type == other.config.key_type && (!sized || self.key_len == other.key_len)
     }
 
     #[inline]
     fn now_pair(&self) -> (Instant, u64) {
-        let now = Instant::now();
-        let ns = u64::try_from(now.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX);
-        (now, ns)
+        self.pair_at(Instant::now())
+    }
+
+    /// `now` with its distance in ns to the table's epoch, by which the entries are dated.
+    #[inline]
+    fn pair_at(&self, now: Instant) -> (Instant, u64) {
+        let d = now.saturating_duration_since(self.epoch);
+        (now, d.as_secs().saturating_mul(1_000_000_000).saturating_add(u64::from(d.subsec_nanos())))
     }
 
     #[inline]
@@ -1005,18 +1079,28 @@ impl StickTable {
     }
 
     #[inline]
-    fn pin_handle_or_key(
+    fn pin_handle_or_key<K: EncodeKey>(
         &self,
-        key: &StickKey,
+        key: &K,
         handle: &mut Option<EntryHandle>,
     ) -> Result<(EntryPin<'_>, Instant, u64), StickTableError> {
-        let (now, now_ns) = self.now_pair();
+        self.pin_handle_or_key_at(key, handle, Instant::now())
+    }
+
+    #[inline]
+    fn pin_handle_or_key_at<K: EncodeKey>(
+        &self,
+        key: &K,
+        handle: &mut Option<EntryHandle>,
+        now: Instant,
+    ) -> Result<(EntryPin<'_>, Instant, u64), StickTableError> {
+        let (now, now_ns) = self.pair_at(now);
         if let Some(h) = *handle {
             if let Some(pin) = self.slab.try_pin_handle(h) {
                 return Ok((pin, now, now_ns));
             }
         }
-        let enc = self.encode_key(key);
+        let enc = key.encoded(self.key_len);
         let pin = self.pin_or_insert_at(enc.as_slice(), now, now_ns)?;
         *handle = Some(pin.handle());
         Ok((pin, now, now_ns))
@@ -1226,30 +1310,45 @@ impl StickTable {
     /// # Errors
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
-    pub fn track_entry_h(
+    pub fn track_entry_h<K: EncodeKey>(
         &self,
-        key: &StickKey,
+        key: &K,
         session: bool,
         handle: &mut Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
         let (mut pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
         let slot = self.change(&mut pin, now_ns);
-        slot.conn_cnt.fetch_add(1, Ordering::Relaxed);
-        slot.conn_cur.fetch_add(1, Ordering::Relaxed);
-        if session {
-            slot.sess_cnt.fetch_add(1, Ordering::Relaxed);
-        }
-        slot.trackers.fetch_add(1, Ordering::Relaxed);
+        slot.count_tracker(session);
         if self.config.has_track_rates() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
             if let Some(f) = fine.as_mut() {
-                if let Some(r) = f.conn_rate.as_mut() { r.tick_at(1, now); }
-                if session {
-                    if let Some(r) = f.sess_rate.as_mut() { r.tick_at(1, now); }
-                }
+                f.tick_tracker(session, now);
             }
         }
         Ok(())
+    }
+
+    /// [`Self::track_entry_h`] (not of a session) then [`Self::record_request_h`], as one change of
+    /// the entry at `now`: what an `http-request track-sc` rule does. The entry's handle, for
+    /// [`Self::release_entry_h`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
+    pub fn track_request<K: EncodeKey>(&self, key: &K, bytes_in: u64, bytes_out: u64, now: Instant) -> Result<EntryHandle, StickTableError> {
+        let (now, now_ns) = self.pair_at(now);
+        let mut pin = self.pin_or_insert_at(key.encoded(self.key_len).as_slice(), now, now_ns)?;
+        let slot = self.change(&mut pin, now_ns);
+        slot.count_tracker(false);
+        slot.count_request(bytes_in, bytes_out);
+        if self.config.has_track_rates() || self.config.has_req_or_byte_rates() {
+            let mut fine = slot.fine.lock().map_err(map_lock_err)?;
+            if let Some(f) = fine.as_mut() {
+                f.tick_tracker(false, now);
+                f.tick_request(bytes_in, bytes_out, now);
+            }
+        }
+        Ok(pin.handle())
     }
 
     /// Records a stream starting to track `key` (`conn_cnt`, `conn_cur`, `trackers`, and
@@ -1268,9 +1367,9 @@ impl StickTable {
     /// # Errors
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
-    pub fn untrack_entry_h(
+    pub fn untrack_entry_h<K: EncodeKey>(
         &self,
-        key: &StickKey,
+        key: &K,
         mut handle: Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
         let (mut pin, _, now_ns) = self.pin_handle_or_key(key, &mut handle)?;
@@ -1281,20 +1380,21 @@ impl StickTable {
         Ok(())
     }
 
-    /// [`Self::add_bytes_h`] then [`Self::untrack_entry_h`], as one change of the entry: the end
+    /// [`Self::add_bytes_h`] then [`Self::untrack_entry_h`], as one change of the entry at `now`: the end
     /// of a request that tracked `key`.
     ///
     /// # Errors
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
-    pub fn release_entry_h(
+    pub fn release_entry_h<K: EncodeKey>(
         &self,
-        key: &StickKey,
+        key: &K,
         bytes_in: u64,
         bytes_out: u64,
         mut handle: Option<EntryHandle>,
+        now: Instant,
     ) -> Result<(), StickTableError> {
-        let (mut pin, now, now_ns) = self.pin_handle_or_key(key, &mut handle)?;
+        let (mut pin, now, now_ns) = self.pin_handle_or_key_at(key, &mut handle, now)?;
         let stored = self.config.flags.conn_cur || self.stores_bytes(bytes_in, bytes_out);
         let slot = self.change_stored(&mut pin, now_ns, stored);
         self.credit_bytes(slot, bytes_in, bytes_out, now)?;
@@ -1317,9 +1417,9 @@ impl StickTable {
     /// # Errors
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
-    pub fn record_request_h(
+    pub fn record_request_h<K: EncodeKey>(
         &self,
-        key: &StickKey,
+        key: &K,
         bytes_in: u64,
         bytes_out: u64,
         handle: &mut Option<EntryHandle>,
@@ -1329,19 +1429,11 @@ impl StickTable {
             || self.config.track_http_req_rate_ms.is_some()
             || self.stores_bytes(bytes_in, bytes_out);
         let slot = self.change_stored(&mut pin, now_ns, stored);
-        slot.http_req_cnt.fetch_add(1, Ordering::Relaxed);
-        if bytes_in > 0 {
-            slot.bytes_in_cnt.fetch_add(bytes_in, Ordering::Relaxed);
-        }
-        if bytes_out > 0 {
-            slot.bytes_out_cnt.fetch_add(bytes_out, Ordering::Relaxed);
-        }
+        slot.count_request(bytes_in, bytes_out);
         if self.config.has_req_or_byte_rates() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
             if let Some(f) = fine.as_mut() {
-                if let Some(r) = f.http_req_rate.as_mut() { r.tick_at(1, now); }
-                if let Some(r) = f.bytes_in_rate.as_mut() { r.tick_at(bytes_in, now); }
-                if let Some(r) = f.bytes_out_rate.as_mut() { r.tick_at(bytes_out, now); }
+                f.tick_request(bytes_in, bytes_out, now);
             }
         }
         Ok(())
@@ -1371,9 +1463,9 @@ impl StickTable {
     /// # Errors
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
-    pub fn add_bytes_h(
+    pub fn add_bytes_h<K: EncodeKey>(
         &self,
-        key: &StickKey,
+        key: &K,
         bytes_in: u64,
         bytes_out: u64,
         handle: &mut Option<EntryHandle>,
@@ -1385,17 +1477,11 @@ impl StickTable {
     }
 
     fn credit_bytes(&self, slot: &StickSlot, bytes_in: u64, bytes_out: u64, now: Instant) -> Result<(), StickTableError> {
-        if bytes_in > 0 {
-            slot.bytes_in_cnt.fetch_add(bytes_in, Ordering::Relaxed);
-        }
-        if bytes_out > 0 {
-            slot.bytes_out_cnt.fetch_add(bytes_out, Ordering::Relaxed);
-        }
+        slot.count_bytes(bytes_in, bytes_out);
         if self.config.extra.bytes_in_rate_ms.is_some() || self.config.extra.bytes_out_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
             if let Some(f) = fine.as_mut() {
-                if let Some(r) = f.bytes_in_rate.as_mut() { r.tick_at(bytes_in, now); }
-                if let Some(r) = f.bytes_out_rate.as_mut() { r.tick_at(bytes_out, now); }
+                f.tick_bytes(bytes_in, bytes_out, now);
             }
         }
         Ok(())
@@ -1463,8 +1549,8 @@ impl StickTable {
     /// # Errors
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
-    pub fn updt_conn_cnt(&self, key: &StickKey) -> Result<u64, StickTableError> {
-        let enc = self.encode_key(key);
+    pub fn updt_conn_cnt<K: EncodeKey>(&self, key: &K) -> Result<u64, StickTableError> {
+        let enc = key.encoded(self.key_len);
         let (mut pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
         let slot = self.change(&mut pin, now_ns);
         Ok(slot.conn_cnt.fetch_add(1, Ordering::Relaxed).saturating_add(1))
@@ -1476,7 +1562,7 @@ impl StickTable {
     ///
     /// Returns [`StickTableError::LockPoisoned`] if lock acquisition fails, or
     /// [`StickTableError::CapacityExceeded`] if max size is exceeded and no entries can be evicted.
-    pub fn update_entry<F>(&self, key: &StickKey, f: F) -> Result<(), StickTableError>
+    pub fn update_entry<K: EncodeKey, F>(&self, key: &K, f: F) -> Result<(), StickTableError>
     where
         F: FnMut(&mut StickEntryData),
     {
@@ -1489,18 +1575,18 @@ impl StickTable {
     /// # Errors
     ///
     /// Those of [`Self::update_entry`].
-    pub fn count<F>(&self, key: &StickKey, f: F) -> Result<(), StickTableError>
+    pub fn count<K: EncodeKey, F>(&self, key: &K, f: F) -> Result<(), StickTableError>
     where
         F: FnMut(&mut StickEntryData),
     {
         self.update(key, false, f)
     }
 
-    fn update<F>(&self, key: &StickKey, always: bool, mut f: F) -> Result<(), StickTableError>
+    fn update<K: EncodeKey, F>(&self, key: &K, always: bool, mut f: F) -> Result<(), StickTableError>
     where
         F: FnMut(&mut StickEntryData),
     {
-        let enc = self.encode_key(key);
+        let enc = key.encoded(self.key_len);
         let (mut pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
         let slot = pin.slot;
 
@@ -1665,8 +1751,8 @@ impl StickTable {
     /// # Errors
     ///
     /// Returns [`StickTableError::LockPoisoned`] if lock acquisition fails.
-    pub fn get_entry(&self, key: &StickKey) -> Result<Option<StickEntryData>, StickTableError> {
-        let enc = self.encode_key(key);
+    pub fn get_entry<K: EncodeKey>(&self, key: &K) -> Result<Option<StickEntryData>, StickTableError> {
+        let enc = key.encoded(self.key_len);
         let Some(pin) = self.pin_existing(enc.as_slice())? else {
             return Ok(None);
         };
@@ -1846,9 +1932,9 @@ impl StickTable {
 
     /// Handle-accelerated variant of [`Self::gpc_op`] using O(1) CAS pinning when `handle` is live.
     #[must_use]
-    pub fn gpc_op_h(
+    pub fn gpc_op_h<K: EncodeKey>(
         &self,
-        key: &StickKey,
+        key: &K,
         create: bool,
         which: Gpc,
         op: GpcOp,
@@ -1884,7 +1970,7 @@ impl StickTable {
             let pin = if let Some(p) = (*handle).and_then(|h| self.slab.try_pin_handle(h)) {
                 p
             } else {
-                let enc = self.encode_key(key);
+                let enc = key.encoded(self.key_len);
                 let Some(p) = self.pin_existing(enc.as_slice()).ok().flatten() else {
                     return Some(0);
                 };
@@ -1992,7 +2078,7 @@ impl StickTable {
     /// `create` (`stktable_get_entry`; a lookup otherwise). `None` where the table does not
     /// store that counter, `Some(0)` where the entry is not there and is not created.
     #[must_use]
-    pub fn gpc_op(&self, key: &StickKey, create: bool, which: Gpc, op: GpcOp) -> Option<i64> {
+    pub fn gpc_op<K: EncodeKey>(&self, key: &K, create: bool, which: Gpc, op: GpcOp) -> Option<i64> {
         let mut handle = None;
         self.gpc_op_h(key, create, which, op, &mut handle)
     }

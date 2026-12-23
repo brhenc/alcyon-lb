@@ -13,6 +13,6 @@ pub mod entry;
 pub mod rate;
 pub mod table;
 
-pub use entry::{KeyBytes, StickEntryData, StickKey};
+pub use entry::{EncodeKey, KeyBytes, StickEntryData, StickKey};
 pub use rate::SlidingRate;
 pub use table::{coerce_key, Change, EntryHandle, Gpc, GpcOp, KeyType, LearnError, SharedEntry, StickTable, StickTableConfig, StickTableError};

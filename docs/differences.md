@@ -324,6 +324,9 @@ client session: 26 connections for 26 client sessions, T533 A.3 row 6). Measured
   `sH--`); Alcyon ends the stream at once (502 `SH--`, retryable as above).
 - An HTTP check request without a Host (`option httpchk GET /`) goes without `:authority`, as
   HAProxy's: a server that requires one (nghttpd) refuses it, `SOCKERR` in both.
+- `bytes_in_cnt` and `bytes_out_cnt` of a stick table count the bytes of an HTTP/1 message as they
+  are on the wire. HAProxy counts 11 more for each message (measured, 3.6-dev1; its internal form
+  is probably what it counts).
 - `%B` of an h2 response follows HAProxy's HTX count (no reason phrase; the `transfer-encoding:
   chunked` written for a response without a length counts 25 bytes less), measured equal for
   bodies of 2, 19, 1000 and 40000 bytes.

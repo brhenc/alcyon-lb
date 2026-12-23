@@ -24,7 +24,8 @@ use alcyon_sample::{
     not_implemented_message, Expr, FrontendCounter, ProxyState, Registry, Sample, ServerState, StickData, StickGpc, StickOp,
     StickState,
 };
-use alcyon_stick_table::{StickKey, StickTable};
+use alcyon_stick_table::{EncodeKey, KeyBytes, StickKey, StickTable};
+use crate::proxy::TrackedSc;
 use std::sync::atomic::Ordering;
 
 /// The [`ProxyState`] of a worker's proxies.
@@ -247,49 +248,59 @@ fn to_i64(v: u64) -> i64 {
 }
 
 /// The stick-table entries one stream tracks, for the `sc_*` and `src_*` fetches
-/// ([`StickState`]). It is a copy of the stream's slots taken when a sample context is built
-/// (the rules that track an entry keep it up to date with [`StickView::track`]), so the
-/// context does not borrow the stream's own slots, which those rules assign.
+/// ([`StickState`]).
 #[derive(Debug)]
 pub struct StickView<'a> {
     proxies: &'a crate::table::Table,
-    /// `None` when nothing is tracked on the stream itself (the usual case): no `RefCell`, no
-    /// clone, no zero-fill. `track` initializes it on the first write; reads fall back to the
-    /// live owner connection's slots (`proxy::with_owner_sc`, E3-2).
-    tracked: std::cell::OnceCell<std::cell::RefCell<crate::proxy::TrackedScInner>>,
+    slots: Slots<'a>,
+}
+
+#[derive(Debug)]
+enum Slots<'a> {
+    /// The stream's own slots, for a context during which no rule tracks.
+    Own(&'a TrackedSc),
+    /// A copy of them, for rules that track while the context stands and assign the stream's
+    /// own slots: they keep it up to date with [`StickView::track`]. Its box is pooled.
+    Copy(std::cell::RefCell<TrackedSc>),
 }
 
 impl<'a> StickView<'a> {
     #[must_use]
-    pub fn new(proxies: &'a crate::table::Table, tracked: &crate::proxy::TrackedSc) -> Self {
-        // Nothing tracked on this stream (the usual case): no key to clone.
-        let cell = std::cell::OnceCell::new();
-        if let Some(inner) = tracked.as_inner().filter(|t| !t.is_empty()) {
-            let _ = cell.set(std::cell::RefCell::new(inner.clone()));
-        }
-        Self { proxies, tracked: cell }
+    pub fn new(proxies: &'a crate::table::Table, tracked: &'a TrackedSc) -> Self {
+        Self { proxies, slots: Slots::Own(tracked) }
+    }
+
+    /// The view of rules that may track ([`Self::track`]).
+    #[must_use]
+    pub fn for_rules(proxies: &'a crate::table::Table, tracked: &TrackedSc) -> Self {
+        let mut copy = TrackedSc::none();
+        copy.copy_from(tracked);
+        Self { proxies, slots: Slots::Copy(std::cell::RefCell::new(copy)) }
     }
 
     /// Slot `slot` now tracks `key` in the table of proxy `t_idx`.
-    pub fn track(&self, slot: usize, t_idx: usize, key: &StickKey) {
-        let r = self.tracked.get_or_init(|| std::cell::RefCell::new(crate::proxy::TrackedScInner::default()));
-        r.borrow_mut().set(slot, Some((t_idx, key.clone(), None)));
-    }
-
-    /// The stream's own slots, or `None` when nothing is tracked on the stream itself.
     #[inline]
-    fn slots(&self) -> Option<std::cell::Ref<'_, crate::proxy::TrackedScInner>> {
-        self.tracked.get().map(|r| r.borrow())
+    pub fn track(&self, slot: usize, t_idx: usize, key: &KeyBytes) {
+        debug_assert!(matches!(self.slots, Slots::Copy(_)), "a view of rules that track nothing");
+        if let Slots::Copy(copy) = &self.slots {
+            copy.borrow_mut().set(slot, Some((t_idx, key.clone(), None)));
+        }
     }
 
     /// Run `f` with the `(table_idx, key)` tracked in `slot`: the stream's own slot first,
     /// falling back to the connection's owner slot (E3-2).
     #[inline]
-    fn with_slot<R>(&self, slot: usize, f: impl FnOnce(usize, &StickKey) -> Option<R>) -> Option<R> {
-        if let Some(slots) = self.slots() {
-            if let Some((t_idx, key, _)) = slots.get(slot) {
-                return f(*t_idx, key);
+    fn with_slot<R>(&self, slot: usize, f: impl FnOnce(usize, &KeyBytes) -> Option<R>) -> Option<R> {
+        let copy;
+        let slots = match &self.slots {
+            Slots::Own(t) => *t,
+            Slots::Copy(c) => {
+                copy = c.borrow();
+                &*copy
             }
+        };
+        if let Some((t_idx, key, _)) = slots.get(slot) {
+            return f(*t_idx, key);
         }
         crate::proxy::with_owner_sc(|owner| {
             let (t_idx, key, _) = owner.get(slot)?;
@@ -300,7 +311,7 @@ impl<'a> StickView<'a> {
 
 /// `data` of the entry `key` of `table`: 0 if there is no such entry,
 /// no sample if the table does not store `data` (`smp_fetch_conn_cnt` and its siblings).
-fn entry_value(table: &StickTable, key: &StickKey, data: StickData) -> Option<i64> {
+fn entry_value<K: EncodeKey>(table: &StickTable, key: &K, data: StickData) -> Option<i64> {
     let Some(e) = table.get_entry(key).ok().flatten() else {
         // The times of an entry that is not there are no sample (`table_expire` falls back on its default).
         return if matches!(data, StickData::Expire | StickData::Idle) { None } else { Some(0) };
@@ -354,10 +365,10 @@ impl StickState for StickView<'_> {
             let px = self.proxies.get(t_idx)?;
             let tracked = px.stick_table.as_ref()?;
             let Some(name) = table else { return entry_value(tracked, key, data) };
-            // An alternate table: the same key, looked up there, unless its key type differs.
+            // An alternate table: the same key, looked up there, unless its key type or `len` differs.
             let alt_px = self.proxies.iter().find(|p| p.name == name)?;
             let alt = alt_px.stick_table.as_ref()?;
-            if alt.config().key_type != tracked.config().key_type {
+            if !alt.same_keys(tracked) {
                 return None;
             }
             entry_value(alt, key, data)
@@ -368,13 +379,13 @@ impl StickState for StickView<'_> {
     fn tracked_key(&self, slot: usize, table: Option<&str>) -> Option<Sample> {
         self.with_slot(slot, |t_idx, key| {
             let tracked = self.proxies.get(t_idx)?.stick_table.as_ref()?;
-            let Some(name) = table else { return Some(key_sample(key)) };
-            // An alternate table of the same key type: tracked there whether or not the entry exists.
+            let Some(name) = table else { return key_sample(tracked, key) };
+            // An alternate table of the same key type and `len`: tracked there whether or not the entry exists.
             let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
-            if alt.config().key_type != tracked.config().key_type {
+            if !alt.same_keys(tracked) {
                 return None;
             }
-            Some(key_sample(key))
+            key_sample(tracked, key)
         })
     }
 
@@ -406,7 +417,7 @@ impl StickState for StickView<'_> {
             let tracked = self.proxies.get(t_idx)?.stick_table.as_ref()?;
             let Some(name) = table else { return apply_op(tracked, key, true, op) };
             let alt = self.proxies.iter().find(|p| p.name == name)?.stick_table.as_ref()?;
-            if alt.config().key_type != tracked.config().key_type {
+            if !alt.same_keys(tracked) {
                 return None;
             }
             apply_op(alt, key, false, op)
@@ -416,7 +427,7 @@ impl StickState for StickView<'_> {
 
 /// `op` applied to the entry `key` of `table`, which is created when `create`: the value the
 /// fetch gives, none where the table does not store what is written.
-fn apply_op(table: &StickTable, key: &StickKey, create: bool, op: StickOp) -> Option<i64> {
+fn apply_op<K: EncodeKey>(table: &StickTable, key: &K, create: bool, op: StickOp) -> Option<i64> {
     use alcyon_stick_table::{Gpc, GpcOp};
     let gpc = |g: StickGpc| match g {
         StickGpc::Zero => Gpc::Zero,
@@ -435,15 +446,18 @@ fn apply_op(table: &StickTable, key: &StickKey, create: bool, op: StickOp) -> Op
     }
 }
 
-/// `stkey_to_smp`: a key as a sample of its type.
-fn key_sample(key: &StickKey) -> Sample {
-    match key {
-        StickKey::Ip(std::net::IpAddr::V4(ip)) => Sample::Ipv4(*ip),
-        StickKey::Ip(std::net::IpAddr::V6(ip)) => Sample::Ipv6(*ip),
-        StickKey::Integer(i) => Sample::Sint(i64::try_from(*i).unwrap_or(i64::MAX)),
-        StickKey::String(s) => Sample::Str(s.clone()),
-        StickKey::Binary(b) => Sample::Bin(b.clone()),
-    }
+/// `stkey_to_smp`: a key, as `table` keeps it, as a sample of its type.
+fn key_sample(table: &StickTable, key: &KeyBytes) -> Option<Sample> {
+    Some(match StickKey::decode_bytes(key.as_slice())? {
+        StickKey::Ip(std::net::IpAddr::V4(ip)) => Sample::Ipv4(ip),
+        StickKey::Ip(std::net::IpAddr::V6(ip)) => Sample::Ipv6(ip),
+        StickKey::Integer(i) => Sample::Sint(i64::try_from(i).unwrap_or(i64::MAX)),
+        StickKey::String(s) => Sample::Str(s),
+        StickKey::Binary(mut b) => {
+            b.resize(table.key_len(), 0);
+            Sample::Bin(b)
+        }
+    })
 }
 
 /// The stick-table key a sample stands for, before the table's key type is applied
