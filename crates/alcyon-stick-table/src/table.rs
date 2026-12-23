@@ -13,9 +13,9 @@ use std::sync::{Mutex, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 const SHARDS: usize = 32;
-const CHUNK_SHIFT: usize = 10;
+/// Slots are allocated by chunks of 256, when the first entry of a chunk is created.
+const CHUNK_SHIFT: usize = 8;
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
-const MAX_CHUNK_SLOTS: usize = 64 * 1024 * 1024;
 const NO_NODE: u32 = u32::MAX;
 const REF_MASK: u64 = 0xFFFF_FFFF;
 const RETIRED_BIT: u64 = 1u64 << 32;
@@ -484,22 +484,13 @@ struct SlotSlab {
 
 impl SlotSlab {
     fn new(config: &StickTableConfig) -> Self {
-        let cap = config.max_size.min(MAX_CHUNK_SLOTS);
+        let cap = config.max_size.min(NO_NODE as usize);
         let num_chunks = cap.div_ceil(CHUNK_SIZE);
         let mut chunks = Vec::with_capacity(num_chunks);
         for _ in 0..num_chunks {
             chunks.push(OnceLock::new());
         }
         let needs_fine = config.needs_fine_state();
-        if cap > 0 {
-            let first_len = cap.min(CHUNK_SIZE);
-            let now = Instant::now();
-            let mut slots = Vec::with_capacity(first_len);
-            for _ in 0..first_len {
-                slots.push(StickSlot::new_free(config, needs_fine, now));
-            }
-            let _ = chunks[0].set(slots.into_boxed_slice());
-        }
         let mut bags = Vec::with_capacity(SHARDS);
         for _ in 0..SHARDS {
             bags.push(FreeBag {
@@ -683,21 +674,24 @@ impl SlotSlab {
         ok
     }
 
+    /// Unlinks the slot unless it is pinned or tracked. The caller holds the shard's write lock.
     #[inline]
-    fn try_mark_unlinked_if_unpinned(&self, idx: u32, gen: u32, cfg: &StickTableConfig) -> bool {
+    fn try_mark_unlinked_if_unused(&self, idx: u32, gen: u32, cfg: &StickTableConfig) -> bool {
         let slot = self.slot(idx, cfg);
-        let expected = (u64::from(gen) << GEN_SHIFT) | LIVE_BIT;
-        let next = u64::from(gen) << GEN_SHIFT;
-        if slot
-            .state
-            .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        let live = (u64::from(gen) << GEN_SHIFT) | LIVE_BIT;
+        if slot.trackers.load(Ordering::Acquire) > 0
+            || slot.state.compare_exchange(live, live & !LIVE_BIT, Ordering::AcqRel, Ordering::Acquire).is_err()
         {
-            self.live_count.fetch_sub(1, Ordering::Relaxed);
-            true
-        } else {
-            false
+            return false;
         }
+        // Nobody can pin the slot from here on. A session that pinned it, started tracking it and
+        // unpinned it since the check above is seen now: the slot is given back its life.
+        if slot.trackers.load(Ordering::Acquire) > 0 {
+            slot.state.store(live, Ordering::Release);
+            return false;
+        }
+        self.live_count.fetch_sub(1, Ordering::Relaxed);
+        true
     }
 
     #[inline]
@@ -809,6 +803,8 @@ pub struct StickTable {
     shards: Box<[Shard]>,
     slab: SlotSlab,
     evict_cursor: AtomicUsize,
+    /// When the last [`Self::purge_due`] ran, in ns since `epoch`.
+    last_purge_ns: AtomicU64,
     poisoned: AtomicBool,
 }
 
@@ -836,6 +832,7 @@ impl StickTable {
             shards: shards.into_boxed_slice(),
             slab,
             evict_cursor: AtomicUsize::new(0),
+            last_purge_ns: AtomicU64::new(0),
             poisoned: AtomicBool::new(false),
         }
     }
@@ -966,37 +963,51 @@ impl StickTable {
         Ok((pin, now_ns))
     }
 
+    /// Removes the entry of slot `slot_idx`, of generation `gen`, from the trees of its shard and
+    /// gives the slot back, now or when its last user lets go of it. With `unused_only`, an entry
+    /// that is pinned or tracked is left alone (`false`).
     fn unlink_and_free_locked(
         &self,
         guard: &mut RwLockWriteGuard<'_, ShardInner>,
         slot_idx: u32,
-        exp_node: u32,
         gen: u32,
-        unpinned_only: bool,
+        unused_only: bool,
     ) -> bool {
         let slot = self.slab.slot(slot_idx, &self.config);
-        let unlinked = if unpinned_only {
-            self.slab.try_mark_unlinked_if_unpinned(slot_idx, gen, &self.config)
+        // Read first: once unlinked, the slot is free as soon as its last user drops it, and may
+        // already hold another shard's entry. Nothing of the slot is read or written after.
+        let exp_node = slot.exp_node.load(Ordering::Acquire);
+        let key_node = slot.key_node.load(Ordering::Relaxed);
+        let unlinked = if unused_only {
+            self.slab.try_mark_unlinked_if_unused(slot_idx, gen, &self.config)
         } else {
             self.slab.mark_unlinked(slot_idx, gen, &self.config)
         };
         if !unlinked {
             return false;
         }
+        #[cfg(test)]
+        tests::after_unlink();
         if exp_node != NO_NODE {
             guard.exps.delete(exp_node);
-            slot.exp_node.store(NO_NODE, Ordering::Release);
         }
-        let kn = slot.key_node.swap(NO_NODE, Ordering::Relaxed);
-        if kn != NO_NODE {
-            guard.keys.delete(kn);
+        if key_node != NO_NODE {
+            guard.keys.delete(key_node);
         }
-        if unpinned_only {
-            let _ = self.slab.try_free_unlinked(slot_idx, gen, &self.config);
-        }
+        // Fails when a user still holds the slot (it frees it) or has already freed it.
+        let _ = self.slab.try_free_unlinked(slot_idx, gen, &self.config);
         true
     }
 
+    /// The oldest entry of a shard. The keys of `exps` are a 32-bit clock that wraps: the order
+    /// starts half a turn before now, as `HAProxy`'s timers do (`TIMER_LOOK_BACK`).
+    fn oldest(exps: &Eb32Tree, now_ms: u32) -> Option<u32> {
+        exps.lookup_ge(now_ms.wrapping_sub(1 << 31)).or_else(|| exps.first())
+    }
+
+    /// Removes up to `budget` entries of a shard, oldest first: the expired ones, or with
+    /// `force_oldest` any that no session tracks. An entry touched since it was queued is queued
+    /// again, but only once its old date is due.
     fn purge_shard_locked(
         &self,
         guard: &mut RwLockWriteGuard<'_, ShardInner>,
@@ -1005,63 +1016,60 @@ impl StickTable {
         budget: usize,
         force_oldest: bool,
     ) -> usize {
+        let clock = ns_to_ms_u32(now_ns);
+        let expire_ms = u32::try_from(self.config.expire.as_millis()).unwrap_or(u32::MAX);
         let mut freed = 0usize;
-        let mut requeues = 0usize;
-        let max_requeues = guard.exps.len().saturating_mul(2).max(16);
-        let mut cur = guard.exps.first();
+        // Each entry is seen at most twice: queued again, then removed or passed over.
+        let mut steps = guard.exps.len().saturating_mul(2);
+        let mut cur = Self::oldest(&guard.exps, clock);
 
         while let Some(exp_node) = cur {
-            if freed >= budget || requeues >= max_requeues {
+            if freed >= budget || steps == 0 {
                 break;
             }
+            steps -= 1;
             let slot_idx = guard.exps.data_of(exp_node);
-            let exp_key_ms = guard.exps.key_of(exp_node);
-            let slot = self.slab.slot(slot_idx, &self.config);
-            let touched_ns = slot.last_touch_ns.load(Ordering::Acquire);
-            let exp_actual_ms = ns_to_ms_u32(touched_ns);
-
-            // Stale timer hint from lock-free atomic touch: requeue lazily.
-            if exp_actual_ms != exp_key_ms {
-                requeues += 1;
-                guard.exps.delete(exp_node);
-                let new_node = guard.exps.insert(exp_actual_ms, slot_idx);
-                slot.exp_node.store(new_node, Ordering::Release);
-                cur = guard.exps.first();
-                continue;
-            }
-
-            if !force_oldest && !self.is_expired_ns(now, touched_ns) {
+            let queued = guard.exps.key_of(exp_node);
+            // Queued at a date that is not due: neither is any entry after it. A date after `now`
+            // (touched since it was read) is not due either.
+            let age = clock.wrapping_sub(queued);
+            if !force_oldest && (age < expire_ms || age >= 1 << 31) {
                 break;
             }
-
-            let state = slot.state.load(Ordering::Acquire);
-            let gen = state_gen(state);
-            let trackers = slot.trackers.load(Ordering::Acquire);
-
-            if trackers > 0 {
-                if force_oldest {
-                    cur = guard.exps.next(exp_node);
-                } else {
-                    // Tracked entry stays and renews expiry (`HAProxy` keeps referenced entries).
-                    slot.last_touch_ns.store(now_ns, Ordering::Release);
-                    guard.exps.delete(exp_node);
-                    let new_node = guard.exps.insert(ns_to_ms_u32(now_ns), slot_idx);
-                    slot.exp_node.store(new_node, Ordering::Release);
-                    requeues += 1;
-                    cur = guard.exps.first();
-                }
+            let slot = self.slab.slot(slot_idx, &self.config);
+            let touched = slot.last_touch_ns.load(Ordering::Acquire);
+            let touched_clock = ns_to_ms_u32(touched);
+            if touched_clock != queued {
+                Self::requeue(guard, slot, slot_idx, exp_node, touched_clock);
+                cur = Self::oldest(&guard.exps, clock);
                 continue;
             }
-
-            let next_after = guard.exps.next(exp_node);
-            if self.unlink_and_free_locked(guard, slot_idx, exp_node, gen, true) {
-                freed += 1;
-                cur = if force_oldest { next_after } else { guard.exps.first() };
-            } else {
-                cur = next_after;
+            if !force_oldest && !self.is_expired_ns(now, touched) {
+                break;
             }
+            if !force_oldest && slot.trackers.load(Ordering::Acquire) > 0 {
+                // An entry a session still tracks stays, its time renewed (`HAProxy` keeps an
+                // entry that has references and arms its expiry again).
+                slot.last_touch_ns.store(now_ns, Ordering::Release);
+                Self::requeue(guard, slot, slot_idx, exp_node, clock);
+                cur = Self::oldest(&guard.exps, clock);
+                continue;
+            }
+            let gen = state_gen(slot.state.load(Ordering::Acquire));
+            // The order is a circle: after the last key comes the first.
+            let next = guard.exps.next(exp_node).or_else(|| guard.exps.first()).filter(|&n| n != exp_node);
+            if self.unlink_and_free_locked(guard, slot_idx, gen, true) {
+                freed += 1;
+            }
+            cur = next;
         }
         freed
+    }
+
+    /// Moves a slot's expiry node to the date `ms`.
+    fn requeue(guard: &mut RwLockWriteGuard<'_, ShardInner>, slot: &StickSlot, slot_idx: u32, exp_node: u32, ms: u32) {
+        guard.exps.delete(exp_node);
+        slot.exp_node.store(guard.exps.insert(ms, slot_idx), Ordering::Release);
     }
 
     fn reclaim_room(
@@ -1512,6 +1520,26 @@ impl StickTable {
         Ok(purged)
     }
 
+    /// [`Self::purge_expired`], unless a purge ran less than `period` ago: every worker's timer
+    /// calls this, and one of them does the work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError::LockPoisoned`] if lock acquisition fails.
+    pub fn purge_due(&self, period: Duration) -> Result<usize, StickTableError> {
+        if self.config.expire.is_zero() {
+            return Ok(0);
+        }
+        let (_, now_ns) = self.now_pair();
+        let last = self.last_purge_ns.load(Ordering::Relaxed);
+        if u128::from(now_ns.saturating_sub(last)) < period.as_nanos()
+            || self.last_purge_ns.compare_exchange(last, now_ns, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return Ok(0);
+        }
+        self.purge_expired()
+    }
+
     /// Clears all entries in the stick table.
     ///
     /// # Errors
@@ -1522,10 +1550,10 @@ impl StickTable {
             let mut guard = shard.lock.write().map_err(map_lock_err)?;
             while let Some(exp_node) = guard.exps.first() {
                 let slot_idx = guard.exps.data_of(exp_node);
-                let slot = self.slab.slot(slot_idx, &self.config);
-                let gen = state_gen(slot.state.load(Ordering::Acquire));
-                let _ = self.unlink_and_free_locked(&mut guard, slot_idx, exp_node, gen, false);
-                let _ = self.slab.try_free_unlinked(slot_idx, gen, &self.config);
+                let gen = state_gen(self.slab.slot(slot_idx, &self.config).state.load(Ordering::Acquire));
+                if !self.unlink_and_free_locked(&mut guard, slot_idx, gen, false) {
+                    break;
+                }
             }
         }
         Ok(())
@@ -1546,13 +1574,7 @@ impl StickTable {
         let slot_idx = guard.keys.data_of(node_idx);
         let slot = self.slab.slot(slot_idx, &self.config);
         let gen = state_gen(slot.state.load(Ordering::Acquire));
-        let exp_node = slot.exp_node.load(Ordering::Acquire);
-        let unlinked = self.unlink_and_free_locked(&mut guard, slot_idx, exp_node, gen, false);
-        drop(guard);
-        if unlinked {
-            let _ = self.slab.try_free_unlinked(slot_idx, gen, &self.config);
-        }
-        Ok(unlinked)
+        Ok(self.unlink_and_free_locked(&mut guard, slot_idx, gen, false))
     }
 
     /// Removes the entry `key` unless a session tracks it (`clear table`): `Some(true)` when
@@ -1565,15 +1587,8 @@ impl StickTable {
         let node_idx = guard.keys.lookup_node(enc.as_slice())?;
         let slot_idx = guard.keys.data_of(node_idx);
         let slot = self.slab.slot(slot_idx, &self.config);
-        if slot.trackers.load(Ordering::Acquire) > 0 {
-            return Some(false);
-        }
         let gen = state_gen(slot.state.load(Ordering::Acquire));
-        let exp_node = slot.exp_node.load(Ordering::Acquire);
-        let _ = self.unlink_and_free_locked(&mut guard, slot_idx, exp_node, gen, false);
-        drop(guard);
-        let _ = self.slab.try_free_unlinked(slot_idx, gen, &self.config);
-        Some(true)
+        Some(self.unlink_and_free_locked(&mut guard, slot_idx, gen, true))
     }
 
     /// Returns the number of entries currently stored.
@@ -2098,6 +2113,182 @@ mod tests {
 
     /// `HAProxy` shards eviction across `CONFIG_HAP_TBL_BUCKETS`; within a shard, oldest-touched
     /// entries are evicted first (`stktable_trash_oldest`).
+    /// The trees and the slots agree: every key node names a live slot of its shard that names
+    /// it back, and each shard has one expiry node per key. Only valid with no thread running.
+    fn check_structure(t: &StickTable) {
+        let mut live = 0;
+        for (s_idx, shard) in t.shards.iter().enumerate() {
+            let g = shard.lock.read().unwrap();
+            let mut keys = 0;
+            for node in &g.keys {
+                keys += 1;
+                let idx = g.keys.data_of(node);
+                let slot = t.slab.slot_if_inited(idx).unwrap();
+                let st = slot.state.load(Ordering::Acquire);
+                assert_ne!(st & LIVE_BIT, 0, "a key names slot {idx}, which is not live");
+                assert_eq!(st & REF_MASK, 0, "slot {idx} is still pinned");
+                assert_eq!(usize::from(slot.shard_idx.load(Ordering::Relaxed)), s_idx, "slot {idx} is another shard's");
+                assert_eq!(slot.key_node.load(Ordering::Relaxed), node, "slot {idx} names another key");
+                let exp = slot.exp_node.load(Ordering::Relaxed);
+                assert_ne!(exp, NO_NODE, "slot {idx} has no expiry node");
+                assert_eq!(g.exps.data_of(exp), idx, "the expiry node of slot {idx} is another's");
+            }
+            assert_eq!(g.exps.len(), keys, "expiry nodes and keys of shard {s_idx}");
+            live += keys;
+        }
+        assert_eq!(live, t.len(), "live slots and keys");
+    }
+
+    fn int_table(max_size: usize, expire: Duration) -> StickTable {
+        StickTable::new(StickTableConfig { key_type: KeyType::Integer, max_size, expire, ..Default::default() })
+    }
+
+    std::thread_local! {
+        /// Run once by this thread between the unlinking of a slot and the removal of its nodes.
+        static AFTER_UNLINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn after_unlink() {
+        if let Some(f) = AFTER_UNLINK.take() {
+            f();
+        }
+    }
+
+    /// The last user of an entry lets go of it in the middle of its deletion, and another shard's
+    /// key takes the slot at once: the deletion must not touch the new entry's nodes.
+    #[test]
+    fn a_slot_reused_during_its_deletion_keeps_the_new_entry() {
+        let t: &'static StickTable = Box::leak(Box::new(int_table(1, Duration::ZERO)));
+        let k = StickKey::Integer(1);
+        let shard = |k: &StickKey| shard_for(t.encode_key(k).as_slice());
+        let other = (2..100).map(StickKey::Integer).find(|o| shard(o) != shard(&k)).unwrap();
+        t.touch(&k).unwrap();
+        let pin = t.pin_existing(t.encode_key(&k).as_slice()).unwrap().unwrap();
+        let o = other.clone();
+        AFTER_UNLINK.set(Some(Box::new(move || {
+            drop(pin);
+            t.touch(&o).unwrap();
+        })));
+        assert!(t.delete_entry(&k).unwrap());
+        assert!(t.get_entry(&k).unwrap().is_none());
+        assert!(t.get_entry(&other).unwrap().is_some());
+        check_structure(t);
+    }
+
+    /// Deleting an entry another thread has just let go of: the slot may be reused before the
+    /// delete is over, and the nodes it removes must still be the deleted entry's.
+    #[test]
+    fn a_delete_racing_with_the_last_user_leaves_the_trees_whole() {
+        // Two slots for five keys: a freed slot is taken again at once, by another shard's key.
+        let t = int_table(2, Duration::ZERO);
+        std::thread::scope(|s| {
+            for tid in 0..8u64 {
+                let t = &t;
+                s.spawn(move || {
+                    for i in 0..100_000u64 {
+                        let k = StickKey::Integer((i * 7 + tid) % 5);
+                        if tid % 2 == 0 {
+                            let _ = t.touch(&k);
+                        } else {
+                            let _ = t.delete_entry(&k);
+                        }
+                    }
+                });
+            }
+        });
+        check_structure(&t);
+    }
+
+    /// An entry that starts being tracked while a full table looks for room stays: it would
+    /// lose its `conn_cur`, which is how a connection limit is bypassed.
+    #[test]
+    fn an_entry_tracked_during_an_eviction_is_kept() {
+        let t = int_table(8, Duration::ZERO);
+        let lost = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for tid in 0..4u64 {
+                let (t, lost) = (&t, &lost);
+                s.spawn(move || {
+                    let k = StickKey::Integer(tid);
+                    for _ in 0..60_000 {
+                        if t.track_entry(&k, false).is_ok() {
+                            if t.get_entry(&k).unwrap().is_none_or(|e| e.trackers == 0) {
+                                lost.fetch_add(1, Ordering::Relaxed);
+                            }
+                            t.untrack_entry(&k).unwrap();
+                        }
+                    }
+                });
+                s.spawn(move || {
+                    for i in 0..60_000 {
+                        let _ = t.touch(&StickKey::Integer(100 + tid * 1_000_000 + i));
+                    }
+                });
+            }
+        });
+        assert_eq!(lost.load(Ordering::Relaxed), 0, "tracked entries evicted");
+        check_structure(&t);
+    }
+
+    /// A purge leaves alone the entries that are not due, touched since their last one or not:
+    /// it runs four times a second under each shard's lock.
+    #[test]
+    fn a_purge_does_not_requeue_what_is_not_due() {
+        let t = int_table(64, Duration::from_secs(60));
+        let k = StickKey::Integer(1);
+        t.touch(&k).unwrap();
+        let node = || {
+            let g = t.shards[shard_for(t.encode_key(&k).as_slice())].lock.read().unwrap();
+            let n = g.exps.first().unwrap();
+            g.exps.key_of(n)
+        };
+        let before = node();
+        std::thread::sleep(Duration::from_millis(5));
+        t.touch(&k).unwrap();
+        assert_eq!(t.purge_expired().unwrap(), 0);
+        assert_eq!(node(), before, "requeued 60 s early");
+    }
+
+    /// The workers' timers purge a table once per period, not once each.
+    #[test]
+    fn one_worker_purges_per_period() {
+        let t = int_table(64, Duration::from_millis(1));
+        let period = Duration::from_millis(50);
+        std::thread::sleep(period);
+        t.touch(&StickKey::Integer(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        assert_eq!(t.purge_due(period).unwrap(), 1);
+        t.touch(&StickKey::Integer(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        assert_eq!(t.purge_due(Duration::from_secs(60)).unwrap(), 0, "another worker has just done it");
+        std::thread::sleep(period);
+        assert_eq!(t.purge_due(period).unwrap(), 1);
+    }
+
+    /// The expiry order holds when the 32-bit millisecond clock of the table wraps (49.7 days).
+    #[test]
+    fn expiry_survives_the_wrap_of_the_clock() {
+        let mut t = int_table(64, Duration::from_millis(80));
+        t.epoch = Instant::now().checked_sub(Duration::from_millis((1 << 32) - 40)).unwrap();
+        let old: Vec<u64> = (0..64).collect();
+        let shard = |k: u64| shard_for(t.encode_key(&StickKey::Integer(k)).as_slice());
+        let (a, b) = old.iter().flat_map(|&a| old.iter().map(move |&b| (a, b))).find(|&(a, b)| a < b && shard(a) == shard(b)).unwrap();
+        t.touch(&StickKey::Integer(a)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        t.touch(&StickKey::Integer(b)).unwrap();
+        assert_eq!(t.purge_expired().unwrap(), 1, "the entry from before the wrap is due");
+        assert!(t.get_entry(&StickKey::Integer(b)).unwrap().is_some());
+        check_structure(&t);
+    }
+
+    /// The size is the configured one, and a table nothing uses holds no slots.
+    #[test]
+    fn a_large_table_keeps_its_size_and_an_idle_one_no_slots() {
+        let t = int_table(100_000_000, Duration::ZERO);
+        assert_eq!(t.slab.cap, 100_000_000);
+        assert!(t.slab.chunks.iter().all(|c| c.get().is_none()), "slots before the first entry");
+    }
+
     #[test]
     fn test_stick_table_lru_eviction() {
         let config = StickTableConfig {
