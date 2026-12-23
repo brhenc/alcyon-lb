@@ -105,7 +105,8 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("send-proxy", Accepts),
     ("send-proxy-v2", Accepts),
     ("set-proxy-v2-tlv-fmt(0xE1) foo", Accepts),
-    ("shard 1", Accepts),
+    // `shard` splits the keys of a `peers` section over its peers; elsewhere it does nothing.
+    ("shard 1", Refuses),
     ("slowstart 10s", Accepts),
     // `source` is implemented (T281): it binds the server connections to a local address.
     ("source 127.0.0.1", Accepts),
