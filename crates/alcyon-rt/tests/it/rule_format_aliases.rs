@@ -69,6 +69,21 @@ fn a_stats_deny_template_renders_the_stream_addresses() {
     assert!(r.ends_with("\r\n\r\nci=192.0.2.7 cp=40123 fi=198.51.100.9 fp=8443 si= sp= f=st b=st end"), "{r}");
 }
 
+/// The request line as it came, also after a rule rewrote the path (`HAProxy` 3.6-dev1,
+/// 2026-12-23). It was `<BADREQ>`.
+#[test]
+fn a_stats_deny_template_renders_the_request_line() {
+    for rule in ["", "  http-request set-path /new\n"] {
+        let r = exchange(
+            &format!(
+                "{DEFAULTS}listen st\n  bind ADDR accept-proxy\n{rule}  stats uri /\n  http-error status 403 content-type text/plain lf-string \"r=%r hm=%HM hu=%HU hv=%HV end\"\n  stats http-request deny\n"
+            ),
+            "GET /p?q=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(r.ends_with("\r\n\r\nr=GET /p?q=1 HTTP/1.1 hm=GET hu=/p?q=1 hv=HTTP/1.1 end"), "{rule}{r}");
+    }
+}
+
 #[test]
 fn a_return_body_and_a_request_header_render_the_aliases() {
     let r = exchange(

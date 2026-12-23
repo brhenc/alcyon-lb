@@ -19606,7 +19606,8 @@ impl EngineDispatcher<'_> {
                         let view = ProxiesView(proxies);
                         let live = sess.live();
                         let ctx = Self::stats_ctx(&live, &view, serving);
-                        let data = crate::logfmt::LogData { server: Some("<STATS>"), ..crate::logfmt::LogData::of_context(&ctx.as_ctx()) };
+                        let line = reply.is_some_and(crate::rule_compiled::Reply::uses_request_line).then(|| request_line_of(&ctx.as_ctx()));
+                        let data = crate::logfmt::LogData { server: Some("<STATS>"), request_line: line.as_deref(), ..crate::logfmt::LogData::of_context(&ctx.as_ctx()) };
                         build_templated_error_response(status, content_type, reply, Some(&data), &ctx.as_ctx(), registry)
                     }
                 }
@@ -27935,6 +27936,17 @@ mod stats_req_headers_tests {
         assert!(EngineDispatcher::stats_req_headers(&s).is_empty());
         s.req_headers = Some(vec![("Origin".to_string(), "http://evil".to_string())]);
         assert_eq!(EngineDispatcher::stats_req_headers(&s), [("Origin", "http://evil")]);
+    }
+
+    /// The two views of a stream that a fetch may be given agree.
+    #[test]
+    fn both_live_views_have_the_request_line_as_it_came() {
+        use alcyon_sample::LiveReq;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mut s = TcpSession::new(OwnedFd::from(a), Default::default(), 0, Tick::ETERNITY);
+        assert_eq!((LiveReq::request_line(&s), LiveReq::request_line(&s.live())), (None, None));
+        s.strm.log.request_line.set("GET / HTTP/1.1");
+        assert_eq!((LiveReq::request_line(&s), LiveReq::request_line(&s.live())), (Some("GET / HTTP/1.1"), Some("GET / HTTP/1.1")));
     }
 }
 
