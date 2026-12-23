@@ -120,3 +120,17 @@ fn the_process_that_takes_over_is_called_once_this_one_listens_no_more() {
         s.accepting.store(0, Ordering::Release);
     });
 }
+
+/// The section asked the peer for a lesson, and another lane of the group was lost before the
+/// group heard of it: nobody would teach, so the next peer may be asked.
+#[test]
+fn a_group_that_ended_meanwhile_is_not_waited_for() {
+    let s = section(0);
+    let (peer, _b) = session(&s, Vec::new());
+    let now = Instant::now();
+    assert!(s.resync().ask(0, now));
+    peer.taught_by(peer.epoch);
+    assert!(!s.resync().ask(0, now), "it teaches");
+    peer.taught_by(peer.epoch.wrapping_add(1));
+    assert!(s.resync().ask(0, now), "it left, and may be asked when it is back");
+}
