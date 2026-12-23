@@ -1,0 +1,10 @@
+# The build context of packaging/container/Dockerfile: only what cargo needs.
+*
+!Cargo.toml
+!Cargo.lock
+!.cargo/config.toml
+!tools/cc-mold
+!crates/
+!vendor/
+!packaging/container/alcyon.cfg
+**/target

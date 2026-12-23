@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alcyon
+  namespace: alcyon-test
+data:
+  alcyon.cfg: |
+    global
+        log stdout format raw local0
+        nbthread 2
+        maxconn 2000
+        # Below terminationGracePeriodSeconds.
+        hard-stop-after 20s
+
+    defaults
+        mode http
+        log global
+        option httplog
+        option redispatch
+        retries 3
+        timeout connect 1s
+        timeout client 30s
+        timeout server 30s
+
+    # The cluster's DNS. A headless service answers with one A record per ready pod, so
+    # the answer is asked for every second and kept no longer.
+    resolvers k8s
+        parse-resolv-conf
+        accepted_payload_size 8192
+        resolve_retries 3
+        timeout resolve 1s
+        timeout retry 500ms
+        hold valid 1s
+        hold obsolete 0s
+        hold nx 1s
+
+    frontend web
+        bind :8080
+        # Which Alcyon pod answered.
+        http-response set-header x-alcyon %[hostname]
+        default_backend echo
+
+    frontend health
+        bind :8081
+        no log
+        monitor-uri /healthz
+
+    backend echo
+        balance roundrobin
+        # Ten slots: the most backend pods this backend takes.
+        server-template echo- 10 echo.alcyon-test.svc.cluster.local:8080 resolvers k8s resolve-prefer ipv4 init-addr none check inter 500ms fall 2 rise 1
