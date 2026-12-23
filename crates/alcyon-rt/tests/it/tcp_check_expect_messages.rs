@@ -97,7 +97,8 @@ fn run(rules: &str, srv: SocketAddr) -> Outcome {
         }
         if let Some((st, lc)) = stat_columns(&sock) {
             last = (st, lc);
-            if !last.0.starts_with('*') {
+            // The check may have settled after the log was read: read on for its line.
+            if !last.0.starts_with('*') && !log.is_empty() {
                 return Outcome { check_status: last.0, last_chk: last.1, log };
             }
         }
