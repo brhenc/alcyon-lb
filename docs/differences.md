@@ -1241,6 +1241,18 @@ present, it loads the certificate without it and warns:
 there (`.sctl`) or a warning (`.ocsp`); Alcyon does not read it at all. To silence the warning,
 remove the file or list only what is used (`ssl-load-extra-files key`).
 
+## Stricter than HAProxy on TLS keys and tokens (kept for now, to be revisited)
+
+Four places refuse what HAProxy accepts. The user kept them on 2026-12-23 and may change them later;
+the details are in the sections named.
+
+| What | HAProxy | Alcyon | Section |
+|---|---|---|---|
+| `ssl_fc_session_key`, `ssl_fc_client_random` | answered always | refused at load without `tune.ssl.keylog on` (the most doubtful of the four) | `tune.ssl.keylog` |
+| the cost of an encrypted private key | no limit on PBKDF2 iterations, scrypt within 32 MiB | at most 10,000,000 iterations, scrypt `N * r * p` at most 2^24 within 32 MiB | Passphrase-protected private keys |
+| `set ssl crypto-provider` (Alcyon only) with an encrypted key on disk | no such command | refused, the provider is unchanged | Passphrase-protected private keys |
+| JWE decryption with RSA or P-521 | supported | refused, or no sample for a key known only at run time | JWE decryption |
+
 ## `do-ocsp-request`: the responder is not asked (C0385)
 
 HAProxy asks the OCSP responder named in the client's certificate and sets the `status-var` to
