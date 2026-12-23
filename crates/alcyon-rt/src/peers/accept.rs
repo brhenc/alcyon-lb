@@ -4,12 +4,13 @@
 
 //! The connections to a section, until they said who they are.
 
-use super::{lock, stopping, Incoming, Section, STOP_POLL};
+use super::{lock, stopping, Incoming, Section};
 use alcyon_peers::handshake::{caller_line, line, version_line, write_status, Status};
 use alcyon_peers::wire::Writer;
 use rustix::event::{poll, PollFd, PollFlags};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// How many may be on their way in. More than that is not peers: the oldest makes room.
@@ -31,16 +32,20 @@ fn hello(got: &[u8], section: &Section) -> Result<Option<(u32, usize, usize)>, S
     let Some((first, a)) = line(got) else { return Ok(None) };
     let minor = version_line(first)?;
     let Some((called, b)) = line(&got[a..]) else { return Ok(None) };
-    if called != section.local.as_bytes() {
+    if called != section.local.name.as_bytes() {
         return Err(Status::Host);
     }
     let Some((caller, c)) = line(&got[a + b..]) else { return Ok(None) };
     let caller = caller_line(caller)?;
-    if caller == section.local.as_bytes() {
-        // The process that takes over from this one: not taught yet.
-        return Err(Status::TryAgain);
-    }
-    let at = section.remotes.iter().position(|r| r.name.as_bytes() == caller).ok_or(Status::Peer)?;
+    let at = if caller == section.local.name.as_bytes() {
+        // The process this one takes over from. One at a time.
+        if lock(&section.local.shown).info.connected {
+            return Err(Status::TryAgain);
+        }
+        section.remotes.len()
+    } else {
+        section.remotes.iter().position(|r| r.name.as_bytes() == caller).ok_or(Status::Peer)?
+    };
     Ok(Some((minor, at, a + b + c)))
 }
 
@@ -58,10 +63,10 @@ fn step(p: &mut Pending, section: &Section) -> bool {
     match hello(&p.got, section) {
         Ok(Some((minor, at, used))) => {
             if let Ok(sock) = p.sock.try_clone() {
-                let remote = &section.remotes[at];
+                let peer = section.peer(at);
                 // One that was not taken yet is closed: the last one counts.
-                *lock(&remote.inbox) = Some(Incoming { sock, minor, rest: p.got.split_off(used) });
-                remote.wake();
+                *lock(&peer.inbox) = Some(Incoming { sock, minor, rest: p.got.split_off(used) });
+                peer.wake();
             }
             false
         }
@@ -78,14 +83,23 @@ fn step(p: &mut Pending, section: &Section) -> bool {
     }
 }
 
-pub(super) fn run(section: &Section, listener: &TcpListener) {
+pub(super) fn run(section: &Section, listener: TcpListener) {
+    serve(section, &listener);
+    // What comes from here on is for the next process.
+    drop(listener);
+    section.accepting.fetch_sub(1, Ordering::Release);
+    section.local.wake();
+}
+
+fn serve(section: &Section, listener: &TcpListener) {
     let _ = listener.set_nonblocking(true);
     let mut pending: Vec<Pending> = Vec::new();
     while !stopping() {
         let mut fds: Vec<PollFd<'_>> = pending.iter().map(|p| PollFd::new(&p.sock, PollFlags::IN)).collect();
+        fds.push(PollFd::new(&section.stop, PollFlags::IN));
         fds.push(PollFd::new(listener, PollFlags::IN));
-        // Interrupted, none is ready.
-        let _ = poll(&mut fds, i32::try_from(STOP_POLL.as_millis()).unwrap_or(200));
+        // Only those on their way in have a time to end at. Interrupted, none is ready.
+        let _ = poll(&mut fds, if pending.is_empty() { -1 } else { 200 });
         let ready: Vec<bool> = fds.iter().map(|f| !f.revents().is_empty()).collect();
         let now = Instant::now();
         let mut at = 0;

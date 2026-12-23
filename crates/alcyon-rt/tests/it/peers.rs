@@ -47,7 +47,11 @@ impl Node {
 
     fn start(&mut self, args: &[&str]) {
         let mut command = common::alcyon_command(&self.binary);
-        command.arg("-db").arg("-f").arg(self.dir.path().join("cfg")).args(args);
+        // It turns the master off.
+        if !args.contains(&"-S") {
+            command.arg("-db");
+        }
+        command.arg("-f").arg(self.dir.path().join("cfg")).args(args);
         self.process = Some(command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(common::Alcyon).expect("spawn"));
         assert!(common::wait_listening(self.http), "not started");
         // HAProxy listens here after its frontends; until then the file of the process before
@@ -216,7 +220,15 @@ impl Played {
 
     /// Waits for the process to connect and to say hello.
     fn accept(listener: &TcpListener) -> (Self, String) {
-        let mut p = Self::new(listener.accept().expect("accept").0);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let mut came = None;
+        until(|| {
+            came = listener.accept().ok();
+            came.is_some()
+        });
+        let sock = came.expect("nobody connected").0;
+        sock.set_nonblocking(false).expect("blocking");
+        let mut p = Self::new(sock);
         let hello = [p.line(), p.line(), p.line()].join("|");
         (p, hello)
     }
@@ -285,7 +297,7 @@ fn a_hello_is_answered_as_haproxy_does() {
         ("HAProxyS 3.0\n", "502"),
         ("HAProxyS 2.1\nc\n", "503"),
         ("HAProxyS 2.1\na\nc 1 1\n", "504"),
-        ("HAProxyS 2.1\na\na 1 1\n", "300"),
+        ("HAProxyS 2.1\na\na 1 1\n", "200"),
         ("HAProxyS 2.1\na\nb 1 1\n", "200"),
     ] {
         assert_eq!(Played::connect(at, hello).line(), status, "{hello:?}");
@@ -346,7 +358,7 @@ fn a_peer_that_is_not_there_or_refuses_is_tried_again() {
     p.sock.write_all(b"502\n").expect("status");
     assert!(p.is_closed());
     a.shows(&["last_status=VERS"]);
-    let (mut p, hello) = Played::accept(&b);
+    let (p, hello) = Played::accept(&b);
     assert!(hello.starts_with("HAProxyS 2.0|"), "{hello}");
     drop(b);
     // Closed without an answer, then nobody listens.
@@ -579,4 +591,163 @@ fn the_address_of_a_section_withstands_strangers() {
     std::thread::sleep(Duration::from_millis(100));
     limit(1000).expect("limit");
     assert_eq!(p.line(), "200");
+}
+
+impl Node {
+    /// The process that takes over from this one, which is told to stop.
+    fn reload(&mut self, binary: &Path) -> common::Alcyon {
+        let old = self.process.take().expect("started");
+        self.binary = binary.to_owned();
+        self.start(&["-sf", &old.0.id().to_string()]);
+        old
+    }
+
+    fn signal(&self, signal: rustix::process::Signal) {
+        let pid = self.process.as_ref().expect("started").0.id();
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).expect("pid")).expect("pid");
+        rustix::process::kill_process(pid, signal).expect("signal");
+    }
+
+    fn has_exited(&mut self) -> bool {
+        self.process.as_mut().is_none_or(|p| p.0.try_wait().expect("wait").is_some())
+    }
+}
+
+/// Nobody but the process before knows what it counted.
+fn over_a_reload(old: &Path, new: &Path) {
+    let gone = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
+    let mut a = Node::started(old, "a", &gone);
+    for i in 0..500 {
+        a.count(&format!("k{i}"));
+    }
+    a.count("k7");
+    // `HAProxy` hands over only what it takes for complete: once it has waited for the others.
+    if old != alcyon() {
+        std::thread::sleep(Duration::from_secs(11));
+    }
+    let mut before = a.reload(new);
+    a.has("k7", 2);
+    a.has("k499", 1);
+    assert!(until(|| before.0.try_wait().expect("wait").is_some()), "the process before is still there");
+    assert_eq!(a.cli("show table t").matches("key=").count(), 500);
+    a.count("k7");
+    a.has("k7", 3);
+}
+
+#[test]
+fn a_reload_keeps_the_tables() {
+    over_a_reload(&alcyon(), &alcyon());
+}
+
+#[test]
+fn haproxy_takes_the_tables_over() {
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        over_a_reload(&alcyon(), &haproxy);
+    }
+}
+
+#[test]
+fn the_tables_are_taken_over_from_haproxy() {
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        over_a_reload(&haproxy, &alcyon());
+    }
+}
+
+/// `a` alone in its section, and a listener of the test where it listens.
+fn beside_the_test() -> (Node, SocketAddr, TcpListener) {
+    use rustix::net::{sockopt, AddressFamily, SocketType};
+    let at = common::reserve_addr();
+    let a = Node::started(&alcyon(), "a", &[("a", at)]);
+    a.count("k");
+    let sock = rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("socket");
+    sockopt::set_socket_reuseaddr(&sock, true).expect("reuseaddr");
+    sockopt::set_socket_reuseport(&sock, true).expect("reuseport");
+    rustix::net::bind(&sock, &at).expect("bind");
+    rustix::net::listen(&sock, 16).expect("listen");
+    (a, at, sock.into())
+}
+
+#[test]
+fn a_process_that_stops_teaches_until_it_is_confirmed() {
+    let (mut a, _, next) = beside_the_test();
+    a.signal(rustix::process::Signal::Usr1);
+    let (mut p, hello) = Played::accept(&next);
+    assert!(hello.starts_with("HAProxyS 2.1|a|a "), "{hello}");
+    // Not now; no answer; then an end in the middle of the lesson.
+    p.sock.write_all(b"300\n").expect("status");
+    drop(p);
+    drop(Played::accept(&next));
+    let (mut p, _) = Played::accept(&next);
+    p.sock.write_all(b"200\n").expect("status");
+    while !matches!(p.message().expect("open")[..2], [10, 128 | 133]) {}
+    drop(p);
+    let (mut p, _) = Played::accept(&next);
+    p.sock.write_all(b"200\n").expect("status");
+    // All of it again, unasked.
+    while !matches!(p.message().expect("open")[..2], [10, 128 | 133]) {}
+    p.wait_for(&RESYNC_FINISHED);
+    assert!(!a.has_exited(), "it did not wait for the answer");
+    p.sock.write_all(&RESYNC_CONFIRM).expect("confirm");
+    let since = Instant::now();
+    assert!(p.is_closed());
+    assert!(until(|| a.has_exited()));
+    assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
+}
+
+#[test]
+fn a_process_nobody_takes_over_from_stops_at_once() {
+    for answer in [None, Some("503\n")] {
+        let (mut a, _, next) = beside_the_test();
+        let next = answer.map(|_| next);
+        a.signal(rustix::process::Signal::Usr1);
+        if let (Some(answer), Some(next)) = (answer, &next) {
+            Played::accept(next).0.sock.write_all(answer.as_bytes()).expect("status");
+        }
+        let since = Instant::now();
+        assert!(until(|| a.has_exited()));
+        assert!(since.elapsed() < Duration::from_secs(3), "{:?}", since.elapsed());
+    }
+}
+
+#[test]
+fn what_the_process_before_knows_in_part_is_asked_of_the_others_too() {
+    let (at, addr) = (common::reserve_addr(), common::reserve_addr());
+    let b = TcpListener::bind(addr).expect("bind");
+    let mut a = Node::new(&alcyon(), "a", &[("a", at), ("b", addr)]);
+    let mut gone = std::process::Command::new("true").spawn().expect("true");
+    gone.wait().expect("true");
+    a.start(&["-sf", &gone.id().to_string()]);
+    let mut old = Played::connect(at, "HAProxyS 2.1\na\na 1 1\n");
+    assert_eq!(old.line(), "200");
+    a.shows(&["id=a(local,active)", "learn_state=PROCESSING", "resync=FROMLOCAL"]);
+    // One at a time.
+    assert_eq!(Played::connect(at, "HAProxyS 2.1\na\na 2 1\n").line(), "300");
+    // It goes and comes back: it is still the one to learn from.
+    drop(old);
+    a.shows(&["id=a(local,inactive)", "resync=FROMLOCAL"]);
+    let mut old = Played::connect(at, "HAProxyS 2.1\na\na 1 1\n");
+    assert_eq!(old.line(), "200");
+    a.shows(&["learn_state=PROCESSING"]);
+    old.sock.write_all(&[0, 2]).expect("partial");
+    old.wait_for(&RESYNC_CONFIRM);
+    let (mut p, _) = Played::accept(&b);
+    p.sock.write_all(b"200\n").expect("status");
+    p.wait_for(&RESYNC_REQUEST);
+}
+
+#[test]
+fn a_reload_through_the_master_keeps_the_tables() {
+    let mut a = Node::new(&alcyon(), "a", &[("a", common::reserve_addr())]);
+    let master = a.dir.path().join("master").display().to_string();
+    a.start(&["-W", "-S", &master]);
+    let pid = |a: &Node| a.cli("show info").lines().find_map(|l| l.strip_prefix("Pid: ").map(str::to_owned));
+    let first = pid(&a);
+    a.count("k");
+    a.count("k");
+    a.signal(rustix::process::Signal::Usr2);
+    assert!(until(|| UnixStream::connect(a.dir.path().join("user")).is_ok() && pid(&a) != first), "no new worker");
+    a.has("k", 2);
+    let old = PathBuf::from(format!("/proc/{}/fd", first.expect("pid")));
+    assert!(until(|| std::fs::read_dir(&old).is_err()), "the worker before is still there");
+    common::stop(&mut a.process.take().expect("started").0);
 }

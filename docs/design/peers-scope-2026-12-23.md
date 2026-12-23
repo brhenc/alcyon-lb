@@ -364,7 +364,14 @@ Later the same night: the full benchmark (6.2) and `resync-race.py` (6.3). Nothi
   table lacks, or the end of a connection without `conn_cur`, neither keeps it longer nor sends it.
 - **The key of a string table without `len` has 31 characters**, as in HAProxy; with another size HAProxy ignores the
   table.
-- **The local peer** gets status 300 until P5: a reloaded process learns from the remote peers, not from the old process.
+- **Reload (P5).** The local peer is one more `Peer` of the section, after the remote ones. In a process that stops, its
+  thread connects to the section's own address and teaches without being asked, until the lesson is confirmed. It tries
+  again every 500 ms for 5 s after a session that ran, and gives up at once when nobody listens. The workers leave
+  when their connections are done and every section has handed over (`peers::handed_over`, asked for in `engine.rs`);
+  `hard-stop-after` still ends all of it. A process with a connected new one leaves within 0.1 s of the confirmation.
+- **A lesson that ends with "partial"** from the old process sends the new one to the other peers. A lesson that breaks
+  off leaves it waiting for the old one, 5 s more.
+- **No thread polls for the stop any more**: an eventfd per section wakes the one that accepts, a wake-up the others.
 
 User instructions per request (`tools/measure/insreq.sh`, one thread, 50 connections):
 
