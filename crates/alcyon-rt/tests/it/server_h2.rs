@@ -126,7 +126,7 @@ fn proxy_bind(backend: &str, bind_opts: &str) -> Proxy {
         dir.path().display()
     );
     let path = dir.path().join("alcyon.cfg");
-    std::fs::write(&path, cfg).expect("cfg");
+    std::fs::write(&path, &cfg).expect("cfg");
     let mut child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
     let out = child.stdout.take().expect("stdout");
     let (tx, logs) = mpsc::channel();
@@ -136,7 +136,9 @@ fn proxy_bind(backend: &str, bind_opts: &str) -> Proxy {
         }
     });
     let alcyon = Alcyon(child);
-    assert!(common::wait_listening(fe), "alcyon never listened");
+    // Without a connection of its own: a probe would still count in the `%ac/%fc` of the
+    // first request's log line when the worker is slow to close it.
+    assert!(common::wait_config(&cfg), "alcyon never listened");
     Proxy { _alcyon: alcyon, fe, logs, dir }
 }
 

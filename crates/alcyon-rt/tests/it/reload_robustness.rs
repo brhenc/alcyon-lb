@@ -211,6 +211,7 @@ fn a_log_forward_section_does_not_stop_a_reload() {
     std::fs::write(&cfg, http(port, "v1", &lf(&rx1))).unwrap();
     let mut alcyon = Alcyon::spawn(&dir, &["-W", "-S", sock.to_str().unwrap(), "-f", cfg.to_str().unwrap()], &[]);
     wait_for_socket(&sock);
+    assert!(common::wait_config(&std::fs::read_to_string(&cfg).unwrap()), "the proxy never listened on all of its sockets");
     assert!(common::wait_listening(SocketAddr::from(([127, 0, 0, 1], port))));
     alcyon.note_children();
     let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -242,7 +243,12 @@ fn a_log_forward_section_does_not_stop_a_reload() {
     }
     let mut t = TcpStream::connect(("127.0.0.1", tcp)).expect("log-forward tcp bind after reload");
     t.write_all(b"<134>Oct 10 12:00:00 h app: over-tcp\n").unwrap();
-    let got2 = drain(&rx2, Duration::from_secs(1));
+    let all = |got: &str| got.contains("over-tcp\n") && (0..20).all(|i| got.contains(&format!("udp-{i}\n")));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got2 = String::new();
+    while !all(&got2) && Instant::now() < deadline {
+        got2.push_str(&drain(&rx2, Duration::from_millis(100)));
+    }
     let got1 = drain(&rx1, Duration::from_millis(200));
     for i in 0..20 {
         assert!(got2.contains(&format!("udp-{i}\n")), "udp-{i} reached the new target: {got2:?}");
@@ -293,6 +299,7 @@ fn a_reload_while_the_master_is_stopping_is_answered() {
     std::fs::write(&cfg, http(port, "v1", "")).unwrap();
     let mut alcyon = Alcyon::spawn(&dir, &["-W", "-S", sock.to_str().unwrap(), "-f", cfg.to_str().unwrap()], &[]);
     wait_for_socket(&sock);
+    assert!(common::wait_config(&std::fs::read_to_string(&cfg).unwrap()), "the proxy never listened on all of its sockets");
     assert!(common::wait_listening(SocketAddr::from(([127, 0, 0, 1], port))));
     alcyon.note_children();
     let held = hold_old_worker(port);
@@ -329,6 +336,7 @@ fn a_worker_that_never_becomes_ready_does_not_block_reloads() {
     // The second reload below is sent 300 ms after the first; on a loaded host this thread can
     // be stalled for longer than a short give-up time, and the first reload would be over.
     wait_for_socket(&sock);
+    assert!(common::wait_config(&std::fs::read_to_string(&cfg).unwrap()), "the proxy never listened on all of its sockets");
     assert!(common::wait_listening(SocketAddr::from(([127, 0, 0, 1], port))));
     std::fs::write(&cfg, http(port, "v2", &format!("  errorfile 503 {}\n", fifo.display()))).unwrap();
     let s2 = sock.clone();

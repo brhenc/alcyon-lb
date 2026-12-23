@@ -277,7 +277,8 @@ fn start(srv: SocketAddr) -> Proc {
             let _ = tx.send(line);
         }
     });
-    assert!(common::wait_listening(sentinel), "never listened");
+    // Without a connection of its own: a probe not closed yet counts in `%ac` of the first line.
+    assert!(common::wait_bound(&[fe, sentinel], &[&stats]), "never listened");
     Proc { child, logs, fe, sentinel, stats, _dir: dir }
 }
 

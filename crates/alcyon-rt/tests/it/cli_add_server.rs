@@ -136,7 +136,7 @@ fn start(tag: &str, ports: &[(&str, &str)]) -> (Proc, String) {
         cfg = cfg.replace(&format!("{{{k}}}"), v);
     }
     let path = dir.join("c.cfg");
-    std::fs::write(&path, cfg).unwrap();
+    std::fs::write(&path, &cfg).unwrap();
     let child = Command::new(binary())
         .arg("-f")
         .arg(&path)
@@ -149,6 +149,8 @@ fn start(tag: &str, ports: &[(&str, &str)]) -> (Proc, String) {
         assert!(Instant::now() < deadline, "no stats socket at {sock}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The frontends listen after it.
+    assert!(common::wait_config(&cfg), "never listened:\n{cfg}");
     (Proc(child, dir), sock)
 }
 
@@ -526,7 +528,7 @@ fn start_cfg(tag: &str, cfg: String) -> (Proc, String) {
     let sock = dir.join("cli.sock").display().to_string();
     let cfg = cfg.replace("{sock}", &sock);
     let path = dir.join("c.cfg");
-    std::fs::write(&path, cfg).unwrap();
+    std::fs::write(&path, &cfg).unwrap();
     let child = Command::new(binary())
         .arg("-f")
         .arg(&path)
@@ -539,6 +541,8 @@ fn start_cfg(tag: &str, cfg: String) -> (Proc, String) {
         assert!(Instant::now() < deadline, "no stats socket at {sock}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The frontends listen after it.
+    assert!(common::wait_config(&cfg), "never listened:\n{cfg}");
     (Proc(child, dir), sock)
 }
 
@@ -841,6 +845,18 @@ fn drain_udp(sink: &std::net::UdpSocket, wait: Duration) -> Vec<String> {
     lines
 }
 
+/// What arrives until `want` lines contain `what`, and in the 250 ms after them (a line too
+/// many shows up there).
+fn drain_udp_until(sink: &std::net::UdpSocket, what: &str, want: usize) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut lines = Vec::new();
+    while lines.iter().filter(|l: &&String| l.contains(what)).count() < want && Instant::now() < deadline {
+        lines.extend(drain_udp(sink, Duration::from_millis(20)));
+    }
+    lines.extend(drain_udp(sink, Duration::from_millis(250)));
+    lines
+}
+
 fn info_tasks(sock: &str) -> i64 {
     let out = cli(sock, "show info");
     out.lines()
@@ -1109,7 +1125,6 @@ fn add_server_s5d_track_validation_and_newest_first_order() {
     assert_eq!(cli(&sock, "disable server be1/srv"), "\n");
     assert_eq!(cli(&sock, "del server be1/s1"), "Server deleted.\n\n");
     assert_eq!(cli(&sock, "enable server be1/srv"), "\n");
-    let l1 = drain_udp(&s1, Duration::from_millis(250));
     let expect1 = [
         "Server be1/s1 is UP/READY (leaving forced maintenance).",
         "Server be1/s2 is UP/READY (leaving forced maintenance).",
@@ -1122,6 +1137,7 @@ fn add_server_s5d_track_validation_and_newest_first_order() {
         "Server be1/s3 is UP/READY (leaving maintenance).",
         "Server be1/s2 is UP/READY (leaving maintenance).",
     ];
+    let l1 = drain_udp_until(&s1, "Server be1/", expect1.len());
     let filtered1: Vec<&str> = l1
         .iter()
         .filter(|l| l.contains("Server be1/"))
@@ -1140,7 +1156,6 @@ fn add_server_s5d_track_validation_and_newest_first_order() {
     assert_eq!(cli(&sock, "disable server be2/srv"), "\n");
     assert_eq!(cli(&sock, "del server be2/s2"), "Server deleted.\n\n");
     assert_eq!(cli(&sock, "enable server be2/srv"), "\n");
-    let l2 = drain_udp(&s2, Duration::from_millis(250));
     let expect2 = [
         "Server be2/s1 is UP/READY (leaving forced maintenance).",
         "Server be2/s2 is UP/READY (leaving forced maintenance).",
@@ -1153,6 +1168,7 @@ fn add_server_s5d_track_validation_and_newest_first_order() {
         "Server be2/s3 is UP/READY (leaving maintenance).",
         "Server be2/s1 is UP/READY (leaving maintenance).",
     ];
+    let l2 = drain_udp_until(&s2, "Server be2/", expect2.len());
     let filtered2: Vec<&str> = l2
         .iter()
         .filter(|l| l.contains("Server be2/"))
@@ -1173,7 +1189,6 @@ fn add_server_s5d_track_validation_and_newest_first_order() {
     assert_eq!(cli(&sock, "disable server be3/s2; del server be3/s2"), "\nServer deleted.\n\n");
     assert_eq!(cli(&sock, "disable server be3/srv"), "\n");
     assert_eq!(cli(&sock, "enable server be3/srv"), "\n");
-    let l3 = drain_udp(&s3, Duration::from_millis(250));
     let expect3 = [
         "Server be3/s1 is UP/READY",
         "Server be3/s2 is UP/READY",
@@ -1184,6 +1199,7 @@ fn add_server_s5d_track_validation_and_newest_first_order() {
         "Server be3/srv is going DOWN for maintenance.",
         "Server be3/srv is UP/READY",
     ];
+    let l3 = drain_udp_until(&s3, "Server be3/", expect3.len());
     let filtered3: Vec<&str> = l3
         .iter()
         .filter(|l| l.contains("Server be3/"))
