@@ -2063,6 +2063,19 @@ fn tcp_request_content_do_resolve_waits_inside_the_inspect_delay() {
     assert!(took >= Duration::from_millis(350) && took < Duration::from_millis(1500), "{took:?}");
 }
 
+/// The rules before a `do-resolve` that waits are not run again when the answer is there. They
+/// count by path: the connection `start` tries has none.
+#[test]
+fn tcp_request_content_do_resolve_does_not_repeat_the_rules_before() {
+    let dns = FakeDns::start();
+    let rules = "  stick-table type string len 8 size 10 store gpc0\n  tcp-request inspect-delay 2s\n  \
+        tcp-request content track-sc0 path\n  tcp-request content sc-inc-gpc0(0)\n  \
+        tcp-request content do-resolve(sess.ip,r,ipv4) str(a1.test)\n  \
+        http-request return status 200 content-type text/plain lf-string \"%[var(sess.ip)] %[sc_get_gpc0(0)]\"\n";
+    let alcyon = start(dns.addr, "", rules, "");
+    assert_eq!(dr_get(&alcyon, "/").0, "10.0.0.1 1");
+}
+
 /// The cross-worker path: with two workers every request is answered, whichever worker took
 /// it (one asks worker 0, which owns the section).
 #[test]

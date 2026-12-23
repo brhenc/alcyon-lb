@@ -217,6 +217,22 @@ Stick-table synchronisation between nodes, moved forward from M4 by the user.
 - Practical topology: two Alcyon nodes plus one HAProxy node behind a client that alternates
   between them; stickiness and `sc_*` counters agree on all three.
 
+State of the exit criteria (2026-12-23; the tests are in `crates/alcyon-rt/tests/it/peers.rs` unless
+another file is named):
+
+| Criterion | State |
+|---|---|
+| Wire-compatible, both ways | Met: `a_table_is_the_same_as_haproxys_that_started_first`, `..._last`, `a_peer_gets_the_keys_of_its_shard_to_and_from_haproxy`, and HAProxy's four `reg-tests/peers/*.vtc` on Alcyon (`harness/vtc_runner.py`) |
+| Config | Met, except what `docs/differences.md` lists as refused: `a_table_of_the_section_is_used_as_any_other`, `the_connections_are_made_as_the_lines_say`, `the_command_line_says_which_peer_the_process_is` |
+| Reload | Met: `a_reload_keeps_the_tables`, `haproxy_takes_the_tables_over`, `the_tables_are_taken_over_from_haproxy`, `a_reload_through_the_master_keeps_the_tables` |
+| Practical topology | Met: `two_nodes_and_haproxy_agree_over_restarts_and_a_reload`, and the same with a third Alcyon node |
+| Multi-threaded sync | Met between two Alcyon, off by default until the soak: `tune.alcyon.peers-lanes` (`tests/it/peers_lanes.rs`). With HAProxy a session is one connection |
+| Alcyon keeps up where HAProxy lags, no update lost | **Open**: the table of measurements of both programs is not made |
+| Soak with a `peers` section | **Open** |
+
+HAProxy's `stickiness/lb-services.vtc` and `srvkey-addr.vtc` stay out of scope: they need `server_key`
+and `srvkey`.
+
 **Reproducible builds (added by the user, 2026-10-05).** This is a must-have for a
 modern proxy, and it is cheapest to start early, before M4 packaging depends on it.
 Anyone who builds a given commit with the pinned toolchain gets a bit-identical `alcyon`

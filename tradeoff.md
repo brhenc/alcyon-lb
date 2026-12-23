@@ -158,11 +158,11 @@ one expensive computation is one unit of its budget.
 | **Status** | **measured** — 1.0.2 compiles (one fix: glibc 2.38 now defines `strlcpy`) and proxies traffic end to end |
 | **Revisit if** | Never; this is sequencing, not exclusion |
 
-### 4.2 No Lua, filters, SPOE, FCGI, cache, `peers` (QUIC/H3 was on this list until M2)
+### 4.2 No Lua, filters, SPOE, FCGI, cache (QUIC/H3 was on this list until M2, `peers` until M3)
 
 | | |
 |---|---|
-| **Gained** | A tractable, focused codebase. `src/hlua.c` alone is ~14k lines. Each of these is refused by name at load (`crates/alcyon-config/src/parser/scope.rs`: `lua-load`, `filter`, `compression`, `use-service`, `use-fcgi-app`, `fcgi-app`, `cache`, `peers`), never accepted and dropped (AGENTS.md 5) |
+| **Gained** | A tractable, focused codebase. `src/hlua.c` alone is ~14k lines. Each of these is refused by name at load (`crates/alcyon-config/src/parser/scope.rs`: `lua-load`, `filter`, `compression`, `use-service`, `use-fcgi-app`, `fcgi-app`, `cache`), never accepted and dropped (AGENTS.md 5) |
 | **Gave up** | Every reg-test needing them is `OUT_OF_SCOPE`, capping the scoreboard below 312 |
 | **Status** | **measured** — triage in `data/regtests.json` |
 | **Revisit if** | The core is finished and a concrete user requires one of them |

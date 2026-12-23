@@ -1180,7 +1180,7 @@ def preprocess_haproxy_config(
     _cur_header_idx = -1
     for _idx, _line in enumerate(cleaned_lines):
         _t = _line.strip()
-        if re.match(r"^(listen|frontend|backend|defaults|global)\b", _t):
+        if re.match(r"^(listen|frontend|backend|defaults|global|peers)\b", _t):
             _cur_header_idx = _idx
             _section_has_own_bind[_idx] = False
         elif _t.startswith("bind") and _cur_header_idx >= 0:
@@ -1190,7 +1190,7 @@ def preprocess_haproxy_config(
         trimmed = line.strip()
 
         # Check section headers
-        sec_m = re.match(r"^(listen|frontend|backend|defaults|global)\b(?:\s+([^\s{]+))?", trimmed)
+        sec_m = re.match(r"^(listen|frontend|backend|defaults|global|peers)\b(?:\s+([^\s{]+))?", trimmed)
         if sec_m:
             cur_section_type = sec_m.group(1)
             cur_section_name = sec_m.group(2) or ""
@@ -3382,6 +3382,17 @@ def quic_roles(conf: str, env: Optional[Dict[str, str]] = None) -> Tuple[bool, b
     return needs, serves
 
 
+@dataclasses.dataclass
+class PendingStart:
+    """A `haproxy` block that was read and whose process does not run yet."""
+
+    binary: str
+    args: List[str]
+    cfg_path: str
+    ports: List[int]
+    expect_exit: Optional[int]
+
+
 class VtcExecutor:
     """Executes a parsed VTC test script against a target binary."""
 
@@ -3411,6 +3422,7 @@ class VtcExecutor:
         self.syslogs: Dict[str, SyslogRunner] = {}
         self.clients: Dict[str, MockClientRunner] = {}
         self.proxies: Dict[str, subprocess.Popen] = {}
+        self.pending_starts: Dict[str, PendingStart] = {}
         self.proxy_logs: Dict[str, Tuple[str, str]] = {}
         self.processes: Dict[str, ProcessRunner] = {}
         self.temp_cfgs: List[str] = []
@@ -3713,6 +3725,53 @@ class VtcExecutor:
         finally:
             self.cleanup()
 
+    async def _start_proxy(self, haproxy_id: str) -> None:
+        """Runs the process of a `haproxy` block, whose configuration is on disk already."""
+        start = self.pending_starts.pop(haproxy_id, None)
+        if start is None:
+            raise RuntimeError(f"haproxy {haproxy_id} -start: no configuration to start, or started already")
+        # The macros of the blocks that came after this one.
+        with open(start.cfg_path) as f:
+            cfg = f.read()
+        with open(start.cfg_path, "w") as f:
+            f.write(self.macro_engine.expand(cfg))
+
+        self.macro_engine.macros[f"{haproxy_id}_cli_sock"] = os.path.join(self.tmpdir, f"{haproxy_id}.sock")
+        # Redirect stdout/stderr to files rather than PIPE: `haproxy -d`
+        # emits >64KB on large multi-client VTCs (http_hardening_h2,
+        # http_hardening_trailers) and deadlocks on an unread pipe buffer.
+        stdout_path = os.path.join(self.tmpdir, haproxy_id, "stdout.log")
+        stderr_path = os.path.join(self.tmpdir, haproxy_id, "stderr.log")
+        self.proxy_logs[haproxy_id] = (stdout_path, stderr_path)
+        with open(stdout_path, "wb") as out_f, open(stderr_path, "wb") as err_f:
+            # The CLI is the config's `stats socket` (see the prelude in `_run_directives`),
+            # in the foreground, as vtest runs it.
+            proc = popen_tracked(
+                [start.binary, *start.args, "-f", start.cfg_path, "-d"],
+                stdout=out_f,
+                stderr=err_f,
+            )
+        self.proxies[haproxy_id] = proc
+        # `${h1_pid}` appears in every syslog assertion in the
+        # health-check reg-tests, which anchor on the `tag[pid]:`
+        # prefix to prove the line came from the proxy under test.
+        # Under `-W` that is the worker's pid, not the master's.
+        mw = any(a in ("-W", "-Ws") for a in start.args)
+        self.macro_engine.set(f"{haproxy_id}_pid", str(worker_pid(proc.pid) if mw else proc.pid))
+        if self.verbose:
+            print(f"     {Color.DIM}[haproxy {haproxy_id}] started (pid {proc.pid}) ports={start.ports}{Color.RESET}")
+
+        await asyncio.sleep(0.06)
+        if proc.poll() is None:
+            return
+        proc.wait()
+        if proc.returncode != start.expect_exit:
+            raise RuntimeError(
+                f"Proxy {haproxy_id} exited prematurely with code {proc.returncode}:\n"
+                + self._read_proxy_stderr(haproxy_id)
+            )
+        _note_assertion()
+
     async def _run_directives(self) -> None:
         for directive in self.parser.directives:
             cmd = directive.cmd
@@ -3953,45 +4012,17 @@ class VtcExecutor:
                                 raise AssertionError(f"-conf-BAD diagnostic does not match {want!r}:\n{res.stderr}")
                         _note_assertion()
                     else:
+                        # vtest binds the `fd@` sockets of a block when it reads it and writes
+                        # the file when the process starts, so a block can name the address of
+                        # one that comes later. Here the ports are reserved by now.
+                        self.pending_starts[haproxy_id] = PendingStart(
+                            binary, master_args, cfg_path, list(alloc_ports.values()), expect_exit)
                         if start_imm:
-                            cli_sock = os.path.join(self.tmpdir, f"{haproxy_id}.sock")
-                            self.macro_engine.macros[f"{haproxy_id}_cli_sock"] = cli_sock
-                            # The CLI is the config's `stats socket` (see the prelude above),
-                            # in the foreground, as vtest runs it.
-                            mw = [a for a in master_args if a in ("-W", "-Ws")]
-                            # Redirect stdout/stderr to files rather than PIPE: `haproxy -d`
-                            # emits >64KB on large multi-client VTCs (http_hardening_h2,
-                            # http_hardening_trailers) and deadlocks on an unread pipe buffer.
-                            stdout_path = os.path.join(self.tmpdir, haproxy_id, "stdout.log")
-                            stderr_path = os.path.join(self.tmpdir, haproxy_id, "stderr.log")
-                            self.proxy_logs[haproxy_id] = (stdout_path, stderr_path)
-                            with open(stdout_path, "wb") as out_f, open(stderr_path, "wb") as err_f:
-                                proc = popen_tracked(
-                                    [binary, *master_args, "-f", cfg_path, "-d"],
-                                    stdout=out_f,
-                                    stderr=err_f,
-                                )
-                            self.proxies[haproxy_id] = proc
-                            # `${h1_pid}` appears in every syslog assertion in the
-                            # health-check reg-tests, which anchor on the `tag[pid]:`
-                            # prefix to prove the line came from the proxy under test.
-                            # Under `-W` that is the worker's pid, not the master's.
-                            self.macro_engine.set(f"{haproxy_id}_pid", str(worker_pid(proc.pid) if mw else proc.pid))
-                            if self.verbose:
-                                print(f"     {Color.DIM}[haproxy {haproxy_id}] started (pid {proc.pid}) ports={list(alloc_ports.values())}{Color.RESET}")
-
-                            await asyncio.sleep(0.06)
-                            if proc.poll() is not None and proc.returncode == expect_exit:
-                                proc.wait()
-                                _note_assertion()
-                            elif proc.poll() is not None:
-                                proc.wait()
-                                raise RuntimeError(
-                                    f"Proxy {haproxy_id} exited prematurely with code {proc.returncode}:\n"
-                                    + self._read_proxy_stderr(haproxy_id)
-                                )
+                            await self._start_proxy(haproxy_id)
                 else:
-                    if "-stop" in opts:
+                    if "-start" in opts:
+                        await self._start_proxy(haproxy_id)
+                    elif "-stop" in opts:
                         p = self.proxies.get(haproxy_id)
                         if p and p.poll() is None:
                             p.terminate()

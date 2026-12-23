@@ -1457,6 +1457,10 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
 - **`show peers`** has HAProxy's words without its addresses, flags and task counts, and adds `resync=`
   and `teach_state=`. `show peers dict` is accepted and shows no dictionary: there is none.
 - **`server_key` is not exchanged**: Alcyon's tables store the server's id only. HAProxy finds a server by
-  its key first, then by its id.
+  its key first, then by its id. So nodes, or backends that share a table, must give a server the same id:
+  with the servers in another order and no `id`, a client sticks to another server than in HAProxy
+  (`reg-tests/stickiness/lb-services.vtc`).
+- **The last value sent wins**, as the protocol has it: two nodes that count one key at the same moment, or
+  a node that counts while another one teaches it, keep the value that arrives last.
 - Keys of `type string` that are not UTF-8 are learned with the invalid bytes replaced. Keys of `type
   integer` are 32 bits wide in the protocol: two that differ above that are one key for the others.

@@ -46759,8 +46759,8 @@
         "reg-tests/peers/basic_sync.vtc:133"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Peers sync",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Core slice; passes since the peers protocol (T681)",
     "triage_citation": "reg-tests/peers/basic_sync.vtc:1"
   },
   {
@@ -47167,8 +47167,8 @@
         "reg-tests/peers/basic_sync_wo_stkt_backend.vtc:128"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Peers sync",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Core slice; passes since the peers protocol (T681)",
     "triage_citation": "reg-tests/peers/basic_sync_wo_stkt_backend.vtc:1"
   },
   {
@@ -47755,8 +47755,8 @@
         "reg-tests/peers/tls_basic_sync.vtc:175"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Peers sync",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Core slice; passes since the peers protocol (T681)",
     "triage_citation": "reg-tests/peers/tls_basic_sync.vtc:1"
   },
   {
@@ -48328,8 +48328,8 @@
         "reg-tests/peers/tls_basic_sync_wo_stkt_backend.vtc:169"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Peers sync",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Core slice; passes since the peers protocol (T681)",
     "triage_citation": "reg-tests/peers/tls_basic_sync_wo_stkt_backend.vtc:1"
   },
   {
@@ -86032,7 +86032,7 @@
       ]
     },
     "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Peers sync",
+    "triage_reason": "Servers found by name or address in a table (`server_key`, `srvkey`): not built",
     "triage_citation": "reg-tests/stickiness/lb-services.vtc:57"
   },
   {
@@ -86773,7 +86773,7 @@
       ]
     },
     "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Peers sync",
+    "triage_reason": "Servers found by name or address in a table (`server_key`, `srvkey`): not built",
     "triage_citation": "reg-tests/stickiness/srvkey-addr.vtc:46"
   },
   {

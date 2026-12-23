@@ -7114,6 +7114,17 @@ pub enum AclEvalResult {
     MissingData,
 }
 
+/// Whether `expr` reads the HTTP request (`smp_prefetch_htx`).
+pub(crate) fn reads_http_head(expr: &Expr) -> bool {
+    matches!(expr.fetch_name.as_str(), "method" | "req.ver" | "req_ver") || crate::rule_exprs::request_part(&expr.fetch_name, false).is_some()
+}
+
+/// Whether `expr` reads the HTTP request and `req_bytes`, received by a TCP proxy, do not hold
+/// all of its head yet.
+pub(crate) fn waits_for_http_head(expr: &Expr, req_bytes: &[u8]) -> bool {
+    reads_http_head(expr) && alcyon_sample::raw_http_head_may_come(req_bytes)
+}
+
 /// A payload-aware ACL term already resolved to its expression (a condition
 /// compiled at load, [`crate::rule_compiled::Cond::eval_extended`]).
 pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry, ctx: &SampleContext, req_bytes: &[u8], can_wait: bool) -> AclEvalResult {
@@ -7160,7 +7171,8 @@ pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry
     let is_match = expr.eval(registry, ctx);
     // The raw-buffer fetches (`src/payload.c`) say themselves whether more data could still give them one
     // (`SMP_F_MAY_CHANGE`): a miss then is not final.
-    let may_change = ctx.raw_req.is_some() && alcyon_sample::raw_may_change(&expr.fetch_name, &expr.fetch_args, req_bytes) == Some(true);
+    let may_change = ctx.raw_req.is_some()
+        && (alcyon_sample::raw_may_change(&expr.fetch_name, &expr.fetch_args, req_bytes) == Some(true) || waits_for_http_head(expr, req_bytes));
     if can_wait && may_change {
         return AclEvalResult::MissingData;
     }

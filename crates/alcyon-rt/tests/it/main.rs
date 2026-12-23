@@ -725,6 +725,7 @@ mod tcp_conn_sc_actions;
 mod tcp_reject_log;
 mod tcp_conn_set_var;
 mod set_var_fmt_avail;
+mod tcp_content_requests;
 mod tcp_converters;
 mod tcp_response_close;
 mod tcp_response_reject;
