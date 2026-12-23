@@ -120,10 +120,7 @@ impl ServerKey {
         if let Some(found) = dict.find(text) {
             return found;
         }
-        let mut id = dict.last.wrapping_add(1);
-        while id == 0 || dict.known.contains_key(&id) {
-            id = id.wrapping_add(1);
-        }
+        let id = number_after(dict.last, |id| dict.known.contains_key(&id));
         dict.last = id;
         let text: Arc<str> = text.into();
         dict.ids.insert(Arc::clone(&text), id);
@@ -205,9 +202,26 @@ impl Drop for KeyCell {
     }
 }
 
+/// The next number that is not `used`; 0 is none.
+fn number_after(last: u32, used: impl Fn(u32) -> bool) -> u32 {
+    let mut id = last.wrapping_add(1);
+    while id == 0 || used(id) {
+        id = id.wrapping_add(1);
+    }
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_start_again_after_the_last_one_and_skip_those_in_use() {
+        assert_eq!(number_after(7, |_| false), 8);
+        assert_eq!(number_after(7, |id| id < 10), 10);
+        assert_eq!(number_after(u32::MAX, |_| false), 1);
+        assert_eq!(number_after(u32::MAX - 1, |id| id == u32::MAX || id < 3), 3);
+    }
 
     /// Two threads that both did not find it.
     #[test]
