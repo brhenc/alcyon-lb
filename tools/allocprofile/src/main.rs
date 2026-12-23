@@ -113,7 +113,7 @@ fn drive(fe: SocketAddr, e: &mut Engine) {
 fn startup(n: usize) {
     let mut text = String::from(
         "global\n    maxconn 1000\ndefaults\n    mode http\n    timeout connect 5s\n    timeout client 5s\n    timeout server 5s\n\
-         frontend fe\n    bind 127.0.0.1:0\n    default_backend b0\n",
+         frontend fe\n    bind 127.0.0.1:1\n    default_backend b0\n",
     );
     for i in 0..n {
         text.push_str(&format!("backend b{i}\n    server s{i} 127.0.0.1:{}\n", 20_000 + i % 1_000));

@@ -397,19 +397,15 @@ fn bind_port_part(port: &str, elem: &str, line: usize, col: usize, label: &str) 
         }
         return Ok((u16::try_from(lo).unwrap(), Some(u16::try_from(hi).unwrap())));
     }
-    let port: u16 = port.parse().map_err(|_| {
+    let n: u16 = port.parse().map_err(|_| {
         ConfigError::new(line, col, format!("invalid port '{port}' (must be 0..=65535)"))
     })?;
-    // `str2sa` refuses port 0 on `bind` (a listener cannot be created on it); the empty
-    // port keeps the historical acceptance (row 33) and is handled before this check.
-    if port == 0 {
-        return Err(ConfigError::new(
-            line,
-            col,
-            format!("'{}' : invalid port '{}'", label, port),
-        ));
+    // The text is quoted as written (`00`). The empty port was handled above: it keeps the
+    // historical acceptance (row 33).
+    if n == 0 {
+        return Err(ConfigError::new(line, col, format!("'{label}' : invalid port '{port}'")));
     }
-    Ok((port, None))
+    Ok((n, None))
 }
 
 /// One port of a range: digits only, then 1..=65535, as `strtol` in `str2sa_range` enforces.

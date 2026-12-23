@@ -449,6 +449,9 @@ fn log_forward_bind_port_zero() {
         ("bind 127.0.0.1:0-5", "'bind 127.0.0.1:0-5' : invalid port '0'"),
         ("bind :0", "'bind :0' : invalid port '0'"),
         ("bind 127.0.0.1:1,127.0.0.1:0", "'bind 127.0.0.1:1,127.0.0.1:0' : invalid port '0'"),
+        ("bind 127.0.0.1:00", "'bind 127.0.0.1:00' : invalid port '00'"),
+        ("dgram-bind 127.0.0.1:00", "'dgram-bind 127.0.0.1:00' : invalid port '00'"),
+        ("dgram-bind 127.0.0.1:", "'dgram-bind 127.0.0.1:' : missing port specification in '127.0.0.1:'"),
     ];
     for (bind, want) in rows {
         let path = std::env::temp_dir().join(format!(

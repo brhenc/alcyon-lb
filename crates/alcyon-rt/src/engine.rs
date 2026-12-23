@@ -27902,16 +27902,18 @@ mod unpublished_tests {
     }
 }
 
-/// A free TCP port on loopback for a test that binds through the engine: grab one, read it back,
-/// and let the engine bind it right after (the parser only needs a valid port; the engine then
-/// binds it and the test connects to the address the engine reports).
+/// A TCP port on loopback for a test whose engine binds it. Below the kernel's ephemeral
+/// range (and `tests/common`'s 20000..32768): one taken from `bind(:0)` and let go could be
+/// handed to another test's socket before the engine binds it.
 #[cfg(test)]
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind free port")
-        .local_addr()
-        .expect("local addr")
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let start = std::process::id().wrapping_mul(97);
+    (0..9_000)
+        .map(|_| 11_000 + (start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % 9_000) as u16)
+        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+        .expect("a free port")
 }
 
 #[cfg(test)]

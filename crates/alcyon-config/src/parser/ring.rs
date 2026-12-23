@@ -323,10 +323,13 @@ pub(crate) fn parse_log_forward_directive(
             // and the address, unlike the `frontend`/`listen` `bind` which quotes the keyword
             // alone: `'dgram-bind 127.0.0.1:0' : invalid port '0'`.
             if sa.port() == 0 {
-                return Err(err(addr, format!(
-                    "'dgram-bind {}' : invalid port '{}'",
-                    addr.text, sa.port()
-                )));
+                let text = expand_vars(&addr.text);
+                let port = text.rsplit(':').next().unwrap_or_default();
+                return Err(err(addr, if port.is_empty() {
+                    format!("'dgram-bind {text}' : missing port specification in '{text}'")
+                } else {
+                    format!("'dgram-bind {text}' : invalid port '{port}'")
+                }));
             }
             if quic {
                 return Err(err(addr, "QUIC is not supported in a log-forward section"));
