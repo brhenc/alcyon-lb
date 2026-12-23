@@ -61,4 +61,8 @@ request failed.
   the port, if the cluster's network enforces policies. For TLS give the `bind` and `peer-template` lines `ssl`,
   `crt`, `ca-file` and `verify required`; a certificate for `*.alcyon.alcyon-test.svc.cluster.local` does for all.
 - `kubectl port-forward pod/alcyon-0 9999` and then `show peers` or `show table` on that port.
-- Not tried: TLS on the cluster, pods on several nodes, a node or network failure, a reload inside a pod.
+- TLS was tried on 2026-12-23 with that one certificate for all pods: the counts run through both, and a pod whose
+  certificate is for another name is refused (`last_status=HSHK` in `show peers`; the log does not say why).
+- A reload inside a pod, with no other pod to learn from, was tried the same day: 200 of 200 requests answered, and
+  all 100 entries of the table kept.
+- Not tried: pods on several nodes, a node or network failure, long-lived connections.
