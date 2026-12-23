@@ -79,9 +79,16 @@ fn spawn_echo_backend(stop: Arc<AtomicBool>) -> std::net::SocketAddr {
         while !stop.load(Ordering::Relaxed) {
             match l.accept() {
                 Ok((mut c, _)) => {
+                    // A loaded proxy may send the head well after its connect.
                     let mut buf = [0u8; 4096];
-                    let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
-                    let n = c.read(&mut buf).unwrap_or(0);
+                    let mut n = 0;
+                    let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
+                    while !buf[..n].ends_with(b"\r\n\r\n") {
+                        match c.read(&mut buf[n..]) {
+                            Ok(more) if more > 0 => n += more,
+                            _ => break,
+                        }
+                    }
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let first = req.lines().next().unwrap_or("").to_string();
                     let host = req
@@ -105,9 +112,6 @@ fn spawn_echo_backend(stop: Arc<AtomicBool>) -> std::net::SocketAddr {
 }
 
 crate::h3_both_paths! {
-/// Known to flake rarely under a loaded parallel suite: 1 failure in 30 full-suite runs
-/// (2026-10-02), none in 48 runs alone. Cause not found; see `data/suite_baseline.json`
-/// (`known_flaky`). One red run is that; a repeatable failure is not.
 fn curl_http3_is_proxied_to_a_backend() {
     if !curl_has_http3() {
         eprintln!("curl on this host has no HTTP3 support; skipping");
@@ -169,7 +173,7 @@ fn curl_http3_gets_a_response_from_alcyon() {
             match l.accept() {
                 Ok((mut c, _)) => {
                     let mut buf = [0u8; 4096];
-                    let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
                     let _ = c.read(&mut buf);
                     let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nhello-from-alcyon-h3");
                 }

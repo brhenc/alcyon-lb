@@ -525,6 +525,7 @@ mod protocol_checks;
 mod spop_check;
 mod proto_major;
 mod proxy_enabled;
+mod proxy_header_h2;
 mod proxy_header_log;
 mod proxy_ids;
 mod proxy_line_reuse;

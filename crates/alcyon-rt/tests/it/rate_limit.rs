@@ -78,7 +78,7 @@ fn backend() -> SocketAddr {
 /// Spawns the binary with a ready `cfg` file and waits for `fe` to listen and the stats
 /// socket to come up.
 fn launch(cfg: String, fe: SocketAddr, dir: PathBuf, sock: PathBuf) -> App {
-    std::fs::write(dir.join("cfg"), cfg).expect("cfg");
+    std::fs::write(dir.join("cfg"), &cfg).expect("cfg");
     let child = Command::new(bin())
         .arg("-f")
         .arg(dir.join("cfg"))
@@ -93,6 +93,7 @@ fn launch(cfg: String, fe: SocketAddr, dir: PathBuf, sock: PathBuf) -> App {
         assert!(Instant::now() < end, "the stats socket never came up");
         thread::sleep(Duration::from_millis(25));
     }
+    assert!(common::wait_config(&cfg), "the proxy never listened on all of its sockets");
     app
 }
 
@@ -288,7 +289,7 @@ fn start_tls(global_extra: &str) -> (App, SocketAddr, Vec<u8>) {
         crt.display(),
         be
     );
-    std::fs::write(dir.join("cfg"), cfg).expect("cfg");
+    std::fs::write(dir.join("cfg"), &cfg).expect("cfg");
     let child = Command::new(bin())
         .arg("-f")
         .arg(dir.join("cfg"))
@@ -303,6 +304,7 @@ fn start_tls(global_extra: &str) -> (App, SocketAddr, Vec<u8>) {
         assert!(Instant::now() < end, "the stats socket never came up");
         thread::sleep(Duration::from_millis(25));
     }
+    assert!(common::wait_config(&cfg), "the proxy never listened on all of its sockets");
     (app, fe, der)
 }
 

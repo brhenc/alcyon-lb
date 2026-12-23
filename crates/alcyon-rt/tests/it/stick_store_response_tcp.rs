@@ -50,6 +50,7 @@ fn start(cfg: &str, sock: &PathBuf) -> Proc {
         assert!(Instant::now() < deadline, "proxy never listened on {sock:?}");
         thread::sleep(Duration::from_millis(20));
     }
+    assert!(common::wait_config(&cfg), "the proxy never listened on all of its sockets");
     Proc(child, f.path().to_path_buf(), sock.clone())
 }
 

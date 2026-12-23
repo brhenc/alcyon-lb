@@ -121,14 +121,14 @@ fn start(cfg_path: &Path, cwd: &Path) -> common::Alcyon {
     common::Alcyon(child)
 }
 
-/// Wait up to five seconds for `path` to exist while the child is alive.
+/// Wait up to five seconds for the socket `path` to listen while the child is alive.
 fn wait_for_file(path: &Path, child: &mut std::process::Child) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             return false;
         }
-        if path.exists() {
+        if common::unix_listens(path) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(15));
@@ -200,6 +200,7 @@ fn v1_unix_bind_mode_user_group() {
     .expect("write cfg");
     let mut child = start(&cfg_path, dir.path());
     assert!(wait_for_file(&lf, &mut child), "row v1: timed out waiting for the log-forward socket");
+    assert!(wait_for_file(&st, &mut child), "row v1: timed out waiting for the stats socket");
     assert_eq!(
         mode_of(&lf),
         0o640,
@@ -241,6 +242,7 @@ fn v2_unix_bind_with_backlog_forwards_messages() {
     .expect("write cfg");
     let mut child = start(&cfg_path, dir.path());
     assert!(wait_for_file(&lf, &mut child), "row v2: timed out waiting for the log-forward socket");
+    assert!(wait_for_file(&st, &mut child), "row v2: timed out waiting for the stats socket");
     let mut c = UnixStream::connect(&lf).expect("connect to the log-forward socket");
     c.write_all(b"<134>Jan  1 00:00:00 host app: lf-own-ok\n").expect("write syslog line");
     drop(c);

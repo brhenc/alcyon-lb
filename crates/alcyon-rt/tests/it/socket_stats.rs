@@ -445,6 +445,7 @@ fn option_socket_stats_listen_sections_and_shutdown() {
         .spawn()
         .expect("spawn proxy");
     wait_sock(&sock);
+    assert!(common::wait_config(&std::fs::read_to_string(&cfg).unwrap()), "the proxy never listened on all of its sockets");
 
     let get_raw = |port: u16, path: &str| -> String {
         let mut c = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).expect("connect");
@@ -587,6 +588,7 @@ fn option_socket_stats_page_keeps_out_the_listeners() {
         .spawn()
         .expect("spawn proxy");
     wait_sock(&sock);
+    assert!(common::wait_config(&std::fs::read_to_string(&cfg).unwrap()), "the proxy never listened on all of its sockets");
 
     // One request, so the rows carry counters.
     let mut c = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], p1))).expect("connect");
@@ -687,6 +689,7 @@ fn option_socket_stats_tcp_listen() {
         .spawn()
         .expect("spawn proxy");
     wait_sock(&sock);
+    assert!(common::wait_config(&std::fs::read_to_string(&cfg).unwrap()), "the proxy never listened on all of its sockets");
 
     for (port, n) in [(p1, 2), (p2, 1)] {
         for _ in 0..n {
@@ -753,6 +756,7 @@ fn option_socket_stats_user_level_hides_the_address() {
     .expect("write config");
     let mut child = Command::new(bin()).arg("-f").arg(&cfg).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn proxy");
     wait_sock(&sock);
+    assert!(common::wait_config(&std::fs::read_to_string(&cfg).unwrap()), "the proxy never listened on all of its sockets");
     let r = rows_sock(&sock, "g");
     let names: Vec<&str> = r.iter().map(|(s, _)| s.as_str()).collect();
     assert_eq!(names, vec!["FRONTEND", "web", "sock-2"], "the rows: {r:?}");

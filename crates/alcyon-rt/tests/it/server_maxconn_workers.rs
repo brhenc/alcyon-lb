@@ -227,6 +227,11 @@ fn kept_connection_gives_back_the_slot_of_its_next_request() {
             }
         }
         assert!(got.starts_with(b"HTTP/1.1 200"), "{:?}", String::from_utf8_lossy(&got));
+        // The slot goes back after the response left: the client may be here first.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while stat(&alcyon, "a", 4) != "0" && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(stat(&alcyon, "a", 4), "0", "scur with one connection kept, as HAProxy (T592)");
     }
     drop(c);
@@ -268,6 +273,11 @@ fn kept_connection_holds_no_slot_between_requests() {
     for i in 0..3 {
         let got = ask(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(got.starts_with("HTTP/1.1 200"), "request {i}: {got:?}");
+        // The slot goes back after the response left: the client may be here first.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while stat(&alcyon, "a", 4) != "0" && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(stat(&alcyon, "a", 4), "0", "request {i}: scur between requests");
         assert_eq!(stat(&alcyon, "BACKEND", 2), "0", "request {i}: qcur between requests");
         std::thread::sleep(Duration::from_millis(400));

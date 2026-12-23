@@ -140,6 +140,8 @@ fn start(global_line: &str, holding: SocketAddr) -> Proxy {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(proxy.sock.exists(), "stats socket never appeared; config:\n{conf}");
+    // The frontends listen after it.
+    assert!(common::wait_config(&conf), "never listened; config:\n{conf}");
     proxy
 }
 

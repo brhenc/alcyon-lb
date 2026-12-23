@@ -135,6 +135,69 @@ pub fn wait_listening_for(addr: SocketAddr, limit: std::time::Duration) -> bool 
     false
 }
 
+/// Waits up to ten seconds until every address and socket file listed is listening, without
+/// connecting: a test that counts connections or log lines sees none of this.
+///
+/// Sockets open one after the other. The stats sockets of `alcyon` listen before its
+/// frontends do, so the first (or the file of one) being there says nothing of the next one:
+/// name every one the test uses. `HAProxy` renames a socket file into place before it
+/// listens, so there not even the file says that a connect will succeed.
+pub fn wait_bound(tcp: &[SocketAddr], unix: &[&std::path::Path]) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if tcp.iter().all(|a| tcp_listens(*a)) && unix.iter().all(|p| unix_listens(p)) {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// [`wait_bound`] for every `bind <ip>:<port>` and `stats socket <path>` line of the
+/// configuration text `cfg`. A bind written any other way (a name, `*`, QUIC) is not waited
+/// for.
+pub fn wait_config(cfg: &str) -> bool {
+    let (mut tcp, mut unix) = (Vec::new(), Vec::new());
+    for line in cfg.lines() {
+        match line.split_whitespace().collect::<Vec<_>>()[..] {
+            ["bind", addrs, ..] => tcp.extend(addrs.split(',').filter_map(|a| a.parse::<SocketAddr>().ok())),
+            ["stats", "socket", path, ..] if path.starts_with('/') => unix.push(std::path::Path::new(path)),
+            _ => {}
+        }
+    }
+    wait_bound(&tcp, &unix)
+}
+
+/// Whether `/proc/net/tcp` (or `tcp6`) has a socket in the state LISTEN (`0A`) on `addr`.
+pub fn tcp_listens(addr: SocketAddr) -> bool {
+    // Each 32-bit word of the address as the host reads it, the port in host order.
+    let word = |w: &[u8]| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]]));
+    let (table, ip): (_, String) = match addr.ip() {
+        std::net::IpAddr::V4(ip) => ("/proc/net/tcp", word(&ip.octets())),
+        std::net::IpAddr::V6(ip) => ("/proc/net/tcp6", ip.octets().chunks(4).map(word).collect()),
+    };
+    let local = format!("{ip}:{:04X}", addr.port());
+    std::fs::read_to_string(table).unwrap_or_default().lines().any(|l| {
+        let mut f = l.split_whitespace().skip(1);
+        f.next() == Some(local.as_str()) && f.nth(1) == Some("0A")
+    })
+}
+
+/// Whether the socket file `path` is there and its socket listens. `/proc/net/unix` keeps the
+/// name a socket was bound with: `<path>.<pid>.tmp`, renamed since, for `alcyon` and `HAProxy`.
+/// The flag is `__SO_ACCEPTCON`.
+pub fn unix_listens(path: &std::path::Path) -> bool {
+    let name = path.to_string_lossy();
+    path.exists()
+        && std::fs::read_to_string("/proc/net/unix").unwrap_or_default().lines().any(|l| {
+            let mut f = l.split_whitespace().skip(3);
+            let listens = f.next() == Some("00010000");
+            listens && f.nth(3).and_then(|p| p.strip_prefix(&*name)).is_some_and(|rest| rest.is_empty() || rest.ends_with(".tmp"))
+        })
+}
+
 /// Stops a spawned `alcyon` the way it exits cleanly -- `SIGUSR1`, the soft stop -- and waits
 /// for it; `SIGKILL` only if it is still there after five seconds.
 ///

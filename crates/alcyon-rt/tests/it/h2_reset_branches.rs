@@ -73,13 +73,14 @@ fn start(extra_fe: &str, extra_srv: &str) -> (Alcyon, SocketAddr, UdpSocket) {
     let collector = UdpSocket::bind("127.0.0.1:0").expect("collector");
     collector.set_read_timeout(Some(Duration::from_secs(4))).ok();
     let (fe, srv) = (common::reserve_addr(), server());
+    let mut f = NamedTempFile::new().expect("tmp");
     let cfg = format!(
-        "defaults\n  mode http\n  timeout connect 1s\n  timeout client 6s\n  timeout server 4s\n  timeout queue 4s\n\
+        "global\n  stats socket {}.sock\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 6s\n  timeout server 4s\n  timeout queue 4s\n\
          frontend fe\n  bind {fe} proto h2\n  log {} local0\n  option httplog\n{extra_fe}  default_backend be\n\
          backend be\n  server s {srv} {extra_srv}\n",
+        f.path().display(),
         collector.local_addr().expect("addr")
     );
-    let mut f = NamedTempFile::new().expect("tmp");
     f.write_all(cfg.as_bytes()).expect("write cfg");
     let bin = std::env::var("H2RST_BIN").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| env!("CARGO_BIN_EXE_alcyon").to_string());
     let child =
@@ -89,6 +90,24 @@ fn start(extra_fe: &str, extra_srv: &str) -> (Alcyon, SocketAddr, UdpSocket) {
     // The probe connection is logged as a request that never came.
     let _ = log_line(&collector);
     (alcyon, fe, collector)
+}
+
+/// Waits until column `col` of `show stat` for the backend is `want`: 2 is the requests
+/// queued, 4 the sessions.
+fn wait_stat(alcyon: &Alcyon, col: usize, want: &str) {
+    let sock = format!("{}.sock", alcyon._cfg.path().display());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut s = std::os::unix::net::UnixStream::connect(&sock).expect("cli");
+        s.write_all(b"show stat be 2 -1\n").expect("command");
+        let mut out = String::new();
+        s.read_to_string(&mut out).expect("answer");
+        if out.lines().any(|l| l.starts_with("be,BACKEND,") && l.split(',').nth(col) == Some(want)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "column {col} is not {want}:\n{out}");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn literal(name: &str, value: &str) -> Vec<u8> {
@@ -155,13 +174,14 @@ fn frames_for(s: &mut TcpStream, wait: Duration) -> Vec<(u8, u32)> {
 
 #[test]
 fn reset_stream_leaves_the_queue() {
-    let (_alcyon, fe, log) = start("", "maxconn 1");
+    let (alcyon, fe, log) = start("", "maxconn 1");
     let mut a = connect(fe, &[]);
     a.write_all(&frame(1, 5, 1, &head("GET", "/a"))).expect("stream 1, holds the server");
-    thread::sleep(Duration::from_millis(100));
+    wait_stat(&alcyon, 4, "1");
     let t_b = Instant::now();
     let mut b = connect(fe, &[]);
     b.write_all(&frame(1, 5, 1, &head("GET", "/b"))).expect("queued");
+    wait_stat(&alcyon, 2, "1");
     thread::sleep(Duration::from_millis(100));
     b.write_all(&frame(3, 0, 1, &8u32.to_be_bytes())).expect("rst_stream cancel");
     // HAProxy: the queued request is logged at once, `-1 0 - - CQ--`, Tw 100 ms (Tq 0, Tt 100). The

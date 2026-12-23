@@ -145,6 +145,7 @@ fn setup(name: &str) -> (Proc, std::path::PathBuf, SocketAddr, String, String, S
         ],
     );
     wait_sock(&sock);
+    assert!(common::wait_config(&std::fs::read_to_string(&dir.join("c.cfg")).unwrap()), "the proxy never listened on all of its sockets");
     (p, dir, fe, sock, op_sock, usr_sock, ready)
 }
 

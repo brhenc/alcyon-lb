@@ -31,11 +31,13 @@ const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 struct Gate {
     open: Mutex<bool>,
     cv: Condvar,
+    /// A request waits at the gate (or did).
+    reached: AtomicBool,
 }
 
 impl Gate {
     fn new() -> Arc<Self> {
-        Arc::new(Self { open: Mutex::new(false), cv: Condvar::new() })
+        Arc::new(Self { open: Mutex::new(false), cv: Condvar::new(), reached: AtomicBool::new(false) })
     }
 
     fn open(&self) {
@@ -44,7 +46,16 @@ impl Gate {
         self.cv.notify_all();
     }
 
+    fn wait_reached(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.reached.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "no request reached the gate");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn wait(&self, timeout: Duration) {
+        self.reached.store(true, Ordering::SeqCst);
         let g = self.open.lock().unwrap();
         if !*g {
             let _ = self.cv.wait_timeout(g, timeout).unwrap();
@@ -408,7 +419,7 @@ fn h2_orphan_close_logs_addr_timings_and_pp2_tlvs() {
         s.write_all(CLIENT_PREFACE).unwrap();
         s.write_all(&frame_bytes(FrameType::Settings, 0, 0, &[])).unwrap();
         s.write_all(&frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &h2_headers("/slow"))).unwrap();
-        thread::sleep(Duration::from_millis(150));
+        gate.wait_reached();
         // Drop TCP connection while /slow is blocked at backend.
     }
 
@@ -612,7 +623,7 @@ fn h2_owner_shutdown_preserves_pp2_tlvs_for_orphaned_child() {
     s.write_all(CLIENT_PREFACE).unwrap();
     s.write_all(&frame_bytes(FrameType::Settings, 0, 0, &[])).unwrap();
     s.write_all(&frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &h2_headers("/slow"))).unwrap();
-    thread::sleep(Duration::from_millis(150));
+    gate.wait_reached();
 
     // `shutdown sessions backend fe` shuts down the H2 owner session (whose `srv_backend_idx`
     // is `fe`) while leaving the child stream (dispatched to `be`) alive in `be`, exercising
