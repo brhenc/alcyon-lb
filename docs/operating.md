@@ -74,16 +74,14 @@ ignored with `[NOTICE] SIGUSR2 ignored: reloading on SIGUSR2 needs -W or -Ws`.
 alcyon -f /etc/alcyon/alcyon.cfg -c
 ```
 
-Prints `Configuration file is valid.` and exits 0; on a parse error prints one line and exits 1.
-Measured against HAProxy 3.5-dev8 on the same bad file: both exit 1. The messages differ:
+Prints `Configuration file is valid.` and exits 0; on a parse error says where and exits 1.
+The message is HAProxy's (3.6-dev1, same bad file):
 
 ```
-Alcyon:    Configuration parsing error: line 3, col 3: unknown keyword 'foo' in 'frontend' section
-HAProxy: [ALERT] (n) : config : parsing [/tmp/t168/bad.cfg:3] : unknown keyword 'foo' in 'frontend' section
+[ALERT]    (n) : config : parsing [bad.cfg:2] : unknown keyword 'foo' in 'frontend' section
 ```
 
-**Alcyon's message names the line but not the file.** With several `-f` files, find the file
-yourself. A missing file: `Cannot open configuration file/directory '<path>': No such file or
+A missing file: `Cannot open configuration file/directory '<path>': No such file or
 directory`, exit 1. `ExecReload` runs `-c` first, so a bad configuration fails `systemctl reload`
 before any signal is sent.
 
@@ -152,10 +150,9 @@ binary replaced on disk is picked up).
 - Alcyon uses HAProxy's `log` directive and writes in the HAProxy syslog format
   (`<134>Oct  5 00:36:14 haproxy[PID]: 127.0.0.1:53002 [...] f b/s1 0/0/-1/-1/3001 503 ...`).
   Note the tag is `haproxy`, as in the oracle.
-- Verified here: `log stdout format raw local0` (goes to the journal under systemd) and
-  `log 127.0.0.1:<port> local0` (UDP syslog; one datagram per request). I did not get a unix
-  datagram socket (`log /dev/log`) to deliver in my test, and HAProxy did not either in the same
-  harness, so **treat unix-socket logging as unverified**.
+- Verified here: `log stdout format raw local0` (goes to the journal under systemd),
+  `log 127.0.0.1:<port> local0` (UDP syslog) and `log <path of a unix datagram socket> local0`, one
+  datagram per request each. `/dev/log` itself was not tried.
 - Process messages (`[NOTICE]`, `[ALERT]`, `[WARNING]`) go to stderr, hence the journal.
 - `option httplog` and the default format are made equal to HAProxy's (T165, see
   [differences.md](differences.md) "Logs and `show stat`").
@@ -173,13 +170,9 @@ Declare `stats socket /run/alcyon/admin.sock mode 600 level admin` in `global` (
 `/run/alcyon` to exist and be writable: add `RuntimeDirectory=alcyon` to the unit; the shipped unit
 does not). Talk to it as with HAProxy, e.g. `echo "show stat" | socat - /run/alcyon/admin.sock`.
 
-Commands that exist (from `help` and run): `help`, `prompt`, `quit`, `set timeout cli`,
-`show info`, `show pools`, `show stat`, `show table`, `show servers state`, `show errors`,
-`show backend`, `show version`, `clear counters`, `enable|disable health`,
-`enable|disable server`, `set server <b>/<s> state|maxconn|weight`, `set maxconn
-server|global|frontend|backend`, `set weight`, `shutdown sessions server|backend`.
-Run: `set server b/s1 weight 5` then `disable server b/s1` and `show servers state` showed
-weight 5 and admin state 1.
+Most of HAProxy's commands are there, among them those for servers, maps, ACLs, stick tables, sessions,
+certificates, `show peers`, `show resolvers` and `show events`. The missing ones are under "Does not work
+yet".
 
 Runtime changes are not persisted by themselves. As with HAProxy, save them before a reload
 (`echo "show servers state" | socat - /run/alcyon.sock > /var/lib/alcyon/state`) and point
@@ -223,13 +216,12 @@ no command (HAProxy's worker interactive mode) prints nothing.
 
 ## Does not work yet
 
-- Runtime map and ACL commands (`add map`, `show map`, `show acl`, ...): "Unknown command". The
-  milestone lists them.
-- `show sess`, `show servers conn`: "Unknown command".
-- Error messages from `-c` do not name the file.
-- A connection refused by a server is reported only after the connect timeout (3 s in my test
-  where HAProxy answers 503 at once): T170.
-- Unix-socket syslog target: not verified (above).
-- Reload under load repeated 100 times, RSS and fd stability: not measured.
-- Everything the parser refuses (HTTP/3, Lua, SPOE, cache, FastCGI, compression, ...):
-  [differences.md](differences.md).
+Checked on 2026-12-23 against HAProxy 3.6-dev1.
+
+- `help` lists HAProxy's commands, but these answer "Unknown command": `show activity`, `show cache`,
+  `show dev`, `show fd`, `show filter ...`, `show libs`, `show profiling`, `show tasks`, `show threads`,
+  `show trace`, `trace`, `set profiling`, `debug counters`, the `acme` commands, and of the `ssl` ones those
+  for `ca-file`, `crl-file`, `crt-list`, `jwt`, OCSP, `show ssl providers`, `show ssl sni` and `dump ssl cert`.
+- `show startup-logs` on the stats socket is empty; on the master socket it is not.
+- Everything the parser refuses (Lua, `cache`, FastCGI, `compression`, ...): the configuration does not load,
+  see [differences.md](differences.md). HTTP/3 works and is experimental.

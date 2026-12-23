@@ -104,8 +104,7 @@ not verified.
 User-visible ones; the full list is [differences.md](differences.md) and [../tradeoff.md](../tradeoff.md).
 
 - Refused at load (the config fails, it does not run without it): `compression` (planned for M5),
-  `cache`, Lua, SPOE/`filter`, FastCGI, `resolvers` and `server-template` (no run-time
-  DNS: use IP addresses or names resolved at start), OpenSSL-only keywords.
+  `cache`, Lua, most `filter` lines (`filter spoe` and `bwlim` work), FastCGI, OpenSSL-only keywords.
 - **Stats page:** `stats auth <user>:<password>` (repeatable), `stats realm`, `stats http-request
   allow | deny [deny_status <n>] | auth [realm <r>] [if|unless <cond>]` and `stats show-version` /
   `hide-version` work as in HAProxy (401 with `WWW-Authenticate`, also for the admin POST). Like
@@ -117,13 +116,7 @@ User-visible ones; the full list is [differences.md](differences.md) and [../tra
   `stats http-request` actions are refused at load. Passwords in `stats auth` are plain text in the
   config file: bind the page to a private address or use TLS on the bind.
 - TLS: ECDHE only, no finite-field DHE (`DHE-*` ciphers, `ssl-dh-param-file`; `tradeoff.md` 6.18).
-  Every current browser does ECDHE. The `ssl_c_*` fetches (the client's certificate) are missing.
-- **Check your ACL names by hand** (T430 #1): a rule naming an ACL that does not exist
-  (`use_backend b if nosuchacl`) loads, where HAProxy refuses it; a typo then silently never matches.
-- **Environment variables inside double quotes** are not expanded (T430 #11): with `P` in the
-  environment, `hdr x "${P}"` sends `${P}` where HAProxy sends the value. `bind ${P}` works.
-  `setenv`/`presetenv`/`unsetenv`/`resetenv` in `global` are refused at load (T430 #21). Of the
-  `HAPROXY_*` variables HAProxy exports, only `HAPROXY_LOCALPEER` (the host name) is set.
+  Every current browser does ECDHE.
 - Variables keep their sample type and a keep-alive `set-var` allocates nothing (T364); the
   `tune.vars.*` accounting differs from HAProxy's in four small ways (`tradeoff.md` 6.17).
 - Memory: Alcyon has one pool type since 2026-10-25 (`tradeoff.md` 6.13, 6.28); `show pools` lists them. A keep-alive
@@ -135,8 +128,7 @@ User-visible ones; the full list is [differences.md](differences.md) and [../tra
 - A chunked HTTP/1 server's trailers do not reach an HTTP/2 client (T430 #4; matters for gRPC
   through an HTTP/1 backend).
 - Known small differences being fixed: IPv4-mapped addresses in `-m ip` matching (T377), quotes and
-  `$` in the config lexer (T378), `-c` errors do not name the file and some messages are worded
-  differently (T430 #9), a Prometheus scrape omits a few families (`differences.md`,
+  `$` in the config lexer (T378), some `-c` messages are worded differently (T430 #9), a Prometheus scrape omits a few families (`differences.md`,
   "prometheus-exporter"), `monitor` in a backend is accepted without HAProxy's warning.
 - A thread blocked off-CPU (a deadlock) is not caught by the watchdog, as in HAProxy.
 - QUIC/HTTP-3 is experimental; do not enable it on the production site.
