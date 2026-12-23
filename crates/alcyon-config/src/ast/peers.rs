@@ -3,7 +3,7 @@
 
 //! `peers` sections: who the stick tables are shared with.
 
-use super::StickTableConfigAst;
+use super::{SocketTuning, StickTableConfigAst};
 use std::net::SocketAddr;
 
 /// Another process a `peers` section names.
@@ -14,6 +14,19 @@ pub struct Peer {
     pub line: usize,
     /// `shard <n>`: it is sent the keys of this part of [`PeersSection::parts`] only; all with 0.
     pub part: i32,
+    pub connect: PeerConnect,
+}
+
+/// How a peer is connected to: the options of its line that change it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PeerConnect {
+    /// `source`: where the connections come from.
+    pub source: Option<SocketAddr>,
+    pub tfo: bool,
+    pub cc: Option<String>,
+    pub md5sig: Option<String>,
+    /// `tcp-ut`, in ms.
+    pub tcp_ut: Option<u32>,
 }
 
 /// A `peers` section, with a listener for the local peer.
@@ -25,6 +38,10 @@ pub struct PeersSection {
     pub local: String,
     /// Where the others connect to.
     pub listen: SocketAddr,
+    /// `bind ... accept-proxy`: a PROXY header comes before anything else.
+    pub accept_proxy: bool,
+    /// The other options of the `bind` and `default-bind` lines.
+    pub sock: SocketTuning,
     /// The other peers, in the order written.
     pub remotes: Vec<Peer>,
     /// `shards <n>`: the keys of a table are shared out in as many parts, 0 for not at all.

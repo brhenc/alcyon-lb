@@ -2657,6 +2657,17 @@ const HAPROXY_DYNAMIC_KEYWORDS: &[&str] = &[
     "check-via-socks4", "rise", "fall", "inter", "fastinter", "downinter", "port",
 ];
 
+/// The others `HAProxy` knows on a `server` line.
+const STATIC_SERVER_KEYWORDS: &[&str] = &[
+    "cc", "enabled", "init-addr", "log-bufsize", "log-proto", "max-reuse", "namespace", "no-agent-check", "no-check", "no-check-send-proxy", "non-stick",
+    "redir", "resolve-net", "resolve-opts", "resolve-prefer", "resolvers", "socks4", "ssl-reuse", "stick", "tcp-md5sig", "tcp-ut",
+];
+
+/// `word` is a keyword name `HAProxy` knows on a `server` line.
+pub(crate) fn is_server_keyword(word: &str) -> bool {
+    HAPROXY_DYNAMIC_KEYWORDS.contains(&word) || STATIC_SERVER_KEYWORDS.contains(&word)
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let mut prev: Vec<usize> = (0..=b.len()).collect();

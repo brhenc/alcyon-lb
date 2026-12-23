@@ -778,3 +778,59 @@ fn the_address_of_a_section_withstands_strangers() {
     limit(1000).expect("limit");
     assert_eq!(p.line(), "200");
 }
+
+/// What the lines say of the connections: a PROXY header before the hello, the largest segment,
+/// and where the calls to the others come from.
+#[test]
+fn the_connections_are_made_as_the_lines_say() {
+    let run = |binary: &Path| {
+        let (at_a, at_b) = (common::reserve_addr(), common::reserve_addr());
+        let mut a = Node::new(binary, "a", &[("a", at_a), ("b", at_b)]);
+        a.edit(&[
+            (&format!("  peer a {at_a}\n"), &format!("  default-bind accept-proxy\n  default-server source 127.0.0.3\n  bind {at_a} mss 1000\n  server a\n")),
+            ("  peer b", "  server b"),
+        ]);
+        let b = std::net::TcpListener::bind(at_b).expect("bind");
+        a.start(&[]);
+        let (mut called, from) = b.accept().expect("called");
+        let mut hello = [0; 12];
+        called.read_exact(&mut hello).expect("hello");
+        assert_eq!(&hello, b"HAProxyS 2.1");
+        let said = |parts: &[&[u8]]| {
+            let mut s = TcpStream::connect(at_a).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+            let segment = nix::sys::socket::getsockopt(&s, nix::sys::socket::sockopt::TcpMaxSeg).expect("mss");
+            assert!(segment <= 1000, "{segment}");
+            for part in parts {
+                s.write_all(part).expect("hello");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let mut answer = [0; 4];
+            match s.read(&mut answer) {
+                Ok(n) => String::from_utf8_lossy(&answer[..n]).into_owned(),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => String::new(),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let hello = b"HAProxyS 2.1\na\nb 1 1\n";
+        let v1: &[u8] = b"PROXY TCP4 192.0.2.1 192.0.2.2 1 2\r\n";
+        let v2: &[u8] = b"\r\n\r\n\0\r\nQUIT\n\x20\0\0\0";
+        let answers = [
+            said(&[&[v1, hello].concat()]),
+            said(&[&[v2, hello].concat()]),
+            said(&[&[v1, b"what?\n\n"].concat()]),
+            said(&[hello]),
+        ];
+        if binary == alcyon() {
+            // HAProxy wants the header in one piece.
+            assert_eq!(said(&[&v1[..9], &v1[9..], hello]), "200\n");
+        }
+        a.terminate();
+        (from.ip().to_string(), answers)
+    };
+    let ours = run(&alcyon());
+    assert_eq!(ours, ("127.0.0.3".to_owned(), ["200\n", "200\n", "501\n", ""].map(str::to_owned)));
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        assert_eq!(ours, run(&haproxy));
+    }
+}

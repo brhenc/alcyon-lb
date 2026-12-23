@@ -14,6 +14,7 @@ mod session;
 mod show;
 
 use crate::engine::Proxy;
+use alcyon_config::ast::{PeerConnect, SocketTuning};
 use alcyon_config::{Config, PeersSection};
 use alcyon_stick_table::StickTable;
 use link::{Numbers, Parts, Shared};
@@ -81,6 +82,7 @@ pub(crate) struct Remote {
     pub(crate) addr: SocketAddr,
     /// The part of the tables it is sent, 0 for all.
     part: i32,
+    connect: PeerConnect,
     inbox: Mutex<Option<Incoming>>,
     wake: OwnedFd,
     /// Its thread found nothing to send: the next change has to wake it.
@@ -99,6 +101,7 @@ pub(crate) struct Section {
     pub(crate) name: String,
     pub(crate) local: String,
     pub(crate) listen: SocketAddr,
+    accept_proxy: bool,
     pub(crate) tables: Vec<Shared>,
     pub(crate) remotes: Vec<Remote>,
     resync: Mutex<Resync>,
@@ -178,7 +181,7 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
 fn start_section(section: &PeersSection, tables: Vec<Shared>, updates_at_once: usize) -> io::Result<Arc<Section>> {
     let remotes = section.remotes.iter().map(|p| {
         let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
-        Ok(Remote { name: p.name.clone(), addr: p.addr, part: p.part, inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
+        Ok(Remote { name: p.name.clone(), addr: p.addr, part: p.part, connect: p.connect.clone(), inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
     });
     let remotes = remotes.collect::<io::Result<Vec<_>>>()?;
     let resync = Resync::new(Instant::now(), REPLACES.load(Ordering::Relaxed), remotes.len()).in_parts(remotes.iter().map(|r| r.part).collect());
@@ -186,13 +189,22 @@ fn start_section(section: &PeersSection, tables: Vec<Shared>, updates_at_once: u
         name: section.name.clone(),
         local: section.local.clone(),
         listen: section.listen,
+        accept_proxy: section.accept_proxy,
         tables,
         remotes,
         resync: Mutex::new(resync),
         updates_at_once,
         bufsize: crate::buf::get_bufsize(),
     });
-    let listeners = crate::logfwd::sockets(crate::handover::Kind::Tcp, s.listen, 128)
+    // As before `v6only` was one: an IPv6 address takes IPv4 too, if the system says so.
+    let tuning = SocketTuning { v6only: Some(section.sock.v6only.unwrap_or(false)), ..section.sock.clone() };
+    let bind = || {
+        let backlog = tuning.backlog.and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(128);
+        let mut l = crate::listener::Listener::bind_tuned_no_listen(s.listen, backlog, 0, &tuning)?;
+        l.listen()?;
+        Ok(l.into_fd())
+    };
+    let listeners = crate::logfwd::sockets_or(crate::handover::Kind::Tcp, s.listen, bind)
         .map_err(|e| io::Error::new(e.kind(), format!("peers '{}': cannot bind {}: {e}", s.name, s.listen)))?;
     for shared in &s.tables {
         // Weak: the section holds the table.

@@ -607,6 +607,12 @@ impl Listener {
         net::listen(&self.fd, self.backlog).map_err(Into::into)
     }
 
+    /// The socket alone, for who accepts by itself.
+    #[must_use]
+    pub fn into_fd(self) -> OwnedFd {
+        self.fd
+    }
+
     /// Borrow the underlying descriptor, for registering with a [`crate::Poller`].
     #[must_use]
     pub fn borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {

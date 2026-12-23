@@ -204,18 +204,111 @@ fn what_haproxy_refuses_of_a_table() {
 }
 
 /// `HAProxy` takes these: refused by name, not dropped.
+const PAIR: &str = " bind 127.0.0.1:21001\n server A\n server B 127.0.0.1:21002";
+
+#[test]
+fn the_options_of_the_lines_reach_the_section() {
+    let one = |text: &str| {
+        let c = config(&format!("peers p\n{text}\n{TABLE}"));
+        assert!(warnings(&c).is_empty(), "{:?}", warnings(&c));
+        c.peers[0].clone()
+    };
+    let plain = one(PAIR);
+    assert!(!plain.accept_proxy && plain.sock == alcyon_config::ast::SocketTuning::default() && plain.remotes[0].connect.source.is_none());
+    // `default-bind` adds to the one listener there is, before its line or after it.
+    let bind = "accept-proxy backlog 9 mss 1000 tcp-ut 3s v4v6";
+    for text in [
+        PAIR.replace(":21001", &format!(":21001 {bind}")),
+        format!(" default-bind {bind}\n{PAIR}"),
+        format!("{PAIR}\n default-bind {bind}"),
+        format!(" default-bind mss 9\n default-bind accept-proxy\n{}", PAIR.replace(":21001", ":21001 backlog 9 mss 1000 tcp-ut 3s v4v6")),
+        format!(" default-bind {bind}\n peer A 127.0.0.1:21001\n peer B 127.0.0.1:21002"),
+    ] {
+        let p = one(&text);
+        let sock = (p.sock.backlog, p.sock.mss, p.sock.tcp_user_timeout.map(|d| d.as_secs()), p.sock.v6only);
+        assert_eq!((p.accept_proxy, sock), (true, (Some(9), Some(1000), Some(3), Some(false))), "{text}");
+        assert_eq!(p.listen.to_string(), "127.0.0.1:21001");
+    }
+    let server = "source 127.0.0.3:7 tcp-ut 3s cc reno tfo tcp-md5sig k";
+    let p = one(&format!("{PAIR} {server}\n server C 127.0.0.1:21003"));
+    let all = |p: &alcyon_config::ast::Peer| {
+        let p = &p.connect;
+        (p.source.map(|s| s.to_string()), p.tcp_ut, p.cc.clone(), p.tfo, p.md5sig.clone())
+    };
+    assert_eq!(all(&p.remotes[0]), (Some("127.0.0.3:7".into()), Some(3000), Some("reno".into()), true, Some("k".into())));
+    assert_eq!(all(&p.remotes[1]), (None, None, None, false, None));
+    // Of the lines after it only.
+    let p = one(&format!("{PAIR}\n default-server source 127.0.0.4 cc reno\n server C 127.0.0.1:21003\n server D 127.0.0.1:21004 source 127.0.0.5"));
+    let sources: Vec<_> = p.remotes.iter().map(|r| r.connect.source.map(|s| s.to_string())).collect();
+    assert_eq!(sources, [None, Some("127.0.0.4:0".to_string()), Some("127.0.0.5:0".to_string())]);
+    assert_eq!((p.remotes[0].connect.cc.as_deref(), p.remotes[2].connect.cc.as_deref()), (None, Some("reno")));
+}
+
+#[test]
+fn an_option_without_effect_is_said() {
+    let said = |text: &str| {
+        let c = config(&format!("peers p\n{text}\n{TABLE}"));
+        assert_eq!(c.peers.len(), 1);
+        warnings(&c).iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    let on_bind = said(&PAIR.replace(":21001", ":21001 name x nice 3 maxconn 9 accept-proxy"));
+    assert_eq!(on_bind, ["name", "nice", "maxconn"].map(|w| format!("'bind 127.0.0.1:21001' : '{w}' has no effect in a 'peers' section.")));
+    assert_eq!(said(&format!(" default-bind id 7\n{PAIR}")), ["'default-bind id' : 'id' has no effect in a 'peers' section."]);
+    assert_eq!(said(&format!("{PAIR} cookie x observe layer4")), ["cookie", "observe"].map(|w| format!("'server B' : '{w}' has no effect on a peer.")));
+    assert_eq!(said(&format!(" shards 3\n default-server weight 3 shard 2\n{PAIR}")), ["weight", "shard"].map(|w| format!("'default-server' : '{w}' has no effect on a peer.")));
+    // HAProxy's words, for each server that has it.
+    let ignored = |n: &str| format!("'server {n}' : init_addr, resolvers, check and agent are ignored for peers.");
+    let proxy = "'send-proxy*' server option is unsupported there, ignoring it";
+    assert_eq!(said(&format!("{PAIR} init-addr last")), [ignored("B")]);
+    assert_eq!(said(&format!(" default-server check\n{PAIR}")), [ignored("A"), ignored("B")]);
+    assert_eq!(said(&format!(" default-server send-proxy\n{PAIR}")), [proxy, proxy]);
+    assert_eq!(said(&format!("{PAIR} send-proxy-v2 proxy-v2-options crc32c")), [proxy]);
+    // Nothing is logged there, on either side.
+    let log = "'log' has no effect in a 'peers' section: nothing is logged there.";
+    assert_eq!(said(&format!(" log 127.0.0.1:514 local0\n{PAIR}")), [log]);
+    assert_eq!(said(&format!(" log global\n no log\n{PAIR}")), [log]);
+    for text in [" default-bind accept-proxy", " default-server tfo", " log global"] {
+        let c = parse_config(&format!("peers p\n{text}\n")).expect("loads");
+        assert!(warnings(&c).last().expect("a warning").starts_with("Removing incomplete section 'peers p'"));
+    }
+}
+
+#[test]
+fn what_is_refused_of_an_option() {
+    let bind = |w: &str| PAIR.replace(":21001", &format!(":21001 {w}"));
+    for (text, why) in [
+        (bind("foo"), "'bind 127.0.0.1:21001' in section 'peers': unknown keyword 'foo'"),
+        (bind("mss"), "'bind 127.0.0.1:21001' in section 'peers' : 'mss' : "),
+        (format!(" default-bind foo\n{PAIR}"), "'default-bind foo' in section 'peers': unknown keyword 'foo'"),
+        (format!(" default-server foo\n{PAIR}"), "unknown keyword 'foo'. Hint: no address was expected for this server."),
+        (format!("{PAIR} foo"), "'server A/B' : unknown keyword 'foo'"),
+        (format!("{PAIR} inter"), "'server A/B' : 'inter' expects a delay as argument."),
+        (" peer A 127.0.0.1:21001 accept-proxy".to_string(), "'server A/A' : unknown keyword 'accept-proxy'"),
+        (format!(" log\n{PAIR}"), "log : expects <address> and <facility> or global as arguments"),
+        (format!(" log 127.0.0.1:514 nowhere\n{PAIR}"), "nowhere"),
+    ] {
+        refused(&format!("peers p\n{text}\n"), why);
+    }
+}
+
 #[test]
 fn what_alcyon_does_not_do() {
     let a = "peers p\n peer A 127.0.0.1:21001\n";
-    for line in ["default-server ssl", "default-bind ssl", "log global"] {
-        let word = line.split(' ').next().unwrap_or("");
-        refused(&format!("{a} {line}\n"), &format!("'{word}' in a 'peers' section is not supported by Alcyon"));
+    for word in ["default-server", "default-bind"] {
+        refused(&format!("{a} {word} ssl\n"), "'ssl' is not supported by Alcyon in a 'peers' section");
     }
-    refused(&format!("{a} peer B 127.0.0.1:21002 ssl\n"), "'ssl' is not supported by Alcyon for a peer");
+    refused(&format!("{a} peer B 127.0.0.1:21002 ssl verify none\n"), "'ssl' is not supported by Alcyon in a 'peers' section");
+    refused("peers p\n bind 127.0.0.1:21001 ssl\n server A\n", "'ssl' is not supported by Alcyon in a 'peers' section");
+    for word in ["accept-proxy-v2", "accept-netscaler-cip 5"] {
+        let name = word.split(' ').next().expect("a word");
+        refused(&format!("peers p\n bind 127.0.0.1:21001 {word}\n server A\n"), &format!("'{name}' is not supported by Alcyon in a 'peers' section"));
+    }
+    refused(&format!("{a} peer B 127.0.0.1:21002 socks4 127.0.0.1:1\n"), "'socks4' is not supported by Alcyon in a 'peers' section");
+    refused(&format!("{a} peer B 127.0.0.1:21002 source 127.0.0.1:7-9\n"), "a range of ports for 'source' is not supported by Alcyon for a peer");
+    refused(&format!("{a} peer B 127.0.0.1:21002 source 0.0.0.0 interface lo\n"), "'interface' is not supported");
     refused(&format!("{a} peer B 127.0.0.1:99999\n"), "'server A/B' : invalid port '99999'");
     refused(&format!("{a} peer B unix@/tmp/b\n"), "only a TCP address is supported by Alcyon for a peer");
     refused("peers p\n peer A unix@/tmp/a\n", "only a TCP address is supported by Alcyon in a 'peers' section");
-    refused("peers p\n bind 127.0.0.1:21001 ssl\n server A\n", "'ssl' is not supported by Alcyon in a 'peers' section");
 }
 
 #[test]

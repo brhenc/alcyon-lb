@@ -175,7 +175,7 @@ without it. HAProxy accepts them (when built with the feature).
 | Lua | `lua-load`, `lua-load-per-thread`, `lua-prepend-path`, `tune.lua.*`, `http-request` / `http-response` actions `lua.<name>`, `tcp-request ... lua.<name>` ("lua actions require Lua support"), `lua.<name>` fetches and converters in `%[...]`, `use-service` as a section keyword and `tcp-request content use-service` (`http-request use-service prometheus-exporter` works, see below) |
 | SPOE and filters | `filter compression`, and any `filter` line other than `filter spoe` in a frontend and `filter bwlim-in` / `filter bwlim-out` in per-stream mode (`default-limit` / `default-period`, with `set-bandwidth-limit` in `http-request`, `http-response` and `tcp-request content`); the bwlim shared mode (`key` / `table` / `limit` / `period`) is refused. `filter spoe` is supported (C0388) for the `on-frontend-http-request` event only: SPOP connections (`mode spop` backends), `spoe-agent` / `spoe-message` / `spoe-group` config files, and AGENT-ACK `set-var` / `unset-var` writes as `<scope>.<var-prefix>.<name>`. `send-spoe-group` (C0389) is supported in `tcp-request content`, `http-request` and `http-response`: the group's messages go out over the engine's connection and ACK actions are applied as above, with the engine and group checked at load in the rule's own frontend, as HAProxy does (a backend or listen rule finds no engine, since only a frontend holds `filter spoe`). An engine id that two frontends define is refused for `send-spoe-group` (HAProxy keeps each rule on its own frontend's agent; Alcyon resolves the engine by name at run time). Other SPOE events (`on-client-session`, `on-switching-rules`, TCP/HTTP backend and response events), `send-spoe-group` in `tcp-response content`, `send-spoe`, and `filter spoe` in backend/listen sections are refused by name. When an agent's `timeout processing` is unset, HAProxy waits indefinitely; Alcyon bounds the wait to 30s so a dead agent cannot stall a worker thread. |
 | Compression | `compression algo/type/offload/...` |
-| Peers | in a `peers` section: `default-bind`, `default-server`, `log`, TLS and any address other than `<ip>:<port>` (see "`peers` sections" below); on a `stick-table`: `nopurge`, `recv-only`, `write-to`, `srvkey`, `brates-factor` |
+| Peers | in a `peers` section: TLS, `socks4`, `accept-netscaler-cip` and any address other than `<ip>:<port>` (see "`peers` sections" below); on a `stick-table`: `nopurge`, `recv-only`, `write-to`, `srvkey`, `brates-factor` |
 | Cache | `cache` sections, `http-request cache-use`, `http-response cache-store` |
 | FastCGI | `fcgi-app` sections, `use-fcgi-app`; `server ... proto fcgi` is refused too |
 | OpenSSL-only | `ssl-engine`, `ssl-mode-async`, `ssl-propquery`, `ssl-provider`, `ssl-provider-path`, `tune.ssl.async` |
@@ -1393,10 +1393,17 @@ A CBC token whose IV is longer than 16 bytes is refused; HAProxy uses the first 
 Tables are exchanged with HAProxy (checked against 3.6-dev1) and with Alcyon, both ways: at the
 start, live, and after either side restarts. The protocol is HAProxy's, 2.1 and 2.0.
 
-Refused at load, by name: `default-bind`, `default-server`, `log`, TLS (`ssl` and what goes with it), and unix or other
-addresses than `<ip>:<port>`. `weight`, `maxconn`, `backup`, `disabled`, `enabled`, `inter` and the like do
-nothing on a peer in HAProxy either: they load with a warning.
+Refused at load, by name: TLS (`ssl`), `socks4`, `accept-netscaler-cip`, a range of ports for `source`,
+what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `source`, `shards`, `thread`,
+`expose-fd`, `idle-ping`, `label`, `level`, `severity-output` on a `bind`), and unix or other addresses than
+`<ip>:<port>`.
 
+- **Options without effect** load with a warning that says so. In HAProxy they do nothing on a peer either,
+  mostly silently: on a server `weight`, `maxconn`, `backup`, `disabled`, `inter`, `cookie` and the like, on a
+  `bind` `name`, `id`, `nice`, `mode` and the like. `maxconn` on a `bind` is one of them in Alcyon only.
+- **`log`** is checked and loads with a warning: nothing is logged there. HAProxy accepts it silently, and
+  sent nothing to it for a refused hello, a session taken over, a peer that left and a stop.
+- **`accept-proxy`**: a PROXY header that arrives in several pieces is waited for. HAProxy resets it.
 - **Reload.** The process that takes over (`-sf`, `-st`) is not taught by the one it replaces yet. It
   waits 5 seconds for it, as HAProxy does, then learns from another peer. With no other peer the
   tables start empty.

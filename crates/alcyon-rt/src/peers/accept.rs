@@ -23,6 +23,20 @@ struct Pending {
     sock: TcpStream,
     since: Instant,
     got: Vec<u8>,
+    /// A PROXY header comes first (`accept-proxy`).
+    header: bool,
+}
+
+/// Takes the PROXY header off the front; `None` when it is not one. Nothing is read from it: a
+/// peer says itself who it is.
+fn skip_header(p: &mut Pending) -> Option<()> {
+    if p.header {
+        if let Some((_, used)) = alcyon_proto::parse_proxy_header(&p.got).ok()? {
+            p.got.drain(..used);
+            p.header = false;
+        }
+    }
+    Some(())
 }
 
 /// A whole hello: the version, the caller and where what follows begins. `None` until it is
@@ -54,6 +68,12 @@ fn step(p: &mut Pending, section: &Section) -> bool {
         Ok(0) => return false,
         Err(e) => return matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
         Ok(_) => {}
+    }
+    if skip_header(p).is_none() {
+        return false;
+    }
+    if p.header {
+        return p.got.len() < HELLO;
     }
     match hello(&p.got, section) {
         Ok(Some((minor, at, used))) => {
@@ -100,7 +120,7 @@ pub(super) fn run(section: &Section, listener: &TcpListener) {
                     if pending.len() == PENDING {
                         pending.remove(0);
                     }
-                    pending.push(Pending { sock, since: now, got: Vec::new() });
+                    pending.push(Pending { sock, since: now, got: Vec::new(), header: section.accept_proxy });
                 }
                 // Out of descriptors, for one: not in a spin.
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),

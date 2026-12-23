@@ -11,9 +11,8 @@ use alcyon_peers::frame::{write_error, ErrorMessage};
 use alcyon_peers::handshake::{line, status_line, write_hello, write_status, Status, DOWNGRADED_MINOR, MINOR};
 use alcyon_peers::wire::Writer;
 use rustix::event::{poll, PollFd, PollFlags};
-use rustix::net::{AddressFamily, SocketFlags, SocketType};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -77,13 +76,10 @@ fn soon(now: Instant) -> Instant {
     now + Duration::from_millis(50 + u64::from(crate::check::random_u32() % 2000))
 }
 
-fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
-    let family = if addr.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
-    let fd = rustix::net::socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)?;
-    match rustix::net::connect(&fd, &addr) {
-        Ok(()) | Err(rustix::io::Errno::INPROGRESS) => Ok(fd.into()),
-        Err(e) => Err(e.into()),
-    }
+fn connect(remote: &Remote) -> io::Result<TcpStream> {
+    let how = &remote.connect;
+    let md5sig = how.md5sig.as_ref().map(String::as_bytes);
+    crate::raw::connect_opts(remote.addr, how.tfo, md5sig, how.source, how.cc.as_deref(), how.tcp_ut).map(|(fd, _)| fd.into())
 }
 
 fn not_now(e: &io::Error) -> bool {
@@ -194,7 +190,7 @@ impl<'a> Peer<'a> {
             State::Idle => {
                 if now >= self.at {
                     self.info.connections += 1;
-                    match connect(self.remote.addr) {
+                    match connect(self.remote) {
                         Ok(sock) => {
                             self.info.status = 100;
                             self.at = now + CONNECT;

@@ -178,6 +178,23 @@ fn accept_failed(e: &io::Error) {
 pub(crate) fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<Vec<OwnedFd>> {
     use rustix::net::{self as net, sockopt, AddressFamily, SocketFlags, SocketType};
     let want = if kind == Kind::Udp { SocketType::DGRAM } else { SocketType::STREAM };
+    sockets_or(kind, addr, || {
+        let family = if addr.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
+        let fd = net::socket_with(family, want, SocketFlags::CLOEXEC, None)?;
+        sockopt::set_socket_reuseaddr(&fd, true)?;
+        sockopt::set_socket_reuseport(&fd, true)?;
+        net::bind(&fd, &addr)?;
+        if kind == Kind::Tcp {
+            net::listen(&fd, backlog)?;
+        }
+        Ok(fd)
+    })
+}
+
+/// As [`sockets`], with the socket `bind` makes when none was inherited.
+pub(crate) fn sockets_or(kind: Kind, addr: SocketAddr, bind: impl FnOnce() -> io::Result<OwnedFd>) -> io::Result<Vec<OwnedFd>> {
+    use rustix::net::{sockopt, SocketType};
+    let want = if kind == Kind::Udp { SocketType::DGRAM } else { SocketType::STREAM };
     let mut out: Vec<OwnedFd> = crate::handover::take_inherited_all(kind, addr)
         .into_iter()
         .filter(|fd| {
@@ -187,15 +204,7 @@ pub(crate) fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<
         })
         .collect();
     if out.is_empty() {
-        let family = if addr.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
-        let fd = net::socket_with(family, want, SocketFlags::CLOEXEC, None)?;
-        sockopt::set_socket_reuseaddr(&fd, true)?;
-        sockopt::set_socket_reuseport(&fd, true)?;
-        net::bind(&fd, &addr)?;
-        if kind == Kind::Tcp {
-            net::listen(&fd, backlog)?;
-        }
-        out.push(fd);
+        out.push(bind()?);
     }
     for fd in &out {
         crate::handover::expose_kind(kind, addr, fd.as_fd())?;
