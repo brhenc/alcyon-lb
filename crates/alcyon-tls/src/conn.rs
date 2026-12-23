@@ -264,6 +264,49 @@ pub struct TlsCtx {
     /// `tune.ssl.hard-maxrecord`): every record this connection sends carries at most this
     /// many plaintext bytes. 0 means no limit.
     maxrecord: u32,
+    /// The suite of the `ServerHello`, for the fetches of a request in the early data.
+    early_suite: Option<rustls24::crypto::CipherSuite>,
+    /// Early data not read yet (`allow-0rtt`).
+    early: Option<Box<EarlyBuf>>,
+}
+
+/// The early data of one connection until the stream layer has read it: a chunk of the TLS
+/// output pool, which its limit (`max_early_data_size`) never outgrows.
+#[derive(Debug)]
+struct EarlyBuf {
+    data: Vec<u8>,
+    read: usize,
+}
+
+impl EarlyBuf {
+    /// An empty buffer; `None` when there is no memory for one: the connection is refused then.
+    fn new() -> Option<Self> {
+        TLS_TX.take_counted(TxChunk::made).map(|mut c| Self { data: std::mem::take(&mut c.0), read: 0 })
+    }
+}
+
+impl Drop for EarlyBuf {
+    fn drop(&mut self) {
+        let hw = self.data.len();
+        release_chunk(std::mem::take(&mut self.data), true, hw);
+    }
+}
+
+/// Gives a chunk back, wiped (`tune.alcyon.ssl-zero-buffers`) as far as `hw`, the most it held.
+fn release_chunk(mut v: Vec<u8>, pooled: bool, hw: usize) {
+    // `on-free`: a chunk going back to the pool is wiped by `TxChunk::drop` when the pool
+    // frees it (T553); one that is not pooled is freed here, so it is wiped here.
+    if !(pooled && alcyon_alloc::ssl_wipe_deferred()) {
+        // `clear` and `drain` leave the old bytes past `len`: they are still in the capacity.
+        if hw > v.len() {
+            v.resize(hw, 0);
+        }
+        alcyon_alloc::wipe_ssl_fast(&mut v);
+    }
+    v.clear();
+    if pooled {
+        TLS_TX.give_counted(TxChunk(v));
+    }
 }
 
 impl Drop for TlsCtx {
@@ -300,6 +343,8 @@ impl TlsCtx {
             tls12: false,
             hello_seen: false,
             maxrecord: 0,
+            early_suite: None,
+            early: None,
         }
     }
 
@@ -401,22 +446,7 @@ impl TlsCtx {
             return;
         }
         self.tx_hw = self.tx_hw.max(self.tx.len());
-        let mut v = std::mem::take(&mut self.tx);
-        let pooled = std::mem::take(&mut self.tx_pooled);
-        // `on-free`: a chunk going back to the pool is wiped by `TxChunk::drop` when the pool
-        // frees it (T553); one that is not pooled is freed here, so it is wiped here.
-        if !(pooled && alcyon_alloc::ssl_wipe_deferred()) {
-            // `clear` and `drain` leave the old bytes past `len`: they are still in the capacity.
-            if self.tx_hw > v.len() {
-                v.resize(self.tx_hw, 0);
-            }
-            alcyon_alloc::wipe_ssl_fast(&mut v);
-        }
-        v.clear();
-        self.tx_hw = 0;
-        if pooled {
-            TLS_TX.give_counted(TxChunk(v));
-        }
+        release_chunk(std::mem::take(&mut self.tx), std::mem::take(&mut self.tx_pooled), std::mem::take(&mut self.tx_hw));
     }
 
     /// Capacity of the ciphertext buffer this session holds now (0 while it has none).
@@ -546,11 +576,36 @@ impl TlsCtx {
                 let disjoint = !ours.is_empty()
                     && hello.alpn().is_some_and(|mut theirs| theirs.all(|t| !ours.iter().any(|o| o.as_ref() == t)));
                 let config = Arc::clone(if disjoint { &bind.no_alpn } else { &bind.config });
+                // What a request in the early data may ask before rustls has a finished
+                // connection to tell it from.
+                let takes_early = config.max_early_data_size > 0;
+                let (sni, alpn) = if takes_early {
+                    let sni = hello.server_name().map(|n| n.as_ref().to_string());
+                    // rustls takes the first of ours the client offers.
+                    let ours = config.alpn_protocols.iter().map(AsRef::<[u8]>::as_ref);
+                    let alpn = ours.into_iter().find(|o| hello.alpn().is_some_and(|mut theirs| theirs.any(|t| t == *o)));
+                    (sni, alpn.map(<[u8]>::to_vec))
+                } else {
+                    (None, None)
+                };
                 let start = self.tx.len();
                 let next = accepted.choose_config(config, &mut self.tx);
                 self.tls12 = server_hello_is_tls12(&self.tx[start..]);
+                if takes_early {
+                    self.tls_info.sni = sni;
+                    self.tls_info.alpn = alpn;
+                    self.early_suite = server_hello_suite(&self.tx[start..]);
+                }
                 self.server_next(next?, bind)?;
                 // The rest of the input may hold more of the client's flight.
+                Ok(false)
+            }
+            Srv::Early(data, n) => {
+                self.take_early(&data)?;
+                let mut data = data;
+                alcyon_alloc::wipe_ssl_fast(&mut data);
+                self.session = Some(Session::ServerHs(n, bind));
+                // The input may hold more of it, or the client's `Finished`.
                 Ok(false)
             }
             Srv::VerifyClient(v) => {
@@ -627,10 +682,58 @@ impl TlsCtx {
         self.tls_info.client_chain.as_deref()
     }
 
+    /// Keeps early data for [`Self::read_early`]. rustls has checked the limit, which is at most
+    /// the chunk's size.
+    fn take_early(&mut self, data: &[u8]) -> Result<(), Error> {
+        let info = &mut self.tls_info;
+        if !info.early_rcvd {
+            info.early_rcvd = true;
+            info.early_pending = true;
+            // Early data comes under a pre-shared key, and only TLS 1.3 has any.
+            info.session_resumed = true;
+            info.protocol_version = Some("TLSv1.3".to_string());
+            info.cipher = self.early_suite.map(|s| format!("{s:?}"));
+            info.keysize = self.early_suite.and_then(keysize_of);
+            info.capture = self.hello_tap.take().and_then(|t| t.into_capture());
+        }
+        if self.early.is_none() {
+            self.early = Some(Box::new(EarlyBuf::new().ok_or_else(|| Error::General("no memory for early data".into()))?));
+        }
+        match &mut self.early {
+            Some(b) if data.len() <= b.data.capacity() - b.data.len() => b.data.extend_from_slice(data),
+            _ => return Err(Error::General("early data outgrew its buffer".into())),
+        }
+        Ok(())
+    }
+
+    /// Whether early data is left to read.
+    #[must_use]
+    pub const fn has_early(&self) -> bool {
+        self.early.is_some()
+    }
+
+    /// Copies early data the client sent into `dst`: how much, 0 when none is left.
+    pub fn read_early(&mut self, dst: &mut [u8]) -> usize {
+        let Some(b) = &mut self.early else { return 0 };
+        let left = &b.data[b.read..];
+        let n = left.len().min(dst.len());
+        dst[..n].copy_from_slice(&left[..n]);
+        b.read += n;
+        // While the handshake runs more may come, and it counts against the same chunk.
+        if self.handshake_done && b.read == b.data.len() {
+            self.early = None;
+        }
+        n
+    }
+
     /// The handshake is done: what it settled, for the logs and the `ssl_*` fetches.
     fn finish(&mut self, outputs: ConnectionOutputs, sni: Option<String>) {
         self.handshake_done = true;
+        if self.early.as_ref().is_some_and(|b| b.read == b.data.len()) {
+            self.early = None;
+        }
         let info = &mut self.tls_info;
+        info.early_pending = false;
         info.sni = sni;
         info.cipher = outputs.negotiated_cipher_suite().map(|cs| format!("{:?}", cs.suite()));
         info.curve = outputs.negotiated_key_exchange_group().map(|g| curve_name(g.name()));
@@ -788,6 +891,7 @@ impl TlsCtx {
 enum Srv {
     Wait(NeedsInput<ServerSide>),
     Hello(rustls24::server::Accepted<rustls24::Tcp>),
+    Early(Vec<u8>, NeedsInput<ServerSide>),
     VerifyClient(rustls24::VerifyPeerIdentity<ServerSide, rustls24::Tcp>),
     Done(rustls24::split::SplitConnection<ServerSide>),
 }
@@ -798,6 +902,10 @@ fn srv_state(s: ServerHandshake) -> Result<Srv, Error> {
     Ok(match s {
         ServerHandshake::NeedsInput(n) => Srv::Wait(n),
         ServerHandshake::Accepted(a) => Srv::Hello(a),
+        ServerHandshake::EarlyData(e) => {
+            let (data, next) = e.into_next();
+            Srv::Early(data, next)
+        }
         ServerHandshake::VerifyClientIdentity(v) => Srv::VerifyClient(v),
         ServerHandshake::Complete(c) => Srv::Done(c.split()?), _ => return Err(Error::General("unexpected server handshake state".into())),
     })
@@ -894,6 +1002,17 @@ fn pump<S: rustls24::SideData>(t: &mut Traffic<S>, tx: &mut Vec<u8>) {
     if let Some(send) = t.send.as_mut() {
         let _ = send.write(rustls24::crypto::cipher::OutboundPlain::new_empty(), tx);
     }
+}
+
+/// The suite of the `ServerHello` that starts `out`; `None` when it is something else.
+fn server_hello_suite(out: &[u8]) -> Option<rustls24::crypto::CipherSuite> {
+    // Record header (5), handshake header (4), version (2), random (32), session id.
+    if out.first() != Some(&0x16) || out.get(5) != Some(&2) {
+        return None;
+    }
+    let at = 44 + usize::from(*out.get(43)?);
+    let id = u16::from_be_bytes([*out.get(at)?, *out.get(at + 1)?]);
+    Some(rustls24::crypto::CipherSuite::from(id))
 }
 
 /// Whether the `ServerHello` at the start of `out` chose a TLS 1.2 suite (TLS 1.3's are 0x13xx).
@@ -1058,6 +1177,32 @@ mod pool_tests {
     /// `Pool::take` and the prefill make a chunk with `Poolable::try_new`: it has the size of
     /// every other `tls_tx` chunk (not capacity 0, which `keep` refuses on the way back), and
     /// goes to the pool on drop.
+    #[test]
+    fn the_suite_is_read_off_a_server_hello_only() {
+        let mut hello = vec![0u8; 80];
+        hello[0] = 0x16;
+        hello[5] = 2;
+        hello[43] = 32;
+        hello[76..78].copy_from_slice(&[0x13, 0x02]);
+        assert_eq!(super::server_hello_suite(&hello), Some(rustls24::crypto::CipherSuite::TLS13_AES_256_GCM_SHA384));
+        assert_eq!(super::server_hello_suite(&hello[..60]), None);
+        hello[0] = 0x15;
+        assert_eq!(super::server_hello_suite(&hello), None);
+        assert_eq!(super::server_hello_suite(&[]), None);
+    }
+
+    #[test]
+    fn early_data_is_read_in_pieces_and_never_outgrows_its_chunk() {
+        let mut t = super::TlsCtx::new(true, None, None);
+        t.take_early(b"abc").unwrap();
+        t.take_early(b"de").unwrap();
+        let mut dst = [0u8; 4];
+        assert_eq!((t.read_early(&mut dst), &dst), (4, b"abcd"));
+        assert_eq!((t.read_early(&mut dst), dst[0]), (1, b'e'));
+        assert_eq!(t.read_early(&mut dst), 0);
+        assert!(t.take_early(&vec![0; super::TX_CAP]).is_err());
+    }
+
     #[test]
     fn a_chunk_the_pool_makes_has_the_chunk_size_and_is_kept_when_given_back() {
         alcyon_alloc::drain_local_pools();

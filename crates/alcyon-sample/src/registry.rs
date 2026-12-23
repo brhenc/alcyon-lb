@@ -4848,7 +4848,7 @@ impl Registry {
                     return None;
                 }
                 let ssl = ctx.ssl_fc();
-                ssl.used.then_some(Sample::Sint(i64::from(ssl.c_verify)))
+                (ssl.used && !early_pending(&ssl)).then(|| Sample::Sint(i64::from(ssl.c_verify)))
             },
         });
         self.register_fetch(FetchDesc {
@@ -4856,7 +4856,7 @@ impl Registry {
             out_type: SampleType::Sint,
             func: |ctx, _args| {
                 let ssl = ctx.ssl_fc();
-                ssl.used.then_some(Sample::Sint(i64::from(ssl.c_err)))
+                (ssl.used && !early_pending(&ssl)).then(|| Sample::Sint(i64::from(ssl.c_err)))
             },
         });
         self.register_fetch(FetchDesc {
@@ -4864,7 +4864,7 @@ impl Registry {
             out_type: SampleType::Sint,
             func: |ctx, _args| {
                 let ssl = ctx.ssl_fc();
-                ssl.used.then_some(Sample::Sint(i64::from(ssl.c_ca_err)))
+                (ssl.used && !early_pending(&ssl)).then(|| Sample::Sint(i64::from(ssl.c_ca_err)))
             },
         });
         self.register_fetch(FetchDesc {
@@ -4936,17 +4936,26 @@ impl Registry {
             out_type: SampleType::Bin,
             func: |ctx, _args| keylog_bytes(ctx, alcyon_tls::keylog::Secret::ClientRandom),
         });
-        // `ssl_fc_has_early`: no 0-RTT in Alcyon/rustls, so a TLS connection reports `0`;
+        // `ssl_fc_has_early`: the request came in early data and the handshake is not over;
         // a plaintext one yields no sample (`ssl_fc`'s `used` is the TLS test).
         self.register_fetch(FetchDesc {
             name: "ssl_fc_has_early",
             out_type: SampleType::Bool,
-            func: |ctx, _args| ctx.ssl_fc().used.then_some(Sample::Bool(false)),
+            func: |ctx, _args| ctx.ssl_fc().used.then(|| Sample::Bool(early_pending(&ctx.ssl_fc()))),
+        });
+        // `ssl_fc_early_rcvd`: early data was taken, whatever became of the handshake since.
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_early_rcvd",
+            out_type: SampleType::Bool,
+            func: |ctx, _args| {
+                let ssl = ctx.ssl_fc();
+                ssl.used.then(|| Sample::Bool(ssl.tls_info.is_some_and(|i| i.early_rcvd)))
+            },
         });
         self.register_fetch(FetchDesc {
             name: "ssl_c_used",
             out_type: SampleType::Bool,
-            func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().has_crt)),
+            func: |ctx, _args| (!early_pending(&ctx.ssl_fc())).then(|| Sample::Bool(ctx.ssl_fc().has_crt)),
         });
         self.register_fetch(FetchDesc {
             name: "ssl_c_san",
@@ -12398,6 +12407,13 @@ mod ssl_c_verify_tests {
         assert_eq!(r.eval("ssl_c_ca_err", &[], none, &ctx), Some(Sample::Sint(0)));
         assert_eq!(r.eval("ssl_c_used", &[], none, &ctx), Some(Sample::Bool(true)));
     }
+}
+
+/// The request came in TLS early data and the handshake is not finished: what the client proves
+/// with its `Finished`, its certificate among it, is not known yet (`HAProxy`'s
+/// `CO_FL_WAIT_XPRT`), so the `ssl_c_*` fetches have no sample.
+fn early_pending(ssl: &SslFacts<'_>) -> bool {
+    ssl.tls_info.is_some_and(|i| i.early_pending)
 }
 
 thread_local! {

@@ -3693,6 +3693,7 @@ impl TcpSession {
 
     /// Whether the client connection is TLS and its handshake is not done yet.
     #[must_use]
+    #[inline]
     pub fn cli_tls_handshaking(&self) -> bool {
         matches!(&self.cli_xprt, ClientXprt::Tls(t) if !t.handshake_done())
     }
@@ -5558,12 +5559,12 @@ impl TcpSession {
                 // The transport handshake (the TLS accept) can complete while no plaintext
                 // byte is returned; that is a state change, so the pass re-arms the client
                 // deadline with `timeout client` (R6).
-                let hs_done = self.cli_xprt.is_ready();
+                let hs_done = !self.cli_tls_handshaking();
                 let dst = self.core.req.writable();
                 let asked = dst.len();
                 let r = self.cli.recv(&mut self.cli_xprt, dst)?;
                 self.cli_cant_recv = self.polls_cli() && self.cli_xprt.drained(r, asked);
-                if !hs_done && self.cli_xprt.is_ready() {
+                if !hs_done && !self.cli_tls_handshaking() {
                     changed = true;
                 }
                 match r {
@@ -6752,6 +6753,9 @@ impl TcpSession {
     fn cli_timer_live(&self) -> bool {
         let owner_busy = self.h2_owner().is_some_and(|o| !o.children.is_empty());
         self.core.cli_timer_live(&self.facts, owner_busy, self.mux_pending_output())
+            // A whole request held by `wait-for-handshake`: the client owes its `Finished`.
+            || (self.cli_xprt.early_pending()
+                && self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect)))
     }
 
     /// The earliest deadline across both sides, for the scheduler's wait queue.
@@ -6804,6 +6808,9 @@ impl TcpSession {
         } else {
             self.has_pending_output()
         };
+        // A response to a request in early data cannot be written before the client's `Finished`
+        // is read: polling a writable socket for it would spin.
+        let writable = has_pending && !self.cli_xprt.early_pending();
         // `cli_xprt.wants_write()` is the TLS term. A handshake is mostly the server
         // talking, and the condition below it -- "we have a response queued" -- is false
         // throughout one, so without this the connection is never polled for writability
@@ -6813,7 +6820,7 @@ impl TcpSession {
             // for readability then, the level-triggered poller woke the session for the
             // bytes left in the socket over and over, a core spinning (T235).
             read: self.cli_state.can_read() && !self.req.is_full() && self.h2_ctx.as_ref().is_none_or(|h| h.wants_input()),
-            write: self.cli_state.can_write() && (has_pending || self.cli_xprt.wants_write()),
+            write: self.cli_state.can_write() && (writable || self.cli_xprt.wants_write()),
         }
     }
 

@@ -49,6 +49,11 @@ pub struct RustlsTlsInfo {
     pub crt_name: Option<std::sync::Arc<str>>,
     /// The connection's secrets (`tune.ssl.keylog on`, server side); `None` without the key log.
     pub keylog: Option<Box<crate::keylog::Secrets>>,
+    /// The client sent TLS 1.3 early data and the bind took it (`allow-0rtt`).
+    pub early_rcvd: bool,
+    /// [`Self::early_rcvd`], and the handshake is not finished: what was read so far may be a
+    /// replay, and nothing the client proves with its `Finished` is known.
+    pub early_pending: bool,
 }
 
 /// The certificate a connection presented: a shared handle into its bind's resolver
@@ -92,6 +97,8 @@ impl Default for RustlsTlsInfo {
             capture: None,
             crt_name: None,
             keylog: None,
+            early_rcvd: false,
+            early_pending: false,
         }
     }
 }

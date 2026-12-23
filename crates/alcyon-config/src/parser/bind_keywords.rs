@@ -140,7 +140,6 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("process", 1),
     refuse!("severity-output", 1),
     refuse!("shards", 1),
-    refuse!("allow-0rtt", 0),
     refuse!("ca-sign-file", 1),
     refuse!("ca-sign-pass", 1),
     refuse!("client-sigalgs", 1),

@@ -6960,6 +6960,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 min_ver: None,
                 max_ver: None,
                 tls_tickets: None,
+                allow_0rtt: None,
                 tls_ticket_keys: None,
                 no_alpn: false,
                 ssl_maxrecord: 0,
@@ -8518,6 +8519,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     min_ver: None,
                     max_ver: None,
                     tls_tickets: None,
+                    allow_0rtt: None,
                 tls_ticket_keys: None,
                     no_alpn: false,
                     ssl_maxrecord: 0,
@@ -13545,6 +13547,9 @@ fn init_client_session(
     // (the downgrade `bind_tls` refuses to start with); a failed handshake closes it.
     if let Some(xprt) = tls_xprt {
         sess.cli_xprt = xprt;
+        if mode == Mode::Http {
+            sess.cli_xprt.set_early_http();
+        }
         // T320: `SslRate`; `CurrSslConns` and `CumSslConns` are the transport's own.
         crate::stats::ssl_conn_accepted(proxies[proxy_idx].calculate_max_counters);
     }
@@ -21142,6 +21147,11 @@ impl EngineDispatcher<'_> {
                         let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess));
                         sc_gpc_rule(proxies, &entry.sess.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
                     }
+                    alcyon_config::HttpReqAction::WaitForHandshake => {
+                        if hold_for_handshake(&mut entry.sess, be_stage, rule_idx) {
+                            return Ok(RuleFlow::Suspend);
+                        }
+                    }
                     alcyon_config::HttpReqAction::Pause { time_ms, expr: _ } => {
                         // `http_action_pause`: the wait starts once (the stream's `body_wait`
                         // holds its deadline across the yields, as a tarpit's does), and the
@@ -21328,6 +21338,12 @@ impl EngineDispatcher<'_> {
                 Ok(RuleFlow::Suspend) => return None,
                 Ok(RuleFlow::Next) => {}
             }
+        }
+
+        // RFC 8470: the server is told that the request may be a replay. After the frontend's
+        // rules, one of which may have waited for the handshake; a header the client sent stays.
+        if entry.sess.cli_xprt.early_pending() && !resume_be && !mark_early_request(&mut entry.sess) {
+            return Self::request_no_room(entry, proxies, step_emit);
         }
 
         // `option http-restrict-req-hdr-names` (frontend): the check runs after the frontend's
@@ -23807,6 +23823,25 @@ fn add_req_connection(sess: &mut crate::proxy::StreamCore, facts: &crate::proxy:
             t.req_adj = t.req_adj.wrapping_sub_unsigned((b"connection".len() + tok.len()) as u64);
         }
     }
+}
+
+/// `wait-for-handshake`: whether the request waits. It is held as for a body, so `timeout
+/// client` ends the wait with a 408.
+#[cold]
+#[inline(never)]
+fn hold_for_handshake(sess: &mut TcpSession, backend: bool, rule: usize) -> bool {
+    let wait = sess.cli_xprt.early_pending().then_some(crate::txn::BodyWait { backend, rule, deadline: Tick::ETERNITY, tarpit: false, inspect: false, resolve: false });
+    if let Some(t) = sess.strm.txn.as_mut() {
+        t.body_wait = wait;
+    }
+    wait.is_some()
+}
+
+/// Adds `Early-Data: 1` to a request that has no such header. False when it does not fit.
+#[cold]
+#[inline(never)]
+fn mark_early_request(sess: &mut TcpSession) -> bool {
+    sess.htx_slice().is_some_and(|h| h.headers().any(|(k, _)| k.eq_ignore_ascii_case("early-data"))) || add_req_header_fit(sess, "Early-Data", "1")
 }
 
 fn add_req_header(sess: &mut crate::proxy::StreamCore, name: &str, val: &str) {
