@@ -3892,9 +3892,12 @@ class VtcExecutor:
                         elif opts[idx] == "-S":
                             master_args += ["-S", os.path.join(self.tmpdir, f"{haproxy_id}.master.sock")]
                         elif opts[idx] == "-arg" and idx + 1 < len(opts):
-                            # Consume `-arg <args>` without forwarding: Alcyon refuses `-L` and
-                            # `-dMno-merge,tag` used as boilerplate in balance-*/log_cbor.vtc.
+                            # `-L <name>` says which peer the process is. The others (`-m`,
+                            # `-dMno-merge,tag`) are boilerplate and are not passed on.
                             idx += 1
+                            words = opts[idx].strip('"').split()
+                            if words[:1] == ["-L"]:
+                                master_args += words[:2]
                         elif opts[idx] in ("-conf", "-conf-OK", "-conf-BAD"):
                             conf_type = opts[idx]
                         elif opts[idx] == "-start":

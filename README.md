@@ -25,7 +25,7 @@ where HAProxy's maturity matters.
   converters, stick tables and `track-sc`, health checks, load-balancing algorithms, the stats
   page and the stats socket CLI.
 - Keywords Alcyon does not implement are refused when the configuration is loaded rather than
-  accepted and ignored. Among them are `peers` sections, `cache`, `fcgi-app`, Lua and SPOE.
+  accepted and ignored. Among them are `cache`, `fcgi-app`, Lua and SPOE.
 
 ## How it is tested
 

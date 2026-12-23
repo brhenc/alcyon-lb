@@ -145,7 +145,7 @@ rules). PROXY protocol v1/v2 (`alcyon-proto/src/proxy_protocol.rs`) and WebSocke
 `alcyon-config` turns the text into an AST: `preproc.rs` (conditional blocks, environment
 variables), `lexer.rs`, then `parser::parse_str` (`parser/mod.rs`) into the `Config` types of
 `ast/`. Every line goes through `parser/scope.rs` first. A keyword Alcyon does not implement is
-refused there with an error naming it (Lua, `filter`, `compression`, `use-service`, `peers`,
+refused there with an error naming it (Lua, `filter`, `compression`, `use-service`,
 `cache`, `fcgi-app`, SSL engines and providers), and unimplemented `bind` and `server` options
 are refused in their own parsers. Nothing is accepted and ignored.
 
@@ -168,10 +168,18 @@ from the CLI (`patref.rs`). `alcyon-regex` compiles with `regex` (linear time) a
 `alcyon-stick-table`: one table per `stick-table` declaration, shared by all workers. Its keys are
 spread over 32 shards, each with its lock, an ebtree index and an expiry order; the counters of an
 entry are atomics, updated without a shard's lock (`design/t661-stick-table-2026-11-26.md`). `track-sc*`, `sc_*` fetches and the
-`show table` / `clear table` commands work on it. Tables are not synchronised between processes:
-`peers` is refused. `alcyon-peers` reads and writes the messages of HAProxy's peers protocol
-(`design/peers-2026-10-31.md`), and the table keeps, per shard, the order of its changes for them
-(`table/sync.rs`); nothing calls either yet, and a table without peers pays one test of a pointer per change.
+`show table` / `clear table` commands work on it.
+
+Tables with `peers <section>` are kept the same as those of other processes, Alcyon or HAProxy
+(`design/peers-2026-10-31.md`). The table keeps, per shard, the order of its changes
+(`table/sync.rs`); one without peers pays one test of a pointer per change. `alcyon-peers` reads and
+writes the messages of HAProxy's peers protocol. `alcyon-rt/src/peers/` holds the sessions, on threads of
+their own: `build_shared_state` starts, per section, one that accepts (`accept.rs`) and one per
+remote peer (`session.rs`). That one owns the connection and all that was sent and received (`link.rs`);
+the threads share the table, an inbox for a connection the peer made, and who teaches a process that
+just started (`resync.rs`). A worker never waits for a peer: it marks the entry, and writes to a
+thread's eventfd only when that thread sleeps. While changes keep coming the thread looks for them every
+millisecond.
 
 ## TLS
 

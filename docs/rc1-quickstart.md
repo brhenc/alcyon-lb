@@ -104,7 +104,7 @@ not verified.
 User-visible ones; the full list is [differences.md](differences.md) and [../tradeoff.md](../tradeoff.md).
 
 - Refused at load (the config fails, it does not run without it): `compression` (planned for M5),
-  `cache`, `peers`, Lua, SPOE/`filter`, FastCGI, `resolvers` and `server-template` (no run-time
+  `cache`, Lua, SPOE/`filter`, FastCGI, `resolvers` and `server-template` (no run-time
   DNS: use IP addresses or names resolved at start), OpenSSL-only keywords.
 - **Stats page:** `stats auth <user>:<password>` (repeatable), `stats realm`, `stats http-request
   allow | deny [deny_status <n>] | auth [realm <r>] [if|unless <cond>]` and `stats show-version` /
