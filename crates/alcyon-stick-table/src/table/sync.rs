@@ -31,7 +31,7 @@
 //! position in a log is that of a live entry.
 
 use super::{
-    state_gen, EntryFine, EntryHandle, EntryPin, KeyType, SlotSlab, StickKey, StickSlot, StickTable, StickTableError, LIVE_BIT, NO_NODE,
+    map_lock_err, shard_for, state_gen, EntryFine, EntryHandle, EntryPin, KeyType, SlotSlab, StickKey, StickSlot, StickTable, StickTableError, LIVE_BIT, NO_NODE,
     NO_SERVER_ID, SHARDS,
 };
 use crate::entry::KeyBytes;
@@ -83,6 +83,9 @@ struct SyncShard {
     told: AtomicBool,
     /// The last position of the log, or [`FILING`].
     last: AtomicU64,
+    /// The last entry a peer sent for this shard was new here, so the next one may be: a lesson is
+    /// mostly one or the other. Only a guess, which decides where [`StickTable::learn`] begins.
+    fresh: AtomicBool,
     log: Mutex<Log>,
 }
 
@@ -127,6 +130,7 @@ impl SyncState {
             stack: AtomicU32::new(NO_NODE),
             told: AtomicBool::new(false),
             last: AtomicU64::new(first),
+            fresh: AtomicBool::new(false),
             log: Mutex::new(Log { order: Eb32Tree::with_capacity(0), last: first, window }),
         };
         let values = DataType::ALL.into_iter().flat_map(|d| (0..stored.elements(d) as usize).map(move |i| (d, i))).collect();
@@ -497,7 +501,7 @@ impl StickTable {
         let updated_ns = now_ns.saturating_sub(elapsed);
         // A new entry takes its place among the expiries from `updated_ns`; one that is there
         // keeps its own until the purge comes to it, as in `HAProxy`.
-        let pin = self.pin_or_insert_at(key.as_slice(), now, updated_ns).map_err(LearnError::Table)?;
+        let pin = self.pin_learned(key.as_slice(), now, updated_ns).map_err(LearnError::Table)?;
         let slot = pin.slot();
         let mut fine = slot.fine.lock().unwrap_or_else(PoisonError::into_inner);
         let mut result = Ok(());
@@ -513,6 +517,30 @@ impl StickTable {
         // Never sooner than it would have: the peer's copy may be older than what is here.
         slot.last_touch_ns.fetch_max(updated_ns, Ordering::AcqRel);
         result
+    }
+
+    /// [`Self::pin_or_insert_at`] for a peer's entry. A new one is not looked for before it is
+    /// inserted, when the one before it was new too.
+    fn pin_learned(&self, enc_key: &[u8], now: Instant, now_ns: u64) -> Result<EntryPin<'_>, StickTableError> {
+        let shard = shard_for(enc_key);
+        let unknown = AtomicBool::new(false);
+        let fresh = self.sync.as_ref().map_or(&unknown, |s| &s.shards[shard].fresh);
+        if !fresh.load(Ordering::Relaxed) {
+            if let Some(pin) = self.pin_existing(enc_key)? {
+                return Ok(pin);
+            }
+            fresh.store(true, Ordering::Relaxed);
+        }
+        let Some((idx, pin)) = self.slab.alloc_pinned(shard, now_ns, now, &self.config) else {
+            // Full: whether another entry has to go depends on whether this one is there.
+            return self.pin_or_insert_at(enc_key, now, now_ns);
+        };
+        let guard = self.shards[shard].lock.write().map_err(map_lock_err)?;
+        let pin = self.finish_insert_locked(guard, enc_key, idx, now_ns, pin);
+        if pin.idx != idx {
+            fresh.store(false, Ordering::Relaxed);
+        }
+        Ok(pin)
     }
 
     /// Hands over `key` as the protocol has it.
