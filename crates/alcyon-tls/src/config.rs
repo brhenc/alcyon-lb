@@ -623,6 +623,8 @@ pub(crate) struct BindPlan {
     /// The maximum number of bytes of plaintext in one record (0 for no limit), from the global
     /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord`.
     pub(crate) maxrecord: usize,
+    /// `tune.ssl.keylog on`: the connections keep their TLS secrets for the fetches.
+    pub(crate) keylog: bool,
     /// `tune.ssl.cachesize`: the session-ID cache's capacity; 0 turns it off.
     pub(crate) session_cache_size: usize,
     /// `tune.ssl.lifetime`: how long a session (or ticket) can be resumed, in seconds.
@@ -664,6 +666,7 @@ impl BindPlan {
             no_ca_names: false,
             tls_tickets: true,
             maxrecord: 0,
+            keylog: false,
             session_cache_size: SESSION_CACHE_SIZE,
             session_lifetime: SESSION_LIFETIME,
             strict_sni: false,
@@ -793,6 +796,7 @@ impl BindPlan {
             no_ca_names: bind.no_ca_names(),
             tls_tickets: bind.tls_tickets.unwrap_or(true),
             maxrecord: bind.ssl_maxrecord,
+            keylog: bind.ssl_keylog,
             session_cache_size,
             session_lifetime,
             strict_sni: bind.strict_sni,
@@ -1699,6 +1703,7 @@ mod ticket_keys_for_tests {
             nice: 0,
             no_alpn: false,
             ssl_maxrecord: 0,
+            ssl_keylog: false,
             unix_mode: None,
             unix_uid: None,
             unix_gid: None,

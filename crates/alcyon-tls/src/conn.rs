@@ -306,9 +306,10 @@ impl TlsCtx {
     /// A server session, waiting for its `ClientHello`.
     #[must_use]
     pub fn accept(bind: Arc<BindTls>) -> Self {
-        let maxrecord = bind.maxrecord;
+        let (maxrecord, keylog) = (bind.maxrecord, bind.keylog);
         let mut ctx = Self::new(true, Some(Session::Hello(ServerHandshake::start(), bind)), None);
         ctx.maxrecord = maxrecord;
+        ctx.tls_info.keylog = keylog.then(crate::keylog::Secrets::new);
         ctx
     }
 
@@ -456,7 +457,14 @@ impl TlsCtx {
     /// rustls refused the handshake.
     pub fn handshake(&mut self, input: &mut dyn TlsInputBuffer) -> Result<(), Error> {
         let was_done = self.handshake_done;
-        let r = self.handshake_step(input);
+        let r = match self.tls_info.keylog.take() {
+            None => self.handshake_step(input),
+            Some(secrets) => {
+                let (r, secrets) = crate::keylog::collect(secrets, || self.handshake_step(input));
+                self.tls_info.keylog = secrets;
+                r
+            }
+        };
         // What rustls and ring left on the stack below this frame (moved-from keys, `Copy` HMAC
         // outputs, the ECDH point, assembly spills) goes before anything else runs, on every exit
         // including the step that finishes the handshake: `tune.alcyon.ssl-zero-buffers` (T462,

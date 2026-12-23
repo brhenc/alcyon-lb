@@ -619,6 +619,8 @@ pub struct BindConfig {
     /// maximum number of bytes of plaintext in one record, 0 for no limit. The effective limit
     /// is the smaller of the two (the hard cap always applies).
     pub ssl_maxrecord: usize,
+    /// `tune.ssl.keylog on` (global), applied to this SSL bind.
+    pub ssl_keylog: bool,
     /// `unix` binds only: `bind <path> mode <mode>`, the UNIX socket file's permission bits
     /// (octal), applied with `chmod` on the temporary name before the rename. `None` when the
     /// bind sets none; accepted (and ignored) on inet binds, as in `HAProxy`.
