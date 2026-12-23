@@ -5,12 +5,12 @@
 //! The `peers` section, and which of them a `stick-table ... peers` finds.
 
 use super::address::{libc_resolve_family, parse_bind_addr, parse_server_addr};
-use super::bind_keywords::is_bind_keyword;
+use super::bind_keywords::{is_bind_keyword, is_tls_keyword};
 use super::server::{is_server_keyword, parse_default_server, parse_server, ServerFrom};
 use super::{logging, proxy, warn};
 use crate::ast::global::WarnStyle;
 use crate::ast::{
-    BackendSection, DefaultServerConfig, FrontendSection, ListenSection, Mode, Peer, PeerConnect, PeersSection, SectionTable, ServerExtras, SocketTuning, StickTableConfigAst,
+    BackendSection, BindConfig, GlobalSection, DefaultServerConfig, FrontendSection, ListenSection, Mode, NoCa, Peer, PeerConnect, PeersSection, SectionTable, ServerExtras, SocketTuning, StickTableConfigAst,
 };
 use crate::error::ConfigError;
 use crate::lexer::Token;
@@ -21,14 +21,18 @@ const NO_ADDRESS: &str = "127.0.0.1:1";
 /// The options of a `bind` line that change something for the peers; and the refused ones.
 const BIND_USED: &[&str] =
     &["accept-proxy", "backlog", "cc", "defer-accept", "interface", "mss", "tcp-md5sig", "tcp-ut", "tfo", "transparent", "v4v6", "v6only"];
-const BIND_REFUSED: &[&str] = &["ssl", "accept-proxy-v2", "accept-netscaler-cip"];
+const BIND_REFUSED: &[&str] = &["accept-proxy-v2", "accept-netscaler-cip"];
 /// The same for a `server` line; `shard` is looked at first, and the last ones have a warning
 /// of their own.
 const SERVER_USED: &[&str] = &[
     "source", "cc", "tcp-md5sig", "tcp-ut", "tfo", "no-tfo", "check", "no-check", "agent-check", "no-agent-check", "init-addr", "resolvers", "send-proxy",
+    // Of the TLS of a connection.
+    "ssl", "no-ssl", "ca-file", "crl-file", "crt", "verify", "verifyhost", "sni", "alpn", "npn", "ciphers", "ciphersuites", "curves", "sigalgs", "client-sigalgs",
+    "ssl-min-ver", "ssl-max-ver", "ssl-reuse", "no-ssl-reuse", "tls-tickets", "no-tls-tickets", "force-sslv3", "force-tlsv10", "force-tlsv11", "force-tlsv12",
+    "force-tlsv13", "no-sslv3", "no-tlsv10", "no-tlsv11", "no-tlsv12", "no-tlsv13", "sslv3", "tlsv10", "tlsv11", "tlsv12", "tlsv13",
     "send-proxy-v2", "send-proxy-v2-ssl", "send-proxy-v2-ssl-cn", "no-send-proxy", "no-send-proxy-v2", "proxy-v2-options",
 ];
-const SERVER_REFUSED: &[&str] = &["ssl", "socks4"];
+const SERVER_REFUSED: &[&str] = &["socks4"];
 
 /// A `peers` section as it is being read.
 #[derive(Debug)]
@@ -47,11 +51,14 @@ pub(crate) struct Reading {
     parts: i32,
     local_part: i32,
     local_connect: PeerConnect,
+    /// The `server` lines with `ssl` that have no `ca-file`.
+    no_ca: Vec<NoCa>,
     /// The last `shards` of the file, which a `shard` is compared with as it is read.
     last_parts: i32,
     /// The options of the `bind` and `default-bind` lines so far, and what they come to.
     bind_words: Vec<Token>,
     accept_proxy: bool,
+    tls: Option<Box<BindConfig>>,
     sock: SocketTuning,
     /// The `default-server` lines so far, and their words.
     default_server: Option<DefaultServerConfig>,
@@ -106,9 +113,11 @@ pub(crate) fn parse_header(tokens: &[Token], kw: &Token, done: &[Reading]) -> Re
         parts: 0,
         local_part: 0,
         local_connect: PeerConnect::default(),
+        no_ca: Vec::new(),
         last_parts: done.last().map_or(0, |p| p.last_parts),
         bind_words: Vec::new(),
         accept_proxy: false,
+        tls: None,
         sock: SocketTuning::default(),
         default_server: None,
         default_words: Vec::new(),
@@ -206,7 +215,7 @@ impl Reading {
         let words = tokens.get(from..).unwrap_or_default();
         let who = format!("'{} {}'", kw.text, arg(tokens, 1));
         refuse(words, BIND_REFUSED)?;
-        for t in words.iter().filter(|t| is_bind_keyword(&t.text) && !BIND_USED.contains(&t.text.as_str())) {
+        for t in words.iter().filter(|t| is_bind_keyword(&t.text) && !is_tls_keyword(&t.text) && !BIND_USED.contains(&t.text.as_str())) {
             warn::push(kw.line, WarnStyle::Spaced, &format!("{who} : '{}' has no effect in a 'peers' section.", t.text));
         }
         self.bind_words.extend_from_slice(words);
@@ -216,8 +225,19 @@ impl Reading {
             e.message = e.message.replace(&format!("'bind {NO_ADDRESS}'"), &who);
             e
         })?;
-        for b in binds {
+        for mut b in binds {
             self.accept_proxy = b.accept_proxy;
+            self.tls = b.ssl.then(|| {
+                // Its messages name the address of the section.
+                if let Some((addr, line)) = self.listen {
+                    (b.addr, b.line) = (addr, line);
+                }
+                let addr = b.display_addr();
+                if let Some(client) = b.client_auth.as_deref_mut() {
+                    client.bind_arg = addr;
+                }
+                Box::new(b.clone())
+            });
             self.sock = b.sock.map_or_else(SocketTuning::default, |s| *s);
         }
         Ok(())
@@ -237,7 +257,7 @@ impl Reading {
     }
 
     /// The options of a `peer` or `server` line from `tokens[from]` on, in `peer`; and its `shard`.
-    fn server_options(&self, tokens: &[Token], from: usize, kw: &Token, peer: &mut Peer) -> Result<i32, ConfigError> {
+    fn server_options(&mut self, tokens: &[Token], from: usize, kw: &Token, peer: &mut Peer) -> Result<i32, ConfigError> {
         let words = tokens.get(from..).unwrap_or_default();
         let who = format!("{} {}", kw.text, peer.name);
         refuse(words, SERVER_REFUSED)?;
@@ -257,6 +277,10 @@ impl Reading {
                 return Err(err(kw, format!("'server {}/{}' : a range of ports for 'source' is not supported by Alcyon for a peer (see docs/differences.md)", self.local, peer.name)));
             }
             peer.connect.source = Some(SocketAddr::new(s.addr, s.port));
+        }
+        peer.connect.tls = servers.iter().find(|s| s.ssl.as_ref().is_some_and(|ssl| ssl.ssl)).cloned().map(Box::new);
+        if peer.connect.tls.is_some() {
+            self.no_ca.append(&mut extras.no_ca);
         }
         peer.connect.tfo = servers.iter().any(|s| s.tfo);
         peer.connect.cc = extras.cc.first().map(|(_, v)| v.to_string());
@@ -394,6 +418,43 @@ pub(crate) fn take_tables(sections: &mut [Reading]) -> Vec<SectionTable> {
     sections.iter_mut().flat_map(|s| std::mem::take(&mut s.tables)).collect()
 }
 
+/// Has the global TLS settings apply to the sections, and checks the TLS of each, as for the
+/// proxies: each is one for the time of it, with the name `HAProxy` gives it.
+pub(crate) fn finish_tls(sections: &mut [Reading], global: Option<&GlobalSection>) -> Result<(), ConfigError> {
+    for s in sections.iter_mut().filter(|s| !s.disabled && s.named.is_some()) {
+        let mut all = [ListenSection { name: s.local.clone(), ..ListenSection::default() }];
+        all[0].binds.extend(s.tls.as_deref().cloned());
+        let mut connects: Vec<&mut PeerConnect> = s.remotes.iter_mut().map(|p| &mut p.connect).chain([&mut s.local_connect]).filter(|c| c.tls.is_some()).collect();
+        all[0].servers.extend(connects.iter().filter_map(|c| c.tls.as_deref().cloned()));
+        all[0].server_extras.no_ca.append(&mut s.no_ca);
+        super::finish_tls(global, &mut all).map_err(|mut e| {
+            e.message = e.message.replace("in section 'listen'", "in section 'peers'");
+            e
+        })?;
+        let [proxy] = all;
+        if let Some(b) = proxy.binds.first().filter(|b| b.crt.is_empty()) {
+            return Err(ConfigError::alerts(vec![(
+                b.line,
+                format!("Proxy '{}': no SSL certificate specified for bind '{}' at {{at}} (use 'crt').", s.local, b.display_addr()),
+            )]));
+        }
+        s.tls = proxy.binds.into_iter().next().map(Box::new);
+        for (c, server) in connects.iter_mut().zip(proxy.servers) {
+            c.tls = Some(Box::new(server));
+        }
+        let (listener, server) = match (&s.tls, &s.local_connect.tls) {
+            (None, Some(_)) => ("non-SSL", "SSL"),
+            (Some(_), None) => ("SSL", "non-SSL"),
+            _ => continue,
+        };
+        if let Some((_, line)) = s.listen {
+            let text = format!("Peers section '{}': local peer have a {listener} listener and a {server} server configured at line {{file}}:{line}.", s.local);
+            warn::push(usize::MAX, WarnStyle::Bare, &text);
+        }
+    }
+    Ok(())
+}
+
 /// What is left once everything is read: a table's `peers` names a section, and a section
 /// without a local peer, or disabled, is dropped with the references to it.
 pub(crate) fn finish(
@@ -447,7 +508,7 @@ pub(crate) fn finish(
                 warn(&p.name, &format!(" because {} shard value is greater than the section number of shards ({})", p.part, s.parts));
                 p.part = 0;
             }
-            out.push(PeersSection { name: s.name, line: s.line, local: s.local, local_connect: s.local_connect, listen, accept_proxy: s.accept_proxy, sock: s.sock, remotes, parts: s.parts });
+            out.push(PeersSection { name: s.name, line: s.line, local: s.local, local_connect: s.local_connect, listen, accept_proxy: s.accept_proxy, tls: s.tls, sock: s.sock, remotes, parts: s.parts });
         } else {
             alerts.push((0, format!("Incomplete section 'peers {}' (missing listen/bind information for local peer named '{}').", s.name, s.local)));
         }

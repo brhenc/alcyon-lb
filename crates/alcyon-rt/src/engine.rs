@@ -6629,7 +6629,7 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
             crate::srv_tls::CheckTls::from_server(s, &who)?;
         }
     }
-    Ok(())
+    config.peers.iter().try_for_each(|p| crate::peers::tls(p, &stores, config).map(|_| ()))
 }
 
 /// Builds the TLS configuration for one bind, or `None` when it is plaintext.
@@ -6645,7 +6645,7 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
 /// and `Engine::new` propagates it.
 ///
 /// `ssl` with no `crt` is the same class of mistake and is refused for the same reason.
-fn bind_tls_for(
+pub(crate) fn bind_tls_for(
     section: &str,
     bind: &alcyon_config::ast::BindConfig,
     stores: &std::sync::Arc<alcyon_tls::config::CrtStoreMap>,

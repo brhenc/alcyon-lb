@@ -15,17 +15,22 @@ mod link;
 mod resync;
 mod session;
 mod show;
+mod stream;
 
 use crate::engine::Proxy;
 use alcyon_config::ast::{PeerConnect, SocketTuning};
 use alcyon_config::{Config, PeersSection};
 use alcyon_stick_table::StickTable;
+use alcyon_tls::config::CrtStoreMap;
+use alcyon_tls::tcp::BindTls;
+use crate::srv_tls::ServerTls;
+use stream::Stream;
 use link::{Numbers, Parts, Shared};
 pub(crate) use show::show;
 use resync::Resync;
 use rustix::event::{eventfd, EventfdFlags};
 use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -45,7 +50,7 @@ const UPDATES_AT_ONCE: usize = 200;
 /// A connection that said who it is, on its way to the thread of that peer.
 #[derive(Debug)]
 struct Incoming {
-    sock: TcpStream,
+    sock: Stream,
     minor: u32,
     /// What came after the hello.
     rest: Vec<u8>,
@@ -86,6 +91,8 @@ pub(crate) struct Peer {
     /// The part of the tables it is sent, 0 for all.
     part: i32,
     connect: PeerConnect,
+    /// `ssl` of its line.
+    tls: Option<ServerTls>,
     inbox: Mutex<Option<Incoming>>,
     wake: OwnedFd,
     /// Its thread found nothing to send: the next change has to wake it.
@@ -96,7 +103,7 @@ pub(crate) struct Peer {
 impl Peer {
     fn new(name: &str, addr: SocketAddr) -> io::Result<Self> {
         let wake = event()?;
-        Ok(Self { name: name.to_owned(), addr, part: 0, connect: PeerConnect::default(), inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
+        Ok(Self { name: name.to_owned(), addr, part: 0, connect: PeerConnect::default(), tls: None, inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
     }
 
     fn wake(&self) {
@@ -110,6 +117,8 @@ pub(crate) struct Section {
     /// The local peer, where this process listens.
     pub(crate) local: Peer,
     accept_proxy: bool,
+    /// `ssl` of the `bind` line.
+    tls: Option<Arc<BindTls>>,
     pub(crate) tables: Vec<Shared>,
     pub(crate) remotes: Vec<Peer>,
     resync: Mutex<Resync>,
@@ -196,6 +205,11 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
     let asts = config.listens.iter().map(|p| (&p.name, &p.stick_table));
     let asts = asts.chain(config.frontends.iter().map(|p| (&p.name, &p.stick_table)));
     let asts: Vec<_> = asts.chain(config.backends.iter().map(|p| (&p.name, &p.stick_table))).collect();
+    if config.peers.is_empty() {
+        return Ok(());
+    }
+    let stores = alcyon_tls::config::build_crt_store_map(&config.crt_stores, &config.global).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let stores = Arc::new(stores);
     for section in &config.peers {
         let shared = |name: &str| {
             asts.iter().any(|(n, t)| *n == name && t.as_ref().and_then(|t| t.peers.as_ref()) == Some(&section.name))
@@ -205,17 +219,35 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
             let name = own(&p.name).map(|t| t.wire_name()).or_else(|| shared(&p.name).then_some(p.name.as_str()))?;
             Some(Shared { table: Arc::clone(p.stick_table.as_ref()?), name: name.to_owned(), parts: Parts::new(&p.name, section.parts) })
         });
-        let started = start_section(section, tables.collect(), updates_at_once)?;
+        let started = start_section(section, tls(section, &stores, config)?, tables.collect(), updates_at_once)?;
         lock(&SECTIONS).push(started);
     }
     Ok(())
 }
 
-fn start_section(section: &PeersSection, tables: Vec<Shared>, updates_at_once: usize) -> io::Result<Arc<Section>> {
-    let peer = |name: &str, addr, part, connect: &PeerConnect| {
-        Ok::<_, io::Error>(Peer { part, connect: connect.clone(), ..Peer::new(name, addr)? })
+/// The TLS of the listener of a section, and of its peers: the remote ones, then the local one.
+type SectionTls = (Option<Arc<BindTls>>, Vec<Option<ServerTls>>);
+
+/// Loads the certificates of a section.
+///
+/// # Errors
+/// Those of the `bind` and `server` lines of a proxy.
+pub(crate) fn tls(section: &PeersSection, stores: &Arc<CrtStoreMap>, config: &Config) -> io::Result<SectionTls> {
+    let listener = section.tls.as_ref().map_or(Ok(None), |b| crate::engine::bind_tls_for(&section.local, b, stores, config))?;
+    let peers = section.remotes.iter().map(|p| (&p.name, &p.connect)).chain([(&section.local, &section.local_connect)]);
+    let peers = peers.map(|(name, connect)| {
+        let server = |s| ServerTls::from_server(s, false, &format!("'server {}/{name}'", section.local));
+        connect.tls.as_deref().map_or(Ok(None), server)
+    });
+    Ok((listener, peers.collect::<io::Result<_>>()?))
+}
+
+fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionTls, tables: Vec<Shared>, updates_at_once: usize) -> io::Result<Arc<Section>> {
+    let local_tls = peers_tls.pop().flatten();
+    let peer = |name: &str, addr, part, connect: &PeerConnect, tls| {
+        Ok::<_, io::Error>(Peer { part, tls, connect: PeerConnect { tls: None, ..connect.clone() }, ..Peer::new(name, addr)? })
     };
-    let remotes = section.remotes.iter().map(|p| peer(&p.name, p.addr, p.part, &p.connect)).collect::<io::Result<Vec<_>>>()?;
+    let remotes = section.remotes.iter().zip(peers_tls).map(|(p, tls)| peer(&p.name, p.addr, p.part, &p.connect, tls)).collect::<io::Result<Vec<_>>>()?;
     // An IPv6 address takes IPv4 too, unless the line or the system says otherwise.
     let tuning = SocketTuning { v6only: Some(section.sock.v6only.unwrap_or(false)), ..section.sock.clone() };
     let bind = || {
@@ -229,8 +261,9 @@ fn start_section(section: &PeersSection, tables: Vec<Shared>, updates_at_once: u
     let resync = Resync::new(Instant::now(), REPLACES.load(Ordering::Relaxed), remotes.len()).in_parts(remotes.iter().map(|r| r.part).collect());
     let s = Arc::new(Section {
         name: section.name.clone(),
-        local: peer(&section.local, section.listen, 0, &section.local_connect)?,
+        local: peer(&section.local, section.listen, 0, &section.local_connect, local_tls)?,
         accept_proxy: section.accept_proxy,
+        tls: listener_tls,
         tables,
         remotes,
         resync: Mutex::new(resync),

@@ -3,7 +3,7 @@
 
 //! `peers` sections: who the stick tables are shared with.
 
-use super::{SocketTuning, StickTableConfigAst};
+use super::{BindConfig, Server, SocketTuning, StickTableConfigAst};
 use std::net::SocketAddr;
 
 /// Another process a `peers` section names.
@@ -27,6 +27,8 @@ pub struct PeerConnect {
     pub md5sig: Option<String>,
     /// `tcp-ut`, in ms.
     pub tcp_ut: Option<u32>,
+    /// The line, when it has `ssl`: only its TLS is used.
+    pub tls: Option<Box<Server>>,
 }
 
 /// A `peers` section, with a listener for the local peer.
@@ -42,6 +44,8 @@ pub struct PeersSection {
     pub listen: SocketAddr,
     /// `bind ... accept-proxy`: a PROXY header comes before anything else.
     pub accept_proxy: bool,
+    /// The `bind` line, when it has `ssl`: only its TLS is used.
+    pub tls: Option<Box<BindConfig>>,
     /// The other options of the `bind` and `default-bind` lines.
     pub sock: SocketTuning,
     /// The other peers, in the order written.

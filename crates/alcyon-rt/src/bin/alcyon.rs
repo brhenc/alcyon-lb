@@ -838,7 +838,7 @@ fn main() {
         let pid = process::id();
         match w.style {
             WarnStyle::Bare | WarnStyle::Notice => {
-                alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")));
+                alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")).replace("{file}", &file));
             }
             WarnStyle::Spaced => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
             WarnStyle::SpacedQuote => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : '{}'.", w.text),

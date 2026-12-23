@@ -853,6 +853,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         apply_ssl_extra_files(g, &mut listens, &mut frontends, &mut backends);
     }
 
+    peers::finish_tls(&mut peers, global.as_ref())?;
     let mut section_tables = peers::take_tables(&mut peers);
     let peers = peers::finish(peers, &mut listens, &mut frontends, &mut backends, &mut section_tables)?;
     stick::allocate_server_id(&mut listens, &mut frontends, &mut backends, &mut section_tables);
@@ -1239,6 +1240,23 @@ fn rebase_ring_ssl(rings: &mut [crate::ast::RingSection], ca_base: Option<&str>)
             }
         }
     }
+}
+
+/// The TLS passes over the sections of `parse_str`, for `listens` that are not among them.
+fn finish_tls(global: Option<&GlobalSection>, listens: &mut [ListenSection]) -> Result<(), ConfigError> {
+    if let Some(g) = global {
+        apply_ssl_bases(g, listens, &mut [], &mut [], &mut []);
+    }
+    resolve_ssl_paths(listens, &mut [], &mut [], &mut []);
+    check_bind_client_auth(listens, &[], &[])?;
+    apply_ssl_server_verify(global.and_then(|g| g.ssl_server_verify), listens, &mut [])?;
+    if let Some(g) = global {
+        apply_ssl_default_versions(g, listens, &mut [], &mut [])?;
+        apply_ssl_maxrecord(g, listens, &mut [], &mut []);
+        apply_issuer_chain_globals(g, listens, &mut []);
+        apply_ssl_extra_files(g, listens, &mut [], &mut []);
+    }
+    Ok(())
 }
 
 /// Carry the `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings to every bind and

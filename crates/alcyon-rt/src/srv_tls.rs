@@ -124,12 +124,17 @@ impl Configs {
     }
 
     fn connect_named(&self, fd: &impl AsRawFd, sni: Option<&str>, server_ip: IpAddr) -> ServerXprt {
+        let (b, config, name) = self.named(sni, server_ip);
+        xprt::connect_tls_on(fd, Arc::clone(config), name, b.provider, b.maxrecord)
+    }
+
+    /// The build a connection uses, the configuration of it and the name to check.
+    fn named(&self, sni: Option<&str>, server_ip: IpAddr) -> (&Built, &Arc<ClientConfig>, ServerName<'static>) {
         let b = self.builds.current();
-        let maxrecord = b.maxrecord;
         let dns = |name: &str| ServerName::try_from(name.to_string()).ok().filter(|n| matches!(n, ServerName::DnsName(_)));
         if let Some(sni) = sni.filter(|s| !s.is_empty()) {
             if let Some(name) = dns(sni) {
-                return xprt::connect_tls_on(fd, Arc::clone(&b.with_sni), name, b.provider, maxrecord);
+                return (b, &b.with_sni, name);
             }
             // An SNI that is no DNS name (an address, an underscore, a bracketed address) is
             // still the name the certificate must carry, and takes precedence over
@@ -137,12 +142,12 @@ impl Configs {
             // `Host: 10.9.9.9` and `Host: a_b`, `verifyhost` or not). rustls cannot be opened
             // with it, so it is a name no certificate carries, and nothing goes on the wire.
             let unmatchable = ServerName::try_from("name-not-in-any-certificate.invalid".to_string()).expect("a DNS name");
-            return xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), unmatchable, b.provider, maxrecord);
+            return (b, &b.without_sni, unmatchable);
         }
         if let Some(name) = self.verifyhost.as_deref().and_then(dns) {
-            return xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), name, b.provider, maxrecord);
+            return (b, &b.without_sni, name);
         }
-        xprt::connect_tls_on(fd, Arc::clone(&b.without_sni), ServerName::IpAddress(server_ip.into()), b.provider, maxrecord)
+        (b, &b.without_sni, ServerName::IpAddress(server_ip.into()))
     }
 }
 
@@ -208,6 +213,17 @@ impl ServerTls {
     /// Opens the TLS transport over the connected `fd`.
     pub fn connect(&self, fd: &impl AsRawFd, sni: Option<&str>, server_ip: IpAddr) -> ServerXprt {
         self.configs.connect(fd, sni, server_ip)
+    }
+
+    /// A session with a server that no request is for (a peer): `sni` finds nothing but
+    /// constants to say. And the provider it is on.
+    pub fn session(&self, server_ip: IpAddr) -> (alcyon_tls::conn::TlsCtx, alcyon_tls::TlsCryptoProvider) {
+        self.with_sni(crate::engine::sample_registry(), &SampleContext::default(), |sni| {
+            let (b, config, name) = self.configs.named(sni, server_ip);
+            let mut ctx = alcyon_tls::conn::TlsCtx::connect(config, name, None);
+            ctx.set_maxrecord(b.maxrecord);
+            (ctx, b.provider)
+        })
     }
 }
 

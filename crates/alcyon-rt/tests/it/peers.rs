@@ -152,10 +152,19 @@ fn alcyon() -> PathBuf {
 }
 
 fn both_ways(a: &Path, b: &Path) {
+    both_ways_with(a, b, |_| {});
+}
+
+/// The same with a configuration that `prepare` changed.
+fn both_ways_with(a: &Path, b: &Path, prepare: impl Fn(&Node)) {
     let peers = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
-    let mut a = Node::started(a, "a", &peers);
+    let mut a = Node::new(a, "a", &peers);
+    prepare(&a);
+    a.start(&[]);
     a.count("before");
-    let mut b = Node::started(b, "b", &peers);
+    let mut b = Node::new(b, "b", &peers);
+    prepare(&b);
+    b.start(&[]);
     b.has("before", 1);
     b.count("before");
     a.has("before", 2);
@@ -869,8 +878,14 @@ impl Node {
 
 /// Nobody but the process before knows what it counted.
 fn over_a_reload(old: &Path, new: &Path) {
+    over_a_reload_with(old, new, |_| {});
+}
+
+fn over_a_reload_with(old: &Path, new: &Path, prepare: impl Fn(&Node)) {
     let gone = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
-    let mut a = Node::started(old, "a", &gone);
+    let mut a = Node::new(old, "a", &gone);
+    prepare(&a);
+    a.start(&[]);
     for i in 0..500 {
         a.count(&format!("k{i}"));
     }
@@ -1004,4 +1019,186 @@ fn a_reload_through_the_master_keeps_the_tables() {
     let old = PathBuf::from(format!("/proc/{}/fd", first.expect("pid")));
     assert!(until(|| std::fs::read_dir(&old).is_err()), "the worker before is still there");
     common::stop(&mut a.process.take().expect("started").0);
+}
+
+/// Two authorities, and a certificate of each for `peer.test`: `<n>.pem`, signed by `ca<n>.pem`.
+fn certificates() -> tempfile::TempDir {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    let dir = tempfile::tempdir().expect("tempdir");
+    for n in 1..3 {
+        let mut ca = CertificateParams::new(Vec::<String>::new()).expect("params");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.distinguished_name.push(DnType::CommonName, format!("ca{n}"));
+        let ca_key = KeyPair::generate().expect("key");
+        let ca = ca.self_signed(&ca_key).expect("ca");
+        let key = KeyPair::generate().expect("key");
+        let peer = CertificateParams::new(vec!["peer.test".to_owned()]).expect("params").signed_by(&key, &ca, &ca_key).expect("sign");
+        std::fs::write(dir.path().join(format!("ca{n}.pem")), ca.pem()).expect("ca");
+        std::fs::write(dir.path().join(format!("{n}.pem")), format!("{}{}", peer.pem(), key.serialize_pem())).expect("pem");
+    }
+    dir
+}
+
+impl Node {
+    /// Every session of the section is in TLS, with a certificate on both sides that the other
+    /// one checks.
+    fn with_tls(&self, certificates: &tempfile::TempDir) {
+        let at = certificates.path().display();
+        let lines = format!(
+            "peers mesh\n  default-bind ssl crt {at}/1.pem ca-file {at}/ca1.pem verify required\n  \
+             default-server ssl crt {at}/1.pem ca-file {at}/ca1.pem sni str(peer.test)\n"
+        );
+        self.edit(&[("peers mesh\n", &lines)]);
+    }
+}
+
+#[test]
+fn sessions_in_tls_keep_a_table_the_same() {
+    let tls = certificates();
+    both_ways_with(&alcyon(), &alcyon(), |n| n.with_tls(&tls));
+}
+
+#[test]
+fn sessions_in_tls_keep_a_table_the_same_as_haproxys() {
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        let tls = certificates();
+        both_ways_with(&alcyon(), &haproxy, |n| n.with_tls(&tls));
+        both_ways_with(&haproxy, &alcyon(), |n| n.with_tls(&tls));
+    }
+}
+
+#[test]
+fn a_reload_in_tls_keeps_the_tables() {
+    let tls = certificates();
+    over_a_reload_with(&alcyon(), &alcyon(), |n| n.with_tls(&tls));
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        over_a_reload_with(&alcyon(), &haproxy, |n| n.with_tls(&tls));
+        over_a_reload_with(&haproxy, &alcyon(), |n| n.with_tls(&tls));
+    }
+}
+
+/// Large tables: more than a record, and than what the sockets hold.
+#[test]
+fn a_session_in_tls_carries_more_than_a_buffer() {
+    let tls = certificates();
+    let peers = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
+    let start = |name| {
+        let mut n = Node::new(&alcyon(), name, &peers);
+        n.with_tls(&tls);
+        n.edit(&[("level operator", "level admin")]);
+        n.start(&[]);
+        n
+    };
+    let a = start("a");
+    for batch in 0..40 {
+        let sets: Vec<String> = (0..100).map(|i| format!("set table t key {:030} data.http_req_cnt 1", batch * 100 + i)).collect();
+        a.cli(&sets.join("; "));
+    }
+    assert_eq!(a.cli("show table t").matches("key=").count(), 4000);
+    let b = start("b");
+    assert!(until(|| b.cli("show table t").matches("key=").count() == 4000), "{}", b.cli("show peers"));
+}
+
+#[test]
+fn a_peer_that_cannot_prove_who_it_is_is_not_connected_to() {
+    let tls = certificates();
+    let at = tls.path().display();
+    // The listener's certificate is of another authority, or has another name, or the peer
+    // shows none where one is required.
+    for (from, to) in [
+        (format!("default-bind ssl crt {at}/1.pem"), format!("default-bind ssl crt {at}/2.pem")),
+        ("str(peer.test)".to_owned(), "str(other.test)".to_owned()),
+        (format!("default-server ssl crt {at}/1.pem"), "default-server ssl".to_owned()),
+        (format!("default-server ssl crt {at}/1.pem"), format!("default-server ssl crt {at}/2.pem")),
+        (format!("default-server ssl crt {at}/1.pem ca-file {at}/ca1.pem sni str(peer.test)"), String::new()),
+    ] {
+        let peers = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
+        let nodes = ["a", "b"].map(|name| {
+            let mut n = Node::new(&alcyon(), name, &peers);
+            n.with_tls(&tls);
+            n.edit(&[(&from, &to)]);
+            n.start(&[]);
+            n
+        });
+        nodes[0].count("k");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(nodes[1].counted("k"), None, "{to}");
+        for n in &nodes {
+            let peers = n.cli("show peers");
+            assert!(!peers.contains("last_status=ESTA"), "{to}: {peers}");
+        }
+    }
+}
+
+/// Who connects and does not finish a handshake holds nobody up, and is not kept.
+#[test]
+fn a_handshake_that_does_not_end_is_given_up() {
+    let tls = certificates();
+    let (at_a, at_b) = (common::reserve_addr(), common::reserve_addr());
+    let listener = TcpListener::bind(at_b).expect("bind");
+    let mut a = Node::new(&alcyon(), "a", &[("a", at_a), ("b", at_b)]);
+    a.with_tls(&tls);
+    a.start(&[]);
+    let started = Instant::now();
+    // `b` takes the connection and says nothing: another try comes after the first ended.
+    let (mut silent, _) = listener.accept().expect("called");
+    silent.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    let strangers = [&b""[..], b"\x16\x03\x01\x02\0", b"HAProxyS 2.1\na\nb 1 1\n"].map(|said| {
+        let mut s = TcpStream::connect(at_a).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+        s.write_all(said).expect("said");
+        s
+    });
+    // Another one gets through meanwhile.
+    a.count("k");
+    drop(listener);
+    let mut b = Node::new(&alcyon(), "b", &[("a", at_a), ("b", at_b)]);
+    b.with_tls(&tls);
+    b.start(&[]);
+    b.has("k", 1);
+    assert!(started.elapsed() < Duration::from_secs(5), "held up");
+    for mut s in strangers {
+        // An alert may come first.
+        let end = s.read_to_end(&mut Vec::new());
+        assert!(end.is_ok() || end.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset), "still there");
+    }
+    let mut hello = Vec::new();
+    let _ = silent.read_to_end(&mut hello);
+    assert_eq!(hello.first(), Some(&0x16), "not a handshake");
+    assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
+}
+
+/// `accept-proxy` with `ssl`: the header is not encrypted.
+#[test]
+fn the_proxy_header_comes_before_the_handshake() {
+    let run = |binary: &Path| {
+        let tls = certificates();
+        let (at_a, at_b) = (common::reserve_addr(), common::reserve_addr());
+        let mut a = Node::new(binary, "a", &[("a", at_a), ("b", at_b)]);
+        let pem = tls.path().join("1.pem");
+        a.edit(&[("peers mesh\n", &format!("peers mesh\n  default-bind accept-proxy ssl crt {}\n", pem.display()))]);
+        a.start(&[]);
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::from_pem_file(tls.path().join("ca1.pem"));
+        roots.add(ca.expect("ca")).expect("root");
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(std::sync::Arc::new(config), "peer.test".try_into().expect("name")).expect("client");
+        let mut s = TcpStream::connect(at_a).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+        // The first of the handshake is in the same piece.
+        let mut first = b"PROXY TCP4 192.0.2.1 192.0.2.2 1 2\r\n".to_vec();
+        client.write_tls(&mut first).expect("hello");
+        s.write_all(&first).expect("write");
+        let mut stream = rustls::Stream::new(&mut client, &mut s);
+        stream.write_all(b"HAProxyS 2.1\na\nb 1 1\n").expect("hello");
+        let mut answer = [0; 4];
+        stream.read_exact(&mut answer).expect("answer");
+        a.terminate();
+        answer
+    };
+    assert_eq!(&run(&alcyon()), b"200\n");
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        assert_eq!(&run(&haproxy), b"200\n");
+    }
 }

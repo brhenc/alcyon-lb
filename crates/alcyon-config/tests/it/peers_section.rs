@@ -296,11 +296,6 @@ fn what_is_refused_of_an_option() {
 #[test]
 fn what_alcyon_does_not_do() {
     let a = "peers p\n peer A 127.0.0.1:21001\n";
-    for word in ["default-server", "default-bind"] {
-        refused(&format!("{a} {word} ssl\n"), "'ssl' is not supported by Alcyon in a 'peers' section");
-    }
-    refused(&format!("{a} peer B 127.0.0.1:21002 ssl verify none\n"), "'ssl' is not supported by Alcyon in a 'peers' section");
-    refused("peers p\n bind 127.0.0.1:21001 ssl\n server A\n", "'ssl' is not supported by Alcyon in a 'peers' section");
     for word in ["accept-proxy-v2", "accept-netscaler-cip 5"] {
         let name = word.split(' ').next().expect("a word");
         refused(&format!("peers p\n bind 127.0.0.1:21001 {word}\n server A\n"), &format!("'{name}' is not supported by Alcyon in a 'peers' section"));
@@ -336,4 +331,42 @@ fn updates_at_once() {
         assert!(e.to_string().contains("'tune.peers.max-updates-at-once' expects an integer argument greater than 0."), "{e}");
     }
     assert!(with("10 20").expect_err("two").to_string().contains("cannot handle unexpected argument '20'."));
+}
+
+#[test]
+fn the_tls_of_the_lines_reaches_the_section() {
+    let head = "global\n localpeer A\n crt-base /certs\n ca-base /cas\n ssl-default-bind-options ssl-min-ver TLSv1.3\n ssl-default-server-options ssl-min-ver TLSv1.3\n";
+    let c = parse_config(&format!(
+        "{head}peers p\n default-bind ssl\n default-server ssl ca-file ca.pem\n bind 127.0.0.1:21001 crt a.pem\n server A\n \
+         server B 127.0.0.1:21002 sni str(b.test) crt c.pem\n server C 127.0.0.1:21003 no-ssl\n"
+    ))
+    .expect("loads");
+    let p = &c.peers[0];
+    let bind = p.tls.as_ref().expect("tls");
+    assert_eq!(bind.crt, ["/certs/a.pem"]);
+    assert_eq!(bind.min_ver, Some(alcyon_config::TlsVersion::Tls13));
+    let local = p.local_connect.tls.as_ref().expect("tls");
+    assert_eq!(local.ssl.as_ref().and_then(|s| s.ca_file.as_deref()), Some("/cas/ca.pem"));
+    let b = p.remotes[0].connect.tls.as_ref().and_then(|s| s.ssl.as_deref()).expect("tls");
+    assert_eq!((b.sni.as_deref(), b.crt.as_deref(), b.min_ver), (Some("str(b.test)"), Some("/certs/c.pem"), Some(alcyon_config::TlsVersion::Tls13)));
+    assert_eq!(p.remotes[1].connect.tls, None);
+    // What only TLS reads says nothing without it.
+    let c = parse_config("global\n localpeer A\npeers p\n bind 127.0.0.1:21001 crt a.pem\n server A\n server B 127.0.0.1:21002 verify none\n").expect("loads");
+    assert_eq!((&c.peers[0].tls, &c.peers[0].remotes[0].connect.tls), (&None, &None));
+}
+
+#[test]
+fn what_is_wrong_with_the_tls_of_a_section() {
+    let (bind, server) = ("bind 127.0.0.1:21001 ssl crt a.pem", "server A ssl verify none");
+    for (lines, why) in [
+        (format!("bind 127.0.0.1:21001 ssl\n {server}"), "Proxy 'A': no SSL certificate specified for bind '127.0.0.1:21001' at {at}"),
+        (format!("{bind} verify required\n {server}"), "Proxy 'A': verify is enabled but no CA file specified for bind '127.0.0.1:21001' at {at}"),
+        (format!("{bind}\n server A ssl"), "verify is enabled by default but no CA file specified."),
+        (format!("{bind}\n {server}\n server B 127.0.0.1:21002 ssl verify required"), "verify is enabled by default but no CA file specified."),
+    ] {
+        refused(&format!("peers p\n {lines}\n"), why);
+    }
+    // `ssl-server-verify none` is for them too.
+    let c = parse_config(&format!("global\n localpeer A\n ssl-server-verify none\npeers p\n {bind}\n server A ssl\n")).expect("loads");
+    assert_eq!(c.peers[0].local_connect.tls.as_ref().and_then(|s| s.ssl.as_ref()).and_then(|s| s.verify), Some(alcyon_config::SslVerify::None));
 }

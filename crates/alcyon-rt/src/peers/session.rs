@@ -6,7 +6,7 @@
 //! tables of both the same over it. The one of the local peer is for the time of a reload.
 
 use super::link::{Event, Link, Sent};
-use super::{lock, resync, stopping, Incoming, Info, Section, TO_HAND_OVER};
+use super::{lock, resync, stopping, Incoming, Info, Section, Stream, TO_HAND_OVER};
 use alcyon_peers::frame::{write_error, ErrorMessage};
 use alcyon_peers::handshake::{line, status_line, write_hello, write_status, Status, DOWNGRADED_MINOR, MINOR};
 use alcyon_peers::wire::Writer;
@@ -36,8 +36,8 @@ enum State {
     Idle,
     Connecting(TcpStream),
     /// The hello is on its way, or the answer.
-    Hello(TcpStream),
-    Running(TcpStream),
+    Hello(Stream),
+    Running(Stream),
 }
 
 /// What to wait for after a pass.
@@ -142,7 +142,7 @@ impl<'a> Peer<'a> {
         (self.sent, self.filled) = (0, w.len());
     }
 
-    fn running(&mut self, sock: TcpStream, now: Instant) {
+    fn running(&mut self, sock: Stream, now: Instant) {
         self.link.begin(self.minor == DOWNGRADED_MINOR);
         self.state = State::Running(sock);
         (self.partial, self.alive) = (false, true);
@@ -178,7 +178,7 @@ impl<'a> Peer<'a> {
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        sock.flush().or_else(|e| if not_now(&e) { Ok(()) } else { Err(e) })
     }
 
     fn read(&mut self) -> io::Result<()> {
@@ -227,6 +227,10 @@ impl<'a> Peer<'a> {
                 } else if done {
                     let State::Connecting(sock) = std::mem::replace(&mut self.state, State::Idle) else { return Next::Now };
                     let _ = sock.set_nodelay(true);
+                    let sock = match &self.peer.tls {
+                        Some(tls) => Stream::connected(sock, tls.session(self.peer.addr.ip())),
+                        None => Stream::new(sock),
+                    };
                     let (minor, peer, local) = (self.minor, self.peer, &self.section.local);
                     self.fill(|w| write_hello(w, minor, &peer.name, &local.name, std::process::id()));
                     self.info.status = 110;
@@ -415,10 +419,7 @@ impl<'a> Peer<'a> {
         match &self.state {
             State::Idle => {}
             State::Connecting(sock) => fds.push(PollFd::new(sock, PollFlags::OUT)),
-            State::Hello(sock) | State::Running(sock) => {
-                let out = if self.sent < self.filled { PollFlags::OUT } else { PollFlags::empty() };
-                fds.push(PollFd::new(sock, PollFlags::IN | out));
-            }
+            State::Hello(sock) | State::Running(sock) => fds.push(sock.poll(self.sent < self.filled)),
         }
         fds.push(PollFd::new(&self.peer.wake, PollFlags::IN));
         // Rounded up: not in a spin until the time has come.

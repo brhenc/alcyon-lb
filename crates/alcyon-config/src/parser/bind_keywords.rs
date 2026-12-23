@@ -22,6 +22,12 @@
 
 use super::{ConfigError, Token};
 
+/// `word` says something of the TLS of a connection (0-RTT aside), and nothing without `ssl`.
+pub(crate) fn is_tls_keyword(word: &str) -> bool {
+    let tls = BIND_KEYWORD_NAMES.iter().position(|k| *k == "ssl").unwrap_or_default();
+    word != "allow-0rtt" && BIND_KEYWORD_NAMES[tls..].iter().any(|k| *k == word && !k.starts_with("quic"))
+}
+
 pub(crate) struct BindKeyword {
     pub name: &'static str,
     pub args: usize,
