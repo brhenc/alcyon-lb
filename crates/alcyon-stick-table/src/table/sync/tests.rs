@@ -333,6 +333,20 @@ fn a_learned_entry_expires_when_the_peer_says() {
     assert_eq!((counts(&t, 1), counts(&t, 2)), (None, Some((5, 0))));
 }
 
+/// A node that restarted hears of a change from one peer, then learns the older copy of another.
+#[test]
+fn an_older_copy_does_not_make_an_entry_expire_sooner() {
+    let t = table(100);
+    learn(&t, 1, None, 5);
+    learn(&t, 1, Some(40), 4);
+    bump(&t, 2);
+    learn(&t, 2, Some(40), 4);
+    learn(&t, 3, Some(40), 4);
+    learn(&t, 3, Some(3_600_000), 6);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!([1, 2, 3].map(|k| counts(&t, k)), [Some((4, 0)), Some((4, 0)), Some((6, 0))]);
+}
+
 #[test]
 fn what_cannot_be_learned_is_refused() {
     let t = table(1);

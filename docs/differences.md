@@ -1461,6 +1461,11 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
   with the servers in another order and no `id`, a client sticks to another server than in HAProxy
   (`reg-tests/stickiness/lb-services.vtc`).
 - **The last value sent wins**, as the protocol has it: two nodes that count one key at the same moment, or
-  a node that counts while another one teaches it, keep the value that arrives last.
+  a node that counts while another one teaches it, keep the value that arrives last. So a node that starts
+  again under load and is taught by a node other than the one that counts may keep an older value until the key
+  changes again: 779 of 273,000 keys in one run of three HAProxy at 20,000 requests per second, about 1,200 of
+  284,000 with Alcyon (`tools/measure/peers/soak.py`).
+- **An older copy does not shorten an entry's life.** The entry keeps the later of the two expiries. HAProxy
+  shows the earlier one in `show table`, but finds the entry until the time it was first due.
 - Keys of `type string` that are not UTF-8 are learned with the invalid bytes replaced. Keys of `type
   integer` are 32 bits wide in the protocol: two that differ above that are one key for the others.

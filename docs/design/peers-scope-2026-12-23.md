@@ -393,3 +393,39 @@ together and a shard with nothing new is passed without its lock (`StickTable::c
 `conn_cur`: 0.9 us to send an update and 0.7 us to receive one with 100k entries, 0.9 and 1.4 us with 1M (most of it cache
 misses in the table). A peer has one thread for both ways: about 1.1M updates per second one way, 0.6M each way. That is
 what lanes multiply.
+
+## 12. Measured: lanes against HAProxy
+
+2026-12-23, 19:51 to 20:00, commit 9d919702 (release-perf) and HAProxy 3.6-dev1, both nodes of a pair on this
+machine (64 CPUs, loopback), nothing else running. Scripts: `tools/measure/peers/teach.py` and `live.py`.
+
+**Teaching a table of 3M entries**, thousands per second, three runs:
+
+| HAProxy | 1 lane | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 649, 731, 741 | 822, 825, 829 | 1541, 1582, 1616 | 2650, 2659, 2661 | 3790, 3892, 4018 |
+
+8 lanes teach 4.7 times as fast as 1 (the goal of 6.1 was 4) and 5.5 times as fast as HAProxy.
+
+**Every request inserts a key**, as many requests as the node takes, 3 runs of 3 s:
+
+| | Requests per second | Behind when the load stops | Until it has caught up |
+|---|---|---|---|
+| HAProxy | 486-496k | 0-65k keys | up to 0.12 s |
+| Alcyon, 1 lane | 527-572k | 140-230k keys | 0.3-0.5 s |
+| Alcyon, 2, 4 or 8 lanes | 520-564k | 0 | - |
+
+No key was missing afterwards in any run. So one lane falls behind at this rate, further than HAProxy does, and
+two are enough. With HAProxy at the other end there is one session, and what holds for 1 lane holds there.
+
+**CPU of the sending node**, us per request:
+
+| Requests per second | | No other node | 1 lane | 8 lanes |
+|---|---|---|---|---|
+| 1,000 | Alcyon | 85 | 80-85 | 112-117 |
+| 1,000 | HAProxy | 86 | 104 | |
+| 20,000 | Alcyon | 28.7-30.3 | 29.2-30.2 | 34.0 |
+| 20,000 | HAProxy | 40 | 45.5 | |
+
+At low rates 8 lanes cost a third more CPU than 1: each wakes up for the few changes it has. That is a reason to
+set no more lanes than needed (2 to 4).

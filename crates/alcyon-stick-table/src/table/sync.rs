@@ -472,6 +472,8 @@ impl StickTable {
     /// Stores what a peer sent: every value replaces the entry's own, but those that only mean
     /// something where they were counted. The entry does not become one that changed here.
     /// `expire_ms` is the time it has left, the table's own when absent and at most that.
+    /// An entry that is there for longer stays for longer: `HAProxy` leaves it where it is among
+    /// its expiries, and finds it until then.
     ///
     /// # Errors
     /// The values are truncated ([`LearnError::Malformed`]; those before are stored), or the
@@ -502,7 +504,8 @@ impl StickTable {
                 store(slot, fine.as_mut(), now, data, element as usize, value);
             }
         }
-        slot.last_touch_ns.store(updated_ns, Ordering::Release);
+        // Never sooner than it would have: the peer's copy may be older than what is here.
+        slot.last_touch_ns.fetch_max(updated_ns, Ordering::AcqRel);
         result
     }
 

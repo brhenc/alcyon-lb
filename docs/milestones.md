@@ -227,7 +227,7 @@ another file is named):
 | Reload | Met: `a_reload_keeps_the_tables`, `haproxy_takes_the_tables_over`, `the_tables_are_taken_over_from_haproxy`, `a_reload_through_the_master_keeps_the_tables` |
 | Practical topology | Met: `two_nodes_and_haproxy_agree_over_restarts_and_a_reload`, and the same with a third Alcyon node |
 | Multi-threaded sync | Met between two Alcyon, off by default until the soak: `tune.alcyon.peers-lanes` (`tests/it/peers_lanes.rs`). With HAProxy a session is one connection |
-| Alcyon keeps up where HAProxy lags, no update lost | **Open**: the table of measurements of both programs is not made |
+| Alcyon keeps up where HAProxy lags, no update lost | Met between two Alcyon with 2 lanes or more: at 520-564k inserts per second none are behind, HAProxy is up to 65k behind at 486-496k. With one session (the default, and with HAProxy) Alcyon is 140-230k behind and catches up in 0.5 s. None lost. Table: `docs/design/peers-scope-2026-12-23.md` section 12 |
 | Soak with a `peers` section | **Open** |
 
 HAProxy's `stickiness/lb-services.vtc` and `srvkey-addr.vtc` stay out of scope: they need `server_key`
