@@ -258,3 +258,58 @@ fn a_peer_misses_nothing_when_entries_are_evicted() {
 fn a_peer_misses_nothing_when_positions_are_renewed() {
     follow(10_000, 500, 1000);
 }
+
+/// Learns `conn_cnt` = `n` for key `k`.
+fn learn(t: &StickTable, k: u32, expire_ms: Option<u32>, n: u32) {
+    let values = [(DataType::ConnCur, 0, Value::Unsigned(77)), (DataType::ConnCnt, 0, Value::Unsigned(n))];
+    t.learn(Key::Integer(k), expire_ms, values.map(Ok)).unwrap();
+}
+
+fn counts(t: &StickTable, k: u32) -> Option<(u64, u32)> {
+    t.get_entry(&StickKey::Integer(k.into())).unwrap().map(|e| (e.conn_cnt, e.conn_cur))
+}
+
+#[test]
+fn what_is_learned_replaces_the_values_and_is_not_offered() {
+    let t = table(100);
+    let mut peer = Peer::new();
+    t.track_entry(&StickKey::Integer(1), false).unwrap();
+    assert_eq!(peer.pull(&t), [(1, 1)]);
+    learn(&t, 1, None, 5);
+    learn(&t, 2, None, 6);
+    assert_eq!((counts(&t, 1), counts(&t, 2)), (Some((5, 1)), Some((6, 0))), "the connections are this node's");
+    assert_eq!(peer.pull(&t), []);
+    bump(&t, 2);
+    assert_eq!(peer.pull(&t), [(2, 7)], "it changed here since");
+}
+
+#[test]
+fn a_change_not_sent_yet_is_still_offered_after_a_lesson() {
+    let t = table(100);
+    let mut peer = Peer::new();
+    bump(&t, 1);
+    learn(&t, 1, None, 5);
+    assert_eq!(peer.pull(&t), [(1, 5)]);
+}
+
+#[test]
+fn a_learned_entry_expires_when_the_peer_says() {
+    let t = table(100);
+    learn(&t, 1, Some(60), 5);
+    learn(&t, 2, Some(u32::MAX), 5);
+    let (_, entry) = t.next_entry(1).expect("the second");
+    let left = entry.read(|_, left, _| left).expect("read");
+    assert!((3_590_000..=3_600_000).contains(&left), "at most the table's own: {left}");
+    assert!(counts(&t, 1).is_some());
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!((counts(&t, 1), counts(&t, 2)), (None, Some((5, 0))));
+}
+
+#[test]
+fn what_cannot_be_learned_is_refused() {
+    let t = table(1);
+    let cut = [Ok((DataType::ConnCnt, 0, Value::Unsigned(3))), Err(Malformed)];
+    assert!(matches!(t.learn(Key::Integer(1), None, cut), Err(LearnError::Malformed)));
+    assert_eq!(counts(&t, 1), Some((3, 0)), "the values before are kept");
+    assert!(matches!(t.learn(Key::Bytes(b"abc"), None, []), Err(LearnError::Key)));
+}
