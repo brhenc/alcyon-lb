@@ -959,7 +959,7 @@ impl H2MuxContext {
     fn grow_rx_window(&mut self, stream_id: u32) {
         let initial = usize::try_from(self.local_initial_window).unwrap_or(0);
         let Some(st) = self.streams.get(&stream_id) else { return };
-        if st.state != H2StreamState::Open {
+        if !matches!(st.state, H2StreamState::Open | H2StreamState::HalfClosedLocal) {
             return;
         }
         // A body that fits the window already is not worth more (`H2_SF_DATA_CLEN`).
@@ -2113,10 +2113,10 @@ impl MuxH2 {
                     ctx.send_rst_stream(stream_id, H2Error::StreamClosed);
                 } else if let Some(stream) = ctx.streams.get_mut(&stream_id) {
                     stream.recv_window = stream.recv_window.saturating_sub(data_len);
-                    // Kept only while the stream receives: once the response is over (half-
-                    // closed local) or the stream reset, nothing will take the body any more,
-                    // so it is counted and dropped.
-                    if !data.is_empty() && stream.state == H2StreamState::Open {
+                    // Kept while the stream receives, its response over or not: the server
+                    // still hears the rest of an upload it answered early (T682). Once it is
+                    // reset nothing takes the body any more: it is counted and dropped.
+                    if !data.is_empty() && matches!(stream.state, H2StreamState::Open | H2StreamState::HalfClosedLocal) {
                         stream.rx_buffered += data.len();
                         stream.rx_fill += data.len();
                         stream.rx_htx.push(HtxBlock::Data(data));
@@ -2124,11 +2124,9 @@ impl MuxH2 {
                     if (flags & frame_flags::END_STREAM) != 0 {
                         match stream.state {
                             H2StreamState::HalfClosedLocal => {
-                                // A tunnel the server ended first ends here (T505): the
-                                // data path waits for this end, which carries no body.
-                                if stream.ext_connect {
-                                    stream.rx_htx.push(HtxBlock::Eom);
-                                }
+                                // The data path waits for this end: a tunnel the server
+                                // ended first (T505), a response that came before it (T682).
+                                stream.rx_htx.push(HtxBlock::Eom);
                                 stream.state = H2StreamState::Closed;
                             }
                             H2StreamState::Open => {
@@ -2897,7 +2895,7 @@ mod tests {
     }
 
     /// DATA after the client's END_STREAM is a stream error STREAM_CLOSED (HAProxy measured:
-    /// RST_STREAM 5), and is not kept; DATA after the response is over is dropped (T235).
+    /// RST_STREAM 5), and is not kept; DATA after a whole response still is, for the server (T682).
     #[test]
     fn data_after_end_stream_is_reset_and_not_kept() {
         let (mux, mut ctx) = open_conn();
@@ -2909,14 +2907,15 @@ mod tests {
         assert_eq!((rst.len(), rst[3], &rst[9..13]), (13, 0x3, &[0, 0, 0, 5][..]), "{rst:?}");
         // No transaction had taken it: the reset stream is let go, its request with it.
         assert!(!ctx.streams.contains_key(&1));
-        // Stream 3's response is over: what it still sends is counted and dropped.
+        // Stream 3's response is over, its request is not: what it still sends is kept.
         mux.parse(&mut ctx, &post_headers(3)).expect("open 3");
         ctx.streams.get_mut(&3).expect("3").state = H2StreamState::HalfClosedLocal;
         mux.parse(&mut ctx, &data(3, 1000, 0)).expect("data 3");
-        assert_eq!(ctx.streams.get(&3).map(|s| (s.rx_buffered, s.rx_htx.body_bytes().len())), Some((0, 0)));
-        // Its END_STREAM closes it.
+        assert_eq!(ctx.streams.get(&3).map(|s| (s.rx_buffered, s.rx_htx.body_bytes().len())), Some((1000, 1000)));
+        // Its END_STREAM closes it, and is told to the data path.
         mux.parse(&mut ctx, &data(3, 0, frame_flags::END_STREAM)).expect("end 3");
         assert_eq!(ctx.streams.get(&3).map(|s| s.state), Some(H2StreamState::Closed));
+        assert!(matches!(ctx.streams.get(&3).and_then(|s| s.rx_htx.blocks().last()), Some(HtxBlock::Eom)));
     }
 
     /// A reset stream no transaction has taken is let go at once, whichever side reset it;

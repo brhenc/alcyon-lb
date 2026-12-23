@@ -266,7 +266,9 @@ impl StreamState {
 
     #[inline]
     fn rx_complete(&self) -> bool {
-        self.rx_fin_delivered || self.rx_reset.is_some()
+        // A reset the owner has not read yet keeps the stream: reaped as the response's FIN
+        // was acknowledged, it was never heard of (T682).
+        self.rx_fin_delivered || (self.rx_reset.is_some() && !self.rx_notified)
     }
 
     #[inline]
@@ -1434,6 +1436,31 @@ mod tests {
         assert_eq!(finished, vec![StreamId(0)]);
         // Slot should be reaped now.
         assert!(tbl.client_bidi[0].is_none());
+    }
+
+    /// A reset that comes once the response's FIN is acknowledged, or just before, is read
+    /// by the owner before the stream is forgotten (T682).
+    #[test]
+    fn a_reset_is_read_before_the_stream_is_reaped() {
+        for fin_acked_first in [true, false] {
+            let tp = test_params();
+            let mut tbl = StreamTable::new(&tp);
+            tbl.apply_peer_params(&tp);
+            tbl.on_stream(StreamFrame { stream_id: 0, offset: 0, fin: false, has_len: true, data: b"x" }).expect("data");
+            assert_eq!(tbl.drain_stream_direct(StreamId(0), 10, |_, _| {}).expect("read"), (1, false));
+            for step in [fin_acked_first, !fin_acked_first] {
+                if step {
+                    tbl.get_mut(0).expect("kept").tx_fin_acked = true;
+                    tbl.remove_if_reapable(0);
+                } else {
+                    let out = tbl.on_reset_stream(0, 0x10c, 1).expect("reset");
+                    assert_eq!(out.readable, Some(StreamId(0)));
+                    tbl.remove_if_reapable(0);
+                }
+            }
+            assert!(matches!(tbl.drain_stream_direct(StreamId(0), 10, |_, _| {}), Err(QuicError::StreamReset(0x10c))));
+            assert!(tbl.get_mut(0).is_none(), "read, it is reaped");
+        }
     }
 
     #[test]
