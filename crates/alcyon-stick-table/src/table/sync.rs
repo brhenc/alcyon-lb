@@ -651,10 +651,10 @@ fn store(slot: &StickSlot, fine: Option<&mut EntryFine>, now: Instant, data: Dat
         }
         DataType::ServerKey => {
             // Without one, the entry keeps the one it has.
-            if let Value::Dict(Some(DictRef { id, .. })) = value
-                && let Some(key) = KeyId::from_number(id)
-            {
-                slot.server_key.set(key);
+            if let Value::Dict(Some(DictRef { id, .. })) = value {
+                if let Some(key) = KeyId::from_number(id) {
+                    slot.server_key.set(key);
+                }
             }
             return;
         }
