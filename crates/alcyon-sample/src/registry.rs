@@ -7963,6 +7963,14 @@ impl Registry {
             out_type: TypeSpec::Exact(SampleType::Bin),
             func: |smp, args| jwt_decrypt(smp, &crate::jwe::Key::from_args("jwt_decrypt_jwk", args)?.ok()?),
         });
+        // `jwt_decrypt_cert(<cert>)` (C0353): the same with the private key of a certificate a
+        // `crt-store` loads with `jwt on`.
+        self.register_converter(ConvDesc {
+            name: "jwt_decrypt_cert",
+            in_type: TypeSpec::Exact(SampleType::Bin),
+            out_type: TypeSpec::Exact(SampleType::Bin),
+            func: |smp, args| jwt_decrypt(smp, &crate::jwe::Key::from_args("jwt_decrypt_cert", args)?.ok()?),
+        });
 
         // `aes_cbc_enc(<bits>,<nonce>,<key>[,<aad>])`, `aes_cbc_dec` (same arguments),
         // `aes_gcm_enc(<bits>,<nonce>,<key>,<tag var>[,<aad>])` and
@@ -10673,7 +10681,7 @@ pub fn check_converter_args(name: &str, args: &[String]) -> Option<String> {
             }
             None
         }
-        "jwt_decrypt_secret" | "jwt_decrypt_jwk" => {
+        "jwt_decrypt_secret" | "jwt_decrypt_jwk" | "jwt_decrypt_cert" => {
             crate::jwe::Key::from_args(name, args)?.err().map(|e| format!("invalid args in converter '{name}' : {e}."))
         }
         "set-var" if args.first().is_none_or(String::is_empty) => {

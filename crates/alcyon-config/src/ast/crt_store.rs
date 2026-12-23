@@ -19,6 +19,8 @@ pub struct CrtStoreEntry {
     pub key: Option<String>,
     /// The alias, when given; the store entry is then referenced as `@<store>/<alias>`.
     pub alias: Option<String>,
+    /// `jwt on`: `jwt_decrypt_cert` may use the certificate's private key.
+    pub jwt: bool,
     /// The line the `load` line is on.
     pub line: usize,
     /// The store key this entry is registered under (`final_name` in `HAProxy`): the

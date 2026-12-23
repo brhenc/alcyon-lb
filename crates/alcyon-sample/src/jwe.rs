@@ -18,12 +18,27 @@
 //! decrypt.
 
 use crate::aes::{cbc_decrypt, gcm_decrypt, kw_unwrap, Aes};
-use alcyon_tls::jwe::{EcCurve, EcPrivateKey, EcPublicKey, JweMac, KdfInfo};
+use alcyon_tls::jwe::{EcCurve, EcPrivateKey, EcPublicKey, JweMac, JwtCert, JwtCerts, KdfInfo};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use zeroize::{Zeroize, Zeroizing};
 
 type Secret = Zeroizing<Vec<u8>>;
+
+/// The certificates `jwt_decrypt_cert` can name. Read when a converter is checked or compiled,
+/// never on a request: a compiled converter holds its certificate, or the whole map when a
+/// variable names it.
+static JWT_CERTS: LazyLock<RwLock<Arc<JwtCerts>>> = LazyLock::new(RwLock::default);
+
+/// Sets the certificates `jwt_decrypt_cert` can name, before the rules that use it are read.
+pub fn set_jwt_certs(certs: JwtCerts) {
+    *JWT_CERTS.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(certs);
+}
+
+fn jwt_certs() -> Arc<JwtCerts> {
+    Arc::clone(&JWT_CERTS.read().unwrap_or_else(PoisonError::into_inner))
+}
 
 /// The key of a `jwt_decrypt_*` converter, read once at load when it is a literal.
 pub(crate) enum Key {
@@ -35,6 +50,10 @@ pub(crate) enum Key {
     Jwk(Jwk),
     /// `jwt_decrypt_jwk(<var>)`: the variable holds the JSON text.
     JwkVar(String),
+    /// `jwt_decrypt_cert(<name>)`: the certificate.
+    Cert(Arc<JwtCert>),
+    /// `jwt_decrypt_cert(<var>)`: the variable holds the name of one of these.
+    CertVar(String, Arc<JwtCerts>),
 }
 
 /// A JSON Web Key (RFC 7517).
@@ -118,6 +137,20 @@ impl Key {
             }),
             "jwt_decrypt_jwk" if var => Ok(Self::JwkVar(arg.to_string())),
             "jwt_decrypt_jwk" => Jwk::parse(arg.as_bytes()).map(Self::Jwk).map_err(str::to_string),
+            "jwt_decrypt_cert" if var => Ok(Self::CertVar(arg.to_string(), jwt_certs())),
+            "jwt_decrypt_cert" => {
+                let cert = jwt_certs().get(arg).cloned();
+                let why = match cert.as_deref() {
+                    None => return Some(Err(format!("unknown certificate {arg}"))),
+                    Some(JwtCert::Ec(_)) => return cert.map(Self::Cert).map(Ok),
+                    Some(JwtCert::Unavailable) => "missing private key or \"jwt\" option not set to \"on\"",
+                    Some(JwtCert::Rsa) => "RSA private keys are not implemented by Alcyon, only EC ones on P-256 and P-384 are",
+                    Some(JwtCert::OtherKey) => {
+                        "its private key is not an EC one on P-256 or P-384, the only ones implemented by Alcyon"
+                    }
+                };
+                Err(format!("unusable certificate {arg} ({why})"))
+            }
             _ => return None,
         })
     }
@@ -129,8 +162,15 @@ impl Key {
             Self::SecretVar(var) => decrypt(token, KeyRef::Secret(&base64_padded(var_text(var)?.as_bytes())?)),
             Self::Jwk(jwk) => jwk.decrypt(token),
             Self::JwkVar(var) => Jwk::parse(var_text(var)?.as_bytes()).ok()?.decrypt(token),
+            Self::Cert(cert) => decrypt_with_cert(token, cert),
+            Self::CertVar(var, certs) => decrypt_with_cert(token, certs.get(var_text(var)?.as_str())?),
         }
     }
+}
+
+fn decrypt_with_cert(token: &[u8], cert: &JwtCert) -> Option<Vec<u8>> {
+    let JwtCert::Ec(key) = cert else { return None };
+    decrypt(token, KeyRef::Ec(key))
 }
 
 fn var_text(name: &str) -> Option<Zeroizing<String>> {

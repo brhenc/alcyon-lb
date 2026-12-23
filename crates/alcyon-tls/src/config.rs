@@ -1117,14 +1117,57 @@ pub fn build_crt_store_map(
             .or_else(|| global.as_ref().and_then(|g| g.crt_base.as_deref()));
         let key_base: Option<&str> = section.key_base.as_deref();
         for entry in &section.entries {
-            let crt_path = resolve_path(crt_base, entry.crt.as_str());
-            let key_path = entry.key.as_ref().map(|k| resolve_path(key_base, k.as_str()));
             // Load each entry once. A broken entry fails the load, as in `HAProxy`, which
             // loads the store when it parses the `load` line.
-            let t = load_store_entry(&crt_path, key_path.as_deref()).map_err(|bad| {
-                format!("crt-store line {}: '{}' cannot be read or parsed.", entry.line, bad.display())
-            })?;
-            map.insert(entry.store_key.clone(), t);
+            map.insert(entry.store_key.clone(), load_entry(entry, crt_base, key_base)?);
+        }
+    }
+    Ok(map)
+}
+
+/// The files of one `load` line, or the message that refuses it.
+fn load_entry(
+    entry: &alcyon_config::ast::CrtStoreEntry,
+    crt_base: Option<&str>,
+    key_base: Option<&str>,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf), String> {
+    let crt_path = resolve_path(crt_base, entry.crt.as_str());
+    let key_path = entry.key.as_ref().map(|k| resolve_path(key_base, k.as_str()));
+    load_store_entry(&crt_path, key_path.as_deref())
+        .map_err(|bad| format!("crt-store line {}: '{}' cannot be read or parsed.", entry.line, bad.display()))
+}
+
+/// What `jwt_decrypt_cert` can do with each `crt-store` entry, by the name it is given there
+/// (`jwt_tree_create_entry_from_store`). Only the entries with `jwt on` are read, and of them
+/// only the private key is kept, wiped when the map is dropped.
+///
+/// # Errors
+/// As [`build_crt_store_map`].
+pub fn jwt_certs(
+    sections: &[alcyon_config::ast::CrtStoreSection],
+    global: &Option<alcyon_config::ast::GlobalSection>,
+) -> Result<crate::jwe::JwtCerts, String> {
+    use crate::jwe::JwtCert;
+    let global_base = global.as_ref().and_then(|g| g.crt_base.as_deref());
+    let mut map = crate::jwe::JwtCerts::new();
+    for section in sections {
+        let crt_base = section.crt_base.as_deref().or(global_base);
+        for entry in &section.entries {
+            let cert = if entry.jwt {
+                let (_, mut key, _) = load_entry(entry, crt_base, section.key_base.as_deref())?;
+                let cert = JwtCert::from_key(&key);
+                zeroize::Zeroize::zeroize(&mut key);
+                cert
+            } else {
+                JwtCert::Unavailable
+            };
+            // The global `crt-base` is part of the name of an entry that has only its path.
+            let name = if section.name.is_empty() && entry.alias.is_none() {
+                resolve_path(global_base, &entry.store_key).display().to_string()
+            } else {
+                entry.store_key.clone()
+            };
+            map.insert(name, std::sync::Arc::new(cert));
         }
     }
     Ok(map)

@@ -7,9 +7,10 @@
 //! A `crt-store [name]` section loads certificates and their keys (from separate files if
 //! wanted) once, under a name, and lets a `bind ... ssl crt @<store>/<name>` reference them
 //! without reading a file. `crt-base` and `key-base` set the directory relative paths are
-//! joined against. A `load crt <file> [key <file>] [alias <name>]` line adds one entry.
+//! joined against. A `load crt <file> [key <file>] [alias <name>] [jwt on|off]` line
+//! adds one entry.
 //!
-//! The other `load` options (`ocsp`, `issuer`, `sctl`, `ocsp-update`, `jwt`) are out of scope
+//! The other `load` options (`ocsp`, `issuer`, `sctl`, `ocsp-update`) are out of scope
 //! for Alcyon and are refused with a clear "not supported" message.
 
 use super::{ConfigError, Token};
@@ -94,12 +95,13 @@ fn parse_path_base(
     Ok(())
 }
 
-/// `load crt <file> [key <file>] [alias <name>]`.
+/// `load crt <file> [key <file>] [alias <name>] [jwt on|off]`.
 fn parse_load(section: &mut CrtStoreSection, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
     let mut i = 1;
     let mut crt: Option<&str> = None;
     let mut key: Option<&str> = None;
     let mut alias: Option<&str> = None;
+    let mut jwt = false;
     while i < tokens.len() {
         let tok = &tokens[i];
         match tok.text.as_str() {
@@ -118,8 +120,17 @@ fn parse_load(section: &mut CrtStoreSection, tokens: &[Token], kw: &Token) -> Re
                 alias = Some(arg(tokens, i));
                 i += 1;
             }
+            "jwt" => {
+                jwt = match arg(tokens, i + 1) {
+                    "on" => true,
+                    // HAProxy 3.6-dev1 takes `off` for `on` (docs/differences.md).
+                    "off" => false,
+                    other => return Err(err(tok, format!("cannot parse 'jwt' value '{other}', 'on' or 'off' is expected."))),
+                };
+                i += 2;
+            }
             // Out of scope for Alcyon: refuse with a clear "not supported" message.
-            "ocsp" | "issuer" | "sctl" | "ocsp-update" | "jwt" => {
+            "ocsp" | "issuer" | "sctl" | "ocsp-update" => {
                 return Err(err(
                     tok,
                     format!("'load {}' in section 'crt-store': not supported.", tok.text),
@@ -157,6 +168,7 @@ fn parse_load(section: &mut CrtStoreSection, tokens: &[Token], kw: &Token) -> Re
         crt: crt.to_string(),
         key: key.map(|k| k.to_string()),
         alias: alias.map(|a| a.to_string()),
+        jwt,
         line: kw.line,
         store_key,
     });

@@ -1282,7 +1282,7 @@ backup). For any other `balance` algorithm the configuration is refused at load 
 Alcyon", because the option would be accepted and traffic would still go to the first backup
 only. Later cases lift the refusal one algorithm at a time.
 
-## JWE decryption (`jwt_decrypt_secret`, `jwt_decrypt_jwk`): no RSA, no P-521 (C0351, C0352)
+## JWE decryption (`jwt_decrypt_secret`, `jwt_decrypt_jwk`, `jwt_decrypt_cert`): no RSA, no P-521 (C0351-C0353)
 
 A token (RFC 7516, Compact Serialization) is decrypted with these algorithms, as on HAProxy:
 
@@ -1296,10 +1296,13 @@ What HAProxy decrypts and Alcyon does not:
   proxy that decrypts whatever a client sends is the case where a private-key operation whose time
   depends on its input gives the plain text away (Marvin, RUSTSEC-2023-0071, for the `rsa`
   crate), and Alcyon has no constant-time RSA decryption to use instead. A literal `RSA` JWK is
-  refused at load: `RSA keys are not implemented by Alcyon (only 'oct' and 'EC' keys are)`.
+  refused at load: `RSA keys are not implemented by Alcyon (only 'oct' and 'EC' keys are)`. So is a
+  literal certificate with an RSA key: `unusable certificate <name> (RSA private keys are not
+  implemented by Alcyon, only EC ones on P-256 and P-384 are)`.
 - **P-521** keys: the vendored ring has P-256 and P-384 only (as for `ES512` in
   `jwt_verify_cert`). A literal one is refused at load: `the EC curve P-521 is not implemented by
-  Alcyon (only P-256 and P-384 are)`.
+  Alcyon (only P-256 and P-384 are)`, and for a certificate `its private key is not an EC one on
+  P-256 or P-384, the only ones implemented by Alcyon`.
 
 A key that comes from a variable, and the algorithm a token names, are only known at request time:
 there, an RSA or P-521 one gives no sample, as any token that cannot be decrypted does.
@@ -1307,3 +1310,12 @@ there, an RSA or P-521 one gives no sample, as any token that cannot be decrypte
 `jwt.decrypt_alg_list` and `jwt.decrypt_enc_list` (global) are not implemented, and are refused.
 
 A CBC token whose IV is longer than 16 bytes is refused; HAProxy uses the first 16.
+
+`jwt_decrypt_cert` takes the name of a `crt-store` entry loaded with `jwt on`:
+
+- **`jwt off` means off.** On HAProxy 3.6-dev1 a certificate loaded with `jwt off` is accepted by
+  the converter, as with `jwt on` (measured with `-c`). Alcyon refuses the converter: `unusable
+  certificate <name> (missing private key or "jwt" option not set to "on")`.
+- HAProxy reads the configuration in order, and a `crt-store` that comes after the rule is unknown
+  to it. Alcyon finds the certificate wherever it is.
+- The option is read on a `crt-store` `load` line only (Alcyon has no `crt-list`).

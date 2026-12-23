@@ -4,7 +4,7 @@
 // `crt-store` sections: load a certificate and its key (from separate files if wanted) once,
 // under a name, and use it from `bind ... ssl crt @<store>/<name>`.
 //
-// The `load` options `ocsp`, `issuer`, `sctl`, `ocsp-update` and `jwt` are out of scope;
+// The `load` options `ocsp`, `issuer`, `sctl` and `ocsp-update` are out of scope;
 // Alcyon refuses them with a "not supported" message. Those rows are only checked against
 // Alcyon (the reference supports them, so they are skipped when `T281_ORACLE` is set).
 //
@@ -390,7 +390,7 @@ fn e8_load_options_not_supported() {
         eprintln!("SKIP E8: only checked against Alcyon, the oracle supports these options");
         return;
     }
-    for opt in ["ocsp", "issuer", "sctl", "ocsp-update", "jwt"] {
+    for opt in ["ocsp", "issuer", "sctl", "ocsp-update"] {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let fixtures = make_fixtures(&dir.path());
         let d = fixtures.display().to_string();

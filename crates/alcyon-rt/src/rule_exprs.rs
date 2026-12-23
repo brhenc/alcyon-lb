@@ -1079,6 +1079,7 @@ pub fn validate_config_line(config: &Config) -> Result<(), RuleError> {
     let kind = Cell::new(RuleErrorKind::Rule);
     let registry = crate::engine::sample_registry();
     let run = || -> Result<(), String> {
+        publish_jwt_certs(config)?;
         crate::proxy_state::check_sample_refs(config, registry, &line)?;
         validate_acls(config)?;
         validate_rule_exprs_line(config, registry, &line)?;
@@ -1089,6 +1090,20 @@ pub fn validate_config_line(config: &Config) -> Result<(), RuleError> {
         validate_formats(config, registry, &line, &kind)
     };
     run().map_err(|text| RuleError { line: line.get(), text, kind: kind.get() })
+}
+
+/// Gives `jwt_decrypt_cert` the certificates it can name, before any expression is checked: the
+/// `crt-store` entries, and the `crt` of the binds, which it knows but cannot use (`jwt` is an
+/// option of a `crt-store`).
+fn publish_jwt_certs(config: &Config) -> Result<(), String> {
+    use alcyon_tls::jwe::JwtCert;
+    let mut certs = alcyon_tls::config::jwt_certs(&config.crt_stores, &config.global)?;
+    let binds = config.listens.iter().flat_map(|l| &l.binds).chain(config.frontends.iter().flat_map(|f| &f.binds));
+    for crt in binds.flat_map(|b| &b.crt) {
+        certs.entry(crt.clone()).or_insert_with(|| std::sync::Arc::new(JwtCert::Unavailable));
+    }
+    alcyon_sample::set_jwt_certs(certs);
+    Ok(())
 }
 
 /// `filter spoe` message `args` fetch expressions (C0388): the fetch must

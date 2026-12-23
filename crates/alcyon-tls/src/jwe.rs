@@ -9,7 +9,9 @@
 //! `ringalcyon` is the fork of ring in `vendor/`, with its `zeroize` feature: it wipes the keys
 //! it holds when they are dropped. AES itself is `alcyon-sample`'s `aes` module.
 
+use crate::config::Der;
 use ringalcyon::{agreement, digest, hmac};
+use rustls24::pki_types::PrivateKeyDer;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -155,6 +157,87 @@ impl EcPrivateKey {
     }
 }
 
+/// What `jwt_decrypt_cert` can do with a certificate Alcyon knows the name of.
+pub enum JwtCert {
+    Ec(EcPrivateKey),
+    /// Not loaded with `jwt on`.
+    Unavailable,
+    /// An RSA key: nothing here decrypts RSA (docs/differences.md).
+    Rsa,
+    /// Neither RSA nor EC on a curve of [`EcCurve`].
+    OtherKey,
+}
+
+/// The certificates by name.
+pub type JwtCerts = std::collections::HashMap<String, std::sync::Arc<JwtCert>>;
+
+impl JwtCert {
+    /// The certificate whose private key is `key`.
+    #[must_use]
+    pub fn from_key(key: &PrivateKeyDer<'_>) -> Self {
+        let ec = match key {
+            PrivateKeyDer::Pkcs1(_) => return Self::Rsa,
+            PrivateKeyDer::Pkcs8(k) if is_rsa(k.secret_pkcs8_der()) => return Self::Rsa,
+            PrivateKeyDer::Pkcs8(k) => pkcs8_ec(k.secret_pkcs8_der()),
+            PrivateKeyDer::Sec1(k) => sec1(k.secret_sec1_der(), None),
+            _ => None,
+        };
+        ec.map_or(Self::OtherKey, Self::Ec)
+    }
+}
+
+const TAG_OCTETS: u8 = 0x04;
+const TAG_OID: u8 = 0x06;
+/// The curve in an `ECPrivateKey`, `[0]`.
+const TAG_CURVE: u8 = 0xa0;
+const OID_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+
+fn element<'a>(der: &mut Der<'a>, tag: u8) -> Option<&'a [u8]> {
+    der.tlv().filter(|t| t.tag == tag).map(|t| t.value)
+}
+
+/// The algorithm of a `PrivateKeyInfo` (RFC 5208), and what follows its identifier; the reader
+/// is left on the private key.
+fn pkcs8_algorithm<'a>(der: &mut Der<'a>) -> Option<(&'a [u8], Der<'a>)> {
+    der.tlv()?;
+    let mut algorithm = der.child()?;
+    Some((element(&mut algorithm, TAG_OID)?, algorithm))
+}
+
+fn is_rsa(der: &[u8]) -> bool {
+    Der::new(der).child().and_then(|mut d| pkcs8_algorithm(&mut d)).is_some_and(|(oid, _)| oid == OID_RSA)
+}
+
+fn pkcs8_ec(der: &[u8]) -> Option<EcPrivateKey> {
+    let mut der = Der::new(der).child()?;
+    let (oid, mut parameters) = pkcs8_algorithm(&mut der)?;
+    if oid != OID_EC {
+        return None;
+    }
+    let curve = element(&mut parameters, TAG_OID)?;
+    sec1(element(&mut der, TAG_OCTETS)?, Some(curve))
+}
+
+/// An `ECPrivateKey` (RFC 5915), whose own curve is used when it is not in a `PrivateKeyInfo`.
+fn sec1(der: &[u8], curve: Option<&[u8]>) -> Option<EcPrivateKey> {
+    let mut der = Der::new(der).child()?;
+    der.tlv()?;
+    let scalar = element(&mut der, TAG_OCTETS)?;
+    let curve = match curve {
+        Some(oid) => oid,
+        None => element(&mut Der::new(element(&mut der, TAG_CURVE)?), TAG_OID)?,
+    };
+    let curve = match curve {
+        OID_P256 => EcCurve::P256,
+        OID_P384 => EcCurve::P384,
+        _ => return None,
+    };
+    EcPrivateKey::new(curve, scalar)
+}
+
 /// NIST SP 800-56A, 5.8.1, with the `OtherInfo` of RFC 7518, 4.6.2.
 fn concat_kdf(z: &[u8], info: &KdfInfo<'_>, len: usize) -> Zeroizing<Vec<u8>> {
     let be32 = |h: &mut digest::Context, n: usize| h.update(&(n as u64).to_be_bytes()[4..]);
@@ -174,4 +257,80 @@ fn concat_kdf(z: &[u8], info: &KdfInfo<'_>, len: usize) -> Zeroizing<Vec<u8>> {
     }
     out.truncate(len);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
+    use rustls24::pki_types::{PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
+
+    fn b64(s: &str) -> Vec<u8> {
+        BASE64_URL_SAFE_NO_PAD.decode(s).expect("base64url")
+    }
+
+    /// RFC 7518, appendix C: Bob's key, Alice's ephemeral one, and the derived key.
+    #[test]
+    fn rfc_7518_appendix_c() {
+        let x = b64("gI0GAILBdu7T53akrFmMyGcsF3n5dO7MmwNBHKW5SV0");
+        let y = b64("SLW_xSffzlPWrHEVI30DHM_4egVwt3NQqeUD7nMFpps");
+        let alice = EcPublicKey::new(EcCurve::P256, &x, &y).expect("fits");
+        assert!(alice.is_on_curve());
+        let bob = EcPrivateKey::new(EcCurve::P256, &b64("VEmDZpDXXK8p8N0Cndsxs924q6nS1RXFASRl6BfUqdw")).expect("fits");
+        let info = KdfInfo { algorithm: "A128GCM", apu: b"Alice", apv: b"Bob" };
+        assert_eq!(bob.derive(&alice, &info, 16).expect("agreed")[..], b64("VqqN6vgjbSBcIijNcacQGg"));
+        // The same bytes are not a point of P-384.
+        let other = EcPublicKey::new(EcCurve::P384, &x, &y).expect("fits");
+        assert!(!other.is_on_curve());
+        assert!(bob.derive(&other, &info, 16).is_none());
+    }
+
+    /// The key of a certificate file, in its two forms, agrees as its public key says; cut
+    /// anywhere, it is no key, and does not panic.
+    #[test]
+    fn ec_keys_are_read_from_der() {
+        for (alg, curve, len) in [(&rcgen::PKCS_ECDSA_P256_SHA256, EcCurve::P256, 32), (&rcgen::PKCS_ECDSA_P384_SHA384, EcCurve::P384, 48)] {
+            let pair = rcgen::KeyPair::generate_for(alg).expect("key pair");
+            let der = pair.serialize_der();
+            let JwtCert::Ec(key) = JwtCert::from_key(&PrivatePkcs8KeyDer::from(&der[..]).into()) else { panic!("{curve:?}") };
+            let one = EcPrivateKey::new(curve, &[1]).expect("fits");
+            let point = pair.public_key_raw();
+            let public = EcPublicKey::new(curve, &point[1..=len], &point[len + 1..]).expect("fits");
+            let info = KdfInfo { algorithm: "", apu: b"", apv: b"" };
+            // d * G is the public key, and 1 * public is the same point.
+            let g = match curve {
+                EcCurve::P256 => ("axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY", "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"),
+                EcCurve::P384 => (
+                    "qofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3",
+                    "NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f",
+                ),
+            };
+            let g = EcPublicKey::new(curve, &b64(g.0), &b64(g.1)).expect("fits");
+            assert_eq!(key.derive(&g, &info, 32), one.derive(&public, &info, 32), "{curve:?}");
+            assert!(key.derive(&g, &info, 32).is_some());
+            for cut in 0..der.len() {
+                let whole = matches!(JwtCert::from_key(&PrivatePkcs8KeyDer::from(&der[..cut]).into()), JwtCert::Ec(_));
+                assert!(!whole, "cut at {cut}");
+            }
+        }
+        let sec1 = |der: &[u8]| JwtCert::from_key(&PrivateSec1KeyDer::from(der).into());
+        let p256 = [&[0x30, 0x12, 2, 1, 1, 4, 1, 5, 0xa0, 10, 6, 8][..], OID_P256].concat();
+        assert!(matches!(sec1(&p256), JwtCert::Ec(_)));
+        let p521 = [0x30, 0x0f, 2, 1, 1, 4, 1, 5, 0xa0, 7, 6, 5, 0x2b, 0x81, 4, 0, 0x23];
+        assert!(matches!(sec1(&p521), JwtCert::OtherKey));
+        assert!(matches!(sec1(&p256[..8]), JwtCert::OtherKey));
+    }
+
+    #[test]
+    fn other_keys_are_named_for_what_they_are() {
+        assert!(matches!(JwtCert::from_key(&PrivatePkcs1KeyDer::from(&[][..]).into()), JwtCert::Rsa));
+        let pkcs8 = |oid: &[u8]| {
+            let n = oid.len() as u8;
+            let der = [&[0x30, n + 7, 2, 1, 0, 0x30, n + 2, 6, n][..], oid].concat();
+            JwtCert::from_key(&PrivatePkcs8KeyDer::from(der).into())
+        };
+        assert!(matches!(pkcs8(OID_RSA), JwtCert::Rsa));
+        // Ed25519.
+        assert!(matches!(pkcs8(&[0x2b, 0x65, 0x70]), JwtCert::OtherKey));
+    }
 }
