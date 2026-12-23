@@ -1236,3 +1236,171 @@ fn the_proxy_header_comes_before_the_handshake() {
         assert_eq!(&run(&haproxy), b"200\n");
     }
 }
+
+/// Nodes of one section behind a client that takes them in turn: each request says which
+/// server answered (`stick on`) and what `sc_http_req_cnt` was where it went.
+struct Cluster {
+    nodes: Vec<Node>,
+    /// What each key was last told: its server, and its count.
+    told: std::collections::BTreeMap<String, (String, u32)>,
+    turn: usize,
+}
+
+impl Cluster {
+    const KEYS: usize = 6;
+
+    fn started(binaries: &[&Path]) -> Self {
+        let names = ["a", "b", "c", "d"];
+        let peers: Vec<_> = binaries.iter().zip(names).map(|(_, name)| (name, common::reserve_addr())).collect();
+        let servers: Vec<_> = (1..=3).map(|i| (format!("s{i}"), a_server_named(format!("s{i}")))).collect();
+        let servers: String = servers.iter().map(|(name, addr)| format!("  server {name} {addr}\n")).collect();
+        let backend = format!(
+            "  default_backend app\nbackend app\n  balance roundrobin\n  stick-table type string len 32 size 10k expire 5m peers mesh\n  \
+             stick on hdr(x-key)\n{servers}backend t\n"
+        );
+        let mut nodes: Vec<_> = binaries.iter().zip(names).map(|(binary, me)| Node::new(binary, me, &peers)).collect();
+        for node in &mut nodes {
+            node.edit(&[("  http-request return status 200\nbackend t\n", &format!("  http-response set-header x-count %[sc_http_req_cnt(0)]\n{backend}"))]);
+            node.start(&[]);
+        }
+        let cluster = Self { nodes, told: std::collections::BTreeMap::new(), turn: 0 };
+        cluster.settled(&(0..binaries.len()).collect::<Vec<_>>());
+        cluster
+    }
+
+    /// No node of `up` learns the table any more. A lesson that is on its way holds counts from
+    /// when it was sent, and they replace what the node that asked has counted since.
+    fn settled(&self, up: &[usize]) {
+        for &i in up {
+            let finished = |all: &str| {
+                let flags = all.split_once(" flags=0x").and_then(|(_, l)| u32::from_str_radix(l.split_whitespace().next()?, 16).ok());
+                all.contains(" resync=FINISHED ") || flags.is_some_and(|f| f & 3 == 3)
+            };
+            assert!(until(|| finished(&self.nodes[i].cli("show peers"))), "node {i} still learns:\n{}", self.nodes[i].cli("show peers"));
+        }
+    }
+
+    /// Each key asks each node of `up` once, and all of them agree before the next request:
+    /// two nodes that count one key at the same time each send their own count.
+    fn round(&mut self, up: &[usize]) {
+        for k in 0..Self::KEYS {
+            let key = format!("k{k}");
+            for _ in up {
+                self.turn += 1;
+                let node = &self.nodes[up[self.turn % up.len()]];
+                let (server, count) = node.ask(&key);
+                if let Some((stuck, before)) = self.told.get(&key) {
+                    assert_eq!((&server, count), (stuck, before + 1), "{key} at {}", node.binary.display());
+                } else {
+                    assert_eq!(count, 1, "{key}");
+                }
+                self.told.insert(key.clone(), (server, count));
+                self.agree(&key, up);
+            }
+            // The next key starts at another node.
+            self.turn += 1;
+        }
+    }
+
+    /// The nodes of `up` have the server and the count `key` was told last.
+    fn agree(&self, key: &str, up: &[usize]) {
+        let (server, count) = &self.told[key];
+        let (word, id) = (format!("key={key} "), format!(" server_id={} ", server.trim_start_matches('s')));
+        for &i in up {
+            let node = &self.nodes[i];
+            let sticks = || node.cli("show table app").lines().any(|l| l.contains(&word) && format!("{l} ").contains(&id));
+            if !until(|| node.counted(key) == Some((*count, *count)) && sticks()) {
+                let all = ["show table t", "show table app", "show peers"].map(|c| up.iter().map(|&i| self.nodes[i].cli(c)).collect::<String>());
+                panic!("{key} is not at {server} with {count} in node {i} of {up:?}:\n{}", all.concat());
+            }
+        }
+    }
+
+    /// The node leaves, with all it knows.
+    fn stop(&mut self, i: usize) {
+        if self.nodes[i].binary != alcyon() {
+            self.nodes[i].terminate();
+        }
+        self.nodes[i].process = None;
+    }
+
+    fn all_agree(&self, up: &[usize]) {
+        self.settled(up);
+        for key in self.told.keys() {
+            self.agree(key, up);
+        }
+    }
+}
+
+impl Node {
+    /// The server that answered for `key`, and the count the node had then.
+    fn ask(&self, key: &str) -> (String, u32) {
+        let mut s = TcpStream::connect(self.http).expect("connect");
+        write!(s, "GET / HTTP/1.1\r\nhost: h\r\nx-key: {key}\r\nconnection: close\r\n\r\n").expect("request");
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).expect("answer");
+        let header = |name: &str| answer.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_else(|| panic!("no {name}{answer}")).to_string();
+        (header("x-server: "), header("x-count: ").parse().expect("count"))
+    }
+}
+
+/// An HTTP server that says its name in `x-server`.
+fn a_server_named(name: String) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut piece = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                match s.read(&mut piece) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&piece[..n]),
+                    _ => break,
+                }
+            }
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nx-server: {name}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    addr
+}
+
+/// The topology of milestone 3: two nodes and an `HAProxy` one, each restarted once or
+/// reloaded, and the client never told another server or a count that went back.
+fn three_nodes_agree(third: &Path) {
+    let (a, b, c) = (0, 1, 2);
+    let mut cluster = Cluster::started(&[&alcyon(), &alcyon(), third]);
+    cluster.round(&[a, b, c]);
+    let servers: std::collections::BTreeSet<_> = cluster.told.values().map(|(server, _)| server.clone()).collect();
+    assert!(servers.len() > 1, "one server for all keys: {:?}", cluster.told);
+
+    // The third restarts, and one of the others reloads while it is away.
+    cluster.stop(c);
+    cluster.round(&[a, b]);
+    let mut before = cluster.nodes[a].reload(&alcyon());
+    cluster.all_agree(&[a, b]);
+    cluster.round(&[a, b]);
+    cluster.nodes[c].start(&[]);
+    cluster.all_agree(&[a, b, c]);
+    cluster.round(&[a, b, c]);
+    assert!(until(|| before.0.try_wait().expect("wait").is_some()), "the process before is still there");
+
+    // One of the two restarts.
+    cluster.stop(b);
+    cluster.round(&[a, c]);
+    cluster.nodes[b].start(&[]);
+    cluster.all_agree(&[a, b, c]);
+    cluster.round(&[a, b, c]);
+    cluster.stop(c);
+}
+
+#[test]
+fn three_nodes_agree_over_restarts_and_a_reload() {
+    three_nodes_agree(&alcyon());
+}
+
+#[test]
+fn two_nodes_and_haproxy_agree_over_restarts_and_a_reload() {
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        three_nodes_agree(&haproxy);
+    }
+}
