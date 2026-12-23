@@ -1350,14 +1350,27 @@ pub struct CtxConvDesc {
 /// (`alcyon-rt`'s load-time checks), rather than evaluated to a constant: each of these used
 /// to load and return 0 or 1, which an ACL then compared as if it were the state.
 pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
-    ("ssl_fc_client_random", "rustls 0.24.0-dev.3 exposes neither the ClientHello random nor the ServerHello random to the application (`rustls::Connection` has no accessor for either; the client random lives in `ClientHelloInput` and the server random in `server/hs.rs`, neither of which is copied into `ConnectionOutputs`)"),
     ("ssl_fc_server_random", "rustls 0.24.0-dev.3 exposes neither the ClientHello random nor the ServerHello random to the application (`rustls::Connection` has no accessor for either; the client random lives in `ClientHelloInput` and the server random in `server/hs.rs`, neither of which is copied into `ConnectionOutputs`)"),
+    ("ssl_fc_session_id", "rustls does not give the application the session's identifier"),
+    ("ssl_fc_unique_id", "rustls does not give the application the Finished messages this identifier is made of"),
     // `ssl_c_ca_err_depth`: HAProxy reads the depth at which the client certificate's CA
     // verification failed from `X509_STORE_CTX_get_error_depth`, which is not recorded by
     // Alcyon's verifier (`ClientVerifyCodes` carries the `X509_V_ERR` codes only). Refusing
     // at load rather than reporting a depth the verifier never computed.
     ("ssl_c_ca_err_depth", "the verifier does not record the depth at which the CA verification failed"),
 ];
+
+/// Why `name` cannot be used without `tune.ssl.keylog on`, which keeps what it reads.
+/// `HAProxy` answers both without it; the session key opens the connection's traffic, so
+/// Alcyon wants the operator's word for it.
+#[must_use]
+pub fn needs_keylog(name: &str) -> Option<&'static str> {
+    match name {
+        "ssl_fc_client_random" => Some("rustls gives the client random to the application with the key log only"),
+        "ssl_fc_session_key" => Some("whoever reads the session key can decrypt the connection"),
+        _ => None,
+    }
+}
 
 /// Why `name` -- a fetch or a converter -- is in [`NOT_IMPLEMENTED`].
 #[must_use]
@@ -4910,6 +4923,18 @@ impl Registry {
             name: "ssl_fc_early_exporter_secret",
             out_type: SampleType::Str,
             func: |ctx, _args| tls_secret(ctx, alcyon_tls::keylog::Secret::EarlyExporter),
+        });
+        // `smp_fetch_ssl_fc_session_key` (TLS 1.2 only: rustls logs no such key on 1.3) and
+        // `smp_fetch_ssl_fc_random`: refused at load without the key log ([`needs_keylog`]).
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_session_key",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| keylog_bytes(ctx, alcyon_tls::keylog::Secret::Master),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_client_random",
+            out_type: SampleType::Bin,
+            func: |ctx, _args| keylog_bytes(ctx, alcyon_tls::keylog::Secret::ClientRandom),
         });
         // `ssl_fc_has_early`: no 0-RTT in Alcyon/rustls, so a TLS connection reports `0`;
         // a plaintext one yields no sample (`ssl_fc`'s `used` is the TLS test).
@@ -10049,6 +10074,11 @@ fn format_time_ns(epoch: i64, nanos: u32, format: &str, local: bool) -> String {
 }
 
 // --- Encoding Internals ---
+
+/// What the front connection kept of the key log, raw.
+fn keylog_bytes(ctx: &SampleContext, which: alcyon_tls::keylog::Secret) -> Option<Sample> {
+    ctx.ssl_fc().tls_info?.keylog.as_ref()?.get(which).map(|b| Sample::Bin(b.to_vec()))
+}
 
 /// A TLS secret of the front connection in lower-case hex, as the key log file has it; no
 /// sample without `tune.ssl.keylog on` or when the handshake had none.
